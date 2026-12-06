@@ -648,11 +648,20 @@ class VerificationConflict(StrictModel):
 
 
 class VerificationJudgment(StrictModel):
-    ref: LocalVerificationRef
-    subject: ProposalText
     judgment: EvidenceAssessment
-    basis_refs: tuple[ProposalText | EvidenceQuote, ...] = Field(default=(), max_length=8)
     rationale: VerificationStatement
+    basis_refs: tuple[ProposalText | EvidenceQuote, ...] = Field(
+        default=(), max_length=8,
+        description='Use {"source": observation_id, "quote": exact_stdout} for raw CLI. '
+                    'Only UNDETERMINED may omit field evidence.',
+    )
+    ref: LocalVerificationRef | None = Field(
+        default=None, description="Optional local: alias for use in this response.",
+    )
+    subject: ProposalText | None = Field(
+        default=None, description="Omit for the assigned goal. Otherwise cite a current Condition, "
+                                  "Claim or delivered candidate interpretation.",
+    )
     absence_domain: ProposalText | None = None
     premise_conflict: VerificationConflict | None = None
     reviewed_conflict_refs: tuple[ProposalText, ...] = Field(default=(), max_length=4)

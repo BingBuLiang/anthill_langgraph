@@ -29,6 +29,27 @@ def stage(assignment, payload, previous=None):
     )
 
 
+def test_current_goal_judgment_binds_subject_and_revises_without_model_ids(verifier_assignment):
+    goal = verifier_assignment.goal.model_copy(update={
+        "mechanism_subject": "hyp:assigned", "mechanism_revision": 5,
+    })
+    assignment = verifier_assignment.model_copy(update={"goal": goal})
+    judgment = {"judgment": "PROVISIONAL", "rationale": "The interface is operational.",
+                "basis_refs": ["ev:fixture"]}
+    first = stage(assignment, {"assessments": [judgment]})
+    [original] = first.assessments
+    assert not first.aliases and original.direct_goal_answer
+    assert original.assignment_ref == assignment.assignment_ref and original.goal_id == goal.goal_id
+    assert original.argument.subject_ref == goal.subject_ref
+    assert original.argument.mechanism_revision == goal.mechanism_revision
+    assert stage(assignment, {"assessments": [judgment]}, first) == first
+
+    replacement = {**judgment, "rationale": "The operational state leaves forwarding unresolved."}
+    _, revised = stage(assignment, {"assessments": [replacement]}, first).assessments
+    assert revised.previous_assessment_ref == original.assessment_id
+    assert revised.assessment_id != original.assessment_id and revised.premise_id == original.premise_id
+
+
 def test_replay_revision_and_withdrawal_preserve_immutable_history(verifier_assignment):
     payload = {
         "conditions": [{"ref": "local:p", "statement": "An interface is operational.",
@@ -102,7 +123,7 @@ def test_comparison_direct_basis_requires_a_fact_for_each_participant(
         return stage_verification_update(
             bound, SubmitVerificationUpdate(
                 kind="SUBMIT_VERIFICATION_UPDATE", assessments=[{
-                    "ref": "local:a", "subject": "current_goal",
+                    "ref": "local:a",
                     "judgment": "REFUTED", "basis_refs": tuple(evidence),
                     "rationale": "Each interface has a different administrative state.",
                 }],
@@ -120,7 +141,7 @@ def test_comparison_direct_basis_requires_a_fact_for_each_participant(
 
 def test_unobserved_object_cannot_ground_a_refutation_or_critique(verifier_assignment):
     undeclared_absence = {
-        "ref": "local:a", "subject": "current_goal", "judgment": "REFUTED",
+        "ref": "local:a", "judgment": "REFUTED",
         "rationale": "No data on the allocated interface.", "absence_domain": "interfaces",
     }
     with pytest.raises(ContractViolation, match="ASSESSMENT_REQUIRES_FIELD_EVIDENCE"):
@@ -225,7 +246,6 @@ def test_explicit_causal_effect_uses_assigned_symptom_order(
             "assessments": [
                 {
                     "ref": "local:a",
-                    "subject": "current_goal",
                     "judgment": "SUPPORTED",
                     "basis_refs": ["ev:test"],
                     "rationale": "The observation supports the proposition.",

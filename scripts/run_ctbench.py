@@ -52,8 +52,10 @@ REPLAY_GUIDANCE = (
     "from "
     "the public replay command catalog. A capture missing for a device leaves a knowledge gap. "
     "Revisit archived stdout through EvidenceAccess. Keep causal claims within what the "
-    "captured configuration and runtime output directly support. On CONCLUDE, fill each anchor "
-    "with the fields required by the public question."
+    "captured configuration and runtime output directly support."
+)
+CONCLUDE_GUIDANCE = (
+    " On CONCLUDE, fill each anchor with the fields required by the public question."
 )
 
 
@@ -79,8 +81,11 @@ class CTBenchModel(OpenAIStructuredModel):
     async def propose[T: BaseModel](
         self, role: str, instructions: str, payload: object, schema: type[T],
     ) -> T:
+        guidance = self._replay_guidance
+        if role == "diagnosis.general":
+            guidance += CONCLUDE_GUIDANCE
         return await super().propose(
-            role, instructions + self._replay_guidance, payload, schema,
+            role, instructions + guidance, payload, schema,
         )
 
     async def propose_tools(
@@ -88,8 +93,11 @@ class CTBenchModel(OpenAIStructuredModel):
     ) -> dict:
         call = verification_model_call.get() if role == "diagnosis.verifier" else None
         if call is None:
+            guidance = self._replay_guidance
+            if role == "diagnosis.general":
+                guidance += CONCLUDE_GUIDANCE
             return await super().propose_tools(
-                role, instructions + self._replay_guidance, messages, tools,
+                role, instructions + guidance, messages, tools,
             )
         original = call.instructions
 

@@ -141,7 +141,7 @@ async def test_precise_correction_reaches_provider_as_paired_result(tmp_path, mo
         hva += 1
         if hva == 1:
             return tools_reply("submit_verification_update", {"assessments": [{
-                "ref": "local:a", "subject": "current_goal",
+                "ref": "local:a",
                 "judgment": "GUESSED", "rationale": "No observations.",
             }]})
         [correction] = [row for row in messages if row["role"] == "tool"]
@@ -200,7 +200,7 @@ async def test_causal_edge_uses_admitted_explicit_mechanism(tmp_path, monkeypatc
             window = next(row for row in payload["evidence_working_set"] if "deny 5" in row["text"])
             span = {"source": window["observation_id"], "quote": window["text"]}
             assessment = {
-                "ref": "local:a", "subject": "current_goal",
+                "ref": "local:a",
                 "judgment": "SUPPORTED", "basis_refs": [span],
                 "rationale": "The inbound filter prevents acceptance of the reported prefix.",
             }

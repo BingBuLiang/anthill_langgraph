@@ -286,7 +286,7 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                 assert projection["fact"]["requested_prefix"] == "10.10.10.10/32"
                 assert projection["fact"]["presence"] == "ABSENT"
                 update = native_call("submit_verification_update", {"assessments": [{
-                    "ref": "local:route", "subject": "current_goal",
+                    "ref": "local:route",
                     "judgment": "SUPPORTED", "basis_refs": [projection["evidence_id"]],
                     "rationale": "The exact host lookup returns an empty route collection.",
                 }]})

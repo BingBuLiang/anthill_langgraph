@@ -940,7 +940,7 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                     basis.append(cite(long, "second record"))
                     followup = (("report", {"assessment_refs": ["local:joint"]}),)
                 return tools_reply("submit_verification_update", {"assessments": [{
-                    "ref": "local:joint", "subject": "current_goal", "judgment": "PROVISIONAL",
+                    "ref": "local:joint", "judgment": "PROVISIONAL",
                     "basis_refs": basis, "rationale": "Two precise citation ranges from verified reading windows.",
                 }]}, *followup)
             [assessment] = payload["progress"]["admitted_assessments"]

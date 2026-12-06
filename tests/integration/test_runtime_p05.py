@@ -95,7 +95,7 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
                 ref = view["evidence_id"]
                 conditions = [{"ref": "local:gap", "role": "DISCRIMINATING",
                                "statement": "Downstream acceptance is unknown."}]
-                subject = "current_goal"
+                subject = None
                 if closing == "local_report":
                     subject = "local:peer"
                     conditions.append({"ref": subject, "role": "NECESSARY",

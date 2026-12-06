@@ -53,9 +53,8 @@ async def test_native_evaluation_correction_after_config_delivery(tmp_path, monk
                 return raw_call("submit_verification_update", (
                     '{"conditions":[{"ref":"local:gap","role":"NECESSARY",'
                     '"statement":"Actual route receipt remains unknown",},],'
-                    '"assessments":[{"ref":"local:a","subject":'
-                    + json.dumps("current_goal") +
-                    ',"judgment":"UNDETERMINED","rationale":"Operational contribution remains open",},],}'
+                    '"assessments":[{"ref":"local:a","judgment":"UNDETERMINED",'
+                    '"rationale":"Operational contribution remains open",},],}'
                 ))
             return tools_reply("report", {
                 "summary": "Operational contribution remains open.",

@@ -33,7 +33,7 @@ def native_action(action: dict, payload: dict | None = None) -> dict:
         conditions = []
         judgments = []
         for index, row in enumerate(action["assessments"]):
-            subject = "current_goal"
+            subject = None
             if row.get("statement"):
                 subject = f"local:condition-{index}"
                 conditions.append({
@@ -47,7 +47,7 @@ def native_action(action: dict, payload: dict | None = None) -> dict:
             judgments.append(
                 {
                     "ref": f"local:judgment-{index}",
-                    "subject": subject,
+                    **({"subject": subject} if subject else {}),
                     "judgment": row["assessment"],
                     "rationale": row["explanation"],
                     "basis_refs": [

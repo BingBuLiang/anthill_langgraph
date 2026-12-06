@@ -41,6 +41,11 @@ CONFIG = (
     "route-map FROM-ISP permit 10\n"
 )
 LOCALIZATION = "CE BGP neighbor 192.0.2.6 inbound FROM-ISP, deny sequence 5 matching P"
+FIXTURE_QUOTAS = {
+    BudgetResource.LLM_CALL: 16, BudgetResource.NETWORK_READ: 6,
+    BudgetResource.VERIFY_STEP: 4, BudgetResource.EVIDENCE_ACCESS: 12,
+    BudgetResource.ARCHIVE_SCAN_BYTES: 50_000, BudgetResource.MODEL_RAW_BYTES: 50_000,
+}
 
 
 def completion(*, content=None, calls=(), choices=None):
@@ -70,21 +75,32 @@ def events(result, kind):
 
 
 async def run_case(
-    tmp_path, monkeypatch, provider, *, quotas=None, initial_scoping=None, config=CONFIG,
+    tmp_path, monkeypatch, provider=None, *, model_factory=None, quotas=None,
+    initial_scoping=None, config=CONFIG,
     extra_operations=(), bgp_summary=None, bgp_peer=None, base_url="https://fixture.invalid/v1",
     peer_view=None, peer_stderr="", first_action_batch=False, devices=("CE",), operations=None,
-    bgp_route=BGP_ROUTE_OUT, excluded_fault_targets=(),
+    bgp_route=BGP_ROUTE_OUT, excluded_fault_targets=(), question="Does CE have the route?",
 ):
-    sdk = openai.AsyncOpenAI
+    if (provider is None) == (model_factory is None):
+        raise ValueError("Provide either a mock provider or a model factory")
+    if provider is not None:
+        sdk = openai.AsyncOpenAI
 
-    def client(**kwargs):
-        return sdk(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)))
+        def client(**kwargs):
+            return sdk(
+                **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
+            )
 
-    async def no_delay(_):
-        pass
+        async def no_delay(_):
+            pass
 
-    monkeypatch.setattr(openai, "AsyncOpenAI", client)
-    monkeypatch.setattr(structured_openai, "sleep", no_delay)
+        monkeypatch.setattr(openai, "AsyncOpenAI", client)
+        monkeypatch.setattr(structured_openai, "sleep", no_delay)
+
+        def model_factory(trace):
+            return OpenAIStructuredModel(
+                trace, api_key="fixture", base_url=base_url, model="fixture",
+            )
     store = SQLiteDomainStore(tmp_path / "p01.db")
     app = VerificationCaseApplication(
         environment=LabEnvironment(
@@ -102,18 +118,10 @@ async def run_case(
                 if operations is None else operations
             ),
         ),
-        model_factory=lambda trace: OpenAIStructuredModel(
-            trace, api_key="fixture", base_url=base_url, model="fixture",
-        ),
-        quotas={
-            BudgetResource.LLM_CALL: 16, BudgetResource.NETWORK_READ: 6,
-            BudgetResource.VERIFY_STEP: 4, BudgetResource.EVIDENCE_ACCESS: 12,
-            BudgetResource.ARCHIVE_SCAN_BYTES: 50_000, BudgetResource.MODEL_RAW_BYTES: 50_000,
-            **(quotas or {}),
-        },
+        model_factory=model_factory, quotas={**FIXTURE_QUOTAS, **(quotas or {})},
     )
     result = await app.start(StartDiagnosisCommand(
-        case_id="case:p01", scenario_id="scenario:p01", question="Does CE have the route?",
+        case_id="case:p01", scenario_id="scenario:p01", question=question,
         requested_read_devices=devices, excluded_fault_targets=excluded_fault_targets,
     ))
     return result, store
@@ -378,7 +386,6 @@ async def test_native_open_to_rca_requires_independent_support(
                 assert json.loads(reply["content"])["code"] == "TOOL_NOT_EXPOSED"
             assessment = {
                 "ref": "local:answer",
-                "subject": "current_goal",
                 "judgment": state,
                 "rationale": "Scoped CE configuration evaluation",
                 "basis_refs": [{"source": raw["evidence_id"], "quote": "route-map FROM-ISP deny 5"}]
@@ -606,7 +613,7 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
             verifier += 1
             if verifier == 1:
                 return tools_reply("submit_verification_update", {"assessments": [{
-                    "ref": "local:a", "subject": "current_goal",
+                    "ref": "local:a",
                     "judgment": "SUPPORTED", "basis_refs": [raw_ref], "rationale": "Check CE.",
                 }]})
             return tools_reply("report", {"summary": "No delivered raw text"})
@@ -680,7 +687,7 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
     [report] = events(result, "verification_report")
     [issue] = report["reference_issues"]
     assert issue["code"] == code
-    assert issue["field"] == "assessments[0].basis_refs"
+    assert issue["field"] == "assessments[0].basis_refs[0]"
     assert issue["invalid_refs"] == [raw_ref] and issue["reference_source"]
     assert len(events(result, "evidence_window_delivered")) == 1
 
@@ -767,7 +774,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                               if row["evidence_id"] == basis]
                 assert previous["fact"]["peers"][0]["peer"] == "192.0.2.6"
                 return tools_reply("submit_verification_update", {"assessments": [{
-                    "ref": "local:neighbor", "subject": "current_goal",
+                    "ref": "local:neighbor",
                     "judgment": "PROVISIONAL",
                     "rationale": "The child observation identifies an established neighbor.",
                     "basis_refs": [basis],
@@ -895,7 +902,7 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
             ref = {"source": window["observation_id"], "quote": window["text"]}
             statement = f"The matched sequence is configured to {disposition} the prefix."
             return tools_reply("submit_verification_update", {"assessments": [{
-                "ref": "local:answer", "subject": "current_goal",
+                "ref": "local:answer",
                 "judgment": expected, "rationale": statement, "basis_refs": [ref],
             }]}, ("report", {
                 "summary": "The matched configured action answers the request.",
@@ -1099,7 +1106,7 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
                     )
                     basis = {"source": window["observation_id"], "quote": window["text"]}
                 return tools_reply("submit_verification_update", {"assessments": [{
-                    "ref": "local:a", "subject": "current_goal",
+                    "ref": "local:a",
                     "judgment": "PROVISIONAL", "rationale": "The material establishes one necessary condition.",
                     "basis_refs": [basis],
                 }]})

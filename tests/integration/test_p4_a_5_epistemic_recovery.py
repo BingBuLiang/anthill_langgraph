@@ -131,7 +131,7 @@ class FourStateVerificationModel(ScriptedVerificationFixture, DirectRouteModel):
             state = self.states[len(self.verifier_states)]
             self.verifier_states.append(state)
             direct = {
-                "ref": "local:direct", "subject": "current_goal",
+                "ref": "local:direct",
                 "judgment": state, "rationale": f"Agent's scoped review is {state}.",
             }
             conditions = []
@@ -360,7 +360,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                 [error] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
                 assert error["detail"][0]["error_type"] == "duplicate_json_key"
                 return reply("submit_verification_update", {"assessments": [{
-                    "ref": "local:unknown", "subject": "current_goal",
+                    "ref": "local:unknown",
                     "judgment": "UNDETERMINED", "rationale": "No observation yet.",
                 }]})
             elif verifier == 3:
@@ -384,7 +384,6 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                         "assessments": [
                             {
                                 "ref": "local:checked",
-                                "subject": "current_goal",
                                 "judgment": final_state,
                                 "basis_refs": [{"source": source_id, "quote": window["text"]}],
                                 "rationale": "The local route was checked.",

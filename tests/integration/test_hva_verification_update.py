@@ -5,13 +5,229 @@ from pathlib import Path
 
 import pytest
 from test_runtime_p01 import CONFIG, SCOPING, completion, events, run_case, tools_reply
+from test_runtime_p2a import CLI, HYPOTHESIS, verification_report
 
+from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.contracts.enums import CaseStatus
+from anthill.case.orchestration.verification_runner import _VerificationAssignmentSession
+from anthill.contracts.enums import BudgetResource, CaseStatus, ObservationStatus
+from anthill.diagnosis.general_diagnosis.native_tools import bind_diagnosis_action
+from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisStop, GeneralDiagnosisAgent
 
-pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
+
+def prepare_independent_hva(monkeypatch, reasoning, verification, *, cli_reads=()):
+    interpret = VerificationCaseApplication._interpret
+
+    async def interpret_without_model(self, *args, **kwargs):
+        return await interpret(self, *args, **{**kwargs, "model": None})
+
+    async def submit_fixed_goal(
+        self, *, context_pack, decision_input, review_reasoning, review_native_action,
+        read_cli, verify_hypothesis, required_stop, **kwargs,
+    ):
+        for revision, request in enumerate(cli_reads):
+            decision_input(context_pack())
+            action = bind_diagnosis_action("read_cli", {"request": request})
+            issue = review_native_action(action, revision, required_stop(), ("seed", f"read-{revision}"))
+            assert issue is None, issue
+            await read_cli(action.request)
+        revision = len(cli_reads)
+        decision_input(context_pack())
+        delta = bind_diagnosis_action("submit_reasoning_update", reasoning)
+        refs, issue = review_reasoning(delta, revision, required_stop(), ("seed", "reasoning"), False)
+        assert issue is None, issue
+        decision_input(context_pack())
+        action = bind_diagnosis_action("verify_open", verification(refs))
+        issue = review_native_action(action, revision + 1, required_stop(), ("seed", "goal"))
+        assert issue is None, issue
+        await verify_hypothesis(action)
+        return DiagnosisStop("ABSTAIN", "Fixture stops after the HVA report.")
+
+    monkeypatch.setattr(VerificationCaseApplication, "_interpret", interpret_without_model)
+    monkeypatch.setattr(GeneralDiagnosisAgent, "run", submit_fixed_goal)
 
 
+async def run_independent_hva(tmp_path, monkeypatch, provider=None, *, model_factory=None, quotas=None):
+    def verification(refs):
+        return {
+            "goal": {"mode": "premise", "question": "Is eth0 listed on CE?",
+                     "related_hypotheses": [refs[HYPOTHESIS["ref"]]]},
+            "targets": [{"device": CLI["device"]}],
+            "cli_reads": [{key: CLI[key] for key in ("device", "command")}],
+        }
+
+    prepare_independent_hva(monkeypatch, {"hypotheses": [HYPOTHESIS]}, verification)
+    return await run_case(
+        tmp_path, monkeypatch, provider, model_factory=model_factory, operations={"READ_CLI"},
+        question="CE cannot reach 10.10.10.1 via eth0.", quotas=quotas,
+    )
+
+
+async def test_hva_runs_independently_from_admitted_goal(tmp_path, monkeypatch):
+    wire_exchanges = []
+
+    def mock_verifier(request):
+        wire = json.loads(request.content)
+        exchange = {"request": wire}
+        wire_exchanges.append(exchange)
+        messages = wire["messages"]
+        assert messages[0]["content"].startswith("# Hypothesis Verification Agent")
+        payload = json.loads(messages[-1]["content"])
+        if len(wire_exchanges) == 1:
+            response = tools_reply("read_cli", {"request": CLI})
+        elif len(wire_exchanges) == 2:
+            [source] = payload["context"]["observation_summary"]
+            response = tools_reply("inspect_evidence", {"request": {
+                "operation": "read", "observation_ids": [source["observation_id"]],
+                "stream": "stdout", "byte_range": [0, 24],
+            }})
+        else:
+            assert len(wire_exchanges) == 3
+            [window] = payload["evidence_working_set"]
+            assert "eth0" in window["text"]
+            response = verification_report(payload, window, "SUPPORTED", "The capture lists eth0.")
+        exchange["response"] = response.json()
+        return response
+
+    result, store = await run_independent_hva(tmp_path, monkeypatch, mock_verifier)
+    (tmp_path / "hva-wire.json").write_text(json.dumps(wire_exchanges, indent=2))
+
+    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
+    assert [row["role"] for row in events(result, "llm_started")] == ["diagnosis.verifier"] * 3
+    assert not events(result, "scoping_started")
+    with store.transaction(write=False) as tx:
+        persisted = tx.diagnosis_events(result.case_id)
+        [observation] = tx.observations(result.case_id)
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+    assert persisted == tuple(result.diagnosis_trace)
+    [reasoning, goal] = events(result, "diagnosis_turn")
+    [hypothesis] = reasoning["hypotheses"]
+    [assignment] = events(result, "verification_assignment")
+    [started] = events(result, "verification_started")
+    assert assignment["goal"]["hypothesis_refs"] == [hypothesis["ref"]]
+    assert assignment["goal"]["goal_id"] == goal["verification_goal_id"]
+    ref = assignment["assignment_ref"]
+    assert started["assignment_ref"] == observation.task_ref == ref
+    assert observation.status is ObservationStatus.SUCCEEDED
+    assert observation.raw_archive_status == "AVAILABLE"
+    [delivery] = events(result, "evidence_window_delivered")
+    assert delivery["actor"] == ref and delivery["observation_id"] == observation.observation_id
+    assert delivery["substantive"]
+    [committed] = [row for row in persisted if row["kind"] == "verification_assessment_committed"]
+    [record] = committed["epistemic_commit"]["records"]
+    [report] = [row["payload"] for row in persisted if row["kind"] == "verification_report"]
+    assert report["agent_reported"] and report["execution_outcome"] == "COMPLETED"
+    assert report["accepted_assessments"] == [record]
+    assert record["proposal"]["assessment"] == "SUPPORTED"
+    assert report["reported_assessment_refs"] == [record["assessment_id"]]
+    assert record["assignment_ref"] == report["assignment_ref"] == ref
+    [available] = events(result, "verification_report_available")
+    assert available["primitive"] == "REPORT" and available["assignment_ref"] == ref
+    assert available["goal_id"] == report["goal_id"] == goal["verification_goal_id"]
+    assert assignment["budget"]["lease_ref"] not in budget.reservations
+    assert budget.used[BudgetResource.LLM_CALL] == len(wire_exchanges) == 3
+
+
+@pytest.mark.parametrize("mode", ["closing", "closing_rejected", "budget", "no_change"])
+async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mode):
+    requests = []
+    assessment = {"judgment": "UNDETERMINED", "rationale": "No field evidence yet."}
+    unsupported = {**assessment, "judgment": "SUPPORTED"}
+
+    def provider(request):
+        wire = json.loads(request.content)
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
+        requests.append(payload["execution_phase"])
+        if len(requests) == 4:
+            [feedback] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            if mode == "no_change":
+                assert feedback["status"] == "NO_CHANGE"
+                return tools_reply("report", {})
+            assert payload["available_tools"] == ["report", "submit_verification_update"]
+            assert payload["closing_reason"] == "EVALUATE_REJECTIONS_NO_PROGRESS"
+            assert feedback["status"] == "REJECTED"
+            assert feedback["field_path"] == "assessments[0].basis_refs"
+            proposed = unsupported if mode == "closing_rejected" else assessment
+            return tools_reply("report", {}, ("submit_verification_update", {"assessments": [proposed]}))
+        assert len(requests) < 4
+        proposed = assessment if mode == "no_change" else unsupported
+        return tools_reply("submit_verification_update", {"assessments": [proposed]})
+
+    quota = {BudgetResource.LLM_CALL: 5} if mode == "budget" else None
+    result, _ = await run_independent_hva(tmp_path, monkeypatch, provider, quotas=quota)
+    [report] = events(result, "verification_report")
+    updates = [row for row in events(result, "verification_action_result")
+               if row["action_kind"] == "SUBMIT_VERIFICATION_UPDATE"]
+    if mode == "budget":
+        assert len(requests) == 3 and not report["agent_reported"]
+        assert report["stop_reason"] == "BUDGET_EXCEEDED"
+    elif mode == "closing_rejected":
+        assert len(requests) == 4 and not report["agent_reported"]
+        assert report["stop_reason"] == "EVALUATE_REJECTIONS_NO_PROGRESS"
+    else:
+        assert len(requests) == 4 and report["execution_outcome"] == "COMPLETED"
+        assert len(report["reported_assessment_refs"]) == 1
+    assert events(result, "verification_report_available")
+    if mode == "closing":
+        assert requests == ["INVESTIGATION"] * 3 + ["CLOSING"]
+    if mode == "no_change":
+        assert [row["outcome"] for row in updates] == ["COMMITTED", "NO_CHANGE", "NO_CHANGE"]
+        assert all(row["rejections_after"] == 0 for row in updates)
+
+
+@pytest.mark.parametrize("mode", ["empty", "multiple", "withdrawn", "stale"])
+async def test_report_omission_never_selects_an_ambiguous_assessment(tmp_path, monkeypatch, mode):
+    assessment = {"judgment": "UNDETERMINED", "rationale": "The relevant state is unknown."}
+    stale = False
+    if mode == "stale":
+        original = _VerificationAssignmentSession.observation_is_fresh
+        monkeypatch.setattr(_VerificationAssignmentSession, "observation_is_fresh",
+                            lambda self, row, now=None: not stale and original(self, row, now))
+
+    def provider(request):
+        nonlocal stale
+        payload = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        records = payload["progress"]["admitted_assessments"]
+        if mode == "stale":
+            if records:
+                stale = True
+                return tools_reply("report", {})
+            if windows := payload.get("evidence_working_set"):
+                [window] = windows
+                return tools_reply("submit_verification_update", {"assessments": [{
+                    "judgment": "SUPPORTED", "rationale": "The capture lists eth0.",
+                    "basis_refs": [{"source": window["observation_id"], "quote": "eth0"}],
+                }]})
+            if observations := payload["context"].get("observation_summary"):
+                return tools_reply("inspect_evidence", {"request": {
+                    "operation": "read", "observation_ids": [observations[0]["observation_id"]],
+                    "stream": "stdout", "byte_range": [0, 24],
+                }})
+            return tools_reply("read_cli", {"request": CLI})
+        update = {"assessments": [assessment]}
+        if mode == "multiple":
+            update["conditions"] = [{
+                "ref": "local:state", "statement": "The interface is operational.", "role": "NECESSARY",
+            }]
+            update["assessments"] = [assessment, {**assessment, "subject": "local:state"}]
+        if mode == "withdrawn":
+            if not records:
+                return tools_reply("submit_verification_update", update)
+            update = {"retract_refs": [records[0]["assessment_id"]]}
+        report = {"assessment_refs": []} if mode == "empty" else {}
+        return tools_reply("submit_verification_update", update, ("report", report))
+
+    result, _ = await run_independent_hva(tmp_path, monkeypatch, provider)
+    [report] = events(result, "verification_report")
+    assert report["agent_reported"] and report["execution_outcome"] != "COMPLETED"
+    assert not report["reported_assessment_refs"]
+    assert len(report["accepted_assessments"]) == (1 if mode in {"empty", "stale"} else 2)
+    if mode == "stale":
+        assert not report["current_assessment_refs"]
+
+
+@pytest.mark.usefixtures("named_reasoning_refs")
 @pytest.mark.parametrize("mode", [
     "local", "mechanism", "invalid_sibling", "retry", "invalid_report",
     "critique", "joint", "joint_refutation", "condition_in_mechanism", "alternative_path",
@@ -105,7 +321,7 @@ async def test_reference_only_report_and_authoritative_update(tmp_path, monkeypa
                               if "route-map FROM-ISP deny 5" in row["text"])
                 evidence = {"source": window["observation_id"], "quote": window["text"]}
             update = {"assessments": [{
-                "ref": "local:answer", "subject": "current_goal", "judgment": "SUPPORTED",
+                "ref": "local:answer", "judgment": "SUPPORTED",
                 "basis_refs": [evidence], "rationale": "Sequence five has a deny action.",
             }]}
             selectors = tools["submit_verification_update"]["parameters"]["$defs"][
@@ -292,6 +508,7 @@ async def test_reference_only_report_and_authoritative_update(tmp_path, monkeypa
     }, ensure_ascii=False, indent=2))
 
 
+@pytest.mark.usefixtures("named_reasoning_refs")
 @pytest.mark.parametrize("allowed", [True, False])
 async def test_supplemental_cli_requires_an_approved_exact_command(tmp_path, monkeypatch, allowed):
     general = verifier = 0
@@ -357,6 +574,7 @@ async def test_supplemental_cli_requires_an_approved_exact_command(tmp_path, mon
 
 
 @pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.usefixtures("named_reasoning_refs")
 async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, swap):
     general = verifier = 0
     by_device = {}
@@ -400,7 +618,7 @@ async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, s
                 for device, row in by_device.items()
             ]
             args = {"claims": claims, "assessments": [{
-                "ref": "local:comparison", "subject": "current_goal",
+                "ref": "local:comparison",
                 "judgment": "SUPPORTED", "basis_refs": ["local:CE", "local:ISP"],
                 "rationale": "The respective device captures both contain interface output.",
             }]}
@@ -457,6 +675,7 @@ async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, s
         }, indent=2))
 
 
+@pytest.mark.usefixtures("named_reasoning_refs")
 async def test_local_assessment_can_ground_a_separate_mechanism_update(tmp_path, monkeypatch):
     general = verifier = 0
     evidence = local_ref = None
@@ -477,7 +696,7 @@ async def test_local_assessment_can_ground_a_separate_mechanism_update(tmp_path,
                 assert local_ref in {row["ref"] for row in candidates}
                 basis = local_ref
             return tools_reply("submit_verification_update", {"assessments": [{
-                "ref": "local:a", "subject": "current_goal",
+                "ref": "local:a",
                 "judgment": "SUPPORTED", "basis_refs": [basis],
                 "rationale": "The current configuration contains the cited deny action.",
             }]}, ("report", {"assessment_refs": ["local:a"]}))
@@ -534,6 +753,7 @@ async def test_local_assessment_can_ground_a_separate_mechanism_update(tmp_path,
 
 
 @pytest.mark.parametrize("independent_review", [False, True])
+@pytest.mark.usefixtures("named_reasoning_refs")
 async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, independent_review):
     general = verifier = 0
     evidence = source = dispute_ref = None
@@ -707,6 +927,7 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
 
 
 @pytest.mark.parametrize("resource", ["MODEL_RAW_BYTES", "NETWORK_READ", "VERIFY_STEP"])
+@pytest.mark.usefixtures("named_reasoning_refs")
 async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_path, monkeypatch, resource):
     from anthill.contracts.enums import BudgetResource
 
@@ -737,7 +958,7 @@ async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_pat
             else:
                 assert {"check_claims", "retry_obligation"}.isdisjoint(payload["available_tools"])
             return tools_reply("submit_verification_update", {"assessments": [{
-                "ref": "local:a", "subject": "current_goal",
+                "ref": "local:a",
                 "judgment": "SUPPORTED", "basis_refs": [receipt],
                 "rationale": "The previously delivered configuration includes the deny rule.",
             }]}, ("report", {"assessment_refs": ["local:a"]}))
@@ -774,6 +995,7 @@ async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_pat
     assert budget.used.get(BudgetResource(resource), 0) == limit
 
 
+@pytest.mark.usefixtures("named_reasoning_refs")
 async def test_two_normalized_facts_need_no_duplicate_claims(tmp_path, monkeypatch):
     general = verifier = 0
     evidence_refs = ()
@@ -798,7 +1020,7 @@ async def test_two_normalized_facts_need_no_duplicate_claims(tmp_path, monkeypat
             assert len(facts) == 2 and all(row["fact"]["peers"] for row in facts)
             assert not payload.get("evidence_access_feedback", {}).get("windows")
             return tools_reply("submit_verification_update", {"assessments": [{
-                "ref": "local:a", "subject": "current_goal",
+                "ref": "local:a",
                 "judgment": "SUPPORTED", "basis_refs": evidence_refs,
                 "rationale": "Each authorized device summary shows a peer in Established state.",
             }]}, ("report", {"assessment_refs": ["local:a"]}))

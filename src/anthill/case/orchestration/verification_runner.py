@@ -1140,15 +1140,17 @@ class _VerificationAssignmentSession:
             access.projection_bytes(row) for row in feedbacks
         )
         remaining = access.remaining()
-        for target in (payload["progress"]["remaining_budget"], payload["remaining_case_resources"]):
-            for resource in (BudgetResource.MODEL_RAW_BYTES, BudgetResource.ARCHIVE_SCAN_BYTES):
-                if resource.value in target and resource.value in remaining:
-                    if target is payload["progress"]["remaining_budget"]:
-                        target[resource.value] = remaining[resource.value]
-                    else:
-                        target[resource.value] = self.remaining_case_resources().get(resource.value, 0)
-            if BudgetResource.MODEL_RAW_BYTES.value in target:
-                target[BudgetResource.MODEL_RAW_BYTES.value] -= raw_cost
+        assignment_budget = payload["progress"]["remaining_budget"]
+        case_budget = payload.get("remaining_case_resources", {})
+        for resource in (BudgetResource.MODEL_RAW_BYTES, BudgetResource.ARCHIVE_SCAN_BYTES):
+            if resource in remaining:
+                if resource in assignment_budget:
+                    assignment_budget[resource] = remaining[resource]
+                if resource in case_budget:
+                    case_budget[resource] = self.remaining_case_resources().get(resource, 0)
+        for budget in (assignment_budget, case_budget):
+            if BudgetResource.MODEL_RAW_BYTES.value in budget:
+                budget[BudgetResource.MODEL_RAW_BYTES.value] -= raw_cost
         return windows
 
     def dispatch_verifier_evidence(
@@ -1365,7 +1367,11 @@ class _VerificationAssignmentSession:
             if source is None:
                 raise ContractViolation(f"VERIFICATION_BASIS_OUTSIDE_ASSIGNMENT: {field}")
             if row.fact.get("kind") == "raw_cli":
-                raise ContractViolation(f"RAW_BASIS_REQUIRES_QUOTE: {field}")
+                raise ContractViolation(
+                    f'RAW_BASIS_REQUIRES_QUOTE: {field}: Use {{"source": observation_id, '
+                    '"quote": exact_stdout} from a delivered window, or cite a delivered '
+                    'substantive span ID.'
+                )
             domain = observed_absence_domain(row)
             return Grounding(
                 ref, evidence=(ref,), observations=(row.observation_id,),

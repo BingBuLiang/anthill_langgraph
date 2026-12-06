@@ -685,7 +685,7 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
             seen_instructions.append(instructions)
             seen_schemas.extend(tool["function"] for tool in tools)
             return native_call("submit_verification_update", {"assessments": [{
-                "ref": "local:a", "subject": "current_goal",
+                "ref": "local:a",
                 "judgment": "SUPPORTED", "basis_refs": ["span:ce-mtu"],
                 "rationale": "Grounded in the delivered span.",
             }]})
@@ -720,7 +720,7 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
         assignment.goal, VerificationProgress(rounds=1, findings=(), gaps=()),
     )
     assert action.kind == "SUBMIT_VERIFICATION_UPDATE"
-    assert action.assessments[0].subject == "current_goal"
+    assert action.assessments[0].subject is None
     prompt_text = seen_instructions[0]
     assert "goal.proposition" in prompt_text and "actual disputed" in prompt_text
     assert all(status in prompt_text for status in ("SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"))

@@ -43,14 +43,16 @@ _ACTIONS = {
     "load_skill": (LoadSkillAction, "Discover or load a relevant skill."),
     "submit_verification_update": (
         SubmitVerificationUpdate,
-        "Commit conditions, grounded claims, judgments and leads. Use local: aliases within the update.",
+        "Commit an assessment of the assigned goal with judgment, rationale and basis_refs. "
+        "Add other knowledge incrementally when useful.",
     ),
     "check_claims": (FormalChecks, "Run optional deterministic checks for authorized typed claims."),
     "discover_binding": (DiscoverBindingAction, "Resolve an authorized policy binding."),
     "retry_obligation": (RetryObligationAction, "Retry an eligible formal obligation."),
     "request_discovery": (RequestDiscoveryAction, "Request scoped discovery of missing structure."),
     "request_verification_read": (RequestVerificationRead, "Request approval for a specific read-only CLI command."),
-    "report": (ReportVerification, "Return a summary and references to committed assessments."),
+    "report": (ReportVerification, "Close the assignment. Omit assessment_refs to select the sole "
+                                  "applicable assessment of the assigned goal."),
 }
 _KINDS = {"report": "REPORT_VERIFICATION"}
 
@@ -101,17 +103,27 @@ def verification_native_tools(
         _action_tool(name, model, description)
         for name, (model, description) in _ACTIONS.items() if name in names
     ]
-    update = next(
+    schema = next(
         tool["function"]
         for tool in tools
         if tool["function"]["name"] == "submit_verification_update"
-    )
-    update["parameters"]["anyOf"] = [
+    )["parameters"]
+    schema["anyOf"] = [
         {"required": [name], "properties": {name: {"minItems": 1}}}
-        for name in update["parameters"]["properties"]
+        for name in schema["properties"]
     ]
+    judgment = schema["$defs"]["VerificationJudgment"]
     if symptom_count <= 1:
-        update["parameters"]["$defs"]["VerificationJudgment"]["properties"].pop("target_symptom_indices")
+        judgment["properties"].pop("target_symptom_indices")
+    schema["$defs"]["CurrentGoalJudgment"] = {
+        **judgment,
+        "properties": {field: judgment["properties"][field]
+                       for field in ("judgment", "rationale", "basis_refs")},
+    }
+    schema["properties"]["assessments"]["items"] = {"anyOf": [
+        {"$ref": "#/$defs/CurrentGoalJudgment"},
+        {"$ref": "#/$defs/VerificationJudgment"},
+    ]}
     if evidence and not closing:
         tools.append(base_native_tool("query_topology"))
     return tools

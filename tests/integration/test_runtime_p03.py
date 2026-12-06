@@ -88,7 +88,6 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
                 assert "deny 5" in payload["evidence_working_set"][0]["text"]
                 evaluation = {
                     "ref": "local:result",
-                    "subject": "current_goal",
                     "judgment": "PROVISIONAL",
                     "basis_refs": [{"source": material, "quote": "deny 5"}],
                     "rationale": "The import policy has a deny entry. Traffic contribution remains open.",

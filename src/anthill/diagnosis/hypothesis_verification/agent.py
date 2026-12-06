@@ -615,12 +615,14 @@ class HypothesisVerificationAgent:
                     model_progress = progress(seconds)
                 else:
                     local_refs = {}
-                    if rejected_evaluations >= 3:
-                        stop = "EVALUATE_REJECTIONS_NO_PROGRESS"
+                    if closing_reason == "EVALUATE_REJECTIONS_NO_PROGRESS":
+                        stop = closing_reason
                         break
                     if calls == 0:
                         stop = closing_reason or "BUDGET_EXCEEDED"
                         break
+                    if rejected_evaluations >= 3:
+                        closing_reason = "EVALUATE_REJECTIONS_NO_PROGRESS"
                     if end := termination():
                         if end != "INVESTIGATION_NO_PROGRESS" or calls is None:
                             stop = end
@@ -726,15 +728,16 @@ class HypothesisVerificationAgent:
                             outcome = "REJECTED"
                             action_codes.add(code)
                             result_payload["detail"] = str(exc)
+                            field, _, guidance = detail.strip().partition(": ")
                             if hasattr(exc, "field"):
                                 result_payload["field_path"] = exc.field
-                            elif detail:
-                                result_payload["field_path"] = detail.strip()
+                            elif field:
+                                result_payload["field_path"] = field
                             issue = VerificationReferenceIssue(
                                 field=str(result_payload.get("field_path") or "verification_update"),
                                 code=code,
                                 invalid_refs=(exc.ref,) if hasattr(exc, "ref") else (),
-                                reference_source=getattr(exc, "guidance", str(exc)),
+                                reference_source=getattr(exc, "guidance", guidance or str(exc)),
                             )
                             reference_issues.append(issue)
                             rejected_assessment_issues.append(issue)
@@ -746,7 +749,10 @@ class HypothesisVerificationAgent:
                             outcome = "REJECTED"
                             action_codes.add(str(exc))
                         else:
-                            rejected_evaluations = 0 if changed else rejected_evaluations + 1
+                            rejected_evaluations = 0
+                            latest_reference_issues = ()
+                            if not changed:
+                                tracker.action(action, action.kind, repeated=True)
                             result_payload.update(committed=changed, refs=local_refs)
                             outcome = "COMMITTED" if changed else "NO_CHANGE"
                             checkpoint(adjudicated=changed)
@@ -769,6 +775,9 @@ class HypothesisVerificationAgent:
                         current = self._host.assessment_projection(assignment)
                         applicable = set(current.applicable_assessment_refs) if current else set()
                         selected = tuple(local_refs.get(ref, ref) for ref in action.assessment_refs)
+                        if (current and "assessment_refs" not in action.model_fields_set
+                                and len(applicable) == 1):
+                            selected = current.basis_assessment_refs
                         if len(set(selected)) != len(selected) or not set(selected) <= applicable:
                             outcome = "REJECTED"
                             interaction_error = "REPORT_ASSESSMENT_NOT_CURRENT"

@@ -25,11 +25,10 @@ def verification_report(payload, window, judgment, rationale, gap=None):
         "conditions": [{"ref": "local:gap", "statement": gap, "role": "DISCRIMINATING"}]
         if gap else [],
         "assessments": [{
-            "ref": "local:checked", "subject": "current_goal",
             "judgment": judgment, "rationale": rationale,
             "basis_refs": [{"source": window["observation_id"], "quote": window["text"]}],
         }],
-    }, ("report", {"assessment_refs": ["local:checked"]}))
+    }, ("report", {}))
 
 
 async def test_comparison_device_can_supply_hva_evidence_but_cannot_be_attributed(

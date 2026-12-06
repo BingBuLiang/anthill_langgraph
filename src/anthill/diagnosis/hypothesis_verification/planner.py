@@ -324,7 +324,7 @@ class ModelVerificationPlanner:
                 self._before_model_call()
                 call.precharged = True
 
-            total = 1 + self._structured_retries
+            total = 1 if progress.closing_reason else 1 + self._structured_retries
             for attempt in range(1, total + 1):
                 resources = self._assignment_resources(progress)
                 if resources.get("LLM_CALL") == 1:
@@ -510,6 +510,9 @@ class ModelVerificationPlanner:
             ) from None
 
     def _payload(self, goal: VerificationGoal, progress: VerificationProgress) -> dict[str, object]:
+        cli_only = (
+            not self._formal_requested and self._assignment.observation_operations == {"READ_CLI"}
+        )
         context = self._context.model_dump(
             mode="json",
             exclude_defaults=True,
@@ -526,6 +529,15 @@ class ModelVerificationPlanner:
             scope.pop("revision", None)
         for hypothesis in context.get("epistemic_state", {}).get("hypotheses", ()):
             hypothesis.pop("assessment", None)
+            if (cli_only and hypothesis["ref"] == goal.mechanism_subject
+                    and hypothesis.get("mechanism") == goal.proposition):
+                hypothesis.pop("mechanism")
+        if cli_only:
+            if not self._assignment.normalized_config_devices:
+                constraints = context.get("task_constraints", {})
+                constraints.pop("allowed_config_sections", None)
+                constraints.pop("denied_config_sections", None)
+            context.get("evidence_access_options", {}).pop("remaining", None)
         if graph := context.get("reasoning_graph"):
             for node in graph.get("nodes", ()):
                 if node["kind"] == "hypothesis":
@@ -550,6 +562,8 @@ class ModelVerificationPlanner:
         })
         if goal.question != goal.proposition:
             goal_view["investigation_focus"] = goal.question
+        if cli_only and goal.route_input_evidence_ref is None:
+            goal_view.pop("route_input_evidence_ref", None)
         context.pop("diagnosis_goal", None)
         goal_material = context.get("evidence_access_options", {}).get("goal_material_access", {})
         visible_evidence = {row["evidence_id"] for row in context.get("evidence_summary", ())}
@@ -571,8 +585,8 @@ class ModelVerificationPlanner:
             "investigation_mode": "FORMAL" if self._formal_requested else "OPEN",
             "execution_phase": "CLOSING" if progress.closing_reason else "INVESTIGATION",
             "action_contract": (
-                "Submit grounded judgments with submit_verification_update. "
-                "Use report to select committed assessments."
+                "An overall assessment needs judgment, rationale and basis_refs. "
+                "Submit incremental updates as needed, then call report."
                 if not self._formal_requested
                 else (
                     "Formal completion requires discharged obligations. Use report for "
@@ -594,10 +608,23 @@ class ModelVerificationPlanner:
                     else self._remaining_seconds()
                 ),
             ),
-            "remaining_case_resources": self._remaining_case_resources(),
-            "candidate_interpretations": self._candidate_interpretations(),
         }
+        candidates = self._candidate_interpretations()
+        if candidates or not cli_only:
+            payload["candidate_interpretations"] = candidates
+        if not cli_only:
+            payload["remaining_case_resources"] = self._remaining_case_resources()
         progress_view = to_jsonable_python(payload["progress"])
+        if cli_only:
+            for field in ("obligations", "requirements", "formal_answered", "goal_analysis"):
+                if not progress_view.get(field):
+                    progress_view.pop(field, None)
+            aggregate = progress_view.get("agent_assessment") or {}
+            if aggregate.get("statement") == goal.proposition:
+                aggregate.pop("statement")
+            for field in ("case_id", "goal_id", "assignment_ref", "diagnosis_revision",
+                          "scope_revision", "authority"):
+                aggregate.pop(field, None)
         progress_view["admitted_assessments"] = _compact_assessment_records(
             [
                 row.model_dump(mode="json", exclude_defaults=True)
@@ -614,8 +641,8 @@ class ModelVerificationPlanner:
         if progress.closing_reason:
             payload["closing_reason"] = progress.closing_reason
             payload["action_contract"] = (
-                "Submit grounded knowledge from delivered material, then report. "
-                "You may use both tools in one response and cite local Assessment aliases."
+                "Use delivered evidence to submit or correct an assessment and explicitly report. "
+                "Use both tools in one response. Report can select the sole overall assessment."
             )
         if payload_claims:
             payload["progress_finding_claims"] = payload_claims

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from json import dumps
+from typing import NoReturn
 
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence_access import EvidenceQuote
@@ -15,7 +16,9 @@ from anthill.contracts.goals import (
     SubmitVerificationUpdate,
     VerificationArgument,
     VerificationAssignment,
+    VerificationClaim,
     VerificationCognitionRecord,
+    VerificationCondition,
     VerificationJudgment,
 )
 
@@ -84,24 +87,30 @@ def stage_verification_update(
     records = list(cognition)
     assessments = list(history)
     aliases: dict[str, str] = {}
-    local: dict[str, tuple[str, object]] = {}
+    pending: dict[
+        str, tuple[str, VerificationCondition | VerificationClaim | VerificationJudgment]
+    ] = {}
+    staged_direct = False
 
-    def reject(code: str, path: str) -> None:
-        raise ContractViolation(f"{code}: {path}")
+    def reject(code: str, path: str, guidance: str = "") -> NoReturn:
+        detail = f"{path}: {guidance}" if guidance else path
+        raise ContractViolation(f"{code}: {detail}")
 
     for field in ("conditions", "claims", "assessments", "leads"):
         for index, item in enumerate(getattr(action, field)):
             path = f"{field}[{index}]"
-            if item.ref in local:
+            key = item.ref or path
+            if key in pending:
                 reject("DUPLICATE_VERIFICATION_REF", path + ".ref")
-            local[item.ref] = path, item
+            pending[key] = path, item
 
     visiting: set[str] = set()
 
     def resolve(ref: str, path: str) -> str:
         if ref.startswith("local:"):
-            if ref not in local:
-                reject("UNKNOWN_LOCAL_VERIFICATION_REF", path)
+            if ref not in pending:
+                reject("UNKNOWN_LOCAL_VERIFICATION_REF", path,
+                       "Use a local: alias declared in this update or a current committed ID.")
             return stage(ref)
         return ref
 
@@ -150,20 +159,29 @@ def stage_verification_update(
     ) -> tuple[tuple[str, ...], Grounding]:
         rows = tuple(
             ground(ref, f"{path}[{i}]") if isinstance(ref, EvidenceQuote)
-            else grounds(resolve(ref, path), path) for i, ref in enumerate(refs)
+            else grounds(resolve(ref, f"{path}[{i}]"), f"{path}[{i}]") for i, ref in enumerate(refs)
         )
         if len({row.ref for row in rows}) != len(rows):
             reject("DUPLICATE_VERIFICATION_BASIS", path)
         return tuple(row.ref for row in rows), _merge("", rows)
 
     def stage_assessment(item: VerificationJudgment, path: str) -> str:
-        direct = item.subject == "current_goal"
-        subject = goal.subject_ref if direct else resolve(item.subject, path + ".subject")
+        nonlocal staged_direct
+        direct = item.subject is None
+        if direct and staged_direct:
+            reject("DUPLICATE_CURRENT_GOAL_ASSESSMENT", path,
+                   "Submit one judgment of the assigned goal per update.")
+        staged_direct |= direct
+        subject = (
+            goal.subject_ref if item.subject is None else resolve(item.subject, path + ".subject")
+        )
         subject_record = current_cognition.get(subject)
         external_subject = claim_subject(subject)
         if not (direct or
                 subject_record and subject_record.kind in {"condition", "claim"} or external_subject):
-            reject("INVALID_VERIFICATION_SUBJECT", path + ".subject")
+            reject("INVALID_VERIFICATION_SUBJECT", path + ".subject",
+                   "Omit subject for the assigned goal. For a local judgment use a current "
+                   "Condition or Claim alias or ID, or a delivered candidate interpretation ID.")
         basis, field = material(item.basis_refs, path + ".basis_refs")
         if item.judgment != "UNDETERMINED" and not field.observations:
             reject("ASSESSMENT_REQUIRES_FIELD_EVIDENCE", path + ".basis_refs")
@@ -251,7 +269,7 @@ def stage_verification_update(
             not prior or prior.withdrawn or item.supersedes != prior.assessment_id
         ):
             reject("INVALID_ASSESSMENT_REVISION", path + ".supersedes")
-        if prior and not prior.withdrawn and item.supersedes is None:
+        if not direct and prior and not prior.withdrawn and item.supersedes is None:
             reject("ASSESSMENT_REVISION_REQUIRED", path + ".supersedes")
         previous = prior.assessment_id if prior else None
         identity = _identity("assess", owner, argument.model_dump(mode="json"),
@@ -273,7 +291,7 @@ def stage_verification_update(
     def stage(ref: str) -> str:
         if ref in aliases:
             return aliases[ref]
-        path, item = local[ref]
+        path, item = pending[ref]
         if ref in visiting:
             reject("CYCLIC_VERIFICATION_UPDATE", path)
         visiting.add(ref)
@@ -287,7 +305,9 @@ def stage_verification_update(
                 reject("DUPLICATE_VERIFICATION_OBJECT", path + ".target_objects")
             allowed_objects = set(goal.object_refs) | assignment.granted_scope.devices
             if not set(objects) <= allowed_objects | set(field.objects):
-                reject("VERIFICATION_OBJECT_OUTSIDE_ASSIGNMENT", path + ".target_objects")
+                reject("VERIFICATION_OBJECT_OUTSIDE_ASSIGNMENT", path + ".target_objects",
+                       "Use an exact assigned device or object ID, or an object ID grounded by the "
+                       "basis. Omit target_objects when no narrower object needs to be named.")
             if kind == "claim" and (not field.observations or not set(objects) <= set(field.objects)):
                 reject("CLAIM_OBJECT_NOT_GROUNDED", path + ".basis_refs")
             critique = getattr(item, "goal_critique", None)
@@ -318,10 +338,11 @@ def stage_verification_update(
                 records.append(row)
                 current_cognition[identity] = row
         visiting.remove(ref)
-        aliases[ref] = identity
+        if ref.startswith("local:"):
+            aliases[ref] = identity
         return identity
 
-    for ref in local:
+    for ref in pending:
         stage(ref)
 
     for index, ref in enumerate(action.retract_refs):
