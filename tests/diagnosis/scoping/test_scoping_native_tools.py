@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.contracts.enums import ObjectType
+from anthill.contracts.relations import RELATION_SPECS
 from anthill.diagnosis.agents.native_tools import compact_schema
 from anthill.diagnosis.scoping.native_tools import (
     ScopingToolAvailability,
@@ -90,16 +91,24 @@ def test_discovery_wire_names_source_types_and_catalog_keys():
     tool = next(item["function"] for item in scoping_native_tools(ScopingToolAvailability({}))
                 if item["function"]["name"] == "submit_discovery_update")
     definitions = tool["parameters"]["$defs"]
-    text, quote = definitions["BasisRefs"]["items"]["anyOf"]
+    text = definitions["BasisRefs"]["items"]
     assert re.match(text["pattern"], "ev:obs:current:normalized")
     assert re.match(text["pattern"], "span:current")
-    assert not re.match(text["pattern"], "obs:current")
+    assert re.match(text["pattern"], "obs:current")
     assert re.match(text["not"]["pattern"], "ev:obs:current:raw-cli")
-    assert quote == {"$ref": "#/$defs/EvidenceQuote"}
-    identity = definitions["ObjectRef"]["properties"]["identity"]["description"]
+    assert "EvidenceQuote" not in definitions
+    identity = definitions["DiscoveryObject"]["properties"]["identity"]["description"]
     catalog = ObjectSchemaRegistry()
     for kind in (ObjectType.DEVICE, ObjectType.INTERFACE, ObjectType.VLAN, ObjectType.VRRP_INSTANCE):
         assert f"{kind.value}: {', '.join(catalog.identity_schema(kind)['required'])}" in identity
+    relation = definitions["DiscoveryRelation"]["properties"]["relation_type"]["description"]
+    assert "VRRP_INSTANCE_ON_INTERFACE: VRRP_INSTANCE -> INTERFACE" in relation
+    assert "PHYSICAL_LINK: INTERFACE <-> INTERFACE" in relation
+    assert set(definitions["NetworkRelationType"]["enum"]) == {kind.value for kind in RELATION_SPECS}
+    lead = definitions["DiscoveryLead"]
+    assert lead["required"] == ["statement"]
+    assert "object_refs and basis_refs" in lead["description"]
+    assert "statement with discovery_refs" in lead["description"]
 
 
 def test_topology_follows_view_and_budget_availability():

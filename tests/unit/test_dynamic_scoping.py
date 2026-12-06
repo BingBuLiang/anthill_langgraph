@@ -1,12 +1,39 @@
 """Dynamic Scoping exposes bounded proposals and keeps inferences advisory."""
 
+from types import SimpleNamespace
+
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.orchestration.dynamic_scoping import derive_path_goal, scoping_goal_key
-from anthill.contracts.enums import NextAction
+from anthill.case.budget import BudgetLedger
+from anthill.case.orchestration import scoping_runner
+from anthill.case.orchestration.dynamic_scoping import (
+    InitialScopingLimits,
+    derive_path_goal,
+    scoping_goal_key,
+)
+from anthill.contracts.enums import BudgetResource, NextAction
 from anthill.contracts.scoping import ScopingGoal, ScopingReturnResult
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+
+
+def test_scoping_availability_accounts_for_case_usage_and_parent_protection_once(monkeypatch):
+    scan = BudgetResource.ARCHIVE_SCAN_BYTES
+    raw = BudgetResource.MODEL_RAW_BYTES
+    limits = {scan: 196608, raw: 196608}
+    budget = BudgetLedger(limits, used={scan: 97369, raw: 700})
+    monkeypatch.setattr(scoping_runner, "ACCESS_LIMITS", limits)
+    scoping = SimpleNamespace(
+        runner=SimpleNamespace(session=SimpleNamespace(budget=budget)),
+        limits=InitialScopingLimits(max_raw_bytes=1000),
+        initial_budget={raw: 200},
+    )
+    available = scoping_runner._ScopingPass.scoping_availability
+    assert budget.available(scan) == 99239
+    assert available(scoping, scan) == 50087
+    assert available(scoping, raw) == 500
+    budget.reserve("outstanding", {scan: 5000})
+    assert available(scoping, scan) == 45087
 
 
 def goal() -> dict:

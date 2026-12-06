@@ -564,17 +564,35 @@ def recover_epistemic_projection(
     }
     current_discoveries = set()
     if cited_discoveries and epochs is not None and epochs_known:
+        def discovery_window_current(ref: str, digest: str) -> bool:
+            if not allow_raw or tx.invalidations(case_id, f"ev:{ref}:raw-cli"):
+                return False
+            blob = next((item for item in observations[ref].raw_output_refs
+                         if item.stream == "stdout" and item.digest == digest), None)
+            if blob is None:
+                return False
+            try:
+                archive.assert_archived(blob.digest, blob.captured_bytes)
+            except RawOutputError:
+                return False
+            return True
+
+        def discovery_span_current(ref: str) -> bool:
+            span = all_spans.get(ref)
+            return (
+                span is not None and span.observation_id in observations
+                and discovery_window_current(span.observation_id, span.blob_digest)
+                and question_basis_current(ref)
+            )
+
         current_discoveries = {
             row.ref for row in visible_discoveries(
                 tx.network_view(case_id).discoveries, tuple(observations.values()),
                 config_epoch=epochs.config_epoch, state_epoch=epochs.state_epoch,
                 active_evidence=active, devices=scope.observation_targets,
                 permits=lambda row: observation_issue(row.observation_id, freshness_seconds) is None,
-                permits_span=question_basis_current,
-                permits_window=lambda ref, digest: allow_raw and any(
-                    blob.stream == "stdout" and blob.digest == digest
-                    for blob in observations[ref].raw_output_refs
-                ),
+                permits_span=discovery_span_current,
+                permits_window=discovery_window_current,
             )
             if row.ref in cited_discoveries
         }

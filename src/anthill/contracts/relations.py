@@ -262,6 +262,12 @@ class RelationSpec:
     target_types: frozenset[ObjectType]
     caveat: str
 
+    def endpoint_signature(self) -> str:
+        source = "/".join(sorted(kind.value for kind in self.source_types))
+        target = "/".join(sorted(kind.value for kind in self.target_types))
+        arrow = "->" if self.directed else "<->"
+        return f"{source} {arrow} {target}"
+
 
 RELATION_SPECS: dict[NetworkRelationType, RelationSpec] = {
     NetworkRelationType.REPORTED_CONNECTIVITY: RelationSpec(

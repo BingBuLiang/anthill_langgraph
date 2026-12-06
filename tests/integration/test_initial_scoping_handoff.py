@@ -374,22 +374,22 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
 
     def finish(payload):
         [window] = payload["evidence_working_set"]
-        span = {"source": window["observation_id"], "quote": window["text"]}
+        source = window["observation_id"]
         return {
             "submit_discovery_update": {
                 "objects": [{
                     "ref": "interface",
-                    "identity": {"object_type": "INTERFACE", "identity": {"device": "CE", "name": "eth0"}},
-                    "basis_refs": [span],
+                    "object_type": "INTERFACE", "identity": {"device": "CE", "name": "eth0"},
+                    "basis_refs": [source],
                 }],
                 "candidates": [{
                     "statement": "CE's OSPF peer may depend on the local eth0 segment.",
-                    "object_refs": ["interface"], "basis_refs": [span],
+                    "object_refs": ["interface"], "basis_refs": [source],
                     "uncertainty": "Confirm the peer's identity independently.",
                 }],
                 "leads": [{
                     "statement": "Check the peer-side OSPF state.",
-                    "object_refs": ["interface"], "basis_refs": [span],
+                    "object_refs": ["interface"], "basis_refs": [source],
                 }],
             },
             "return_result": {
@@ -452,9 +452,8 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
         [stored_candidate] = [row for row in tx.network_view(result.case_id).discoveries
                               if row.kind == "CANDIDATE"]
         [source] = stored_candidate.sources
-        assert (
-            source.ref.startswith("span:") and source.observation_refs == returned.observation_refs
-        )
+        assert (source.ref,) == source.observation_refs == returned.observation_refs
+        assert source.ref.startswith("obs:")
     deliveries = event_rows(result, "evidence_window_delivered")
     child_deliveries = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
     general_deliveries = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
@@ -468,8 +467,9 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     assert Counter(call[-1] for call in fake_docker.calls() if "exec" in call) == {CLI: 1}
     with store.transaction(write=False) as tx:
         assert tx.evidence(result.case_id) and not tx.findings(result.case_id)
-        [span] = tx.spans(result.case_id)
-        assert (span.span_id, span.receipt_id) == (source.ref, child_delivery["receipt_id"])
+        assert not tx.spans(result.case_id)
+        assert source.delivered_ranges == ((child_delivery["start_byte"], child_delivery["end_byte"]),)
+        assert source.blob_digest == child_delivery["blob_digest"]
         (observation,) = tx.observations(result.case_id)
         assert window["observation_id"] == observation.observation_id
         assert observation.normalization_error == "RAW_CLI_UNPARSED"
@@ -1018,7 +1018,7 @@ async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_sou
     def submit_invalid(payload):
         assert payload["remaining_network_reads"] == 0
         return {"submit_discovery_update": {"objects": [{
-            "identity": identity, "basis_refs": ["ev:invalid"],
+            **identity, "basis_refs": ["ev:invalid"],
         }]}}
 
     def submit_corrected(payload):
@@ -1026,7 +1026,7 @@ async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_sou
         [evidence] = payload["context_pack"]["evidence_summary"]
         return {
             "submit_discovery_update": {"objects": [{
-                "identity": identity, "basis_refs": [evidence["evidence_id"]],
+                **identity, "basis_refs": [evidence["evidence_id"]],
             }]},
             "return_result": {"summary": "CE investigation handoff.", "sufficiency": "SUFFICIENT"},
         }

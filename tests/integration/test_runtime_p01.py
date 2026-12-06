@@ -742,9 +742,9 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                 return tools_reply("submit_discovery_update", {
                     "objects": [{
                         "ref": "peer", "basis_refs": [peer_list["evidence_id"]],
-                        "identity": {"object_type": "BGP_PEER", "identity": {
+                        "object_type": "BGP_PEER", "identity": {
                             "device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.6",
-                        }},
+                        },
                     }],
                     "candidates": [{
                         "statement": "The observed peer may be an upstream dependency.",
@@ -982,19 +982,19 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
                     "operation": "read", "observation_ids": [window["observation_id"]],
                     "stream": "stdout", "byte_range": [window["start_byte"], window["end_byte"]],
                 }})
-            span = {"source": window["observation_id"], "quote": window["text"]}
+            source = window["observation_id"]
             return tools_reply("submit_discovery_update", {
                 "objects": [{
                     "ref": "peer",
-                    "identity": {"object_type": "BGP_PEER", "identity": {
+                    "object_type": "BGP_PEER", "identity": {
                         "device": "CE", "peer": "192.0.2.6", "vrf": "default", "afi_safi": "ipv4",
-                    }},
-                    "basis_refs": [span],
+                    },
+                    "basis_refs": [source],
                 }],
                 "candidates": [{
                     "statement": "A neighbor declaration is present in the BGP configuration.",
                     "uncertainty": "Check the operational binding separately.",
-                    "object_refs": ["peer"], "basis_refs": [span],
+                    "object_refs": ["peer"], "basis_refs": [source],
                 }],
             }, ("return_result", {"unresolved": ["Operational binding verification remains open."]}))
         general += 1
@@ -1014,7 +1014,8 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
         assert candidate["provenance"] == "AGENT_PROPOSED"
         assert candidate["current"] and candidate["authority"] == "EXPLORATORY"
         assert candidate["ref"].startswith("discovery:")
-        assert candidate["sources"][0]["ref"].startswith("span:")
+        assert candidate["sources"][0]["ref"].startswith("obs:")
+        assert candidate["sources"][0]["delivered_ranges"]
         return tools_reply("abstain", {"reason": "The recorded candidate is a structural lead."})
 
     result, store = await run_case(tmp_path, monkeypatch, provider)

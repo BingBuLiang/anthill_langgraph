@@ -152,7 +152,7 @@ class DiagnosisContextProjector:
             state_epoch=session.epochs.state_epoch,
             active_evidence=session.active_evidence_ids(),
             permits=permitted or session.permits_relation_source,
-            permits_span=span_access.has_span if span_access else lambda _: False,
+            permits_span=span_access.permits_discovery_span if span_access else lambda _: False,
             permits_window=span_access.permits_discovery_window if span_access else lambda *_: False,
             devices=allowed_devices,
         )

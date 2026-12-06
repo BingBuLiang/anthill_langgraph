@@ -508,14 +508,39 @@ class EvidenceAccess:
         }
 
     def permits_discovery_window(self, observation_id: str, digest: str) -> bool:
-        if not self.allow_text:
-            return False
         try:
-            row, raw = self._raw_ref(observation_id, "stdout")
-            self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
+            _, raw = self._discovery_capture(observation_id)
             return raw.digest == digest
         except _ACCESS_ERRORS:
             return False
+
+    def permits_discovery_span(self, span_id: str) -> bool:
+        span = self.visible_span(span_id)
+        return span is not None and span.stream == "stdout" and self.permits_discovery_window(
+            span.observation_id, span.blob_digest,
+        )
+
+    def _discovery_capture(self, observation_id: str) -> tuple[ObservationRecord, RawOutputRef]:
+        if not self.allow_text:
+            raise PermissionDenied("RAW_CAPTURE_OUTSIDE_ASSIGNMENT")
+        row, raw = self._raw_ref(observation_id, "stdout")
+        with self.store.transaction(write=False) as tx:
+            if tx.invalidations(row.case_id, f"ev:{observation_id}:raw-cli"):
+                raise ContractViolation("EVIDENCE_ARCHIVE_STALE")
+        self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
+        return row, raw
+
+    def discovery_delivery(
+        self, observation_id: str,
+    ) -> tuple[RawOutputRef, tuple[tuple[int, int], ...]]:
+        """Bind confirmed stdout coverage using delivery metadata only."""
+        row, raw = self._discovery_capture(observation_id)
+        coverage, _ = self._receipt_coverage(row, raw, (0, raw.captured_bytes))
+        ranges = self.merge_ranges([
+            (start, end) for start, end, identity in coverage
+            if identity in self._substantive_receipts
+        ])
+        return raw, tuple((start, end) for start, end in ranges)
 
     def quote_span(self, anchor: EvidenceQuote, field: str) -> EvidenceSpan:
         """Locate a unique byte-exact excerpt in this receiver's confirmed intervals."""

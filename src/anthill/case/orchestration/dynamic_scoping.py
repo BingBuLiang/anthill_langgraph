@@ -718,11 +718,12 @@ async def investigate_structure(
                     receipt = submit(turn, retrieved)
                 except ReferenceIssue as exc:
                     feedback = {"stage": "HOST_ADMISSION", **exc.feedback()}
-                    if exc.code == "DISCOVERY_SOURCE_QUOTE_REQUIRED":
-                        feedback["example"] = {"source": exc.ref, "quote": "<exact text already delivered>"}
                     update_issue = feedback
                 except (ContractViolation, PermissionDenied, BudgetExceeded, ValidationError, SQLiteError) as exc:
-                    reason = str(exc) if isinstance(exc, ContractViolation) else "DISCOVERY_COMMIT_REJECTED"
+                    reason = (
+                        str(exc) if isinstance(exc, (ContractViolation, BudgetExceeded))
+                        else "DISCOVERY_COMMIT_REJECTED"
+                    )
                     code, _, path = reason.partition(" at ")
                     if not path:
                         code, _, path = reason.partition(": ")
@@ -730,6 +731,11 @@ async def investigate_structure(
                     feedback = _scoping_issue(
                         code, reason=reason, **({"field_path": path} if path else {})
                     )
+                    if isinstance(exc, BudgetExceeded):
+                        feedback.setdefault("field_path", "$")
+                        resource = _EVIDENCE_BUDGET_ERRORS.get(code)
+                        if resource is not None and access is not None:
+                            feedback.update(resource=resource.value, available=access.available(resource))
                     if code == "DISCOVERY_NEED_REQUIRES_USER_INTENT":
                         feedback["next_step"] = "Use the case task constraints for authorization. Keep unresolved user intent open."
                     update_issue = feedback
@@ -784,7 +790,10 @@ async def investigate_structure(
                     feedback = _scoping_issue(feedback)
             else:
                 proposal_type = CliReadProposal if action == "READ_CLI" else DiagnosisReadProposal
-                proposal = proposal_type.model_validate(turn.model_dump(exclude={"kind"}))
+                arguments = turn.model_dump(exclude={"kind"})
+                if arguments["purpose"] is None:
+                    arguments["purpose"] = "Inspect the local network environment."
+                proposal = proposal_type.model_validate(arguments)
                 if proposal.device.upper() not in devices:
                     feedback = _scoping_issue("SCOPING_READ_OUTSIDE_BOUNDARY")
                 else:

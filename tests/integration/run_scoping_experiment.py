@@ -56,12 +56,12 @@ def offline_response(request):
             tool = "read_cli"
             args = {"device": "CORE_SW_01", "command": "display ip interface brief",
                     "purpose": "Check the reported VLAN interface in the local capture."}
-        elif "read_cli" in previous_tools:
+        elif "submit_discovery_update" not in previous_tools:
             window = next(row for row in payload["evidence_working_set"] if "Vlanif120" in row["text"])
             tool = "submit_discovery_update"
-            args = {"objects": [{"identity": {"object_type": "INTERFACE", "identity": {
+            args = {"objects": [{"object_type": "INTERFACE", "identity": {
                 "device": "CORE_SW_01", "name": "Vlanif120",
-            }}, "basis_refs": [{"source": window["observation_id"], "quote": "Vlanif120"}]}]}
+            }, "basis_refs": [window["observation_id"]]}]}
         else:
             tool, args = "return_result", {"sufficiency": "PARTIAL"}
         finish = "tool_calls"

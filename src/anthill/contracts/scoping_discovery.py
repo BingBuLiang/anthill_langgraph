@@ -7,14 +7,11 @@ from pydantic import Field, JsonValue, model_validator
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType
-from anthill.contracts.evidence_access import EvidenceQuote
 from anthill.contracts.goals import ProposalText
 from anthill.contracts.relations import NetworkRelationType
 from anthill.contracts.scopes import ContextNeedProposal
 
-type BasisRefs = Annotated[
-    tuple[ProposalText | EvidenceQuote, ...], Field(min_length=1, max_length=8)
-]
+type BasisRefs = Annotated[tuple[ProposalText, ...], Field(min_length=1, max_length=8)]
 type ObjectRefs = Annotated[tuple[ProposalText, ...], Field(min_length=1, max_length=8)]
 type Modality = Literal["CONFIGURED", "OPERATIONAL", "STRUCTURAL"]
 type Derivation = Literal["EXTRACTED", "INFERRED"]
@@ -41,13 +38,14 @@ class DiscoveryBasis(StrictModel):
 
 
 class DiscoveryAttribute(DiscoveryBasis):
+    basis_refs: BasisRefs | None = None
     derivation: Derivation = "EXTRACTED"
     name: ProposalText
     value: JsonValue
     modality: Modality
 
 
-class DiscoveryObject(StrictModel):
+class DiscoveryObject(ObjectRef):
     ref: ProposalText | None = Field(
         default=None,
         description=(
@@ -55,7 +53,6 @@ class DiscoveryObject(StrictModel):
             "and use letters, digits, underscores or hyphens."
         ),
     )
-    identity: ObjectRef
     basis_refs: BasisRefs
     attributes: tuple[DiscoveryAttribute, ...] = Field(default=(), max_length=12)
 
@@ -76,9 +73,10 @@ class DiscoveryCandidate(DiscoveryBasis):
 
 
 class DiscoveryLead(DiscoveryBasis):
+    basis_refs: BasisRefs | None = None
     ref: ProposalText | None = None
     statement: ProposalText = Field(max_length=600)
-    object_refs: ObjectRefs
+    object_refs: ObjectRefs | None = None
     discovery_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
 
@@ -112,6 +110,8 @@ class DiscoverySource(StrictModel):
     digest: str | None = None
     blob_digest: str | None = None
     byte_range: tuple[int, int] | None = None
+    stream: Literal["stdout"] | None = None
+    delivered_ranges: tuple[tuple[int, int], ...] = ()
 
 
 class DiscoveryRecord(StrictModel):

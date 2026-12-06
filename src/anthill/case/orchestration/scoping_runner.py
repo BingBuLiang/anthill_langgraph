@@ -599,16 +599,12 @@ class _ScopingPass:
     def submit_discovery(
         self, update: ScopingDiscoveryUpdate, delivered: Collection[str],
     ) -> dict[str, JsonValue]:
-        try:
-            return commit_discovery_update(
-                self.runner.session, update, access=self.child_access,
-                delivered_evidence=delivered, visible=self.relation_projection().discoveries,
-                devices=self.boundary_devices, permits=self.permits_observation,
-                delegation_id=self.delegation_id,
-            )
-        finally:
-            if self.child_access is not None:
-                self.child_access.discard_assessment_windows()
+        return commit_discovery_update(
+            self.runner.session, update, access=self.child_access,
+            delivered_evidence=delivered, visible=self.relation_projection().discoveries,
+            devices=self.boundary_devices, permits=self.permits_observation,
+            delegation_id=self.delegation_id,
+        )
 
     def material_refs(self) -> frozenset[str]:
         session = self.runner.session
@@ -672,14 +668,15 @@ class _ScopingPass:
     def scoping_availability(self, resource: BudgetResource) -> int:
         session = self.runner.session
         assert self.limits is not None
-        available = session.budget.available(resource)
-        reserve = min(ACCESS_LIMITS.get(resource, 0) // 4, available)
-        used = session.budget.used.get(resource, 0) - self.initial_budget.get(resource, 0)
+        available = session.budget.available(resource) - ACCESS_LIMITS.get(resource, 0) // 4
         local = {
             BudgetResource.EVIDENCE_ACCESS: self.limits.max_accesses,
             BudgetResource.MODEL_RAW_BYTES: self.limits.max_raw_bytes,
-        }.get(resource, available)
-        return max(0, min(available - reserve, local - used))
+        }.get(resource)
+        if local is not None:
+            used = session.budget.used.get(resource, 0) - self.initial_budget.get(resource, 0)
+            available = min(available, local - used)
+        return max(0, available)
 
     def audit(self, kind: str, details: dict[str, JsonValue]) -> None:
         session = self.runner.session

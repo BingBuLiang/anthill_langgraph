@@ -485,6 +485,8 @@ def test_span_access_is_case_local(archive) -> None:
     )
     assert cross_read["status"] == "REJECTED"
     assert cross_read["code"] == "RAW_OUTPUT_OBSERVATION_NOT_COMMITTED"
+    with pytest.raises(ContractViolation, match="RAW_OUTPUT_OBSERVATION_NOT_COMMITTED"):
+        cross.discovery_delivery(observation.observation_id)
     # 原 Case 内仍可访问（证明拒绝来自 Case 隔离本身）。
     assert perform(session, operation="inspect", ref=span["span_id"])["status"] == "OK"
 

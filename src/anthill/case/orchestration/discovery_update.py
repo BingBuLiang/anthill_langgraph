@@ -3,7 +3,6 @@
 import re
 from collections.abc import Callable, Collection
 from hashlib import sha256
-from ipaddress import ip_address
 from json import dumps
 from typing import TYPE_CHECKING
 
@@ -11,11 +10,11 @@ from pydantic import JsonValue, ValidationError
 
 from anthill.case.context import add_context_needs
 from anthill.case.evidence_access import EvidenceAccess
+from anthill.case.need_evaluation import NeedEvaluationContext, evaluate_context_need
 from anthill.case.references import ReferenceIssue
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
-from anthill.contracts.evidence_access import EvidenceQuote
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scopes import ContextNeedKind, ContextNeedProposal
@@ -59,37 +58,6 @@ def _identity(proposed: ObjectRef) -> ObjectRef:
     return ObjectRef(object_type=proposed.object_type, identity=identity)
 
 
-def _vrp_vrrp_families(command: str, text: str, interface: str, vrid: int) -> set[str]:
-    """Extract literal virtual addresses scoped to one interface and VRID."""
-    command_parts = command.casefold().split()
-    interface = interface.casefold()
-    addresses = []
-    matched = False
-    if command_parts == ["display", "vrrp", "verbose"]:
-        for line in text.splitlines():
-            if header := re.fullmatch(r"\s*(\S+)\s+\|\s+Virtual Router\s+(\d+)\s*", line, re.I):
-                matched = header[1].casefold() == interface and int(header[2]) == vrid
-            elif matched and (vip := re.fullmatch(r"\s*Virtual IP\s*:\s*(\S+)\s*", line, re.I)):
-                addresses.append(vip[1])
-    elif command_parts == ["display", "current-configuration", "interface", interface]:
-        for line in text.splitlines():
-            if header := re.fullmatch(r"interface\s+(\S+)\s*", line, re.I):
-                matched = header[1].casefold() == interface
-            elif line.strip() == "#":
-                matched = False
-            elif matched and (vip := re.fullmatch(
-                r"[ \t]+vrrp6?\s+vrid\s+(\d+)\s+virtual-ip\s+(\S+)\s*", line, re.I,
-            )) and int(vip[1]) == vrid:
-                addresses.append(vip[2])
-    families = set()
-    for address in addresses:
-        try:
-            families.add(f"ipv{ip_address(address).version}")
-        except ValueError:
-            continue
-    return families
-
-
 def commit_discovery_update(
     session: "DiagnosisSession",
     update: DiscoveryUpdate,
@@ -117,7 +85,7 @@ def commit_discovery_update(
     revised = {row.revises for row in view.discoveries if row.revises is not None}
     root_index = {row.observation_id: row for row in session.committed_observations}
     active = {row.evidence_id: row for row in session.ledger.active_for_case(view.case_id)}
-    sources: dict[str | EvidenceQuote, DiscoverySource] = {}
+    sources: dict[str, DiscoverySource] = {}
     new_needs: list[str] = []
 
     def check_alias(alias: str | None, field: str) -> None:
@@ -148,110 +116,88 @@ def commit_discovery_update(
             and root.payload.get("state_epoch") == session.epochs.state_epoch
         )
 
-    def source(ref: str | EvidenceQuote, field: str) -> DiscoverySource:
+    def source(ref: str, field: str) -> DiscoverySource:
         if ref in sources:
             return sources[ref]
-        record = active.get(ref) if isinstance(ref, str) else None
-        if record is not None and ref in delivered_evidence and record.fact.get("kind") != "raw_cli":
-            roots = tuple(sorted(source_observation_ids((record,))))
-            result = DiscoverySource(ref=ref, observation_refs=roots)
-        elif isinstance(ref, str) and access is not None and ref.startswith("span:"):
-            try:
+        record = active.get(ref) if ref.startswith("ev:") else None
+        try:
+            if record is not None and ref in delivered_evidence and record.fact.get("kind") != "raw_cli":
+                roots = tuple(sorted(source_observation_ids((record,))))
+                result = DiscoverySource(ref=ref, observation_refs=roots)
+                if isinstance(digest := record.fact.get("archive_digest"), str):
+                    if (
+                        access is None or not access.projection_is_current(record)
+                        or not access.permits_discovery_window(record.observation_id, digest)
+                    ):
+                        raise ContractViolation("DISCOVERY_CAPTURE_UNAVAILABLE")
+                    result = DiscoverySource(
+                        ref=ref, observation_refs=roots, blob_digest=digest, stream="stdout",
+                    )
+            elif access is not None and ref.startswith("span:"):
                 span, root = access.resolve_span(ref, field, delivered=True)
-            except (ContractViolation, PermissionDenied, UnsupportedCapability):
-                raise ContractViolation(f"DISCOVERY_SOURCE_UNAVAILABLE at {field}") from None
-            result = DiscoverySource(
-                ref=ref, observation_refs=(root.observation_id,), digest=span.slice_digest,
-            )
-        elif isinstance(ref, EvidenceQuote) and access is not None:
-            span = access.quote_span(ref, field)
-            result = DiscoverySource(
-                ref=span.span_id, observation_refs=(span.observation_id,), digest=span.slice_digest,
-                blob_digest=span.blob_digest, byte_range=(span.start_byte, span.end_byte),
-            )
-        else:
-            if isinstance(ref, str) and access is not None:
-                observation = record.observation_id if record and record.fact.get("kind") == "raw_cli" else ref
-                if current_root(root_index.get(observation)) and access.delivered_answer_receipts(observation):
-                    raise ReferenceIssue("DISCOVERY_SOURCE", "QUOTE_REQUIRED", field, ref)
+                if not access.permits_discovery_window(root.observation_id, span.blob_digest):
+                    raise ContractViolation("DISCOVERY_CAPTURE_UNAVAILABLE")
+                result = DiscoverySource(
+                    ref=ref, observation_refs=(root.observation_id,), digest=span.slice_digest,
+                )
+            elif access is not None and ref.startswith("obs:") and current_root(root_index.get(ref)):
+                raw, ranges = access.discovery_delivery(ref)
+                if not ranges:
+                    raise ContractViolation("DISCOVERY_DELIVERY_UNAVAILABLE")
+                result = DiscoverySource(
+                    ref=ref, observation_refs=(ref,), blob_digest=raw.digest,
+                    stream="stdout", delivered_ranges=ranges,
+                )
+            else:
+                raise ContractViolation("DISCOVERY_REFERENCE_UNAVAILABLE")
+        except (ContractViolation, PermissionDenied, UnsupportedCapability):
+            raise ContractViolation(f"DISCOVERY_SOURCE_UNAVAILABLE at {field}") from None
+        if not all(current_root(root_index.get(ref)) for ref in result.observation_refs):
             raise ContractViolation(f"DISCOVERY_SOURCE_UNAVAILABLE at {field}")
-        for observation_ref in result.observation_refs:
-            if not current_root(root_index.get(observation_ref)):
-                raise ContractViolation(f"DISCOVERY_SOURCE_UNAVAILABLE at {field}")
         sources[ref] = result
         return result
 
-    def basis(refs: Collection[str | EvidenceQuote], field: str) -> tuple[DiscoverySource, ...]:
+    def basis(refs: Collection[str], field: str) -> tuple[DiscoverySource, ...]:
         materials = (source(ref, f"{field}[{i}]") for i, ref in enumerate(refs))
-        canonical = {item.ref: item for item in materials}
-        return tuple(canonical[ref] for ref in sorted(canonical))
+        return tuple(sorted(set(materials), key=lambda item: item.ref))
 
     def source_devices_for(materials: tuple[DiscoverySource, ...]) -> set[str]:
         return {
             root_index[root].device.upper() for item in materials for root in item.observation_refs
         }
 
-    def infer_family(proposed: ObjectRef, refs: Collection[str | EvidenceQuote]) -> str | None:
-        if "vrf" in proposed.identity:
-            return None
+    def infer_family(proposed: ObjectRef, materials: tuple[DiscoverySource, ...]) -> str | None:
         identity = proposed.identity
         number = identity["vrid"].lstrip("0")
-        if len(number) > 3 or not number.isascii() or not number.isdecimal():
+        if "vrf" in identity or len(number) > 3 or not number.isascii() or not number.isdecimal():
             return None
         vrid = int(number)
         families: set[str] = set()
-        for ref in refs:
-            if (record := active.get(ref)) is not None and ref in delivered_evidence:
-                # This is the typed READ_VRRP_STATUS projection already admitted by source().
-                root = root_index.get(record.observation_id)
-                if (
-                    root is not None and root.device.upper() == identity["device"].upper()
-                    and root.operation == "READ_VRRP_STATUS"
-                ):
-                    instances = record.fact.get("instances")
-                    if isinstance(instances, list):
-                        families.update(
-                            family for entry in instances
-                            if isinstance(entry, dict) and entry.get("interface") == identity["interface"]
-                            and entry.get("vrid") == vrid
-                            and isinstance(family := entry.get("family"), str)
-                            and family in {"ipv4", "ipv6"}
-                        )
+        for material in materials:
+            record = active.get(material.ref)
+            if record is None:
                 continue
-            if not isinstance(ref, EvidenceQuote):
+            root = root_index[record.observation_id]
+            if root.operation != "READ_VRRP_STATUS" or root.device.upper() != identity["device"].upper():
                 continue
-            item = sources[ref]
-            root = root_index[item.observation_refs[0]]
-            raw = next(r for r in root.raw_output_refs if r.stream == "stdout")
-            command = root.request.args.get("command") if root.request is not None else None
-            if root.device.upper() != identity["device"].upper() or not isinstance(command, str):
-                continue
-            # Only inspect command families whose output can establish an exact identity.
-            parts = command.casefold().split()
-            if parts not in (
-                ["display", "vrrp", "verbose"],
-                ["display", "current-configuration", "interface", identity["interface"].casefold()],
-            ):
-                continue
-            assert item.byte_range is not None
-            start, end = item.byte_range
-            data = ref.quote.encode()
-            if start:
-                data = data.partition(b"\n")[2]
-            if (
-                (end < raw.captured_bytes or not raw.capture_complete)
-                and not data.endswith(b"\n")
-            ):
-                data = data.rpartition(b"\n")[0]
-            families.update(_vrp_vrrp_families(
-                command, data.decode(errors="replace"), identity["interface"], vrid,
-            ))
+            instances = record.fact.get("instances")
+            if isinstance(instances, list):
+                families.update(
+                    family for entry in instances
+                    if isinstance(entry, dict) and entry.get("interface") == identity["interface"]
+                    and entry.get("vrid") == vrid
+                    and isinstance(family := entry.get("family"), str)
+                    and family in {"ipv4", "ipv6"}
+                )
         return next(iter(families)) if len(families) == 1 else None
 
     def object_refs(refs: Collection[str], field: str) -> tuple[str, ...]:
         canonical = tuple(dict.fromkeys(aliases.get(ref, ref) for ref in refs))
         if any(ref not in objects for ref in canonical):
-            raise ContractViolation(f"DISCOVERY_OBJECT_REF_UNAVAILABLE at {field}")
+            raise ContractViolation(
+                f"DISCOVERY_OBJECT_REF_UNAVAILABLE at {field}: "
+                "Use a current obj: ID or an object alias declared in this update."
+            )
         return canonical
 
     def antecedents(refs: Collection[str], field: str) -> tuple[DiscoveryRecord, ...]:
@@ -265,6 +211,11 @@ def commit_discovery_update(
                 raise ContractViolation(f"DISCOVERY_REF_UNAVAILABLE at {path}")
             rows[target] = available[target]
         return tuple(rows.values())
+
+    def record_sources(related: Collection[DiscoveryRecord]) -> tuple[DiscoverySource, ...]:
+        # Preserve different confirmed ranges for the same observation.
+        unique = dict.fromkeys(item for row in related for item in row.sources)
+        return tuple(sorted(unique, key=lambda item: (item.ref, item.delivered_ranges)))
 
     def blockers(refs: Collection[str], *kinds: str) -> list[JsonValue]:
         return list(dict.fromkeys(ref for ref in refs if deferred_aliases.get(ref) in kinds))
@@ -300,7 +251,12 @@ def commit_discovery_update(
             )
         ref = _ref(
             "discovery", view.case_id, kind, refs, content,
-            [item.model_dump(mode="json") for item in materials],
+            [
+                item.model_dump(
+                    mode="json", exclude={"stream", "delivered_ranges"} if not item.stream else None,
+                )
+                for item in materials
+            ],
             session.epochs.config_epoch, session.epochs.state_epoch, replaces, withdrawn,
         )
         if ref in existing or ref in staged:
@@ -327,7 +283,7 @@ def commit_discovery_update(
     for index, item in enumerate(update.objects):
         field = f"objects[{index}]"
         materials = basis(item.basis_refs, f"{field}.basis_refs")
-        proposed = item.identity
+        proposed = ObjectRef(object_type=item.object_type, identity=item.identity)
         owner_devices = source_devices_for(materials)
         if "device" not in proposed.identity and proposed.object_type in LOCAL_DISCOVERY_IDENTITIES:
             if len(owner_devices) == 1:
@@ -345,7 +301,7 @@ def commit_discovery_update(
                 identity = _identity(proposed)
             except IncompleteObjectIdentity as exc:
                 family = (
-                    infer_family(proposed, item.basis_refs)
+                    infer_family(proposed, materials)
                     if proposed.object_type is ObjectType.VRRP_INSTANCE
                     and exc.missing_keys == {"family"}
                     else None
@@ -358,7 +314,9 @@ def commit_discovery_update(
         except IncompleteObjectIdentity as exc:
             for number, attribute in enumerate(item.attributes):
                 path = f"{field}.attributes[{number}]"
-                attribute_materials = basis(attribute.basis_refs, f"{path}.basis_refs")
+                attribute_materials = (
+                    basis(attribute.basis_refs, f"{path}.basis_refs") if attribute.basis_refs else materials
+                )
                 if declared_device and source_devices_for(attribute_materials) != {declared_device.upper()}:
                     raise ContractViolation(f"DISCOVERY_SOURCE_OBJECT_MISMATCH at {path}") from None
             missing_keys: list[JsonValue] = [key for key in sorted(exc.missing_keys)]
@@ -375,7 +333,9 @@ def commit_discovery_update(
         for number, attribute in enumerate(item.attributes):
             path = f"{field}.attributes[{number}]"
             write(
-                "ATTRIBUTE", (ref,), basis(attribute.basis_refs, f"{path}.basis_refs"),
+                "ATTRIBUTE", (ref,), (
+                    basis(attribute.basis_refs, f"{path}.basis_refs") if attribute.basis_refs else materials
+                ),
                 {"name": attribute.name, "value": attribute.value, "modality": attribute.modality},
                 path, attribute,
             )
@@ -399,7 +359,13 @@ def commit_discovery_update(
             len(refs) != 2 or objects[refs[0]].object_type not in spec.source_types
             or objects[refs[1]].object_type not in spec.target_types
         ):
-            raise ContractViolation(f"DISCOVERY_RELATION_ENDPOINTS_INVALID at {field}")
+            actual = ", ".join(objects[ref].object_type.value for ref in refs)
+            raise ContractViolation(
+                f"DISCOVERY_RELATION_ENDPOINTS_INVALID at {field}: "
+                f"{item.relation_type.value} requires two distinct endpoints "
+                f"({spec.endpoint_signature()}). Received {actual}. "
+                "Reference applicable objects of those types or keep the relationship open."
+            )
         if not spec.directed:
             refs = tuple(sorted(refs))
         ref = write(
@@ -425,17 +391,31 @@ def commit_discovery_update(
 
     for index, item in enumerate(update.leads):
         field = f"leads[{index}]"
-        materials = basis(item.basis_refs, f"{field}.basis_refs")
-        blocked_objects = blockers(item.object_refs, "OBJECT")
+        materials = basis(item.basis_refs, f"{field}.basis_refs") if item.basis_refs else ()
+        explicit_refs = item.object_refs or ()
+        blocked_objects = blockers(explicit_refs, "OBJECT")
         blocked_discoveries = blockers(item.discovery_refs, "DISCOVERY", "LEAD")
         related = antecedents(
             [ref for ref in item.discovery_refs if ref not in blocked_discoveries], field,
         )
-        refs = object_refs([ref for ref in item.object_refs if ref not in blocked_objects], field)
+        refs = object_refs(
+            [ref for ref in explicit_refs if ref not in blocked_objects], f"{field}.object_refs",
+        )
         if blocked_objects or blocked_discoveries:
             defer(field, item.ref, "LEAD", code="DISCOVERY_DEPENDENCY_DEFERRED",
                   blocked_by=blocked_objects + blocked_discoveries)
             continue
+        refs = refs or object_refs(
+            tuple(ref for row in related for ref in row.object_refs), f"{field}.discovery_refs",
+        )
+        materials = materials or record_sources(related)
+        if not 1 <= len(refs) <= 8 or not materials:
+            missing = "basis_refs" if not materials else "object_refs"
+            raise ContractViolation(
+                f"DISCOVERY_LEAD_REQUIRES_ANCHORS_AND_SOURCES at {field}.{missing}: "
+                "Supply basis_refs with one to eight valid object_refs, or use discovery_refs "
+                "that determine applicable anchors and sources."
+            )
         ref = write(
             "LEAD", refs, materials,
             {"statement": item.statement, "discovery_refs": [row.ref for row in related]}, field, item,
@@ -506,10 +486,27 @@ def commit_discovery_update(
             or (item.completeness == "ANSWERED" and not target_devices <= answer_devices)
         ):
             raise ContractViolation(f"DISCOVERY_NEED_TARGET_MISMATCH at {field}")
-        by_ref = {item.ref: item for row in related for item in row.sources}
+        targets = {ref for ref in need.source_refs if ref.startswith("obj:")}
+        if targets and (
+            not targets.intersection(refs) or (item.completeness == "ANSWERED" and not targets <= set(refs))
+        ):
+            raise ContractViolation(f"DISCOVERY_NEED_TARGET_MISMATCH at {field}")
+        materials = record_sources(related)
+        completeness = item.completeness
+        if completeness == "ANSWERED":
+            assessment = evaluate_context_need(
+                need, network_view=view, ledger=session.ledger, inventory=session.inventory,
+                context=NeedEvaluationContext(
+                    config_epoch=session.epochs.config_epoch, state_epoch=session.epochs.state_epoch,
+                ),
+            )
+            if not assessment.sufficient or not set(assessment.supporting_refs) <= {
+                source.ref for source in materials
+            }:
+                completeness = "PARTIAL"
         write(
-            "NEED_ANSWER", refs, tuple(by_ref[key] for key in sorted(by_ref)),
-            {"need_ref": need.need_id, "answer": item.answer, "completeness": item.completeness,
+            "NEED_ANSWER", refs, materials,
+            {"need_ref": need.need_id, "answer": item.answer, "completeness": completeness,
              "discovery_refs": [row.ref for row in related]}, field,
         )
 
@@ -519,27 +516,36 @@ def commit_discovery_update(
         return {"status": "NEEDS_CORRECTION" if deferred else "NO_CHANGE",
                 "refs": mapping, "network_revision": view.revision, **repair}
 
-    all_sources = {item.ref: item for row in staged.values() for item in row.sources}
+    all_sources = record_sources(staged.values())
 
     def persist(tx: "DomainTransaction") -> None:
         if tx.get(view.case_id) != session.case or tx.network_view(view.case_id).revision != view.revision:
             raise ContractViolation("DISCOVERY_CONTEXT_CHANGED")
-        if access is not None:
-            access.commit_assessment_windows(tx, all_sources.keys())
-        session.require_current_read_context(
-            tx, tuple(ref for ref in all_sources if ref.startswith("ev:")),
-        )
-        for item in all_sources.values():
+        evidence = tuple({item.ref for item in all_sources if item.ref.startswith("ev:")})
+        session.require_current_read_context(tx, evidence)
+        if any(tx.invalidations(view.case_id, ref) for ref in evidence):
+            raise ContractViolation("DISCOVERY_EVIDENCE_CHANGED")
+        for item in all_sources:
+            for ref in item.observation_refs:
+                if tx.observation(view.case_id, ref) != root_index[ref]:
+                    raise ContractViolation("DISCOVERY_SOURCE_CHANGED")
+            digest = item.blob_digest
+            ranges = item.delivered_ranges or ((item.byte_range,) if item.byte_range else ())
             if item.ref.startswith("span:"):
                 span = tx.span(view.case_id, item.ref)
-                if span is None or span.slice_digest != item.digest:
+                if (
+                    span is None or span.slice_digest != item.digest or span.stream != "stdout"
+                    or item.observation_refs != (span.observation_id,)
+                ):
                     raise ContractViolation("DISCOVERY_SPAN_CHANGED")
-            if item.blob_digest is not None:
-                root = tx.observation(view.case_id, item.observation_refs[0])
-                if root is None or not any(
-                    raw.stream == "stdout" and raw.digest == item.blob_digest
-                    and item.byte_range is not None and item.byte_range[1] <= raw.captured_bytes
-                    for raw in root.raw_output_refs
+                digest, ranges = span.blob_digest, ((span.start_byte, span.end_byte),)
+            if digest is not None:
+                origin = item.observation_refs[0]
+                if tx.invalidations(view.case_id, f"ev:{origin}:raw-cli") or not any(
+                    raw.stream == (item.stream or "stdout") and raw.digest == digest
+                    and (ranges or item.ref.startswith("ev:"))
+                    and all(0 <= start < end <= raw.captured_bytes for start, end in ranges)
+                    for raw in root_index[origin].raw_output_refs
                 ):
                     raise ContractViolation("DISCOVERY_WINDOW_CHANGED")
         tx.append_topology_discoveries(view.case_id, tuple(staged.values()), expected_revision=view.revision)
@@ -557,7 +563,5 @@ def commit_discovery_update(
     session.network_context = view.model_copy(update={
         "revision": revision, "discoveries": (*view.discoveries, *staged.values()),
     })
-    if access is not None:
-        access.assessment_windows_committed(all_sources.keys())
     session.case_context = context
     return receipt

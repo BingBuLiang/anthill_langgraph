@@ -14,6 +14,7 @@ from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.contracts.errors import BudgetExceeded
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
@@ -52,17 +53,17 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
     scoping = 0
     gda_windows = []
     evidence = {}
+    long_source = None
 
     def proposal(ref, object_type, **identity):
-        return {"ref": f"{ref}", "identity": {
-            "object_type": object_type, "identity": identity,
-        }, "basis_refs": [{"source": evidence["observation_id"], "quote": evidence["text"]}]}
+        return {"ref": ref, "object_type": object_type, "identity": identity,
+                "basis_refs": [evidence["observation_id"]]}
 
     def read(command):
-        return {"device": "EDGE", "command": command, "purpose": "Locate local structure."}
+        return {"device": "EDGE", "command": command}
 
     def provider(request):
-        nonlocal scoping
+        nonlocal scoping, long_source
         wire = json.loads(request.content)
         messages = wire["messages"]
         if "tools" not in wire:
@@ -94,6 +95,7 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
             assert tool_results["call-2"] == {"status": "SKIPPED", "code": "SKIPPED_BUDGET_EXHAUSTED",
                                                "resource": "NETWORK_READ"}
             short_window, long_window = payload["evidence_working_set"]
+            long_source = long_window["observation_id"]
             feedback = tool_results["call-1"]["evidence_access_feedback"]
             assert short_window["text"] == short and long_window["text"] == long[:2313]
             assert feedback["code"] == "MODEL_RAW_BYTES_EXHAUSTED"
@@ -108,7 +110,7 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
                             [
                                 proposal("interface", "INTERFACE", name="Vlanif31"),
                                 proposal(
-                                    "identified", "VRRP_INSTANCE", interface="Vlanif31", vrid="7"
+                                    "identified", "VRRP_INSTANCE", interface="Vlanif31", vrid="7", family="ipv4",
                                 ),
                             ]
                             if first_update == "mixed"
@@ -124,10 +126,7 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
                                     "target": "interface",
                                     "relation_type": "VRRP_INSTANCE_ON_INTERFACE",
                                     "basis_refs": [
-                                        {
-                                            "source": evidence["observation_id"],
-                                            "quote": evidence["text"],
-                                        }
+                                        evidence["observation_id"]
                                     ],
                                 }
                             ]
@@ -139,6 +138,7 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
                 ("return_result", {}),
             )
         assert scoping == 3 and payload["phase"] == "CLOSING" and payload["remaining_raw_bytes"] == 0
+        assert payload["remaining_evidence_accesses"] == 0
         assert set(tools) == {"submit_discovery_update", "return_result"}
         receipt = tool_results["call-0"]
         assert receipt["status"] == ("PARTIAL" if first_update == "mixed" else "NEEDS_CORRECTION")
@@ -146,7 +146,10 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
         assert tool_results["call-1"]["status"] == "REJECTED"
         repair = {"objects": [
             proposal("unclear", "VRRP_INSTANCE", interface="Vlanif32", vrid="11", family="ipv6"),
-        ]}
+            {**proposal("device", "DEVICE", device="EDGE"), "basis_refs": [long_source]},
+        ], "context_need_updates": [{
+            "kind": "PHYSICAL_ADJACENCY", "question": "What is the physical uplink?",
+        }]}
         if first_update == "mixed":
             assert receipt["deferred"][1]["blocked_by"] == ["unclear"]
             repair["relations"] = [
@@ -155,7 +158,7 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
                     "target": receipt["refs"]["interface"],
                     "relation_type": "VRRP_INSTANCE_ON_INTERFACE",
                     "basis_refs": [
-                        {"source": evidence["observation_id"], "quote": evidence["text"]}
+                        evidence["observation_id"]
                     ],
                 }
             ]
@@ -163,7 +166,9 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
 
     result, store = await run_case(
         tmp_path, monkeypatch, provider, devices=("EDGE",), operations={READ_CLI},
-        initial_scoping=InitialScopingLimits(max_reads=2, max_turns=3, max_raw_bytes=2530, max_no_progress=1),
+        initial_scoping=InitialScopingLimits(
+            max_reads=2, max_turns=3, max_raw_bytes=2530, max_no_progress=1, max_accesses=2,
+        ),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
@@ -180,6 +185,12 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
         assert instances == ({("7", "ipv4"), ("11", "ipv6")} if first_update == "mixed" else {("11", "ipv6")})
         assert all(obj.identity["device"] == "EDGE" for row in view.discoveries for obj in row.objects)
         assert view.revision == (2 if first_update == "mixed" else 1)
+        [device] = [row for row in view.discoveries if row.objects[0].object_type == "DEVICE"]
+        [source] = device.sources
+        assert source.ref == long_source and source.stream == "stdout"
+        assert source.delivered_ranges == ((0, 2313),)
+        assert tx.context(result.case_id).open_needs
+        assert not tx.spans(result.case_id)
         assert not tx.findings(result.case_id)
 
 
@@ -309,7 +320,7 @@ async def test_scoping_retry_consumes_a_closing_turn(tmp_path, monkeypatch):
     assert handoff["stop_reason"] == "SCOPING_CLOSING_LIMIT" and handoff["physical_reads"] == 0
 
 
-@pytest.mark.parametrize("fail_write", [False, True])
+@pytest.mark.parametrize("fail_write", [False, "sqlite", "budget"])
 async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, monkeypatch, fail_write):
     """Keep independently sourced same-name interfaces and hand them to GDA."""
     scoping_requests = []
@@ -347,6 +358,8 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
         write(tx, *args, **kwargs)
         if not state["write_failed"]:
             state["write_failed"] = True
+            if fail_write == "budget":
+                raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED at objects[0].basis_refs[0]")
             raise OperationalError("injected failure after discovery INSERT")
 
     if fail_write:
@@ -405,12 +418,10 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
                     "objects": [
                         {
                             "ref": f"{device}",
-                            "identity": {
-                                "object_type": "INTERFACE",
-                                "identity": {"device": device, "name": "eth0"},
-                            },
+                            "object_type": "INTERFACE",
+                            "identity": {"device": device, "name": "eth0"},
                             "basis_refs": [
-                                {"source": window["observation_id"], "quote": window["text"]}
+                                window["observation_id"]
                             ],
                             "attributes": [
                                 {
@@ -418,36 +429,18 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
                                     "value": addresses[device]["address"],
                                     "modality": "CONFIGURED",
                                     "derivation": "EXTRACTED",
-                                    "basis_refs": [
-                                        {
-                                            "source": window["observation_id"],
-                                            "quote": window["text"],
-                                        }
-                                    ],
                                 },
                                 {
                                     "name": "mtu",
                                     "value": addresses[device]["configuredMtu"],
                                     "modality": "CONFIGURED",
                                     "derivation": "EXTRACTED",
-                                    "basis_refs": [
-                                        {
-                                            "source": window["observation_id"],
-                                            "quote": window["text"],
-                                        }
-                                    ],
                                 },
                                 {
                                     "name": "mtu",
                                     "value": addresses[device]["operationalMtu"],
                                     "modality": "OPERATIONAL",
                                     "derivation": "EXTRACTED",
-                                    "basis_refs": [
-                                        {
-                                            "source": window["observation_id"],
-                                            "quote": window["text"],
-                                        }
-                                    ],
                                 },
                             ],
                         }
@@ -459,7 +452,7 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
                             "target": "ISP",
                             "relation_type": "PHYSICAL_LINK",
                             "basis_refs": [
-                                {"source": window["observation_id"], "quote": window["text"]}
+                                window["observation_id"]
                                 for window in windows.values()
                             ],
                         }
@@ -473,20 +466,13 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
                                 "segments."
                             ),
                             "basis_refs": [
-                                {"source": window["observation_id"], "quote": window["text"]}
+                                window["observation_id"]
                                 for window in windows.values()
                             ],
                         }
                     ],
                     "leads": [
                         {
-                            "object_refs": ["CE"],
-                            "basis_refs": [
-                                {
-                                    "source": windows["CE"]["observation_id"],
-                                    "quote": windows["CE"]["text"],
-                                }
-                            ],
                             "discovery_refs": ["dependency"],
                             "statement": "Check the dependency with far-end material.",
                         }
@@ -505,9 +491,15 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
             )
         else:
             assert fail_write and turn in {4, 5}
-            assert payload["admission_feedback"]["code"] == (
-                "DISCOVERY_SOURCE_OBJECT_MISMATCH" if turn == 4 else "DISCOVERY_COMMIT_REJECTED"
+            expected = "DISCOVERY_SOURCE_OBJECT_MISMATCH" if turn == 4 else (
+                "ARCHIVE_SCAN_BYTES_EXHAUSTED" if fail_write == "budget" else "DISCOVERY_COMMIT_REJECTED"
             )
+            issue = payload["admission_feedback"]
+            assert issue["code"] == expected
+            if expected == "ARCHIVE_SCAN_BYTES_EXHAUSTED":
+                assert issue["resource"] == "ARCHIVE_SCAN_BYTES"
+                assert issue["field_path"] == "objects[0].basis_refs[0]"
+                assert issue["available"] >= 0
             rejected = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
             if turn == 4:
                 assert all(row["status"].lower() == "executed" for row in rejected[1:])
@@ -523,10 +515,7 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
                     delta["objects"][0]
                     | {
                         "basis_refs": [
-                            {
-                                "source": windows["ISP"]["observation_id"],
-                                "quote": windows["ISP"]["text"],
-                            }
+                            windows["ISP"]["observation_id"]
                         ]
                     },
                     delta["objects"][1],
@@ -642,14 +631,12 @@ async def test_normalized_discovery_replay_revision_and_neutral_basis(tmp_path, 
                             {
                                 "ref": "peer",
                                 "basis_refs": [refs["evidence"]],
+                                "object_type": "BGP_PEER",
                                 "identity": {
-                                    "object_type": "BGP_PEER",
-                                    "identity": {
-                                        "device": "CE",
-                                        "vrf": "default",
-                                        "afi_safi": "ipv4",
-                                        "peer": "192.0.2.6",
-                                    },
+                                    "device": "CE",
+                                    "vrf": "default",
+                                    "afi_safi": "ipv4",
+                                    "peer": "192.0.2.6",
                                 },
                             }
                         ],
@@ -722,8 +709,11 @@ async def test_normalized_discovery_replay_revision_and_neutral_basis(tmp_path, 
             if scoping == 3:
                 refs.update(replies[-1]["refs"])
                 assert refs["inventory-need"] in {
-                    row["need_id"] for row in pack["context_needs"].get("resolved", [])
-                }, (pack["context_needs"], pack["network_context"].get("discoveries"))
+                    row["need_id"] for row in pack["context_needs"]["open"]
+                }
+                [answer] = [row for row in pack["network_context"]["discoveries"]
+                            if row["kind"] == "NEED_ANSWER"]
+                assert answer["content"]["completeness"] == "PARTIAL"
                 assert {"SCOPED_ABSENCE", "NOT_OBSERVED", "EXPLICIT_NEGATION"} <= {
                     row["content"].get("polarity") for row in pack["network_context"]["discoveries"]
                     if row["kind"] == "CANDIDATE"
@@ -917,8 +907,8 @@ async def test_discovery_transport_boundaries(tmp_path, monkeypatch, fault):
         if fault == "retry-503":
             assert window == retry_window
         update = {"objects": [{
-            "identity": {"object_type": "INTERFACE", "identity": {"device": "CE", "name": "eth0"}},
-            "basis_refs": [{"source": window["observation_id"], "quote": window["text"]}],
+            "object_type": "INTERFACE", "identity": {"device": "CE", "name": "eth0"},
+            "basis_refs": [window["observation_id"]],
         }]}
         if fault == "cancel":
             return tools_reply("submit_discovery_update", update)
@@ -965,8 +955,14 @@ async def test_discovery_transport_boundaries(tmp_path, monkeypatch, fault):
     ("old_alias", "objects[0].ref"),
     ("duplicate", "objects[1].ref"),
     ("undeclared", "relations[0].source"),
-    ("bare-observation", "objects[0].basis_refs[0]"),
+    ("undelivered-observation", "objects[0].basis_refs[0]"),
     ("bare-raw-evidence", "objects[0].basis_refs[0]"),
+    ("old-exact-quote", "objects[0].basis_refs"),
+    ("object-as-record", "leads[0].discovery_refs[0]"),
+    ("missing-lead-basis", "leads[0].basis_refs"),
+    ("expired-local-alias", "leads[0].object_refs"),
+    ("wrong-relation-endpoint", "relations[0]"),
+    ("open-world-absence", "candidates[0]"),
     ("bad_envelope", None),
 ])
 async def test_invalid_alias_and_independent_cli_on_native_wire(
@@ -1002,19 +998,48 @@ async def test_invalid_alias_and_independent_cli_on_native_wire(
             [window] = payload["evidence_working_set"]
             item = {
                 "ref": "local:old",
-                "identity": {"object_type": "DEVICE", "identity": {"device": "CE"}},
-                "basis_refs": [{"source": window["observation_id"], "quote": window["text"]}],
+                "object_type": "DEVICE", "identity": {"device": "CE"},
+                "basis_refs": [window["observation_id"]],
             }
             update = {"objects": [item]}
-            if defect in {"bare-observation", "bare-raw-evidence"}:
-                obs = window["observation_id"]
-                item.update(ref="o1", basis_refs=[obs if defect == "bare-observation" else f"ev:{obs}:raw-cli"])
+            if defect == "undelivered-observation":
+                item.update(ref="o1", basis_refs=["obs:never-delivered"])
+            if defect == "bare-raw-evidence":
+                item.update(ref="o1", basis_refs=[f"ev:{window['observation_id']}:raw-cli"])
+            if defect == "old-exact-quote":
+                item.update(ref="o1", basis_refs=[{"source": window["observation_id"], "quote": window["text"]}])
             if defect == "duplicate":
                 update["objects"] = [dict(item, ref="o1"), dict(item, ref="o1")]
             elif defect == "undeclared":
                 update = {"objects": [dict(item, ref="o1")], "relations": [{
                     "source": "missing", "target": "o1", "relation_type": "PHYSICAL_LINK",
                     "basis_refs": item["basis_refs"],
+                }]}
+            elif defect in {"object-as-record", "missing-lead-basis", "expired-local-alias"}:
+                lead = {"statement": "Check the local attachment."}
+                update = {"objects": [dict(item, ref="o1")], "leads": [lead]}
+                if defect == "object-as-record":
+                    lead["discovery_refs"] = ["o1"]
+                elif defect == "missing-lead-basis":
+                    lead["object_refs"] = ["o1"]
+                else:
+                    update.pop("objects")
+                    lead.update(object_refs=["o1"], basis_refs=item["basis_refs"])
+            elif defect == "wrong-relation-endpoint":
+                update = {
+                    "objects": [dict(item, ref="o1"), dict(
+                        item, ref="i1", object_type="INTERFACE", identity={"device": "CE", "name": "eth0"},
+                    )],
+                    "relations": [{
+                        "source": "o1", "target": "i1", "relation_type": "PHYSICAL_LINK",
+                        "basis_refs": item["basis_refs"],
+                    }],
+                }
+            elif defect == "open-world-absence":
+                update = {"objects": [dict(item, ref="o1")], "candidates": [{
+                    "object_refs": ["o1"], "basis_refs": item["basis_refs"],
+                    "statement": "There are no other attachments in the scope.",
+                    "polarity": "SCOPED_ABSENCE", "coverage_domain": "attachments:CE",
                 }]}
             name = "unknown_read" if invalid_envelope else "read_cli"
             return tools_reply("submit_discovery_update", update,
@@ -1041,9 +1066,24 @@ async def test_invalid_alias_and_independent_cli_on_native_wire(
         )
         assert all(row.raw_output_refs for row in observations)
     if not invalid_envelope:
-        assert results["call-0"]["feedback"]["field_path"] == error_path
+        rejected = results["call-0"]
+        if defect == "old-exact-quote":
+            assert rejected["code"] == "INVALID_TOOL_ARGUMENTS"
+            assert rejected["detail"][0]["field_path"] == error_path
+        else:
+            assert rejected["feedback"]["field_path"] == error_path
         assert results["call-1"]["status"] == "executed"
-        if defect in {"bare-observation", "bare-raw-evidence"}:
-            issue = results["call-0"]["feedback"]
-            assert issue["code"] == "DISCOVERY_SOURCE_QUOTE_REQUIRED"
-            assert issue["example"]["source"] == issue["invalid_refs"][0]
+        if defect in {"undelivered-observation", "bare-raw-evidence"}:
+            assert results["call-0"]["feedback"]["code"] == "DISCOVERY_SOURCE_UNAVAILABLE"
+        if defect == "object-as-record":
+            assert rejected["feedback"]["invalid_refs"] == ["o1"]
+            assert "put it in object_refs and supply basis_refs" in rejected["feedback"]["next_step"]
+        if defect == "missing-lead-basis":
+            assert "Supply basis_refs" in rejected["feedback"]["reason"]
+        if defect == "expired-local-alias":
+            assert "object alias declared in this update" in rejected["feedback"]["reason"]
+        if defect == "wrong-relation-endpoint":
+            assert "INTERFACE <-> INTERFACE" in rejected["feedback"]["reason"]
+            assert "Received DEVICE, INTERFACE" in rejected["feedback"]["reason"]
+        if defect == "open-world-absence":
+            assert rejected["feedback"]["code"] == "DISCOVERY_ABSENCE_REQUIRES_SEMANTIC_COVERAGE"

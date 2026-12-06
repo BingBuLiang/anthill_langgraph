@@ -15,6 +15,7 @@ from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource, ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
@@ -768,6 +769,56 @@ def test_joint_acquisition_prefers_new_source_before_archive_recall(archive, cap
             ("obs:old", 5), ("obs:recall", 6), ("obs:fresh", 14),
         ]
         assert not fresh.get("undelivered_ranges") and not recall.get("undelivered_ranges")
+
+
+def test_discovery_binding_uses_confirmed_ranges_and_current_raw_permission(archive, monkeypatch):
+    record, open_access, store, case = archive
+    row = record("obs:discovery", b"first\nunseen\nlast\n")
+    access = open_access(actor="scoping")
+    access.epochs = ContextEpochs(config_epoch="old")
+    first = read(access, row.observation_id, 0, 6)
+    assert access.discovery_delivery(row.observation_id)[1] == ()
+    [window] = send(access, "first", first)
+    span = cite(access, window["receipt_id"])
+    tail = read(access, row.observation_id, 13, 18)
+    send(access, "tail", tail)
+
+    with monkeypatch.context() as patch:
+        def forbid_scan(*_args, **_kwargs):
+            pytest.fail("Discovery source binding read the archive")
+
+        patch.setattr(type(store.raw_outputs(case.case_id)), "read_capture", forbid_scan)
+        patch.setattr(type(store.raw_outputs(case.case_id)), "read_range", forbid_scan)
+        before = access.budget.used.copy()
+        assert access.discovery_delivery(row.observation_id) == (row.raw_output_refs[0], ((0, 6), (13, 18)))
+        assert access.resolve_span(span.span_id, "basis_refs[0]", delivered=True) == (span, row)
+        assert access.permits_discovery_span(span.span_id)
+        assert access.budget.used == before
+
+    other = open_access(actor="other")
+    other.epochs = access.epochs
+    assert other.discovery_delivery(row.observation_id)[1] == ()
+    access.epochs = ContextEpochs(config_epoch="new")
+    assert access.discovery_delivery(row.observation_id)[1] == ()
+    access.epochs = other.epochs
+    access.permits_raw = lambda *_: False
+    with pytest.raises(PermissionDenied):
+        access.discovery_delivery(row.observation_id)
+    access.permits_raw = None
+    evidence_id = f"ev:{row.observation_id}:raw-cli"
+    with store.transaction() as tx:
+        tx.append_evidence(EvidenceRecord(
+            evidence_id=evidence_id, observation_id=row.observation_id, case_id=case.case_id,
+            subject_key=row.observation_id, fact={"kind": "raw_cli"},
+            coverage=Coverage(domain=row.observation_id, completeness="PARTIAL", negative_proof="OPEN_WORLD"),
+            version=VersionAnchor(observed_at=row.collected_at),
+            origin="OBSERVED_STATE", parser_version="fixture",
+        ))
+        tx.mark_evidence_invalid(case.case_id, evidence_id, "Revoked")
+    assert not access.permits_discovery_window(row.observation_id, row.raw_output_refs[0].digest)
+    assert not access.permits_discovery_span(span.span_id)
+    with pytest.raises(ContractViolation, match="EVIDENCE_ARCHIVE_STALE"):
+        access.discovery_delivery(row.observation_id)
 
 
 def test_quote_requires_unique_confirmed_bytes_and_charges_scans(archive):

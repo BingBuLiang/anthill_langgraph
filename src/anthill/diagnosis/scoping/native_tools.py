@@ -13,6 +13,7 @@ from typing import Any
 
 from anthill.contracts.enums import ObjectType
 from anthill.contracts.evidence_access import InspectMaterialAction
+from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scoping import (
     ScopingDiscoveryUpdate,
     ScopingEvidenceRequest,
@@ -110,40 +111,63 @@ def _describe_discovery_schema(parameters: dict) -> dict:
     definitions = schema["$defs"]
     basis = definitions["BasisRefs"]
     basis["description"] = (
-        'Use delivered normalized ev: or span: IDs. For stdout use '
-        '{"source":"obs:…","quote":"exact unique text"}.'
+        "Use delivered obs: observations, normalized ev: evidence, or delivered span: IDs."
     )
-    for choice in basis["items"]["anyOf"]:
-        if choice.get("type") == "string":
-            choice.update(pattern=r"^(ev:|span:).+", **{"not": {"pattern": r"^ev:.*:raw-cli$"}})
+    basis["items"].update(
+        pattern=r"^(obs:|ev:|span:).+", **{"not": {"pattern": r"^ev:.*:raw-cli$"}},
+    )
     catalog = ObjectSchemaRegistry()
+    endpoint_types = {
+        kind for spec in RELATION_SPECS.values() for kind in spec.source_types | spec.target_types
+    }
     identity_keys = [
         f"{kind.value}: {', '.join(catalog.identity_schema(kind)['required'])}"
-        for kind in (ObjectType.DEVICE, *LOCAL_DISCOVERY_IDENTITIES)
+        for kind in sorted(endpoint_types | {ObjectType.DEVICE, *LOCAL_DISCOVERY_IDENTITIES})
     ]
-    definitions["ObjectRef"]["properties"]["identity"]["description"] = (
-        "; ".join(identity_keys) + ". Device may be omitted for the last three types "
-        "if a unique source device owns the object."
+    definitions["DiscoveryObject"]["properties"]["identity"]["description"] = (
+        "; ".join(identity_keys) + ". One source device can fill device for "
+        + ", ".join(kind.value for kind in LOCAL_DISCOVERY_IDENTITIES) + "."
     )
     for kind in ("DiscoveryNeedAnswer", "DiscoveryLead"):
         definitions[kind]["properties"]["discovery_refs"]["description"] = (
-            "Use a current discovery: ID from committed_refs or query_topology, or a record alias. No obj: IDs."
+            "Use a current discovery: ID or a same-update record alias."
         )
     definitions["DiscoveryObject"]["properties"]["ref"]["description"] = (
-        "Optional same-update object alias, e.g. o1."
+        "Object alias for this update only. Committed object IDs start with obj:."
     )
-    definitions["DiscoveryAttribute"]["properties"]["derivation"]["description"] = (
-        "Defaults to EXTRACTED for a directly reported value. Use INFERRED when combining or interpreting observations."
+    attribute = definitions["DiscoveryAttribute"]["properties"]
+    attribute["derivation"]["description"] = (
+        "EXTRACTED by default. Use INFERRED when interpreting or combining observations."
+    )
+    attribute["basis_refs"]["description"] = (
+        "Omit to inherit this object's sources. Supply refs for a different basis."
+    )
+    attribute["value"]["description"] = (
+        "Arrays list observed values. Coverage requires separate evidence."
+    )
+    relation = definitions["DiscoveryRelation"]
+    relation["description"] = (
+        "Endpoints are current obj: IDs or object aliases declared in this update."
+    )
+    relation["properties"]["relation_type"]["description"] = (
+        "Endpoint types (source -> target, <-> unordered). "
+        + "; ".join(f"{kind.value}: {spec.endpoint_signature()}" for kind, spec in RELATION_SPECS.items())
     )
     definitions["DiscoveryCandidate"]["properties"]["statement"]["description"] = (
-        "A tentative object, relationship or other structure, with its uncertainty. Keep incident explanations out."
+        "Tentative structure with what remains uncertain."
+    )
+    definitions["DiscoveryLead"]["description"] = (
+        "Use statement with object_refs and basis_refs, or statement with discovery_refs "
+        "whose applicable records supply both. Use current obj: IDs or same-update object aliases "
+        "in object_refs."
     )
     definitions["DiscoveryLead"]["properties"]["statement"]["description"] = (
-        "A diagnostic direction or conditional impact that follows from the cited material. "
-        "State what still needs verification before locating a fault."
+        "A sourced next check or conditional local impact."
     )
     need = definitions["DiscoveryNeedProposal"]["properties"]
-    need["question"]["description"] = "An open environment question relevant to a reported symptom."
+    need["question"]["description"] = (
+        "An open question. Submit kind and question independently. Add target scope as needed."
+    )
     need["purpose"]["description"] = "Optional. Include only when it adds a distinct investigation reason."
     need["related_symptom_indices"]["description"] = "Omit for one reported symptom. Select indices for multiple symptoms."
     return schema
@@ -155,10 +179,6 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
     definitions = []
     for name, (_, model, description) in _TOOLS.items():
         if name not in enabled:
-            continue
-        if name == "load_skill":
-            tool = base_native_tool(name)
-            definitions.append(tool)
             continue
         schema = function_tool(name, model, description, "kind")["function"]["parameters"]
         if name == "read_cli":
@@ -231,9 +251,9 @@ def scoping_native_action(
             raise ValueError("Inspect authorized network evidence")
         return action
     kind = _TOOLS[name][0]
-    if name == "load_skill":
-        arguments = base_native_request(name, dict(arguments)).model_dump()
     action = _TOOLS[name][1].model_validate({**arguments, "kind": kind})
+    if isinstance(action, ScopingLoadSkill):
+        base_native_request(name, dict(arguments))
     if isinstance(action, (ScopingReadNetwork, ScopingReadCli)):
         device = action.device
         if device not in availability.device_operations or (

@@ -7,7 +7,6 @@ from pydantic import Field, JsonValue, RootModel, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.diagnosis import SkillLoadProposal
 from anthill.contracts.evidence import VersionAnchor
 from anthill.contracts.evidence_access import (
     InspectMaterialAction,
@@ -69,12 +68,15 @@ class ScopingReadCli(StrictModel):
     kind: Literal["READ_CLI"]
     device: ProposalText
     command: ProposalText
-    purpose: ProposalText
+    purpose: ProposalText | None = None
     refresh_reason: ProposalText | None = None
 
 
-class ScopingLoadSkill(SkillLoadProposal):
+class ScopingLoadSkill(StrictModel):
     kind: Literal["LOAD_SKILL"]
+    skill_id: ProposalText | None = None
+    section: ProposalText | None = None
+    query: ProposalText | None = None
 
 
 class ScopingEvidenceRequest(RootModel[Annotated[
