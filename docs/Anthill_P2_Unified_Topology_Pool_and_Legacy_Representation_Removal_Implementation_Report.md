@@ -173,3 +173,67 @@ T15 的独立 HVA 回放通过规范 BGP 边 ID 读取拓扑，并按 Assignment
 - Capability Probe 的职责边界和 Scoping Skip 的适用条件留给 P3。P3 继续审查授权边界、种子与调查足迹、读取/交付预算、进展与退出策略。P2 的适配仅针对实际结构及材料变化。
 - 保留现有 HVA 委派、Assessment 与 GDA 结案契约。Q1 的本地回放只验证软件路径。真实 Scoping 能力验收仍在 P4，需另行授权预算。
 - 用户已有 `.gitignore` 修改保持原样，Git blob 为 `44b290c9975ec9495d2c32962e461f27e3f0dc28`。历史数据库、归档与已有实验文件保留。
+
+## 8. Finalization
+
+### 8.1 最终状态与 Git 基线
+
+| 事项 | 最终状态 |
+|---|---|
+| D-P2-1 至 D-P2-5 与 §12.1 | ACCEPTED / FROZEN |
+| P2-A 至 P2-D | COMPLETED |
+| Software Acceptance | PASSED，P2-T01 至 P2-T20 全部通过 |
+| Live Agent Acceptance | DEFERRED TO P4 |
+
+P3 的唯一代码基线为 `9fc746f4d9279f338a0e4d6a11894480e0a5b2f7`（`refactor: unify topology pool and remove legacy topology representations`）。本节由后续仅修改本报告的文档提交补记该哈希。所引用的代码树为通过软件验收的 P2 实现，相对 P1 产品源码净减少 934 行。
+
+### 8.2 遗留代码闭包
+
+| 核验项 | 结果 |
+|---|---|
+| 类型与独立投影 | 活动源码中未发现旧 `DiscoveryRecord`、`DiscoverySource`、`NetworkContextView`、`NetworkRelation`、`RelationProjection`、`visible_discoveries`、`historical_discoveries` 的定义、导入或生产调用。Scoping、GDA 和 HVA 的结构消费者读取统一图的 `TopologySelection`；路径查询、CLI 导出、诊断事件与恢复均沿用 P2 迁移后的引用。 |
+| 原生工具与历史字段 | 检查了 Scoping、GDA、HVA 的注册、Schema、分派和 prompt。Scoping 注册 `submit_topology_update`，三个角色共享 `query_topology`。旧 `submit_discovery_update` 与查询字段 `include_historical` 无生产注册。测试中的 `include_historical` 和 `discovery_refs` 命中分别用于验证字段未注册和旧字段被拒绝。 |
+| SQLite 和 Repository | 从最终工作树实际创建临时库。版本为 v10，`foreign_key_check` 无错误，拓扑表只有 `topology_nodes`、`topology_edges`。旧 `network_views`、`network_relations`、`topology_discoveries` 及 `network_view`、`create_network_view`、`register_relations`、`append_topology_discoveries` 均未注册。 |
+| 合法 Discovery 术语 | `RequestDiscoveryAction`、`request_discovery`、`DISCOVER` 和 `discovery_report` 用于 HVA 发起的 scoped Scoping 委派及反馈。Discovery Leads 是 Case 的轻量调查线索。它们的生产消费者使用 P2 当前图和证据契约。 |
+| 文档和数据命中 | [README 的旧关系字段说明](../README.md#L217) 仍列有 `NetworkRelation`、`source_object`、`target_object`、`version_anchor` 等旧关系记录字段，会误导阅读初始化与拓扑契约的开发者。实际运行使用 `TopologyEdge` 及来源引用。按本次只读核验范围登记此处文档偏差。P1 历史记录、P2 删除清单及 CTBench 归档日志中的设备字段 `DiscoverySource` 保留原语义。 |
+
+闭包复核中，工具、SQLite、原生 Scoping/HVA 和拓扑回放共 56 项通过。Ruff 未定义名称和导入检查、暂存差异检查均通过。扫到名称相似的 `read_relation_projection` 时，核对了它实际返回当前图的授权查询结果。
+
+### 8.3 AGENTS.md 同步
+
+已更新 §1、§4、§4.2 和阶段边界。长期规则明确当前 Case 只有一张 Topology Pool，Parser 和 Agent 使用同一套节点、边，禁止双轨存储、独立 Discovery Record、兼容投影和拓扑认识历史。Evidence Pool、Topology Pool 和 E–C–H Graph 各负其责。结构关系只提供诊断上下文，结构路径不证明业务可达。Agent 负责开放认知，Host 负责确定性执行和数据完整性。
+
+### 8.4 冻结的软件回归基线
+
+**2187 passed，7 failed，1 skipped，新增失败 0。** 以下处理阶段为建议，具体整改需经相应阶段授权。
+
+| pytest node ID | 本次观察到的失败 | 建议处理阶段 |
+|---|---|---|
+| `tests/diagnosis/test_agent_roles.py::test_packaged_role_uses_full_prompt[diagnosis.verifier]` | Verifier blueprint 版本为 27，测试期望 25。 | P5，核对 HVA prompt 与角色契约。 |
+| `tests/unit/test_device_config_capability.py::test_permission_policy_allows_bgp_by_default` | `ReadPermissionPolicy.check` 拒绝 BGP 配置段，报 `config section not allowed by policy: bgp`。 | P3 授权边界审查时登记给独立的 Host 权限与 fixture 维护。 |
+| `tests/unit/test_p4_a_1_open_goal_and_assessments.py::test_collaborative_acquisition_before_premises_is_bounded_and_preserves_scope[True]` | 父级设备范围用例中，`permits_observation` 对 CE 的 BGP 配置读取返回 False，测试期望 True。 | P5，核对 HVA 父级委派与已有授权的交集。 |
+| `tests/unit/test_raw_outputs.py::test_committed_case_authority_and_legacy_observations` | 从已提交 Case 重开并读取 stdout 时，任务契约拒绝 BGP 配置段，报 `config section not allowed by task: bgp`。 | P3 Evidence Delivery 审查时核对归档 fixture 与当前任务授权。 |
+| `tests/verification/test_plan_admission.py::test_model_planner_proposes_policy_while_frr_profile_awaits_attestation` | 已记录一条验证计划，fake adapter 零次调用，测试期望一次。 | P5，复核验证计划的准入、能力证明与派发。 |
+| `tests/integration/test_p4_a_5_epistemic_recovery.py::test_shared_claims_drive_next_goal_and_configuration_rca[True]` | fixture 读取缺失的 `read_feedback`，Case 为 FAILED，期望 COMPLETED。 | P5，复核 GDA–HVA 反馈与诊断恢复。 |
+| `tests/integration/test_p4_a_5_epistemic_recovery.py::test_shared_claims_drive_next_goal_and_configuration_rca[False]` | 同一 fixture 缺少 `read_feedback`，Case 为 FAILED，期望 ABSTAINED。 | P5，复核反馈缺失分支与部分结论恢复。 |
+
+收尾沿用已通过验收的实现和测试断言。付费 LLM 调用为 0。
+
+### 8.5 P3 待审查
+
+| 事项 | 审查问题 |
+|---|---|
+| Task Interpretation 与自主 Scoping | 明确任务解释应交付的症状、意图和种子信息，以及 Scoping 自主决定调查方向的职责。 |
+| Capability Probe | 明确能力探测的职责、时机、授权、结果和成本。 |
+| Scoping Skip | 明确哪些 Case 条件和材料覆盖足以跳过初始 Scoping。 |
+| Authorization Boundary、Initial Seeds、Investigation Footprint、Exploration Frontier | 分清访问授权、起点、真实调查足迹与待查边界，以及各自更新依据。 |
+| Function Calling 与 Evidence Delivery | 检查工具投递、材料窗口、真实送达和接收方引用的契约。 |
+| Scoping Context Projection | 审查初始与后续上下文需要交付的授权、结构、证据和未解问题。 |
+| Investigation Budget | 审查调用、读取、归档/交付、上下文和耗时的预算边界。 |
+| Progress、Sufficiency 与 Termination | 分清调查进展、证据充分性和停止条件，保留实际缺口。 |
+
+这些事项在 P3 规格正式冻结后才进入代码实施。
+
+### 8.6 最终工作区
+
+基线提交及本节的文档补记提交位于 `codex/p2-unified-topology-pool`。用户原有的 `.gitignore` 修改仍未暂存，Git blob 为 `44b290c9975ec9495d2c32962e461f27e3f0dc28`。历史数据库、证据归档及其他忽略文件保留在原位置。
