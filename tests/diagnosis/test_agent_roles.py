@@ -116,30 +116,25 @@ def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -
 @pytest.mark.asyncio
 async def test_scoping_scope_interpretation_and_investigation_have_distinct_instructions() -> None:
     from anthill.case.interpretation import draft_interpretation
-    from anthill.diagnosis.scoping.agent import (
-        ModelScopingAgent,
-        ScopingAgentProposal,
-        ScopingAgentRequest,
-    )
+    from anthill.diagnosis.scoping.agent import ModelScopingAgent
+    from anthill.diagnosis.scoping.merge import TaskInterpretationProposal, propose_task_interpretation
 
     captured: list[str] = []
 
     class Model:
         async def propose(self, role, instructions, payload, schema):
             captured.append(instructions)
-            return ScopingAgentProposal()
+            assert set(payload) == {"question", "draft", "gaps", "readable_devices"}
+            return TaskInterpretationProposal()
 
         async def propose_tools(self, role, instructions, messages, tools):
             captured.append(instructions)
             return {"role": "assistant", "tool_calls": []}
 
     agent = ModelScopingAgent(Model())
-    await agent.interpret(ScopingAgentRequest(
-        case_id="case:1",
-        draft=draft_interpretation("VRRP dual master on CORE_SW_01"),
-        known_devices=("CORE_SW_01",),
-        readable_devices=("CORE_SW_01",),
-    ))
+    await propose_task_interpretation(
+        Model(), draft_interpretation("VRRP dual master on CORE_SW_01"), (), frozenset({"CORE_SW_01"}),
+    )
     await agent.propose_tools([{"role": "user", "content": "What adjacent devices share VLAN 120?"}], [])
     packaged = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
     assert "unresolved_constraint_quotes" in captured[0]

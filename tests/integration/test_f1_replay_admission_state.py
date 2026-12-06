@@ -6,6 +6,7 @@ from gda_fixtures import validate_scripted_turn
 from pydantic import ValidationError
 from test_diagnose_entry import scenario, write_dotenv
 
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
@@ -50,7 +51,7 @@ async def test_rejected_span_does_not_commit_domain_delta(tmp_path, fake_docker,
             })
 
     outcome = await VerificationCaseApplication(environment=env, domain_store=store,
-        model_factory=lambda _: Model()).start(StartDiagnosisCommand(
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model()).start(StartDiagnosisCommand(
             case_id='case:synthetic-replay', scenario_id='synthetic-replay',
             requested_read_devices={'CE'}, question='Destination 198.51.100.10 is unreachable from CE.',
         ))
@@ -79,7 +80,7 @@ async def test_historical_admission_shapes_then_independent_read(tmp_path, fake_
     class Model:
         async def propose(self, role, instructions, payload, schema):
             if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"seed_hints": ["CE"]})
             assert role == "diagnosis.general"
             calls.append(payload)
             rev = len(calls) - 1
@@ -114,7 +115,7 @@ async def test_historical_admission_shapes_then_independent_read(tmp_path, fake_
             return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "Replay complete"}})
 
     outcome = await VerificationCaseApplication(environment=env, domain_store=store,
-        model_factory=lambda _: Model()).start(StartDiagnosisCommand(
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model()).start(StartDiagnosisCommand(
             case_id="case:admission-replay", scenario_id="admission-replay",
             requested_read_devices={"CE"}, question="Destination 198.51.100.10 is unreachable from CE.",
         ))

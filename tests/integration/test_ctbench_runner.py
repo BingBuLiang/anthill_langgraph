@@ -5,6 +5,7 @@ from asyncio import CancelledError
 from collections import Counter
 from contextlib import nullcontext
 from argparse import Namespace
+from functools import partial
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from xml.etree.ElementTree import parse
@@ -17,6 +18,7 @@ from test_runtime_p01 import completion, tools_reply
 from test_runtime_p2a import verification_report
 
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -94,7 +96,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
             return completion(content={
                 "goal": {"symptoms": [{"symptom_id": "s1", "description": "CE eth1 cannot forward",
                                        "object_hints": ["CE"]}]},
-                "scope_prior": {"observation_targets": ["CE"]},
+                "seed_hints": ["CE"],
             })
         messages = wire["messages"]
         assert "These are static CTBench captures" in messages[0]["content"]
@@ -405,7 +407,7 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
         assert "hypothesis_refs" not in cli["function"]["parameters"]["properties"]
         replay_view = pack["authorized_investigation"]["static_replay"]
         assert "ip addr" in replay_view["commands_by_device"][client]
-        assert set(replay_view["commands_by_device"]) <= set(payload["authorized_boundary_devices"])
+        assert set(replay_view["commands_by_device"]) <= set(pack["authorized_investigation"]["network_read_operations_by_device"])
         scoping_turns.append(payload)
         if len(scoping_turns) == 1:
             return {"role": "assistant", "content": None, "tool_calls": [{
@@ -600,6 +602,11 @@ def test_trajectory_action_tags_follow_configuration(tmp_path, setting):
 ])
 def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch, scenario):
     """Exercise the CLI with synthetic captures and authoritative Case persistence."""
+    if scenario in {"scoping_budget", "mixed_fits", "mixed_pressure"}:
+        # Use an explicit small local cap to exercise pressure without changing the Case ledger.
+        monkeypatch.setattr(
+            runner, "_diagnose", partial(runner._diagnose, scoping_limits=ScopingLimits(max_raw_bytes=8192)),
+        )
     blocked = scenario.startswith("blocked_")
     source_lengths = {
         "four_archives": (2832, 2830, 217, 181),
@@ -708,7 +715,7 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
             return completion(content={
                 "goal": {"symptoms": [{"symptom_id": "s1", "description": "CE reports a routing issue",
                                        "object_hints": ["CE"]}]},
-                "scope_prior": {"observation_targets": ["CE"]},
+                "seed_hints": ["CE"],
             })
         payload, paired, windows = decode(wire)
         title = wire["messages"][0]["content"].splitlines()[0]

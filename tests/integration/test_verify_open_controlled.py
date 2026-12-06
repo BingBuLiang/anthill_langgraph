@@ -42,7 +42,7 @@ async def test_native_independent_updates_commit_and_reject_atomically(tmp_path)
         async def propose(self, role, instructions, payload, schema):
             return schema.model_validate({"goal": {"symptoms": [{
                 "symptom_id": "s1", "description": "CE route is impaired", "object_hints": ["CE"],
-            }]}, "scope_prior": {"observation_targets": ["CE"]}})
+            }]}, "seed_hints": ["CE"]})
 
         async def propose_tools(self, role, instructions, messages, tools):
             self.general += 1
@@ -85,7 +85,7 @@ async def test_open_verifier_cannot_read_denied_operation(tmp_path):
             if role == "diagnosis.scoping":
                 return schema.model_validate({"goal": {"symptoms": [{
                     "symptom_id": "s1", "description": "CE route is impaired", "object_hints": ["CE"],
-                }]}, "scope_prior": {"observation_targets": ["CE"]}})
+                }]}, "seed_hints": ["CE"]})
             if role == "diagnosis.general":
                 self.general += 1
                 if self.general == 1:

@@ -161,6 +161,7 @@ class GatekeepingReadGateway:
         self._case = case.model_copy(deep=True)
         self._capabilities = capabilities
         self._observations = observations
+        self._last_adapter_request_id: str | None = None
         # SDO-P0.4（审计 R-10）：`permissions` 是**必填**的显式策略，不再回退到
         # “全部已注册能力”。旧默认值会让漏传策略的装配点静默获得比
         # `TaskContract.allowed_operations` 更宽的权限（策略只白名单已注册能力，
@@ -233,6 +234,12 @@ class GatekeepingReadGateway:
             return
         self._capabilities.get(request.operation).validate_request(request)
 
+    def was_dispatched(self, request_id: str) -> bool:
+        """Distinguish Containerlab transport dispatch from adapter preflight."""
+        return request_id == getattr(
+            self._adapter, "last_dispatched_request_id", self._last_adapter_request_id,
+        )
+
     async def read(
         self, request: ReadRequest, *, timeout_seconds: float | None = None,
     ) -> ObservationRecord:
@@ -275,12 +282,15 @@ class GatekeepingReadGateway:
             # 查询执行占用的物理窗口，不是“事实有效区间”（契约 `ObservationRecord`
             # 对此有专门不变量）；被门禁拦截的请求没有查询，窗口保持 `None`。
             executed = True
+            self._last_adapter_request_id = request.request_id
             started = datetime.now(UTC)
             try:
                 async with timeout(timeout_seconds):
                     record = await self._read_adapter(request)
             except TimeoutError:
-                record = self._failure(request, ObservationStatus.TIMED_OUT, "CASE_DEADLINE")
+                record = self._failure(
+                    request, ObservationStatus.TIMED_OUT, "CASE_DEADLINE",
+                ).model_copy(update={"query_dispatched": self.was_dispatched(request.request_id)})
             finally:
                 ended = datetime.now(UTC)
             record = record.model_copy(

@@ -5,7 +5,7 @@ import json
 import pytest
 import test_runtime_p01 as runtime
 
-from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.network import READ_CLI
@@ -58,7 +58,7 @@ def mock_network(monkeypatch, captures, *, truncated=()):
 
 
 def read(device, command):
-    return "read_cli", {"device": device, "command": command}
+    return "read_cli", {"device": device, "command": command, "purpose": "Observe current interface structure."}
 
 
 async def diagnose(tmp_path, monkeypatch, provide, *, max_turns=12, max_reads=6):
@@ -72,15 +72,15 @@ async def diagnose(tmp_path, monkeypatch, provide, *, max_turns=12, max_reads=6)
                 return runtime.completion(content={
                     "goal": {"symptoms": [{"symptom_id": "s1", "description": "Connectivity degradation",
                                            "object_hints": list(DEVICES)}]},
-                    "scope_prior": {"observation_targets": list(DEVICES)},
+                    "seed_hints": list(DEVICES),
                 })
             payload = json.loads(messages[-1]["content"])
             prior = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
             role = "scoping" if messages[0]["content"].startswith("# Scoping Agent") else "diagnosis"
-            name, args = provide(role, payload, prior)
+            name, args, *extra = provide(role, payload, prior)
             assert name in {row["function"]["name"] for row in wire["tools"]}
             replies.append({"role": role, "tool": name, "arguments": args, "prior": prior})
-            return runtime.tools_reply(name, args)
+            return runtime.tools_reply(name, args, *extra)
         except Exception as exc:
             errors.append(exc)
             raise
@@ -91,7 +91,7 @@ async def diagnose(tmp_path, monkeypatch, provide, *, max_turns=12, max_reads=6)
             BudgetResource.NETWORK_READ: max_reads + 2, BudgetResource.LLM_CALL: max_turns + 4,
             BudgetResource.EVIDENCE_ACCESS: 40, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20,
         },
-        initial_scoping=InitialScopingLimits(max_reads=max_reads, max_turns=max_turns, max_no_progress=5),
+        scoping_limits=ScopingLimits(max_reads=max_reads, max_calls=max_turns, case_reserve=()),
         question="Investigate unexpected traffic behavior.",
     )
     if errors:
@@ -150,17 +150,19 @@ async def test_p2_t01_path_and_neighbor_use_same_persisted_edge(tmp_path, monkey
         if step == 3:
             assert prior[-1]["status"] == "COMMITTED"
             refs.update(prior[-1]["refs"])
-            return "query_topology", {"mode": "GET_RELATIONS", "relation_type": "PHYSICAL_LINK"}
-        if step in (4, 5):
-            feedback = prior[-1]["evidence_access_feedback"]
+            return (
+                "query_topology", {"mode": "GET_RELATIONS", "relation_type": "PHYSICAL_LINK"},
+                ("query_topology", {"mode": "GET_NEIGHBORS", "device": "ISP"}),
+                ("query_topology", path_action()),
+            )
+        if step == 4:
+            feedback = prior[0]["evidence_access_feedback"]
             [edge] = feedback["edges"]
             assert edge["id"] == refs["link"]
             [source] = edge["sources"]
             assert source["origin"] == "AGENT_PROPOSED"
             material.update(source)
-            if step == 4:
-                return "query_topology", {"mode": "GET_NEIGHBORS", "device": "ISP"}
-            return "query_topology", path_action()
+            assert {row["id"] for row in prior[1]["evidence_access_feedback"]["edges"]} == {refs["link"]}
         outcome = PathResult.model_validate(prior[-1]["evidence_access_feedback"]["path_result"])
         assert outcome.completeness == "COMPLETE" and outcome.operational_status == "UNVERIFIED"
         [hop] = outcome.paths[0].hops
@@ -361,24 +363,24 @@ async def test_p2_t12_explicit_current_removal_cascades_without_inventing_absenc
             refs.update(prior[-1]["refs"])
             return read("CE", unrelated)
         if step == 5:
-            return "query_topology", path_action()
+            return (
+                "submit_topology_update", action(refs["wire"], sources["CE"]),
+                ("query_topology", path_action()),
+                read("CE", removed),
+            )
         if step == 6:
-            path = PathResult.model_validate(prior[-1]["evidence_access_feedback"]["path_result"])
+            assert prior[0]["feedback"]["code"] == "TOPOLOGY_REMOVAL_REQUIRES_CURRENT_MATERIAL"
+            path = PathResult.model_validate(prior[1]["evidence_access_feedback"]["path_result"])
             assert path.paths[0].hops[0].edge_refs == (refs["wire"],)
-            return "submit_topology_update", action(refs["wire"], sources["CE"])
-        if step == 7:
-            assert prior[-1]["feedback"]["code"] == "TOPOLOGY_REMOVAL_REQUIRES_CURRENT_MATERIAL"
-            return read("CE", removed)
-        if step == 8:
             return read("CE", truncated)
-        if step == 9:
+        if step == 7:
             with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(write=False) as tx:
                 [incomplete] = [row for row in tx.observations("case:p01") if row.truncated]
             return "submit_topology_update", action(refs["wire"], incomplete.observation_id)
-        if step == 10:
+        if step == 8:
             assert prior[-1]["feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
             return "submit_topology_update", action(refs[target_kind], sources["removed"])
-        if step == 11:
+        if step == 9:
             assert set(prior[-1]["removed_refs"]) == {refs["wire"], refs[target_kind]}
             return "query_topology", path_action()
         path = PathResult.model_validate(prior[-1]["evidence_access_feedback"]["path_result"])

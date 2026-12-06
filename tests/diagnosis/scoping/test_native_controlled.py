@@ -5,9 +5,8 @@ from datetime import UTC, datetime
 import pytest
 
 from anthill.case.budget import BudgetLedger
+from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import (
-    InitialScopingLimits,
-    _scoping_context_view,
     investigate_structure,
 )
 from anthill.contracts.case import DiagnosisGoal
@@ -68,14 +67,17 @@ def context(*, evidence=False, operations=None):
 def test_scoping_view_retains_evidence_and_authorization_without_mutating_host_context():
     pack = context(evidence=True)
     original = pack.model_dump(mode="json", exclude_defaults=True)
-    view = _scoping_context_view(pack)
+    view = DiagnosisContextProjector.scoping_model_input(pack)
     assert view["diagnosis_goal"] == original["diagnosis_goal"]
     assert view["task_constraints"] == {
         key: value for key, value in original["task_constraints"].items()
-        if key not in {"readable_devices", "allowed_operations"}
+        if key not in {"revision", "readable_devices", "allowed_operations"}
     }
     assert view["authorized_investigation"] == original["authorized_investigation"]
-    assert view["evidence_summary"] == original["evidence_summary"]
+    assert view["evidence_summary"] == [
+        {key: value for key, value in row.items() if key != "version"}
+        for row in original["evidence_summary"]
+    ]
     assert "budget_stage" not in view
     assert pack.model_dump(mode="json", exclude_defaults=True) == original
 
@@ -95,7 +97,7 @@ def test_scoping_view_keeps_one_edge_with_multiple_sources():
         ) for origin, ref in (("AGENT_PROPOSED", "receipt:a"), ("OBSERVATION_DERIVED", "ev:b"))),
     )
     pack = context().model_copy(update={"topology": PackTopology(edges=(edge,))})
-    [visible] = _scoping_context_view(pack)["topology"]["edges"]
+    [visible] = DiagnosisContextProjector.scoping_model_input(pack)["topology"]["edges"]
     assert visible == edge.model_dump(mode="json", exclude_defaults=True)
 
 
@@ -133,11 +135,14 @@ async def exercise(pack, model, read, *, max_no_progress=3, read_budget=8,
     result = await investigate_structure(
         agent=ModelScopingAgent(model), delegation_id="scope:test", goal=goal, pack=lambda: pack,
         read=dispatch, load_skill=lambda _: (False, "UNAVAILABLE"), access=None,
-        budget=ledger if ledger is not None else BudgetLedger({BudgetResource.NETWORK_READ: read_budget}),
-        remaining_calls=lambda: 20, seconds=lambda: 30,
-        submit=submit, check_retry=check_retry,
+        available=lambda r: (
+            max_turns - model.calls if r is BudgetResource.LLM_CALL and isinstance(getattr(model, "calls", None), int)
+            else max_turns if r is BudgetResource.LLM_CALL
+            else ledger.available(r) if ledger is not None
+            else read_budget if r is BudgetResource.NETWORK_READ else 0
+        ), seconds=lambda: 30,
+        submit=submit, check_retry=check_retry, project=DiagnosisContextProjector.scoping_model_input,
         audit=lambda name, data: events.append((name, data)),
-        limits=InitialScopingLimits(max_turns=max_turns, max_no_progress=max_no_progress),
     )
     return result, events
 
@@ -157,10 +162,9 @@ async def test_malformed_update_isolates_reads_and_blocks_dependent_end(sibling)
                         "name": sibling, "arguments": arguments}},
                 ]}
             payload = json.loads(messages[-1]["content"])
-            assert payload["admission_feedback"]["code"] == "json_invalid"
-            if sibling == "return_result":
-                assert payload["phase"] == "CLOSING"
-                assert tool_names(tools) == {"submit_topology_update", "return_result"}
+            assert "admission_feedback" not in payload
+            bad = next(row for row in messages if row.get("tool_call_id") == "bad")
+            assert json.loads(bad["content"])["code"] == "json_invalid"
             return {"role": "assistant", "tool_calls": [
                 {"type": "function", "id": "done", "function": {
                     "name": "return_result", "arguments": "{}"}},
@@ -220,7 +224,7 @@ async def test_parallel_tool_calls_execute_and_preserve_complete_history():
             assert [call["id"] for call in messages[0]["tool_calls"]] == ["first", "second"]
             assert [row["tool_call_id"] for row in messages[1:3]] == ["first", "second"]
             assert all(json.loads(row["content"])["status"] == "executed" for row in messages[1:3])
-            assert json.loads(messages[-1]["content"])["admission_feedback"] is None
+            assert "admission_feedback" not in json.loads(messages[-1]["content"])
             return {"role": "assistant", "content": None, "tool_calls": [{"id": "final", "type": "function", "function": {"name": "return_result", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
 
     seen = []
@@ -232,7 +236,7 @@ async def test_parallel_tool_calls_execute_and_preserve_complete_history():
     (returned, stop, calls), events = await exercise(context(), model, read)
     assert seen == ["CE", "CE"]
     assert stop == "RETURN_RESULT" and calls == 2 and returned.unresolved == ("Peer",)
-    assert [e[1]["status"] for e in events if e[0] == "scoping_turn"] == ["EXECUTED", "EXECUTED", "ACCEPTED"]
+    assert [e[1]["status"] for e in events if e[0] == "scoping_tool_result"] == ["EXECUTED", "EXECUTED", "ACCEPTED"]
 
 
 async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_response():
@@ -268,7 +272,9 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
         def raw_turn_capacity(self): return 8192
         def dispatch_working_set(self, *_args, **_kwargs): pass
         def revalidate_detached(self, state, _invocation): return state
-        def confirm_working_set(self, _, windows): self.receipts.extend(windows)
+        def confirm_working_set(self, _, windows):
+            self.receipts.extend(windows)
+            return ()
 
     access = Access()
     class Model:
@@ -303,15 +309,14 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
         return True, None, f"obs:{read_count}"
     result = await investigate_structure(agent=ModelScopingAgent(Model()), delegation_id="scope:test",
         goal=goal, pack=context, read=read, load_skill=lambda _: (False, None), access=access,
-        budget=BudgetLedger({BudgetResource.NETWORK_READ: 8}),
-        remaining_calls=lambda: 20, seconds=lambda: 30, audit=lambda *_: None,
-        limits=InitialScopingLimits(max_turns=4, max_no_progress=3))
+        available=lambda r: 4 if r is BudgetResource.LLM_CALL else 8 if r is BudgetResource.NETWORK_READ else access.available(r), seconds=lambda: 30, audit=lambda *_: None,
+        project=DiagnosisContextProjector.scoping_model_input)
     assert result[1] == "RETURN_RESULT"
     assert len(access.receipts) == 2
 
 
 async def test_batch_revalidates_calls_and_read_budget():
-    ledger = BudgetLedger({BudgetResource.NETWORK_READ: 3})
+    ledger = BudgetLedger({BudgetResource.NETWORK_READ: 1})
     seen = []
 
     class BatchModel:
@@ -330,11 +335,9 @@ async def test_batch_revalidates_calls_and_read_budget():
                 ]}
             responses = messages[-4:-1]
             assert [row["tool_call_id"] for row in responses] == ["unauthorized", "first", "second"]
-            assert json.loads(responses[0]["content"])["code"] == "TOOL_NOT_ADMITTED"
+            assert json.loads(responses[0]["content"])["code"] == "DISCOVER_DEVICE_NOT_AUTHORIZED"
             assert json.loads(responses[1]["content"])["status"] == "executed"
-            assert json.loads(responses[2]["content"]) == {
-                "status": "SKIPPED", "code": "SKIPPED_BUDGET_EXHAUSTED", "resource": "NETWORK_READ",
-            }
+            assert json.loads(responses[2]["content"])["feedback"]["code"] == "NO_BUDGET"
             return {"role": "assistant", "tool_calls": [{"id": "done", "type": "function",
                 "function": {"name": "return_result", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
 
@@ -348,12 +351,12 @@ async def test_batch_revalidates_calls_and_read_budget():
 
     (returned, stop, calls), _ = await exercise(context(), BatchModel(), read,
         read_with_budget=True, ledger=ledger)
-    assert seen == [True]
+    assert seen == [True, False]
     assert ledger.used[BudgetResource.NETWORK_READ] == 1
     assert stop == "RETURN_RESULT" and calls == 2 and returned.unresolved == ("Peer",)
 
 
-async def test_terminal_action_conflicts_with_reads_and_batch_executes_nothing():
+async def test_terminal_action_rejects_reads_individually():
     class Model:
         async def propose_tools(self, role, instructions, messages, tools):
             def call(call_id, name, args):
@@ -375,12 +378,14 @@ async def test_terminal_action_conflicts_with_reads_and_batch_executes_nothing()
         return False, {"code": "READ_FAILED"}
 
     (returned, stop, calls), events = await exercise(context(), Model(), read)
-    assert not seen and stop == "RETURN_RESULT" and calls == 2
+    assert not seen and stop == "RETURN_RESULT" and calls == 1
     assert returned.unresolved == ("Peer",)
-    assert [event[1]["status"] for event in events if event[0] == "scoping_turn"] == ["REJECTED", "ACCEPTED"]
+    assert [event[1]["status"] for event in events if event[0] == "scoping_tool_result"] == [
+        "REJECTED", "REJECTED", "ACCEPTED",
+    ]
 
 
-async def test_batch_actions_do_not_increase_six_model_turn_limit():
+async def test_batch_actions_without_new_material_do_not_avoid_stall():
     class Model:
         def __init__(self):
             self.calls = 0
@@ -395,8 +400,8 @@ async def test_batch_actions_do_not_increase_six_model_turn_limit():
         seen.append(proposal.device)
         return True, None
     (_, stop, calls), _ = await exercise(context(), model, read, max_turns=6)
-    assert stop == "SCOPING_MODEL_TURN_LIMIT" and calls == model.calls == 6
-    assert len(seen) == 10  # The final request is reserved for closure.
+    assert stop == "SCOPING_NO_PROGRESS" and calls == model.calls == 2
+    assert len(seen) == 4
 
 
 async def test_evidence_batch_delivers_every_result():
@@ -445,7 +450,7 @@ async def test_evidence_batch_delivers_every_result():
         def revalidate_detached(self, state, _invocation):
             return state
         def confirm_working_set(self, *_):
-            pass
+            return ()
 
     access = Access()
     def call(id, name, args):
@@ -469,9 +474,9 @@ async def test_evidence_batch_delivers_every_result():
         identity={"device": "CE"}),), structural_unknowns=("Peer?",), expected_result="Peer", boundary_devices=("CE",))
     returned, stop, calls = await investigate_structure(
         agent=ModelScopingAgent(Model()), delegation_id="scope:test", goal=goal, pack=lambda: current[0],
-        read=lambda *_: None, load_skill=lambda _: (False, None), access=access, budget=ledger,
-        remaining_calls=lambda: 20, seconds=lambda: 30, audit=lambda *_: None,
-        limits=InitialScopingLimits(max_turns=4, max_no_progress=3),
+        read=lambda *_: None, load_skill=lambda _: (False, None), access=access,
+        available=lambda r: 4 if r is BudgetResource.LLM_CALL else ledger.available(r), seconds=lambda: 30, audit=lambda *_: None,
+        project=DiagnosisContextProjector.scoping_model_input,
     )
     assert stop == "RETURN_RESULT" and calls == 2 and returned.sufficiency == "PARTIAL"
     assert access.deliveries == ["ev:1", "ev:2"]
@@ -481,7 +486,7 @@ async def test_evidence_batch_delivers_every_result():
 async def test_zero_read_budget_still_returns_existing_evidence():
     def finish(messages, tools):
         payload = json.loads(messages[-1]["content"])
-        assert payload["remaining_network_reads"] == 0
+        assert payload["remaining_resources"]["NETWORK_READ"] == 0
         assert payload["context_pack"]["evidence_summary"][0]["evidence_id"] == "ev:existing"
         return "return_result", {"summary": "Peer state was present in the context."}
 
@@ -490,11 +495,10 @@ async def test_zero_read_budget_still_returns_existing_evidence():
     assert stop == "RETURN_RESULT" and calls == 1 and returned.summary
 
 
-async def test_zero_read_budget_hides_acquisition_but_preserves_finish():
+async def test_zero_read_budget_preserves_cache_lookup_and_finish():
     def finish(messages, tools):
-        assert json.loads(messages[-1]["content"])["remaining_network_reads"] == 0
-        assert "read_network" not in tool_names(tools)
-        assert "read_cli" not in tool_names(tools)
+        assert json.loads(messages[-1]["content"])["remaining_resources"]["NETWORK_READ"] == 0
+        assert "read_network" in tool_names(tools)
         return "return_result", {"unresolved": ["Peer state"]}
 
     (returned, stop, calls), _ = await exercise(
@@ -534,9 +538,9 @@ async def test_native_messages_keep_one_projected_snapshot():
         boundary_devices=("CE",))
     returned, stop, calls = await investigate_structure(
         agent=ModelScopingAgent(model), delegation_id="scope:test", goal=goal, pack=lambda: pack,
-        read=lambda *_: None, load_skill=lambda _: (True, None), access=None, budget=budget,
-        remaining_calls=lambda: 20, seconds=lambda: 30,
-        audit=lambda *_: None, limits=InitialScopingLimits(max_turns=4),
+        read=lambda *_: None, load_skill=lambda _: (True, None), access=None,
+        available=lambda r: max(0, 4 - budget.used.get(r, 0)) if r is BudgetResource.LLM_CALL else budget.available(r), seconds=lambda: 30,
+        audit=lambda *_: None, project=DiagnosisContextProjector.scoping_model_input,
     )
     assert stop == "RETURN_RESULT" and calls == 4 and returned.unresolved == ("Peer",)
 
@@ -609,7 +613,7 @@ async def test_unauthorized_device_is_rejected_even_if_model_calls_it():
         assert schema["properties"]["device"]["enum"] == ["CE"]
         return "read_network", {**READ, "device": "ISP"}
     def finish(messages, tools):
-        assert json.loads(messages[-2]["content"])["code"] == "TOOL_NOT_ADMITTED"
+        assert json.loads(messages[-2]["content"])["code"] == "DISCOVER_DEVICE_NOT_AUTHORIZED"
         return "return_result", {"unresolved": ["ISP peer state"], "limitations": ["ISP access denied"]}
     model = ScriptedNativeModel([attempt, finish])
     (returned, stop, calls), _ = await exercise(context(), model, no_read)

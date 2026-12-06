@@ -1,8 +1,7 @@
 """Verify the first StructuredModel input through the Case Application."""
 
-from asyncio import sleep, to_thread
+from asyncio import CancelledError, sleep, to_thread
 from collections import Counter
-from dataclasses import replace
 from inspect import isawaitable
 from json import dumps
 
@@ -13,7 +12,7 @@ from test_diagnose_entry import LAB, _peer_summary, scenario, write_dotenv
 from test_p4_a_2_vertical_slices import event_rows
 
 from anthill.case.application import VerificationCaseApplication
-from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
@@ -21,7 +20,8 @@ from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
-from anthill.network.containerlab import ContainerlabTopology, DockerExecTransport
+from anthill.network.containerlab import DockerExecTransport
+from anthill.network.adapters.containerlab import ContainerlabReadGateway
 from anthill.network.environment import LabEnvironment
 from anthill.network.frr import READ_BGP_PEER_STATUS
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
@@ -49,7 +49,7 @@ BGP_READ = {
     "scope": {"vrf": "default", "afi_safi": "ipv4"},
     "purpose": "Identify CE peer leads",
 }
-DEFAULT_LIMITS = InitialScopingLimits()
+DEFAULT_LIMITS = ScopingLimits(case_reserve=())
 EMPTY_TURN = {"hypotheses": [], "critical_unknowns": []}
 
 
@@ -63,6 +63,8 @@ class Model:
         self.first_gda = None
         self.structured_turns = []
         self.tool_feedback = None
+        self.tool_result = None
+        self.native_tools = []
         self.pending_general = []
 
     async def propose_tools(self, role, instructions, messages, tools):
@@ -91,6 +93,9 @@ class Model:
                 "id": "turn", "type": "function", "function": {
                     "name": name, "arguments": dumps(args)},
             }]}
+        self.native_tools.append({row["function"]["name"] for row in tools})
+        self.tool_result = next((loads(row["content"]) for row in reversed(messages[:-1])
+                                 if row.get("role") == "tool"), {})
         self.tool_feedback = next((loads(row["content"]).get("evidence_access_feedback")
             for row in reversed(messages[:-1]) if row.get("role") == "tool"
             and loads(row["content"]).get("evidence_access_feedback") is not None), None)
@@ -113,11 +118,7 @@ class Model:
         self.roles.append(role)
         if role == "diagnosis.scoping":
             proposal = {
-                "scope_prior": {
-                    "observation_targets": ["CE"],
-                    "protocol_domains": self.interpret_domains,
-                    "context_need_proposals": self.context_needs,
-                }
+                "seed_hints": ["CE"],
             }
             if "goal" not in payload["draft"]:
                 proposal["goal"] = {
@@ -151,7 +152,6 @@ async def run(
     reads=8,
     call_limit=16,
     raw_allowed=True,
-    probe=True,
     wall_seconds=600,
     expect_gda=True,
     question=None,
@@ -179,8 +179,7 @@ async def run(
                 {READ_BGP_PEER_STATUS} if protocol == "bgp" else {READ_CLI}
             ),
         ),
-        probe_capabilities=probe,
-        initial_scoping=limits,
+        scoping_limits=limits or ScopingLimits(max_calls=0, case_reserve=()),
         wall_time_seconds=wall_seconds,
         allow_model_raw_output=raw_allowed,
         quotas={BudgetResource.NETWORK_READ: reads, BudgetResource.LLM_CALL: call_limit},
@@ -214,7 +213,6 @@ def save_capture(path, model, result):
                     for event in result.diagnosis_trace
                     if event["kind"]
                     in {
-                        "capability_probe",
                         "scoping_proposal",
                         "scoping_started",
                         "scoping_turn",
@@ -235,17 +233,17 @@ def save_capture(path, model, result):
 
 async def test_read_limit_preserves_lookup_and_denies_acquisition(tmp_path, monkeypatch, fake_docker):
     def finish(payload):
-        assert payload["remaining_network_reads"] == 0
-        assert payload["admission_feedback"]["code"] == "TOOL_NOT_EXPOSED"
+        assert payload["remaining_resources"]["NETWORK_READ"] == 0
+        assert model.tool_result["feedback"]["stage"] == "HOST_ADMISSION"
         return {"return_result": {"unresolved": ["Peer path"]}}
 
     different = {**BGP_READ, "scope": {"vrf": "other", "afi_safi": "ipv4"}}
     model = Model([{"read_network": BGP_READ}, {"read_network": BGP_READ},
                    {"read_network": different}, finish])
     _, _, result = await run(tmp_path, monkeypatch, fake_docker, model,
-                             limits=InitialScopingLimits(max_reads=1, max_no_progress=3))
-    turns = event_rows(result, "scoping_turn")
-    assert [row["status"] for row in turns] == ["EXECUTED", "REJECTED", "REJECTED", "ACCEPTED"]
+                             limits=ScopingLimits(max_reads=1, case_reserve=()))
+    turns = event_rows(result, "scoping_tool_result")
+    assert [row["status"] for row in turns] == ["EXECUTED", "EXECUTED", "REJECTED", "ACCEPTED"]
     assert event_rows(result, "scoping_result")[0]["physical_reads"] == 1
 
 
@@ -316,8 +314,8 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     assert pack["investigation_scope"]["fault_search_targets"] == ["CE"]
     assert pack["task_constraints"]["excluded_fault_targets"] == ["ISP"]
     assert pack["device_platforms"] == {"CE": "frr", "ISP": "frr"}
-    assert pack["device_capabilities"]["CE"][READ_BGP_PEER_STATUS] == "SUPPORTED"
-    assert pack["remaining_budget"]["NETWORK_READ"] == 6  # One probe, one observation.
+    assert not pack.get("device_capabilities", {}).get("CE", {}).get(READ_BGP_PEER_STATUS)
+    assert pack["remaining_budget"]["NETWORK_READ"] == 7
     assert payload["remaining_llm_calls"] == pack["remaining_budget"]["LLM_CALL"] == 14
     assert pack["evidence_summary"][0]["fact"]["peers"][0]["state"] == "Established"
     assert "raw_text" not in pack["evidence_summary"][0]["fact"]
@@ -327,7 +325,7 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     assert pack["scoping_result"]["unresolved"]
     assert event_rows(result, "scoping_started")[0]["parent_action_id"] is None
     assert event_rows(result, "scoping_result")[0]["physical_reads"] == 1
-    assert sum("exec" in call for call in fake_docker.calls()) == 2
+    assert sum("exec" in call for call in fake_docker.calls()) == 1
     assert not event_rows(result, "diagnosis_read")
     wire = dumps(payload)
     assert all(item not in wire for item in (SECRET, LAB, "203.0.113.0/24", "inject_fault"))
@@ -368,13 +366,13 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
                 "operation": "read",
                 "stream": "stdout",
                 "line": 1,
-                "observation_ids": [pack["read_feedback"]["observation_id"]],
+                "observation_ids": [pack["observation_summary"][0]["observation_id"]],
             }
         }
 
     def finish(payload):
         [window] = payload["evidence_working_set"]
-        source = window["observation_id"]
+        source = f"receipt:{window['receipt_id']}"
         return {
             "submit_topology_update": {
                 "objects": [{
@@ -473,31 +471,6 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     save_capture(tmp_path / "ospf-capture.json", model, result)
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_probe_runs_without_context_need_and_toggle(
-    tmp_path, monkeypatch, fake_docker, enabled
-):
-    monkeypatch.setattr("anthill.case.scoping.seed_initial_scoping", lambda *a, **kw: None)
-
-    model = Model([{"return_result": {"summary": "No queried state", "unresolved": ["Runtime"]}}])
-    _, _, result = await run(
-        tmp_path,
-        monkeypatch,
-        fake_docker,
-        model,
-        limits=InitialScopingLimits() if enabled else None,
-        question="A baseline observation on CE has changed.",
-    )
-    assert not event_rows(result, "scoping_approved")[0]["context_need_seeds"]
-    assert event_rows(result, "capability_probe")[0]["probed_devices"] == ["CE"]
-    pack = model.first_gda["context_pack"]
-    assert pack["device_capabilities"]["CE"][READ_BGP_PEER_STATUS] == "SUPPORTED"
-    assert "findings" not in pack.get("scoping_result", {})
-    assert bool(event_rows(result, "scoping_result")) is enabled
-    assert model.roles.count("diagnosis.scoping") == 1 + int(enabled)
-    assert sum("exec" in call for call in fake_docker.calls()) == 1
-
-
 async def test_explicit_out_of_domain_skill_load_is_advisory(tmp_path, monkeypatch, fake_docker):
     def request_skill(payload):
         pack = payload["context_pack"]
@@ -516,7 +489,7 @@ async def test_explicit_out_of_domain_skill_load_is_advisory(tmp_path, monkeypat
     model = Model([], [request_skill, check_skill], interpret_domains=("bgp",))
     _, store, _ = await run(
         tmp_path, monkeypatch, fake_docker, model,
-        limits=None, probe=False,
+        limits=None,
     )
     assert not any("exec" in call for call in fake_docker.calls())
     with store.transaction(write=False) as tx:
@@ -525,19 +498,21 @@ async def test_explicit_out_of_domain_skill_load_is_advisory(tmp_path, monkeypat
 
 
 async def test_failed_read_and_empty_context_still_start_gda(tmp_path, monkeypatch, fake_docker):
-    model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}])
+    model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}},
+                   {"return_result": {"unresolved": ["Peer state"]}}])
     _, store, result = await run(
         tmp_path,
         monkeypatch,
         fake_docker,
         model,
         protocol="ospf",
-        limits=InitialScopingLimits(max_no_progress=1),
+        limits=ScopingLimits(case_reserve=()),
         exec_responses={"stderr": "daemon not available", "code": 2},
     )
     pack = model.first_gda["context_pack"]
     assert pack["observation_summary"][0]["status"] != "SUCCEEDED"
-    assert pack["observation_summary"][0]["error_code"] == pack["scoping_result"]["stop_reason"]
+    assert pack["observation_summary"][0]["error_code"] in pack["scoping_result"]["limitations"]
+    assert pack["scoping_result"]["stop_reason"] == "RETURN_RESULT"
     assert pack["scoping_result"]["outcome"] == "BLOCKED"
     assert pack["scoping_result"]["limitations"]
     assert not pack["evidence_summary"]
@@ -570,8 +545,10 @@ async def test_scoping_timeout_and_archive_failure_settle_the_dispatched_read(
 
         monkeypatch.setattr(DockerExecTransport, "exec_read_only", time_out_read)
     _, store, result = await run(
-        tmp_path, monkeypatch, fake_docker, model, protocol="ospf", probe=False,
+        tmp_path, monkeypatch, fake_docker, model, protocol="ospf",
         exec_responses={"stdout": RAW} if archive_failure else {"delay": 2},
+        expected_status=CaseStatus.FAILED if archive_failure else CaseStatus.ABSTAINED,
+        expect_gda=not archive_failure,
     )
     [read] = event_rows(result, "scoping_read")
     assert read["physical_reads"] == 1
@@ -591,20 +568,44 @@ async def test_scoping_timeout_and_archive_failure_settle_the_dispatched_read(
             assert observation.error_code == "COMMAND_TIMEOUT"
 
 
+@pytest.mark.parametrize("dispatched", [False, True])
+async def test_scoping_cancellation_settles_only_dispatched_reads(
+    tmp_path, monkeypatch, fake_docker, dispatched,
+):
+    async def cancel_read(*args, **kwargs):
+        raise CancelledError
+
+    if dispatched:
+        monkeypatch.setattr(DockerExecTransport, "exec_read_only", cancel_read)
+    else:
+        monkeypatch.setattr(ContainerlabReadGateway, "_verified_node", cancel_read)
+    model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}])
+    with pytest.raises(CancelledError):
+        await run(tmp_path, monkeypatch, fake_docker, model, protocol="ospf")
+    store = SQLiteDomainStore(tmp_path / "case.db", read_only=True)
+    with store.transaction(write=False) as tx:
+        [case_id] = tx.case_ids()
+        _, budget = tx.budget(case_id, "VERIFICATION")
+        assert budget.used.get(BudgetResource.NETWORK_READ, 0) == int(dispatched)
+        assert not budget.reservations
+        assert not tx.observations(case_id) and not tx.evidence(case_id)
+        assert not tx.topology(case_id).edges
+        events = tx.diagnosis_events(case_id)
+        [read] = [row["payload"] for row in events if row["kind"] == "scoping_read_interrupted"]
+        assert read["query_dispatched"] is dispatched
+        [scoping] = [row["payload"] for row in events if row["kind"] == "scoping_interrupted"]
+        assert scoping["stop_reason"] == "CANCELLED"
+    assert model.first_gda is None
+
+
 async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_docker):
     def bad_command(payload):
-        assert payload["admission_feedback"]["code"] == "TOOL_NOT_ADMITTED"
+        assert model.tool_result["code"] == "DISCOVER_DEVICE_NOT_AUTHORIZED"
         return {"read_cli": {"device": "CE", "command": "configure terminal", "purpose": "Denied"}}
 
     def reject_summary(payload):
-        assert payload["admission_feedback"]["code"] == "MODE_SWITCH_OR_WRITE_DENIED"
-        return {
-            "return_result": {
-                "summary": "Fabricated topology.",
-                "observation_refs": ["obs:fake"],
-                "unresolved": ["State"],
-            }
-        }
+        assert model.tool_result["feedback"]["code"] == "MODE_SWITCH_OR_WRITE_DENIED"
+        return {"return_result": {"unresolved": ["Authorized state remains unknown."]}}
 
     model = Model(
         [
@@ -621,14 +622,12 @@ async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_d
         fake_docker,
         model,
         protocol="ospf",
-        limits=InitialScopingLimits(max_no_progress=3),
+        limits=ScopingLimits(case_reserve=()),
     )
     assert not any("exec" in row for row in fake_docker.calls())
     assert (
         event_rows(result, "scoping_result")[0]["stop_reason"] == "RETURN_RESULT"
     )
-    assert any(row.get("reason", {}).get("stage") == "TOOL_ARGUMENT_VALIDATION"
-               for row in event_rows(result, "scoping_turn") if row.get("reason"))
     assert not model.first_gda["context_pack"].get("observation_summary")
     with store.transaction(write=False) as tx:
         assert not tx.observations(result.case_id) and not tx.findings(result.case_id)
@@ -638,7 +637,7 @@ async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_d
     "reads, expected",
     [
         (2, "NO_SAFE_READ_SCOPE"),
-        (8, "SCOPING_MODEL_TURN_LIMIT"),
+        (8, "SCOPING_MODEL_BUDGET"),
     ],
 )
 async def test_physical_budget_and_model_turn_limits(
@@ -656,15 +655,15 @@ async def test_physical_budget_and_model_turn_limits(
         model,
         protocol="ospf",
         reads=reads,
-        limits=InitialScopingLimits(max_turns=1, max_no_progress=1),
+        limits=ScopingLimits(max_calls=1, case_reserve=((BudgetResource.NETWORK_READ, 2),)),
     )
     if reads == 2:
-        assert event_rows(result, "initial_scoping_skipped")[0]["reason"] == expected
+        assert event_rows(result, "scoping_result")[0]["stop_reason"] == expected
         assert model.first_gda["remaining_llm_calls"] == 15
     else:
         scoping = event_rows(result, "scoping_result")[0]
         assert scoping["stop_reason"] == expected
-        assert model.structured_turns[0]["phase"] == "CLOSING"
+        assert model.native_tools[0] == {"return_result", "submit_topology_update"}
         assert scoping["physical_reads"] == 0
         assert model.first_gda["remaining_llm_calls"] == 14
     assert model.first_gda["context_pack"]["remaining_budget"]["NETWORK_READ"] >= 2
@@ -672,8 +671,9 @@ async def test_physical_budget_and_model_turn_limits(
 
 async def test_scoping_reserves_global_model_calls(tmp_path, monkeypatch, fake_docker):
     model = Model([])
-    _, _, result = await run(tmp_path, monkeypatch, fake_docker, model, call_limit=3)
-    assert event_rows(result, "scoping_result")[0]["stop_reason"] == "DIAGNOSIS_MODEL_CALL_RESERVED"
+    _, _, result = await run(tmp_path, monkeypatch, fake_docker, model, call_limit=3,
+                             limits=ScopingLimits(case_reserve=((BudgetResource.LLM_CALL, 3),)))
+    assert event_rows(result, "scoping_result")[0]["stop_reason"] == "SCOPING_MODEL_BUDGET"
     assert model.first_gda["remaining_llm_calls"] == 3
 
 
@@ -688,8 +688,7 @@ async def test_scoping_local_deadline_hands_off(tmp_path, monkeypatch, fake_dock
         monkeypatch,
         fake_docker,
         model,
-        probe=False,
-        limits=InitialScopingLimits(seconds=0.05),
+        limits=ScopingLimits(seconds=0.05, case_reserve=()),
     )
     assert event_rows(result, "scoping_result")[0]["stop_reason"] == "SCOPING_DEADLINE"
     assert model.first_gda["remaining_llm_calls"] == 15
@@ -706,18 +705,16 @@ async def test_case_deadline_is_not_restarted_after_scoping(tmp_path, monkeypatc
         monkeypatch,
         fake_docker,
         model,
-        probe=False,
         wall_seconds=3,
         expect_gda=False,
     )
     assert event_rows(result, "scoping_result")[0]["stop_reason"] == "SCOPING_DEADLINE"
-    assert event_rows(result, "diagnosis_stopped")[0]["stop_code"] == "LLM_CASE_DEADLINE"
+    assert event_rows(result, "diagnosis_stopped")[0]["stop_code"] == "SCOPING_DEADLINE"
     assert model.roles == ["diagnosis.scoping"]
 
 
-@pytest.mark.parametrize("probe", [False, True])
-async def test_initial_scoping_owns_open_need_and_shares_probe_budget(
-    tmp_path, monkeypatch, fake_docker, probe,
+async def test_initial_scoping_owns_open_need_and_without_automatic_probe(
+    tmp_path, monkeypatch, fake_docker,
 ):
     from anthill.case.diagnosis_trace import recover_diagnosis_trace
 
@@ -728,12 +725,12 @@ async def test_initial_scoping_owns_open_need_and_shares_probe_budget(
         ]
         assert not pack.get("observation_summary") and not pack["evidence_summary"]
         assert not pack["context_needs"].get("resolved")
-        assert sum("exec" in call for call in fake_docker.calls()) == int(probe)
+        assert sum("exec" in call for call in fake_docker.calls()) == 0
         with SQLiteDomainStore(tmp_path / "case.db", read_only=True).transaction(write=False) as tx:
             revision, budget = tx.budget("case:initial", "VERIFICATION")
-            assert revision == 0
-            assert budget.used.get(BudgetResource.NETWORK_READ, 0) == int(probe)
-            assert budget.used[BudgetResource.LLM_CALL] == 1  # Task interpretation.
+            assert revision >= 0
+            assert budget.used.get(BudgetResource.NETWORK_READ, 0) == 0
+            assert budget.used[BudgetResource.LLM_CALL] >= 1
             assert budget.reservations == {}
             assert tx.get("case:initial").status is CaseStatus.RUNNING
             assert tx.context("case:initial").need(need["need_id"]).status.value == "PENDING"
@@ -752,21 +749,23 @@ async def test_initial_scoping_owns_open_need_and_shares_probe_budget(
         }
 
     question = "Which BGP peers does CE report?"
-    model = Model([read, commit], interpret_domains=("bgp",), context_needs=({
+    need = {
         "kind": "LOGICAL_RELATION", "answer_target": "BGP_PEER_LEAD",
         "question": question, "purpose": "Identify peer leads.",
         "related_object_hints": ["CE"], "related_symptom_indices": [0],
-    },))
-    _, store, result = await run(tmp_path, monkeypatch, fake_docker, model, probe=probe)
+    }
+    model = Model([{"submit_topology_update": {"context_need_updates": [need]}},
+                   read, commit], interpret_domains=("bgp",), context_needs=(need,))
+    _, store, result = await run(tmp_path, monkeypatch, fake_docker, model)
     [dispatch] = event_rows(result, "scoping_read")
-    [update] = event_rows(result, "scoping_topology_committed")
+    [_, update] = event_rows(result, "scoping_topology_committed")
     assert dispatch["physical_reads"] == 1
-    assert dispatch["remaining_network_reads"] == 7 - int(probe)
-    assert len(event_rows(result, "capability_probe_dispatched")) == int(probe)
-    assert sum("exec" in call for call in fake_docker.calls()) == 1 + int(probe)
+    assert dispatch["remaining_network_reads"] == 7 - 0
+    assert len(event_rows(result, "capability_probe_dispatched")) == 0
+    assert sum("exec" in call for call in fake_docker.calls()) == 1 + 0
     pack = model.first_gda["context_pack"]
     assert set(update["topology_refs"]) <= set(pack["scoping_result"]["topology_refs"])
-    assert pack["remaining_budget"]["NETWORK_READ"] == 7 - int(probe)
+    assert pack["remaining_budget"]["NETWORK_READ"] == 7 - 0
     assert "discovery_feedback" not in pack
     reopened = SQLiteDomainStore(store.path, read_only=True)
     with reopened.transaction(write=False) as tx:
@@ -783,7 +782,7 @@ async def test_initial_scoping_owns_open_need_and_shares_probe_budget(
     checkpoint = recover_diagnosis_trace(reopened, result.case_id)
     [stage] = checkpoint["budgets"]
     assert stage == "VERIFICATION"
-    assert checkpoint["budgets"][stage]["used"]["NETWORK_READ"] == 1 + int(probe)
+    assert checkpoint["budgets"][stage]["used"]["NETWORK_READ"] == 1 + 0
     assert checkpoint["budgets"][stage]["pending_leases"] == {}
     assert "discovery_rounds" not in checkpoint and "discovery_events" not in checkpoint
 
@@ -796,7 +795,7 @@ async def test_diagnosis_checkpoint_modes_read_scoping_records_locally(
     from anthill.entrypoints.cli import main
 
     model = Model([{"read_network": BGP_READ}, {"return_result": {"unresolved": ["RIB"]}}])
-    _, store, result = await run(tmp_path, monkeypatch, fake_docker, model, probe=False)
+    _, store, result = await run(tmp_path, monkeypatch, fake_docker, model)
     previous_calls = fake_docker.calls()
     base = ["resume", "--case-id", result.case_id, "--state-db", str(store.path)]
     for mode in ("--diagnosis", "--project-diagnosis"):
@@ -828,7 +827,7 @@ async def test_session_start_rejects_budget_revised_after_initialization(
 
     monkeypatch.setattr(DiagnosisTrace, "record", revise_budget)
     with pytest.raises(ContractViolation, match="DIAGNOSIS_INITIAL_BUDGET_MISMATCH"):
-        await run(tmp_path, monkeypatch, fake_docker, Model([]), probe=False)
+        await run(tmp_path, monkeypatch, fake_docker, Model([]))
     assert not any("exec" in call for call in fake_docker.calls())
     store = SQLiteDomainStore(tmp_path / "case.db", read_only=True)
     with store.transaction(write=False) as tx:
@@ -852,7 +851,7 @@ async def test_scoping_read_commit_rolls_back_material_after_journal_failure(
     monkeypatch.setattr(DomainTransaction, "append_diagnosis_event", fail_after_journaling)
     _, store, result = await run(
         tmp_path, monkeypatch, fake_docker, Model([{"read_network": BGP_READ}]),
-        probe=False, expect_gda=False, expected_status=CaseStatus.FAILED,
+        expect_gda=False, expected_status=CaseStatus.FAILED,
     )
     [failure] = event_rows(result, "diagnosis_failed")
     assert failure["read_commit"] == "ROLLED_BACK" and failure["physical_reads"] == 1
@@ -908,7 +907,7 @@ async def test_host_scope_pivot_after_initial_scoping(tmp_path, monkeypatch, fak
 
     partial = {"return_result": {"summary": "No runtime result.", "unresolved": ["State"]}}
     model = Model([partial, partial], [revise, delegate, stop])
-    _, store, result = await run(tmp_path, monkeypatch, fake_docker, model, probe=False)
+    _, store, result = await run(tmp_path, monkeypatch, fake_docker, model)
     with store.transaction(write=False) as tx:
         committed = tx.scoping_results(result.case_id)
         assert [row.goal.mode for row in committed] == (
@@ -949,14 +948,14 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
         fake_docker,
         model,
         protocol="ospf",
-        limits=InitialScopingLimits(max_turns=2),
+        limits=ScopingLimits(max_calls=2, case_reserve=()),
         exec_responses={"stdout": raw},
     )
     pack = model.first_gda["context_pack"]
     assert "evidence_access_feedback" not in pack
     assert pack["evidence_summary"] and not pack["finding_summary"]
     if raw:
-        assert pack["scoping_result"]["outcome"] == "PARTIAL"
+        assert pack["scoping_result"]["outcome"] == "BLOCKED"
         receipts = event_rows(result, "evidence_window_delivered")
         assert {row["actor"].split(":")[0] for row in receipts} == {"diagnosis.scoping", "diagnosis.general"}
         assert len({row["receipt_id"] for row in receipts}) == len(receipts) == 2
@@ -985,7 +984,7 @@ async def test_handoff_model_failure_does_not_register_delivery(tmp_path, monkey
     model = FailingModel([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}])
     _, store, result = await run(
         tmp_path, monkeypatch, fake_docker, model, protocol="ospf",
-        limits=InitialScopingLimits(max_turns=2, max_raw_bytes=len(RAW.encode())),
+        limits=ScopingLimits(max_calls=2, max_raw_bytes=len(RAW.encode())),
         expected_status=CaseStatus.FAILED,
     )
     assert not event_rows(result, "evidence_window_delivered")
@@ -1025,7 +1024,7 @@ async def test_handoff_rejects_evidence_changed_before_dispatch(tmp_path, monkey
     model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}, fail_closure])
     _, _, result = await run(
         tmp_path, monkeypatch, fake_docker, model, protocol="ospf",
-        limits=InitialScopingLimits(max_turns=2, max_raw_bytes=len(RAW.encode())),
+        limits=ScopingLimits(max_calls=2, max_raw_bytes=len(RAW.encode())),
     )
     assert len(checked) == 1
     assert checked[0][0]["status"] == "REJECTED"
@@ -1044,7 +1043,7 @@ async def test_host_raw_access_restriction_survives_handoff(tmp_path, monkeypatc
         model,
         protocol="ospf",
         raw_allowed=False,
-        limits=InitialScopingLimits(max_turns=1),
+        limits=ScopingLimits(max_calls=1, case_reserve=((BudgetResource.NETWORK_READ, 2),)),
     )
     pack = model.first_gda["context_pack"]
     assert "evidence_access_feedback" not in pack
@@ -1053,70 +1052,39 @@ async def test_host_raw_access_restriction_survives_handoff(tmp_path, monkeypatc
     assert RAW not in dumps(model.first_gda)
 
 
-async def test_zero_case_read_budget_skips_initial_model(tmp_path, monkeypatch, fake_docker):
+async def test_zero_case_read_budget_records_no_safe_read_scope(tmp_path, monkeypatch, fake_docker):
     model = Model([])
     _, _, result = await run(tmp_path, monkeypatch, fake_docker, model, reads=0)
-    assert event_rows(result, "initial_scoping_skipped")[0]["reason"] == "NO_SAFE_READ_SCOPE"
+    assert event_rows(result, "scoping_result")[0]["stop_reason"] == "NO_SAFE_READ_SCOPE"
     assert model.roles == ["diagnosis.general"]
     assert not any("exec" in row for row in fake_docker.calls())
 
 
-@pytest.mark.parametrize("disable", [False, True])
-def test_live_cli_scoping_toggle(tmp_path, monkeypatch, fake_docker, capsys, disable):
-    from test_diagnose_entry import diagnose_args
+async def test_initial_scoping_can_select_an_authorized_device_without_seeds(
+    tmp_path, monkeypatch, fake_docker,
+):
+    class UnanchoredTask(Model):
+        async def propose(self, role, instructions, payload, schema):
+            self.roles.append(role)
+            return schema.model_validate({
+                "goal": {"symptoms": [{"symptom_id": "s1", "description": payload["question"]}]},
+            })
 
-    from anthill.entrypoints.cli import main
+    def choose(payload):
+        authority = payload["context_pack"]["authorized_investigation"]
+        assert authority["seeds"] == authority["footprint"] == []
+        assert set(authority["network_read_operations_by_device"]) == {"CE", "ISP"}
+        return {"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe one device."}}
 
-    model = Model([{"return_result": {"summary": "No runtime result.", "unresolved": ["State"]}}])
-    fake_docker.configure(scenario(present=False) | {"exec": {"stdout": _peer_summary()}})
-    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
-    monkeypatch.setattr(
-        "anthill.entrypoints.bootstrap.OpenAIStructuredModel", lambda *a, **k: model
+    model = UnanchoredTask([choose, {"return_result": {"unresolved": ["Where is the peer?"]}}])
+    _, store, result = await run(
+        tmp_path, monkeypatch, fake_docker, model, protocol="ospf",
+        question="An OSPF adjacency is stuck before Full.",
     )
-    args = diagnose_args(tmp_path, dotenv, question=QUESTION) + [
-        "--live-agents",
-        "--state-db",
-        str(tmp_path / "cli-state.db"),
-    ]
-    if disable:
-        args.append("--no-initial-scoping")
-    assert main(args) == 0
-    assert '"status": "ABSTAINED"' in capsys.readouterr().out
-    assert model.roles == ["diagnosis.scoping"] * (0 if disable else 1) + ["diagnosis.general"]
-    assert model.first_gda["context_pack"]["device_capabilities"]["CE"]
-    assert sum("exec" in call for call in fake_docker.calls()) == 1
-
-
-async def test_cached_probe_results_are_reused(tmp_path, monkeypatch, fake_docker):
-    connect = LabEnvironment.connect
-
-    async def with_cached_capabilities(environment):
-        session = await connect(environment)
-        return replace(
-            session,
-            topology=ContainerlabTopology(
-                session.topology.lab_name,
-                session.topology.devices,
-                device_capabilities={
-                    "CE": {
-                        operation: "SUPPORTED"
-                        for operation in (
-                            READ_BGP_PEER_STATUS,
-                            "READ_BGP_PEER",
-                            "READ_BGP_ROUTE",
-                        )
-                    }
-                },
-            ),
-        )
-
-    monkeypatch.setattr(LabEnvironment, "connect", with_cached_capabilities)
-    model = Model([])
-    _, _, result = await run(tmp_path, monkeypatch, fake_docker, model, limits=None)
-    assert not event_rows(result, "capability_probe")[0]["probed_devices"]
-    assert model.first_gda["context_pack"]["device_capabilities"]["CE"]
-    assert not any("exec" in row for row in fake_docker.calls())
+    [handoff] = event_rows(result, "scoping_result")
+    assert handoff["goal"]["known_objects"] == [] and handoff["physical_reads"] == 1
+    with store.transaction(write=False) as tx:
+        assert tx.scope(result.case_id).observation_targets == {"CE"}
 
 
 async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypatch, fake_docker):
@@ -1131,10 +1099,9 @@ async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypa
         }}
 
     def stop(payload):
-        assert payload["phase"] == "CLOSING"
-        assert payload["remaining_raw_bytes"] == 0
-        assert payload["admission_feedback"]["code"] == "SKIPPED_BUDGET_EXHAUSTED"
-        assert payload["admission_feedback"]["resource"] == "MODEL_RAW_BYTES"
+        assert payload["remaining_resources"]["MODEL_RAW_BYTES"] == 0
+        assert model.tool_result["code"] == "SKIPPED_BUDGET_EXHAUSTED"
+        assert model.tool_result["resource"] == "MODEL_RAW_BYTES"
         return {"return_result": {"summary": "Raw budget reached.", "unresolved": ["Peer state"]}}
 
     def general_read(payload):
@@ -1164,7 +1131,7 @@ async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypa
         fake_docker,
         model,
         protocol="ospf",
-        limits=InitialScopingLimits(max_raw_bytes=len(RAW.encode())),
+        limits=ScopingLimits(max_raw_bytes=len(RAW.encode())),
     )
     assert model.first_gda["context_pack"]["evidence_summary"]
     assert "evidence_access_feedback" not in model.first_gda["context_pack"]
@@ -1182,13 +1149,13 @@ async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_sou
     identity = {"object_type": "DEVICE", "identity": {"device": "CE"}}
 
     def submit_invalid(payload):
-        assert payload["remaining_network_reads"] == 0
+        assert payload["remaining_resources"]["NETWORK_READ"] == 0
         return {"submit_topology_update": {"objects": [{
             **identity, "basis_refs": ["ev:invalid"],
         }]}}
 
     def submit_corrected(payload):
-        assert payload["admission_feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
+        assert model.tool_result["feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
         [evidence] = payload["context_pack"]["evidence_summary"]
         return {
             "submit_topology_update": {"objects": [{
@@ -1203,8 +1170,8 @@ async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_sou
         "related_object_hints": ["CE"], "related_symptom_indices": [0],
     },))
     _, store, result = await run(
-        tmp_path, monkeypatch, fake_docker, model, reads=4, probe=False,
-        limits=InitialScopingLimits(max_reads=1),
+        tmp_path, monkeypatch, fake_docker, model, reads=4,
+        limits=ScopingLimits(max_reads=1, case_reserve=()),
     )
     [committed] = event_rows(result, "scoping_topology_committed")
     [handoff] = event_rows(result, "scoping_result")

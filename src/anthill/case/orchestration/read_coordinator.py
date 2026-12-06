@@ -1,5 +1,6 @@
 """Admit, reuse, and commit diagnosis network reads."""
 
+from asyncio import CancelledError
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -48,6 +49,7 @@ from anthill.contracts.goals import (
     VerificationAssignment,
 )
 from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.observations import ObservationRecord
 from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
 from anthill.evidence.observations import InMemoryObservationStore
@@ -181,6 +183,7 @@ class DiagnosisReadCoordinator:
         *,
         role: str = "diagnosis.general",
         task_ref: str | None = None,
+        available_reads: int | None = None,
     ) -> AdmittedDiagnosisRead:
         session = self.session
         observations = InMemoryObservationStore()
@@ -194,7 +197,7 @@ class DiagnosisReadCoordinator:
             remaining_seconds=seconds,
             task_ref=task_ref,
         )
-        return self.bind_reusable_read(admitted, proposal.refresh_reason)
+        return self.bind_reusable_read(admitted, proposal.refresh_reason, available_reads=available_reads)
 
     def _observation_is_reusable(self, row: ObservationRecord) -> bool:
         return (
@@ -304,6 +307,7 @@ class DiagnosisReadCoordinator:
         *,
         assignment: VerificationAssignment | None = None,
         host: VerificationHost | None = None,
+        advance_footprint: Callable[[tuple[ObservationRecord, ...]], InvestigationScope] | None = None,
     ) -> bool:
         session = self.session
         if role == "diagnosis.general" and session.gda_read_gate_blocked(
@@ -338,6 +342,14 @@ class DiagnosisReadCoordinator:
                 if assignment is not None
                 else "diagnosis_read_reused"
             )
+            scope = advance_footprint((observation,)) if advance_footprint else session.scope
+
+            def persist_reuse(tx: DomainTransaction) -> None:
+                session.require_current_read_context(tx, ())
+                if tx.get(session.case.case_id) != session.case:
+                    raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
+                tx.replace_scope(scope, session.scope.revision)
+
             session.trace.append(
                 event,
                 {
@@ -346,7 +358,7 @@ class DiagnosisReadCoordinator:
                     "delegation_id": admitted.request.task_ref,
                     "source_observation_id": observation.observation_id,
                     "case_revision": session.case.revision,
-                    "scope_revision": session.scope.revision,
+                    "scope_revision": scope.revision,
                     "task_revision": session.case.task.revision,
                     "epochs": session.epochs.model_dump(mode="json"),
                     "remaining_network_reads": (
@@ -355,7 +367,9 @@ class DiagnosisReadCoordinator:
                         else session.budget.available(BudgetResource.NETWORK_READ)
                     ),
                 },
+                commit=persist_reuse if scope != session.scope else None,
             )
+            session.scope = scope
             session.read_feedback = feedback
             return False
 
@@ -366,7 +380,21 @@ class DiagnosisReadCoordinator:
                 "operation": admitted.request.operation,
                 "device": admitted.request.device,
             })
-        feedback, result = await admitted.execute(session.interpreter, remaining_seconds=seconds)
+        try:
+            feedback, result = await admitted.execute(session.interpreter, remaining_seconds=seconds)
+        except CancelledError:
+            if role == SCOPING_ROLE:
+                dispatched = admitted.gateway.was_dispatched(admitted.request.request_id)
+                if assignment is not None and host is not None:
+                    if not dispatched:
+                        host.refund_read(assignment)
+                else:
+                    session.budget.commit(admitted.lease, {BudgetResource.NETWORK_READ: int(dispatched)})
+                session.trace.append("scoping_read_interrupted", {
+                    "request_id": admitted.request.request_id, "query_dispatched": dispatched,
+                    "physical_reads": int(dispatched),
+                }, commit=session.persist_budget)
+            raise
         session.uncommitted_read = feedback
         (observation,) = admitted.observations.all_for_case(session.case.case_id)
 
@@ -405,12 +433,16 @@ class DiagnosisReadCoordinator:
         else:
             session.budget.commit(admitted.lease, {BudgetResource.NETWORK_READ: physical_reads})
 
+        scope = advance_footprint((observation,)) if advance_footprint else session.scope
+
         def persist_read(tx: DomainTransaction) -> None:
-            if assignment is not None:
+            if assignment is not None or advance_footprint is not None:
                 session.require_current_read_context(tx, ())
             tx.replace(successor, session.case.revision)
             self.persist_material(tx, session.case.case_id, admitted.observations, staged)
             tx.replace_topology(session.network_context, topology)
+            if scope != session.scope:
+                tx.replace_scope(scope, session.scope.revision)
             session.persist_budget(tx)
 
         event = (
@@ -436,7 +468,7 @@ class DiagnosisReadCoordinator:
                     "normalization_status": observation.normalization_status,
                     "normalization_error": observation.normalization_error,
                     "case_revision": successor.revision,
-                    "scope_revision": session.scope.revision,
+                    "scope_revision": scope.revision,
                     "task_revision": session.case.task.revision,
                     "epochs": session.epochs.model_dump(mode="json"),
                     "remaining_network_reads": (
@@ -451,6 +483,7 @@ class DiagnosisReadCoordinator:
             session.budget_revision = budget_revision
             raise
         session.uncommitted_read = None
+        session.scope = scope
         session.committed_observations.append(observation)
         session.archive_failed |= observation.raw_archive_status == "FAILED"
         for record in result.records:

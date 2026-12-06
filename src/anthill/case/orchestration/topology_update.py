@@ -14,7 +14,7 @@ from anthill.contracts.enums import CaseStatus, ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import NetworkRelationType, RelationOrigin, TopologyEdge, TopologyNode, TopologySource
-from anthill.contracts.scopes import ContextNeedKind, ContextNeedProposal
+from anthill.contracts.scopes import ContextNeedKind, ContextNeedProposal, InvestigationScope
 from anthill.contracts.topology_update import TopologyNeedProposal, TopologyUpdate
 from anthill.evidence.ledger import source_observation_ids
 from anthill.network.context import canonical_object, compare_sources, topology_id, update_attributes
@@ -31,6 +31,7 @@ def commit_topology_update(
     access: "EvidenceAccess | None", delivered_evidence: Collection[str],
     visible_refs: Collection[str], devices: frozenset[str],
     permits: Callable[[ObservationRecord], bool], delegation_id: str,
+    advance_footprint: Callable[[tuple[ObservationRecord, ...]], InvestigationScope] | None = None,
 ) -> dict[str, JsonValue]:
     if session.store is None:
         raise ContractViolation("TOPOLOGY_STORE_UNAVAILABLE")
@@ -81,6 +82,8 @@ def commit_topology_update(
                 return (ref,)
         if access is not None and ref.startswith(("receipt:", "obs:")):
             refs = access.delivered_answer_receipts(ref)
+            if ref.startswith("obs:") and len(refs) > 1:
+                raise ContractViolation(f"TOPOLOGY_SOURCE_WINDOW_AMBIGUOUS at {field}")
             for confirmed in refs:
                 receipt = access.confirmed_stdout_receipt(confirmed)
                 if receipt is None or not current(observed.get(receipt.observation_id)):
@@ -262,6 +265,10 @@ def commit_topology_update(
                 stdout = next((ref for ref in observation.raw_output_refs if ref.stream == "stdout"), None)
                 if observation.truncated or (stdout and (stdout.truncated or not stdout.capture_complete)):
                     raise ContractViolation(f"TOPOLOGY_REMOVAL_REQUIRES_COMPLETE_MATERIAL at {field}")
+                if stdout and not material_ref.startswith("ev:"):
+                    coverage = access.stdout_coverage(root, expected_digest=stdout.digest) if access else None
+                    if coverage is None or coverage["unread_ranges"]:
+                        raise ContractViolation(f"TOPOLOGY_REMOVAL_REQUIRES_DELIVERED_COVERAGE at {field}")
         support = entity.attribute_sources.get(item.attribute, ()) if item.attribute else entity.sources
         if compare_sources(support, material, locate) != 1:
             raise ContractViolation(f"TOPOLOGY_REMOVAL_REQUIRES_CURRENT_MATERIAL at {field}")
@@ -392,7 +399,19 @@ def commit_topology_update(
         "need_refs": [need.need_id for need in context.needs if need != session.case_context.need(need.need_id)],
     }
     if graph == original and context == session.case_context:
-        return receipt
+        return {**receipt, "status": "NO_CHANGE"}
+    scope = session.scope
+    if advance_footprint and changed:
+        graph_roots = {
+            root for ref in changed
+            for entity in (graph.nodes.get(ref) or graph.edges[ref],)
+            for source in (*entity.sources, *(
+                source for entries in entity.attribute_sources.values() for source in entries
+            ))
+            for material in source.refs for root in material_roots.get(material, ())
+        }
+        scope = advance_footprint(tuple(observed[root] for root in sorted(graph_roots)))
+
     successor = session.case.advance(CaseStatus.RUNNING)
 
     def persist(tx: "DomainTransaction") -> None:
@@ -409,6 +428,8 @@ def commit_topology_update(
         tx.replace(successor, session.case.revision)
         tx.replace_topology(original, graph)
         tx.replace_context(context, session.case_context.revision)
+        if scope != session.scope:
+            tx.replace_scope(scope, session.scope.revision)
 
     session.trace.append(
         "scoping_topology_committed", {
@@ -417,4 +438,5 @@ def commit_topology_update(
         }, commit=persist,
     )
     session.case, session.network_context, session.case_context = successor, graph, context
+    session.scope = scope
     return receipt

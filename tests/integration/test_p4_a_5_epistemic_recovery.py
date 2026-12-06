@@ -14,6 +14,7 @@ from test_p4_a_1_vertical_slices import (
     inspect_stdout,
 )
 
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
@@ -437,7 +438,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                 ]})
             return reply("abstain", {"reason": "The broader mechanism remains open."})
         assert "Scoping" in system and "tools" not in wire
-        return completion(content={"scope_prior": {"observation_targets": ["CE"]}})
+        return completion(content={"seed_hints": ["CE"]})
 
     def client(**kwargs):
         return sdk_client(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
@@ -449,7 +450,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                                    docker_cli=str(_fake_docker(tmp_path))),
         domain_store=store, allow_model_raw_output=True,
         host_policy=HostPolicy(readable_devices={"CE"}, allowed_operations={"READ_BGP_ROUTE"}),
-        model_factory=lambda trace: OpenAIStructuredModel(
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda trace: OpenAIStructuredModel(
             trace, api_key="controlled", base_url="https://fixture.invalid/v1", model="fixture",
         ),
     )

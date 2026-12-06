@@ -9,7 +9,6 @@ from sqlite3 import Error as SQLiteError
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.case.budget import BudgetLedger
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.references import ReferenceIssue
 from anthill.contracts.case import TaskContract
@@ -29,11 +28,9 @@ from anthill.contracts.scoping import (
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
     argument_failure,
-    compact_model_context,
     error_result,
     exposed_tools,
     rejected_exchange,
-    require_exposed,
     tool_arguments,
     tool_calls,
     tool_failure,
@@ -51,30 +48,9 @@ from anthill.network.frr import READ_LLDP_NEIGHBORS
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 
 
-def _scoping_context_view(context: ContextPack) -> dict:
-    view = context.model_dump(mode="json", exclude_defaults=True, exclude={
-        "hypothesis_lineage": True,
-        "epistemic_state": True,
-        "finding_summary": True,
-        "task_constraints": {"readable_devices"},
-    })
-    compact_model_context(view)
-    view.get("task_constraints", {}).pop("allowed_operations", None)
-    # This host bookkeeping stage does not describe the Scoping assignment.
-    view.pop("budget_stage", None)
-    return view
-
-
 SCOPING_ROLE = "diagnosis.scoping"
-MAX_READS = 4
-MAX_ACCESSES = 12
 MAX_NO_PROGRESS = 2
-INITIAL_DIAGNOSIS_READ_RESERVE = 2
-SCOPING_SECONDS = 60
 RESULT_RELATION_LIMIT = 16
-MAX_CLOSING_TURNS = 2
-_FINAL_GUIDANCE = "This is the last request. Use return_result, with an optional small sourced update."
-_CLOSING_GUIDANCE = "Use return_result with any remaining gaps. You may first correct a small sourced update."
 _EVIDENCE_BUDGET_ERRORS = {
     f"{resource.value}_EXHAUSTED": resource
     for resource in (
@@ -106,19 +82,40 @@ def _issue_code(feedback: JsonValue | None) -> str | None:
 
 
 @dataclass(frozen=True, slots=True)
-class InitialScopingLimits:
-    max_reads: int = MAX_READS
-    max_turns: int = 6
-    max_accesses: int = 8
-    max_raw_bytes: int = 8192
-    seconds: float = SCOPING_SECONDS
-    max_no_progress: int = MAX_NO_PROGRESS
+class ScopingLimits:
+    max_reads: int = 12
+    max_calls: int = 18
+    max_accesses: int = 24
+    max_raw_bytes: int = 64 * 1024
+    seconds: float = 180
+    case_reserve: tuple[tuple[BudgetResource, int], ...] = (
+        (BudgetResource.LLM_CALL, 3),
+        (BudgetResource.NETWORK_READ, 2),
+        (BudgetResource.EVIDENCE_ACCESS, 16),
+        (BudgetResource.ARCHIVE_SCAN_BYTES, 16 * 1024 * 1024),
+        (BudgetResource.MODEL_RAW_BYTES, 32 * 1024),
+    )
+    parent_reserve: tuple[tuple[BudgetResource, int], ...] = (
+        (BudgetResource.LLM_CALL, 1),
+        (BudgetResource.EVIDENCE_ACCESS, 1),
+        (BudgetResource.ARCHIVE_SCAN_BYTES, 2 * 1024 * 1024),
+        (BudgetResource.MODEL_RAW_BYTES, 4 * 1024),
+    )
 
     def __post_init__(self) -> None:
-        if min(self.max_reads, self.max_turns, self.max_accesses, self.max_raw_bytes) < 0:
-            raise ValueError("Initial Scoping limits must be nonnegative")
-        if not isfinite(self.seconds) or self.seconds <= 0 or self.max_no_progress < 1:
-            raise ValueError("Initial Scoping needs positive time and no-progress limits")
+        if min(self.max_reads, self.max_calls, self.max_accesses, self.max_raw_bytes) < 0:
+            raise ValueError("Scoping limits must be nonnegative")
+        if not isfinite(self.seconds) or self.seconds <= 0:
+            raise ValueError("Scoping needs a positive time limit")
+        for reserve in (self.case_reserve, self.parent_reserve):
+            if len(dict(reserve)) != len(reserve) or any(amount < 0 for _, amount in reserve):
+                raise ValueError("Scoping reserves must be unique and nonnegative")
+
+
+DELEGATED_SCOPING_LIMITS = ScopingLimits(
+    max_reads=4, max_calls=12, max_accesses=12, seconds=60,
+    case_reserve=((BudgetResource.LLM_CALL, 1),),
+)
 
 
 def derive_path_goal(goal: ScopingGoal) -> PathGoal | None:
@@ -194,59 +191,44 @@ async def investigate_structure(
     delegation_id: str,
     goal: ScopingGoal,
     pack: Callable[[], ContextPack],
+    project: Callable[[ContextPack], dict],
     read: Callable[[DiagnosisReadProposal | CliReadProposal, bool], Awaitable[
         tuple[bool, JsonValue | None] | tuple[bool, JsonValue | None, str]
     ]],
     load_skill: Callable[[SkillLoadProposal], tuple[bool, str | None]],
     access: EvidenceAccess | None,
-    budget: BudgetLedger,
     submit: Callable[[ScopingTopologyUpdate, Collection[str]], dict[str, JsonValue]] | None = None,
     evidence_delivered: Callable[[Collection[str]], None] = lambda _: None,
-    remaining_calls: Callable[[], int | None],
+    available: Callable[[BudgetResource], int],
     seconds: Callable[[], float],
     audit: Callable[[str, dict[str, JsonValue]], None],
-    limits: InitialScopingLimits | None = None,
     check_retry: Callable[[], None] = lambda: None,
     charge_model_call: Callable[[], None] | None = None,
-    remaining_reads: Callable[[], int] | None = None,
     current_read_operations: Callable[[], dict[str, list[str]]] | None = None,
     material_refs: Callable[[], Collection[str]] | None = None,
+    topology_delivered: Callable[[Collection[str]], None] = lambda _: None,
+    semantic_state: Callable[[], object] = lambda: None,
+    material_identity: Callable[[str], object] = lambda ref: ref,
 ) -> tuple[ScopingReturnResult | None, str, int]:
     """Execute one serial assignment against the remaining global budget."""
-    initial_reads = budget.used.get(BudgetResource.NETWORK_READ, 0)
-
-    def reads_available() -> int:
-        if remaining_reads is not None:
-            return max(0, remaining_reads())
-        return min(
-            max(0, budget.available(BudgetResource.NETWORK_READ) - reserved_reads),
-            max(0, max_reads - (budget.used.get(BudgetResource.NETWORK_READ, 0) - initial_reads)),
-        )
-
-    devices = {name.upper() for name in goal.boundary_devices}
-    no_progress = accesses = calls = 0
-    feedback: JsonValue | None = None
+    no_progress = calls = 0
     messages: list[dict] = []
     retrieved: set[str] = set()
+    confirmed_material: set[tuple] = set()
+    confirmed_knowledge: set[str] = set()
+    confirmed_coverage: dict[tuple, list[list[int]]] = {}
+    coverage_changes = 0
     pending_tool_deliveries = []
     pending_hints = []
-    progress_snapshot: dict[str, JsonValue] = {}
-    rounds_without_discovery = 0
-    repair_only = False
-    closing_turns = 0
-    max_rounds = limits.max_turns if limits else agent.max_investigation_turns
-    max_reads = limits.max_reads if limits else MAX_READS
-    max_accesses = limits.max_accesses if limits else MAX_ACCESSES
-    max_no_progress = limits.max_no_progress if limits else MAX_NO_PROGRESS
-    reserved_calls = 3 if limits else 1
-    reserved_reads = INITIAL_DIAGNOSIS_READ_RESERVE if limits else 0
+    correction = None
 
-    def closing_available() -> bool:
-        return closing_turns < MAX_CLOSING_TURNS and (
-            repair_only or (
-                access is not None and access.allow_text and access.raw_turn_capacity() == 0
-            )
-        )
+    def remaining_resources() -> dict:
+        return {
+            resource.value: available(resource)
+            for resource in (BudgetResource.LLM_CALL, BudgetResource.NETWORK_READ,
+                             BudgetResource.EVIDENCE_ACCESS, BudgetResource.ARCHIVE_SCAN_BYTES,
+                             BudgetResource.MODEL_RAW_BYTES)
+        } | {"seconds": max(0, seconds())}
 
     def skip_budget(invocation: str, tool_id: str, resource: BudgetResource) -> dict[str, JsonValue]:
         code = "SKIPPED_BUDGET_EXHAUSTED"
@@ -255,12 +237,15 @@ async def investigate_structure(
         audit("scoping_tool_result", {"invocation": invocation, "tool_call_id": tool_id, **skipped})
         return _scoping_issue(code, resource=resource.value)
 
-    while calls < max_rounds:
+    while True:
         if seconds() <= 0:
             return None, "SCOPING_DEADLINE", calls
-        remaining = remaining_calls()
-        if remaining is not None and remaining <= reserved_calls:
-            return None, "DIAGNOSIS_MODEL_CALL_RESERVED", calls
+        remaining = available(BudgetResource.LLM_CALL)
+        if remaining <= 0:
+            return None, "SCOPING_MODEL_BUDGET", calls
+        if no_progress >= MAX_NO_PROGRESS and not (pending_tool_deliveries or confirmed_material or confirmed_coverage):
+            return None, "SCOPING_NO_PROGRESS", calls
+        terminal = remaining == 1 or no_progress >= MAX_NO_PROGRESS
         try:
             check_retry()
         except (ContractViolation, PermissionDenied, BudgetExceeded) as exc:
@@ -269,21 +254,11 @@ async def investigate_structure(
         context = pack()
         reference_snapshot = frozenset(material_refs()) if material_refs is not None else None
         cursor_snapshot = access.cursor_refs() if access is not None else frozenset()
-        prepared = access.take_feedback() if access else None
-        reads_left = reads_available()
-        accesses_left = min(
-            access.available(BudgetResource.EVIDENCE_ACCESS) if access else 0,
-            max_accesses - accesses,
-        )
-        raw_remaining = access.raw_turn_capacity() if access else None
-        future_turns = min(
-            max_rounds - calls - 1,
-            remaining - reserved_calls - 1 if remaining is not None else max_rounds,
-        )
-        last_turn = future_turns == 0
-        closing = last_turn or closing_available()
-        if closing:
-            closing_turns += 1
+        accesses_left = available(BudgetResource.EVIDENCE_ACCESS) if access else 0
+        material_count = len(confirmed_material)
+        coverage_before = coverage_changes
+        knowledge_count = len(confirmed_knowledge)
+        state_before = semantic_state()
         calls += 1
         audit("scoping_input", {
             "round": calls,
@@ -300,37 +275,31 @@ async def investigate_structure(
         try:
             async with timeout(max(0, seconds())):
                 payload = {
-                    "delegation_id": delegation_id,
                     "mode": goal.mode,
                     "scoping_goal": goal.model_dump(
-                        mode="json",
-                        exclude_defaults=True,
+                        mode="json", exclude_defaults=True,
                         exclude={"hypothesis_refs", "mode", "boundary_devices"},
                     ),
-                    "authorized_boundary_devices": sorted(devices),
-                    "context_pack": _scoping_context_view(context),
-                    "remaining_network_reads": reads_left,
-                    "remaining_evidence_accesses": accesses_left,
-                    "remaining_model_turns": future_turns,
-                    "remaining_seconds": max(0, seconds()),
-                    "remaining_raw_bytes": raw_remaining,
-                    "phase": "CLOSING" if closing else "INVESTIGATING",
-                    "prior_raw_coverage": [
-                        coverage
-                        for row in context.observation_summary
-                        if any(ref.stream == "stdout" for ref in row.raw_output_refs)
-                        and (coverage := access.stdout_coverage(row.observation_id)) is not None
-                        and coverage["unread_ranges"]
-                    ]
-                    if access and not closing
-                    else [],
-                    "progress": {
-                        **progress_snapshot,
-                        **({"closing_guidance": _FINAL_GUIDANCE if last_turn else _CLOSING_GUIDANCE}
-                           if closing else {}),
-                    },
-                    "admission_feedback": feedback,
+                    "context_pack": project(context),
+                    "remaining_resources": remaining_resources(),
                 }
+                knowledge_refs = {
+                    (item.skill_id, item.section_id, item.content_digest):
+                    SkillSessionState.canonical_ref(item)
+                    for item in context.knowledge_slices
+                }
+                projected_context = payload["context_pack"]
+                if projected_context.get("knowledge_slices"):
+                    projected_context["knowledge_slices"] = [
+                        item for item in projected_context["knowledge_slices"]
+                        if knowledge_refs[item["skill_id"], item["section_id"], item["content_digest"]]
+                        not in confirmed_knowledge
+                    ]
+                    for item in projected_context["knowledge_slices"]:
+                        item.pop("referenced_by_hypotheses", None)
+                if correction is not None:
+                    payload["protocol_feedback"] = correction
+                correction = None
                 operations = context.authorized_investigation.get("network_read_operations_by_device", {})
                 device_operations = {
                     name: frozenset(op for op in ops if op != "READ_CLI")
@@ -338,19 +307,19 @@ async def investigate_structure(
                 }
                 availability = ScopingToolAvailability(
                     device_operations=device_operations,
-                    network_reads_available=reads_left > 0,
+                    network_reads_available=True,
                     topology_update_available=submit is not None,
-                    cli_available=any("READ_CLI" in ops for ops in operations.values()) and (
-                        access is None or access.raw_turn_capacity() > 0
-                    ),
+                    cli_available=any("READ_CLI" in ops for ops in operations.values()),
                     cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
                     evidence_available=accesses_left > 0,
-                    relations_available=bool(access and getattr(access, "relations", None) is not None),
+                    relations_available=(
+                        accesses_left > 0 and getattr(access, "relations", None) is not None
+                    ),
                     skills_available=True,
                 )
-                closing_availability = replace(
+                terminal_availability = replace(
                     availability, network_reads_available=False,
-                    evidence_available=False, skills_available=False,
+                    evidence_available=False, skills_available=False, relations_available=False,
                 )
                 # Preserve the complete latest tool exchange, including parallel calls.
                 last_assistant = next(
@@ -375,25 +344,16 @@ async def investigate_structure(
                                if message["role"] == "tool"}
                     entries = []
 
-                    def include(message: dict, result: dict, *, direct: bool = False) -> None:
-                        content = loads(message["content"])
-                        target = content["context_pack"] if direct else content
-                        target["evidence_access_feedback"] = result
-                        entries.append((message, content, result))
-
-                    if prepared is not None:
-                        direct = access.prepare_delivery(prepared, delivery.invocation + ":direct")
-                        include(projected[-1], direct, direct=True)
-                    for index, (message, state) in enumerate(pending_tool_deliveries):
-                        checked = access.revalidate_detached(
-                            state, f"{delivery.invocation}:tool:{index}",
-                        )[0]
+                    for tool_id, state in pending_tool_deliveries:
+                        checked = access.revalidate_detached(state, f"{delivery.invocation}:{tool_id}")[0]
                         if checked.get("windows"):
                             checked = {**checked, "windows": [
-                                {**window, "tool_call_id": message["tool_call_id"]}
-                                for window in checked["windows"]
+                                {**window, "tool_call_id": tool_id} for window in checked["windows"]
                             ]}
-                        include(by_call[message["tool_call_id"]], checked)
+                        message = by_call[tool_id]
+                        content = loads(message["content"])
+                        content["evidence_access_feedback"] = checked
+                        entries.append((message, content, checked))
                     for message, observation_id in pending_hints:
                         sent = by_call[message["tool_call_id"]]
                         content = loads(sent["content"])
@@ -403,10 +363,7 @@ async def investigate_structure(
                             {"status": "REJECTED", "code": "EVIDENCE_NOT_AUTHORIZED"}
                         )
                         sent["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
-                    current = next((content for message, content, _ in entries if message is projected[-1]),
-                                   None)
-                    if current is None:
-                        current = loads(projected[-1]["content"])
+                    current = loads(projected[-1]["content"])
 
                     def encode(windows: list[dict]) -> list[dict]:
                         if windows:
@@ -420,7 +377,7 @@ async def investigate_structure(
 
                     windows = access.select_working_set(
                         [result for _, _, result in entries],
-                        fits=lambda windows: fits(encode(windows)), terminal=closing and raw_remaining == 0,
+                        fits=lambda windows: fits(encode(windows)),
                     )
                     return encode(windows)
 
@@ -429,19 +386,33 @@ async def investigate_structure(
                         access.dispatch_working_set(
                             invocation, current.get("evidence_working_set", []),
                             feedbacks=[row for row in (
-                                current.get("context_pack", {}).get("evidence_access_feedback"),
                                 *(result.get("evidence_access_feedback") for result in tool_results),
                             ) if isinstance(row, dict)],
                         )
 
                 def confirm(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
+                    nonlocal coverage_changes
                     wire = current.get("context_pack", {})
-                    direct = wire.get("evidence_access_feedback")
                     batch = [row["evidence_access_feedback"] for row in tool_results
                              if isinstance(row.get("evidence_access_feedback"), dict)]
                     if access:
-                        access.confirm_working_set(invocation, current.get("evidence_working_set", []))
-                        access.delivered(direct, invocation)
+                        refs = access.confirm_working_set(
+                            invocation, current.get("evidence_working_set", []),
+                        )
+                        for ref in refs:
+                            receipt = access.confirmed_stdout_receipt(ref)
+                            if receipt is not None:
+                                key = (
+                                    material_identity(receipt.observation_id), receipt.stream,
+                                    receipt.blob_digest,
+                                )
+                                previous = confirmed_coverage.get(key, [])
+                                ranges = [(start, end) for start, end in previous]
+                                ranges.append((receipt.start, receipt.end))
+                                merged = EvidenceAccess.merge_ranges(ranges)
+                                if merged != previous:
+                                    confirmed_coverage[key] = merged
+                                    coverage_changes += 1
                         for row in batch:
                             access.delivered(row, invocation)
                     sent_evidence = {row["evidence_id"] for row in wire.get("evidence_summary", [])
@@ -452,31 +423,51 @@ async def investigate_structure(
                         and row.active and row.epoch_match is EpochMatch.MATCH
                         and row.fact.get("kind") != "raw_cli"
                     )
-                    for sent in ([direct] if isinstance(direct, dict) else []) + batch:
+                    for sent in batch:
                         normalized = sent.get("normalized_evidence")
                         if (
                             isinstance(normalized, dict) and normalized.get("fact")
+                            and normalized["fact"].get("kind") != "raw_cli"
                             and sent.get("active") is True and sent.get("epoch_match") == "MATCH"
                         ):
                             retrieved.add(normalized["evidence_id"])
+                    for ref in retrieved:
+                        confirmed_material.add(("fact", material_identity(ref)))
                     evidence_delivered(retrieved)
-                    if wire.get("knowledge_slices"):
+                    topology_refs = {
+                        item["id"] for group in ("nodes", "edges")
+                        for item in wire.get("topology", {}).get(group, ()) if "id" in item
+                    }
+                    for item in batch:
+                        for group in ("nodes", "edges"):
+                            topology_refs.update(
+                                row["id"] for row in item.get(group, ()) if "id" in row
+                            )
+                        for key in ("node", "edge"):
+                            row = item.get(key)
+                            if isinstance(row, dict) and "id" in row:
+                                topology_refs.add(row["id"])
+                    topology_delivered(topology_refs)
+                    sent_knowledge = {
+                        knowledge_refs[key] for item in wire.get("knowledge_slices", ())
+                        if (key := (item["skill_id"], item["section_id"], item["content_digest"]))
+                        in knowledge_refs
+                    }
+                    if sent_knowledge:
+                        confirmed_knowledge.update(sent_knowledge)
                         audit("scoping_knowledge_delivered", {
                             "invocation": invocation,
-                            "knowledge_refs": [SkillSessionState.canonical_ref(item)
-                                               for item in context.knowledge_slices],
+                            "knowledge_refs": sorted(sent_knowledge),
                         })
 
-                def retry(wire: object, _attempt: int) -> object:
-                    nonlocal calls, closing, closing_turns
-                    left = remaining_calls()
-                    if calls >= max_rounds or (left is not None and left <= reserved_calls):
-                        raise ModelCallFailed("SCOPING_MODEL_RETRY_LIMIT")
-                    if closing and closing_turns >= MAX_CLOSING_TURNS:
-                        raise ModelCallFailed("SCOPING_CLOSING_LIMIT")
+                def retry(wire: object, attempt: int) -> object:
+                    nonlocal invocation, terminal
+                    left = available(BudgetResource.LLM_CALL)
+                    if left <= 0 or terminal or seconds() <= 0:
+                        raise ModelCallFailed("SCOPING_MODEL_BUDGET")
                     try:
                         check_retry()
-                    except ContractViolation as exc:
+                    except (ContractViolation, PermissionDenied) as exc:
                         raise ModelCallFailed("SCOPING_RETRY_CONTEXT_CHANGED") from exc
                     latest = pack()
                     if any(getattr(latest, field) != getattr(context, field) for field in (
@@ -486,27 +477,20 @@ async def investigate_structure(
                     )):
                         raise ModelCallFailed("SCOPING_RETRY_CONTEXT_CHANGED")
                     assert isinstance(wire, list)
-                    calls += 1
-                    invocation = f"{delegation_id}:{calls}"
+                    invocation = f"{delegation_id}:{calls}:retry:{attempt}"
                     delivery.invocation = invocation
                     user_message = loads(wire[-1]["content"])
-                    turns_left = min(max_rounds - calls, left - reserved_calls - 1 if left is not None else max_rounds)
-                    user_message["remaining_model_turns"] = turns_left
-                    if turns_left == 0:
-                        closing = True
-                        tools[:] = scoping_native_tools(closing_availability)
-                        user_message["phase"] = "CLOSING"
-                        user_message["progress"]["closing_guidance"] = _FINAL_GUIDANCE
-                    if closing:
-                        closing_turns += 1
-                    wire = [*wire[:-1], {**wire[-1], "content": dumps(user_message, ensure_ascii=False)}]
-                    return wire
+                    user_message["remaining_resources"] = remaining_resources()
+                    if left == 1:
+                        terminal = True
+                        tools[:] = scoping_native_tools(terminal_availability)
+                    return [*wire[:-1], {**wire[-1], "content": dumps(user_message, ensure_ascii=False)}]
 
                 delivery = ModelDelivery(
                     SCOPING_ROLE, invocation, confirm, retry=retry, max_retries=1,
                     charge=charge_model_call, prepare=prepare, on_dispatch=dispatch,
                 )
-                tools = scoping_native_tools(closing_availability if closing else availability)
+                tools = scoping_native_tools(terminal_availability if terminal else availability)
                 managed = agent.manages_model_delivery
                 if not managed:
                     messages = prepare(messages, lambda _: True)
@@ -525,13 +509,12 @@ async def investigate_structure(
                     endings = names.count("return_result")
                     updates = names.count("submit_topology_update")
                     actions = len(names) - updates - endings
-                    if updates > 1 or endings > 1 or actions > 4 or (endings and actions):
+                    if updates > 1 or endings > 1 or actions > 4:
                         raise tool_failure(
                             "SCOPING_BATCH_CONFLICT", "tool_calls",
                             "Use one discovery update and up to four independent actions, "
                             "or one end decision with an optional update.",
                         )
-                    require_exposed(names, exposed)
                 except ModelCallFailed as exc:
                     messages[-1:] = rejected_exchange(
                         "Previous Scoping actions.", assistant, calls_in_response, exc,
@@ -544,8 +527,12 @@ async def investigate_structure(
                             "status": "REJECTED", "code": exc.code,
                         })
                     calls_in_response = []
-        except TimeoutError:
-            return None, "SCOPING_DEADLINE", calls
+        except (TimeoutError, ContractViolation) as exc:
+            code = str(exc).partition(":")[0]
+            return None, (
+                "SCOPING_DEADLINE" if isinstance(exc, TimeoutError) or code == "EVIDENCE_ACCESS_DEADLINE"
+                else code
+            ), calls
         except BudgetExceeded:
             return None, "SCOPING_MODEL_BUDGET", calls
         except ModelCallFailed as exc:
@@ -568,15 +555,16 @@ async def investigate_structure(
                 detail=list(exc.detail) if exc.detail else [],
             )
             audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": batch_issue})
-        new_observations = cognitive_changes = 0
-        batch_progress = False
         hard_stop = None
         update_issue = None
-        feedback = batch_issue
+        correction = batch_issue
+        ending = any(call['function']['name'] == 'return_result' for call in calls_in_response)
         # Validate each action once against current authority. Updates precede the
         # end decision, while evidence reads are bound to the pre-response snapshot.
         for tool_call in sorted(
-            calls_in_response, key=lambda call: call["function"]["name"] != "submit_topology_update",
+            calls_in_response, key=lambda call: {
+                "submit_topology_update": 0, "return_result": 2,
+            }.get(call["function"]["name"], 1),
         ):
             name = tool_call["function"]["name"]
             tool_id = tool_call["id"]
@@ -587,8 +575,13 @@ async def investigate_structure(
                     check_retry()
                 except (ContractViolation, PermissionDenied, BudgetExceeded) as exc:
                     hard_stop = str(exc)
-            if hard_stop or (name == "return_result" and update_issue):
-                code = hard_stop or "TOPOLOGY_CORRECTION_REQUIRED"
+            if hard_stop or (name == "return_result" and update_issue) or (
+                ending and name not in {"submit_topology_update", "return_result"}
+            ):
+                code = hard_stop or (
+                    "TOPOLOGY_CORRECTION_REQUIRED" if name == "return_result"
+                    else "SCOPING_RETURN_BATCH_ACTION_REJECTED"
+                )
                 messages.append(tool_result(tool_id, {"status": "REJECTED", "code": code}))
                 audit("scoping_tool_result", {
                     "invocation": invocation, "tool_call_id": tool_id,
@@ -599,11 +592,8 @@ async def investigate_structure(
                 current_read_operations() if current_read_operations is not None
                 else context.authorized_investigation.get("network_read_operations_by_device", {})
             )
-            reads_left = reads_available()
-            accesses_left = min(
-                access.available(BudgetResource.EVIDENCE_ACCESS) if access else 0,
-                max(0, max_accesses - accesses),
-            )
+            reads_left = available(BudgetResource.NETWORK_READ)
+            accesses_left = available(BudgetResource.EVIDENCE_ACCESS) if access else 0
             availability = ScopingToolAvailability(
                 device_operations={name: frozenset(op for op in ops if op != "READ_CLI")
                                    for name, ops in operations.items() if ops},
@@ -648,8 +638,8 @@ async def investigate_structure(
                             "Use a cursor from a previous response.",
                         )
             except (ValidationError, ValueError) as exc:
-                schema = next(tool["function"]["parameters"] for tool in tools
-                              if tool["function"]["name"] == name)
+                schema = next((tool["function"]["parameters"] for tool in tools
+                               if tool["function"]["name"] == name), {})
                 failure = (
                     exc if isinstance(exc, ModelCallFailed)
                     else argument_failure(exc, schema) if isinstance(exc, ValidationError)
@@ -672,17 +662,11 @@ async def investigate_structure(
             action = turn.kind
             raw_room = access.raw_turn_capacity() if access else None
             unavailable_resource = None
-            if action in {"READ_CLI", "READ_NETWORK"} and reads_left <= 0:
-                unavailable_resource = BudgetResource.NETWORK_READ
-            elif action == "INSPECT_EVIDENCE" and accesses_left <= 0:
+            if action == "INSPECT_EVIDENCE" and accesses_left <= 0:
                 unavailable_resource = BudgetResource.EVIDENCE_ACCESS
             elif raw_room == 0 and access and access.allow_text and (
-                action == "READ_CLI" or (
-                    isinstance(turn, ScopingInspectEvidence)
-                    and turn.request.operation in {"read", "search", "select_structure"}
-                ) or (
-                    action == "READ_NETWORK" and access.available(BudgetResource.MODEL_RAW_BYTES) == 0
-                )
+                isinstance(turn, ScopingInspectEvidence)
+                and turn.request.operation in {"read", "search", "select_structure"}
             ):
                 unavailable_resource = BudgetResource.MODEL_RAW_BYTES
             if unavailable_resource is not None:
@@ -713,17 +697,13 @@ async def investigate_structure(
                         if resource is not None and access is not None:
                             feedback.update(resource=resource.value, available=access.available(resource))
                     update_issue = feedback
+                    if isinstance(exc, SQLiteError):
+                        hard_stop = "TOPOLOGY_COMMIT_REJECTED"
                 else:
-                    cognitive_changes = sum(
-                        len(rows) for key in ("topology_refs", "removed_refs", "lead_refs", "need_refs")
-                        if isinstance(rows := receipt.get(key), list)
-                    )
-                    progress = bool(cognitive_changes)
                     messages.append(tool_result(tool_id, receipt))
                     audit("scoping_tool_result", {
                         "invocation": invocation, "tool_call_id": tool_id, "status": receipt["status"],
                     })
-                    batch_progress |= progress
                     continue
             elif action == "RETURN_RESULT":
                 messages.append(tool_result(tool_id, {"status": "ACCEPTED"}))
@@ -738,7 +718,6 @@ async def investigate_structure(
                 elif accesses_left <= 0:
                     feedback = _scoping_issue("SCOPING_EVIDENCE_ACCESS_LIMIT")
                 else:
-                    accesses += 1
                     progress = access.execute(
                         EvidenceAction(turn.request.root), tool_call=(invocation, tool_id),
                         raw_capacity=raw_room,
@@ -760,75 +739,66 @@ async def investigate_structure(
                     feedback = _scoping_issue(feedback)
             else:
                 proposal_type = CliReadProposal if action == "READ_CLI" else DiagnosisReadProposal
-                arguments = turn.model_dump(exclude={"kind"})
-                if arguments["purpose"] is None:
-                    arguments["purpose"] = "Inspect the local network environment."
-                proposal = proposal_type.model_validate(arguments)
-                if proposal.device.upper() not in devices:
-                    feedback = _scoping_issue("SCOPING_READ_OUTSIDE_BOUNDARY")
-                else:
-                    try:
-                        async with timeout(max(0, seconds())):
-                            read_result = await read(proposal, reads_left > 0)
-                            progress, feedback = read_result[:2]
-                            observation_id = read_result[2] if len(read_result) > 2 else None
-                    except TimeoutError:
-                        hard_stop = "SCOPING_DEADLINE"
-                        feedback = _scoping_issue(hard_stop)
-                    except (ContractViolation, PermissionDenied, BudgetExceeded, SQLiteError) as exc:
-                        if isinstance(exc, SQLiteError):
-                            code = "SCOPING_READ_COMMIT_FAILED"
-                            hard_stop = code
-                        else:
-                            code = str(exc).partition(":")[0]
-                        feedback = _scoping_issue(code)
-                    if _issue_code(feedback) == "RAW_OUTPUT_ARCHIVE_FAILED":
-                        hard_stop = "RAW_OUTPUT_ARCHIVE_FAILED"
-                    if progress and observation_id:
-                        new_observations += 1
-                    evidence_feedback = None
-                    if feedback is None and access is not None and observation_id:
-                        hint = access.archived_stdout_hint(observation_id, include_incomplete=True)
-                        if hint is not None:
-                            evidence_feedback = {"status": "AVAILABLE", "archive": hint}
-                            if raw_room and accesses_left > 0:
-                                archived_size = hint["captured_bytes"]
-                                assert isinstance(archived_size, int)
-                                size = min(archived_size, MAX_WINDOW_BYTES)
-                                accesses += 1
-                                request = EvidenceAction.model_validate({
-                                    "operation": "read", "observation_ids": [observation_id],
-                                    "stream": "stdout", "byte_range": [0, size],
+                proposal = proposal_type.model_validate(turn.model_dump(exclude={"kind"}))
+                try:
+                    read_result = await read(proposal, reads_left > 0)
+                    progress, feedback = read_result[:2]
+                    observation_id = read_result[2] if len(read_result) > 2 else None
+                except TimeoutError:
+                    hard_stop = "SCOPING_DEADLINE"
+                    feedback = _scoping_issue(hard_stop)
+                except (ContractViolation, PermissionDenied, BudgetExceeded, SQLiteError) as exc:
+                    if isinstance(exc, SQLiteError):
+                        code = "SCOPING_READ_COMMIT_FAILED"
+                        hard_stop = code
+                    else:
+                        code = str(exc).partition(":")[0]
+                    feedback = _scoping_issue(code)
+                if _issue_code(feedback) == "RAW_OUTPUT_ARCHIVE_FAILED":
+                    hard_stop = "RAW_OUTPUT_ARCHIVE_FAILED"
+                evidence_feedback = None
+                if feedback is None and access is not None and observation_id:
+                    hint = access.archived_stdout_hint(observation_id, include_incomplete=True)
+                    if hint is not None:
+                        evidence_feedback = {"status": "AVAILABLE", "archive": hint}
+                        if raw_room and accesses_left > 0:
+                            archived_size = hint["captured_bytes"]
+                            assert isinstance(archived_size, int)
+                            size = min(archived_size, MAX_WINDOW_BYTES)
+                            request = EvidenceAction.model_validate({
+                                "operation": "read", "observation_ids": [observation_id],
+                                "stream": "stdout", "byte_range": [0, size],
+                            })
+                            access.execute(
+                                request, raw_capacity=raw_room,
+                            )
+                            state = access.detach_feedback()
+                            if state is not None:
+                                evidence_feedback = agent.project_payload({
+                                    **state[0], "archive": hint,
+                                    "_projection_source": "TOOL_RESULT" if progress else "ACCESS",
                                 })
-                                access.execute(
-                                    request, raw_capacity=raw_room,
-                                )
-                                state = access.detach_feedback()
-                                if state is not None:
-                                    evidence_feedback = agent.project_payload({
-                                        **state[0], "archive": hint,
-                                        "_projection_source": "TOOL_RESULT" if progress else "ACCESS",
-                                    })
-                                    if isinstance(evidence_feedback, dict):
-                                        auto_state = (evidence_feedback, *state[1:])
-                            else:
-                                resource = (
-                                    BudgetResource.EVIDENCE_ACCESS if accesses_left <= 0
-                                    else BudgetResource.MODEL_RAW_BYTES
-                                )
-                                evidence_feedback.update(
-                                    code="SKIPPED_BUDGET_EXHAUSTED", resource=resource.value,
-                                )
+                                if isinstance(evidence_feedback, dict):
+                                    auto_state = (evidence_feedback, *state[1:])
+                        else:
+                            resource = (
+                                BudgetResource.EVIDENCE_ACCESS if accesses_left <= 0
+                                else BudgetResource.MODEL_RAW_BYTES
+                            )
+                            evidence_feedback.update(
+                                code="SKIPPED_BUDGET_EXHAUSTED", resource=resource.value,
+                            )
             message = {
                 "role": "tool", "tool_call_id": tool_id,
                 "content": dumps(agent.project_payload({"status": "rejected" if feedback else "executed",
-                                  "feedback": feedback, "progress": progress,
+                                  "feedback": feedback,
+                                  **({"observation_id": observation_id} if observation_id else {}),
                                   **({"evidence_access_feedback": evidence_feedback}
                                      if evidence_feedback is not None and auto_state is None else {})}), ensure_ascii=False),
             }
             messages.append(message)
             if auto_state is not None:
-                pending_tool_deliveries.append((message, auto_state))
+                pending_tool_deliveries.append((tool_id, auto_state))
             elif evidence_feedback is not None and observation_id:
                 pending_hints.append((message, observation_id))
             audit("scoping_turn", {
@@ -839,39 +809,21 @@ async def investigate_structure(
                 "invocation": invocation, "tool_call_id": tool_id,
                 "status": "REJECTED" if feedback else "EXECUTED", "code": _issue_code(feedback),
             })
-            batch_progress |= progress
-        feedback = update_issue or feedback
         if hard_stop:
             return None, hard_stop, calls
-        progress_snapshot = {
-            "new_observations": new_observations,
-            "committed_discoveries_and_needs": cognitive_changes,
-        }
-        rounds_without_discovery = 0 if cognitive_changes else rounds_without_discovery + 1
-        progress_snapshot["rounds_without_discovery"] = rounds_without_discovery
-        if update_issue:
-            progress_snapshot["guidance"] = (
-                "Correct the first rejected field. Commit a small source-backed discovery before expanding it. "
-                "Use the current task constraints for read and attribution authority."
-            )
-        elif new_observations or (batch_progress and not cognitive_changes):
-            progress_snapshot["guidance"] = (
-                "Commit findings from the delivered evidence in your next response. "
-                "You can also request an independent read. Prefer unread_ranges for remaining gaps."
-            )
-        if access:
-            progress_snapshot["remaining_evidence_resources"] = access.remaining()
-        no_progress = 0 if batch_progress else no_progress + 1
-        if closing_turns >= MAX_CLOSING_TURNS or (closing and repair_only):
-            return None, "SCOPING_CLOSING_LIMIT", calls
-        if no_progress >= max_no_progress:
-            if batch_issue or update_issue or (
-                isinstance(feedback, dict) and feedback.get("stage") == "TOOL_ARGUMENT_VALIDATION"
-            ):
-                repair_only = True
-            elif not closing_available():
-                return None, _issue_code(feedback) or "SCOPING_NO_PROGRESS", calls
-    return None, "SCOPING_MODEL_TURN_LIMIT", calls
+        progressed = (
+            len(confirmed_material) != material_count
+            or coverage_changes != coverage_before
+            or len(confirmed_knowledge) != knowledge_count
+            or semantic_state() != state_before
+        )
+        no_progress = 0 if progressed else no_progress + 1
+        audit("scoping_turn", {"round": calls, "no_progress": no_progress, "progress": progressed})
+        if terminal:
+            return None, (
+                "SCOPING_MODEL_BUDGET" if available(BudgetResource.LLM_CALL) <= 0
+                else "SCOPING_NO_PROGRESS"
+            ), calls
 
 
 def build_scoping_result(
@@ -891,7 +843,6 @@ def build_scoping_result(
     budget_used: dict[str, int],
     allow_raw: bool,
     local_access_available: bool,
-    usable_observation_refs: frozenset[str] = frozenset(),
     read_limitations: tuple[str, ...] = (),
     unresolved_need_refs: tuple[str, ...] = (),
     relevant_topology: bool = False,
@@ -900,11 +851,10 @@ def build_scoping_result(
     spans = tuple(dict.fromkeys(new_spans))
     evidence = tuple(dict.fromkeys(new_evidence))
     observations = tuple(observation_operations)
-    usable_observation = bool(usable_observation_refs.intersection(observations))
-    material = bool(references or lead_refs or evidence or spans or usable_observation)
+    material = bool(relevant_topology or references or lead_refs)
     answered = (
         returned is not None and returned.sufficiency == "SUFFICIENT"
-        and bool(relevant_topology or lead_refs or evidence or spans or usable_observation)
+        and relevant_topology
         and not returned.unresolved and not unresolved_need_refs
     )
     unresolved = returned.unresolved if returned is not None else goal.structural_unknowns

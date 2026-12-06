@@ -27,7 +27,6 @@ from anthill.case.scoping import initialize_scope
 from anthill.case.scoping_seed import (
     PRIOR_PROVENANCE,
     SEED_PROVENANCE,
-    combine_scope_priors,
     operator_scope_prior,
     seed_initial_scoping,
 )
@@ -334,28 +333,3 @@ def test_operator_protocol_hint_without_a_reason_is_dropped() -> None:
     assert scope.protocol_domains == frozenset()
     assert not scope.context_need_seeds
     assert "dropped" in scope.rationale
-
-
-def test_operator_and_agent_domains_are_unioned_before_review() -> None:
-    operator = operator_scope_prior(("bgp",), rationale="operator asked for bgp")
-    agent = ScopePrior(
-        protocol_domains=("ospf",),
-        context_need_proposals=(
-            ContextNeedProposal(
-                kind=ContextNeedKind.OBJECT_IDENTITY,
-                question="Which device runs OSPF?",
-                purpose="locate the ospf speaker",
-                related_object_hints=("CE",),
-                related_symptom_indices=(0,),
-            ),
-        ),
-        rationale="the agent reads the report as an ospf adjacency problem",
-    )
-
-    merged = combine_scope_priors(operator, agent)
-
-    assert merged is not None
-    assert merged.protocol_domains == ("bgp", "ospf")
-    # 理由也拼接：任一方都不能“借”另一方的理由过关。
-    assert "operator asked for bgp" in merged.rationale
-    assert "ospf adjacency" in merged.rationale

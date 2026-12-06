@@ -90,7 +90,7 @@ class ControlledDelegation(OpenAIStructuredModel):
             return schema.model_validate({"goal": {"symptoms": [{
                 "symptom_id": "sym:experiment", "description": experiment.question,
                 "object_hints": ["CE"],
-            }]}, "scope_prior": {"observation_targets": ["CE"]}})
+            }]}, "seed_hints": ["CE"]})
         if role != "diagnosis.general":
             raise ValueError(f"Unexpected experimental role {role}")
         turn: dict[str, object] = {"hypotheses": [], "critical_unknowns": []}
@@ -176,7 +176,7 @@ async def run(args: argparse.Namespace) -> None:
 
     app = VerificationCaseApplication(
         environment=environment, model_factory=backend, domain_store=SQLiteDomainStore(store_path),
-        probe_capabilities=True, allow_model_raw_output=allow_raw,
+        allow_model_raw_output=allow_raw,
     )
     result = await app.start(StartDiagnosisCommand(
         case_id=case_id, scenario_id=SCENARIO, question=experiment.question,

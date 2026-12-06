@@ -29,15 +29,23 @@ class ScopingGoal(StrictModel):
     mode: Literal["INITIAL_SCOPE", "SCOPE_REVISIT", "SCOPE_PIVOT"] = "SCOPE_REVISIT"
     path_goal: PathGoal | None = None
     objective: ProposalText = Field(max_length=600)
-    known_objects: tuple[ObjectRef, ...] = Field(min_length=1, max_length=12)
+    known_objects: tuple[ObjectRef, ...] = Field()
     structural_unknowns: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
     expected_result: ProposalText = Field(max_length=600)
-    boundary_devices: tuple[ProposalText, ...] = Field(min_length=1, max_length=12)
+    boundary_devices: tuple[ProposalText, ...]
     hypothesis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=4)
     evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
     span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
     observation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
     relation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
+
+    @model_validator(mode="after")
+    def validate_anchors(self) -> Self:
+        if self.mode != "INITIAL_SCOPE" and (
+            not 1 <= len(self.known_objects) <= 12 or not 1 <= len(self.boundary_devices) <= 12
+        ):
+            raise ValueError("Delegation requires 1–12 anchors and boundary devices")
+        return self
 
 
 class ScopingReturnResult(StrictModel):
@@ -68,7 +76,7 @@ class ScopingReadCli(StrictModel):
     kind: Literal["READ_CLI"]
     device: ProposalText
     command: ProposalText
-    purpose: ProposalText | None = None
+    purpose: ProposalText
     refresh_reason: ProposalText | None = None
 
 

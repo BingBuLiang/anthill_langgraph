@@ -12,6 +12,7 @@ from native_tool_fixture import native_call, native_payload
 from pydantic import BaseModel
 from test_p4_a_1_vertical_slices import inspect_stdout
 
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.context_pack import aggregate_hypothesis_lineage
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -254,7 +255,7 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
         async def propose[T: BaseModel](self, role, instructions, payload, schema: type[T]) -> T:
             assert role == "diagnosis.scoping"
             return validate_scripted_turn(schema, payload, {
-                "scope_prior": {"observation_targets": ["CE"], "protocol_domains": ["bgp"]},
+                "seed_hints": ["CE"],
             })
 
         async def propose_tools(self, role, instructions, messages, tools):
@@ -286,7 +287,7 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
             return native_call("abstain", {"reason": "Upstream cause requires further evidence."})
 
     result = await VerificationCaseApplication(
-        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
         allow_model_raw_output=True,
     ).start(
         StartDiagnosisCommand(

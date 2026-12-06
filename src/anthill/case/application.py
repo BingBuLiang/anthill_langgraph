@@ -7,7 +7,7 @@ StartDiagnosisCommand (question + 操作者请求)
   -> DraftInterpretation   u -> (ĝ?, π̂_u, ω̂, η̂)          # 确定性规则，允许无症状
   -> 连接已部署实验（Containerlab，只读）                  # 可信节点清单
   -> ResolvePolicy         π = f(π_host, π̂_u, C_t)       # 核定真实授权
-  -> [有解释缺口] ScopingAgent.interpret -> ResolvePolicy
+  -> [有解释缺口] propose_task_interpretation -> ResolvePolicy
   -> TaskContract          K_core = (g, π, ω, η)          # 冻结核心契约
   -> InitializeScope       ρ_0 = f(g, η, π, T_known)      # 症状驱动，不看 Claim Plan
   -> CaseRecord            权威外壳
@@ -22,10 +22,10 @@ StartDiagnosisCommand (question + 操作者请求)
 
 自然语言 Question 不可能只靠确定性规则解释完。本模块先用
 `draft_interpretation()` 拿到规则能确定的部分，再用 `detect_gaps()` 判断还有哪些
-没处理（症状、对象绑定、输出格式或用户限制）。有解释缺口时可调用 `ScopingAgent`，
+没处理（症状、对象绑定、输出格式或用户限制）。有解释缺口时可调用 解释 helper，
 再按合并后的用户约束核定策略。未解释的限制需要澄清。协议未知可以在 Scoping 调查处理。
 
-Agent 的输出永远只是候选：`ScopingAgentProposal` 里没有授权字段，合并规则对
+Agent 的输出永远只是候选：`TaskInterpretationProposal` 里没有授权字段，合并规则对
 禁止项取并集、对“只查”取交集，因此它既不能扩大权限，也不能撤销用户的排除。
 
 **边界**
@@ -44,7 +44,6 @@ from __future__ import annotations
 
 from asyncio import timeout, to_thread
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -76,7 +75,9 @@ from anthill.case.interpretation import (
 from anthill.case.inventory import attested_inventory
 from anthill.case.orchestration.assessment_projection import AssessmentContext
 from anthill.case.orchestration.diagnosis import VERIFICATION_OPERATIONS, run_diagnosis
-from anthill.case.orchestration.dynamic_scoping import SCOPING_SECONDS, InitialScopingLimits
+from anthill.case.orchestration.dynamic_scoping import (
+    DELEGATED_SCOPING_LIMITS, ScopingLimits,
+)
 from anthill.case.orchestration.verification_admission import (
     _investigation_target,
     issue_verification_assignment,
@@ -91,7 +92,7 @@ from anthill.case.policies.resolution import (
 )
 from anthill.case.presentation import render_task_initialization, render_verification_report
 from anthill.case.scoping import grant_exact_targets, initialize_scope
-from anthill.case.scoping_seed import combine_scope_priors, operator_scope_prior
+from anthill.case.scoping_seed import operator_scope_prior
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.claims import AtomicClaim
@@ -124,14 +125,8 @@ from anthill.diagnosis.hypothesis_verification import (
     FakeVerificationPlanner,
     HypothesisVerificationAgent,
 )
-from anthill.diagnosis.scoping import (
-    InterpretationGap,
-    ScopingAgent,
-    ScopingAgentRequest,
-    detect_gaps,
-    merge_interpretation,
-)
-from anthill.diagnosis.scoping.agent import ModelScopingAgent
+from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
+from anthill.diagnosis.scoping.merge import merge_interpretation, propose_task_interpretation
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
@@ -143,16 +138,15 @@ from anthill.network.containerlab import LabSnapshot
 from anthill.network.context import (
     TopologyPool,
 )
+from anthill.network.environment import ContainerlabSession
 from anthill.network.derivation import (
     DerivationGap,
     RelationDerivation,
     relations_from_reported_context,
 )
-from anthill.network.environment import ContainerlabSession
 from anthill.network.frr import (
     CONFIG_PARSER_VERSION,
     PARSER_VERSION,
-    READ_BGP_PEER_STATUS,
     READ_DEVICE_CONFIG,
     SEMANTIC_MODEL_VERSION,
     VRRP_PARSER_VERSION,
@@ -222,9 +216,6 @@ class DiagnosisSession(Protocol):
     def snapshot(self) -> LabSnapshot | None: ...
 
     @property
-    def capability_probe_issues(self) -> Mapping[str, str]: ...
-
-    @property
     def inventory_source_ref(self) -> str | None: ...
 
     def adapter(self) -> DiagnosisAdapter: ...
@@ -265,7 +256,6 @@ class VerificationCaseApplication:
         environment: DiagnosisEnvironment,
         plans: Sequence[VerificationTurnProposal] = (),
         host_policy: HostPolicy | None = None,
-        scoping_agent: ScopingAgent | None = None,
         quotas: Mapping[BudgetResource, int] = DEFAULT_QUOTAS,
         wall_time_seconds: int = 600,
         max_rounds: int = 20,
@@ -274,9 +264,9 @@ class VerificationCaseApplication:
         allow_model_raw_output: bool = False,
         model_factory: Callable[[DiagnosisTrace], StructuredModel] | None = None,
         semantics_directory: Path | None = None,
-        probe_capabilities: bool = False,
-        initial_scoping: InitialScopingLimits | None = None,
-        delegated_scoping_seconds: float = SCOPING_SECONDS,
+        scoping_only: bool = False,
+        scoping_limits: ScopingLimits = ScopingLimits(),
+        delegated_scoping_limits: ScopingLimits = DELEGATED_SCOPING_LIMITS,
         gate_gda_reads_until_first_handoff: bool = True,
         trace_action_tags: bool = False,
         first_action_batch: bool = True,
@@ -288,18 +278,19 @@ class VerificationCaseApplication:
         self._capabilities = containerlab_capabilities() if capabilities is None else capabilities
         self._plans = [plan.model_copy(deep=True) for plan in plans]
         self._host_policy = host_policy
-        self._scoping_agent = scoping_agent
         self._quotas = dict(quotas)
         self._wall_time_seconds = wall_time_seconds
         self._max_rounds = max_rounds
-        if model_factory is not None and (plans or scoping_agent is not None):
-            raise ContractViolation("live diagnosis and development agent overrides are exclusive")
+        if model_factory is not None and plans:
+            raise ContractViolation("live diagnosis and explicit verification plans are exclusive")
+        if scoping_only and (model_factory is None or domain_store is None):
+            raise ContractViolation("Scoping-only requires a model and a SQLite store")
         self._domain_store = domain_store
         self._model_factory = model_factory
         self._allow_model_raw_output = allow_model_raw_output
-        self._probe_capabilities = probe_capabilities
-        self._initial_scoping = initial_scoping
-        self._delegated_scoping_seconds = delegated_scoping_seconds
+        self._scoping_only = scoping_only
+        self._scoping_limits = scoping_limits
+        self._delegated_scoping_limits = delegated_scoping_limits
         self._gate_gda_reads_until_first_handoff = gate_gda_reads_until_first_handoff
         self._trace_action_tags = trace_action_tags
         self._first_action_batch = first_action_batch
@@ -348,7 +339,8 @@ class VerificationCaseApplication:
 
         # 2-3. 能力集合是本地注册表；连接已部署实验，取得可信节点清单。
         capabilities = self._capabilities
-        session = (await self._environment.connect()).with_raw_outputs(raw_outputs)
+        async with timeout(max(0, deadline - monotonic())):
+            session = (await self._environment.connect()).with_raw_outputs(raw_outputs)
 
         trace = DiagnosisTrace(
             command.case_id, self._domain_store, trace_action_tags=self._trace_action_tags,
@@ -363,8 +355,7 @@ class VerificationCaseApplication:
             })
             model = MeteredStructuredModel(
                 model, case_budget, deadline,
-                session.topology.lab_name
-                if self._probe_capabilities or self._initial_scoping is not None else None,
+                session.topology.lab_name,
             )
             trace.append("diagnosis_started", {
                 "case_id": command.case_id,
@@ -379,13 +370,15 @@ class VerificationCaseApplication:
             })
 
         # 4-5. 核定用户约束，只有解释缺口需要模型参与。
-        policy, interpretation, notes, scope_prior = await self._interpret(
+        policy, interpretation, notes, scope_prior, seed_hints = await self._interpret(
             command, draft=draft, session=session, capabilities=capabilities,
             model=model, trace=trace
         )
 
         # 6. 直接构建扩展后的 TaskContract：g/π/ω/η 一次写全。
-        task = self._contract(command=command, interpretation=interpretation, policy=policy)
+        task = self._contract(
+            command=command, interpretation=interpretation, policy=policy, seed_hints=seed_hints,
+        )
 
         # 7. 初始范围来自 TaskContract，不依赖任何预设 Claim Plan。
         scope, case = self._initialize_scope(
@@ -506,7 +499,7 @@ class VerificationCaseApplication:
         capabilities: CapabilityRegistry,
         model: StructuredModel | None = None,
         trace: DiagnosisTrace | None = None,
-    ) -> tuple[EffectivePolicy, TaskInterpretation, list[str], ScopePrior | None]:
+    ) -> tuple[EffectivePolicy, TaskInterpretation, list[str], ScopePrior | None, tuple[str, ...]]:
         r"""在确定性 draft 之上核定授权，必要时用 Scoping Agent 补齐调查线索。
 
         `draft` 由调用方先算好传入：它是纯函数，必须在连接实验之前完成，
@@ -550,37 +543,19 @@ class VerificationCaseApplication:
                 else ""
             ),
         )
-        scope_prior: ScopePrior | None = operator_prior
+        seed_hints: tuple[str, ...] = ()
         notes = list(draft.notes)
         # An unknown protocol is a question for investigation, not incomplete user intent.
         gaps = tuple(gap for gap in gaps if gap is not InterpretationGap.NO_PROTOCOL_DOMAIN)
-        scoping_agent = ModelScopingAgent(model) if model is not None and gaps else self._scoping_agent
         proposal = None
-        if scoping_agent is not None and gaps:
-            request = ScopingAgentRequest(
-                case_id=command.case_id,
-                draft=draft,
-                gaps=gaps,
-                known_devices=tuple(sorted(session.topology.devices)),
-                readable_devices=tuple(sorted(policy.readable_devices)),
-                allowed_operations=tuple(sorted(policy.allowed_operations)),
-                device_platforms={
-                    device: platform
-                    for device, platform in session.adapter().device_platforms.items()
-                    if device in policy.readable_devices
-                },
-                device_capabilities={
-                    device: {op: status for op, status in ops.items()
-                             if op in policy.allowed_operations - policy.denied_operations}
-                    for device, ops in session.topology.device_capabilities.items()
-                    if device in policy.readable_devices
-                },
-            )
+        if model is not None and gaps:
             try:
-                proposal = await scoping_agent.interpret(request)
+                proposal = await propose_task_interpretation(
+                    model, draft, gaps, policy.readable_devices,
+                )
             except (ModelCallFailed, BudgetExceeded) as exc:
-                notes.append(f"scoping model unavailable: {exc}")
-            if proposal is not None and model is not None and trace is not None:
+                notes.append(f"task interpretation model unavailable: {exc}")
+            if proposal is not None and trace is not None:
                 trace.record("scoping_proposal", proposal)
 
         if (
@@ -628,7 +603,10 @@ class VerificationCaseApplication:
                 constraints=interpretation.constraints_with_exclusions(command.excluded_fault_targets),
                 command=command,
             )
-            scope_prior = combine_scope_priors(operator_prior, proposal.scope_prior)
+            seed_hints = tuple(dict.fromkeys(
+                hint.strip().upper() for hint in proposal.seed_hints
+                if hint.strip().upper() in policy.readable_devices
+            ))
             notes = list(interpretation.notes)
             if has_constraint_candidate:
                 notes.append(
@@ -640,8 +618,8 @@ class VerificationCaseApplication:
                 if gap.blocking:
                     draft.require_goal(gaps=gaps)
                 explanation = (
-                    "no scoping agent configured" if scoping_agent is None
-                    else "no usable Scoping Agent proposal"
+                    "no interpretation model configured" if model is None
+                    else "no usable task interpretation proposal"
                 )
                 notes.append(
                     f"gap: {gap.value} (deterministic interpreter could not resolve it; "
@@ -650,7 +628,7 @@ class VerificationCaseApplication:
 
         if interpretation is None:
             interpretation = draft.require_goal(gaps=gaps)
-        return policy, interpretation, notes, scope_prior
+        return policy, interpretation, notes, operator_prior, seed_hints
 
     def _contract(
         self,
@@ -658,6 +636,7 @@ class VerificationCaseApplication:
         command: StartDiagnosisCommand,
         interpretation: TaskInterpretation,
         policy: EffectivePolicy,
+        seed_hints: tuple[str, ...],
     ) -> TaskContract:
         r"""把解释结果与核定后的策略冻结成 `TaskContract`（$g,\pi,\omega,\eta$ 一次写全）。
 
@@ -675,10 +654,10 @@ class VerificationCaseApplication:
             allowed_config_sections=policy.allowed_config_sections,
             output_spec=interpretation.output_spec,
             reported_context=interpretation.reported_context,
-            scope_seeds=extract_seeds(
-                goal=interpretation.goal,
-                reported_context=interpretation.reported_context,
-            ),
+            scope_seeds=tuple(dict.fromkeys((
+                *extract_seeds(goal=interpretation.goal, reported_context=interpretation.reported_context),
+                *seed_hints,
+            ))),
         )
 
     def _initialize_scope(
@@ -752,11 +731,6 @@ class VerificationCaseApplication:
             case_budget if case_budget is not None
             else BudgetLedger({BudgetResource.NETWORK_READ: 0})
         )
-        if (
-            model is not None and self._probe_capabilities
-            and isinstance(session, ContainerlabSession)
-        ):
-            session = await self._probe_live_capabilities(case, session, budget, deadline, trace)
         inventory = attested_inventory(
             lab_name=session.topology.lab_name,
             devices=session.topology.devices,
@@ -784,9 +758,9 @@ class VerificationCaseApplication:
                 budget=budget, read_deadline=deadline,
                 read_wall_time_seconds=self._wall_time_seconds, max_rounds=self._max_rounds,
                 inventory=inventory,
-                capability_probe_issues=session.capability_probe_issues,
-                initial_scoping=self._initial_scoping,
-                delegated_scoping_seconds=self._delegated_scoping_seconds,
+                scoping_only=self._scoping_only,
+                scoping_limits=self._scoping_limits,
+                delegated_scoping_limits=self._delegated_scoping_limits,
                 gate_gda_reads_until_first_handoff=self._gate_gda_reads_until_first_handoff,
                 first_action_batch=self._first_action_batch,
                 allow_model_raw_output=self._allow_model_raw_output,
@@ -1003,56 +977,6 @@ class VerificationCaseApplication:
             tx.append_evidence(evidence)
             for event in ledger.invalidations(evidence.evidence_id):
                 tx.append_invalidation(case_id, event)
-
-    async def _probe_live_capabilities(
-        self, case: CaseRecord, session: ContainerlabSession, budget: BudgetLedger,
-        deadline: float, trace: DiagnosisTrace,
-    ) -> ContainerlabSession:
-        if READ_BGP_PEER_STATUS not in case.task.allowed_operations - case.task.denied_operations:
-            return session
-
-        dispatched: list[str] = []
-
-        def charge(device: str) -> None:
-            key = f"capability-probe:{device}"
-            cost = {BudgetResource.NETWORK_READ: 1}
-            budget.reserve(key, cost)
-            budget.commit(key, cost)
-            dispatched.append(device)
-            trace.append("capability_probe_dispatched", {
-                "device": device, "operation": READ_BGP_PEER_STATUS, "physical_reads": 1,
-            })
-
-        eligible = sorted(
-            (device for device in session.topology.devices if case.task.can_read(device)),
-            key=lambda device: (device not in case.task.scope_seeds, device),
-        )
-        probe_deadline = min(deadline, monotonic() + 20)
-        for device in eligible:
-            seconds = probe_deadline - monotonic()
-            if (seconds <= 0 or len(dispatched) >= 2
-                or budget.available(BudgetResource.NETWORK_READ) <= 2):
-                break
-            try:
-                async with timeout(seconds):
-                    session = await session.probe_device_capabilities(
-                        devices=(device,), on_dispatch=charge,
-                    )
-            except TimeoutError:
-                session = replace(session, capability_probe_issues={
-                    **session.capability_probe_issues, device: "PROBE_TIMEOUT",
-                })
-
-        trace.append("capability_probe", {
-            "probed_devices": list(dispatched),
-            "physical_reads": len(dispatched),
-            "device_capabilities": {
-                device: dict(ops) for device, ops in session.topology.device_capabilities.items()
-                if case.task.can_read(device)
-            },
-            "issues": dict(session.capability_probe_issues),
-        })
-        return session
 
     def _policy_for(self, session: DiagnosisSession, capabilities: CapabilityRegistry) -> HostPolicy:
         # The owner-operated FRR lab authorizes a daemon slice, never the full configuration.

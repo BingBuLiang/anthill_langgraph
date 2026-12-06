@@ -23,13 +23,9 @@ from anthill.contracts.case import DiagnosisGoal, SymptomType, TaskContract
 from anthill.contracts.errors import TaskInterpretationError
 from anthill.contracts.scopes import ScopePrior, ScopeReadiness
 from anthill.contracts.scoping import ScopingReturnResult
-from anthill.diagnosis.scoping import (
-    InterpretationGap,
-    ScopingAgentProposal,
-    ScopingAgentRequest,
-    SymptomTypeAssignment,
-    detect_gaps,
-    merge_interpretation,
+from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
+from anthill.diagnosis.scoping.merge import (
+    TaskInterpretationProposal, SymptomTypeAssignment, merge_interpretation,
 )
 
 _EXAMPLES = Path(__file__).resolve().parents[3] / "examples"
@@ -154,11 +150,11 @@ def test_a_constraint_without_an_object_is_reported() -> None:
 
 def test_agent_can_supply_the_missing_goal() -> None:
     draft = draft_interpretation("Output format: fault-node;fault-reason.")
-    proposal = ScopingAgentProposal(
+    proposal = TaskInterpretationProposal(
         goal=DiagnosisGoal.single_symptom(
             "the operator says traffic to 10.10.10.0/24 never arrives"
         ),
-        scope_prior=ScopePrior(observation_targets=("CE", "ISP")),
+        seed_hints=("CE", "ISP"),
         confidence_notes=("wording was colloquial",),
     )
 
@@ -174,7 +170,7 @@ def test_agent_can_supply_the_missing_goal() -> None:
 def test_duplicate_symptoms_are_merged_not_repeated() -> None:
     text = "Destination is unreachable."
     draft = draft_interpretation(text)
-    proposal = ScopingAgentProposal(
+    proposal = TaskInterpretationProposal(
         goal=DiagnosisGoal.single_symptom("Destination is unreachable.")
     )
 
@@ -185,7 +181,7 @@ def test_duplicate_symptoms_are_merged_not_repeated() -> None:
 
 def test_agent_can_classify_an_unclassified_symptom() -> None:
     draft = draft_interpretation("Packet loss between CE and ISP.")
-    proposal = ScopingAgentProposal(
+    proposal = TaskInterpretationProposal(
         symptom_types=(
             SymptomTypeAssignment(
                 symptom_id="symptom-1", symptom_type=SymptomType.REACHABILITY_FAILURE
@@ -200,7 +196,7 @@ def test_agent_can_classify_an_unclassified_symptom() -> None:
 
 def test_agent_cannot_override_a_rule_classified_symptom() -> None:
     draft = draft_interpretation("Destination 10.0.0.1 is unreachable from CE.")
-    proposal = ScopingAgentProposal(
+    proposal = TaskInterpretationProposal(
         symptom_types=(
             SymptomTypeAssignment(
                 symptom_id="symptom-1", symptom_type=SymptomType.VRRP_DUAL_MASTER
@@ -217,7 +213,7 @@ def test_agent_cannot_override_a_rule_classified_symptom() -> None:
 
 def test_agent_symptom_type_for_an_unknown_id_is_ignored() -> None:
     draft = draft_interpretation("Packet loss between CE and ISP.")
-    proposal = ScopingAgentProposal(
+    proposal = TaskInterpretationProposal(
         symptom_types=(
             SymptomTypeAssignment(
                 symptom_id="symptom-9", symptom_type=SymptomType.REACHABILITY_FAILURE
@@ -236,12 +232,12 @@ def test_proposal_rejects_repeated_symptom_assignments() -> None:
         symptom_id="symptom-1", symptom_type=SymptomType.REACHABILITY_FAILURE
     )
     with pytest.raises(ValidationError, match="must not repeat a symptom_id"):
-        ScopingAgentProposal(symptom_types=(assignment, assignment))
+        TaskInterpretationProposal(symptom_types=(assignment, assignment))
 
 
 def test_agent_cannot_undo_the_user_exclusion() -> None:
     draft = draft_interpretation("Destination unreachable; do not look for faults on CE.")
-    proposal = ScopingAgentProposal(
+    proposal = TaskInterpretationProposal(
         requested_constraints=_requested(denied_read=("CE",), excluded=())
     )
 
@@ -254,7 +250,7 @@ def test_agent_cannot_undo_the_user_exclusion() -> None:
 
 def test_agent_cannot_widen_the_only_investigate_set() -> None:
     draft = draft_interpretation("Destination unreachable; only investigate CE.")
-    proposal = ScopingAgentProposal(requested_constraints=_requested(requested=("ISP",)))
+    proposal = TaskInterpretationProposal(requested_constraints=_requested(requested=("ISP",)))
 
     with pytest.raises(TaskInterpretationError, match="CONSTRAINT_CONFLICT"):
         merge_interpretation(draft, proposal)
@@ -262,7 +258,7 @@ def test_agent_cannot_widen_the_only_investigate_set() -> None:
 
 def test_agent_constraint_conflicting_with_requested_device_fails_closed():
     draft = draft_interpretation("Destination unreachable; only investigate CE.")
-    proposal = ScopingAgentProposal(requested_constraints=_requested(denied_read=("CE",)))
+    proposal = TaskInterpretationProposal(requested_constraints=_requested(denied_read=("CE",)))
     with pytest.raises(TaskInterpretationError, match="CONSTRAINT_CONFLICT"):
         merge_interpretation(draft, proposal)
 
@@ -283,20 +279,20 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
         adapter=lambda: SimpleNamespace(device_platforms={}),
     )
     class Agent:
-        async def interpret(self, request):
+        async def propose(self, role, instructions, payload, schema):
             return self.proposal
     agent = Agent()
-    app = VerificationCaseApplication(environment=None, scoping_agent=agent)
-    agent.proposal = ScopingAgentProposal(requested_constraints=UserTaskConstraints())
+    app = VerificationCaseApplication(environment=None)
+    agent.proposal = TaskInterpretationProposal(requested_constraints=UserTaskConstraints())
     with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
-        await app._interpret(command, draft_interpretation(text), session=session,
+        await app._interpret(command, draft_interpretation(text), session=session, model=agent,
                              capabilities=containerlab_capabilities())
-    agent.proposal = ScopingAgentProposal(
+    agent.proposal = TaskInterpretationProposal(
         requested_constraints=_requested(denied_read=("ISP",)),
         constraint_source_quotes=("keep ISP untouched",),
     )
-    policy, interpretation, notes, _ = await app._interpret(
-        command, draft_interpretation(text), session=session,
+    policy, interpretation, notes, _, _ = await app._interpret(
+        command, draft_interpretation(text), session=session, model=agent,
         capabilities=containerlab_capabilities(),
     )
     assert policy.readable_devices == frozenset({"CE"})
@@ -307,40 +303,40 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
     )
     with pytest.raises(ContractViolation, match="CONSTRAINT_SOURCE_UNVERIFIED"):
         await app._interpret(
-            command, draft_interpretation(text), session=session,
+            command, draft_interpretation(text), session=session, model=agent,
             capabilities=containerlab_capabilities(),
         )
-    agent.proposal = ScopingAgentProposal(
+    agent.proposal = TaskInterpretationProposal(
         requested_constraints=_requested(requested=("ISP",)),
     )
     with pytest.raises(ContractViolation, match="CONSTRAINT_SOURCE_UNVERIFIED"):
         await app._interpret(
-            command, draft_interpretation(text), session=session,
+            command, draft_interpretation(text), session=session, model=agent,
             capabilities=containerlab_capabilities(),
         )
     text = "Destination unreachable."
     explicit = command.model_copy(update={"question": text, "requested_read_devices": {"ISP"}})
-    policy, interpretation, _, _ = await app._interpret(
-        explicit, draft_interpretation(text), session=session,
+    policy, interpretation, _, _, _ = await app._interpret(
+        explicit, draft_interpretation(text), session=session, model=agent,
         capabilities=containerlab_capabilities(),
     )
     assert policy.readable_devices == frozenset({"ISP"})
     assert not interpretation.requested_constraints.requested_devices
-    agent.proposal = ScopingAgentProposal(requested_constraints=_requested(requested=("CE",)))
+    agent.proposal = TaskInterpretationProposal(requested_constraints=_requested(requested=("CE",)))
     with pytest.raises(ContractViolation, match="CONSTRAINT_SOURCE_UNVERIFIED"):
         await app._interpret(
-            explicit, draft_interpretation(text), session=session,
+            explicit, draft_interpretation(text), session=session, model=agent,
             capabilities=containerlab_capabilities(),
         )
     text = "Destination is unreachable; do not look for faults on any box."
     command = command.model_copy(update={"question": text})
-    for proposal in (ScopingAgentProposal(), ScopingAgentProposal(
+    for proposal in (TaskInterpretationProposal(), TaskInterpretationProposal(
         requested_constraints=UserTaskConstraints(),
     )):
         agent.proposal = proposal
         with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
             await app._interpret(
-                command, draft_interpretation(text), session=session,
+                command, draft_interpretation(text), session=session, model=agent,
                 capabilities=containerlab_capabilities(),
             )
 
@@ -384,16 +380,16 @@ async def test_unresolved_constraints_cannot_be_cleared_by_candidates(text, quot
 
     draft = draft_interpretation(text)
     assert InterpretationGap.CONSTRAINT_WITHOUT_OBJECT in detect_gaps(draft)
-    proposal = ScopingAgentProposal(
+    proposal = TaskInterpretationProposal(
         requested_constraints=_requested(denied_read=("ISP",)),
         constraint_source_quotes=quotes,
     )
 
     class Agent:
-        async def interpret(self, request):
+        async def propose(self, role, instructions, payload, schema):
             return proposal
 
-    app = VerificationCaseApplication(environment=None, scoping_agent=Agent())
+    app = VerificationCaseApplication(environment=None)
     command = StartDiagnosisCommand(case_id="case:1", scenario_id="s", question=text)
     session = SimpleNamespace(
         topology=SimpleNamespace(devices=("CE", "ISP"), device_capabilities={}),
@@ -401,7 +397,7 @@ async def test_unresolved_constraints_cannot_be_cleared_by_candidates(text, quot
     )
     with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
         await app._interpret(
-            command, draft, session=session, capabilities=containerlab_capabilities(),
+            command, draft, session=session, capabilities=containerlab_capabilities(), model=Agent(),
         )
 
 
@@ -443,10 +439,10 @@ async def test_initial_constraints_remain_separate_from_observation_authority(
         )
 
     class Agent:
-        async def interpret(self, request):
+        async def propose(self, role, instructions, payload, schema):
             if mode == "ambiguous":
-                return ScopingAgentProposal(unresolved_constraint_quotes=(clause,))
-            return ScopingAgentProposal(
+                return TaskInterpretationProposal(unresolved_constraint_quotes=(clause,))
+            return TaskInterpretationProposal(
                 requested_constraints=UserTaskConstraints(
                     denied_read_devices={"ISP"} if mode == "no_read" else frozenset(),
                     excluded_fault_targets=frozenset() if mode == "no_read" else {"ISP"},
@@ -459,17 +455,17 @@ async def test_initial_constraints_remain_separate_from_observation_authority(
         adapter=lambda: SimpleNamespace(device_platforms={}),
     )
     app = VerificationCaseApplication(
-        environment=None, scoping_agent=Agent(),
+        environment=None,
         host_policy=HostPolicy(readable_devices={"CE"} if mode == "one_side" else {"CE", "ISP"},
                                allowed_operations={"READ_CLI"}),
     )
-    kwargs = {"session": session, "capabilities": containerlab_capabilities()}
+    kwargs = {"session": session, "capabilities": containerlab_capabilities(), "model": Agent()}
     draft = draft_interpretation(command.question)
     if mode == "ambiguous":
         with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
             await app._interpret(command, draft, **kwargs)
         return
-    policy, _, _, _ = await app._interpret(command, draft, **kwargs)
+    policy, _, _, _, _ = await app._interpret(command, draft, **kwargs)
     assert policy.readable_devices == readable
     assert policy.excluded_fault_targets == excluded
     assert policy.denied_read_devices == ({"ISP"} if mode == "no_read" else set())
@@ -479,25 +475,12 @@ def test_merge_still_refuses_a_task_without_a_goal() -> None:
     draft = draft_interpretation("Output format: fault-node;fault-reason.")
 
     with pytest.raises(TaskInterpretationError, match="NO_SYMPTOM"):
-        merge_interpretation(draft, ScopingAgentProposal(), gaps=(InterpretationGap.NO_SYMPTOM,))
+        merge_interpretation(draft, TaskInterpretationProposal(), gaps=(InterpretationGap.NO_SYMPTOM,))
 
 
 def test_proposal_has_no_authorization_fields() -> None:
     with pytest.raises(ValidationError, match="readable_devices"):
-        ScopingAgentProposal.model_validate({"readable_devices": ["RR1"]})
-
-
-def test_request_refuses_readable_devices_outside_the_lab() -> None:
-    draft = draft_interpretation("Destination unreachable; do not look for faults on any box.")
-
-    with pytest.raises(ValidationError, match="must be deployed"):
-        ScopingAgentRequest(
-            case_id="case:1",
-            draft=draft,
-            gaps=(InterpretationGap.CONSTRAINT_WITHOUT_OBJECT,),
-            known_devices=("CE",),
-            readable_devices=("RR1",),
-        )
+        TaskInterpretationProposal.model_validate({"readable_devices": ["RR1"]})
 
 
 # ------------------------------------------------------------- scope priors

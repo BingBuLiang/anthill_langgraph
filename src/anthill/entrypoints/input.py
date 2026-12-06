@@ -26,7 +26,7 @@ from pydantic import Field, field_validator
 from anthill.case.interpretation import TaskInterpretationDraft, draft_interpretation
 from anthill.contracts.base import StrictModel
 from anthill.contracts.goals import VerificationTurnProposal
-from anthill.diagnosis.scoping import InterpretationGap, detect_gaps
+from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.repair.contracts import Text
 
 

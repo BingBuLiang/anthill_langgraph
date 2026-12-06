@@ -15,11 +15,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+
 import pytest
 from gda_fixtures import validate_scripted_turn
 from native_tool_fixture import ScriptedVerificationFixture
 from pydantic import BaseModel
 
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -404,59 +406,6 @@ def test_device_outside_the_deployed_lab_is_refused_before_exec(
 
 # --------------------------------------------------------------- scoping agent
 
-_FAKE_AGENT_MODULE = '''\
-"""Test double for a natural-language Scoping Agent."""
-
-from anthill.case.interpretation import UserTaskConstraints
-from anthill.contracts.case import DiagnosisGoal
-from anthill.contracts.scopes import (
-    CandidateDomain,
-    CandidateDomainProposal,
-    ContextNeedKind,
-    ContextNeedProposal,
-    ScopePrior,
-)
-from anthill.diagnosis.scoping import ScopingAgentProposal
-
-
-class FixedAgent:
-    async def interpret(self, request):
-        return ScopingAgentProposal(
-            goal=DiagnosisGoal.single_symptom(
-                "operator reports traffic to 10.10.10.0/24 never arrives",
-                object_hints=("CE", "10.10.10.0/24"),
-            ),
-            requested_constraints=UserTaskConstraints(),
-            scope_prior=ScopePrior(
-                observation_targets=("CE", "ISP"),
-                fault_search_targets=("CE",),
-                protocol_domains=("bgp",),
-                candidate_domains=(
-                    CandidateDomainProposal(
-                        domain=CandidateDomain.CONNECTIVITY,
-                        rationale="the operator only reports that traffic never arrives",
-                        related_symptom_indices=(0,),
-                    ),
-                ),
-                context_need_proposals=(
-                    ContextNeedProposal(
-                        kind=ContextNeedKind.PROTOCOL_CONTEXT,
-                        question="Which forwarding or routing context is relevant here?",
-                        purpose="decide which network behaviour to investigate",
-                        related_object_hints=("CE",),
-                        related_symptom_indices=(0,),
-                    ),
-                ),
-                rationale="agent reading of the operator wording",
-            ),
-            confidence_notes=("gaps=" + ",".join(gap.value for gap in request.gaps),),
-        )
-
-
-def build():
-    return FixedAgent()
-'''
-
 _UNCLEAR_QUESTION = "Traffic from the client to 10.10.10.0/24 never arrives; please take a look."
 
 
@@ -494,96 +443,6 @@ def test_question_without_a_symptom_is_refused_when_no_agent_is_configured(
     err = capsys.readouterr().err
     assert "no identifiable fault symptom" in err
     assert "NO_SYMPTOM" in err
-
-
-def test_scoping_agent_fills_what_the_deterministic_rules_cannot_read(
-    tmp_path, capsys, fake_docker, monkeypatch
-) -> None:
-    fake_docker.configure(scenario(present=False))
-    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-    (tmp_path / "demo_scoping_agent.py").write_text(_FAKE_AGENT_MODULE, encoding="utf-8")
-    monkeypatch.syspath_prepend(str(tmp_path))
-
-    code = main(
-        diagnose_args(tmp_path, dotenv, question=_UNCLEAR_QUESTION)
-        + ["--scoping-agent", "demo_scoping_agent:build"]
-    )
-
-    assert code == 0, capsys.readouterr().err
-    result = json.loads(capsys.readouterr().out)
-    assert result["status"] == CaseStatus.CREATED.value
-    answer = result["rendered_answer"]
-    assert "note: scoping agent resolved gaps: NO_SYMPTOM" in answer
-    assert "note: scoping agent: gaps=NO_SYMPTOM" in answer
-    # Agent 的候选走的是普通策略核定：只有 CE 被授权读取。
-    assert "readable: CE" in answer
-    assert "observation: CE" in answer
-    # prior 里的 ISP 没有读取授权，只能进入 frontier，不能凭空扩权。
-    assert "frontier: ISP" in answer
-    # Agent 的候选域与上下文需求只作为“待调查方向 / 开放问题”出现，不是结论。
-    assert "candidate-domains (unverified investigation directions):" in answer
-    assert "CONNECTIVITY (symptoms: 0)" in answer
-    # 需求在 Case Context 里获得身份与状态：提议退化为不可变快照。
-    assert "context-needs (case context rev" in answer
-    assert "readiness: READY" in answer
-    assert "PROTOCOL_CONTEXT (symptoms: 0)" in answer
-
-    pack = result["context_pack"]
-    (need,) = pack["context_needs"]["open"]
-    assert need["kind"] == "PROTOCOL_CONTEXT"
-    assert not pack["context_needs"]["blocked"]
-    assert pack["remaining_budget"]["NETWORK_READ"] == 0
-    assert "devices=CE" in result["rendered_answer"]
-    assert pack["available_capabilities"]
-
-
-# ----------------------------------------- P1 初始化与显式恢复模式
-
-
-_DISCOVERY_AGENT_MODULE = '''\
-"""Test double: an agent that leaves one answerable LOGICAL_RELATION need open."""
-
-from anthill.case.interpretation import UserTaskConstraints
-from anthill.contracts.case import DiagnosisGoal
-from anthill.contracts.scopes import ContextNeedKind, ContextNeedProposal, ScopePrior
-from anthill.diagnosis.scoping import ScopingAgentProposal
-
-
-class PeerNeedAgent:
-    async def interpret(self, request):
-        return ScopingAgentProposal(
-            goal=DiagnosisGoal.single_symptom(
-                "traffic from the client to 10.10.10.0/24 never arrives",
-                object_hints=("CE",),
-            ),
-            requested_constraints=UserTaskConstraints(),
-            scope_prior=ScopePrior(
-                observation_targets=("CE",),
-                fault_search_targets=("CE",),
-                protocol_domains=("bgp",),
-                context_need_proposals=(
-                    ContextNeedProposal(
-                        kind=ContextNeedKind.LOGICAL_RELATION,
-                        question="Which BGP peers are configured on CE?",
-                        purpose="find the logical BGP adjacencies to investigate",
-                        related_object_hints=("CE",),
-                        related_symptom_indices=(0,),
-                    ),
-                ),
-                rationale="the operator wording points at CE BGP peering",
-            ),
-        )
-
-
-def build():
-    return PeerNeedAgent()
-'''
-
-def _need_of_kind(needs, kind: str):
-    """按类型取需求摘要；快照有两条来源后，条数不再恒为 1。"""
-    matched = [need for need in needs if need["kind"] == kind]
-    assert len(matched) == 1, f"expected exactly one {kind} need, got {len(matched)}"
-    return matched[0]
 
 
 def _assert_only_model_expressible(term: str, answer: str) -> None:
@@ -642,26 +501,16 @@ def test_initialization_without_open_needs_reads_nothing(
 
 
 
-def test_initialization_preserves_an_answerable_need_without_reading(
+def test_initialization_does_not_fabricate_an_answerable_need(
     tmp_path, capsys, fake_docker, monkeypatch,
 ) -> None:
     scenario_data = scenario(present=False)
     scenario_data["exec"] = {"stdout": _peer_summary()}
     fake_docker.configure(scenario_data)
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-    (tmp_path / "scoped_need_agent.py").write_text(
-        _DISCOVERY_AGENT_MODULE, encoding="utf-8"
-    )
-    monkeypatch.syspath_prepend(str(tmp_path))
-
     code = main(
-        diagnose_args(tmp_path, dotenv, question=_UNCLEAR_QUESTION)
-        + [
-            "--scoping-agent",
-            "scoped_need_agent:build",
-            "--state-db",
-            str(tmp_path / "initialized.sqlite3"),
-        ]
+        diagnose_args(tmp_path, dotenv, question="BGP peer on CE is down.")
+        + ["--state-db", str(tmp_path / "initialized.sqlite3")]
     )
 
     assert code == 0, capsys.readouterr().err
@@ -672,8 +521,7 @@ def test_initialization_preserves_an_answerable_need_without_reading(
     assert pack["investigation_scope"]["protocol_domains"] == ["bgp"]
     assert pack["budget_stage"] == "INITIALIZATION"
     assert pack["remaining_budget"]["NETWORK_READ"] == 0
-    logical = _need_of_kind(pack["context_needs"]["open"], "LOGICAL_RELATION")
-    assert logical["status"] == "PENDING"
+    assert not any(need["kind"] == "LOGICAL_RELATION" for need in pack["context_needs"]["open"])
     assert not pack["context_needs"]["resolved"]
     assert "discovery_feedback" not in pack
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
@@ -683,7 +531,7 @@ def test_initialization_preserves_an_answerable_need_without_reading(
         assert tx.observations(result["case_id"]) == ()
         assert tx.topology(result["case_id"]).edges == {}
         assert tx.get(result["case_id"]).status is CaseStatus.CREATED
-        assert tx.context(result["case_id"]).need(logical["need_id"]).status.value == "PENDING"
+        assert all(need.status.value == "PENDING" for need in tx.context(result["case_id"]).open_needs)
         assert tx.budget(result["case_id"], "INITIALIZATION")[1].limits == {
             BudgetResource.NETWORK_READ: 0,
         }
@@ -737,7 +585,7 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
                 # ISP is installed; the proposal cannot bypass the operator's read ceiling.
-                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["ISP"]}})
+                return validate_scripted_turn(schema, payload, {"seed_hints": ["ISP"]})
             if role == "diagnosis.verifier":
                 return validate_scripted_turn(schema, payload,
                     {"action": {
@@ -790,7 +638,7 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
                 assert finding.assertion_truth is TruthValue.FALSE
                 assert finding.finding_id in payload["feedback"].finding_refs
                 with store.transaction(write=False) as tx:
-                    assert finding in tx.findings(case_id)
+                    assert finding.finding_id in {row.finding_id for row in tx.findings(case_id)}
                 return validate_scripted_turn(schema, payload,
                     {
                         "hypotheses": [
@@ -844,7 +692,7 @@ async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
     app = VerificationCaseApplication(
         environment=environment,
         domain_store=store,
-        model_factory=lambda _: Model(),
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
         quotas=(
             {**DEFAULT_QUOTAS, BudgetResource.NETWORK_READ: 0}
             if force_no_progress else DEFAULT_QUOTAS
@@ -936,7 +784,7 @@ async def test_goal_reference_repair_and_result_reuse(
         ) -> T:
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"seed_hints": ["CE"]})
             if role == "diagnosis.verifier":
                 wire_goal = payload["goal"]
                 assert "goal_id" not in wire_goal and "diagnosis_revision" not in wire_goal
@@ -1087,7 +935,7 @@ async def test_goal_reference_repair_and_result_reuse(
     outcome = await VerificationCaseApplication(
         environment=environment,
         domain_store=store,
-        model_factory=lambda _: Model(),
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
     ).start(
         StartDiagnosisCommand(
             case_id=case_id,
@@ -1158,7 +1006,7 @@ async def test_excluded_fault_target_gate_blocks_l4_attribution_and_allows_revis
         ) -> T:
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["ISP"]}})
+                return validate_scripted_turn(schema, payload, {"seed_hints": ["ISP"]})
             if role == "diagnosis.verifier":
                 raise AssertionError("rejected hypothesis must never reach verification")
 
@@ -1205,7 +1053,7 @@ async def test_excluded_fault_target_gate_blocks_l4_attribution_and_allows_revis
     outcome = await VerificationCaseApplication(
         environment=environment,
         domain_store=store,
-        model_factory=lambda _: Model(),
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
     ).start(
         StartDiagnosisCommand(
             case_id=case_id,
@@ -1275,7 +1123,7 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
             assert isinstance(payload, dict)
             calls.append(role)
             if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"seed_hints": ["CE"]})
 
             assert role == "diagnosis.general"
             revision = payload["diagnosis_revision"]
@@ -1327,7 +1175,7 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
             }})
 
     result = await VerificationCaseApplication(
-        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
         gate_gda_reads_until_first_handoff=False,
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="scope-pivot",
@@ -1396,7 +1244,7 @@ async def test_diagnosis_correction_is_bounded_and_recovered(
             })
 
     result = await VerificationCaseApplication(
-        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="correction",
         requested_read_devices={"CE"},
@@ -1573,7 +1421,7 @@ async def test_p0a_direct_read_guards_and_feedback(
             assert isinstance(payload, dict)
             roles.append(role)
             if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"seed_hints": ["CE"]})
             assert role == "diagnosis.general"
             rev = payload["diagnosis_revision"]
             context = ContextPack.model_validate(payload["context_pack"])
@@ -1681,7 +1529,7 @@ async def test_p0a_direct_read_guards_and_feedback(
     if mode == "no-network-budget":
         quotas[BudgetResource.NETWORK_READ] = 0
     app = VerificationCaseApplication(
-        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
         quotas=quotas, host_policy=policy,
         gate_gda_reads_until_first_handoff=mode not in {
             "question-invalid-hypothesis", "invalidated-resample",
@@ -1797,7 +1645,7 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
         ) -> T:
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"seed_hints": ["CE"]})
             assert role == "diagnosis.general"
             empty = {"hypotheses": [], "critical_unknowns": []}
             if payload["diagnosis_revision"] == 0:
@@ -1835,7 +1683,7 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store if mode != "ephemeral" else None,
-        model_factory=lambda _: Model(),
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p0b",
         question=f"Destination {PREFIX} is unreachable from CE.",
@@ -1901,7 +1749,7 @@ async def test_p0c_raw_only_evidence_is_recalled_and_inspected_by_diagnosis(
             nonlocal cursor
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE", "ISP"]}})
+                return validate_scripted_turn(schema, payload, {"seed_hints": ["CE", "ISP"]})
 
             assert role == "diagnosis.general"
             rev = payload["diagnosis_revision"]
@@ -1976,7 +1824,7 @@ async def test_p0c_raw_only_evidence_is_recalled_and_inspected_by_diagnosis(
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store,
-        allow_model_raw_output=True, model_factory=lambda _: Model(),
+        allow_model_raw_output=True, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
         quotas=dict(DEFAULT_QUOTAS) | {BudgetResource.NETWORK_READ: 2},
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p0c",
@@ -2015,8 +1863,17 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
 ) -> None:
     from anthill.case.application import DEFAULT_QUOTAS
 
+    if mode == "deadline":
+        from anthill.case.orchestration.scoping_runner import _ScopingPass
+
+        seconds = _ScopingPass.seconds
+
+        def expired_child(child):
+            return seconds(child) if child.initial else 0
+
+        monkeypatch.setattr(_ScopingPass, "seconds", expired_child)
+
     data = scenario(present=False)
-    data["inspect"] = {"by_target": {f"clab-{LAB}-isp": {"stdout": inspect_row("isp")}}}
     data["exec"] = {"stdout": '{"lldp":{"interface":{}}}'}
     fake_docker.configure(data)
     environment = LabEnvironment.from_env(
@@ -2026,9 +1883,9 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
     case_id = f"case:p1a:{mode}"
     goal = {
         "objective": "Investigate a possible neighboring switch.",
-        "known_objects": [{"object_type": "DEVICE", "identity": {"device": "ISP"}}],
+        "known_objects": [{"object_type": "DEVICE", "identity": {"device": "CE"}}],
         "structural_unknowns": ["Is there a relevant directly reported adjacency?"],
-        "boundary_devices": ["ISP"],
+        "boundary_devices": ["CE"],
     }
     rejections = {
         "invalid-hypothesis": "SCOPING_UNKNOWN_HYPOTHESIS",
@@ -2047,6 +1904,8 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
         async def propose_tools(self, role, instructions, messages, tools):
             from json import dumps, loads
             payload = loads(messages[-1]["content"])
+            self.last_scoping_result = next((loads(row["content"])
+                for row in reversed(messages[:-1]) if row.get("role") == "tool"), {})
             self.tool_feedback = next((loads(row["content"]).get("evidence_access_feedback")
                 for row in reversed(messages[:-1]) if row.get("role") == "tool"
                 and loads(row["content"]).get("evidence_access_feedback") is not None), None)
@@ -2079,7 +1938,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
             }]}
 
         def remaining_calls(self) -> int:
-            return (3 if mode == "reserve-diagnosis" else 50) - calls
+            return 50 - calls
 
         async def propose[T: BaseModel](
             self, role: str, instructions: str, payload: object, schema: type[T],
@@ -2088,26 +1947,25 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
             calls += 1
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping" and schema is not dict:
-                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"seed_hints": ["CE"]})
             if role == "diagnosis.scoping":
                 ctx = payload["context_pack"]
                 assert "budget_stage" not in ctx
-                assert "ISP" not in ctx["investigation_scope"]["observation_targets"]
-                assert payload["authorized_boundary_devices"] == ["ISP"]
+                assert ctx["authorized_investigation"]["footprint"] == ["CE"]
+                assert list(ctx["authorized_investigation"]["network_read_operations_by_device"]) == ["CE"]
                 child_rounds += 1
-                assert "ISP" in ctx["authorized_investigation"]["network_read_operations_by_device"]
+                assert "CE" in ctx["authorized_investigation"]["network_read_operations_by_device"]
                 if mode == "advice-only":
                     return validate_scripted_turn(schema, payload, {"return_result": {
                         "summary": "The link is reported and still needs corroboration.",
                         "unresolved": goal["structural_unknowns"],
                     }})
                 read = {
-                    "device": "ISP", "operation": "READ_LLDP_NEIGHBORS",
+                    "device": "CE", "operation": "READ_LLDP_NEIGHBORS",
                     "purpose": "Check which local adjacencies are reported.",
                 }
                 if mode == "raw-disabled":
-                    assert payload["remaining_network_reads"] == 0
-                    assert ctx["evidence_access_options"]["raw_text_authorized"] is False
+                    assert payload["remaining_resources"]["NETWORK_READ"] == 0
                     if child_rounds == 1:
                         return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                             "operation": "search", "observation_ids": ["obs:guessed"],
@@ -2117,7 +1975,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                     assert "windows" not in self.tool_feedback
                 elif mode == "bad-relation":
                     if child_rounds == 2:
-                        issue = payload["admission_feedback"]
+                        issue = self.last_scoping_result
                         assert issue["code"] == "INVALID_TOOL_ARGUMENTS"
                         assert "Remove undeclared fields" in json.dumps(issue)
                     return validate_scripted_turn(schema, payload, {"return_result": {
@@ -2125,7 +1983,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                         "relation_refs": ["r:guessed"], "unresolved": [],
                     }})
                 elif mode == "reserve-diagnosis":
-                    assert payload["remaining_model_turns"] == 0
+                    assert payload["remaining_resources"]["LLM_CALL"] == 1
                     return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "list_observations",
                     }})
@@ -2138,7 +1996,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 elif mode == "empty-lldp":
                     if child_rounds == 1:
                         return validate_scripted_turn(schema, payload, {"read_network": read})
-                    assert ctx["read_feedback"]["physical_reads"] == 1
+                    assert self.last_scoping_result["status"] == "executed"
                     assert not ctx.get("topology", {}).get("edges")
                     assert "finding_summary" not in ctx
                 return validate_scripted_turn(schema, payload, {"return_result": {
@@ -2169,14 +2027,14 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 return validate_scripted_turn(schema, payload, empty | {"action": {"kind": "DELEGATE_SCOPING", "goal": goal}})
             assert revision == 1
             if mode in rejections:
-                assert scoping_result is None
+                assert scoping_result.goal.mode == "INITIAL_SCOPE"
                 assert payload["admission_feedback"]["code"] == rejections[mode]
             else:
                 assert scoping_result is not None
                 stop = {
-                    "reserve-diagnosis": "DIAGNOSIS_MODEL_CALL_RESERVED",
+                    "reserve-diagnosis": "SCOPING_MODEL_BUDGET",
                     "deadline": "SCOPING_DEADLINE",
-                    "bad-relation": "SCOPING_CLOSING_LIMIT",
+                    "bad-relation": "SCOPING_NO_PROGRESS",
                 }.get(mode)
                 if stop:
                     assert scoping_result.stop_reason == stop
@@ -2189,11 +2047,11 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store,
-        allow_model_raw_output=mode == "foreign-span", model_factory=lambda _: Model(),
+        allow_model_raw_output=mode == "foreign-span", scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
         quotas=dict(DEFAULT_QUOTAS) | {
+            BudgetResource.LLM_CALL: 3 if mode == "reserve-diagnosis" else 36,
             BudgetResource.NETWORK_READ: int(mode != "raw-disabled"),
         },
-        delegated_scoping_seconds=0 if mode == "deadline" else 60,
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p1a-bounds", requested_read_devices=("CE", "ISP"),
         question=f"Destination {PREFIX} is unreachable from CE.",
@@ -2203,7 +2061,6 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
     assert sum("vtysh" in call for call in fake_docker.calls()) == physical
     assert child_rounds == (
         0 if mode in {*rejections, "deadline"}
-        else 3 if mode == "bad-relation"
         else 1 if mode in {"reserve-diagnosis", "advice-only"} else 2
     )
     with store.transaction(write=False) as tx:
@@ -2248,6 +2105,8 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
         async def propose_tools(self, role, instructions, messages, tools):
             from json import dumps, loads
             payload = loads(messages[-1]["content"])
+            self.last_scoping_result = next((loads(row["content"])
+                for row in reversed(messages[:-1]) if row.get("role") == "tool"), {})
             self.tool_feedback = next((loads(row["content"]).get("evidence_access_feedback")
                 for row in reversed(messages[:-1]) if row.get("role") == "tool"
                 and loads(row["content"]).get("evidence_access_feedback") is not None), None)
@@ -2285,13 +2144,14 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
             nonlocal old_observation
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping" and schema is not dict:
-                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"seed_hints": ["CE"]})
             if role == "diagnosis.scoping":
                 ctx = payload["context_pack"]
                 assert "budget_stage" not in ctx
                 assert "epistemic_state" not in ctx
                 assert "hypothesis_refs" not in payload["scoping_goal"]
-                identity = payload["delegation_id"]
+                from anthill.diagnosis.agents.structured import model_delivery
+                identity = model_delivery.get().invocation.rsplit(":", 1)[0]
                 invocations[identity] = current = invocations.get(identity, 0) + 1
                 if len(invocations) == 1 and current == 1:
                     (source,) = ctx["observation_summary"]
@@ -2311,8 +2171,8 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                     }})
                 if len(invocations) == 1:
                     assert current == 3
-                    assert ctx["read_feedback"]["observation_id"] != old_observation
-                    assert ctx["read_feedback"]["physical_reads"] == 1
+                    assert self.last_scoping_result["observation_id"] != old_observation
+                    assert self.last_scoping_result["status"] == "executed"
                 return validate_scripted_turn(schema, payload, {"return_result": {
                     "summary": "The current material leaves the relationship open.",
                     "unresolved": goal["structural_unknowns"],
@@ -2347,7 +2207,7 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, allow_model_raw_output=True,
-        model_factory=lambda _: Model(),
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
         quotas=dict(DEFAULT_QUOTAS) | {BudgetResource.NETWORK_READ: 3},
         gate_gda_reads_until_first_handoff=False,
     ).start(StartDiagnosisCommand(
@@ -2373,7 +2233,7 @@ async def test_span_rejection_persists_complete_issue_and_correction(tmp_path, f
     class Model:
         async def propose(self, role, instructions, payload, schema):
             if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {"scope_prior": {"observation_targets": ["CE"]}})
+                return validate_scripted_turn(schema, payload, {"seed_hints": ["CE"]})
             assert role == "diagnosis.general"
             payloads.append(payload)
             if payload["diagnosis_revision"] == 0:
@@ -2390,7 +2250,7 @@ async def test_span_rejection_persists_complete_issue_and_correction(tmp_path, f
 
     outcome = await VerificationCaseApplication(
         environment=environment, domain_store=store,
-        model_factory=lambda _: Model(),
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="scenario:span-rejection",
         question=f"Destination {PREFIX} is unreachable from CE.", requested_read_devices={"CE"},
@@ -2435,7 +2295,7 @@ async def test_gda_gate_rejects_read_in_same_turn_as_first_hypothesis(
         async def propose(self, role, instructions, payload, schema):
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {
-                    "scope_prior": {"observation_targets": ["CE"]},
+                    "seed_hints": ["CE"],
                 })
             if payload["diagnosis_revision"] == 0:
                 return validate_scripted_turn(schema, payload, {
@@ -2450,7 +2310,7 @@ async def test_gda_gate_rejects_read_in_same_turn_as_first_hypothesis(
 
     outcome = await VerificationCaseApplication(
         environment=environment, domain_store=store,
-        model_factory=lambda _: Model(),
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
     ).start(StartDiagnosisCommand(
         case_id=f"case:gate-{kind}", scenario_id="gate",
         requested_read_devices=("CE",), question=f"Destination {PREFIX} is unreachable from CE.",

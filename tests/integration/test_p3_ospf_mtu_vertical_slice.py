@@ -11,6 +11,7 @@ from gda_fixtures import validate_scripted_turn
 from native_tool_fixture import ScriptedVerificationFixture
 from pydantic import BaseModel
 
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -118,7 +119,7 @@ class _P3OspfScriptedModel(ScriptedVerificationFixture, StructuredModel):
             }})
         if role == "diagnosis.scoping":
             return validate_scripted_turn(schema, payload, {
-                "scope_prior": {"observation_targets": ["CE", "ISP"], "protocol_domains": ["ospf"]},
+                "seed_hints": ["CE", "ISP"],
                 "goal": {
                     "symptoms": [
                         {
@@ -451,7 +452,7 @@ async def test_p3_ospf_mtu_vertical_slice_and_candidate_rca(tmp_path: Path) -> N
             allowed_operations=frozenset({READ_CLI, READ_BGP_ROUTE, READ_DEVICE_CONFIG}),
         ),
         allow_model_raw_output=True,
-        model_factory=lambda _trace: model,
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _trace: model,
         quotas={
             BudgetResource.NETWORK_READ: 6,
             BudgetResource.ARCHIVE_SCAN_BYTES: 50_000,

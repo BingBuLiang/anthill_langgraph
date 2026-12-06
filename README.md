@@ -214,19 +214,9 @@ scope.context_need_seeds  --seed-->  CaseContext.needs
 必须带可信材料引用，`BLOCKED` 必须说明原因，`SUPERSEDED` 必须指向后继，
 互相冲突的答案不会被悄悄覆盖。
 
-**局部网络关系是投影，不是第二个事实账本**（P2-B：`src/anthill/contracts/relations.py`
-与 `src/anthill/network/context.py`）。一条关系记录由四个要素构成：
-
-```text
-NetworkRelation = Typed Relation + Object Identity + Provenance + Validity Context
-```
-
-| 要素 | 字段 | 缺了会怎样 |
-| --- | --- | --- |
-| 类型化关系 | `kind` + `relation_type` | 只剩“两点之间有事”，方向与语义丢失 |
-| 对象身份 | `source_object` / `target_object` | 关系挂在自由文本上，无法与 Claim 对齐 |
-| 来源 | `origin` + `source_refs` | 推断与观测混为一谈，无法追溯 |
-| 有效期 | `version_anchor` | 不同网络状态版本的关系被拼成一条“路径” |
+**当前拓扑**保存在单一 Topology Pool（`src/anthill/network/context.py`）。`TopologyNode`
+保存规范对象身份及当前属性，`TopologyEdge` 通过规范节点 ID 表达类型化连接。对象、关系和属性
+各自保留材料来源。图查询投影节点、边和当前适用性，路径搜索使用同一图。
 
 局部视图目前支持六种关系：`REPORTED_CONNECTIVITY`（设备—设备，无向，连接层次未定）、
 `PHYSICAL_LINK`（接口—接口，无向）、`VRRP_INSTANCE_ON_INTERFACE`、
@@ -304,13 +294,14 @@ INTENT_CLARIFICATION -> 无确定性条件（需要设计意图）
 **Scoping 调查与证据交付。** 模型诊断把初始范围、已知关系和未解需求交给 Scoping。
 Scoping 通过原生 Function Calling 请求只读操作。Host 校验范围、权限、参数和预算，
 通过 Gateway 执行读取并归档原始回显。解释器保留覆盖声明和证据来源。Scoping 可引用
-已交付的材料提交结构记录，后续诊断仍可按需访问原始证据。启用的能力探测与诊断读取
-共享 Case 预算，诊断轨迹分别记录两类操作。
+已交付的材料提交结构记录，后续诊断按自身权限读取原始证据。初始种子用于提示调查起点，
+Case 授权决定可读取设备，实际读取形成调查足迹。
 
 **上下文包与持久化。** `context_pack` 提供目标、授权、调查范围、关系、需求状态、
 证据摘要、可用能力与剩余预算。初始化模式保留开放需求并返回 `CREATED`。
 `--plan` 运行显式开发验证，并投影其已提交的 Finding。模型诊断使用 `--live-agents`。
-`--scoping-agent module:factory` 可为确定性任务解释补充候选。
+任务解释有缺口时，Application 使用独立的结构化模型调用补充任务候选。
+`--live-agents --scoping-only` 通过相同的生产管线运行初始 Scoping，持久化交接后结束 Case。
 
 使用 `--state-db` 持久化 Case。查询历史时显式指定模式。
 

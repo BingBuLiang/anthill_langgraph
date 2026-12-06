@@ -3,7 +3,7 @@
 from test_initial_scoping_handoff import BGP_READ, CLI, EMPTY_TURN, RAW, Model, run
 from test_p4_a_2_vertical_slices import event_rows
 
-from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 
 
 async def test_origin_loc_rib_handoff_delivers_general_receipt(tmp_path, monkeypatch, fake_docker):
@@ -25,7 +25,7 @@ async def test_origin_loc_rib_handoff_delivers_general_receipt(tmp_path, monkeyp
                 from gda_fixtures import validate_scripted_turn
                 return validate_scripted_turn(schema, payload, {
                     "goal": {"symptoms": [{"symptom_id": "sym-1", "description": "Route", "object_hints": ["ORIGIN"]}]},
-                    "scope_prior": {"observation_targets": ["ORIGIN"], "protocol_domains": []},
+                    "seed_hints": ["ORIGIN"],
                 })
             return await super().propose(role, instructions, payload, schema)
 
@@ -55,7 +55,7 @@ async def test_origin_loc_rib_handoff_delivers_general_receipt(tmp_path, monkeyp
     env = LabEnvironment.from_env(dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary))
     app = VerificationCaseApplication(environment=env, domain_store=SQLiteDomainStore(tmp_path / "origin.db"),
         model_factory=lambda _: model, host_policy=HostPolicy(readable_devices=frozenset({"ORIGIN"}),
-        allowed_operations=frozenset({READ_BGP_ROUTE})), initial_scoping=InitialScopingLimits(),
+        allowed_operations=frozenset({READ_BGP_ROUTE})), scoping_limits=ScopingLimits(case_reserve=()),
         allow_model_raw_output=True)
     result = await app.start(StartDiagnosisCommand(case_id="case:origin", scenario_id="origin-test",
         question="Is 203.0.113.0/24 in the ORIGIN Loc-RIB?", requested_read_devices=("ORIGIN",)))

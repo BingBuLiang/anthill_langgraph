@@ -5,7 +5,7 @@ import json
 from native_tool_fixture import ScriptedVerificationFixture
 
 from anthill.case.application import VerificationCaseApplication
-from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import CaseStatus
@@ -58,7 +58,7 @@ async def test_verifier_discovers_loads_and_recovers_skill_feedback(
     class Model(ScriptedVerificationFixture):
         async def propose(self, role, instructions, payload, schema):
             if role == "diagnosis.scoping":
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return schema.model_validate({"seed_hints": ["CE"]})
             if role == "diagnosis.general":
                 general.append(payload)
                 if len(general) == 1:
@@ -164,7 +164,7 @@ async def test_verifier_discovers_loads_and_recovers_skill_feedback(
     model = Model()
     store = SQLiteDomainStore(tmp_path / "case.db")
     app = VerificationCaseApplication(
-        environment=environment, domain_store=store, model_factory=lambda _: model
+        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: model
     )
     result = await app.start(
         StartDiagnosisCommand(
@@ -243,7 +243,7 @@ async def test_scoping_reused_skill_is_not_rejected_and_restoration_is_progress(
     class Model:
         async def propose(self, role, instructions, payload, schema):
             if role == "diagnosis.scoping" and "draft" in payload:
-                return schema.model_validate({"scope_prior": {"observation_targets": ["CE"]}})
+                return schema.model_validate({"seed_hints": ["CE"]})
             if role == "diagnosis.general":
                 return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "Done"}})
             raise AssertionError(f"Unexpected structured role: {role}")
@@ -259,7 +259,7 @@ async def test_scoping_reused_skill_is_not_rejected_and_restoration_is_progress(
                 action = {"load_skill": {"skill_id": "diagnostic.ospf"}}
             elif step == 3:
                 assert payload["context_pack"]["skill_feedback"]["status"] == "REUSED"
-                assert payload["admission_feedback"] is None
+                assert "admission_feedback" not in payload
                 action = {"load_skill": {"skill_id": "diagnostic.l3_reachability"}}
             elif step == 4:
                 action = {"load_skill": {"skill_id": "diagnostic.ospf"}}
@@ -278,7 +278,7 @@ async def test_scoping_reused_skill_is_not_rejected_and_restoration_is_progress(
         environment=LabEnvironment.from_env(dotenv_path=dotenv),
         domain_store=SQLiteDomainStore(tmp_path / "case.db"),
         model_factory=lambda _: model,
-        initial_scoping=InitialScopingLimits(max_no_progress=2),
+        scoping_limits=ScopingLimits(case_reserve=()),
     )
     result = await app.start(StartDiagnosisCommand(
         case_id="case:scoping-skill", scenario_id="scenario:skill",
@@ -287,5 +287,8 @@ async def test_scoping_reused_skill_is_not_rejected_and_restoration_is_progress(
     ))
     turns = [row["payload"] for row in result.diagnosis_trace if row["kind"] == "scoping_turn"]
     assert len(scoping) == 5
-    assert turns[1]["status"] == "EXECUTED" and not turns[1]["progress"]
-    assert turns[3]["status"] == "EXECUTED" and turns[3]["progress"]
+    settled = [row for row in turns if "no_progress" in row]
+    assert [row["progress"] for row in settled] == [False, True, False, True]
+    assert "diagnostic.ospf" not in {
+        row["skill_id"] for row in scoping[-1]["context_pack"].get("knowledge_slices", [])
+    }

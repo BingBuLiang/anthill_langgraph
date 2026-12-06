@@ -28,6 +28,7 @@ from anthill.diagnosis.agents.native_tools import (
     base_native_tool,
     compact_schema,
     function_tool,
+    tool_failure,
     referenced_definitions,
 )
 from anthill.verification.objects import ObjectSchemaRegistry
@@ -147,6 +148,9 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
         variant = request["discriminator"]["mapping"].pop("query_topology")
         request["oneOf"] = [row for row in request["oneOf"] if row.get("$ref") != variant]
         schema["$defs"] = referenced_definitions(schema, schema_definitions)
+        for variant in request["oneOf"]:
+            parameters = schema["$defs"][variant["$ref"].rsplit("/", 1)[-1]]
+            parameters["required"] = ["operation", *parameters.get("required", [])]
         schema["$defs"]["InspectMaterialAction"]["properties"]["ref"]["description"] = (
             "Evidence, Observation or Span reference."
         )
@@ -195,10 +199,16 @@ def scoping_native_action(
             name == "read_cli" and availability.cli_devices is not None
             and device not in availability.cli_devices
         ):
-            raise ValueError("Device is not currently authorized")
+            raise tool_failure(
+                "DISCOVER_DEVICE_NOT_AUTHORIZED", "device",
+                "Choose a currently authorized device.", stage="HOST_ADMISSION",
+            )
         if (
             isinstance(action, ScopingReadNetwork)
             and action.operation not in availability.device_operations[device]
         ):
-            raise ValueError("Operation is not currently authorized or supported on device")
+            raise tool_failure(
+                "DISCOVER_OPERATION_NOT_AUTHORIZED", "operation",
+                "Choose an authorized operation supported on this device.", stage="HOST_ADMISSION",
+            )
     return action

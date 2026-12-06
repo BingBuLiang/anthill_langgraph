@@ -477,7 +477,6 @@ class ContextPack(StrictModel):
     omitted_inventory_devices: int = 0
     device_platforms: dict[str, str] = {}
     device_capabilities: dict[str, dict[str, str]] = {}
-    capability_probe_issues: dict[str, str] = {}
     task_constraints: PackTaskConstraints
     investigation_scope: PackScope
     target_epochs: ContextEpochs

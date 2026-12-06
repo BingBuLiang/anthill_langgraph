@@ -23,7 +23,7 @@ from anthill.case.interpretation import (
 )
 from anthill.case.scoping import initialize_scope
 from anthill.contracts.case import SymptomType, TaskContract
-from anthill.diagnosis.scoping import InterpretationGap, detect_gaps
+from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
 
 _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 _BGP_NODES = ("CLIENT", "CE", "ISP", "ORIGIN", "SERVER")

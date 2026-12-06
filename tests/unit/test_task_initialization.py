@@ -45,7 +45,7 @@ from anthill.contracts.scopes import (
     ScopeExpansionRequest,
     ScopeReadiness,
 )
-from anthill.diagnosis.scoping import InterpretationGap, detect_gaps
+from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
 
 _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 _BGP_NODES = frozenset({"CLIENT", "CE", "ISP", "ORIGIN", "SERVER"})

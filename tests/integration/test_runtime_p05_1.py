@@ -54,7 +54,7 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
         if "tools" not in wire:
             return completion(
                 content=(
-                    {**SCOPING, "scope_prior": {"observation_targets": ["CE", "ISP"]}}
+                    {**SCOPING, "seed_hints": ["CE", "ISP"]}
                     if different_device
                     else SCOPING
                 )

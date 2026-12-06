@@ -13,6 +13,7 @@ from pydantic import BaseModel, ValidationError
 
 from gda_fixtures import verifier_evidence_feedback
 
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.context_pack import aggregate_hypothesis_lineage
 from anthill.case.orchestration.diagnosis import _bind_hypothesis_updates
@@ -36,8 +37,7 @@ from anthill.contracts.findings import VerificationFinding
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.infrastructure.agent_backends.structured_openai import _validation_detail
 from anthill.network.capabilities import READ_DEVICE_CONFIG
-from anthill.network.containerlab import ContainerlabTopology, DockerExecTransport
-from anthill.network.environment import ContainerlabSession, LabEnvironment
+from anthill.network.environment import LabEnvironment
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
@@ -237,23 +237,6 @@ def test_af3_partial_shared_roots_preserve_lineage_dependency() -> None:
     assert proj.lineage.evidence_count == 2
 
 
-async def test_af4_capability_probe_respects_case_authorized_devices(
-    tmp_path, fake_docker, monkeypatch
-) -> None:
-    """AF4: probe_device_capabilities only probes devices authorized by the Case."""
-    fake_docker.configure(_local_scenario())
-    env = LabEnvironment.from_env(dotenv_path=_write_dotenv(tmp_path, monkeypatch, fake_docker.binary))
-    session = ContainerlabSession(
-        topology=ContainerlabTopology(_LAB, frozenset({"CE", "CLIENT"})),
-        transport=DockerExecTransport(env.docker_endpoint, executable=env.docker_cli),
-    )
-    probed = await session.probe_device_capabilities(devices={"CE"})
-    assert "CE" in probed.topology.device_capabilities
-    assert "CLIENT" not in probed.topology.device_capabilities
-    inspect_targets = [c[-1] for c in fake_docker.calls() if "inspect" in c]
-    assert all("client" not in t for t in inspect_targets)
-
-
 async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
     tmp_path, fake_docker, monkeypatch
 ) -> None:
@@ -349,7 +332,7 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
             })
 
     result = await VerificationCaseApplication(
-        environment=environment, domain_store=store, model_factory=lambda _: Model(),
+        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
         allow_model_raw_output=True,
     ).start(
         StartDiagnosisCommand(

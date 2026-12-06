@@ -41,7 +41,7 @@ async def test_comparison_device_can_supply_hva_evidence_but_cannot_be_attribute
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(
-                content={**SCOPING, "scope_prior": {"observation_targets": ["CE", "ISP"]}}
+                content={**SCOPING, "seed_hints": ["CE", "ISP"]}
             )
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
@@ -139,7 +139,7 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
         if "tools" not in wire:
             return completion(
                 content=(
-                    {**SCOPING, "scope_prior": {"observation_targets": ["CE", "ISP"]}}
+                    {**SCOPING, "seed_hints": ["CE", "ISP"]}
                     if mode == "other_device"
                     else SCOPING
                 )

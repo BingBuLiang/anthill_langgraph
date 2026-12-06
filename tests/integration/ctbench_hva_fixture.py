@@ -8,6 +8,7 @@ from uuid import uuid4
 from test_hva_verification_update import prepare_independent_hva
 from test_runtime_p01 import FIXTURE_QUOTAS
 
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -166,7 +167,7 @@ async def run_q1_hva(run_dir, monkeypatch, inputs, environment, model_factory):
                 item.upper() for item in inputs.public.excluded_fault_devices
             ),
         ),
-        domain_store=store, allow_model_raw_output=True, model_factory=model_factory,
+        domain_store=store, allow_model_raw_output=True, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=model_factory,
         quotas=inputs.quotas, first_action_batch=False,
     )
 

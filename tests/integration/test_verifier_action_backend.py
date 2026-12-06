@@ -36,7 +36,6 @@ async def test_structured_model_thinking_request(monkeypatch, role, base_url, co
     from pydantic import BaseModel
 
     from anthill.diagnosis.agents.registry import AgentRoleRegistry
-    from anthill.entrypoints.bootstrap import scoping_seconds_for_model
     from anthill.entrypoints.pipeline import deepseek_thinking_enabled
 
     openai = pytest.importorskip("openai")
@@ -95,7 +94,6 @@ async def test_structured_model_thinking_request(monkeypatch, role, base_url, co
     assert request["max_tokens"] == started["max_output_tokens"] == (
         16000 if mode == "enabled" else 6000
     )
-    assert scoping_seconds_for_model(base_url, thinking) == (180 if mode == "enabled" else 60)
     if mode is None:
         assert "thinking" not in request
     else:

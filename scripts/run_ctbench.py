@@ -16,11 +16,11 @@ from uuid import uuid4
 from pydantic import BaseModel, JsonValue
 
 from anthill.case.agent_trajectory import export_agent_trajectory
-from anthill.case.application import VerificationCaseApplication
+from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.orchestration.decision_admission import validate_conclusion_selection
-from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
@@ -31,7 +31,7 @@ from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
 from anthill.ctbench.session import CTBenchEnvironment, capture_commands
 from anthill.diagnosis.agents.structured import verification_model_call
-from anthill.entrypoints.bootstrap import build_repair_model, scoping_seconds_for_model
+from anthill.entrypoints.bootstrap import build_repair_model
 from anthill.entrypoints.pipeline import (
     configured_repair_task,
     deepseek_thinking_enabled,
@@ -214,13 +214,14 @@ async def _probe(
 async def _diagnose(
     args: argparse.Namespace, case: CTBenchCase, store: SQLiteDomainStore,
     config: dict[str, str | None], environment: CTBenchEnvironment, case_prefix: str,
+    *, scoping_only: bool = False, scoping_limits: ScopingLimits = ScopingLimits(),
+    quotas=DEFAULT_QUOTAS, wall_time_seconds: int = 600,
 ) -> CaseRunResult:
     api_key = config.get("OPENAI_API_KEY")
     if not api_key:
         raise ValueError("OPENAI_API_KEY is required for model diagnosis")
     base_url = config.get("OPENAI_BASE_URL")
     thinking = deepseek_thinking_enabled(config)
-    scoping_seconds = scoping_seconds_for_model(base_url, thinking)
     readable_devices = frozenset(environment.command_catalog)
     guidance = _replay_guidance()
     context_limit = config.get("ANTHILL_MODEL_CONTEXT_TOKENS")
@@ -243,8 +244,8 @@ async def _diagnose(
         ),
         domain_store=store,
         allow_model_raw_output=True, model_factory=backend,
-        initial_scoping=InitialScopingLimits(seconds=scoping_seconds),
-        delegated_scoping_seconds=scoping_seconds,
+        scoping_only=scoping_only, scoping_limits=scoping_limits,
+        quotas=quotas, wall_time_seconds=wall_time_seconds,
         validate_conclusion=validate_answer,
         trace_action_tags=trace_action_tags_enabled(config),
     )

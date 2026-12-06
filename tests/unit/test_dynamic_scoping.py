@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration import scoping_runner
 from anthill.case.orchestration.dynamic_scoping import (
-    InitialScopingLimits,
+    ScopingLimits,
     derive_path_goal,
     scoping_goal_key,
 )
@@ -17,23 +17,34 @@ from anthill.contracts.scoping import ScopingGoal, ScopingReturnResult
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 
 
-def test_scoping_availability_accounts_for_case_usage_and_parent_protection_once(monkeypatch):
+def test_scoping_availability_accounts_for_case_usage_and_parent_protection_once():
     scan = BudgetResource.ARCHIVE_SCAN_BYTES
     raw = BudgetResource.MODEL_RAW_BYTES
-    limits = {scan: 196608, raw: 196608}
-    budget = BudgetLedger(limits, used={scan: 97369, raw: 700})
-    monkeypatch.setattr(scoping_runner, "ACCESS_LIMITS", limits)
-    scoping = SimpleNamespace(
-        runner=SimpleNamespace(session=SimpleNamespace(budget=budget)),
-        limits=InitialScopingLimits(max_raw_bytes=1000),
-        initial_budget={raw: 200},
-    )
-    available = scoping_runner._ScopingPass.scoping_availability
+    budget = BudgetLedger({scan: 196608, raw: 196608}, used={scan: 97369, raw: 700})
+    scoped = scoping_runner._ScopingPass.__new__(scoping_runner._ScopingPass)
+    scoped.runner = SimpleNamespace(session=SimpleNamespace(budget=budget))
+    scoped.limits = ScopingLimits(max_raw_bytes=1000)
+    scoped.initial_budget = {raw: 200}
+    scoped.case_reserve = {scan: 49152}
+    scoped.parent = None
     assert budget.available(scan) == 99239
-    assert available(scoping, scan) == 50087
-    assert available(scoping, raw) == 500
-    budget.reserve("outstanding", {scan: 5000})
-    assert available(scoping, scan) == 45087
+    assert scoped.scoping_availability(scan) == 50087
+    assert scoped.scoping_availability(raw) == 500
+    budget.reserve("other", {scan: 5000})
+    assert scoped.scoping_availability(scan) == 45087
+
+    budget.reserve("parent", {scan: 80000})
+    assignment = SimpleNamespace(budget=SimpleNamespace(lease_ref="parent"))
+    host = SimpleNamespace(
+        resource_usage=lambda _: {scan.value: 20000},
+        remaining_budget=lambda _: {scan.value: 60000},
+    )
+    scoped.parent = assignment, host
+    scoped.initial_parent_usage = {scan.value: 10000}
+    scoped.case_reserve = {}
+    scoped.parent_reserve = {scan: 5000}
+    assert budget.available(scan) == 14239
+    assert scoped.scoping_availability(scan) == 55000
 
 
 def goal() -> dict:

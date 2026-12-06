@@ -10,7 +10,7 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
-from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -54,14 +54,13 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
     gda_windows = []
     evidence = {}
     long_source = None
-    open_question = "Which routing interface owns the reported endpoint?"
 
     def proposal(ref, object_type, **identity):
         return {"ref": ref, "object_type": object_type, "identity": identity,
                 "basis_refs": [evidence["observation_id"]]}
 
     def read(command):
-        return {"device": "EDGE", "command": command}
+        return {"device": "EDGE", "command": command, "purpose": "Observe current device structure."}
 
     def provider(request):
         nonlocal scoping, long_source
@@ -71,14 +70,7 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
             return completion(content={
                 "goal": {"symptoms": [{"symptom_id": "s1", "description": "The local route is missing.",
                                        "object_hints": ["EDGE"]}]},
-                "scope_prior": {
-                    "observation_targets": ["EDGE"],
-                    "context_need_proposals": [{
-                        "kind": "OBJECT_IDENTITY", "question": open_question,
-                        "purpose": "Locate the reported endpoint.",
-                        "related_object_hints": ["EDGE"], "related_symptom_indices": [0],
-                    }],
-                },
+                "seed_hints": ["EDGE"],
             })
         payload = json.loads(messages[-1]["content"])
         tools = {row["function"]["name"]: row for row in wire["tools"]}
@@ -96,13 +88,10 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
         if scoping == 1:
             assert not physical
             pack = payload["context_pack"]
-            assert open_question in {need["question"] for need in pack["context_needs"]["open"]}
+            assert not pack.get("context_needs", {}).get("resolved")
             with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(
                 write=False
             ) as tx:
-                [need] = [need for need in tx.context("case:p01").open_needs
-                          if need.question == open_question]
-                assert need.status.value == "PENDING"
                 assert tx.observations("case:p01") == ()
                 revision, budget = tx.budget("case:p01", "VERIFICATION")
                 assert revision == 0 and budget.used == {BudgetResource.LLM_CALL: 1}
@@ -112,8 +101,8 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
             row["tool_call_id"]: json.loads(row["content"]) for row in messages if row["role"] == "tool"
         }
         if scoping == 2:
-            assert tool_results["call-2"] == {"status": "SKIPPED", "code": "SKIPPED_BUDGET_EXHAUSTED",
-                                               "resource": "NETWORK_READ"}
+            assert tool_results["call-2"]["feedback"]["code"] == "SCOPING_NETWORK_READ_LIMIT"
+            assert tool_results["call-2"]["feedback"]["resource"] == "NETWORK_READ"
             short_window, long_window = payload["evidence_working_set"]
             long_source = long_window["observation_id"]
             feedback = tool_results["call-1"]["evidence_access_feedback"]
@@ -157,8 +146,8 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
                 },
                 ("return_result", {}),
             )
-        assert scoping == 3 and payload["phase"] == "CLOSING" and payload["remaining_raw_bytes"] == 0
-        assert payload["remaining_evidence_accesses"] == 0
+        assert scoping == 3 and payload["remaining_resources"]["MODEL_RAW_BYTES"] == 0
+        assert payload["remaining_resources"]["EVIDENCE_ACCESS"] == 0
         assert set(tools) == {"submit_topology_update", "return_result"}
         receipt = tool_results["call-0"]
         assert receipt["status"].lower() == "rejected"
@@ -194,9 +183,7 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
 
     result, store = await run_case(
         tmp_path, monkeypatch, checked_provider, devices=("EDGE",), operations={READ_CLI},
-        initial_scoping=InitialScopingLimits(
-            max_reads=2, max_turns=3, max_raw_bytes=2530, max_no_progress=1, max_accesses=2,
-        ),
+        scoping_limits=ScopingLimits(max_reads=2, max_calls=3, max_raw_bytes=2530, max_accesses=2, case_reserve=()),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
     if failures:
@@ -264,7 +251,7 @@ async def test_scoping_inspection_uses_confirmed_coverage_without_redispatch(tmp
 
     result, _ = await run_case(
         tmp_path, monkeypatch, provider, operations={READ_CLI},
-        initial_scoping=InitialScopingLimits(max_no_progress=3),
+        scoping_limits=ScopingLimits(case_reserve=()),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
@@ -318,7 +305,7 @@ async def test_scoping_reads_uncovered_tail_of_overlapping_request(tmp_path, mon
 
     result, _ = await run_case(
         tmp_path, monkeypatch, provider, operations={READ_CLI},
-        initial_scoping=InitialScopingLimits(max_raw_bytes=6000),
+        scoping_limits=ScopingLimits(max_raw_bytes=6000, case_reserve=()),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
     assert result.status is CaseStatus.ABSTAINED
@@ -327,7 +314,7 @@ async def test_scoping_reads_uncovered_tail_of_overlapping_request(tmp_path, mon
     assert not handoff["scoping_raw_coverage"]
 
 
-async def test_scoping_retry_consumes_a_closing_turn(tmp_path, monkeypatch):
+async def test_scoping_retry_consumes_the_last_model_call(tmp_path, monkeypatch):
     scoping = 0
 
     def provider(request):
@@ -339,7 +326,12 @@ async def test_scoping_retry_consumes_a_closing_turn(tmp_path, monkeypatch):
         if not messages[0]["content"].startswith("# Scoping Agent"):
             return tools_reply("abstain", {"reason": "No additional evidence is available."})
         scoping += 1
-        assert json.loads(messages[-1]["content"])["phase"] == "CLOSING"
+        resources = json.loads(messages[-1]["content"])["remaining_resources"]
+        assert resources["LLM_CALL"] == 3 - scoping
+        if scoping == 2:
+            assert {row["function"]["name"] for row in wire["tools"]} == {
+                "submit_topology_update", "return_result",
+            }
         assert scoping <= 2
         if scoping == 1:
             return httpx.Response(503, json={"error": {"message": "temporary fixture failure"}})
@@ -347,12 +339,12 @@ async def test_scoping_retry_consumes_a_closing_turn(tmp_path, monkeypatch):
 
     result, _ = await run_case(
         tmp_path, monkeypatch, provider, operations={READ_CLI},
-        initial_scoping=InitialScopingLimits(max_raw_bytes=0, max_no_progress=3),
+        scoping_limits=ScopingLimits(max_calls=2, max_raw_bytes=0, case_reserve=()),
     )
     assert result.status is CaseStatus.ABSTAINED
     [handoff] = events(result, "scoping_result")
     assert scoping == handoff["model_calls"] == 2
-    assert handoff["stop_reason"] == "SCOPING_CLOSING_LIMIT" and handoff["physical_reads"] == 0
+    assert handoff["stop_reason"] == "SCOPING_MODEL_BUDGET" and handoff["physical_reads"] == 0
 
 
 @pytest.mark.parametrize("fail_write", [False, "sqlite", "budget"])
@@ -405,14 +397,14 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
         messages = wire["messages"]
         if "tools" not in wire:
             return completion(content=SCOPING | {
-                "scope_prior": {"observation_targets": ["CE", "ISP"]},
+                "seed_hints": ["CE", "ISP"],
             })
         payload = json.loads(messages[-1]["content"])
         if not messages[0]["content"].startswith("# Scoping Agent"):
             gda_requests.append(wire)
             pack = payload["context_pack"]
             handoff = pack["scoping_result"]
-            assert handoff["outcome"] == "PARTIAL" and handoff["stop_reason"] == "SCOPING_MODEL_TURN_LIMIT"
+            assert handoff["outcome"] == "PARTIAL" and handoff["stop_reason"] == "SCOPING_MODEL_BUDGET"
             assert len(handoff["topology_refs"]) == 3 and handoff["unresolved_need_refs"]
             assert {row["id"] for row in (*pack["topology"]["nodes"], *pack["topology"]["edges"])} == set(
                 handoff["topology_refs"]
@@ -432,7 +424,7 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
             windows[window["device"]] = window
         turn = len(scoping_requests)
         if turn == 4 and not fail_write:
-            assert payload["phase"] == "CLOSING"
+            assert set(tools) == {"submit_topology_update", "return_result"}
             return tools_reply("submit_topology_update", {})
         if turn <= 2:
             return tools_reply("read_cli", {
@@ -442,7 +434,6 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
             })
         if turn == 3:
             assert windows.keys() == {"CE", "ISP"}
-            assert payload["progress"]["new_observations"] == 1
             addresses = {
                 device: json.loads(window["text"])["interfaces"]["eth0"]
                 for device, window in windows.items()
@@ -508,13 +499,13 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
             expected = "TOPOLOGY_SOURCE_SCOPE_MISMATCH" if turn == 4 else (
                 "ARCHIVE_SCAN_BYTES_EXHAUSTED" if fail_write == "budget" else "TOPOLOGY_COMMIT_REJECTED"
             )
-            issue = payload["admission_feedback"]
+            rejected = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            issue = rejected[0]["feedback"]
             assert issue["code"] == expected
             if expected == "ARCHIVE_SCAN_BYTES_EXHAUSTED":
                 assert issue["resource"] == "ARCHIVE_SCAN_BYTES"
                 assert issue["field_path"] == "objects[0].basis_refs[0]"
                 assert issue["available"] >= 0
-            rejected = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
             if turn == 4:
                 assert all(row["status"].lower() == "executed" for row in rejected[1:])
             else:
@@ -546,11 +537,18 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
 
     result, store = await run_case(
         tmp_path, monkeypatch, provider, devices=("CE", "ISP"), operations={READ_CLI},
-        initial_scoping=InitialScopingLimits(
-            max_turns=5 if fail_write else 4, max_no_progress=3 if fail_write else 2,
-        ),
+        scoping_limits=ScopingLimits(max_calls=5 if fail_write else 4, case_reserve=()),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
+    if fail_write == "sqlite":
+        assert result.status is CaseStatus.FAILED, result.rendered_answer
+        [handoff] = events(result, "scoping_result")
+        assert handoff["stop_reason"] == "TOPOLOGY_COMMIT_REJECTED"
+        assert handoff["physical_reads"] == 2 and not gda_requests
+        with store.transaction(write=False) as tx:
+            assert not tx.topology(result.case_id).nodes and not tx.topology(result.case_id).edges
+            assert len(tx.observations(result.case_id)) == 2
+        return
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     [commit] = events(result, "scoping_topology_committed")
     assert set(commit["refs"]) == {"CE", "ISP", "dependency", "need"}
@@ -715,7 +713,7 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
             raise
 
     result, store = await run_case(
-        tmp_path, monkeypatch, traced_provider, initial_scoping=InitialScopingLimits(max_no_progress=3),
+        tmp_path, monkeypatch, traced_provider, scoping_limits=ScopingLimits(case_reserve=()),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
         extra_operations=("READ_BGP_PEER_STATUS",), bgp_summary={
             "vrfName": "default", "totalPeers": 1, "displayedPeers": 1, "as": 65000,
@@ -807,7 +805,7 @@ async def test_topology_transport_boundaries(tmp_path, monkeypatch, fault):
         }))
 
     options = {
-        "initial_scoping": InitialScopingLimits(max_turns=4), "operations": {READ_CLI},
+        "scoping_limits": ScopingLimits(max_calls=4, case_reserve=()), "operations": {READ_CLI},
         "quotas": {BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     }
     if fault == "cancel":
@@ -866,7 +864,7 @@ async def test_invalid_alias_and_independent_cli_on_native_wire(
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(
-                content={**SCOPING, "scope_prior": {"observation_targets": ["CE", "ISP"]}}
+                content={**SCOPING, "seed_hints": ["CE", "ISP"]}
             )
         messages = wire["messages"]
         if not messages[0]["content"].startswith("# Scoping Agent"):
@@ -940,7 +938,7 @@ async def test_invalid_alias_and_independent_cli_on_native_wire(
 
     result, store = await run_case(
         tmp_path, monkeypatch, provider, devices=("CE", "ISP"), operations={READ_CLI},
-        initial_scoping=InitialScopingLimits(max_turns=4, max_reads=3),
+        scoping_limits=ScopingLimits(max_calls=4, max_reads=3, case_reserve=()),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
     assert result.status is CaseStatus.ABSTAINED and scoping == 3

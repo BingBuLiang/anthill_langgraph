@@ -131,7 +131,6 @@ class CTBenchSession:
     question_number: int
     command_catalog: dict[str, tuple[str, ...]]
     raw_outputs: RawOutputStore | None = None
-    capability_probe_issues: dict[str, str] = field(default_factory=dict)
 
     @property
     def supported_operations(self) -> frozenset[str]:

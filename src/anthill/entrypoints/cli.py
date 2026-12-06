@@ -13,9 +13,8 @@ r"""CLI：解析参数、校验输入、调用应用、展示结果。
 不给也能启动——那种情况下只完成“解释 → 核定 → 建范围”，这是 Symptom-Driven RCA
 的正常起点。
 
- ``--scoping-agent module:factory`` 注入自然语言兜底实现。确定性解释处理不了的部分
-（缺症状、对象绑定不上、格式缺字段等）由该 Agent 补齐；它只返回候选，
-授权仍由 Host 核定。
+ 启用模型时，Application 用独立的结构化调用补充确定性解释仍缺少的任务信息。
+模型返回候选，Host 核定任务与授权。
 
  诊断时 ``--case-id`` 指定新 Case。仅修复时可用它选择历史 Case，恢复诊断使用
  ``resume --case-id``。
@@ -25,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import importlib
 import json
 import sys
 from importlib.metadata import PackageNotFoundError, version
@@ -42,7 +40,6 @@ from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import DomainError
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import CASE_MODEL_CALL_LIMIT, StructuredModel
-from anthill.diagnosis.scoping import ScopingAgent
 from anthill.entrypoints.bootstrap import build_application, build_repair_model
 from anthill.entrypoints.input import (
     ScenarioInput,
@@ -90,8 +87,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the model-backed supervisor, scoping and verifier (requires --state-db)",
     )
     diagnose.add_argument(
-        "--no-initial-scoping", action="store_true",
-        help="Skip the bounded pre-diagnosis model investigation in live agent mode",
+        "--scoping-only", action="store_true",
+        help="Stop after production Scoping and persist its handoff (requires --live-agents)",
     )
     diagnose.add_argument("--model", help="Override the configured role model for --live-agents")
     diagnose.add_argument(
@@ -122,15 +119,6 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Protocol domain the operator wants investigated first (e.g. bgp); this is "
             "a direction, not authorization or evidence, and still goes through scope review"
-        ),
-    )
-    diagnose.add_argument(
-        "--scoping-agent",
-        default=None,
-        metavar="MODULE:FACTORY",
-        help=(
-            "Import path of a factory returning a ScopingAgent; it fills the natural-language "
-            "gaps the deterministic interpreter leaves"
         ),
     )
     diagnose.add_argument(
@@ -223,34 +211,6 @@ def _command_from_args(args: argparse.Namespace, scenario: ScenarioInput) -> Sta
     )
 
 
-def _load_scoping_agent(target: str) -> ScopingAgent:
-    r"""按 ``module:factory`` 加载自然语言兜底实现。
-
-    组合根不把具体模型写死在这里：谁实现 `ScopingAgent`，谁提供工厂。
-    加载失败是输入错误，由 CLI 以退出码 2 报告，不静默降级。
-
-    Args:
-        target: ``module:factory`` 形式的目标；工厂无参数，返回 `ScopingAgent`。
-
-    Returns:
-        校验过接口形状的 Agent 实例。
-
-    Raises:
-        ValueError: 格式不对、模块/属性不存在，或返回值没有 `interpret`。
-    """
-    module_name, separator, attribute = target.partition(":")
-    if not separator or not module_name.strip() or not attribute.strip():
-        raise ValueError("--scoping-agent must look like 'module:factory'")
-    module = importlib.import_module(module_name.strip())
-    factory = getattr(module, attribute.strip(), None)
-    if factory is None or not callable(factory):
-        raise ValueError(f"--scoping-agent target {target!r} is not a callable factory")
-    agent = factory()
-    if not isinstance(agent, ScopingAgent):
-        raise ValueError(f"--scoping-agent target {target!r} did not build a ScopingAgent")
-    return agent
-
-
 def _preview(command: StartDiagnosisCommand, plans, draft, gaps) -> str:
     r"""预览输出：命令 + 确定性解释 + 缺口，不连接任何 Engine。
 
@@ -297,7 +257,7 @@ async def _diagnose(args: argparse.Namespace) -> int:
         return 0
 
     # Initialization and scripted verification retain their existing development entry points.
-    repair = repair and (not diagnose or args.live_agents)
+    repair = repair and not args.scoping_only and (not diagnose or args.live_agents)
     if repair and (args.state_db is None or scenario.repair is None):
         raise ValueError("Pipeline repair requires --state-db and scenario repair.change_devices")
     if not diagnose:
@@ -307,10 +267,9 @@ async def _diagnose(args: argparse.Namespace) -> int:
 
     command = _command_from_args(args, scenario)
     plans = read_verification_plans(args.plan) if args.plan is not None else ()
-    agent = _load_scoping_agent(args.scoping_agent) if args.scoping_agent else None
     app = build_application(
-        plans=plans, dotenv_path=args.dotenv, scoping_agent=agent, state_db=args.state_db,
-        live_agents=args.live_agents, model=args.model, initial_scoping=not args.no_initial_scoping,
+        plans=plans, dotenv_path=args.dotenv, state_db=args.state_db,
+        live_agents=args.live_agents, model=args.model, scoping_only=args.scoping_only,
         llm_call_limit=args.llm_call_limit, first_action_batch=not args.strict_single_action,
     )
     outcome = await app.start(command)

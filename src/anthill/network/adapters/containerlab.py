@@ -104,6 +104,7 @@ class ContainerlabReadGateway:
         self.transport = transport
         self.snapshot = snapshot
         self.raw_outputs = raw_outputs
+        self.last_dispatched_request_id: str | None = None
         self._cli_policy = cli_policy or DEFAULT_CLI_SAFETY_POLICY
 
     @property
@@ -146,6 +147,7 @@ class ContainerlabReadGateway:
         try:
             node = await self._verified_node(device)
             query_dispatched = True
+            self.last_dispatched_request_id = request.request_id
             capture = await self.transport.exec_read_only(node.container_id, command.argv())
         except _AdapterFailure as failure:
             return self._record(
@@ -180,6 +182,7 @@ class ContainerlabReadGateway:
         try:
             node = await self._verified_node(device)
             query_dispatched = True
+            self.last_dispatched_request_id = request.request_id
             capture = await self.transport.exec_read_only(
                 node.container_id,
                 decision.argv,

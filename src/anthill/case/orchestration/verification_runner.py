@@ -1049,7 +1049,8 @@ class _VerificationAssignmentSession:
 
     async def discover_verifier_structure(self, proposal):
         result = await self.runner.scoping_runner.discover_for_verification(
-            proposal, self.assignment, self.host,
+            proposal, self.assignment, self.host, permits_raw=self.permits_raw,
+            permits_observation=self.permits_observation,
         )
         self.stage_verifier_handoff(result.observation_refs, result.span_refs)
         return result

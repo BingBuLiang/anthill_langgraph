@@ -9,6 +9,7 @@ import pytest
 from gda_fixtures import validate_scripted_turn
 from native_tool_fixture import ScriptedVerificationFixture
 
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -108,7 +109,7 @@ def _app(tmp_path: Path, model, *, quota_overrides=None, host_policy=None, valid
             readable_devices=frozenset({"CE", "ISP"}),
             allowed_operations=frozenset({READ_BGP_ROUTE, READ_CLI}),
         ),
-        allow_model_raw_output=True, model_factory=lambda _trace: model,
+        allow_model_raw_output=True, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _trace: model,
         validate_conclusion=validate_conclusion,
         quotas={
             BudgetResource.VERIFY_STEP: 4, BudgetResource.NETWORK_READ: 6,

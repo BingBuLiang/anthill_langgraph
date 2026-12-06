@@ -64,6 +64,7 @@ from anthill.contracts.goals import (
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
+from anthill.diagnosis.agents.native_tools import compact_schema
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import (
     ScopingGoal,
@@ -111,7 +112,6 @@ class DiagnosisContextProjector:
     scoping: ScopingContext
     progress: ProgressAndStallTracker
     probe_gw: GatekeepingReadGateway
-    capability_probe_issues: Mapping[str, str]
     general_knowledge: tuple[str, ...] = ()
     general_scoping: ScopingResult | None = None
     general_questions: list[JsonValue] = dataclass_field(default_factory=list)
@@ -815,6 +815,7 @@ class DiagnosisContextProjector:
         scope: InvestigationScope | None = None,
         permitted: Callable[[ObservationRecord], bool] | None = None,
         scoped_read_operations: dict[str, list[str]] | None = None,
+        scoped_devices: frozenset[str] | None = None,
     ) -> ContextPack:
         session = self.session
         pairs = session.current_pairs() if goal is None else ()
@@ -871,7 +872,9 @@ class DiagnosisContextProjector:
             )
         projection = self.structural_projection(
             permitted=permitted, role_access=role_access,
-            devices=scope.observation_targets if scope is not None else None,
+            devices=scoped_devices if scoped_devices is not None else (
+                scope.observation_targets if scope is not None else None
+            ),
         )
         state_skills = skills or session.skill_state
         skill_catalog, omitted_skills = state_skills.catalog(
@@ -901,7 +904,9 @@ class DiagnosisContextProjector:
                 and row.version.state_epoch == session.epochs.state_epoch
             )
 
-        boundary = {name.upper() for name in goal.boundary_devices} if goal else set()
+        boundary = scoped_devices if scoped_devices is not None else (
+            {name.upper() for name in goal.boundary_devices} if goal else set()
+        )
         normalized_goal_hints = {hint.casefold() for hint in goal_hints}
         outside_boundary = session.inventory.devices - boundary
         symptom_indices = {
@@ -985,7 +990,7 @@ class DiagnosisContextProjector:
         )
         context_needs = result.context_needs
         if goal is not None:
-            outside = session.inventory.devices - (scope or session.scope).observation_targets
+            outside = session.inventory.devices - boundary
             open_needs, resolved_needs, blocked_needs = [], [], []
             for need in (*context_needs.open, *context_needs.resolved, *context_needs.blocked):
                 if goal is not None and any(hint.upper() in outside for hint in need.related_object_hints):
@@ -1020,7 +1025,7 @@ class DiagnosisContextProjector:
             )
         focused_devices = (scope or session.scope).observation_targets
         visible_devices = (
-            sorted(boundary & focused_devices) if goal else sorted(
+            sorted(boundary) if goal else sorted(
                 session.inventory.devices, key=lambda name: (name not in focused_devices, name),
             )[:focus.max_items]
         )
@@ -1073,11 +1078,6 @@ class DiagnosisContextProjector:
                     for name, ops in session.inventory.device_capabilities.items()
                     if name in visible_devices and session.case.task.can_read(name)
                 },
-                "capability_probe_issues": {
-                    name: self.capability_probe_issues[name]
-                    for name in visible_devices
-                    if session.case.task.can_read(name) and name in self.capability_probe_issues
-                },
                 "finding_summary": tuple(
                     item
                     for item in result.finding_summary
@@ -1119,6 +1119,8 @@ class DiagnosisContextProjector:
                 if goal is None else {
                     **({"static_replay": replay} if replay is not None else {}),
                     "network_read_operations_by_device": scoped_read_operations or {},
+                    "seeds": sorted({item.upper() for item in goal.boundary_devices} & boundary),
+                    "footprint": sorted((scope or session.scope).observation_targets & boundary),
                     "network_view_capabilities": session.network_view_capabilities(permitted),
                 },
                 "path_result": path,
@@ -1184,6 +1186,37 @@ class DiagnosisContextProjector:
                 ),
             }
         )
+
+    @staticmethod
+    def scoping_model_input(context: ContextPack) -> dict:
+        """Project only the materials and authorization needed by Scoping."""
+        view = context.model_dump(
+            mode="json", exclude_defaults=True,
+            include={
+                "question": True, "diagnosis_goal": True,
+                "device_platforms": True, "device_capabilities": True,
+                "task_constraints": {
+                    "excluded_fault_targets", "denied_read_devices",
+                    "denied_operations", "allowed_config_sections", "denied_config_sections",
+                },
+                "authorized_investigation": True,
+                "topology": True, "context_needs": {"open", "resolved", "blocked"},
+                "leads": True, "evidence_summary": True, "observation_summary": True,
+                "available_capabilities": True, "retained_spans": True,
+                "skill_catalog": True, "knowledge_slices": True, "skill_feedback": True,
+            },
+        )
+        for operation in view.get("available_capabilities", []):
+            if "parameters" in operation:
+                operation["parameters"] = compact_schema(operation["parameters"], description_limit=120)
+        for row in view.get("observation_summary", []):
+            row.pop("epochs", None)
+        for row in view.get("evidence_summary", []):
+            row.pop("version", None)
+        for bucket in view.get("context_needs", {}).values():
+            for row in bucket:
+                row.pop("revision", None)
+        return view
 
     def decision_input(
         self,

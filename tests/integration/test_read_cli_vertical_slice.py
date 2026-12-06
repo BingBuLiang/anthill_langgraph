@@ -11,6 +11,7 @@ from native_tool_fixture import ScriptedVerificationFixture
 from pydantic import BaseModel
 from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT, inspect_stdout
 
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -106,7 +107,7 @@ class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
             )
         if role == "diagnosis.scoping":
             return schema.model_validate({
-                "scope_prior": {"observation_targets": ["CE"], "protocol_domains": ["ospf", "bgp"]},
+                "seed_hints": ["CE"],
                 "goal": {
                     "symptoms": [
                         {
@@ -342,7 +343,7 @@ async def test_read_cli_vertical_slice_through_application(tmp_path: Path) -> No
             allowed_operations=frozenset({READ_CLI, READ_BGP_ROUTE, READ_DEVICE_CONFIG}),
         ),
         allow_model_raw_output=True,
-        model_factory=lambda _trace: model,
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _trace: model,
         quotas={
             BudgetResource.NETWORK_READ: 4,
             BudgetResource.ARCHIVE_SCAN_BYTES: 10000,

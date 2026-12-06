@@ -16,9 +16,8 @@ from anthill.case.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.topology_update import commit_topology_update
 from anthill.case.orchestration.dynamic_scoping import (
-    INITIAL_DIAGNOSIS_READ_RESERVE,
     SCOPING_ROLE,
-    InitialScopingLimits,
+    ScopingLimits,
     build_scoping_result,
     investigate_structure,
     scoping_goal_key,
@@ -70,6 +69,12 @@ from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
     ScopingProposal,
 )
+from anthill.case.orchestration.verification_admission import observation_target
+from anthill.case.orchestration.diagnosis_read import diagnosis_read_key
+from anthill.contracts.network import ReadRequest
+from anthill.contracts.observations import OutputStream
+from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
+from anthill.contracts.context import ContextNeedStatus
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.gateway import GatekeepingReadGateway
@@ -85,9 +90,10 @@ class ScopingRunner:
     read_coordinator: DiagnosisReadCoordinator
     model: StructuredModel
     probe_gw: GatekeepingReadGateway
-    initial_limits: InitialScopingLimits | None
-    delegated_scoping_seconds: float
+    initial_limits: ScopingLimits
+    delegated_limits: ScopingLimits
     model_calls_remaining: Callable[[], int | None]
+    scoping_only: bool = False
     delivered_scoping_id: str | None = None
     previous_delegations: dict[str, tuple[object, ...]] = field(default_factory=dict)
 
@@ -125,24 +131,12 @@ class ScopingRunner:
             path_material,
         )
 
-    async def initialize_scoping(self) -> None:
+    async def initialize_scoping(self) -> ScopingResult:
         session = self.session
-        if self.initial_limits is None:
-            return
-        devices = tuple(
-            sorted(d for d in session.scope.observation_targets if session.case.task.can_read(d))
-        )[:12]
-        if not devices or session.archive_failed:
-            session.trace.append(
-                "initial_scoping_skipped",
-                {
-                    "reason": "RAW_OUTPUT_ARCHIVE_FAILED"
-                    if session.archive_failed
-                    else "NO_SAFE_READ_SCOPE",
-                    "scope_revision": session.scope.revision,
-                },
-            )
-            return
+        devices = tuple(sorted(
+            session.scope.observation_targets & session.inventory.devices
+            & session.case.task.readable_devices
+        ))
         goal = ScopingGoal(
             mode="INITIAL_SCOPE",
             objective="Establish the initial network context for the reported symptoms.",
@@ -156,47 +150,7 @@ class ScopingRunner:
             expected_result="Give a source-backed starting point and identify remaining gaps.",
             boundary_devices=devices,
         )
-        allowed = session.case.task.allowed_operations - session.case.task.denied_operations
-        readable_operations = allowed & (session.capabilities.operations | {READ_CLI})
-        supported = getattr(getattr(self.projector.probe_gw, "_adapter", None), "supported_operations", None)
-        if supported is not None:
-            readable_operations &= supported
-        can_read = (
-            self.initial_limits.max_reads > 0
-            and session.budget.available(BudgetResource.NETWORK_READ)
-            > INITIAL_DIAGNOSIS_READ_RESERVE
-            and any(
-                session.inventory.device_capabilities.get(device, {}).get(operation)
-                is not DeviceCapabilityApplicability.UNSUPPORTED
-                for device in devices
-                for operation in readable_operations
-            )
-        )
-        if not can_read:
-            context = self.projector.pack(goal)
-            reusable = (
-                any(
-                    row.active and row.epoch_match is EpochMatch.MATCH
-                    for row in context.evidence_summary
-                )
-                or any(
-                    row.status is ObservationStatus.SUCCEEDED
-                    and row.epochs == session.epochs
-                    and not row.truncated
-                    for row in context.observation_summary
-                )
-                or bool(context.topology.edges)
-            )
-            if not reusable:
-                session.trace.append(
-                    "initial_scoping_skipped",
-                    {
-                        "reason": "NO_SAFE_READ_SCOPE",
-                        "scope_revision": session.scope.revision,
-                    },
-                )
-                return
-        await _ScopingPass(self, goal, None, self.initial_limits).run()
+        return await _ScopingPass(self, goal, None, self.initial_limits).run()
 
     async def delegate_scoping(self, proposal: ScopingProposal) -> None:
         session = self.session
@@ -218,7 +172,7 @@ class ScopingRunner:
         goal = pending[0]
         link = session.question_action
         await _ScopingPass(
-            self, goal, pending[2], None,
+            self, goal, pending[2], self.delegated_limits,
             gda_reads_blocked=session.gda_read_gate_blocked(session.epistemic.summary().hypotheses),
         ).run()
         if (
@@ -247,6 +201,8 @@ class ScopingRunner:
 
     async def discover_for_verification(
         self, proposal: RequestDiscoveryAction, assignment: VerificationAssignment, host: VerificationHost,
+        *, permits_raw: Callable[[ObservationRecord, OutputStream], bool],
+        permits_observation: Callable[[ObservationRecord], bool],
     ) -> ScopingResult:
         session = self.session
         if assignment.goal.case_id != session.case.case_id:
@@ -259,7 +215,8 @@ class ScopingRunner:
         ):
             raise PermissionDenied("DISCOVER_OUTSIDE_PARENT_SCOPE")
         if (
-            host.remaining_budget(assignment).get(BudgetResource.LLM_CALL.value, 0) <= 1
+            host.remaining_budget(assignment).get(BudgetResource.LLM_CALL.value, 0)
+            <= dict(self.delegated_limits.parent_reserve).get(BudgetResource.LLM_CALL, 0)
             or session.read_seconds() <= 0
         ):
             raise BudgetExceeded("DISCOVER_PARENT_BUDGET")
@@ -270,7 +227,8 @@ class ScopingRunner:
             expected_result=proposal.expected_result or proposal.objective,
         )
         validate_scoping_goal(goal, session.case.task, session.known_hypotheses, set(), set(), set(), None)
-        return await _ScopingPass(self, goal, None, None, parent=(assignment, host)).run()
+        return await _ScopingPass(self, goal, None, self.delegated_limits, parent=(assignment, host),
+            permits_parent_raw=permits_raw, permits_parent_observation=permits_observation).run()
 
 class _ScopingPass:
     def __init__(
@@ -278,10 +236,12 @@ class _ScopingPass:
         runner: ScopingRunner,
         goal: ScopingGoal,
         parent_action_id: str | None,
-        limits: InitialScopingLimits | None,
+        limits: ScopingLimits,
         *,
         parent: tuple[VerificationAssignment, VerificationHost] | None = None,
         gda_reads_blocked: bool = False,
+        permits_parent_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
+        permits_parent_observation: Callable[[ObservationRecord], bool] | None = None,
     ) -> None:
         self.runner = runner
         self.goal = goal
@@ -289,30 +249,32 @@ class _ScopingPass:
         self.limits = limits
         self.parent = parent
         self.gda_reads_blocked = gda_reads_blocked
+        self.permits_parent_raw = permits_parent_raw
+        self.permits_parent_observation = permits_parent_observation
+        self.initial = goal.mode == "INITIAL_SCOPE"
+        self.case_reserve = (
+            {} if parent or (self.initial and runner.scoping_only) else dict(limits.case_reserve)
+        )
+        self.parent_reserve = dict(limits.parent_reserve) if parent else {}
 
     async def run(self) -> ScopingResult:
         session = self.runner.session
         self.delegation_id = f"scoping:{session.case.case_id}:{session.case.revision}"
-        self.deadline = monotonic() + (
-            self.limits.seconds if self.limits else self.runner.delegated_scoping_seconds
-        )
-
+        self.deadline = monotonic() + self.limits.seconds
         self.initial_budget = dict(session.budget.used)
         self.initial_parent_usage = self.parent[1].resource_usage(self.parent[0]) if self.parent else {}
-        self.boundary_devices = {device.upper() for device in self.goal.boundary_devices}
-
-        authority = self.parent[0].granted_scope if self.parent is not None else session.scope
-        self.child_scope = authority.model_copy(update={
-            "observation_targets": authority.observation_targets & self.boundary_devices,
-            "fault_search_targets": authority.fault_search_targets & self.boundary_devices,
-            "frontier_targets": frozenset(),
-            "targets": tuple(target for target in authority.targets if target.device in self.boundary_devices),
-        })
+        authorized = session.inventory.devices & session.case.task.readable_devices
+        authority = self.parent[0].granted_scope if self.parent else session.scope
+        self.boundary_devices = authorized if self.initial else (
+            authorized & authority.observation_targets
+            & {device.upper() for device in self.goal.boundary_devices}
+        )
         self.child_access = session.local_access(
             f"{SCOPING_ROLE}:{self.delegation_id}",
             self.seconds,
             self.goal.path_goal,
-            availability=self.scoping_availability if self.limits else None,
+            availability=self.scoping_availability,
+            permits_raw=self.permits_parent_raw,
             relations=self.relation_projection,
             raw_role="scoping",
             access_budget=(self.parent[1].access_budget(self.parent[0], ACCESS_LIMITS)
@@ -324,6 +286,8 @@ class _ScopingPass:
             self.child_access.path_query = self.query_path
         self.initial_topology = session.network_context.fingerprints()
         self.topology_refs: set[str] = set()
+        self.delivered_topology: set[str] = set()
+        self.initial_needs = {row.need_id: row.status for row in session.case_context.needs}
         self.lead_refs: set[str] = set()
         initial_spans = (
             {row.span_id for row in self.child_access.spans()} if self.child_access else set()
@@ -334,7 +298,7 @@ class _ScopingPass:
             platforms=frozenset(
                 platform
                 for name, platform in getattr(self.runner.probe_gw, "_device_platforms", {}).items()
-                if name in self.goal.boundary_devices
+                if name in self.boundary_devices
             ),
             protocol_domains=frozenset(session.scope.protocol_domains),
             capabilities=session.capabilities,
@@ -345,37 +309,40 @@ class _ScopingPass:
         self.delivered_evidence: set[str] = set()
         self.target_epochs = session.epochs
 
-        self.searched_skills: set[str] = set()
-
         self.audit("scoping_started", {
             "primitive": "REQUEST" if self.parent or self.parent_action_id else None,
             "task_type": "DISCOVER",
         })
         try:
-            returned, stop_reason, calls = await investigate_structure(
-                agent=ModelScopingAgent(self.runner.model),
-                delegation_id=self.delegation_id,
-                goal=self.goal,
-                pack=self.prepare_model_pack,
-                read=self.child_read,
-                load_skill=self.child_load,
-                access=self.child_access,
-                budget=session.budget,
-                limits=self.limits,
-                check_retry=self.check_action_context,
-                submit=self.submit_topology if session.store is not None else None,
-                evidence_delivered=self.delivered_evidence.update,
-                remaining_calls=(
-                    lambda: self.parent_budget(BudgetResource.LLM_CALL) if self.parent else self.runner.model_calls_remaining()
-                ),
-                seconds=self.seconds,
-                audit=self.audit,
-                charge_model_call=self.charge_model_call if self.parent else None,
-                remaining_reads=(lambda: self.parent_budget(BudgetResource.NETWORK_READ)) if self.parent else None,
-                current_read_operations=self.read_operations,
-                material_refs=self.material_refs,
-            )
+            block = self.initial_block()
+            if block:
+                returned, stop_reason, calls = None, block, 0
+            else:
+                returned, stop_reason, calls = await investigate_structure(
+                    agent=ModelScopingAgent(self.runner.model),
+                    delegation_id=self.delegation_id,
+                    goal=self.goal,
+                    pack=self.prepare_model_pack,
+                    project=self.model_input,
+                    read=self.child_read,
+                    load_skill=self.child_load,
+                    access=self.child_access,
+                    check_retry=self.check_action_context,
+                    submit=self.submit_topology if session.store is not None else None,
+                    evidence_delivered=self.delivered_evidence.update,
+                    available=self.scoping_availability,
+                    seconds=self.seconds,
+                    audit=self.audit,
+                    charge_model_call=self.charge_model_call if self.parent else None,
+                    current_read_operations=self.read_operations,
+                    material_refs=self.material_refs,
+                    topology_delivered=self.delivered_topology.update,
+                    semantic_state=self.semantic_state,
+                    material_identity=self.material_identity,
+                )
         except CancelledError:
+            if self.child_access is not None:
+                self.child_access.release_working_set()
             self.audit("scoping_interrupted", {
                 "stop_reason": "CANCELLED",
                 "committed_topology_refs": sorted(self.topology_refs),
@@ -412,17 +379,25 @@ class _ScopingPass:
             ref for ref, fingerprint in session.network_context.fingerprints().items()
             if self.initial_topology.get(ref) != fingerprint
         }
-        handoff_topology = (self.topology_refs | changed) & refs
+        handoff_topology = (self.topology_refs | changed | self.delivered_topology) & refs
         anchor_devices = {obj.identity.get("device", "").upper() for obj in self.goal.known_objects}
-        relevant_topology = bool(self.topology_refs & refs) or any(
-            edge.summary.id in handoff_topology
-            and any(
-                obj.identity.get("device", "").upper() in anchor_devices
-                for obj in (edge.summary.source_object, edge.summary.target_object)
-            )
-            for edge in visible.edges
+        relevant_topology = bool(
+            self.topology_refs & refs or self.delivered_topology & refs or changed & refs
         )
-        unresolved_needs = self.unresolved_needs()
+        relevant_needs = {
+            row.need_id for row in session.case_context.needs
+            if row.related_symptom_indices or anchor_devices.intersection(
+                hint.upper() for hint in row.related_object_hints
+            )
+        }
+        resolved_needs = {
+            row.need_id for row in session.case_context.needs
+            if row.need_id in relevant_needs and row.status is ContextNeedStatus.RESOLVED
+            and (self.initial_needs.get(row.need_id) is not row.status or bool(handoff_topology))
+        }
+        unresolved_needs = tuple(
+            ref for ref in self.unresolved_needs() if ref in relevant_needs
+        )
         used = {
             resource.value: count - self.initial_budget.get(resource, 0)
             for resource, count in session.budget.used.items()
@@ -435,17 +410,17 @@ class _ScopingPass:
                 if value > self.initial_parent_usage.get(name, 0)
             }
         remaining = self.runner.model_calls_remaining()
-        successor = session.case.advance(CaseStatus.RUNNING)
+        successor = session.case
         result = build_scoping_result(
             delegation_id=self.delegation_id,
             goal=self.goal,
             returned=returned,
             stop_reason=stop_reason,
-            model_calls=calls,
+            model_calls=used.get(BudgetResource.LLM_CALL.value, 0),
             case_revision=successor.revision,
             scope_revision=session.scope.revision,
             topology_refs=tuple(sorted(handoff_topology)),
-            relevant_topology=relevant_topology,
+            relevant_topology=relevant_topology or bool(resolved_needs),
             lead_refs=tuple(sorted(self.lead_refs)),
             observation_operations={row.observation_id: row.operation for row in rows},
             new_evidence=new_evidence,
@@ -453,18 +428,6 @@ class _ScopingPass:
             budget_used=used,
             allow_raw=session.allow_model_raw_output,
             local_access_available=self.child_access is not None,
-            usable_observation_refs=frozenset(
-                row.observation_id
-                for row in session.committed_observations
-                if row.status is ObservationStatus.SUCCEEDED
-                and not row.truncated
-                and row.payload.get("config_epoch") == session.epochs.config_epoch
-                and row.payload.get("state_epoch") == session.epochs.state_epoch
-                and (row.operation != READ_CLI or _complete_stdout_digest(row) is not None)
-                and row.normalization_status != "FAILED"
-                and row.device in self.boundary_devices
-                and self.permits_observation(row)
-            ),
             read_limitations=tuple(self.read_limitations),
             unresolved_need_refs=unresolved_needs,
         )
@@ -498,7 +461,7 @@ class _ScopingPass:
             )
             outcome = (
                 "ANSWERED"
-                if path_result.completeness == "COMPLETE"
+                if path_result.completeness == "COMPLETE" and result.outcome == "ANSWERED"
                 else "PARTIAL"
                 if path_result.paths or result.outcome == "ANSWERED"
                 else result.outcome
@@ -508,10 +471,7 @@ class _ScopingPass:
                     "path_result": path_result,
                     "outcome": outcome,
                     "unresolved": (
-                        returned.unresolved
-                        if returned and returned.unresolved
-                        else ()
-                        if outcome == "ANSWERED"
+                        result.unresolved if outcome == "ANSWERED"
                         else result.unresolved or self.goal.structural_unknowns
                     ),
                 }
@@ -537,7 +497,8 @@ class _ScopingPass:
             )
 
         def persist_result(tx: DomainTransaction) -> None:
-            tx.replace(successor, session.case.revision)
+            if tx.get(session.case.case_id) != session.case:
+                raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
             session.require_current_read_context(tx, (*result.evidence_refs, *path_evidence))
             if any(tx.span(session.case.case_id, ref) is None for ref in cited_spans):
                 raise ContractViolation("SCOPING_SPAN_CONTEXT_CHANGED")
@@ -569,7 +530,7 @@ class _ScopingPass:
         self.runner.previous_delegations[scoping_goal_key(self.goal)] = (
             self.runner.scoping_snapshot(self.goal.path_goal, path_result)
         )
-        if self.limits is not None:
+        if self.initial:
             return result
         self.runner.progress.record_progress(
             outcome=f"SCOPING_{result.outcome}",
@@ -613,12 +574,43 @@ class _ScopingPass:
             delivered_evidence=delivered,
             visible_refs=selection.citation_basis().keys(),
             devices=frozenset(self.boundary_devices), permits=self.permits_observation,
-            delegation_id=self.delegation_id,
+            delegation_id=self.delegation_id, advance_footprint=self.advance_footprint,
         )
         for key, refs in (("topology_refs", self.topology_refs), ("lead_refs", self.lead_refs)):
             if isinstance(items := receipt.get(key), list):
                 refs.update(item for item in items if isinstance(item, str))
         return receipt
+
+    def material_identity(self, ref: str) -> object:
+        session = self.runner.session
+        if (fact := session.ledger.get(ref)) is not None:
+            return (
+                self.material_identity(fact.observation_id), fact.subject_key,
+                dumps(fact.fact, sort_keys=True),
+            )
+        if ref.startswith("receipt:") and self.child_access:
+            if (receipt := self.child_access.confirmed_stdout_receipt(ref)) is not None:
+                return (
+                    self.material_identity(receipt.observation_id), receipt.stream,
+                    receipt.blob_digest, receipt.start, receipt.end,
+                )
+        row = next((row for row in session.committed_observations if row.observation_id == ref), None)
+        if row is None or row.request is None:
+            return ref
+        return diagnosis_read_key(row.request, session.epochs)
+
+    def semantic_state(self) -> tuple:
+        session = self.runner.session
+        return (
+            {key: row.attributes for key, row in session.network_context.nodes.items()},
+            {key: row.attributes for key, row in session.network_context.edges.items()},
+            {row.need_id: row.status for row in session.case_context.needs if row.terminal},
+            {
+                (tuple(obj.model_dump_json() for obj in row.objects), row.status,
+                 frozenset(self.material_identity(ref) for ref in row.basis_refs))
+                for row in session.case_context.leads if row.objects or row.basis_refs
+            },
+        )
 
     def material_refs(self) -> frozenset[str]:
         session = self.runner.session
@@ -644,10 +636,12 @@ class _ScopingPass:
     def permits_observation(self, row: ObservationRecord) -> bool:
         if row.device.upper() not in self.boundary_devices or not self.runner.session.permits_relation_source(row):
             return False
+        if row.request is None or not self.permits_scope_request(row.request):
+            return False
         if self.parent is None:
             return True
-        assignment, host = self.parent
-        return row.request is not None and host.permits_observation(assignment, row.request)
+        assert self.permits_parent_observation is not None
+        return self.permits_parent_observation(row)
 
     def query_path(self, requested: PathGoal | None) -> PathResult:
         goal = self.goal.path_goal
@@ -676,17 +670,92 @@ class _ScopingPass:
         return seconds
 
     def scoping_availability(self, resource: BudgetResource) -> int:
-        session = self.runner.session
-        assert self.limits is not None
-        available = session.budget.available(resource) - ACCESS_LIMITS.get(resource, 0) // 4
+        case = self.runner.session.budget
+        case_available = case.available(resource)
+        used = case.used.get(resource, 0) - self.initial_budget.get(resource, 0)
+        parent_available = None
+        if self.parent:
+            assignment, host = self.parent
+            parent_used = host.resource_usage(assignment).get(resource.value, 0)
+            used = parent_used - self.initial_parent_usage.get(resource.value, 0)
+            case_available += case.reservations.get(assignment.budget.lease_ref, {}).get(resource, 0)
+            case_available -= parent_used
+            parent_available = self.parent_budget(resource) - self.parent_reserve.get(resource, 0)
+        available = case_available - self.case_reserve.get(resource, 0)
+        if parent_available is not None:
+            available = min(available, parent_available)
+        if resource is BudgetResource.LLM_CALL:
+            backend = self.runner.model_calls_remaining()
+            if backend is not None:
+                available = min(available, backend)
         local = {
+            BudgetResource.NETWORK_READ: self.limits.max_reads,
+            BudgetResource.LLM_CALL: self.limits.max_calls,
             BudgetResource.EVIDENCE_ACCESS: self.limits.max_accesses,
             BudgetResource.MODEL_RAW_BYTES: self.limits.max_raw_bytes,
         }.get(resource)
-        if local is not None:
-            used = session.budget.used.get(resource, 0) - self.initial_budget.get(resource, 0)
-            available = min(available, local - used)
-        return max(0, available)
+        return max(0, min(available, local - used) if local is not None else available)
+
+    def initial_block(self) -> str | None:
+        session = self.runner.session
+        if self.seconds() <= 0:
+            return "SCOPING_DEADLINE"
+        if session.archive_failed:
+            return "RAW_OUTPUT_ARCHIVE_FAILED"
+        if not self.scoping_availability(BudgetResource.LLM_CALL):
+            return "SCOPING_MODEL_BUDGET"
+        if not getattr(self.runner.model, "supports_native_tools", True):
+            return "MODEL_TOOLS_UNSUPPORTED"
+        if not self.initial:
+            return None
+        if self.scoping_availability(BudgetResource.NETWORK_READ) and any(self.read_operations().values()):
+            return None
+        pack = self.child_pack()
+        if pack.topology.nodes or pack.topology.edges or any(
+            row.active and row.epoch_match is EpochMatch.MATCH and row.fact.get("kind") != "raw_cli"
+            for row in pack.evidence_summary
+        ) or (
+            self.child_access is not None
+            and self.scoping_availability(BudgetResource.EVIDENCE_ACCESS)
+            and self.child_access.raw_turn_capacity()
+            and any(self.child_access.archived_stdout_hint(row.observation_id)
+                    for row in pack.observation_summary)
+        ):
+            return None
+        return "NO_SAFE_READ_SCOPE"
+
+    def advance_footprint(self, rows: Collection[ObservationRecord]) -> InvestigationScope:
+        session = self.runner.session
+        scope = session.scope
+        if not self.initial:
+            return scope
+        devices = {
+            row.device for row in rows
+            if self.permits_observation(row) and row.status is ObservationStatus.SUCCEEDED
+            and not row.truncated and row.raw_archive_status != "FAILED"
+            and row.normalization_status != "FAILED"
+            and row.payload.get("config_epoch") == session.epochs.config_epoch
+            and row.payload.get("state_epoch") == session.epochs.state_epoch
+            and (row.operation != READ_CLI or _complete_stdout_digest(row) is not None)
+        } - scope.observation_targets
+        if not devices:
+            return scope
+        return InvestigationScope.model_validate(scope.model_dump() | {
+            "revision": scope.revision + 1,
+            "observation_targets": scope.observation_targets | devices,
+            "frontier_targets": scope.frontier_targets - devices,
+            "readiness": ScopeReadiness.READY,
+            "readiness_detail": "",
+        })
+
+    def permits_scope_request(self, request: ReadRequest) -> bool:
+        if self.parent is not None:
+            return True  # The parent Host checks its exact selector and explicit CLI grants.
+        scope = self.runner.session.scope
+        if self.initial and not scope.targets:
+            return True
+        target = observation_target(request)
+        return target is not None and scope.admits(target)
 
     def audit(self, kind: str, details: dict[str, JsonValue]) -> None:
         session = self.runner.session
@@ -708,6 +777,31 @@ class _ScopingPass:
     def prepare_model_pack(self) -> ContextPack:
         self.runner.session.refresh_projection_evidence()
         return self.child_pack(take_skill_feedback=True)
+
+    def model_input(self, context: ContextPack) -> dict:
+        view = self.runner.projector.scoping_model_input(context)
+        selectors = []
+        if self.parent is not None:
+            assignment, host = self.parent
+            selectors = host.executable_read_targets(
+                assignment, cli_candidates=self.runner.probe_gw.cli_command_examples,
+                admit_cli=self.runner.probe_gw.admit_cli_request,
+                require_network_view=self.runner.session.require_available_network_view,
+            )
+            selectors = {
+                operation: [row for row in rows if row["device"] in self.boundary_devices]
+                for operation, rows in selectors.items()
+            }
+            selectors = {operation: rows for operation, rows in selectors.items() if rows}
+        elif self.runner.session.scope.targets:
+            selectors = [
+                target.model_dump(mode="json", exclude_defaults=True)
+                for target in self.runner.session.scope.targets
+                if target.device in self.boundary_devices
+            ]
+        if selectors:
+            view.setdefault("authorized_investigation", {})["exact_read_selectors"] = selectors
+        return view
 
     def read_operations(self) -> dict[str, list[str]]:
         session = self.runner.session
@@ -756,7 +850,8 @@ class _ScopingPass:
             skills=self.child_skills,
             role_access=self.child_access,
             take_skill_feedback=take_skill_feedback,
-            scope=self.child_scope,
+            scope=session.scope,
+            scoped_devices=frozenset(self.boundary_devices),
             permitted=self.permits_observation,
             scoped_read_operations=self.read_operations(),
         )
@@ -794,7 +889,10 @@ class _ScopingPass:
                     self.seconds(),
                     role=SCOPING_ROLE,
                     task_ref=self.delegation_id,
+                    available_reads=self.parent_budget(BudgetResource.NETWORK_READ) if self.parent else None,
                 )
+            if not self.permits_scope_request(admitted.request):
+                raise PermissionDenied("DISCOVER_READ_OUTSIDE_ACTIVE_SCOPE")
             if self.parent is not None:
                 assignment, host = self.parent
                 host.authorize_turn(assignment)
@@ -820,6 +918,8 @@ class _ScopingPass:
                 "stage": "HOST_ADMISSION",
                 "code": "SCOPING_NETWORK_READ_LIMIT",
                 "reason": "SCOPING_NETWORK_READ_LIMIT",
+                "resource": BudgetResource.NETWORK_READ.value,
+                "available": 0,
             }
         successor = session.case.advance(CaseStatus.RUNNING)
 
@@ -859,6 +959,7 @@ class _ScopingPass:
             admitted, SCOPING_ROLE, self.seconds(),
             assignment=self.parent[0] if self.parent else None,
             host=self.parent[1] if self.parent else None,
+            advance_footprint=self.advance_footprint,
         )
         if session.archive_failed:
             return False, {
@@ -918,9 +1019,6 @@ class _ScopingPass:
                 self.child_skills.canonical_ref(item) for item in self.child_skills.slices()[0]
             }
             return bool(after - before), None
-        if status == "CATALOG_SEARCHED" and proposal.query is not None:
-            query = proposal.query.casefold().strip()
-            fresh = query not in self.searched_skills
-            self.searched_skills.add(query)
-            return fresh, None
+        if status == "CATALOG_SEARCHED":
+            return False, None
         return False, status

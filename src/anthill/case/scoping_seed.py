@@ -209,51 +209,6 @@ def operator_scope_prior(
     return ScopePrior(protocol_domains=domains, rationale=rationale)
 
 
-def combine_scope_priors(
-    operator: ScopePrior | None, agent: ScopePrior | None
-) -> ScopePrior | None:
-    r"""合并操作者提示与 Agent 提议；两者随后一起被核定。
-
-    合并只做集合与序列的拼接，不做语义裁决：
-
-    - 协议域取并集（理由也拼接，任一方都不能“借”另一方的理由过关）；
-    - 设备与故障目标按顺序拼接，随后仍由 `initialize_scope()` 与拓扑、`CanRead`
-      求交；
-    - 候选域与需求按顺序拼接，重复项由 `review_scope_prior()` 统一挡掉。
-
-    Args:
-        operator: 操作者的显式提示；`None` 表示没有。
-        agent: Scoping Agent 的提议；`None` 表示没有 Agent 参与。
-
-    Returns:
-        合并后的提议；两者都为空时返回 `None`。
-    """
-    if operator is None:
-        return agent
-    if agent is None:
-        return operator
-    return ScopePrior(
-        observation_targets=(*operator.observation_targets, *agent.observation_targets),
-        fault_search_targets=(
-            *operator.fault_search_targets,
-            *agent.fault_search_targets,
-        ),
-        protocol_domains=tuple(
-            dict.fromkeys((*operator.protocol_domains, *agent.protocol_domains))
-        ),
-        candidate_domains=(*operator.candidate_domains, *agent.candidate_domains),
-        context_need_proposals=(
-            *operator.context_need_proposals,
-            *agent.context_need_proposals,
-        ),
-        rationale="; ".join(
-            part.strip()
-            for part in (operator.rationale, agent.rationale)
-            if part.strip()
-        ),
-    )
-
-
 def describe_seed(seeded: ScopePrior) -> str:
     r"""生成写进范围 `rationale` 的一行来源说明（数量而非内容）。"""
     return f"{len(seeded.candidate_domains)} candidate domain(s) from symptoms and protocol context"
@@ -270,7 +225,6 @@ def describe_prior(proposed: ScopePrior) -> str:
 __all__ = [
     "PRIOR_PROVENANCE",
     "SEED_PROVENANCE",
-    "combine_scope_priors",
     "describe_prior",
     "describe_seed",
     "merge_scope_priors",

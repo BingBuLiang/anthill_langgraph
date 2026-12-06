@@ -52,7 +52,7 @@ class ExperimentTransport(httpx.AsyncBaseTransport):
             return self.complete(body, content={
                 "goal": {"symptoms": [{"symptom_id": "s1", "description": self.question,
                                        "object_hints": [self.device]}]},
-                "scope_prior": {"observation_targets": [self.device]},
+                "seed_hints": [self.device],
             })
         if messages[0]["content"].startswith("# Scoping Agent"):
             payload = json.loads(messages[-1]["content"])

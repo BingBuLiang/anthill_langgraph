@@ -94,7 +94,8 @@ async def test_hva_runs_independently_from_admitted_goal(tmp_path, monkeypatch):
 
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
     assert [row["role"] for row in events(result, "llm_started")] == ["diagnosis.verifier"] * 3
-    assert not events(result, "scoping_started")
+    assert not any(row["parent_assignment_ref"] for row in events(result, "scoping_started"))
+    assert events(result, "scoping_result")[0]["model_calls"] == 0
     with store.transaction(write=False) as tx:
         persisted = tx.diagnosis_events(result.case_id)
         [observation] = tx.observations(result.case_id)
@@ -587,7 +588,7 @@ async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, s
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content={
-                **SCOPING, "scope_prior": {"observation_targets": ["CE", "ISP"]},
+                **SCOPING, "seed_hints": ["CE", "ISP"],
             })
         payload = json.loads(wire["messages"][-1]["content"])
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
@@ -1010,7 +1011,7 @@ async def test_two_normalized_facts_need_no_duplicate_claims(tmp_path, monkeypat
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content={
-                **SCOPING, "scope_prior": {"observation_targets": ["CE", "ISP"]},
+                **SCOPING, "seed_hints": ["CE", "ISP"],
             })
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])

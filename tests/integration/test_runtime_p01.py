@@ -1,6 +1,7 @@
 """P01 regressions through the production Case, OpenAI SDK, and SQLite."""
 
 import json
+from dataclasses import replace
 
 import httpx
 import openai
@@ -10,7 +11,7 @@ from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT, ENDPOINT, LAB, _fake_dock
 from gda_fixtures import verifier_evidence_feedback
 
 from anthill.case.application import VerificationCaseApplication
-from anthill.case.orchestration.dynamic_scoping import InitialScopingLimits
+from anthill.case.orchestration.dynamic_scoping import DELEGATED_SCOPING_LIMITS, ScopingLimits
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
@@ -32,7 +33,7 @@ READ_ROUTE = {
 SCOPING = {
     "goal": {"symptoms": [{"symptom_id": "s1", "description": "Check the local route",
                            "object_hints": ["CE"]}]},
-    "scope_prior": {"observation_targets": ["CE"]},
+    "seed_hints": ["CE"],
 }
 CONFIG = (
     "router bgp 65000\n neighbor 192.0.2.6 route-map FROM-ISP in\n"
@@ -76,10 +77,11 @@ def events(result, kind):
 
 async def run_case(
     tmp_path, monkeypatch, provider=None, *, model_factory=None, quotas=None,
-    initial_scoping=None, config=CONFIG,
+    scoping_limits=None, config=CONFIG,
     extra_operations=(), bgp_summary=None, bgp_peer=None, base_url="https://fixture.invalid/v1",
     peer_view=None, peer_stderr="", first_action_batch=False, devices=("CE",), operations=None,
     bgp_route=BGP_ROUTE_OUT, excluded_fault_targets=(), question="Does CE have the route?",
+    scoping_only=False, delegated_scoping_limits=DELEGATED_SCOPING_LIMITS,
 ):
     if (provider is None) == (model_factory is None):
         raise ValueError("Provide either a mock provider or a model factory")
@@ -110,8 +112,9 @@ async def run_case(
                                        bgp_route=bgp_route)),
         ),
         domain_store=store, allow_model_raw_output=True,
-        initial_scoping=initial_scoping,
-        first_action_batch=first_action_batch,
+        scoping_limits=scoping_limits or ScopingLimits(max_calls=0, case_reserve=()),
+        delegated_scoping_limits=delegated_scoping_limits,
+        first_action_batch=first_action_batch, scoping_only=scoping_only,
         host_policy=HostPolicy(
             readable_devices=set(devices), allowed_operations=(
                 {"READ_BGP_ROUTE", "READ_DEVICE_CONFIG", "READ_CLI", *extra_operations}
@@ -579,7 +582,7 @@ async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp
 
     result, _ = await run_case(
         tmp_path, monkeypatch, provider,
-        initial_scoping=InitialScopingLimits(max_turns=4, max_no_progress=3),
+        scoping_limits=ScopingLimits(max_calls=4, case_reserve=()),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
     assert scoping == 3, result.rendered_answer
@@ -699,9 +702,9 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
 
     discover = ScopingRunner.discover_for_verification
 
-    async def track_graph(runner, proposal, assignment, host):
+    async def track_graph(runner, proposal, assignment, host, **permissions):
         before = runner.projector.reasoning_graph(refs=assignment.goal.hypothesis_refs)
-        report = await discover(runner, proposal, assignment, host)
+        report = await discover(runner, proposal, assignment, host, **permissions)
         assert runner.projector.reasoning_graph(refs=assignment.goal.hypothesis_refs) == before
         return report
 
@@ -834,6 +837,10 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
     result, store = await run_case(
         tmp_path, monkeypatch, provider,
         extra_operations=("READ_BGP_PEER_STATUS",) if collect else (),
+        delegated_scoping_limits=replace(DELEGATED_SCOPING_LIMITS, parent_reserve=(
+            (BudgetResource.LLM_CALL, 1), (BudgetResource.EVIDENCE_ACCESS, 1),
+            (BudgetResource.ARCHIVE_SCAN_BYTES, 4096), (BudgetResource.MODEL_RAW_BYTES, 4096),
+        )),
         bgp_summary={
             "vrfName": "default", "totalPeers": 1, "displayedPeers": 1, "as": 65000,
             "routerId": "192.0.2.5",
@@ -844,8 +851,10 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
     assert (gda, hva, scoping) == (3, 3 + 2 * collect, 0 if outside else 2 + collect)
     started = events(result, "verification_started")
     with store.transaction(write=False) as tx:
-        reports = tx.scoping_results(result.case_id)
+        initial, *reports = tx.scoping_results(result.case_id)
         _, budget = tx.budget(result.case_id, "VERIFICATION")
+    assert initial.goal.mode == "INITIAL_SCOPE"
+    assert initial.stop_reason == "SCOPING_MODEL_BUDGET" and initial.model_calls == 0
     assert budget.used[BudgetResource.LLM_CALL] == 7 + scoping + 2 * collect
     if outside:
         assert not reports
@@ -1036,7 +1045,7 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
     assert result.status == CaseStatus.ABSTAINED, json.dumps(received) if received else result.diagnosis_trace[-11:]
     assert (general, scoping) == (4, 3), result.diagnosis_trace[-11:]
     assert len(events(result, "topology_delivered")) == 2
-    [report] = events(result, "scoping_result")
+    [report] = [row for row in events(result, "scoping_result") if row["parent_action_id"]]
     assert report["primitive"] == "REPORT" and report["task_type"] == "DISCOVER"
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 1
@@ -1325,7 +1334,7 @@ async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch):
         return tools_reply("abstain", {"reason": "Configuration alone leaves the fault unresolved."})
 
     result, store = await run_case(
-        tmp_path, monkeypatch, provider, initial_scoping=InitialScopingLimits(),
+        tmp_path, monkeypatch, provider, scoping_limits=ScopingLimits(case_reserve=()),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-10:]
