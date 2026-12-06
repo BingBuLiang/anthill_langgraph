@@ -132,6 +132,20 @@ def _describe_discovery_schema(parameters: dict) -> dict:
     definitions["DiscoveryObject"]["properties"]["ref"]["description"] = (
         "Optional same-update object alias, e.g. o1."
     )
+    definitions["DiscoveryAttribute"]["properties"]["derivation"]["description"] = (
+        "Defaults to EXTRACTED for a directly reported value. Use INFERRED when combining or interpreting observations."
+    )
+    definitions["DiscoveryCandidate"]["properties"]["statement"]["description"] = (
+        "A tentative object, relationship or other structure, with its uncertainty. Keep incident explanations out."
+    )
+    definitions["DiscoveryLead"]["properties"]["statement"]["description"] = (
+        "A diagnostic direction or conditional impact that follows from the cited material. "
+        "State what still needs verification before locating a fault."
+    )
+    need = definitions["DiscoveryNeedProposal"]["properties"]
+    need["question"]["description"] = "An open environment question relevant to a reported symptom."
+    need["purpose"]["description"] = "Optional. Include only when it adds a distinct investigation reason."
+    need["related_symptom_indices"]["description"] = "Omit for one reported symptom. Select indices for multiple symptoms."
     return schema
 
 
@@ -192,7 +206,6 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
 
 def scoping_native_action(
     name: str, arguments: Mapping[str, Any], availability: ScopingToolAvailability,
-    *, check_authority: bool = True,
 ) -> ScopingAction:
     """Validate a function call and convert it to the existing host action.
 
@@ -221,7 +234,7 @@ def scoping_native_action(
     if name == "load_skill":
         arguments = base_native_request(name, dict(arguments)).model_dump()
     action = _TOOLS[name][1].model_validate({**arguments, "kind": kind})
-    if check_authority and isinstance(action, (ScopingReadNetwork, ScopingReadCli)):
+    if isinstance(action, (ScopingReadNetwork, ScopingReadCli)):
         device = action.device
         if device not in availability.device_operations or (
             name == "read_cli" and availability.cli_devices is not None

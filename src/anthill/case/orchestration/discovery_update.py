@@ -445,9 +445,10 @@ def commit_discovery_update(
     for index, item in enumerate(update.context_need_updates):
         field = f"context_need_updates[{index}]"
         if isinstance(item, DiscoveryNeedProposal):
-            if any(not 0 <= number < len(session.case.task.goal.symptoms)
-                   for number in item.related_symptom_indices):
-                raise ContractViolation(f"DISCOVERY_NEED_SYMPTOM_UNAVAILABLE at {field}")
+            symptom_count = len(session.case.task.goal.symptoms)
+            indices = item.related_symptom_indices or ((0,) if symptom_count == 1 else ())
+            if not indices or any(number >= symptom_count for number in indices):
+                raise ContractViolation(f"DISCOVERY_NEED_SYMPTOM_UNAVAILABLE at {field}.related_symptom_indices")
             blocked = blockers(item.object_refs, "OBJECT")
             anchors = object_refs([ref for ref in item.object_refs if ref not in blocked], field)
             if any(hint.upper() in session.inventory.devices - set(devices)
@@ -458,8 +459,11 @@ def commit_discovery_update(
                       code="DISCOVERY_DEPENDENCY_DEFERRED", blocked_by=blocked)
                 continue
             hints = tuple(objects[ref].identity["device"] for ref in anchors)
+            if not hints and len(devices) == 1:
+                hints = tuple(devices)
             proposal = ContextNeedProposal.model_validate({
                 **item.model_dump(exclude={"ref", "object_refs"}),
+                "related_symptom_indices": indices,
                 "related_object_hints": tuple(dict.fromkeys((*hints, *item.related_object_hints))),
             })
             addition = add_context_needs(context, (proposal,), source_refs=anchors)

@@ -75,15 +75,18 @@ def offline_response(request):
     })
 
 
-async def run(args, public, environment, config):
+async def run(args, public, environment, config, *, capture_mock_gda=False):
     directory = args.run_dir
     offline = args.offline
+    if capture_mock_gda and not offline:
+        raise ValueError("GDA wire capture requires MockTransport")
     api_key = config["OPENAI_API_KEY"]
     store = SQLiteDomainStore(directory / "state.sqlite3")
     exchanges = []
     sdk = openai.AsyncOpenAI
     application = runner.VerificationCaseApplication
     initialize = scoping_runner.ScopingRunner.initialize_scoping
+    run_gda = GeneralDiagnosisAgent.run
     active_session = None
 
     def save(name, value):
@@ -115,6 +118,9 @@ async def run(args, public, environment, config):
     async def record_request(request):
         wire = json.loads(request.content)
         delivery = model_delivery.get()
+        if capture_mock_gda and delivery and delivery.role == "diagnosis.general":
+            save("mock-gda-wire-001.json", wire)
+            raise ScopingCheckpoint
         stage = "investigation" if delivery else "interpretation"
         if (
             request.method != "POST" or request.url != httpx.URL(f"{PROVIDER}/chat/completions")
@@ -166,7 +172,7 @@ async def run(args, public, environment, config):
         save("initial.json", snapshot(active_session))
         await initialize(scoper)
 
-    async def stop_before_gda(_agent, *, context_pack, decision_input, **_):
+    async def stop_before_gda(agent, *, context_pack, decision_input, **kwargs):
         pack = context_pack()
         projector = decision_input.__self__
         projection = projector.read_relation_projection()
@@ -182,6 +188,8 @@ async def run(args, public, environment, config):
             "authorized_observations": [row.observation_id for row in active_session.committed_observations
                                         if access.permits_observation(row)],
         })
+        if capture_mock_gda:
+            await run_gda(agent, context_pack=context_pack, decision_input=decision_input, **kwargs)
         raise ScopingCheckpoint
 
     save("public_question.json", public.public_payload())
@@ -211,6 +219,7 @@ async def run(args, public, environment, config):
         active_session is None or not (directory / "handoff.json").exists()
         or len(end["scoping_results"]) != 1
         or (offline and not end["topology"]["discoveries"])
+        or (capture_mock_gda and not (directory / "mock-gda-wire-001.json").exists())
     ):
         raise RuntimeError("Scoping checkpoint did not meet the experiment preflight")
     print(f"case_id={active_session.case.case_id} requests={len(exchanges)} artifacts={directory}")

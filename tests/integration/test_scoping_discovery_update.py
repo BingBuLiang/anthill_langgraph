@@ -83,7 +83,7 @@ async def test_scoping_partial_stdout_commit_and_bounded_repair(tmp_path, monkey
 
         scoping += 1
         schema_bytes = len(json.dumps(tools["submit_discovery_update"], separators=(",", ":")).encode())
-        assert 5000 <= schema_bytes <= 8000
+        assert 5000 <= schema_bytes <= 9000
         if scoping == 1:
             return tools_reply("read_cli", read(short_command), ("read_cli", read(long_command)),
                                ("read_cli", read("display interface brief")))
@@ -383,6 +383,9 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
         for window in payload.get("evidence_working_set", []):
             windows[window["device"]] = window
         turn = len(scoping_requests)
+        if turn == 4 and not fail_write:
+            assert payload["phase"] == "CLOSING"
+            return tools_reply("submit_discovery_update", {})
         if turn <= 2:
             return tools_reply("read_cli", {
                 "device": "CE" if turn == 1 else "ISP",
@@ -541,7 +544,7 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
     result, store = await run_case(
         tmp_path, monkeypatch, provider, devices=("CE", "ISP"), operations={READ_CLI},
         initial_scoping=InitialScopingLimits(
-            max_turns=5 if fail_write else 3, max_no_progress=3 if fail_write else 2,
+            max_turns=5 if fail_write else 4, max_no_progress=3 if fail_write else 2,
         ),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
@@ -565,7 +568,7 @@ async def test_cli_discoveries_survive_stop_and_failed_transaction(tmp_path, mon
             ("call-1", "EXECUTED"),
         ]
     )
-    assert bool(events(result, "topology_delivered")) == fail_write
+    assert events(result, "topology_delivered")
     with SQLiteDomainStore(store.path).transaction(write=False) as tx:
         view = tx.network_view(result.case_id)
         assert not view.relations

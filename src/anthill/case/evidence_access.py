@@ -1316,6 +1316,9 @@ class EvidenceAccess:
         cursor = getattr(action.root, "cursor", None)
         return not cursor or cursor in self._cursors
 
+    def cursor_refs(self) -> frozenset[str]:
+        return frozenset(self._cursors)
+
     def discard_feedback(self) -> None:
         self._pending.clear()
         self._feedback = None

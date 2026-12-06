@@ -117,7 +117,9 @@ def invoke(name, args):
     return lambda messages, tools: (name, args)
 
 
-async def exercise(pack, model, read, *, max_no_progress=3, read_budget=8, read_with_budget=False, ledger=None, max_turns=4):
+async def exercise(pack, model, read, *, max_no_progress=3, read_budget=8,
+                   read_with_budget=False, ledger=None, max_turns=4, submit=None,
+                   check_retry=lambda: None):
     events = []
     goal = ScopingGoal(objective="Identify CE peer", known_objects=(ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"}),),
         structural_unknowns=("Which peer?",), expected_result="Peer evidence", boundary_devices=("CE",))
@@ -131,10 +133,72 @@ async def exercise(pack, model, read, *, max_no_progress=3, read_budget=8, read_
         read=dispatch, load_skill=lambda _: (False, "UNAVAILABLE"), access=None,
         budget=ledger if ledger is not None else BudgetLedger({BudgetResource.NETWORK_READ: read_budget}),
         remaining_calls=lambda: 20, seconds=lambda: 30,
+        submit=submit, check_retry=check_retry,
         audit=lambda name, data: events.append((name, data)),
         limits=InitialScopingLimits(max_turns=max_turns, max_no_progress=max_no_progress),
     )
     return result, events
+
+
+@pytest.mark.parametrize("sibling", ["read_network", "return_result"])
+async def test_malformed_update_isolates_reads_and_blocks_dependent_end(sibling):
+    seen = []
+
+    class Model:
+        async def propose_tools(self, role, instructions, messages, tools):
+            if len(messages) == 1:
+                arguments = json.dumps(READ) if sibling == "read_network" else "{}"
+                return {"role": "assistant", "tool_calls": [
+                    {"type": "function", "id": "bad", "function": {
+                        "name": "submit_discovery_update", "arguments": '{"objects": [],}'}},
+                    {"type": "function", "id": "sibling", "function": {
+                        "name": sibling, "arguments": arguments}},
+                ]}
+            payload = json.loads(messages[-1]["content"])
+            assert payload["admission_feedback"]["code"] == "json_invalid"
+            if sibling == "return_result":
+                assert payload["phase"] == "CLOSING"
+                assert tool_names(tools) == {"submit_discovery_update", "return_result"}
+            return {"role": "assistant", "tool_calls": [
+                {"type": "function", "id": "done", "function": {
+                    "name": "return_result", "arguments": "{}"}},
+            ]}
+
+    async def read(proposal):
+        seen.append(proposal.device)
+        return True, None
+
+    def submit(*_):
+        pytest.fail("Malformed arguments reached the discovery transaction")
+
+    (result, stop, calls), events = await exercise(
+        context(), Model(), read, max_no_progress=1, submit=submit,
+    )
+    assert result is not None and stop == "RETURN_RESULT" and calls == 2
+    results = {data["tool_call_id"]: data for kind, data in events if kind == "scoping_tool_result"}
+    assert results["bad"]["code"] == "json_invalid"
+    if sibling == "read_network":
+        assert seen == ["CE"] and results["sibling"]["status"] == "EXECUTED"
+    else:
+        assert not seen and results["sibling"]["code"] == "DISCOVERY_CORRECTION_REQUIRED"
+
+
+async def test_invalid_result_does_not_start_closing_after_context_expires():
+    from anthill.contracts.errors import ContractViolation
+
+    model = ScriptedNativeModel([invoke("return_result", {"observation_refs": ["obs:fake"]})])
+    checks = 0
+
+    def check_context():
+        nonlocal checks
+        checks += 1
+        if checks == 3:
+            raise ContractViolation("SCOPING_CONTEXT_EXPIRED")
+
+    (result, stop, calls), _ = await exercise(
+        context(), model, None, max_no_progress=1, check_retry=check_context,
+    )
+    assert result is None and stop == "SCOPING_CONTEXT_EXPIRED" and calls == 1
 
 
 async def test_parallel_tool_calls_execute_and_preserve_complete_history():
@@ -187,6 +251,7 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
             feedbacks[2].update(code="WORKING_SET_CAPACITY", undelivered_ranges=[[0, 4096]])
             return first + second
         def take_feedback(self): return None
+        def cursor_refs(self): return frozenset()
         def spans(self, **_): return ()
         def delivered(self, *_): pass
         def archived_stdout_hint(self, oid, **_):
@@ -329,7 +394,7 @@ async def test_batch_actions_do_not_increase_six_model_turn_limit():
         return True, None
     (_, stop, calls), _ = await exercise(context(), model, read, max_turns=6)
     assert stop == "SCOPING_MODEL_TURN_LIMIT" and calls == model.calls == 6
-    assert len(seen) == 12
+    assert len(seen) == 10  # The final request is reserved for closure.
 
 
 async def test_evidence_batch_delivers_every_result():
@@ -338,6 +403,8 @@ async def test_evidence_batch_delivers_every_result():
     ledger = BudgetLedger({BudgetResource.NETWORK_READ: 8, BudgetResource.EVIDENCE_ACCESS: 2})
 
     class Access:
+        allow_text = False
+
         def __init__(self):
             self.staged = None
             self.deliveries = []
@@ -347,6 +414,8 @@ async def test_evidence_batch_delivers_every_result():
             return [row for feedback in feedbacks for row in feedback.pop("windows", [])]
         def take_feedback(self):
             return None
+        def cursor_refs(self):
+            return frozenset()
         def available(self, resource):
             return ledger.available(resource)
         def spans(self, **kwargs):

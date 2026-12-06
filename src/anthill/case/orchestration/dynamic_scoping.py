@@ -35,6 +35,7 @@ from anthill.diagnosis.agents.native_tools import (
     error_result,
     exposed_tools,
     rejected_exchange,
+    require_exposed,
     tool_arguments,
     tool_calls,
     tool_failure,
@@ -91,6 +92,7 @@ SCOPING_SECONDS = 60
 RESULT_RELATION_LIMIT = 16
 MAX_CLOSING_TURNS = 2
 _FINAL_GUIDANCE = "This is the last request. Use return_result, with an optional small sourced update."
+_CLOSING_GUIDANCE = "Use return_result with any remaining gaps. You may first correct a small sourced update."
 _EVIDENCE_BUDGET_ERRORS = {
     f"{resource.value}_EXHAUSTED": resource
     for resource in (
@@ -258,7 +260,7 @@ async def investigate_structure(
     reserved_reads = INITIAL_DIAGNOSIS_READ_RESERVE if limits else 0
 
     def closing_available() -> bool:
-        return submit is not None and closing_turns < MAX_CLOSING_TURNS and (
+        return closing_turns < MAX_CLOSING_TURNS and (
             repair_only or (
                 access is not None and access.allow_text and access.raw_turn_capacity() == 0
             )
@@ -277,9 +279,14 @@ async def investigate_structure(
         remaining = remaining_calls()
         if remaining is not None and remaining <= reserved_calls:
             return None, "DIAGNOSIS_MODEL_CALL_RESERVED", calls
+        try:
+            check_retry()
+        except (ContractViolation, PermissionDenied, BudgetExceeded) as exc:
+            return None, str(exc), calls
 
         context = pack()
         reference_snapshot = frozenset(material_refs()) if material_refs is not None else None
+        cursor_snapshot = access.cursor_refs() if access is not None else frozenset()
         prepared = access.take_feedback() if access else None
         reads_left = reads_available()
         accesses_left = min(
@@ -292,9 +299,7 @@ async def investigate_structure(
             remaining - reserved_calls - 1 if remaining is not None else max_rounds,
         )
         last_turn = future_turns == 0
-        closing = closing_available() or (
-            last_turn and (_issue_code(feedback) or "").startswith("DISCOVERY_")
-        )
+        closing = last_turn or closing_available()
         if closing:
             closing_turns += 1
         calls += 1
@@ -311,6 +316,8 @@ async def investigate_structure(
             "candidate_refs": [row.ref for row in context.network_context.discoveries
                                if row.kind == "CANDIDATE"],
         })
+        calls_in_response = []
+        batch_issue = None
         try:
             async with timeout(max(0, seconds())):
                 payload = {
@@ -328,7 +335,7 @@ async def investigate_structure(
                     "remaining_model_turns": future_turns,
                     "remaining_seconds": max(0, seconds()),
                     "remaining_raw_bytes": raw_remaining,
-                    "phase": "CLOSING" if closing or last_turn else "INVESTIGATING",
+                    "phase": "CLOSING" if closing else "INVESTIGATING",
                     "prior_raw_coverage": [
                         coverage
                         for row in context.observation_summary
@@ -339,7 +346,9 @@ async def investigate_structure(
                     if access and not closing
                     else [],
                     "progress": {
-                        **progress_snapshot, **({"closing_guidance": _FINAL_GUIDANCE} if last_turn else {}),
+                        **progress_snapshot,
+                        **({"closing_guidance": _FINAL_GUIDANCE if last_turn else _CLOSING_GUIDANCE}
+                           if closing else {}),
                     },
                     "admission_feedback": feedback,
                 }
@@ -361,9 +370,10 @@ async def investigate_structure(
                     relations_available=bool(access and getattr(access, "relations", None) is not None),
                     skills_available=True,
                 )
-                if closing:
-                    availability = replace(availability, network_reads_available=False,
-                                           evidence_available=False, skills_available=False)
+                closing_availability = replace(
+                    availability, network_reads_available=False,
+                    evidence_available=False, skills_available=False,
+                )
                 # Preserve the complete latest tool exchange, including parallel calls.
                 last_assistant = next(
                     (index for index in range(len(messages) - 1, -1, -1)
@@ -480,7 +490,7 @@ async def investigate_structure(
                         })
 
                 def retry(wire: object, _attempt: int) -> object:
-                    nonlocal calls, closing_turns
+                    nonlocal calls, closing, closing_turns
                     left = remaining_calls()
                     if calls >= max_rounds or (left is not None and left <= reserved_calls):
                         raise ModelCallFailed("SCOPING_MODEL_RETRY_LIMIT")
@@ -499,16 +509,18 @@ async def investigate_structure(
                         raise ModelCallFailed("SCOPING_RETRY_CONTEXT_CHANGED")
                     assert isinstance(wire, list)
                     calls += 1
-                    if closing:
-                        closing_turns += 1
                     invocation = f"{delegation_id}:{calls}"
                     delivery.invocation = invocation
                     user_message = loads(wire[-1]["content"])
                     turns_left = min(max_rounds - calls, left - reserved_calls - 1 if left is not None else max_rounds)
                     user_message["remaining_model_turns"] = turns_left
                     if turns_left == 0:
+                        closing = True
+                        tools[:] = scoping_native_tools(closing_availability)
                         user_message["phase"] = "CLOSING"
                         user_message["progress"]["closing_guidance"] = _FINAL_GUIDANCE
+                    if closing:
+                        closing_turns += 1
                     wire = [*wire[:-1], {**wire[-1], "content": dumps(user_message, ensure_ascii=False)}]
                     return wire
 
@@ -516,7 +528,7 @@ async def investigate_structure(
                     SCOPING_ROLE, invocation, confirm, retry=retry, max_retries=1,
                     charge=charge_model_call, prepare=prepare, on_dispatch=dispatch,
                 )
-                tools = scoping_native_tools(availability)
+                tools = scoping_native_tools(closing_availability if closing else availability)
                 managed = agent.manages_model_delivery
                 if not managed:
                     messages = prepare(messages, lambda _: True)
@@ -531,74 +543,29 @@ async def investigate_structure(
                 messages.append(assistant)
                 exposed = exposed_tools(tools)
                 try:
-                    parsed = [tool_arguments(
-                        call, exposed,
-                        audit=lambda data: audit("native_tool_arguments", {
-                            "invocation": invocation, **data,
-                        }),
-                    ) for call in calls_in_response]
-                    updates = [index for index, (name, _) in enumerate(parsed)
-                               if name == "submit_discovery_update"]
-                    endings = sum(name == "return_result" for name, _ in parsed)
-                    actions = len(parsed) - len(updates) - endings
-                    if len(updates) > 1 or endings > 1 or actions > 4 or (endings and actions):
+                    names = tuple(call["function"]["name"] for call in calls_in_response)
+                    endings = names.count("return_result")
+                    updates = names.count("submit_discovery_update")
+                    actions = len(names) - updates - endings
+                    if updates > 1 or endings > 1 or actions > 4 or (endings and actions):
                         raise tool_failure(
                             "SCOPING_BATCH_CONFLICT", "tool_calls",
                             "Use one discovery update and up to four independent actions, "
                             "or one end decision with an optional update.",
                         )
-                    for name, arguments in parsed:
-                        try:
-                            action = scoping_native_action(
-                                name, arguments, availability, check_authority=False,
-                            )
-                            if (
-                                name == "inspect_evidence" and isinstance(action, ScopingInspectEvidence)
-                                and reference_snapshot is not None
-                                and access is not None
-                            ):
-                                request = action.request.root
-                                refs = tuple(getattr(request, "observation_ids", ()))
-                                if isinstance(request, InspectMaterialAction):
-                                    refs += (request.ref,)
-                                raw_only = request.operation in {"search", "read", "select_structure"}
-                                if (access.allow_text or not raw_only) and any(
-                                    ref not in reference_snapshot for ref in refs
-                                ):
-                                    raise tool_failure(
-                                        "SCOPING_MATERIAL_NOT_AVAILABLE", "request",
-                                        "Use material already available before this response.",
-                                    )
-                                if access and not access.knows_cursor(EvidenceAction(request)):
-                                    raise tool_failure(
-                                        "EVIDENCE_CURSOR_MISMATCH", "request.cursor",
-                                        "Use a cursor from a previous response.",
-                                    )
-                        except ValidationError as exc:
-                            schema = next(
-                                tool["function"]["parameters"] for tool in tools
-                                if tool["function"]["name"] == name
-                            )
-                            raise argument_failure(exc, schema) from None
-                        except ValueError as exc:
-                            raise tool_failure("TOOL_NOT_ADMITTED", "$", str(exc)) from None
+                    require_exposed(names, exposed)
                 except ModelCallFailed as exc:
                     messages[-1:] = rejected_exchange(
                         "Previous Scoping actions.", assistant, calls_in_response, exc,
                     )[1:]
-                    feedback = error_result(exc)
-                    audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": feedback})
+                    batch_issue = error_result(exc)
+                    audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": batch_issue})
                     for call in calls_in_response:
                         audit("scoping_tool_result", {
                             "invocation": invocation, "tool_call_id": call["id"],
                             "status": "REJECTED", "code": exc.code,
                         })
-                    no_progress += 1
-                    if closing_turns >= MAX_CLOSING_TURNS or (
-                        no_progress >= max_no_progress and not closing_available()
-                    ):
-                        return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
-                    continue
+                    calls_in_response = []
         except TimeoutError:
             return None, "SCOPING_DEADLINE", calls
         except BudgetExceeded:
@@ -617,27 +584,24 @@ async def investigate_structure(
             pending_hints = []
             if access:
                 access.discard_feedback()
-            feedback = _scoping_issue(
+            batch_issue = _scoping_issue(
                 "SCOPING_INVALID_MODEL_OUTPUT",
                 reason=str(exc),
                 detail=list(exc.detail) if exc.detail else [],
             )
-            audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": feedback})
-            no_progress += 1
-            if closing_turns >= MAX_CLOSING_TURNS or (
-                no_progress >= max_no_progress and not closing_available()
-            ):
-                return None, "SCOPING_INVALID_MODEL_OUTPUT", calls
-            continue
+            audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": batch_issue})
         new_observations = cognitive_changes = 0
         batch_progress = False
         hard_stop = None
         update_issue = None
         correction_needed = False
-        order = updates + [index for index in range(len(parsed)) if index not in updates]
-        for index in order:
-            tool_call = calls_in_response[index]
-            name, arguments = parsed[index]
+        feedback = batch_issue
+        # Validate each action once against current authority. Updates precede the
+        # end decision, while evidence reads are bound to the pre-response snapshot.
+        for tool_call in sorted(
+            calls_in_response, key=lambda call: call["function"]["name"] != "submit_discovery_update",
+        ):
+            name = tool_call["function"]["name"]
             tool_id = tool_call["id"]
             if hard_stop is None:
                 try:
@@ -680,7 +644,33 @@ async def investigate_structure(
             auto_state = None
             observation_id = None
             try:
+                _, arguments = tool_arguments(
+                    tool_call, exposed, allow_trailing_comma=False,
+                    audit=lambda data: audit("native_tool_arguments", {
+                        "invocation": invocation, **data,
+                    }),
+                )
                 turn = scoping_native_action(name, arguments, availability)
+                if isinstance(turn, ScopingInspectEvidence):
+                    request = turn.request.root
+                    refs = tuple(getattr(request, "observation_ids", ()))
+                    if isinstance(request, InspectMaterialAction):
+                        refs += (request.ref,)
+                    raw_only = request.operation in {"search", "read", "select_structure"}
+                    if (
+                        name == "inspect_evidence" and reference_snapshot is not None and access is not None
+                        and (access.allow_text or not raw_only)
+                        and any(ref not in reference_snapshot for ref in refs)
+                    ):
+                        raise tool_failure(
+                            "SCOPING_MATERIAL_NOT_AVAILABLE", "request",
+                            "Use material already available before this response.",
+                        )
+                    if (cursor := getattr(request, "cursor", None)) and cursor not in cursor_snapshot:
+                        raise tool_failure(
+                            "EVIDENCE_CURSOR_MISMATCH", "request.cursor",
+                            "Use a cursor from a previous response.",
+                        )
             except (ValidationError, ValueError) as exc:
                 schema = next(tool["function"]["parameters"] for tool in tools
                               if tool["function"]["name"] == name)
@@ -690,8 +680,13 @@ async def investigate_structure(
                     else tool_failure("TOOL_NOT_ADMITTED", "$", "Check current Scoping permissions.",
                                       stage="HOST_ADMISSION")
                 )
-                feedback = _scoping_issue(failure.code, reason=str(failure), detail=list(failure.detail))
-                messages.append(tool_result(tool_id, error_result(failure, tool=name)))
+                feedback = error_result(failure, tool=name)
+                if name == "submit_discovery_update":
+                    update_issue = feedback
+                if failure.code == "TOOL_ARGUMENTS_TOO_LARGE":
+                    # Retain the provider's call ID without replaying the rejected oversized arguments.
+                    tool_call["function"] = {**tool_call["function"], "arguments": "{}"}
+                messages.append(tool_result(tool_id, feedback))
                 audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": feedback})
                 audit("scoping_tool_result", {
                     "invocation": invocation, "tool_call_id": tool_id,
@@ -888,14 +883,15 @@ async def investigate_structure(
         if access:
             progress_snapshot["remaining_evidence_resources"] = access.remaining()
         no_progress = 0 if batch_progress else no_progress + 1
-        if closing_turns >= MAX_CLOSING_TURNS:
+        if closing_turns >= MAX_CLOSING_TURNS or (closing and repair_only):
             return None, "SCOPING_CLOSING_LIMIT", calls
-        # A quiet batch can consume the last raw bytes while sending its request.
-        # Keep the first closing turn and one correction within the existing call limit.
-        if closing_turns == 0 and (correction_needed or update_issue) and no_progress >= max_no_progress:
-            repair_only = True
-        if no_progress >= max_no_progress and not closing_available():
-            return None, _issue_code(feedback) or "SCOPING_NO_PROGRESS", calls
+        if no_progress >= max_no_progress:
+            if batch_issue or update_issue or correction_needed or (
+                isinstance(feedback, dict) and feedback.get("stage") == "TOOL_ARGUMENT_VALIDATION"
+            ):
+                repair_only = True
+            elif not closing_available():
+                return None, _issue_code(feedback) or "SCOPING_NO_PROGRESS", calls
     return None, "SCOPING_MODEL_TURN_LIMIT", calls
 
 

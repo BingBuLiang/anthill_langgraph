@@ -114,6 +114,7 @@ def require_exposed(names: tuple[str, ...], exposed: set[str]) -> None:
 
 def tool_arguments(
     call: dict, exposed: set[str], *, audit: Callable[[dict], None] | None = None,
+    allow_trailing_comma: bool = True,
 ) -> tuple[str, dict]:
     function = call["function"]
     name = function["name"]
@@ -133,8 +134,8 @@ def tool_arguments(
             arguments = _parse_arguments(raw)
         except JSONDecodeError as exc:
             arguments = None
-            repair_attempted = True
-            candidate = _remove_json_trailing_commas(raw)
+            repair_attempted = allow_trailing_comma
+            candidate = _remove_json_trailing_commas(raw) if repair_attempted else raw
             if candidate != raw:
                 try:
                     arguments = _parse_arguments(candidate)

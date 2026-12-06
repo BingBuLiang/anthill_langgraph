@@ -41,6 +41,7 @@ class DiscoveryBasis(StrictModel):
 
 
 class DiscoveryAttribute(DiscoveryBasis):
+    derivation: Derivation = "EXTRACTED"
     name: ProposalText
     value: JsonValue
     modality: Modality
@@ -89,6 +90,8 @@ class DiscoveryNeedAnswer(StrictModel):
 
 
 class DiscoveryNeedProposal(ContextNeedProposal):
+    purpose: str = Field(default="Guide investigation of the reported symptom.", min_length=1)
+    related_symptom_indices: tuple[int, ...] = ()
     ref: ProposalText | None = None
     object_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 

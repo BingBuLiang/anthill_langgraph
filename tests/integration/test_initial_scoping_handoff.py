@@ -575,6 +575,7 @@ async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_d
             {"read_cli": {"device": "ORIGIN", "command": CLI, "purpose": "Unauthorized"}},
             bad_command,
             reject_summary,
+            {"return_result": {"unresolved": ["Authorized state remains unknown."]}},
         ]
     )
     _, store, result = await run(
@@ -587,8 +588,10 @@ async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_d
     )
     assert not any("exec" in row for row in fake_docker.calls())
     assert (
-        event_rows(result, "scoping_result")[0]["stop_reason"] == "SCOPING_INVALID_MODEL_OUTPUT"
+        event_rows(result, "scoping_result")[0]["stop_reason"] == "RETURN_RESULT"
     )
+    assert any(row.get("reason", {}).get("stage") == "TOOL_ARGUMENT_VALIDATION"
+               for row in event_rows(result, "scoping_turn") if row.get("reason"))
     assert not model.first_gda["context_pack"].get("observation_summary")
     with store.transaction(write=False) as tx:
         assert not tx.observations(result.case_id) and not tx.findings(result.case_id)
@@ -624,7 +627,8 @@ async def test_physical_budget_and_model_turn_limits(
     else:
         scoping = event_rows(result, "scoping_result")[0]
         assert scoping["stop_reason"] == expected
-        assert scoping["physical_reads"] == 1
+        assert model.structured_turns[0]["phase"] == "CLOSING"
+        assert scoping["physical_reads"] == 0
         assert model.first_gda["remaining_llm_calls"] == 14
     assert model.first_gda["context_pack"]["remaining_budget"]["NETWORK_READ"] >= 2
 
@@ -769,7 +773,8 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
         return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "More investigation is needed."}}
 
     model = Model(
-        [{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}],
+        [{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}},
+         {"return_result": {}}],
         [inspect_raw, after_read] if raw else None,
     )
     _, store, result = await run(
@@ -778,7 +783,7 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
         fake_docker,
         model,
         protocol="ospf",
-        limits=InitialScopingLimits(max_turns=1),
+        limits=InitialScopingLimits(max_turns=2),
         exec_responses={"stdout": raw},
     )
     pack = model.first_gda["context_pack"]
@@ -786,7 +791,9 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
     assert pack["evidence_summary"] and not pack["finding_summary"]
     if raw:
         assert pack["scoping_result"]["outcome"] == "PARTIAL"
-        assert len(event_rows(result, "evidence_window_delivered")) == 1  # ordinary revisit reuses the handoff
+        receipts = event_rows(result, "evidence_window_delivered")
+        assert {row["actor"].split(":")[0] for row in receipts} == {"diagnosis.scoping", "diagnosis.general"}
+        assert len({row["receipt_id"] for row in receipts}) == len(receipts) == 2
     else:
         assert "RAW_CLI_EMPTY_STDOUT" in pack["scoping_result"]["limitations"]
         assert not event_rows(result, "evidence_window_delivered")
@@ -805,12 +812,14 @@ async def test_handoff_model_failure_does_not_register_delivery(tmp_path, monkey
                 self.first_gda = loads(messages[-1]["content"])
                 assert self.first_gda["evidence_working_set"][0]["text"] == RAW
                 raise ModelCallFailed("simulated transport failure")
+            if self.structured_turns:
+                raise ModelCallFailed("simulated Scoping closure transport failure")
             return await super().propose_tools(role, instructions, messages, tools)
 
     model = FailingModel([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}])
     _, store, result = await run(
         tmp_path, monkeypatch, fake_docker, model, protocol="ospf",
-        limits=InitialScopingLimits(max_turns=1, max_raw_bytes=len(RAW.encode())),
+        limits=InitialScopingLimits(max_turns=2, max_raw_bytes=len(RAW.encode())),
         expected_status=CaseStatus.FAILED,
     )
     assert not event_rows(result, "evidence_window_delivered")
@@ -823,6 +832,7 @@ async def test_handoff_rejects_evidence_changed_before_dispatch(tmp_path, monkey
     import sqlite3
 
     from anthill.case.evidence_access import EvidenceAccess
+    from anthill.diagnosis.agents.exceptions import ModelCallFailed
 
     original = EvidenceAccess.revalidate_detached
     checked = []
@@ -843,10 +853,13 @@ async def test_handoff_rejects_evidence_changed_before_dispatch(tmp_path, monkey
         return original(access, state, *args)
 
     monkeypatch.setattr(EvidenceAccess, "revalidate_detached", change_before_validation)
-    model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}])
+    def fail_closure(_):
+        raise ModelCallFailed("simulated Scoping closure transport failure")
+
+    model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}, fail_closure])
     _, _, result = await run(
         tmp_path, monkeypatch, fake_docker, model, protocol="ospf",
-        limits=InitialScopingLimits(max_turns=1, max_raw_bytes=len(RAW.encode())),
+        limits=InitialScopingLimits(max_turns=2, max_raw_bytes=len(RAW.encode())),
     )
     assert len(checked) == 1
     assert checked[0][0]["status"] == "REJECTED"
