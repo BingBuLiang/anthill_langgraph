@@ -25,6 +25,7 @@ from anthill.contracts.relations import (
 from anthill.verification.objects import validate_object
 
 type MaterialAnchor = Callable[[str], VersionAnchor | None]
+type ObservedAttributes = tuple[ObjectRef | RelationInput, dict[str, JsonValue], TopologySource]
 
 
 def canonical_object(ref: ObjectRef) -> ObjectRef:
@@ -160,6 +161,24 @@ class TopologyPool(StrictModel):
             for row in (*self.nodes.values(), *self.edges.values())
         }
 
+    def changed_attributes(self, previous: Self) -> dict[str, list[str]]:
+        changes = {}
+        for table, old_table in ((self.nodes, previous.nodes), (self.edges, previous.edges)):
+            for ref, entity in table.items():
+                old = old_table.get(ref)
+                fields = set(entity.attribute_sources)
+                if old is not None:
+                    fields.update(old.attribute_sources)
+                    fields = {
+                        name for name in fields
+                        if entity.attribute_sources.get(name) != old.attribute_sources.get(name)
+                        or entity.attributes.get(name) != old.attributes.get(name)
+                        or (name in entity.attributes) != (name in old.attributes)
+                    }
+                if fields:
+                    changes[ref] = sorted(fields)
+        return changes
+
     def node_id(self, ref: ObjectRef) -> str:
         return topology_id("node", self.case_id, object_fingerprint(ref))
 
@@ -204,8 +223,11 @@ class TopologyPool(StrictModel):
         self.edges[identity] = updated
         return updated
 
-    def ingest(self, relations: Sequence[RelationInput]) -> Self:
-        if not relations:
+    def ingest(
+        self, relations: Sequence[RelationInput], *,
+        attributes: Sequence[ObservedAttributes] = (), locate: MaterialAnchor | None = None,
+    ) -> Self:
+        if not (relations or attributes):
             return self
         updated = self.model_copy(deep=True)
         for relation in relations:
@@ -217,4 +239,20 @@ class TopologyPool(StrictModel):
                 updated.put_node(relation.target_object, relation.material).id,
                 relation.material,
             )
+        for target, values, source in attributes:
+            if isinstance(target, RelationInput):
+                left = updated.node_id(canonical_object(target.source_object))
+                right = updated.node_id(canonical_object(target.target_object))
+                entity = updated.edges[updated.edge_id(target.relation_type, left, right)]
+                table = updated.edges
+            else:
+                entity = updated.put_node(target, source)
+                table = updated.nodes
+            if values:
+                if locate is None:
+                    raise ContractViolation("TOPOLOGY_MATERIAL_ANCHOR_REQUIRED")
+                merged, bases, _ = update_attributes(
+                    entity, {name: (value, source) for name, value in values.items()}, locate,
+                )
+                table[entity.id] = entity.model_copy(update={"attributes": merged, "attribute_sources": bases})
         return updated

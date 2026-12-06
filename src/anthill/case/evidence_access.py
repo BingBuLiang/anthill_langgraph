@@ -40,7 +40,7 @@ from anthill.contracts.observations import ObservationRecord, OutputStream, RawO
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.evidence.observations import observation_version_scope
-from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputWindow
+from anthill.network.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES, RawOutputWindow
 from anthill.network.topology_query import TopologySelection, object_within_devices
 from anthill.network.route_projection import (
     LOC_RIB_PROJECTION_VERSION,
@@ -49,6 +49,8 @@ from anthill.network.route_projection import (
     project_loc_rib_route,
     project_peer_route,
 )
+
+from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 ACCESS_LIMITS = {
     BudgetResource.EVIDENCE_ACCESS: 64,
@@ -102,6 +104,121 @@ def _retained_span_id(case_id: str, receipt: Receipt) -> str:
         case_id, receipt.observation_id, receipt.stream, receipt.blob_digest,
         receipt.start, receipt.end,
     ]).encode()).hexdigest()
+
+
+def topology_source_lookup(
+    store: SQLiteDomainStore, case: CaseRecord, trace: DiagnosisTrace, epochs: ContextEpochs,
+    *, allow_text: bool, scan_limit: int,
+    permits_observation: Callable[[ObservationRecord], bool] | None = None,
+    permits_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
+    observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
+) -> Callable[[str], str | None]:
+    """Verify committed provenance once per projection, without granting delivery rights."""
+    remaining = min(MAX_CAPTURE_BYTES, scan_limit)
+    captures: dict[tuple[str, int], bytes | None] = {}
+    roots: dict[str, tuple[ObservationRecord, RawOutputRef] | None] = {}
+    resolved: dict[str, str | None] = {}
+    events = {
+        f"receipt:{item['payload'].get('receipt_id')}": item["payload"]
+        for item in trace.events if item.get("kind") == "evidence_window_delivered"
+        and item["payload"].get("substantive")
+    } if trace.case_id == case.case_id else {}
+    evidence: dict[str, EvidenceRecord] | None = None
+    raw_store = store.raw_outputs(case.case_id)
+
+    def scan(count: int) -> None:
+        nonlocal remaining
+        if count > remaining:
+            raise ContractViolation("TOPOLOGY_PROVENANCE_SCAN_LIMIT")
+        remaining -= count
+
+    def capture(observation_id: str) -> tuple[ObservationRecord, RawOutputRef] | None:
+        if observation_id not in roots:
+            roots[observation_id] = None
+            row, raw = store.authorized_raw_ref(case, observation_id, "stdout")
+            if (
+                row.status is not ObservationStatus.SUCCEEDED
+                or permits_observation is not None and not permits_observation(row)
+                or permits_raw is not None and not permits_raw(row, "stdout")
+                or observation_is_fresh is not None and not observation_is_fresh(row)
+            ):
+                return None
+            with store.transaction(write=False) as tx:
+                if tx.invalidations(case.case_id, f"ev:{observation_id}:raw-cli"):
+                    return None
+            roots[observation_id] = row, raw
+        return roots[observation_id]
+
+    def verify(ref: str) -> str | None:
+        nonlocal evidence
+        window = None
+        event = None
+        structured = False
+        if ref.startswith("ev:"):
+            if evidence is None:
+                with store.transaction(write=False) as tx:
+                    evidence = {item.evidence_id: item for item in tx.evidence(case.case_id)}
+            record = evidence.get(ref)
+            if record is None:
+                return None
+            structured = record.fact.get("kind") == VRP_TOPOLOGY_FACT
+            if not (structured or allow_text):
+                return None
+            observation_id = record.observation_id
+            digest = record.fact.get("stdout_digest" if structured else "archive_digest")
+        elif not allow_text:
+            return None
+        elif event := events.get(ref):
+            if event.get("stream") != "stdout":
+                return None
+            observation_id, digest = event.get("observation_id"), event.get("blob_digest")
+            window = event.get("start_byte"), event.get("end_byte"), event.get("slice_digest")
+        elif ref.startswith("span:"):
+            with store.transaction(write=False) as tx:
+                span = tx.span(case.case_id, ref)
+            if span is None or span.stream != "stdout":
+                return None
+            observation_id, digest = span.observation_id, span.blob_digest
+            window = span.start_byte, span.end_byte, span.slice_digest
+        else:
+            return None
+        if not isinstance(observation_id, str) or not (source := capture(observation_id)):
+            return None
+        row, raw = source
+        if raw.digest != digest or (event and any(
+            key in event and event[key] != row.payload.get(key) for key in ContextEpochs.model_fields
+        )):
+            return None
+        if not structured and any(
+            new is not None and (old := row.payload.get(name)) is not None and new != old
+            for name, new in epochs.model_dump().items()
+        ):
+            return None
+        if window is not None:
+            start, end, slice_digest = window
+            if type(start) is not int or type(end) is not int or not (
+                0 <= start < end <= raw.captured_bytes and end - start <= MAX_WINDOW_BYTES
+            ):
+                return None
+        key = raw.digest, raw.captured_bytes
+        if key not in captures:
+            captures[key] = None
+            if raw.captured_bytes <= remaining:
+                captures[key] = raw_store.read_capture(*key, account=scan)
+        data = captures[key]
+        if data is None or (window is not None and sha256(data[start:end]).hexdigest() != slice_digest):
+            return None
+        return observation_id
+
+    def resolve(ref: str) -> str | None:
+        if ref not in resolved:
+            try:
+                resolved[ref] = verify(ref)
+            except _ACCESS_ERRORS:
+                resolved[ref] = None
+        return resolved[ref]
+
+    return resolve
 
 
 class EvidenceAccess:
@@ -482,6 +599,22 @@ class EvidenceAccess:
             return self.receipts[identity]
         return None
 
+    def topology_receipt_problem(self, ref: str) -> str:
+        """Explain an unavailable reference using only this role's own delivery state."""
+        if not self.allow_text:
+            return "Raw evidence is not authorized for this role."
+        identity = ref.removeprefix("receipt:")
+        receipt = self.receipts.get(identity)
+        if receipt is None or identity not in self._substantive_receipts:
+            return "No applicable stdout window was confirmed for this role. Use a delivered source_ref."
+        try:
+            self._current_receipt_source(receipt)
+        except (PermissionDenied, UnsupportedCapability):
+            return "The window is outside current Case or role authorization."
+        except ContractViolation:
+            return "The window is stale or its archive no longer matches. Obtain current authorized material."
+        return "The confirmed stdout window is no longer available. Obtain current authorized material."
+
     def stdout_coverage(
         self, observation_id: str, *, expected_digest: str | None = None
     ) -> dict | None:
@@ -533,34 +666,26 @@ class EvidenceAccess:
         return row, raw
 
     def topology_raw_observation(self, ref: str) -> str | None:
-        """Resolve a current archived source using existing spans and delivery events."""
-        if ref.startswith("span:"):
-            span = self.visible_span(ref)
-            return span.observation_id if span and self.permits_topology_span(ref) else None
-        if ref.startswith("receipt:"):
-            identity = ref.removeprefix("receipt:")
-            for item in reversed(self.trace.events):
-                if item.get("kind") != "evidence_window_delivered":
-                    continue
-                row = item["payload"]
-                if row.get("receipt_id") != identity or not row.get("substantive"):
-                    continue
-                observation, digest = row.get("observation_id"), row.get("blob_digest")
-                if (
-                    isinstance(observation, str) and isinstance(digest, str)
-                    and row.get("stream") == "stdout" and self.permits_topology_window(observation, digest)
-                ):
-                    return observation
-                return None
-        if ref.startswith("ev:"):
-            try:
-                evidence, root, active = self._resolve_pool_evidence(ref)
-            except _ACCESS_ERRORS:
-                return None
-            digest = evidence.fact.get("archive_digest")
-            if active and isinstance(digest, str) and self.permits_topology_window(root.observation_id, digest):
-                return root.observation_id
-        return None
+        return self.topology_sources()(ref)
+
+    def topology_sources(self) -> Callable[[str], str | None]:
+        return topology_source_lookup(
+            self.store, self.case(), self.trace, self.epochs, allow_text=self.allow_text,
+            scan_limit=self.budget.limits.get(BudgetResource.ARCHIVE_SCAN_BYTES, MAX_CAPTURE_BYTES),
+            permits_observation=self.permits_observation, permits_raw=self.permits_raw,
+            observation_is_fresh=self.observation_is_fresh,
+        )
+
+    def confirmed_topology_fact(self, evidence_id: str, fact: object) -> bool:
+        """Check the complete structured fact actually received through inspect_evidence."""
+        try:
+            row, root, active = self._resolve_pool_evidence(evidence_id)
+            return (
+                active and row.fact.get("kind") == VRP_TOPOLOGY_FACT and row.fact == fact
+                and self._epoch(root) == "MATCH" and self.topology_sources()(evidence_id) == root.observation_id
+            )
+        except _ACCESS_ERRORS:
+            return False
 
     def quote_span(self, anchor: EvidenceQuote, field: str) -> EvidenceSpan:
         """Locate a unique byte-exact excerpt in this receiver's confirmed intervals."""

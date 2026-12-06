@@ -48,6 +48,7 @@ from anthill.network.capabilities import (
     CapabilityRegistry,
     ReadCapability,
 )
+from anthill.network import vrp_topology
 
 # 兼容旧的导入路径；权威定义在 `anthill.network.capabilities`。
 __all__ = [
@@ -208,8 +209,22 @@ class ObservationInterpreter:
                 initiator=observation.initiator, executor=observation.executor,
                 task_ref=observation.task_ref,
             )
+            structured = ()
+            if raw := vrp_topology.vrp_stdout(observation):
+                structured = tuple(
+                    record.model_copy(update={
+                        "evidence_id": ref,
+                        "subject_key": ref,
+                        "fact": {**fact.model_dump(mode="json"), "kind": vrp_topology.FACT,
+                                 "stdout_digest": raw.digest},
+                        "parser_version": vrp_topology.PARSER_VERSION,
+                        "semantic_model_version": vrp_topology.SEMANTIC_VERSION,
+                        "origin": EvidenceOrigin.EXPLICIT_CONFIG if fact.configured else EvidenceOrigin.OBSERVED_STATE,
+                    })
+                    for ref, fact in vrp_topology.vrp_facts(observation).items()
+                )
             return InterpretationResult(
-                status=EvidenceReadStatus.ACQUIRED, coverage=coverage, records=(record,),
+                status=EvidenceReadStatus.ACQUIRED, coverage=coverage, records=(record, *structured),
             )
         if observation.normalization_status in {"UNSUPPORTED", "FAILED"}:
             return InterpretationResult(

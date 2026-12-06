@@ -51,6 +51,7 @@ from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind, sour
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.derivation import policy_binding_relation
 from anthill.network.frr import READ_DEVICE_CONFIG, READ_LLDP_NEIGHBORS
+from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT, vrp_evidence_fact, vrp_facts
 
 if TYPE_CHECKING:
     from anthill.case.inventory import AttestedInventory
@@ -179,6 +180,7 @@ def select_topology(
     now = evaluated_at or datetime.now(UTC)
     by_observation = {row.observation_id: row for row in observations if row.case_id == case_id}
     active = {row.evidence_id: row for row in ledger.active_for_case(case_id)}
+    parsed_vrp = {}
     aliases: dict[tuple[str, str, str, str], dict[tuple[str, str], set[str]]] = {}
     for inventory in inventories:
         if (
@@ -224,6 +226,23 @@ def select_topology(
             if any(event.kind is InvalidationKind.SUPERSEDED for event in events):
                 return SUPERSEDED, "SOURCE_REPLACED"
             return INVALIDATED, "SOURCE_INACTIVE"
+        if record.fact.get("kind") == VRP_TOPOLOGY_FACT:
+            root = by_observation.get(record.observation_id)
+            if root is None or raw_material is None or raw_material(record.evidence_id) != root.observation_id:
+                return INVALIDATED, "RAW_SOURCE_UNAVAILABLE"
+            if root.observation_id not in parsed_vrp:
+                parsed_vrp[root.observation_id] = vrp_facts(root)
+            if (
+                vrp_evidence_fact(record, root, parsed_vrp[root.observation_id]) is None
+                or record.version != material_anchor(root)
+            ):
+                return INVALIDATED, "VRP_SOURCE_MISMATCH"
+            if config_only:
+                return (
+                    (CURRENT, None) if epochs.config_epoch and record.version.config_epoch == epochs.config_epoch
+                    else (STALE, "RELATION_VERSION_MISMATCH")
+                )
+            return _observation_status(root, epochs)
         if record.fact.get("kind") == "raw_cli":
             root = by_observation.get(record.observation_id)
             if (
@@ -390,7 +409,9 @@ def select_topology(
         sources = {
             name: tuple(
                 source for source in entity.attribute_sources[name]
-                if (status := material_status(source, config_only=config_only)) is not None
+                if (status := material_status(
+                    source, config_only=config_only and name != "reported_port_state",
+                )) is not None
                 and status[3] is CURRENT
             )
             for name in entity.attributes

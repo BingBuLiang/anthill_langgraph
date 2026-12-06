@@ -14,6 +14,7 @@ from anthill.ctbench.session import (
     CTBenchReadPolicy,
 )
 from anthill.network.raw_outputs import RawOutputStore
+from anthill.network.vrp_topology import vrp_facts
 
 
 class ReplayClient(CTBenchClient):
@@ -118,12 +119,14 @@ async def test_scoped_replay_preserves_http_capture_and_validates_identity(tmp_p
     assert observation.matches_request(request)
     assert observation.payload["source"] == "CTBENCH_STATIC_REPLAY"
     assert observation.payload["http_body_sha256"]
-    assert observation.normalization_status == "UNSUPPORTED"
     if mismatched:
+        assert observation.normalization_status == "UNSUPPORTED"
+        assert not vrp_facts(observation)
         assert observation.status == ObservationStatus.FAILED
         assert "command_family" not in observation.payload
         assert not observation.raw_output_refs
     else:
+        assert observation.normalization_status == "READY"
         assert observation.status == ObservationStatus.SUCCEEDED
         assert observation.payload["command_family"] == STATIC_REPLAY_CONFIGURATION
         assert observation.payload["source_command"] == CONFIG_CAPTURE
@@ -135,6 +138,12 @@ async def test_scoped_replay_preserves_http_capture_and_validates_identity(tmp_p
         assert window.data == (
             b"interface Vlanif120\n ip address 192.0.2.1 255.255.255.0\n"
             b" vrrp vrid 1 virtual-ip 192.0.2.254\n"
+        )
+        facts = tuple(vrp_facts(observation).values())
+        assert any(fact.binding == "vrrp_interface" and fact.interface == "Vlanif120" for fact in facts)
+        assert all(
+            0 <= start < end <= len(window.data) and b"Vlanif121" not in window.data[start:end]
+            for fact in facts for start, end in fact.ranges
         )
 
     with pytest.raises(PermissionDenied, match="CTBENCH_REPLAY_NOT_ALLOWED"):

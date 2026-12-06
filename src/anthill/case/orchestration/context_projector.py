@@ -8,7 +8,8 @@ from time import monotonic
 from pydantic import JsonValue
 
 from anthill.case.context_pack import _epoch_match, build_context_pack
-from anthill.case.evidence_access import EvidenceAccess
+from anthill.case.evidence_access import EvidenceAccess, topology_source_lookup
+from anthill.case.interpretation import scoping_task_limits
 from anthill.case.orchestration.decision_admission import (
     contested_premises,
     evidence_version,
@@ -64,6 +65,8 @@ from anthill.contracts.goals import (
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
+from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
+from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 from anthill.diagnosis.agents.native_tools import compact_schema
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import (
@@ -119,19 +122,35 @@ class DiagnosisContextProjector:
     model_snapshot: tuple[int, int, str] | None = None
     model_context: ContextPack | None = None
 
+    def topology_sources(
+        self, permitted: Callable[[ObservationRecord], bool] | None, role_access: EvidenceAccess | None,
+    ) -> Callable[[str], str | None] | None:
+        session = self.session
+        access = session.access if permitted is None else role_access
+        if access is not None:
+            return access.topology_sources()
+        if session.store is None:
+            return None
+        return topology_source_lookup(
+            session.store, session.case, session.trace, session.epochs,
+            allow_text=session.allow_model_raw_output and permitted is None,
+            scan_limit=session.budget.limits.get(BudgetResource.ARCHIVE_SCAN_BYTES, MAX_CAPTURE_BYTES),
+            permits_observation=permitted or session.permits_relation_source,
+        )
+
     def structural_projection(
         self,
         *,
         permitted: Callable[[ObservationRecord], bool] | None = None,
         role_access: EvidenceAccess | None = None,
         devices: frozenset[str] | None = None,
+        raw_material: Callable[[str], str | None] | None = None,
     ) -> TopologySelection:
         session = self.session
         inventories = ()
         if session.store is not None:
             with session.store.transaction(write=False) as tx:
                 inventories = tx.inventories(session.case.case_id)
-        span_access = session.access if permitted is None else role_access
         return select_topology(
             topology=session.network_context,
             observations=session.committed_observations,
@@ -144,7 +163,7 @@ class DiagnosisContextProjector:
                 name for name in session.scope.observation_targets if session.case.task.can_read(name)
             ),
             invalidations=session.ledger.invalidations,
-            raw_material=span_access.topology_raw_observation if span_access else None,
+            raw_material=raw_material or self.topology_sources(permitted, role_access),
         )
 
     def read_relation_projection(self) -> TopologySelection:
@@ -870,11 +889,13 @@ class DiagnosisContextProjector:
                 (claim, finding) for claim, finding in pairs
                 if finding.evidence_refs and all(ledger.get(ref) is not None for ref in finding.evidence_refs)
             )
+        topology_sources = self.topology_sources(permitted, role_access)
         projection = self.structural_projection(
             permitted=permitted, role_access=role_access,
             devices=scoped_devices if scoped_devices is not None else (
                 scope.observation_targets if scope is not None else None
             ),
+            raw_material=topology_sources,
         )
         state_skills = skills or session.skill_state
         skill_catalog, omitted_skills = state_skills.catalog(
@@ -885,21 +906,25 @@ class DiagnosisContextProjector:
         )
         projection_access = role_access if goal else session.access
         scoped_observations = {
-            row.observation_id for row in observations
+            row.observation_id: row for row in observations
             if (permitted or session.permits_relation_source)(row)
         }
 
         def context_material_visible(ref: str) -> bool:
             if ref.startswith(("span:", "receipt:")):
-                return projection_access is not None and (
-                    projection_access.topology_raw_observation(ref) in scoped_observations
-                )
+                return topology_sources is not None and topology_sources(ref) in scoped_observations
             if ref.startswith(("obs:", "observation:")):
-                return ref.removeprefix("observation:") in scoped_observations
+                row = scoped_observations.get(ref.removeprefix("observation:"))
+                return (
+                    row is not None and row.status is ObservationStatus.SUCCEEDED
+                    and all(row.payload.get(key) == value for key, value in session.epochs.model_dump().items())
+                )
             row = ledger.get(ref)
             return (
                 row is not None and ref in active_ids
-                and source_observation_ids((row,)) <= scoped_observations
+                and (row.fact.get("kind") != VRP_TOPOLOGY_FACT
+                     or topology_sources is not None and topology_sources(ref) in scoped_observations)
+                and source_observation_ids((row,)) <= scoped_observations.keys()
                 and row.version.config_epoch == session.epochs.config_epoch
                 and row.version.state_epoch == session.epochs.state_epoch
             )
@@ -914,12 +939,16 @@ class DiagnosisContextProjector:
             if any(hint.upper() in boundary or hint.casefold() in normalized_goal_hints
                    for hint in symptom.object_hints)
         } if goal else set()
+        handoff_needs = (
+            self.scoping.result.unresolved_need_refs
+            if goal is None and self.scoping.result is not None else ()
+        )
         focus = ContextPackFocus(
             object_hints=goal_hints,
             need_ids=tuple(
                 need.need_id for need in session.case_context.needs
                 if need.status is not ContextNeedStatus.SUPERSEDED
-                and symptom_indices.intersection(need.related_symptom_indices)
+                and (need.need_id in handoff_needs or symptom_indices.intersection(need.related_symptom_indices))
                 and not any(hint.upper() in outside_boundary for hint in need.related_object_hints)
             ),
             evidence_max_items=24 if goal is None else None,
@@ -1193,7 +1222,7 @@ class DiagnosisContextProjector:
         view = context.model_dump(
             mode="json", exclude_defaults=True,
             include={
-                "question": True, "diagnosis_goal": True,
+                "diagnosis_goal": {"symptoms": True},
                 "device_platforms": True, "device_capabilities": True,
                 "task_constraints": {
                     "excluded_fault_targets", "denied_read_devices",
@@ -1206,6 +1235,8 @@ class DiagnosisContextProjector:
                 "skill_catalog": True, "knowledge_slices": True, "skill_feedback": True,
             },
         )
+        if limits := scoping_task_limits(context.question):
+            view["user_constraints"] = list(limits)
         for operation in view.get("available_capabilities", []):
             if "parameters" in operation:
                 operation["parameters"] = compact_schema(operation["parameters"], description_limit=120)

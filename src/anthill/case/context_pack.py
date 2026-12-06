@@ -36,7 +36,7 @@ from anthill.contracts.context_pack import (
     SkillCatalogEntry,
     SkillLoadFeedback,
 )
-from anthill.contracts.enums import TruthValue
+from anthill.contracts.enums import EvidenceOrigin, TruthValue
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceSpan
@@ -55,6 +55,7 @@ from anthill.network.topology_query import (
     edge_detail,
     object_within_devices,
 )
+from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 # P0-2 按需明细的条目上限：比默认 `limit` 更宽，但仍是有界投影，绝不整块塞进 Pack。
 EVIDENCE_DETAIL_LIMIT = 200
@@ -156,8 +157,11 @@ def build_context_pack(
         observations=observations, ledger=ledger, capabilities=capabilities, epochs=target,
         invalidations=getattr(ledger, "invalidations", None),
     )
+    specific_topology_hints = (
+        hints | _normalized(tuple(hint for symptom in case.task.goal.symptoms for hint in symptom.object_hints))
+    ) - _normalized(tuple(case.task.readable_devices))
     selected_groups = _select_relation_groups(
-        projection, hints, requested_relations, recent_read_refs,
+        projection, hints, requested_relations, recent_read_refs, specific_topology_hints,
     )
     visible_groups = selected_groups[:limit]
     relations = tuple(
@@ -172,6 +176,7 @@ def build_context_pack(
         projection.nodes,
         key=lambda row: (
             row.id not in requested_relations,
+            not bool(specific_topology_hints & _selection_tokens(row.object)),
             not bool(hints & _selection_tokens(row.object)),
         ),
     )
@@ -226,6 +231,29 @@ def build_context_pack(
         }
     )
     read_refs = set(read_feedback.evidence_refs) & active.keys() if read_feedback else set()
+    # A graph citation is metadata. Deliver bounded, complete fact rows separately
+    # when they support already-visible Scoping knowledge.
+    shown_sources = set(source_refs)
+    for node in nodes[:limit]:
+        shown_sources.update(
+            ref for key in node.attributes for source in node.attribute_sources.get(key, ())
+            if source.origin is RelationOrigin.OBSERVATION_DERIVED for ref in source.refs
+        )
+    scoped_facts = {
+        ref for ref in shown_sources if scoped_operations is not None
+        and (record := active.get(ref)) is not None and record.fact.get("kind") == VRP_TOPOLOGY_FACT
+        and permitted_context_material is not None and permitted_context_material(ref)
+        and _epoch_match(record.version, target) is EpochMatch.MATCH
+    }
+    def fact_rank(ref: str) -> tuple:
+        row = active[ref]
+        obj = ObjectRef.model_validate(row.fact["object"])
+        specific = bool(specific_topology_hints & _selection_tokens(obj))
+        return (not specific, obj.object_type != "INTERFACE", row.origin is not EvidenceOrigin.EXPLICIT_CONFIG,
+                -len(row.fact.get("attributes", {})), obj.identity.get("device", ""), ref)
+
+    priority_facts = {ref: index for index, ref in enumerate(sorted(scoped_facts, key=fact_rank)[:max(1, limit // 2)])}
+    source_refs.update(scoped_facts)
     # Give the new read a bounded window in the same evidence projection. Within
     # that window prefer subject matches and the capability's related fact tokens.
     relevant_read_refs = {
@@ -240,6 +268,7 @@ def build_context_pack(
     )
     evidence.sort(
         key=lambda record: (
+            priority_facts.get(record.evidence_id, limit),
             record.evidence_id not in recent_detail,
             record.evidence_id not in detail_ids,
             record.evidence_id not in relevant_read_refs,
@@ -264,6 +293,7 @@ def build_context_pack(
             limit=limit,
             shared_source_count=shared_source_counts.get(record.observation_id, 1),
             detail_requested=record.evidence_id in detail_ids,
+            include_scoping_fact=record.evidence_id in scoped_facts,
         )
         for record in evidence[: selection.evidence_max_items or limit]
     )
@@ -440,7 +470,7 @@ def _selection_tokens(endpoint: ObjectRef) -> set[str]:
 
 def _select_relation_groups(
     projection: TopologySelection, hints: set[str], requested: set[str],
-    recent: set[str],
+    recent: set[str], specific_hints: set[str],
 ) -> list[EdgeQuery]:
     direct, nearby = [], []
     neighborhood = set()
@@ -480,6 +510,9 @@ def _select_relation_groups(
         not any(row.source.edge_ref in requested for row in group.rows),
         not _has_relation_conflict(group),
         not any(composition.unmet_premises for composition in group.summary.compositions),
+        not bool(specific_hints & (
+            _selection_tokens(group.summary.source_object) | _selection_tokens(group.summary.target_object)
+        )),
         not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows),
         not any(recent.intersection(row.source.evidence_refs) for row in group.rows),
     ))
@@ -634,6 +667,7 @@ def _summarize_evidence(
     limit: int,
     shared_source_count: int = 1,
     detail_requested: bool = False,
+    include_scoping_fact: bool = False,
 ) -> EvidenceSummary:
     """由产出该事实的能力决定显示哪些字段，并按条目上限裁剪。
 
@@ -654,7 +688,10 @@ def _summarize_evidence(
     capability = _capability_for(record, capabilities)
     fact: dict[str, JsonValue] = {}
     omitted = len(record.fact)
-    if capability is not None:
+    if include_scoping_fact and record.fact.get("kind") == VRP_TOPOLOGY_FACT:
+        fact = dict(record.fact)
+        omitted = 0
+    elif capability is not None:
         effective_limit = EVIDENCE_DETAIL_LIMIT if detail_requested else limit
         summary = capability.summarize_fact(
             record.fact, limit=effective_limit, relevant=hints

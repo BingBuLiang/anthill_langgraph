@@ -55,6 +55,7 @@ from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evid
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.derivation import relations_from_observation_evidence
 from anthill.network.gateway import GatekeepingReadGateway
+from anthill.network.topology_query import material_anchor
 
 _DiagnosisReadKey = tuple[str, str | None, str | None]
 
@@ -413,8 +414,27 @@ class DiagnosisReadCoordinator:
             if result.coverage is not None
             else ()
         )
-        relations = relations_from_observation_evidence(observation, result.records).relations
-        topology = session.network_context.ingest(relations)
+        derivation = relations_from_observation_evidence(observation, result.records)
+        observations = {row.observation_id: row for row in session.committed_observations}
+        delivered = {
+            f"receipt:{event['payload']['receipt_id']}": event["payload"]["observation_id"]
+            for event in session.trace.events if event.get("kind") == "evidence_window_delivered"
+            and event["payload"].get("substantive")
+        } if derivation.attributes else {}
+
+        def locate(ref: str):
+            if record := staged.get(ref):
+                return record.version
+            origin = delivered.get(ref, ref.removeprefix("observation:"))
+            if ref.startswith("span:") and session.store is not None:
+                with session.store.transaction(write=False) as tx:
+                    span = tx.span(session.case.case_id, ref)
+                origin = span.observation_id if span else ref
+            row = observations.get(origin)
+            return material_anchor(row) if row else None
+
+        before = session.network_context
+        topology = before.ingest(derivation.relations, attributes=derivation.attributes, locate=locate)
         successor = session.case.advance(CaseStatus.RUNNING)
         physical_reads = (
             feedback.adapter_calls if feedback.physical_reads is None else feedback.physical_reads
@@ -460,7 +480,11 @@ class DiagnosisReadCoordinator:
                     **feedback.model_dump(mode="json"),
                     "role": role,
                     "delegation_id": admitted.request.task_ref,
-                    "new_topology_refs": sorted(topology.edges.keys() - session.network_context.edges.keys()),
+                    "new_topology_refs": sorted(topology.edges.keys() - before.edges.keys()),
+                    **({
+                        "topology_nodes_added": sorted(topology.nodes.keys() - before.nodes.keys()),
+                        "topology_attributes_changed": topology.changed_attributes(before),
+                    } if derivation.attributes else {}),
                     "initiator": observation.initiator,
                     "executor": observation.executor,
                     "raw_archive_status": observation.raw_archive_status,

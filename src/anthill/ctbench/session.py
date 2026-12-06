@@ -21,8 +21,8 @@ from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
 from anthill.network.containerlab import LabSnapshot
 from anthill.network.output_session import OutputSession
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
+from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT, PLATFORM, parse_vrp_topology
 
-PLATFORM = "huawei-vrp-ctbench"
 CONFIG_CAPTURE = "display current-configuration"
 SCOPED_INTERFACE = "Vlanif120"
 SCOPED_CONFIG = f"{CONFIG_CAPTURE} interface {SCOPED_INTERFACE}"
@@ -267,13 +267,20 @@ class CTBenchSession:
             CONFIG_CAPTURE, SCOPED_CONFIG, "show running-config",
         }:
             payload["command_family"] = STATIC_REPLAY_CONFIGURATION
+        if (
+            status is ObservationStatus.SUCCEEDED and archive_status == "AVAILABLE"
+            and text is not None and payload["platform"] == PLATFORM
+        ):
+            if facts := parse_vrp_topology(request.device, command, data):
+                payload[VRP_TOPOLOGY_FACT] = [fact.model_dump(mode="json") for fact in facts]
         return ObservationRecord(
             observation_id=f"obs:{uuid4()}", request_id=request.request_id, case_id=request.case_id,
             device=request.device, operation=request.operation, status=status, request=request,
             payload=payload, error_code=error, collected_at=datetime.now(UTC),
             truncated=reply.truncated, query_dispatched=True, raw_output_refs=refs,
             raw_archive_status=archive_status, raw_archive_error=archive_error,
-            normalization_status="UNSUPPORTED", normalization_error="RAW_CLI_UNPARSED",
+            normalization_status="READY" if VRP_TOPOLOGY_FACT in payload else "UNSUPPORTED",
+            normalization_error=None if VRP_TOPOLOGY_FACT in payload else "RAW_CLI_UNPARSED",
         )
 
 

@@ -65,12 +65,14 @@ _TOOLS: dict[str, tuple[str, type[ScopingAction], str]] = {
     "submit_topology_update": (
         "SUBMIT_TOPOLOGY_UPDATE",
         ScopingTopologyUpdate,
-        "Commit sourced local structure and remaining environment needs.",
+        "Save one sourced addition, Lead, or environmental question. Reuse existing structure. "
+        "Cite a delivered fact ID or source_ref; graph provenance alone is not a delivered fact.",
     ),
     "return_result": (
         "RETURN_RESULT",
         ScopingReturnResult,
-        "Finish discovery with optional summary and limits.",
+        "Hand off saved knowledge and remaining gaps. If a paired update fails, "
+        "a PARTIAL return with use_committed_only=true and no summary can still hand off.",
     ),
 }
 

@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import run_ctbench as runner
 
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource as Resource
 from anthill.ctbench import CTBenchCase
@@ -33,7 +34,6 @@ QUOTAS = {
     Resource.MODEL_RAW_BYTES: 192 * 1024,
     Resource.ARCHIVE_SCAN_BYTES: 192 * 1024,
 }
-WORKING_SET_BYTES = 8192
 CASE_SECONDS = 480
 
 
@@ -68,7 +68,7 @@ def offline_response(request):
     })
 
 
-async def run(args, public, environment, config):
+async def run(args, public, environment, config, *, working_set_bytes=None, quotas=QUOTAS):
     directory = args.run_dir
     offline = args.offline
     api_key = config["OPENAI_API_KEY"]
@@ -106,7 +106,7 @@ async def run(args, public, environment, config):
             request.method != "POST" or request.url != httpx.URL(f"{PROVIDER}/chat/completions")
             or wire.get("model") != MODEL or wire.get("max_tokens") != MAX_OUTPUT_TOKENS
             or wire.get("thinking") != {"type": "disabled"}
-            or len(request.content) > MAX_INPUT_BYTES or len(exchanges) >= QUOTAS[Resource.LLM_CALL]
+            or len(request.content) > MAX_INPUT_BYTES or len(exchanges) >= quotas[Resource.LLM_CALL]
             or (delivery and (delivery.role != ROLE or not wire.get("tools")))
             or (not delivery and (wire.get("tools")
                                   or wire.get("response_format") != {"type": "json_object"}))
@@ -139,22 +139,23 @@ async def run(args, public, environment, config):
             transport=httpx.MockTransport(offline_response) if offline else None,
         ))
 
+    scoping_limits = ScopingLimits(
+        seconds=CASE_SECONDS, max_reads=quotas[Resource.NETWORK_READ],
+        max_calls=quotas[Resource.LLM_CALL], max_accesses=quotas[Resource.EVIDENCE_ACCESS],
+        max_raw_bytes=quotas[Resource.MODEL_RAW_BYTES], working_set_bytes=working_set_bytes,
+    )
     save("public_question.json", public.public_payload())
     save("experiment.json", {"offline": offline, "model": MODEL, "provider": PROVIDER,
-                             "server": args.server, "case_quotas": QUOTAS, "case_seconds": CASE_SECONDS,
-                             "working_set_bytes": WORKING_SET_BYTES})
+                             "server": args.server, "case_quotas": quotas, "case_seconds": CASE_SECONDS,
+                             "working_set_bytes": working_set_bytes or ROLE_RAW_TURN_BYTES["scoping"]})
     # Override only the SDK transport for recording and offline replay. The production
     # Application selects the Scoping-only lifecycle and receives the explicit quotas.
     with MonkeyPatch.context() as patch:
         patch.setattr(openai, "AsyncOpenAI", client)
         result = await runner._diagnose(
             args, public, store, config, environment, "case:ctbench-q1:",
-            scoping_only=True, scoping_limits=ScopingLimits(
-                seconds=CASE_SECONDS, max_reads=QUOTAS[Resource.NETWORK_READ],
-                max_calls=QUOTAS[Resource.LLM_CALL], max_accesses=QUOTAS[Resource.EVIDENCE_ACCESS],
-                max_raw_bytes=QUOTAS[Resource.MODEL_RAW_BYTES],
-            ),
-            quotas=QUOTAS, wall_time_seconds=CASE_SECONDS,
+            scoping_only=True, scoping_limits=scoping_limits,
+            quotas=quotas, wall_time_seconds=CASE_SECONDS,
         )
     end = snapshot(result.case_id)
     save("trace.json", result.diagnosis_trace)
@@ -176,10 +177,21 @@ def main():
     parser.add_argument("--server", default="http://127.0.0.1:8030")
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--dotenv", default=ROOT / ".env", type=Path)
+    parser.add_argument("--working-set-bytes", type=int, help="Scoping raw window budget per request.")
+    parser.add_argument("--archive-scan-bytes", type=int, default=QUOTAS[Resource.ARCHIVE_SCAN_BYTES])
+    parser.add_argument("--model-raw-bytes", type=int, default=QUOTAS[Resource.MODEL_RAW_BYTES])
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--offline", action="store_true")
     mode.add_argument("--approved-q1-live", action="store_true")
     args = parser.parse_args()
+    if args.working_set_bytes is not None and args.working_set_bytes <= 0:
+        parser.error("--working-set-bytes must be positive")
+    if min(args.archive_scan_bytes, args.model_raw_bytes) <= 0:
+        parser.error("--archive-scan-bytes and --model-raw-bytes must be positive")
+    quotas = QUOTAS | {
+        Resource.ARCHIVE_SCAN_BYTES: args.archive_scan_bytes,
+        Resource.MODEL_RAW_BYTES: args.model_raw_bytes,
+    }
     args.model = MODEL
     args.input = ROOT / "CTBench_question" / "q1_full_question_information.json"
     case = CTBenchCase.load(args.input)
@@ -195,7 +207,7 @@ def main():
     config.update(OPENAI_BASE_URL=PROVIDER, ANTHILL_DEEPSEEK_THINKING="false")
     args.run_dir = args.run_dir.resolve()
     args.run_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
-    asyncio.run(run(args, case, environment, config))
+    asyncio.run(run(args, case, environment, config, working_set_bytes=args.working_set_bytes, quotas=quotas))
 
 
 if __name__ == "__main__":

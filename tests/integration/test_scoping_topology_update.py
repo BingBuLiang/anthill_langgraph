@@ -54,6 +54,7 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
     gda_windows = []
     evidence = {}
     long_source = None
+    parsed_graph = None
 
     def proposal(ref, object_type, **identity):
         return {"ref": ref, "object_type": object_type, "identity": identity,
@@ -63,7 +64,7 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
         return {"device": "EDGE", "command": command, "purpose": "Observe current device structure."}
 
     def provider(request):
-        nonlocal scoping, long_source
+        nonlocal scoping, long_source, parsed_graph
         wire = json.loads(request.content)
         messages = wire["messages"]
         if "tools" not in wire:
@@ -101,6 +102,9 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
             row["tool_call_id"]: json.loads(row["content"]) for row in messages if row["role"] == "tool"
         }
         if scoping == 2:
+            with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(write=False) as tx:
+                parsed_graph = tx.topology("case:p01")
+                assert len(parsed_graph.nodes) == 5 and len(parsed_graph.edges) == 3
             assert tool_results["call-2"]["feedback"]["code"] == "SCOPING_NETWORK_READ_LIMIT"
             assert tool_results["call-2"]["feedback"]["resource"] == "NETWORK_READ"
             short_window, long_window = payload["evidence_working_set"]
@@ -154,7 +158,7 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
         assert "family" in str(receipt["feedback"])
         assert tool_results["call-1"]["status"] == "REJECTED"
         with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(write=False) as tx:
-            assert not tx.topology("case:p01").nodes
+            assert tx.topology("case:p01") == parsed_graph
         repair = {"objects": [
             proposal("vr32", "VRRP_INSTANCE", interface="Vlanif32", vrid="11", family="ipv6"),
             {**proposal("device", "DEVICE", device="EDGE"), "basis_refs": [long_source]},
@@ -201,9 +205,11 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
         graph = tx.topology(result.case_id)
         instances = {(node.object.identity["vrid"], node.object.identity["family"])
                      for node in graph.nodes.values() if node.object.object_type == "VRRP_INSTANCE"}
-        assert instances == ({("7", "ipv4"), ("11", "ipv6")} if first_update == "mixed" else {("11", "ipv6")})
+        assert instances == {("7", "ipv4"), ("11", "ipv4"), ("11", "ipv6")}
         assert all(node.object.identity["device"] == "EDGE" for node in graph.nodes.values())
-        assert len(graph.edges) == int(first_update == "mixed")
+        assert graph.edges.keys() == parsed_graph.edges.keys()
+        assert sum(source.origin == "AGENT_PROPOSED" for edge in graph.edges.values()
+                   for source in edge.sources) == int(first_update == "mixed")
         [device] = [node for node in graph.nodes.values() if node.object.object_type == "DEVICE"]
         [source] = device.sources
         [receipt_ref] = source.refs
@@ -326,14 +332,18 @@ async def test_scoping_retry_consumes_the_last_model_call(tmp_path, monkeypatch)
         if not messages[0]["content"].startswith("# Scoping Agent"):
             return tools_reply("abstain", {"reason": "No additional evidence is available."})
         scoping += 1
-        resources = json.loads(messages[-1]["content"])["remaining_resources"]
+        payload = json.loads(messages[-1]["content"])
+        resources = payload["remaining_resources"]
         assert resources["LLM_CALL"] == 3 - scoping
         if scoping == 2:
             assert {row["function"]["name"] for row in wire["tools"]} == {
                 "submit_topology_update", "return_result",
             }
+            assert "final interaction" in payload["final_instruction"]
+            assert "Network and evidence reads are unavailable." in payload["final_instruction"]
         assert scoping <= 2
         if scoping == 1:
+            assert "final_instruction" not in payload
             return httpx.Response(503, json={"error": {"message": "temporary fixture failure"}})
         return tools_reply("submit_topology_update", {})
 

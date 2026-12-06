@@ -54,6 +54,7 @@ class ScopingReturnResult(StrictModel):
     kind: Literal["RETURN_RESULT"]
     summary: ProposalText | None = None
     sufficiency: Literal["SUFFICIENT", "PARTIAL"] = "PARTIAL"
+    use_committed_only: bool = False
     unresolved: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 

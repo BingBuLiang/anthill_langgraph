@@ -46,6 +46,7 @@ from anthill.diagnosis.scoping.native_tools import (
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.frr import READ_LLDP_NEIGHBORS
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES
+from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 
 SCOPING_ROLE = "diagnosis.scoping"
@@ -101,10 +102,15 @@ class ScopingLimits:
         (BudgetResource.ARCHIVE_SCAN_BYTES, 2 * 1024 * 1024),
         (BudgetResource.MODEL_RAW_BYTES, 4 * 1024),
     )
+    working_set_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if min(self.max_reads, self.max_calls, self.max_accesses, self.max_raw_bytes) < 0:
             raise ValueError("Scoping limits must be nonnegative")
+        if self.working_set_bytes is not None and (
+            type(self.working_set_bytes) is not int or self.working_set_bytes <= 0
+        ):
+            raise ValueError("Scoping working_set_bytes must be a positive integer")
         if not isfinite(self.seconds) or self.seconds <= 0:
             raise ValueError("Scoping needs a positive time limit")
         for reserve in (self.case_reserve, self.parent_reserve):
@@ -183,6 +189,14 @@ def validate_scoping_goal(
         raise ContractViolation("SCOPING_INVALID_EVIDENCE_REF")
     if any(access is None or not access.has_span(ref) for ref in goal.span_refs):
         raise ContractViolation("SCOPING_INVALID_SPAN_REF")
+
+
+_FINAL_INTERACTION = (
+    "This is your final interaction. Investigation has ended. Network and evidence reads are unavailable. "
+    "Prioritize return_result using committed knowledge and name the remaining gaps. Only pair it with a small, "
+    "sourced update. To hand off even if that update fails, set sufficiency to PARTIAL, use_committed_only to true, "
+    "and describe gaps in unresolved or limitations. Omit summary for this fallback."
+)
 
 
 async def investigate_structure(
@@ -283,6 +297,8 @@ async def investigate_structure(
                     "context_pack": project(context),
                     "remaining_resources": remaining_resources(),
                 }
+                if terminal:
+                    payload["final_instruction"] = _FINAL_INTERACTION
                 knowledge_refs = {
                     (item.skill_id, item.section_id, item.content_digest):
                     SkillSessionState.canonical_ref(item)
@@ -367,7 +383,11 @@ async def investigate_structure(
 
                     def encode(windows: list[dict]) -> list[dict]:
                         if windows:
-                            current["evidence_working_set"] = windows
+                            current["evidence_working_set"] = [
+                                {**window, "source_ref": f"receipt:{identity}"}
+                                if (identity := window.get("receipt_id")) else window
+                                for window in windows
+                            ]
                         else:
                             current.pop("evidence_working_set", None)
                         for message, content, _ in entries:
@@ -415,13 +435,15 @@ async def investigate_structure(
                                     coverage_changes += 1
                         for row in batch:
                             access.delivered(row, invocation)
-                    sent_evidence = {row["evidence_id"] for row in wire.get("evidence_summary", [])
+                    sent_evidence = {row["evidence_id"]: row["fact"] for row in wire.get("evidence_summary", [])
                                      if row.get("fact")}
                     retrieved.update(
                         row.evidence_id for row in context.evidence_summary
                         if row.evidence_id in sent_evidence
                         and row.active and row.epoch_match is EpochMatch.MATCH
                         and row.fact.get("kind") != "raw_cli"
+                        and (row.fact.get("kind") != VRP_TOPOLOGY_FACT
+                             or sent_evidence[row.evidence_id] == row.fact)
                     )
                     for sent in batch:
                         normalized = sent.get("normalized_evidence")
@@ -429,6 +451,8 @@ async def investigate_structure(
                             isinstance(normalized, dict) and normalized.get("fact")
                             and normalized["fact"].get("kind") != "raw_cli"
                             and sent.get("active") is True and sent.get("epoch_match") == "MATCH"
+                            and (normalized["fact"].get("kind") != VRP_TOPOLOGY_FACT or access is not None
+                                 and access.confirmed_topology_fact(normalized["evidence_id"], normalized["fact"]))
                         ):
                             retrieved.add(normalized["evidence_id"])
                     for ref in retrieved:
@@ -484,6 +508,7 @@ async def investigate_structure(
                     if left == 1:
                         terminal = True
                         tools[:] = scoping_native_tools(terminal_availability)
+                        user_message["final_instruction"] = _FINAL_INTERACTION
                     return [*wire[:-1], {**wire[-1], "content": dumps(user_message, ensure_ascii=False)}]
 
                 delivery = ModelDelivery(
@@ -575,13 +600,10 @@ async def investigate_structure(
                     check_retry()
                 except (ContractViolation, PermissionDenied, BudgetExceeded) as exc:
                     hard_stop = str(exc)
-            if hard_stop or (name == "return_result" and update_issue) or (
+            if hard_stop or (
                 ending and name not in {"submit_topology_update", "return_result"}
             ):
-                code = hard_stop or (
-                    "TOPOLOGY_CORRECTION_REQUIRED" if name == "return_result"
-                    else "SCOPING_RETURN_BATCH_ACTION_REJECTED"
-                )
+                code = hard_stop or "SCOPING_RETURN_BATCH_ACTION_REJECTED"
                 messages.append(tool_result(tool_id, {"status": "REJECTED", "code": code}))
                 audit("scoping_tool_result", {
                     "invocation": invocation, "tool_call_id": tool_id,
@@ -706,11 +728,33 @@ async def investigate_structure(
                     })
                     continue
             elif action == "RETURN_RESULT":
+                if update_issue is not None and not (
+                    turn.use_committed_only and turn.sufficiency == "PARTIAL" and turn.summary is None
+                ):
+                    feedback = _scoping_issue(
+                        "TOPOLOGY_CORRECTION_REQUIRED",
+                        reason="The update was not saved. For a partial handoff, set use_committed_only=true "
+                               "and put remaining gaps in unresolved or limitations instead of summary.",
+                    )
+                    messages.append(tool_result(tool_id, {"status": "REJECTED", **feedback}))
+                    audit("scoping_tool_result", {
+                        "invocation": invocation, "tool_call_id": tool_id, "status": "REJECTED",
+                        "code": feedback["code"],
+                    })
+                    continue
+                if update_issue is not None:
+                    turn = turn.model_copy(update={
+                        "limitations": (*turn.limitations, "SAME_BATCH_TOPOLOGY_UPDATE_REJECTED"),
+                    })
                 messages.append(tool_result(tool_id, {"status": "ACCEPTED"}))
                 audit("scoping_tool_result", {
                     "invocation": invocation, "tool_call_id": tool_id, "status": "ACCEPTED",
                 })
-                audit("scoping_turn", {"round": calls, "action": action, "status": "ACCEPTED"})
+                audit("scoping_turn", {
+                    "round": calls, "action": action, "status": "ACCEPTED",
+                    "committed_only": turn.use_committed_only,
+                    **({"rejected_update": update_issue["code"]} if update_issue is not None else {}),
+                })
                 return turn, "RETURN_RESULT", calls
             elif isinstance(turn, ScopingInspectEvidence):
                 if access is None:
@@ -846,12 +890,13 @@ def build_scoping_result(
     read_limitations: tuple[str, ...] = (),
     unresolved_need_refs: tuple[str, ...] = (),
     relevant_topology: bool = False,
+    saved_unresolved_need: bool = False,
 ) -> ScopingResult:
     references = tuple(dict.fromkeys(topology_refs))
     spans = tuple(dict.fromkeys(new_spans))
     evidence = tuple(dict.fromkeys(new_evidence))
     observations = tuple(observation_operations)
-    material = bool(relevant_topology or references or lead_refs)
+    material = bool(relevant_topology or references or lead_refs or saved_unresolved_need)
     answered = (
         returned is not None and returned.sufficiency == "SUFFICIENT"
         and relevant_topology

@@ -1827,11 +1827,14 @@ class _VerificationAssignmentSession:
             deadline=monotonic() + max(0, self.verifier_seconds()),
         ).model_copy(update={"case_revision": self.runner.session.case.revision})
 
-    def verifier_relations(self) -> TopologySelection:
+    def verifier_relations(
+        self, *, raw_material: Callable[[str], str | None] | None = None,
+    ) -> TopologySelection:
         return self.runner.projector.structural_projection(
             permitted=lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
             role_access=self.verifier_access,
             devices=self.assignment.granted_scope.devices,
+            raw_material=raw_material,
         )
 
     def unavailable_goal_material(self, ref: str) -> str:
@@ -1881,12 +1884,11 @@ class _VerificationAssignmentSession:
                 }
             )
         scoped_observations = {row.observation_id for row in self.visible_rows()}
+        topology_sources = self.verifier_access.topology_sources() if self.verifier_access is not None else None
 
         def permitted_context_material(ref: str) -> bool:
             if ref.startswith(("span:", "receipt:")):
-                return self.verifier_access is not None and (
-                    self.verifier_access.topology_raw_observation(ref) in scoped_observations
-                )
+                return topology_sources is not None and topology_sources(ref) in scoped_observations
             if ref.startswith(("obs:", "observation:")):
                 return ref.removeprefix("observation:") in scoped_observations
             return material.get(ref) is not None
@@ -1903,7 +1905,7 @@ class _VerificationAssignmentSession:
             epochs=session.epochs,
             findings=applicable_pairs,
             observations=self.visible_rows(),
-            relation_projection=self.verifier_relations(),
+            relation_projection=self.verifier_relations(raw_material=topology_sources),
             permitted_context_material=permitted_context_material,
             read_feedback=feedback,
             skill_catalog=catalog,

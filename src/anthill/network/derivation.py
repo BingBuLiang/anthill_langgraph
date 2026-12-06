@@ -110,6 +110,7 @@ from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import EvidenceOrigin, ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
+from anthill.contracts.network import READ_CLI
 from anthill.contracts.relations import (
     RelationInput,
     NetworkRelationType,
@@ -128,6 +129,8 @@ from anthill.network.capabilities import (
     VrrpStatusResponse,
 )
 from anthill.network.config_slicer import json_domain
+from anthill.network.context import ObservedAttributes
+from anthill.network.vrp_topology import vrp_evidence_fact, vrp_facts
 
 ADJACENCY_PAYLOAD_KEY = "adjacencies"
 r"""假观测载荷中邻接条目的键名；缺这个键说明载荷不是邻接格式。"""
@@ -225,6 +228,7 @@ class RelationDerivation:
 
     relations: tuple[RelationInput, ...] = ()
     gaps: tuple[DerivationGap, ...] = ()
+    attributes: tuple[ObservedAttributes, ...] = ()
 
 
 class ObservedAdjacency(StrictModel):
@@ -497,10 +501,9 @@ def relations_from_vrrp_observation(
     for entry in body.instances:
         interface = entry.interface.strip()
         relations.append(
-            RelationInput(
-                case_id=observation.case_id,
-                relation_type=NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
-                source_object=ObjectRef(
+            _vrrp_interface_binding(
+                observation.case_id,
+                ObjectRef(
                     object_type=ObjectType.VRRP_INSTANCE,
                     identity={
                         "device": device,
@@ -509,11 +512,50 @@ def relations_from_vrrp_observation(
                         "family": entry.family,
                     },
                 ),
-                target_object=_interface_endpoint(device, interface),
-                material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=refs),
+                interface,
+                TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=refs),
             )
         )
     return RelationDerivation(relations=tuple(relations))
+
+
+def _vrrp_interface_binding(
+    case_id: str, instance: ObjectRef, interface: str, material: TopologySource,
+) -> RelationInput:
+    return RelationInput(
+        case_id=case_id, relation_type=NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,
+        source_object=instance, target_object=_interface_endpoint(instance.identity["device"], interface),
+        material=material,
+    )
+
+
+def _derive_vrp_topology(
+    observation: ObservationRecord, evidence: Sequence[EvidenceRecord],
+) -> RelationDerivation | None:
+    facts = vrp_facts(observation)
+    if not facts:
+        return None
+    relations = []
+    attributes: list[ObservedAttributes] = []
+    for record in evidence:
+        fact = vrp_evidence_fact(record, observation, facts)
+        if fact is None:
+            continue
+        source = TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=(record.evidence_id,))
+        target = fact.object
+        if fact.interface is not None and fact.binding == "vrrp_interface":
+            relations.append(_vrrp_interface_binding(observation.case_id, target, fact.interface, source))
+        elif fact.interface is not None and fact.binding == "vlan_interface":
+            edge = RelationInput(
+                case_id=observation.case_id, relation_type=NetworkRelationType.VLAN_CONFIGURED_ON_INTERFACE,
+                source_object=target, target_object=_interface_endpoint(observation.device, fact.interface),
+                material=source,
+            )
+            relations.append(edge)
+            attributes.append((edge, fact.attributes, source))
+            continue
+        attributes.append((target, fact.attributes, source))
+    return RelationDerivation(relations=tuple(relations), attributes=tuple(attributes))
 
 
 _VLAN_SUBINTERFACE = re.compile(r"^([0-9A-Za-z_-]+)\.([1-9][0-9]{0,3})$")
@@ -903,6 +945,8 @@ def relations_from_observation_evidence(
         )
     if observation.operation == READ_BGP_PEER_STATUS:
         return relations_from_bgp_peer_evidence(observation, evidence)
+    if observation.operation == READ_CLI and (derived := _derive_vrp_topology(observation, evidence)) is not None:
+        return derived
     if ADJACENCY_PAYLOAD_KEY in observation.payload:
         return relations_from_observation(observation, source_refs=refs)
     if observation.operation == READ_VRRP_STATUS:

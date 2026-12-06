@@ -277,6 +277,7 @@ class _ScopingPass:
             permits_raw=self.permits_parent_raw,
             relations=self.relation_projection,
             raw_role="scoping",
+            raw_turn_bytes=self.limits.working_set_bytes,
             access_budget=(self.parent[1].access_budget(self.parent[0], ACCESS_LIMITS)
                            if self.parent is not None else None),
         )
@@ -386,7 +387,7 @@ class _ScopingPass:
         )
         relevant_needs = {
             row.need_id for row in session.case_context.needs
-            if row.related_symptom_indices or anchor_devices.intersection(
+            if row.need_id not in self.initial_needs or row.related_symptom_indices or anchor_devices.intersection(
                 hint.upper() for hint in row.related_object_hints
             )
         }
@@ -430,6 +431,7 @@ class _ScopingPass:
             local_access_available=self.child_access is not None,
             read_limitations=tuple(self.read_limitations),
             unresolved_need_refs=unresolved_needs,
+            saved_unresolved_need=any(ref not in self.initial_needs for ref in unresolved_needs),
         )
 
         if self.child_access is not None:
@@ -840,7 +842,10 @@ class _ScopingPass:
         return self.runner.projector.pack(
             self.goal,
             relation_refs=tuple(sorted(
-                self.topology_refs | (session.network_context.edges.keys() - self.initial_topology.keys())
+                self.topology_refs | {
+                    ref for ref, fingerprint in session.network_context.fingerprints().items()
+                    if self.initial_topology.get(ref) != fingerprint
+                }
             )),
             evidence_refs=tuple(
                 row.evidence_id
