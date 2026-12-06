@@ -118,3 +118,38 @@ P2 收集 2,195 项，P3 退出或迁移了 18 个 node ID，新增或替代 12 
 | `tests/verification/test_plan_admission.py::test_model_planner_proposes_policy_while_frr_profile_awaits_attestation` | AWAITING_ATTESTATION 投影已通过。计划的配置 option 缺 Task/Policy 的配置段授权，Adapter 派发为 0。留验证计划专项。 |
 
 真实 Scoping 验收状态为 **DEFERRED TO P4**。本轮软件轨迹可用于复核 Host 执行、授权、证据交付、预算和 GDA 交接。真实 Q1 认识质量、环境缺口和主动交接需在 P4 的一次独立实际实验中评估。
+
+## Finalization
+
+用户已接受 P3-B 至 P3-E 的阶段性实施和验收。D-P3-1–8 与 §12.1 A1–A8 均为 **ACCEPTED / FROZEN**，P3-A 至 P3-E 均为 **COMPLETED**。Software Acceptance 为 **PASSED**，Live Agent Acceptance 为 **DEFERRED TO P4**。
+
+正式记录为 **2,181 passed / 7 failed / 1 skipped，新增失败 0**。其中全量执行 2,178 通过，补充运行覆盖另外三项唯一用例。T03 保留历史 FRR AWAITING_ATTESTATION 正例失败，实际阻断仍为配置段缺少显式授权。收尾仅改文档和归档，生产源码、测试、运行时 Prompt、权限和 Schema 均沿用已验收提交 `adb9d2959f83c0a24c8c4397c5b9ab2028518ade`。
+
+### 七类工具的实际 SDK Schema
+
+每行以 SDK 已发送的完整 Tool 定义计算紧凑 JSON UTF-8 字节数，包含 `type`、函数名、描述及 parameters。原 CE 抓包只有 READ_CLI。为覆盖第七项，用同一离线 fixture 在两版加入已授权的 READ_BGP_ROUTE，只补抓 SDK 定义，脚本仍只执行原 CLI 读取。下表取两版均暴露七个工具的首个 native 请求。
+
+| 工具 | P2 → P3 字节 | 顶层必填 P2 → P3 | 条件约束及实际校验 |
+| --- | ---: | --- | --- |
+| `read_network` | 2,328 → 2,328 | `device, operation, purpose` → 同 | 两版按设备和操作组合复核；具体能力约束 `scope` 和 `args`，例如路由前缀或配置段。 |
+| `read_cli` | 552 → 519 | `device, command` → `device, command, purpose` | 两版按设备白名单和命令准入复核；`refresh_reason` 用于有明确目的的再采集。P3 需要真实读取意图。 |
+| `load_skill` | 494 → 494 | 无 → 无 | 两版在调用校验要求 `skill_id` 或 `query`，`section` 可选。 |
+| `submit_topology_update` | 6,091 → 6,091 | 无 → 无 | 两版新增对象须用 `object_type, identity`，已有对象可用 `node_ref`，互斥。关系必填 `source, target, relation_type`，对象端点按目录核验。Lead 需要 `statement`，删除需要 `ref, reason, basis_refs`，Need 提议需要 `kind, question`，回答需要 `need_ref, answer, topology_refs`。来源适用性和批次原子性由 Host 校验。 |
+| `return_result` | 693 → 693 | 无 → 无 | 两版均允许摘要、充分性、未解项和限制。默认 `PARTIAL`，交接 outcome 由 Host 根据实际提交与必要覆盖确定。 |
+| `inspect_evidence` | 5,144 → 5,217 | `request` → 同 | 两版实际调用均需 `request.operation`；P3 在各子 Schema 显式列为必填。inspect 需 `ref`，read 需 `observation_ids`，search 加 `query`，结构选择加 `kind, anchor_byte`，list 无其他必填。 |
+| `query_topology` | 4,476 → 4,476 | `mode` → 同 | 两版 GET_NODE、GET_RELATION_DETAIL、FIND_PATH 分别要求 `node_ref`、`relation_ref`、`path_goal`，GET_NEIGHBORS 要求 `device`。精确查询排除多余过滤条件，FIND_PATH 省略 cursor。 |
+
+七工具数组 **19,786 → 19,826 B（+40 B）**，六工具数组同样增加 **40 B**。工具 Schema 总体持平。七工具受控请求首轮 user 投影 **5,391 → 4,572 B（−819 B）**，整请求 **27,777 → 27,127 B（−650 B）**。原六工具配对首轮和第二轮 user 文本分别净减 **818 B**、**2,320 B**。实际体积收益来自解释分离和上下文投影，统计未以字节数估算 token。 [逐工具 JSON](../.anthill/p3-finalization/frozen/sdk/schema-comparison.json)
+
+### 消费者闭包
+
+| 处置 | 核查结果 |
+| --- | --- |
+| DELETE | 生产、CLI/Bootstrap、配置和实验脚本中旧 Scoping 解释协议、注入参数、自动 Capability Probe、生产 skip 及 provider 局部时限特判均无引用。 |
+| EXTRACT | `merge.py::propose_task_interpretation` 是初始化解释调用，`ModelScopingAgent` 执行 native 调查。独立入口复用 `initialize_scoping`，保存交接后退出。 |
+| REPLACE | `investigate_structure` 使用一个 `no_progress` 计数与已计量的末次机会，旧 closing 字段和重复配额镜像退出。Scoping 专用投影收敛于 `DiagnosisContextProjector.scoping_model_input`，SDK 层再做通用脱敏、裁剪和交付确认。 |
+| RETAIN | `probe_gw` 仍为网关实例，消费许可命令目录、平台和精确目标信息。GDA/HVA 各自的终止、精确证据和判断契约继续由原角色消费。SQLite v10 与历史事件可追溯。 |
+
+本规格与报告通过精确路径纳入独立 P3 收尾提交，现有忽略规则继续使用。P4 唯一基线是该收尾提交。完整 Commit Hash 记录于 P4-A 报告和本地冻结清单。独立归档包含文档、JUnit/回归日志、节点收集差异、两组 SDK 对照、三设备请求与响应、SQLite 快照、原始回包及完整性记录。 [冻结清单](../.anthill/p3-finalization/frozen/manifest.json) · [消费者扫描](../.anthill/p3-finalization/frozen/checks/consumer-scan.txt)
+
+本轮收尾及 P4-A 的 Provider 真实请求数为 **0**。
