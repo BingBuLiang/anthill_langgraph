@@ -15,6 +15,7 @@ from anthill.case.epistemic_history import (
     KnowledgeProjection,
 )
 from anthill.case.orchestration.assessment_projection import project_assessment
+from anthill.case.orchestration.cognition import cognition_view, evidence_pin, topology_ref, topology_version
 from anthill.case.orchestration.decision_admission import (
     evidence_version,
     mechanism_binding_current,
@@ -32,6 +33,7 @@ from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
+from anthill.contracts.cognition import CognitionCommit
 from anthill.contracts.context_pack import ContextEpochs, QuestionInvestigationResult
 from anthill.contracts.enums import TruthValue
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
@@ -44,6 +46,7 @@ from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import containerlab_capabilities
 from anthill.network.topology_query import select_topology
 from anthill.network.raw_outputs import RawOutputError
+from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT, vrp_evidence_fact, vrp_facts
 
 
 def _observed_material(source: ObservationRecord) -> tuple[object, ...]:
@@ -81,10 +84,25 @@ def recover_epistemic_projection(
     general_receipts: dict[str, dict[str, JsonValue]] = {}
     limitations: list[str] = []
     history_valid = True
+    started_assignments: set[str] = set()
 
     for index, event in enumerate(events, 1):
         kind, payload = event.get("kind"), event.get("payload")
         if not isinstance(payload, dict):
+            continue
+        if kind == "verification_started" and isinstance(ref := payload.get("assignment_ref"), str):
+            started_assignments.add(ref)
+        if kind == "cognition_committed":
+            try:
+                cognition = CognitionCommit.model_validate(payload)
+                if (
+                    cognition.producer.assignment_ref
+                    and cognition.producer.assignment_ref not in started_assignments
+                ):
+                    raise ContractViolation("COGNITION_ASSIGNMENT_NOT_STARTED")
+                state.record_cognition(cognition)
+            except (ValidationError, ContractViolation) as exc:
+                raise ContractViolation("COGNITION_HISTORY_INVALID") from exc
             continue
         raw_commit = event.get("epistemic_commit")
         if isinstance(raw_commit, dict) and raw_commit.get("schema_version") != EPISTEMIC_SCHEMA_VERSION:
@@ -263,13 +281,19 @@ def recover_epistemic_projection(
         row = evidence.get(ref)
         if row is None or ref not in active:
             return "EVIDENCE_NOT_CURRENT"
+        source = observations.get(row.observation_id)
+        if row.fact.get("kind") == VRP_TOPOLOGY_FACT and open_assessment:
+            if source is None or vrp_evidence_fact(row, source, vrp_facts(source)) is None:
+                return "VRP_SOURCE_MISMATCH"
         raw_evidence = (
             open_assessment and row.parser_version == RAW_CLI_PARSER_VERSION
             and row.fact.get("kind") == "raw_cli"
         )
-        if row.parser_version not in host.runtime.parser_versions and not raw_evidence:
+        if (
+            row.parser_version not in host.runtime.parser_versions and not raw_evidence
+            and not (open_assessment and row.fact.get("kind") == VRP_TOPOLOGY_FACT)
+        ):
             return "EVIDENCE_PARSER_VERSION_NOT_CURRENT"
-        source = observations.get(row.observation_id)
         return observation_issue(row.observation_id, horizon) or (
             "EVIDENCE_VERSION_NOT_CURRENT" if source is None or epochs is None
             or row.version.observed_at != source.collected_at
@@ -562,7 +586,7 @@ def recover_epistemic_projection(
     summary = state.summary()
     pins_by_hypothesis = topology_citation_pins(events)
     current_structure = {}
-    if pins_by_hypothesis and epochs is not None and epochs_known:
+    if (pins_by_hypothesis or state.has_cognition) and epochs is not None and epochs_known:
         delivered_windows = {
             f"receipt:{payload['receipt_id']}": payload
             for event in events if event.get("kind") == "evidence_window_delivered"
@@ -578,7 +602,7 @@ def recover_epistemic_projection(
             if material is None:
                 record = evidence.get(ref)
                 return record.observation_id if record and (
-                    evidence_issue(ref, freshness_seconds) is None
+                    evidence_issue(ref, freshness_seconds, open_assessment=state.has_cognition) is None
                 ) else None
             origin = material.get("observation_id")
             if not isinstance(origin, str) or observation_issue(origin, freshness_seconds):
@@ -603,6 +627,17 @@ def recover_epistemic_projection(
             permits=lambda row: observation_issue(row.observation_id, freshness_seconds) is None,
             invalidations=ledger.invalidations, raw_material=raw_material,
         ).citation_basis()
+
+    def cognition_material(ref: str, field: str) -> str:
+        if topology_ref(ref) and ref in current_structure:
+            return topology_version(current_structure[ref])
+        if ref.startswith(("span:", "receipt:")) and epochs_known and raw_material(ref):
+            return ref
+        if (row := evidence.get(ref)) is not None and evidence_issue(
+            ref, freshness_seconds, open_assessment=True,
+        ) is None:
+            return evidence_pin(row)
+        raise ContractViolation(f"COGNITION_MATERIAL_UNAVAILABLE: {field}")
     hypothesis_rows = []
     for row in summary.hypotheses:
         pins = dict(state._hypotheses[row.ref].current.interpretation_revisions)
@@ -698,6 +733,8 @@ def recover_epistemic_projection(
         },
         "history_limitations": limitations,
         "explanation_graph": graph.model_dump(mode="json"),
+        **({"cognition_graph": cognition_view(state, cognition_material, bounded=False)}
+           if state.has_cognition else {}),
         "metrics": {
             "history_seconds": authority_seconds, "material_recheck_seconds": material_seconds,
             "aggregate_seconds": aggregate_seconds, "graph_seconds": perf_counter() - graph_started,

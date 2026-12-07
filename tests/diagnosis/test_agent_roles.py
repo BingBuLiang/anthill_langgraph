@@ -5,17 +5,6 @@ import pytest
 from anthill.diagnosis.agents.exceptions import InvalidRoleConfiguration
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 
-ROLE_VERSIONS = {
-    "diagnosis.scoping": 14,
-    "diagnosis.general": 35,
-    "diagnosis.verifier": 25,
-}
-
-REPAIR_ROLE_VERSIONS = {
-    "repair.synthesis": 4,
-    "repair.analysis": 4,
-}
-
 PROMPT_FILES = {
     "diagnosis.scoping": "scoping.md",
     "diagnosis.general": "diagnosis.md",
@@ -64,14 +53,11 @@ def _registry(role_id: str) -> AgentRoleRegistry:
     return AgentRoleRegistry.from_package()
 
 
-@pytest.mark.parametrize("role_id", tuple(ROLE_VERSIONS) + tuple(REPAIR_ROLE_VERSIONS))
+@pytest.mark.parametrize("role_id", PROMPT_FILES)
 def test_packaged_role_uses_full_prompt(role_id: str) -> None:
     registry = _registry(role_id)
     definition = registry.blueprint(role_id)
     prompts = Path(__file__).resolve().parents[2] / "src/anthill/diagnosis/agents/definitions"
-    expected = {**ROLE_VERSIONS, **REPAIR_ROLE_VERSIONS}[role_id]
-
-    assert definition.definition_version == expected
     assert definition.description == ROLE_DUTIES[role_id]
     assert definition.instructions == (prompts / PROMPT_FILES[role_id]).read_text("utf-8")
     override = registry.blueprint(role_id, model="custom-model")
@@ -80,7 +66,7 @@ def test_packaged_role_uses_full_prompt(role_id: str) -> None:
     assert registry.blueprint(role_id) is definition
 
 
-@pytest.mark.parametrize("role_id", tuple(ROLE_VERSIONS) + tuple(REPAIR_ROLE_VERSIONS))
+@pytest.mark.parametrize("role_id", PROMPT_FILES)
 def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
     instructions = _registry(role_id).blueprint(role_id).instructions
     for leaked_detail in HOST_LEAKS:

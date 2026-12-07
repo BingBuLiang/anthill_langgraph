@@ -43,7 +43,14 @@ def test_semantic_schema_appears_only_in_its_update_tool():
     for tool in tools:
         function = tool["function"]
         properties = function["parameters"]["properties"]
-        assert ("hypotheses" in properties) == (function["name"] == "submit_reasoning_update")
+        assert ("hypotheses" in properties) == (
+            function["name"] in {"submit_reasoning_update", "propose_hypotheses"}
+        )
+        assert ("relations" in properties) == (function["name"] == "submit_claims")
+    propose = next(t["function"]["parameters"] for t in tools
+                   if t["function"]["name"] == "propose_hypotheses")
+    assert set(propose["$defs"]["ProposeHypothesis"]["required"]) == {"mechanism", "rationale"}
+    assert not {"status", "supports", "questions"} & propose["$defs"]["ProposeHypothesis"]["properties"].keys()
 
 
 def test_exposure_and_single_action_are_enforced():

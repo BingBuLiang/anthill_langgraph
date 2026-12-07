@@ -12,6 +12,8 @@ from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim, ObjectRef
+from anthill.contracts.cognition import EvidenceAssessment as EvidenceAssessment
+from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.evidence import Coverage, EvaluationContext
@@ -23,7 +25,6 @@ CausalScope = Literal[
     "POSSIBLE_CAUSE", "ACTUAL_FAULT_CONTRIBUTION", "PRIMARY_CAUSE", "SOLE_CAUSE",
     "REPAIR_SUFFICIENCY",
 ]
-EvidenceAssessment = Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
 VerificationScope = Literal["PREMISE_ONLY", "FULL_MECHANISM"]
 CliCaptureAccess = Literal["ARCHIVE", "ACQUIRE_AND_ARCHIVE"]
 
@@ -744,7 +745,7 @@ VerificationAction = Annotated[
     ReadNetworkAction | ReadCliAction | InspectEvidenceAction | LoadSkillAction
     | EvaluateAction | DiscoverBindingAction | RetryObligationAction | StopAction
     | RequestDiscoveryAction | SubmitVerificationUpdate | ReportVerification
-    | RequestVerificationRead,
+    | RequestVerificationRead | SubmitClaims,
     Field(discriminator="kind"),
 ]
 

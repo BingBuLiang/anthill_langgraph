@@ -265,6 +265,7 @@ async def run_diagnosis(
                 action_receipt=admission.action_receipt,
                 committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),
                 delivered_hypothesis_findings=lambda: session.delivered_question_basis,
+                current_hypothesis_evidence=lambda: session.current_general_evidence().keys(),
                 record_correction=admission.record_correction,
                 decision_input=projector.model_input,
             )

@@ -223,12 +223,17 @@ def test_compile_read_extra_arguments_rejected() -> None:
 # ======================================================================
 
 
-def test_permission_policy_allows_bgp_by_default() -> None:
-    policy = ReadPermissionPolicy(supported_operations={READ_DEVICE_CONFIG})
+def test_permission_policy_requires_explicit_bgp_authorization() -> None:
     task = _make_task(readable_devices=("CE",), allowed_sections=("bgp",))
     req = _make_request(device="CE", section="bgp")
-    # 默认允许 bgp，不抛出异常
+    with pytest.raises(PermissionDenied, match="config section not allowed by policy: bgp"):
+        ReadPermissionPolicy(supported_operations={READ_DEVICE_CONFIG}).check(task, req)
+    policy = ReadPermissionPolicy(
+        supported_operations={READ_DEVICE_CONFIG}, allowed_config_sections={"bgp"},
+    )
     policy.check(task, req)
+    with pytest.raises(PermissionDenied, match="config section not allowed by task: bgp"):
+        policy.check(_make_task(readable_devices=("CE",), allowed_sections=()), req)
 
 
 def test_permission_policy_denies_all_by_default() -> None:

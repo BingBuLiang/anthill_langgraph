@@ -81,7 +81,7 @@ async def run_case(
     extra_operations=(), bgp_summary=None, bgp_peer=None, base_url="https://fixture.invalid/v1",
     peer_view=None, peer_stderr="", first_action_batch=False, devices=("CE",), operations=None,
     bgp_route=BGP_ROUTE_OUT, excluded_fault_targets=(), question="Does CE have the route?",
-    scoping_only=False, delegated_scoping_limits=DELEGATED_SCOPING_LIMITS,
+    scoping_only=False, delegated_scoping_limits=DELEGATED_SCOPING_LIMITS, case_id="case:p01",
 ):
     if (provider is None) == (model_factory is None):
         raise ValueError("Provide either a mock provider or a model factory")
@@ -125,7 +125,7 @@ async def run_case(
         model_factory=model_factory, quotas={**FIXTURE_QUOTAS, **(quotas or {})},
     )
     result = await app.start(StartDiagnosisCommand(
-        case_id="case:p01", scenario_id="scenario:p01", question=question,
+        case_id=case_id, scenario_id="scenario:p01", question=question,
         requested_read_devices=devices, excluded_fault_targets=excluded_fault_targets,
     ))
     return result, store

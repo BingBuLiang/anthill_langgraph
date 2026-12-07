@@ -289,6 +289,6 @@ async def test_scoping_reused_skill_is_not_rejected_and_restoration_is_progress(
     assert len(scoping) == 5
     settled = [row for row in turns if "no_progress" in row]
     assert [row["progress"] for row in settled] == [False, True, False, True]
-    assert "diagnostic.ospf" not in {
+    assert "diagnostic.ospf" in {
         row["skill_id"] for row in scoping[-1]["context_pack"].get("knowledge_slices", [])
     }

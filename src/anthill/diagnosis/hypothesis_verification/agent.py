@@ -48,6 +48,7 @@ from anthill.contracts.goals import (
     VerificationReport,
     VerificationTurnProposal,
 )
+from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.scoping import ScopingResult
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
@@ -86,6 +87,7 @@ class HypothesisVerificationAgent:
         material_identity: Callable[[str, str], str] = lambda ref, origin: origin,
         commit_verification_progress: Callable[[], None] = lambda: None,
         submit_update: Callable[[SubmitVerificationUpdate], tuple[bool, dict[str, str]]] | None = None,
+        submit_claims: Callable[[SubmitClaims], tuple[bool, dict[str, str]]] | None = None,
         request_read: Callable[[RequestVerificationRead], tuple[bool, str]] | None = None,
         record_action: Callable[[str, dict[str, JsonValue]], None] | None = None,
         check_action_context: Callable[[], None] = lambda: None,
@@ -103,6 +105,7 @@ class HypothesisVerificationAgent:
         self._material_identity = material_identity
         self._commit_verification_progress = commit_verification_progress
         self._submit_update = submit_update
+        self._submit_claims = submit_claims
         self._request_read = request_read
         self._record_action = record_action
         self._check_action_context = check_action_context
@@ -718,11 +721,16 @@ class HypothesisVerificationAgent:
                             )
                             self._commit_verification_progress()
                             checkpoint()
-                    if isinstance(action, SubmitVerificationUpdate):
+                    if isinstance(action, (SubmitVerificationUpdate, SubmitClaims)):
                         try:
-                            if self._submit_update is None:
-                                raise ContractViolation("VERIFICATION_UPDATE_UNAVAILABLE")
-                            changed, local_refs = self._submit_update(action)
+                            if isinstance(action, SubmitClaims):
+                                if self._submit_claims is None:
+                                    raise ContractViolation("VERIFICATION_UPDATE_UNAVAILABLE")
+                                changed, local_refs = self._submit_claims(action)
+                            else:
+                                if self._submit_update is None:
+                                    raise ContractViolation("VERIFICATION_UPDATE_UNAVAILABLE")
+                                changed, local_refs = self._submit_update(action)
                         except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
                             code, _, detail = str(exc).partition(":")
                             outcome = "REJECTED"

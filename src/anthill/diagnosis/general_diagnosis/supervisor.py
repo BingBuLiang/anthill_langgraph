@@ -11,6 +11,7 @@ from pydantic_core import PydanticCustomError, to_json
 
 from anthill.case.orchestration.explanation_graph import decisive_finding_ids
 from anthill.contracts.base import StrictModel
+from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
 from anthill.contracts.context_pack import ContextPack, EpochMatch, HypothesisBasis
 from anthill.contracts.diagnosis import (
     AlternativeJudgment,
@@ -775,13 +776,14 @@ class DiagnosisStop:
 
 def hypothesis_basis_sets(
     context: ContextPack, delivered_findings: Collection[str] | None,
+    evidence_refs: Collection[str] | None = None,
 ) -> tuple[set[str], set[str], set[str]]:
     visible_findings = set(decisive_finding_ids(context.finding_summary))
     available_findings = {
         ref for ref in visible_findings
         if delivered_findings is None or ref in delivered_findings
     }
-    visible_evidence = {
+    visible_evidence = set(evidence_refs) if evidence_refs is not None else {
         row.evidence_id for row in context.evidence_summary
         if row.active and row.epoch_match is not EpochMatch.MISMATCH
         and (delivered_findings is None or row.evidence_id in delivered_findings)
@@ -802,10 +804,11 @@ def invalid_hypothesis_basis(
 def unavailable_hypothesis_basis(
     proposal: DiagnosisProposal, context: ContextPack,
     delivered_findings: Collection[str] | None,
+    evidence_refs: Collection[str] | None = None,
 ) -> dict[str, list[str]]:
     if not proposal.hypotheses:
         return {}
-    sets = hypothesis_basis_sets(context, delivered_findings)
+    sets = hypothesis_basis_sets(context, delivered_findings, evidence_refs)
     result = {}
     for hypothesis in proposal.hypotheses:
         refs = {ref for item in (*hypothesis.supports, *hypothesis.conflicts)
@@ -859,7 +862,8 @@ class GeneralDiagnosisAgent:
             [tuple[tuple[str, str, InspectEvidenceDiagnosisAction], ...], int, str], list[dict]
         ] | None = None,
         review_reasoning: Callable[
-            [SubmitReasoningUpdate, int, str | None, tuple[str, str], bool],
+            [SubmitReasoningUpdate | ProposeHypotheses | ReviseHypothesis | SubmitClaims,
+             int, str | None, tuple[str, str], bool],
             tuple[dict[str, str], JsonValue | None],
         ] | None = None,
         review_native_decision: Callable[
@@ -873,6 +877,7 @@ class GeneralDiagnosisAgent:
         action_receipt: Callable[[DiagnosisAction], dict[str, JsonValue]] = lambda _: {},
         committed_hypothesis_refs: Callable[[], list[str]] = list,
         delivered_hypothesis_findings: Callable[[], Collection[str] | None] = lambda: None,
+        current_hypothesis_evidence: Callable[[], Collection[str] | None] = lambda: None,
         decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
         record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
         record_tool_arguments: Callable[[dict[str, JsonValue]], None] = lambda _: None,
@@ -1000,7 +1005,9 @@ class GeneralDiagnosisAgent:
         for revision in range(self._max_turns):
             pack = context_pack()
             unavailable = (
-                unavailable_hypothesis_basis(previous, pack, delivered_hypothesis_findings())
+                unavailable_hypothesis_basis(
+                    previous, pack, delivered_hypothesis_findings(), current_hypothesis_evidence(),
+                )
                 if previous else {}
             )
             stop_code = closing_after_rejection or required_stop()
@@ -1247,7 +1254,7 @@ class GeneralDiagnosisAgent:
                     pool = []
                     for index, (call, action) in enumerate(zip(calls, actions, strict=True)):
                         call_id, name = call["id"], call["function"]["name"]
-                        if isinstance(action, SubmitReasoningUpdate):
+                        if isinstance(action, (SubmitReasoningUpdate, ProposeHypotheses, ReviseHypothesis, SubmitClaims)):
                             reasoning_call = index, call_id, action
                         elif independent_pool_query(action):
                             pool.append((call_id, name, action))
@@ -1328,7 +1335,7 @@ class GeneralDiagnosisAgent:
                 if isinstance(reasoning_issue, str):
                     reasoning_issue = {"code": reasoning_issue.partition(":")[0], "reason": reasoning_issue}
                 receipts[call_id] = {
-                    "call_id": call_id, "tool": "submit_reasoning_update",
+                    "call_id": call_id, "tool": calls[index]["function"]["name"],
                     "status": "ADMITTED" if reasoning_issue is None else "REJECTED",
                     "executed": False, "committed": reasoning_issue is None,
                     **({"local_refs": local_refs, **reasoning_receipt()}
@@ -1379,7 +1386,7 @@ class GeneralDiagnosisAgent:
                     repeat_counts.clear()
                 continue
 
-            if isinstance(turn, SubmitReasoningUpdate):
+            if isinstance(turn, (SubmitReasoningUpdate, ProposeHypotheses, ReviseHypothesis, SubmitClaims)):
                 turn = RecordReasoningAction()
             action = turn.action if isinstance(turn, DiagnosisProposal) else turn
             if reasoning_issue is not None or isinstance(action, RecordReasoningAction) and reasoning_call is not None:

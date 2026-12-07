@@ -16,10 +16,13 @@ from test_p4_a_1_vertical_slices import (
 
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
+from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import CaseStatus
+from anthill.contracts.network import READ_CLI
+from anthill.network.capabilities import READ_BGP_ROUTE
 from anthill.network.environment import LabEnvironment
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
@@ -633,6 +636,7 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
                             ),
                         },
                         "expected_decision_impact": "Localize the affecting configuration.",
+                        "cli_reads": [{"device": "CE", "command": "show running-config bgpd"}],
                     },
                     hypotheses=[
                         {
@@ -692,7 +696,11 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, pol
 
     model = Model()
     config = IMPORT_CONFIG if policy_applies else IMPORT_CONFIG.replace("deny 10", "permit 10")
-    app, store = _app(tmp_path, model, config=config)
+    app, store = _app(tmp_path, model, config=config, host_policy=HostPolicy(
+        readable_devices=frozenset({"CE", "ISP"}),
+        allowed_operations=frozenset({READ_BGP_ROUTE, READ_CLI}),
+        allowed_config_sections=frozenset({"bgp"}),
+    ))
     result = await app.start(StartDiagnosisCommand(
         case_id=CASE, scenario_id="scenario:shared-claims", question="Why is the target route impaired?",
         requested_read_devices=("CE",),

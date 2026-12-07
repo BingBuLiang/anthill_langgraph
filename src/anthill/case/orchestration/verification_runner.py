@@ -41,6 +41,10 @@ from anthill.case.orchestration.verification_host import (
 )
 from anthill.case.orchestration.verification_material import capture_is_exact
 from anthill.case.orchestration.verification_update import Grounding, stage_verification_update
+from anthill.case.orchestration.cognition import (
+    cognition_view, commit_cognition, evidence_pin, note_claim_delivery, topology_ref, topology_version,
+)
+from anthill.contracts.cognition import Producer, SubmitClaims
 from anthill.case.references import ReferenceIssue, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.addressing import RoutePrefix
@@ -147,12 +151,14 @@ def _goal_reference_issue(
     turn: DiagnosisTurn,
     context: ContextPack,
     goal_ids: set[str],
+    delivered_evidence: Mapping[str, EvidenceRecord],
 ) -> VerificationReferenceIssue | None:
     active_evidence = {
         item.evidence_id: item.subject_key
         for item in context.evidence_summary
         if item.active and item.epoch_match is EpochMatch.MATCH
     }
+    active_evidence.update({ref: row.subject_key for ref, row in delivered_evidence.items()})
     for field, requested, allowed, source in (
         ("case_id", (goal.case_id,), {context.case_id}, "context_pack.case_id"),
         (
@@ -191,13 +197,13 @@ def _goal_reference_issue(
             "evidence_refs",
             goal.evidence_refs,
             active_evidence.keys(),
-            "active, epoch-matched context_pack.evidence_summary",
+            "current assignment context or applicable Evidence delivered to GDA",
         ),
         (
             "object_refs",
             goal.object_refs,
             set(active_evidence.values()),
-            "subject_key in the active, epoch-matched context_pack.evidence_summary",
+            "subject_key of applicable Evidence in the assignment context or delivered to GDA",
         ),
         (
             "parent_goal_ref",
@@ -551,7 +557,10 @@ class VerificationRunner:
             })
             call = call.model_copy(update={"question": goal.proposition})
 
-        issue = _goal_reference_issue(goal, turn, context, session.goal_ids)
+        issue = _goal_reference_issue(
+            goal, turn, context, session.goal_ids,
+            session.current_general_evidence(strict_epochs=True),
+        )
         if issue is not None:
             return blocked("INVALID_REFERENCE", f"Invalid reference in {issue.field}", issue)
         addressed = tuple(
@@ -931,6 +940,12 @@ class _VerificationAssignmentSession:
         self.attempted_queries: set[tuple[str, str | None, str | None]] = set()
 
         self.delivered_verifier_evidence: set[str] = set()
+        self.delivered_cognition_claims: dict[str, int] = {}
+        self.delivered_cognition_structure: dict[str, str] = {}
+        self.cognition_hypothesis_versions = {
+            ref: row.mechanism_version for ref in self.goal.hypothesis_refs
+            if (row := self.runner.session.epistemic.hypothesis(ref)) is not None
+        }
         self.verifier_material_in_context: set[str] = set()
         self.consumed_material: set[str] = set()
         self.delivered_verifier_findings: dict[str, AtomicClaim] = {}
@@ -1036,6 +1051,7 @@ class _VerificationAssignmentSession:
             material_identity=self.material_identity,
             commit_verification_progress=self.checkpoint_verification_progress,
             submit_update=self.submit_update,
+            submit_claims=self.submit_claims,
             request_read=self.request_verification_read,
             record_action=session.trace.append,
             check_action_context=self.check_verifier_context,
@@ -1260,7 +1276,9 @@ class _VerificationAssignmentSession:
         session = self.runner.session
         return tuple(row for row in session.committed_observations if self.permits_observation(row))
 
-    def resolve_assessment_evidence(self, ref: str, field: str) -> None:
+    def resolve_assessment_evidence(
+        self, ref: str, field: str, *, delivered: bool = True,
+    ) -> EvidenceRecord:
         session = self.runner.session
         session.refresh_projection_evidence()
         record = session.ledger.get(ref)
@@ -1269,7 +1287,7 @@ class _VerificationAssignmentSession:
         special_input = ref == self.input_ref and self.input_source is not None
         if special_input:
             source = self.input_source
-        resolve_evidence(
+        return resolve_evidence(
             session.case.case_id, field, ref, record, source, epochs=session.epochs,
             active=(not session.ledger.invalidations(ref) and source is not None
                     and self.observation_is_fresh(source)
@@ -1277,8 +1295,8 @@ class _VerificationAssignmentSession:
                          or self.verifier_access is not None
                          and self.verifier_access.projection_is_current(record))),
             permitted=lambda row: special_input or self.permits_observation(row),
-            delivered=ref in self.delivered_verifier_evidence,
-        )
+            delivered=not delivered or ref in self.delivered_verifier_evidence,
+        )[0]
 
     def resolve_assessment_span(self, ref: str, field: str) -> None:
         if self.verifier_access is None:
@@ -1446,6 +1464,57 @@ class _VerificationAssignmentSession:
         finally:
             if self.verifier_access is not None:
                 self.verifier_access.discard_assessment_windows()
+
+    def cognition_material(self, ref: str, field: str, *, delivered: bool = False) -> str:
+        if topology_ref(ref):
+            basis = self.verifier_relations().citation_basis().get(ref)
+            if basis is None:
+                raise ReferenceIssue("STRUCTURE", "NOT_CURRENT_OR_DELIVERED", field, ref)
+            stamp = topology_version(basis)
+            if delivered and self.delivered_cognition_structure.get(ref) != stamp:
+                raise ReferenceIssue("STRUCTURE", "NOT_CURRENT_OR_DELIVERED", field, ref)
+            return stamp
+        if ref.startswith("receipt:"):
+            if self.verifier_access is None:
+                raise ReferenceIssue("EVIDENCE_RECEIPT", "OUTSIDE_SCOPE", field, ref)
+            if delivered and not self.verifier_access.confirmed_stdout_receipt(ref):
+                raise ReferenceIssue("EVIDENCE_RECEIPT", "NOT_DELIVERED", field, ref)
+            if self.verifier_access.topology_raw_observation(ref) is None:
+                raise ReferenceIssue("EVIDENCE_RECEIPT", "STALE", field, ref)
+            return ref
+        if ref.startswith("span:"):
+            if self.verifier_access is None:
+                raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
+            self.verifier_access.resolve_span(ref, field, delivered=delivered)
+            return ref
+        row = self.resolve_assessment_evidence(ref, field, delivered=delivered)
+        if row.fact.get("kind") == "raw_cli":
+            raise ReferenceIssue("EVIDENCE", "QUOTE_REQUIRED", field, ref)
+        return evidence_pin(row)
+
+    def submit_claims(self, action: SubmitClaims) -> tuple[bool, dict[str, str]]:
+        session = self.runner.session
+        invocation, call_id = self.planner.last_invocation, self.planner.active_call_id
+        if invocation is None or call_id is None:
+            raise ContractViolation("COGNITION_NATIVE_CALL_REQUIRED")
+        self.check_verifier_context()
+
+        def validate_transaction(tx: DomainTransaction) -> None:
+            if tx.get(session.case.case_id) != session.case:
+                raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
+            self.host.authorize_turn(self.assignment)
+
+        return commit_cognition(
+            session, action, producer=Producer(
+                role="diagnosis.verifier", assignment_ref=self.assignment.assignment_ref,
+            ),
+            tool_call=(invocation, call_id), revision=self.goal.diagnosis_revision,
+            resolve_material=lambda ref, field: self.cognition_material(ref, field, delivered=True),
+            current_material=self.cognition_material,
+            delivered_claims=self.delivered_cognition_claims,
+            assigned_hypotheses=self.cognition_hypothesis_versions,
+            validate_transaction=validate_transaction,
+        )
 
     def request_verification_read(self, action: RequestVerificationRead) -> tuple[bool, str]:
         self.check_verifier_context()
@@ -1734,6 +1803,19 @@ class _VerificationAssignmentSession:
 
     def note_verifier_delivery(self, payload: dict, results: tuple[dict, ...], invocation: str) -> None:
         context = payload.get("context", {})
+        note_claim_delivery(self.delivered_cognition_claims, context.get("cognition_graph"))
+        topology = context.get("topology") or {}
+        projections = [topology, *(
+            feedback for result in (payload, context, *results)
+            if isinstance(feedback := result.get("evidence_access_feedback"), dict)
+            and feedback.get("operation") == "query_topology"
+        )]
+        if any(projections):
+            current = self.verifier_relations().citation_basis()
+            for projection in projections:
+                for node in (*projection.get("nodes", ()), *projection.get("edges", ()), projection.get("node")):
+                    if isinstance(node, dict) and node.get("id") in current:
+                        self.delivered_cognition_structure[node["id"]] = topology_version(current[node["id"]])
         self.delivered_verifier_interpretations.update(
             (row["ref"], row["revision"]) for row in payload.get("candidate_interpretations", ())
         )
@@ -2028,6 +2110,11 @@ class _VerificationAssignmentSession:
                         visible_findings=tuple(finding for _, finding in applicable_pairs),
                     )
                 ),
+                "cognition_graph": cognition_view(
+                    session.epistemic, self.cognition_material,
+                    hypothesis_refs=self.goal.hypothesis_refs,
+                    assignment_ref=self.assignment.assignment_ref,
+                ) if session.epistemic.has_cognition else None,
                 "evidence_access_options": (
                     {
                         "available": True,

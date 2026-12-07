@@ -20,9 +20,10 @@ _GUIDANCE = {
     "NOT_DELIVERED": "Use INSPECT_EVIDENCE to retrieve the fact or archive window before citing it.",
     "STALE": "Obtain current evidence or reassess using current dependencies.",
     "NO_DIRECTIONAL_BASIS": (
-        "Use this assessment as neutral context or keep the question open. Cite an applicable "
-        "directional assessment or delivered evidence for supports or conflicts."
+        "Use this reference as neutral context in basis_refs. For supports or conflicts, "
+        "retrieve the actual Evidence with INSPECT_EVIDENCE or cite an applicable directional assessment."
     ),
+    "NOT_CURRENT_OR_DELIVERED": "Retrieve the current topology node or edge before citing it.",
     "RANGE_MISMATCH": "Retrieve the current archive range and use its delivered span or receipt ID.",
     "WRONG_TYPE": "Use a reference of the type required by this field.",
     "QUOTE_REQUIRED": "Replace the bare ID with source and an exact, unique excerpt of delivered stdout.",

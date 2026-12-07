@@ -634,14 +634,14 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
     parent_command = commands[3] if blocked else "show interface brief"
     parent_body = "fixture-parent-observation " + "P" * 37
     if scenario == "blocked_partial":
-        from anthill.case.orchestration.turn_admission import TurnAdmissionService
+        from anthill.case.orchestration.session import DiagnosisSession
 
-        permits = TurnAdmissionService.permits_general_source
+        permits = DiagnosisSession.permits_general_source
 
         def parent_scope(self, row):
             return permits(self, row) and row.request.args.get("command") != commands[1]
 
-        monkeypatch.setattr(TurnAdmissionService, "permits_general_source", parent_scope)
+        monkeypatch.setattr(DiagnosisSession, "permits_general_source", parent_scope)
     if scenario == "blocked_budget":
         parent_body = parent_body.ljust(256, "P")
     if long_case:

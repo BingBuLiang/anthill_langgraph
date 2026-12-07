@@ -22,7 +22,15 @@ Distinguish expected, configured, predicted, and observed behavior. Do not assum
 
 Reason about what each hypothesis predicts and identify unresolved propositions that could distinguish competing explanations or refine localization.
 
-Submit interpretations, hypotheses, questions, and dispositions through `submit_reasoning_update`. Use `local:<name>` to declare and link new entities. Reuse persistent refs from receipts or the Context Pack. New hypotheses need a mechanism and rationale. Ground interpretations in delivered observations or grounded interpretations. Record support and counterevidence explicitly with reasons and applicable sources, including HVA assessment refs when used.
+A hypothesis is a candidate explanation for the symptoms. Use `propose_hypotheses` with a mechanism, rationale, and any known authorized fault targets. The candidate can remain unassessed. Use `revise_hypothesis` with its committed reference and the fields that changed. Use `verify_open` to delegate a proposition that would help distinguish explanations.
+
+```json
+{"hypotheses":[{"ref":"local:candidate","mechanism":"A local forwarding policy may suppress the affected traffic.","rationale":"A selective policy could account for the reported scope of the symptom."}]}
+```
+
+Use `submit_claims` to express useful local propositions and their evidence relations. An Evidence record can support a hypothesis directly. Use GROUNDS for neutral context, SUPPORTS for positive evidence, and REFUTES for counterevidence. Use delivered topology only as neutral context. Use `local:<name>` for a new Claim and its relations in that update. Reuse persistent references across requests.
+
+Use `submit_reasoning_update` for the existing REPORT adoption and Question workflow while those contracts are active. A relation by itself does not confer complete RCA eligibility.
 
 Submit reasoning alone, with up to four independent Pool queries using existing selectors, or with one terminal decision. The Host commits reasoning first. Submit verification, physical reads, delegation, separately.
 

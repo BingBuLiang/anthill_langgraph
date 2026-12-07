@@ -691,7 +691,10 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
                 "supports": [{"meaning": "A peer was recorded.", "basis_ids": [refs["peer"]]}],
             }]})
         if general == 3:
-            assert "NO_DIRECTIONAL_BASIS" in json.dumps(payload["admission_feedback"])
+            issue = payload["admission_feedback"]
+            assert issue["code"] == "STRUCTURE_NO_DIRECTIONAL_BASIS"
+            assert "neutral context in basis_refs" in issue["next_step"]
+            assert "INSPECT_EVIDENCE" in issue["next_step"]
             return tools_reply("query_topology", {"mode": "GET_NODE", "node_ref": refs["peer"]})
         assert pack["evidence_access_feedback"]["node"]["id"] == refs["peer"]
         return tools_reply("abstain", {"reason": "Independent route evidence is required."})

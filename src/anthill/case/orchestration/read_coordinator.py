@@ -147,14 +147,17 @@ class DiagnosisReadCoordinator:
     ) -> AdmittedDiagnosisRead:
         session = self.session
         observations = InMemoryObservationStore()
+        evidence_refs = {
+            row.evidence_id for row in context.evidence_summary
+            if row.active and row.epoch_match is not EpochMatch.MISMATCH
+        }
+        if role == "diagnosis.general" and set(proposal.evidence_refs) - evidence_refs:
+            evidence_refs.update(session.current_general_evidence())
         try:
             admitted = admit_diagnosis_read(
                 case=session.case,
                 proposal=proposal,
-                visible_evidence_ids={
-                    row.evidence_id for row in context.evidence_summary
-                    if row.active and row.epoch_match is not EpochMatch.MISMATCH
-                },
+                visible_evidence_ids=evidence_refs,
                 hypothesis_refs=hypothesis_refs,
                 budget=None,
                 gateway=self.read_gateway(session.case, observations, role),

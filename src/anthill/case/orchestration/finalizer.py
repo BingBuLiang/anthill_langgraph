@@ -153,6 +153,9 @@ def finalize_diagnosis(
         tx.replace(session.case.advance(status), expected_revision=session.case.revision)
 
     final_pack = projector.pack()
+    cognition = projector.cognition_graph(bounded=False)
+    if cognition is not None:
+        final_pack = final_pack.model_copy(update={"cognition_graph": cognition})
     _final_epistemic = projector.current_epistemic()
     _l5_input = projector.decision_input(
         final_pack,
@@ -430,6 +433,7 @@ def finalize_diagnosis(
             # L4-P3：E–C–H 投影、解释审计容器、L5 输入准备。
             "reasoning_state": reasoning_state_projection(_reasoning),
             "explanation_graph": _explanation_graph.model_dump(mode="json"),
+            **({"cognition_graph": cognition} if cognition is not None else {}),
             "l5_input": _l5_input.model_dump(mode="json"),
         },
         commit=(

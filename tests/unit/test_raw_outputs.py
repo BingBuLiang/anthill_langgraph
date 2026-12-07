@@ -102,6 +102,7 @@ def test_committed_case_authority_and_legacy_observations(tmp_path) -> None:
     task = TaskContract(
         question="Where is the route?", goal=DiagnosisGoal.single_symptom("route missing"),
         readable_devices={"CE"}, allowed_operations={"READ_DEVICE_CONFIG"},
+        allowed_config_sections={"bgp"},
     )
     first = CaseRecord(case_id="case:first", task=task)
     second = CaseRecord(case_id="case:second", task=task)

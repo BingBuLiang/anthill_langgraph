@@ -42,6 +42,12 @@ contradictions, and unresolved conditions when they help evaluate the mechanism
 or inform subsequent diagnosis. Revise your assessment when its evidential
 basis changes.
 
+Use `submit_claims` to save a useful local proposition, your evaluation and a reason, or a
+GROUNDS, SUPPORTS, or REFUTES relation. Use the delivered material and committed Claim
+references that apply to this assignment. You may relate material to a delegated
+hypothesis. Use the existing REPORT path to communicate your independent mechanism
+evaluation to General Diagnosis.
+
 Finish when further authorized investigation is unlikely to resolve a material
 uncertainty. Submit the assessment, its evidential basis, and the reasoning that
 connects them. State limitations and any next observation that could change the

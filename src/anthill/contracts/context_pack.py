@@ -518,6 +518,7 @@ class ContextPack(StrictModel):
     `DiagnosisTurn` 与已提交验证报告确定性推导；模型不声明自己的生命周期。
     默认空——尚未提出假设或构造方未注入时为零投影。
     """
+    cognition_graph: dict[str, JsonValue] | None = None
     finding_summary: tuple[FindingSummary, ...]
     available_capabilities: tuple[CapabilitySummary, ...]
     capability_transparency: PackCapabilityTransparency = PackCapabilityTransparency()

@@ -22,6 +22,7 @@ from anthill.case.orchestration.verification_host import (
     VerificationHost,
 )
 from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.case.references import ReferenceIssue, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
@@ -51,6 +52,7 @@ from anthill.contracts.errors import (
 from anthill.contracts.evidence_access import (
     EvidenceAction,
 )
+from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     VerificationAssignment,
@@ -74,6 +76,7 @@ from anthill.network.capabilities import (
     CapabilityRegistry,
 )
 from anthill.network.context import TopologyPool
+from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 from anthill.network.topology_query import TopologySelection
 
 
@@ -199,6 +202,7 @@ class DiagnosisSession:
     delivered_question_results: set[str] = field(default_factory=set)
     pending_question_results: dict[str, QuestionInvestigationResult] = field(default_factory=dict)
     delivered_question_basis: set[str] = field(default_factory=set)
+    delivered_cognition_claims: dict[str, int] = field(default_factory=dict)
     delivered_direct_assessments: dict[str, tuple[str, str]] = field(default_factory=dict)
     delivered_claims: set[str] = field(default_factory=set)
     delivered_structure: dict[str, dict] = field(default_factory=dict)
@@ -323,6 +327,48 @@ class DiagnosisSession:
         except (PermissionDenied, UnsupportedCapability, ContractViolation):
             return False
         return True
+
+    def permits_general_source(self, observation: ObservationRecord) -> bool:
+        return self.scope.observes(observation.device) and self.permits_relation_source(observation)
+
+    def resolve_general_evidence(
+        self, ref: str, field: str, *,
+        strict_epochs: bool = False, require_delivery: bool = True,
+    ) -> EvidenceRecord:
+        record = self.ledger.get(ref)
+        source = next((
+            row for row in self.committed_observations
+            if record is not None and row.observation_id == record.observation_id
+        ), None)
+        record, _ = resolve_evidence(
+            self.case.case_id, field, ref, record, source, epochs=self.epochs,
+            active=not self.ledger.invalidations(ref), strict_epochs=strict_epochs,
+            permitted=self.permits_general_source,
+            delivered=not require_delivery or ref in self.delivered_question_basis,
+        )
+        if (
+            record.fact.get("kind") in ROUTE_PROJECTION_KINDS
+            and (self.access is None or not self.access.projection_is_current(record))
+        ):
+            raise ReferenceIssue("EVIDENCE", "STALE", field, ref)
+        if strict_epochs and not all((
+            self.epochs.config_epoch, self.epochs.state_epoch,
+            record.version.config_epoch, record.version.state_epoch,
+        )):
+            raise ReferenceIssue("EVIDENCE", "STALE", field, ref)
+        return record
+
+    def current_general_evidence(self, *, strict_epochs: bool = False) -> dict[str, EvidenceRecord]:
+        """Current Evidence actually delivered to GDA, independent of the wire projection."""
+        records = {}
+        for ref in self.delivered_question_basis:
+            try:
+                records[ref] = self.resolve_general_evidence(
+                    ref, "evidence_refs", strict_epochs=strict_epochs,
+                )
+            except ReferenceIssue:
+                continue
+        return records
 
     @staticmethod
     def _pre_policy_view_key(request: ReadRequest) -> tuple[str, str, str, str] | None:

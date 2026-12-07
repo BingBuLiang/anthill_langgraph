@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
 from anthill.contracts.evidence_access import QueryTopologyAction
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.native_tools import (
@@ -54,6 +55,9 @@ def independent_pool_query(action: DiagnosisAction) -> bool:
 
 
 _ACTIONS = {
+    "propose_hypotheses": ProposeHypotheses,
+    "revise_hypothesis": ReviseHypothesis,
+    "submit_claims": SubmitClaims,
     "submit_reasoning_update": SubmitReasoningUpdate,
     "read_network": ReadNetworkDiagnosisAction,
     "read_cli": ReadCliDiagnosisAction,
@@ -66,6 +70,7 @@ _ACTIONS = {
     "conclude": ConcludeAction,
     "abstain": AbstainAction,
 }
+_GRAPH_TOOLS = {"propose_hypotheses", "revise_hypothesis", "submit_claims"}
 
 
 def diagnosis_native_tools(payload: dict) -> list[dict]:
@@ -110,7 +115,7 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
             result.append(base_native_tool(name))
             continue
         description = model.__doc__ or f"Submit {name.replace('_', ' ')} for Host review."
-        bound = () if model is SubmitReasoningUpdate else ("kind",)
+        bound = () if model in (SubmitReasoningUpdate, ProposeHypotheses, ReviseHypothesis) else ("kind",)
         action_schema = function_tool(name, model, description, *bound)["function"]["parameters"]
         definitions = action_schema.pop("$defs", {})
         action_schema["$defs"] = referenced_definitions(action_schema, definitions)
@@ -138,13 +143,16 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
     return result
 
 
-NativeDiagnosisCall = DiagnosisAction | SubmitReasoningUpdate
+NativeDiagnosisCall = DiagnosisAction | SubmitReasoningUpdate | ProposeHypotheses | ReviseHypothesis | SubmitClaims
 
 
 def _check_reasoning_batch(
     actions: tuple[NativeDiagnosisCall, ...], *, allow_pool_queries: bool,
 ) -> None:
-    cognition = [action for action in actions if isinstance(action, SubmitReasoningUpdate)]
+    cognition = [
+        action for action in actions
+        if isinstance(action, (SubmitReasoningUpdate, ProposeHypotheses, ReviseHypothesis, SubmitClaims))
+    ]
     companions = [action for action in actions if not isinstance(action, SubmitReasoningUpdate)]
     if len(cognition) == 1:
         if len(companions) == 1 and isinstance(companions[0], (ConcludeAction, AbstainAction)):
@@ -176,7 +184,7 @@ def diagnosis_native_actions(
     first_action: bool = False, case_id: str | None = None,
     capabilities: CapabilityRegistry | None = None, allow_pool_queries: bool = False,
 ) -> tuple[NativeDiagnosisCall, ...]:
-    special = {"submit_reasoning_update", "conclude", "abstain"}
+    special = {"submit_reasoning_update", "conclude", "abstain", *_GRAPH_TOOLS}
     return validate_native_actions(
         calls, exposed_tools(tools), bind_diagnosis_action,
         first_action=first_action, role="diagnosis", audit=audit,
@@ -199,6 +207,6 @@ def bind_diagnosis_action(name: str, args: dict) -> NativeDiagnosisCall:
         return InspectEvidenceDiagnosisAction(request=base_native_request(name, args))
     if name in {"read_network", "load_skill", "inspect_evidence"}:
         return _ACTIONS[name](request=base_native_request(name, args))
-    if name == "submit_reasoning_update":
-        return validate_arguments(SubmitReasoningUpdate, args)
+    if name in {"submit_reasoning_update", "propose_hypotheses", "revise_hypothesis"}:
+        return validate_arguments(_ACTIONS[name], args)
     return validate_arguments(_ACTIONS[name], args, kind=name.upper())

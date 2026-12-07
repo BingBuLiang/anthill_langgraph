@@ -640,6 +640,9 @@ async def test_model_planner_proposes_policy_while_frr_profile_awaits_attestatio
     goal = host["assignments"]["assignment"].goal
     caps = containerlab_capabilities()
     operations = {READ_DEVICE_CONFIG}
+    case = case.model_copy(update={"task": case.task.model_copy(update={
+        "allowed_config_sections": frozenset({"bgp"}),
+    })})
     quotas = {BudgetResource.NETWORK_READ: 1, BudgetResource.VERIFY_STEP: 2}
     budget = BudgetLedger(quotas)
     assignment = issue_verification_assignment(
@@ -657,7 +660,7 @@ async def test_model_planner_proposes_policy_while_frr_profile_awaits_attestatio
         resolver=EvidenceRequirementResolver(caps), ledger=InMemoryEvidenceLedger(), store=store,
         parser_versions=frozenset({CONFIG_PARSER_VERSION}), profiles=profiles,
     )
-    permissions = ReadPermissionPolicy(operations)
+    permissions = ReadPermissionPolicy(operations, allowed_config_sections={"bgp"})
     worker_host = VerificationHost(
         case=case, active_scope=scope, diagnosis_revision=goal.diagnosis_revision,
         assignments={assignment.assignment_ref: assignment}, budget=budget,

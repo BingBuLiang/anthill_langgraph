@@ -137,9 +137,7 @@ def _host_env(
             BudgetResource.EVIDENCE_ACCESS: 5,
         }
     )
-    perms = ReadPermissionPolicy(
-        set(case.task.allowed_operations), set(case.task.denied_operations)
-    )
+    perms = ReadPermissionPolicy.for_task(case.task)
     assignment = issue_verification_assignment(
         goal=goal,
         case=case,

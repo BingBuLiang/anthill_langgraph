@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import JsonValue, TypeAdapter
 
+from anthill.contracts.cognition import BoundRef, Claim, ClaimEvaluation, CognitionCommit, Relation
 from anthill.contracts.context_pack import (
     CriticalUnknownStateSummary,
     EpistemicStateSummary,
@@ -32,6 +33,7 @@ class HypothesisSnapshot:
     rationale: str
     fault_targets: tuple[str, ...]
     revision: int
+    mechanism_version: int = 1
     investigation_priority: str | None = None
     explanation_status: str | None = None
     unresolved_preconditions: tuple[str, ...] = ()
@@ -166,10 +168,55 @@ class EpistemicState:
     def __init__(self, *, case_id: str) -> None:
         self.case_id = case_id
         self._hypotheses: dict[str, _HypothesisTrack] = {}
+        self.claims: dict[str, Claim] = {}
+        self.claim_evaluations: dict[tuple[str, str, str | None], ClaimEvaluation] = {}
+        self.relations: dict[tuple[str, str, str, str, str | None], Relation] = {}
+        self.hypothesis_evaluation_basis: dict[str, tuple[int, tuple[BoundRef, ...]]] = {}
+        self.has_cognition = False
         self._critical_unknowns: dict[str, _CriticalUnknownTrack] = {}
         self._interpretations: dict[str, CandidateInterpretationSnapshot] = {}
         self.superseded_interpretations: set[str] = set()
         self.interpretation_history: dict[tuple[str, int], CandidateInterpretationSnapshot] = {}
+
+    def hypothesis(self, ref: str) -> HypothesisSnapshot | None:
+        track = self._hypotheses.get(ref)
+        return track.current if track else None
+
+    def record_cognition(self, commit: CognitionCommit) -> None:
+        if commit.case_id != self.case_id or (
+            commit.producer.assignment_ref and (commit.hypotheses or commit.hypothesis_evaluation_basis)
+        ):
+            raise ContractViolation("COGNITION_PRODUCER_MISMATCH")
+        if any(row.producer != commit.producer for row in (*commit.evaluations, *commit.relations)):
+            raise ContractViolation("COGNITION_PRODUCER_MISMATCH")
+        for claim in commit.claims:
+            prior = self.claims.get(claim.ref)
+            if prior is None and (claim.version != 1 or claim.producer != commit.producer):
+                raise ContractViolation("INVALID_CLAIM_ORIGIN")
+            if prior is not None and (
+                claim.version != prior.version + 1 or claim.producer != prior.producer
+            ):
+                raise ContractViolation("INVALID_CLAIM_VERSION")
+        self.record_turn(
+            {"hypotheses": commit.hypotheses, "next_action": "SUBMIT_REASONING_UPDATE"},
+            revision=commit.revision,
+        )
+        for ref, basis in commit.hypothesis_evaluation_basis.items():
+            snapshot = self.hypothesis(ref)
+            if snapshot is None:
+                raise ContractViolation("UNKNOWN_HYPOTHESIS")
+            self.hypothesis_evaluation_basis[ref] = snapshot.mechanism_version, basis
+        for claim in commit.claims:
+            self.claims.pop(claim.ref, None)
+            self.claims[claim.ref] = claim
+        for row in commit.evaluations:
+            self.claim_evaluations[row.subject.ref, row.producer.role, row.producer.assignment_ref] = row
+        for row in commit.relations:
+            self.relations[
+                row.source.ref, row.target.ref, row.relation,
+                row.producer.role, row.producer.assignment_ref,
+            ] = row
+        self.has_cognition = True
 
     @property
     def interpretation_refs(self) -> frozenset[str]:
@@ -410,6 +457,9 @@ class EpistemicState:
                 track = _HypothesisTrack(ref=ref, first_revision=revision)
                 self._hypotheses[ref] = track
             if changed:
+                if previous and (previous.evidence_assessment != evidence_assessment
+                                 or previous.supports != supports or previous.conflicts != conflicts):
+                    self.hypothesis_evaluation_basis.pop(ref, None)
                 snapshot = HypothesisSnapshot(
                     ref=ref,
                     assessment=assessment,
@@ -432,6 +482,12 @@ class EpistemicState:
                     supports=supports,
                     conflicts=conflicts,
                     revision=revision,
+                    mechanism_version=(
+                        1 if previous is None else previous.mechanism_version + int(
+                            " ".join(previous.mechanism.split()) != " ".join(mechanism.split())
+                            or set(previous.fault_targets) != set(fault_targets)
+                        )
+                    ),
                 )
                 track.history.append(snapshot)
                 # L4-P2：已受理档位变更的确定性审计（不读语义，纯粹对比快照）。

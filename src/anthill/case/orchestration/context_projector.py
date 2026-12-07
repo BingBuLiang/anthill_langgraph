@@ -30,6 +30,7 @@ from anthill.case.orchestration.verification_host import (
     VerificationHost,
 )
 from anthill.case.references import ReferenceIssue, resolve_assessment
+from anthill.case.orchestration.cognition import cognition_view, evidence_pin, topology_ref, topology_version
 from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context import ContextBlockReason, ContextNeedStatus
 from anthill.contracts.context_pack import (
@@ -263,21 +264,18 @@ class DiagnosisContextProjector:
                 row.evidence_id: row for row in context.evidence_summary
                 if row.active and row.epoch_match is not EpochMatch.MISMATCH
             }
-            # GDA may use current REPORT sources outside the ordinary summary's
-            # relevance filters. Assignment graphs use the scoped evidence view.
+            # A REPORT's provenance can extend beyond the default Evidence summary.
+            # It does not deliver the underlying Evidence for direct citation.
             if assignment is None and session.access is not None:
                 grounding_refs = {ref for row in records.values() for ref in row.proposal.evidence_refs}
-                active = session.active_evidence_ids()
-                scoped_sources = {row.observation_id for row in session.committed_observations
-                                  if session.scope.observes(row.device)}
-                for ref in (grounding_refs & active) - evidence.keys():
-                    record = session.ledger.get(ref)
-                    if (
-                        record is not None and record.fact.get("kind") in ROUTE_PROJECTION_KINDS
-                        and record.observation_id in scoped_sources
-                        and session.access.projection_is_current(record)
-                    ):
-                        evidence[ref] = record
+                for ref in grounding_refs - evidence.keys():
+                    try:
+                        record = session.resolve_general_evidence(
+                            ref, "report.evidence_refs", require_delivery=False,
+                        )
+                    except ReferenceIssue:
+                        continue
+                    evidence[ref] = record
             spans = {row.span_id: row for row in context.retained_spans}
             findings = {
                 row.finding.finding_id: row.finding for row in context.finding_summary
@@ -629,6 +627,25 @@ class DiagnosisContextProjector:
                 material[ref] = tuple(sorted(basis))
         return material
 
+    def current_claim_evidence(
+        self, claim_material: Mapping[str, tuple[str, ...]], *, strict_epochs: bool = False,
+    ) -> set[str]:
+        session = self.session
+        refs = {
+            ref for claim in claim_material.keys() & session.delivered_claims
+            for ref in claim_material[claim]
+        }
+        current = set()
+        for ref in refs:
+            try:
+                session.resolve_general_evidence(
+                    ref, "report.evidence_refs", require_delivery=False, strict_epochs=strict_epochs,
+                )
+            except ReferenceIssue:
+                continue
+            current.add(ref)
+        return current
+
     def interpretation_source_is_current(self, ref: str) -> bool:
         session = self.session
         if not self.question_basis_is_current(ref, frozenset(), verify_span=True):
@@ -681,8 +698,15 @@ class DiagnosisContextProjector:
         }
         structure = self.structural_projection().citation_basis() if session.network_context.nodes else {}
         pins_by_hypothesis = topology_citation_pins(session.trace.events)
+        cognition_status = {
+            node["ref"]: node["status"]
+            for node in (self.cognition_graph(bounded=False) or {})["nodes"]
+            if node["kind"] == "hypothesis" and node["ref"] in session.epistemic.hypothesis_evaluation_basis
+        } if session.epistemic.hypothesis_evaluation_basis else {}
         hypotheses = []
         for row in summary.hypotheses:
+            if cognition_status.get(row.ref) == "UNASSESSED":
+                row = row.model_copy(update={"evidence_assessment": None})
             pins = dict(session.epistemic._hypotheses[row.ref].current.interpretation_revisions)
             hypotheses.append(project_hypothesis_basis(
                 row,
@@ -786,7 +810,7 @@ class DiagnosisContextProjector:
             source.observation_id == row.observation_id
             and source.status is ObservationStatus.SUCCEEDED
             and not source.truncated
-            and session.permits_relation_source(source)
+            and session.permits_general_source(source)
             for source in session.committed_observations
         )
 
@@ -797,8 +821,45 @@ class DiagnosisContextProjector:
                 "reasoning_graph": (
                     self.reasoning_graph(context) if self.session.completed_assessments else None
                 ),
+                "cognition_graph": self.cognition_graph(),
             }
         )
+
+    def cognition_material(self, ref: str, field: str, *, delivered: bool = False) -> str:
+        session = self.session
+        if topology_ref(ref):
+            basis = self.structural_projection().citation_basis().get(ref)
+            if basis is None or delivered and session.delivered_structure.get(ref) != basis:
+                raise ReferenceIssue("STRUCTURE", "NOT_CURRENT_OR_DELIVERED", field, ref)
+            return topology_version(basis)
+        if ref.startswith("receipt:"):
+            if session.access is None:
+                raise ReferenceIssue("EVIDENCE_RECEIPT", "OUTSIDE_SCOPE", field, ref)
+            if delivered and not session.access.confirmed_stdout_receipt(ref):
+                raise ReferenceIssue("EVIDENCE_RECEIPT", "NOT_DELIVERED", field, ref)
+            observation = session.access.topology_raw_observation(ref)
+            if observation is None or not any(
+                row.observation_id == observation and session.permits_general_source(row)
+                for row in session.committed_observations
+            ):
+                raise ReferenceIssue("EVIDENCE_RECEIPT", "STALE", field, ref)
+            return ref
+        if ref.startswith("span:"):
+            if session.access is None:
+                raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
+            _, source = session.access.resolve_span(ref, field, delivered=delivered)
+            if not session.permits_general_source(source):
+                raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
+            return ref
+        row = session.resolve_general_evidence(ref, field, require_delivery=delivered)
+        if row.fact.get("kind") == "raw_cli":
+            raise ReferenceIssue("EVIDENCE", "QUOTE_REQUIRED", field, ref)
+        return evidence_pin(row)
+
+    def cognition_graph(self, *, bounded: bool = True) -> dict | None:
+        if not self.session.epistemic.has_cognition:
+            return None
+        return cognition_view(self.session.epistemic, self.cognition_material, bounded=bounded)
 
     def replay_commands(self, devices: Collection[str], *, cli_allowed: bool) -> dict[str, JsonValue] | None:
         adapter = getattr(self.probe_gw, "_adapter", None)
@@ -1273,11 +1334,9 @@ class DiagnosisContextProjector:
             if proposal
             else set()
         )
-        active_evidence = {
-            row.evidence_id
-            for row in context.evidence_summary
-            if row.active and row.epoch_match is EpochMatch.MATCH
-        }
+        active_evidence = set(session.current_general_evidence(strict_epochs=True))
+        if claim_material:
+            active_evidence.update(self.current_claim_evidence(claim_material, strict_epochs=True))
         if handled and claim_material:
             for ref, material in claim_material.items():
                 sources = active_evidence.intersection(material)

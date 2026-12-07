@@ -1,0 +1,534 @@
+"""Bind an SDK cognition transaction against the Case's existing authorities."""
+
+from collections.abc import Callable, Collection, Mapping
+from copy import deepcopy
+from hashlib import sha256
+from json import dumps, loads
+from re import fullmatch
+
+from pydantic_core import to_json
+
+from anthill.case.orchestration.epistemic_state import EpistemicState
+from anthill.case.orchestration.reasoning_update import _allocate_ref
+from anthill.case.orchestration.session import DiagnosisSession
+from anthill.case.policies.fault_targets import ensure_hypothesis_fault_targets
+from anthill.case.references import ReferenceIssue
+from anthill.case.sqlite_store import DomainTransaction
+from anthill.contracts.case import TaskContract
+from anthill.contracts.cognition import (
+    BoundRef,
+    Claim,
+    ClaimEvaluation,
+    CognitionCommit,
+    Producer,
+    ProposeHypotheses,
+    Relation,
+    ReviseHypothesis,
+    SubmitClaims,
+)
+from anthill.contracts.errors import ContractViolation, DomainError
+from anthill.contracts.evidence import EvidenceRecord
+from anthill.diagnosis.general_diagnosis.supervisor import Hypothesis
+
+GRAPH_UPDATE_TYPES = (ProposeHypotheses, ReviseHypothesis, SubmitClaims)
+type CognitionUpdate = ProposeHypotheses | ReviseHypothesis | SubmitClaims
+type Material = Callable[[str, str], str]
+DIRECTIONAL = frozenset({"SUPPORTED", "REFUTED", "PROVISIONAL"})
+
+
+def topology_ref(ref: str) -> bool:
+    return ref.startswith(("topology:node:", "topology:edge:"))
+
+
+def topology_version(basis: object) -> str:
+    return sha256(dumps(loads(to_json(basis)), sort_keys=True).encode()).hexdigest()
+
+
+def evidence_pin(row: EvidenceRecord) -> str:
+    return topology_version(row.version.model_dump(mode="json"))
+
+
+def note_claim_delivery(versions: dict[str, int], graph: object) -> None:
+    if isinstance(graph, dict):
+        versions.update(
+            {
+                node["ref"]: node["version"]
+                for node in graph.get("nodes", ())
+                if node.get("kind") == "claim"
+            }
+        )
+
+
+def material_binding(material: Material, ref: str) -> str | None:
+    try:
+        return material(ref, "source_ref")
+    except DomainError:
+        return None
+
+
+def _versions(state: EpistemicState, ref: str, material: Material) -> int | str | None:
+    if claim := state.claims.get(ref):
+        return claim.version
+    if hyp := state.hypothesis(ref):
+        return hyp.mechanism_version
+    return material_binding(material, ref)
+
+
+def _current(state: EpistemicState, pin: BoundRef, material: Material) -> bool:
+    return _versions(state, pin.ref, material) == pin.version
+
+
+def _grounded(
+    state: EpistemicState,
+    relations: Collection[Relation],
+    material: Material,
+) -> set[str]:
+    """Least fixed point from real Evidence. An ungrounded cycle adds no roots."""
+    links = [(row.source.ref, row.target.ref) for row in relations]
+    links += [
+        (basis.ref, row.subject.ref)
+        for row in state.claim_evaluations.values()
+        if row.status is not None
+        and _current(state, row.subject, material)
+        and all(_current(state, basis, material) for basis in row.basis)
+        for basis in row.basis
+    ]
+    roots = {
+        source for source, _ in links if source not in state.claims and not topology_ref(source)
+    }
+    while advance := {target for source, target in links if source in roots} - roots:
+        roots.update(advance)
+    return roots
+
+
+def _valid_relations(state: EpistemicState, material: Material) -> tuple[Relation, ...]:
+    return tuple(
+        row
+        for row in state.relations.values()
+        if _current(state, row.source, material) and _current(state, row.target, material)
+    )
+
+
+def cognition_view(
+    state: EpistemicState,
+    material: Material,
+    *,
+    hypothesis_refs: Collection[str] | None = None,
+    assignment_ref: str | None = None,
+    bounded: bool = True,
+) -> dict:
+    hypotheses = tuple(
+        ref for ref in state.hypothesis_refs if hypothesis_refs is None or ref in hypothesis_refs
+    )
+    relations = _valid_relations(state, material)
+    grounded = _grounded(state, relations, material)
+    claims = set(state.claims)
+    if assignment_ref:
+        selected = {
+            ref
+            for ref, claim in state.claims.items()
+            if claim.producer.assignment_ref == assignment_ref
+        } | set(hypotheses)
+        while (
+            upstream := {
+                row.source.ref
+                for row in relations
+                if row.target.ref in selected and row.source.ref in claims
+            }
+            - selected
+        ):
+            selected.update(upstream)
+        claims.intersection_update(selected)
+    if bounded:
+        last = [ref for ref in reversed(state.claims) if ref in claims][:24]
+        claims = set(last)
+        hypotheses = hypotheses[-24:]
+    visible = claims | set(hypotheses)
+    evaluations = [
+        row
+        for row in state.claim_evaluations.values()
+        if row.subject.ref in claims
+        and row.status is not None
+        and _current(state, row.subject, material)
+        and all(
+            _current(state, basis, material)
+            and (basis.ref not in state.claims or basis.ref in claims)
+            for basis in row.basis
+        )
+        and (
+            row.status not in DIRECTIONAL
+            or any(
+                basis.ref in grounded
+                or (basis.ref not in state.claims and not topology_ref(basis.ref))
+                for basis in row.basis
+            )
+        )
+    ]
+    relations = tuple(
+        row
+        for row in relations
+        if row.target.ref in visible
+        and (row.source.ref not in state.claims or row.source.ref in claims)
+    )
+    if bounded:
+        relations = relations[-48:]
+    by_claim = {}
+    for row in evaluations:
+        by_claim.setdefault(row.subject.ref, []).append(row.model_dump(mode="json"))
+    evidence = {
+        pin.ref
+        for pin in (
+            *(row.source for row in relations),
+            *(basis for row in evaluations for basis in row.basis),
+        )
+        if pin.ref not in claims and not topology_ref(pin.ref)
+    }
+    nodes = [{"kind": "evidence", "ref": ref} for ref in sorted(evidence)]
+    for ref in sorted(claims):
+        claim = state.claims[ref]
+        current = by_claim.get(ref, [])
+        nodes.append(
+            {
+                "kind": "claim",
+                **claim.model_dump(mode="json"),
+                "evaluations": current,
+                **({"status": "UNASSESSED"} if not current else {}),
+            }
+        )
+    for ref in hypotheses:
+        hyp = state.hypothesis(ref)
+        assert hyp is not None
+        evaluation = hyp.evidence_assessment
+        binding = state.hypothesis_evaluation_basis.get(ref)
+        if (
+            binding
+            and binding[0] == hyp.mechanism_version
+            and (
+                any(not _current(state, basis, material) for basis in binding[1])
+                or evaluation in DIRECTIONAL
+                and not any(
+                    basis.ref in grounded
+                    or (basis.ref not in state.claims and not topology_ref(basis.ref))
+                    for basis in binding[1]
+                )
+            )
+        ):
+            evaluation = None
+        nodes.append(
+            {
+                "kind": "hypothesis",
+                "ref": ref,
+                "mechanism": hyp.mechanism,
+                "rationale": hyp.rationale,
+                "fault_targets": list(hyp.fault_targets),
+                "version": hyp.mechanism_version,
+                "status": evaluation or "UNASSESSED",
+            }
+        )
+    return {"nodes": nodes, "relations": [row.model_dump(mode="json") for row in relations]}
+
+
+def stage_cognition(
+    state: EpistemicState,
+    action: CognitionUpdate,
+    *,
+    producer: Producer,
+    tool_call: tuple[str, str],
+    revision: int,
+    task: TaskContract,
+    devices: Collection[str],
+    resolve_material: Material,
+    current_material: Material,
+    delivered_claims: Mapping[str, int],
+    assigned_hypotheses: Mapping[str, int] | None = None,
+) -> tuple[CognitionCommit, EpistemicState]:
+    if producer.assignment_ref and not isinstance(action, SubmitClaims):
+        raise ContractViolation("HYPOTHESIS_WRITE_FORBIDDEN")
+    aliases: dict[str, str] = {}
+    claims: list[Claim] = []
+    hypotheses: list[dict] = []
+    evaluations: list[ClaimEvaluation] = []
+    hypothesis_basis: dict[str, tuple[BoundRef, ...]] = {}
+    relations: list[Relation] = []
+    staged = deepcopy(state)
+    seen: set[str] = set()
+
+    def allocate(alias: str, kind: str, field: str) -> str:
+        if not fullmatch(r"local:[A-Za-z0-9_][A-Za-z0-9_.-]{0,57}", alias) or alias in aliases:
+            raise ReferenceIssue("COGNITION_REF", "WRONG_TYPE", field, alias)
+        aliases[alias] = _allocate_ref(state.case_id, tool_call, kind, alias)
+        return aliases[alias]
+
+    def claim_ref(ref: str, field: str) -> Claim:
+        actual = aliases.get(ref, ref)
+        original = state.claims.get(actual)
+        current = staged.claims.get(actual)
+        if current is None:
+            raise ReferenceIssue("CLAIM", "NOT_FOUND", field, ref)
+        if original and delivered_claims.get(actual) != original.version:
+            raise ReferenceIssue("CLAIM", "NOT_DELIVERED", field, ref)
+        return current
+
+    def claim_pin(ref: str, field: str) -> BoundRef:
+        row = claim_ref(ref, field)
+        return BoundRef(ref=row.ref, version=row.version)
+
+    def source(ref: str, field: str, *, neutral: bool = True) -> BoundRef:
+        actual = aliases.get(ref, ref)
+        if actual in staged.claims or ref.startswith(("claim:", "local:")):
+            return claim_pin(ref, field)
+        if staged.hypothesis(actual) or actual.startswith("hyp:"):
+            raise ReferenceIssue("COGNITION_SOURCE", "WRONG_TYPE", field, ref)
+        if topology_ref(actual) and not neutral:
+            raise ReferenceIssue("STRUCTURE", "NO_DIRECTIONAL_BASIS", field, ref)
+        return BoundRef(ref=actual, version=resolve_material(actual, field))
+
+    def target(ref: str, field: str) -> BoundRef:
+        actual = aliases.get(ref, ref)
+        if hyp := staged.hypothesis(actual):
+            if producer.assignment_ref:
+                bound = (assigned_hypotheses or {}).get(actual)
+                if bound is None:
+                    raise ReferenceIssue("HYPOTHESIS", "OUTSIDE_SCOPE", field, ref)
+                if bound != hyp.mechanism_version:
+                    raise ReferenceIssue("HYPOTHESIS", "STALE", field, ref)
+            return BoundRef(ref=actual, version=hyp.mechanism_version)
+        if actual in staged.claims or ref.startswith(("claim:", "local:")):
+            return claim_pin(ref, field)
+        if ref.startswith("hyp:"):
+            raise ReferenceIssue("HYPOTHESIS", "NOT_FOUND", field, ref)
+        raise ReferenceIssue("COGNITION_TARGET", "WRONG_TYPE", field, ref)
+
+    def grounds(basis: tuple[BoundRef, ...], subject: BoundRef) -> None:
+        relations.extend(
+            Relation(source=row, target=subject, relation="GROUNDS", producer=producer)
+            for row in basis
+        )
+
+    def add_hypothesis(ref: str, payload: dict) -> None:
+        if any(device not in devices for device in payload["fault_targets"]):
+            raise ContractViolation("UNKNOWN_FAULT_TARGET: use an attested device")
+        ensure_hypothesis_fault_targets(task, payload["fault_targets"], hypothesis_id=ref)
+        row = Hypothesis.model_validate(payload).model_dump(mode="json")
+        hypotheses.append(row)
+        staged.record_turn(
+            {"hypotheses": [row], "next_action": "SUBMIT_REASONING_UPDATE"},
+            revision=revision,
+        )
+
+    if isinstance(action, ProposeHypotheses):
+        for index, item in enumerate(action.hypotheses):
+            ref = allocate(item.ref or f"local:h{index + 1}", "hyp", f"hypotheses[{index}].ref")
+            add_hypothesis(
+                ref,
+                {
+                    "ref": ref,
+                    "assessment": "PROPOSED",
+                    "mechanism": item.mechanism,
+                    "rationale": item.rationale,
+                    "fault_targets": item.fault_targets,
+                },
+            )
+            grounds(
+                tuple(
+                    source(ref, f"hypotheses[{index}].basis_refs[{i}]")
+                    for i, ref in enumerate(item.basis_refs)
+                ),
+                target(ref, "ref"),
+            )
+    elif isinstance(action, ReviseHypothesis):
+        prior = state.hypothesis(action.ref)
+        if prior is None:
+            raise ReferenceIssue("HYPOTHESIS", "NOT_FOUND", "ref", action.ref)
+        payload = {
+            field: getattr(prior, field)
+            for field in Hypothesis.model_fields
+            if hasattr(prior, field)
+        }
+        payload.update(
+            action.model_dump(
+                include={"mechanism", "rationale", "fault_targets"}, exclude_unset=True
+            )
+        )
+        if " ".join(payload["mechanism"].split()) != " ".join(prior.mechanism.split()) or set(
+            payload["fault_targets"]
+        ) != set(prior.fault_targets):
+            for field in (
+                "supports",
+                "conflicts",
+                "evidence_refs",
+                "span_refs",
+                "basis_refs",
+                "interpretation_refs",
+                "interpretation_revisions",
+                "knowledge_refs",
+            ):
+                payload[field] = ()
+            payload.update(evidence_assessment=None, explanation_status="INCOMPLETE")
+        if "status" in action.model_fields_set:
+            payload["evidence_assessment"] = action.status
+        add_hypothesis(action.ref, payload)
+        basis = tuple(source(ref, f"basis_refs[{i}]") for i, ref in enumerate(action.basis_refs))
+        if "status" in action.model_fields_set:
+            hypothesis_basis[action.ref] = basis
+        grounds(basis, target(action.ref, "ref"))
+    else:
+        for i, item in enumerate(action.claims):
+            field = f"claims[{i}].ref"
+            if item.ref in seen:
+                raise ReferenceIssue("CLAIM", "WRONG_TYPE", field, item.ref)
+            seen.add(item.ref)
+            if item.ref.startswith("local:"):
+                ref = allocate(item.ref, "claim", field)
+                if item.statement is None:
+                    raise ContractViolation(f"CLAIM_STATEMENT_REQUIRED: claims[{i}].statement")
+                row = Claim(ref=ref, statement=item.statement, version=1, producer=producer)
+            else:
+                previous = claim_ref(item.ref, field)
+                if item.statement is None or " ".join(item.statement.split()) == " ".join(
+                    previous.statement.split()
+                ):
+                    continue
+                row = previous.model_copy(
+                    update={
+                        "statement": item.statement,
+                        "version": previous.version + 1,
+                    }
+                )
+            claims.append(row)
+            staged.claims[row.ref] = row
+        for i, item in enumerate(action.claims):
+            subject = claim_pin(item.ref, f"claims[{i}].ref")
+            basis = tuple(
+                source(ref, f"claims[{i}].basis_refs[{j}]") for j, ref in enumerate(item.basis_refs)
+            )
+            if "status" in item.model_fields_set:
+                if item.status is not None and not item.rationale:
+                    raise ContractViolation(f"CLAIM_RATIONALE_REQUIRED: claims[{i}].rationale")
+                evaluations.append(
+                    ClaimEvaluation(
+                        subject=subject,
+                        producer=producer,
+                        status=item.status,
+                        rationale=item.rationale,
+                        basis=basis,
+                    )
+                )
+            else:
+                grounds(basis, subject)
+        for i, row in enumerate(action.relations):
+            if row.relation != "GROUNDS" and row.reason is None:
+                raise ContractViolation(f"RELATION_REASON_REQUIRED: relations[{i}].reason")
+            relations.append(
+                Relation(
+                    source=source(
+                        row.source_ref,
+                        f"relations[{i}].source_ref",
+                        neutral=row.relation == "GROUNDS",
+                    ),
+                    target=target(row.target_ref, f"relations[{i}].target_ref"),
+                    relation=row.relation,
+                    reason=row.reason,
+                    producer=producer,
+                )
+            )
+    commit = CognitionCommit(
+        case_id=state.case_id,
+        producer=producer,
+        invocation=tool_call[0],
+        tool_call_id=tool_call[1],
+        request_digest=_request_digest(action),
+        local_refs=aliases,
+        revision=revision,
+        hypotheses=tuple(hypotheses),
+        hypothesis_evaluation_basis=hypothesis_basis,
+        claims=tuple(claims),
+        evaluations=tuple(evaluations),
+        relations=tuple(relations),
+    )
+    committed = deepcopy(state)
+    committed.record_cognition(commit)
+    ground = _grounded(committed, _valid_relations(committed, current_material), current_material)
+    directional_basis = [row.basis for row in evaluations if row.status in DIRECTIONAL]
+    if isinstance(action, ReviseHypothesis) and action.status in DIRECTIONAL:
+        directional_basis.append(hypothesis_basis[action.ref])
+    for basis in directional_basis:
+        if not any(
+            pin.ref in ground or (pin.ref not in committed.claims and not topology_ref(pin.ref))
+            for pin in basis
+        ):
+            raise ContractViolation(
+                "COGNITION_EVIDENCE_REQUIRED: select a basis grounded in real Evidence"
+            )
+    return commit, committed
+
+
+def _request_digest(action: CognitionUpdate) -> str:
+    return sha256(action.model_dump_json(exclude_unset=True).encode()).hexdigest()
+
+
+def commit_cognition(
+    session: DiagnosisSession,
+    action: CognitionUpdate,
+    *,
+    producer: Producer,
+    tool_call: tuple[str, str],
+    revision: int,
+    resolve_material: Material,
+    current_material: Material,
+    delivered_claims: Mapping[str, int],
+    validate_transaction: Callable[[DomainTransaction], None],
+    assigned_hypotheses: Mapping[str, int] | None = None,
+) -> tuple[bool, dict[str, str]]:
+    for event in reversed(session.trace.events):
+        if event["kind"] != "cognition_committed":
+            continue
+        payload = event["payload"]
+        if (payload["invocation"], payload["tool_call_id"]) == tool_call:
+            if payload["request_digest"] != _request_digest(action) or payload[
+                "producer"
+            ] != producer.model_dump(mode="json"):
+                raise ContractViolation("COGNITION_TOOL_CALL_CONFLICT")
+            return False, dict(payload["local_refs"])
+    commit, staged = stage_cognition(
+        session.epistemic,
+        action,
+        producer=producer,
+        tool_call=tool_call,
+        revision=revision,
+        task=session.case.task,
+        devices=session.inventory.devices,
+        resolve_material=resolve_material,
+        current_material=current_material,
+        delivered_claims=delivered_claims,
+        assigned_hypotheses=assigned_hypotheses,
+    )
+    if (
+        all(
+            staged.hypothesis(row["ref"]) == session.epistemic.hypothesis(row["ref"])
+            for row in commit.hypotheses
+        )
+        and staged.claims == session.epistemic.claims
+        and staged.claim_evaluations == session.epistemic.claim_evaluations
+        and staged.relations == session.epistemic.relations
+        and staged.hypothesis_evaluation_basis == session.epistemic.hypothesis_evaluation_basis
+    ):
+        return False, commit.local_refs
+
+    def persist(tx: DomainTransaction) -> None:
+        validate_transaction(tx)
+        material = {
+            pin.ref
+            for pin in (
+                *(row.source for row in commit.relations),
+                *(pin for row in commit.evaluations for pin in row.basis),
+                *(pin for basis in commit.hypothesis_evaluation_basis.values() for pin in basis),
+            )
+            if pin.ref.startswith("ev:")
+        }
+        session.require_current_read_context(tx, tuple(sorted(material)))
+
+    session.trace.append("cognition_committed", commit.model_dump(mode="json"), commit=persist)
+    session.epistemic = staged
+    session.known_hypotheses.update(row["ref"] for row in commit.hypotheses)
+    return True, commit.local_refs

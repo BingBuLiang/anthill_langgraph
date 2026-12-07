@@ -6,6 +6,7 @@ from pydantic import Field
 
 from anthill.case.orchestration.verification_admission import policy_binding_discovery
 from anthill.contracts.base import StrictModel
+from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.goals import (
     ClaimProposal,
     DiscoverBindingAction,
@@ -37,6 +38,7 @@ class FormalChecks(StrictModel):
 
 
 _ACTIONS = {
+    "submit_claims": (SubmitClaims, "Save shared local claims and evidence relations in one update."),
     "read_network": (ReadNetworkAction, "Batch up to four independent reads."),
     "read_cli": (ReadCliAction, "Read an authorized command from executable_read_targets. "
                                "Batch up to four independent reads."),
