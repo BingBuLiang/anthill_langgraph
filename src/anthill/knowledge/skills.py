@@ -569,6 +569,10 @@ class SkillSessionState:
             self._last_feedback = fb
             return fb
 
+        # The catalog returns SKILL as the main section's ID. Accept that ID
+        # on lookup while preserving explicitly declared reference sections.
+        if section == "SKILL" and section not in doc.reference_bodies:
+            section = None
         section_id = section if section is not None else "SKILL"
         if section is not None:
             if not _SAFE_SECTION_ID.fullmatch(section) or section not in doc.reference_bodies:

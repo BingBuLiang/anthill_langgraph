@@ -71,11 +71,20 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
         if general == 1:
             return tools_reply("load_skill", {"query": "OSPF"})
         if general == 2:
+            return tools_reply("load_skill", {"skill_id": "diagnostic.ospf"})
+        if general == 3:
+            [entry] = [row for row in payload["context_pack"]["skill_catalog"]
+                       if row["skill_id"] == "diagnostic.ospf"]
+            [section] = entry["loaded_sections"]
+            assert payload["context_pack"]["skill_feedback"]["status"] == "LOADED"
+            return tools_reply("load_skill", {"skill_id": entry["skill_id"], "section": section})
+        if general == 4:
+            assert payload["context_pack"]["skill_feedback"]["status"] == "REUSED"
             return tools_reply("read_cli", {"request": {
                 "device": "CE", "command": "show ip ospf neighbor json",
                 "purpose": "Observe the neighbor state suggested by investigation guidance.",
             }})
-        if general == 3:
+        if general == 5:
             return tools_reply("submit_claims", {"claims": [{
                 "ref": "local:neighbor", "statement": "The local neighbor is in ExStart.",
                 "status": "SUPPORTED", "rationale": "Try treating reference material as field evidence.",
@@ -98,6 +107,12 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
     assert events(result, "skill_discovered")
     assert not events(result, "cognition_committed")
     with store.transaction(write=False) as tx:
+        loads = [row["payload"] for row in tx.diagnosis_events(result.case_id)
+                 if row["kind"] == "skill_loaded"]
+        assert [(row["section_id"], row["status"]) for row in loads] == [
+            ("SKILL", "LOADED"), ("SKILL", "REUSED"),
+        ]
+        assert loads[0]["skill_load_calls"] == loads[1]["skill_load_calls"] == 1
         [observation] = tx.observations(result.case_id)
         assert observation.operation == "READ_CLI"
         [evidence] = tx.evidence(result.case_id)
