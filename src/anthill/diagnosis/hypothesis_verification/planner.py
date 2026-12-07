@@ -227,6 +227,9 @@ class ModelVerificationPlanner:
                 payload["available_tools"] = sorted(exposed)
                 if "read_network" not in exposed and "read_cli" not in exposed:
                     payload.pop("executable_read_targets", None)
+                if "read_network" not in exposed:
+                    for capability in payload["context"].get("available_capabilities", ()):
+                        capability.pop("parameters", None)
                 if progress.closing_reason:
                     payload.pop("binding_discovery", None)
                     payload.pop("allowed_operations", None)

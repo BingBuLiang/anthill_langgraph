@@ -976,7 +976,7 @@ class EvidenceAccess:
             source = feedback.pop("_projection_source", "ACCESS")
             if not terminal and feedback.get("requested_range"):
                 bounds = tuple(feedback["requested_range"])
-                for identity in active:
+                for identity in self._visible_receipts:
                     prior = self.receipts[identity]
                     if (prior.observation_id, prior.stream) != (
                         feedback.get("observation_id"), feedback.get("stream"),
@@ -1182,6 +1182,12 @@ class EvidenceAccess:
     def _historical_ranges(self, receipt: Receipt) -> list[tuple[int, int, str]]:
         return [(other.start, other.end, identity) for identity, other in self.receipts.items()
                 if other.source == receipt.source]
+
+    def fold_committed_windows(self, refs: Collection[str]) -> None:
+        """Stop carrying cited excerpts after a commit. Keep their delivery and locators."""
+        for ref in refs:
+            if ref.startswith("receipt:"):
+                self._working_set.pop(ref.removeprefix("receipt:"), None)
 
     def release_working_set(self) -> None:
         self._working_set.clear()
@@ -1594,9 +1600,12 @@ class EvidenceAccess:
         if self.cognition_graph is None:
             raise ContractViolation("COGNITION_GRAPH_UNAVAILABLE")
         graph = self.cognition_graph(action.refs)
-        if graph is None or not graph["nodes"]:
+        if graph is None or not (graph["nodes"] or graph.get("verification_reports")):
             raise ContractViolation("COGNITION_REFERENCE_NOT_AVAILABLE")
-        return {"cognition_graph": graph}
+        result = {"cognition_graph": {key: graph[key] for key in ("nodes", "relations")}}
+        if reports := graph.get("verification_reports"):
+            result["verification_reports"] = reports
+        return result
 
     def _prepare_raw_delivery(
         self, action: EvidenceAction, feedback: dict[str, JsonValue], invocation: str,

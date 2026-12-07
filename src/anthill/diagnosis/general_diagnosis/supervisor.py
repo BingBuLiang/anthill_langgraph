@@ -66,6 +66,9 @@ def _expose_native_actions(
 
     tools[:] = diagnosis_native_tools(current)
     current["available_tools"] = [tool["function"]["name"] for tool in tools]
+    if "read_network" not in current["available_tools"]:
+        for capability in current["context_pack"].get("available_capabilities", ()):
+            capability.pop("parameters", None)
     terminal = current["final_turn"]
     current["execution_phase"] = "TERMINAL_ONLY" if terminal else "INVESTIGATION"
     if terminal:
@@ -479,8 +482,7 @@ class GeneralDiagnosisAgent:
         feedback: str | None = None
         admission_feedback: JsonValue | None = None
         correction: dict[str, JsonValue] | None = None
-        correction_history: list[dict[str, JsonValue]] = []
-        repeat_counts: Counter[frozenset[str]] = Counter()
+        repeat_counts: Counter[tuple[str | None, frozenset[str]]] = Counter()
         consecutive_rejections = 0
         closing_after_rejection: str | None = None
         remaining_calls = getattr(self._model, "remaining_calls", lambda: None)
@@ -505,8 +507,9 @@ class GeneralDiagnosisAgent:
                 ]], sort_keys=True)
                 for item in details
             )
-            prior_repeats = repeat_counts[signature]
-            repeat_counts[signature] += 1
+            failure = (action_kind, signature)
+            prior_repeats = repeat_counts[failure]
+            repeat_counts[failure] += 1
             # Recoverable HOST_ADMISSION action rejections (except ABSTAIN, which has no
             # pivot target) allow a 2nd attempt / explicit action-switch warning before aborting.
             max_repeats = (
@@ -518,7 +521,11 @@ class GeneralDiagnosisAgent:
             )
             repeated = prior_repeats >= max_repeats
             remaining = remaining_calls()
-            exhausted = repeated or consecutive_rejections >= MAX_CONSECUTIVE_REJECTIONS
+            reference_retry = action_kind == CognitionRecorded.kind and any(
+                item.get("invalid_refs") and item.get("stage") == "HOST_ADMISSION" for item in details
+            )
+            exhausted = (repeated and not reference_retry
+                         or consecutive_rejections >= MAX_CONSECUTIVE_REJECTIONS)
             recovery_call = replanning or settle_delivery
             closing = (
                 native and (exhausted or recovery_call) and stop_code is None
@@ -526,7 +533,7 @@ class GeneralDiagnosisAgent:
                 and remaining > 0 and revision + 1 < self._max_turns
             )
             retryable = (
-                not recovery_call and not repeated
+                not recovery_call and (not repeated or reference_retry)
                 and consecutive_rejections < MAX_CONSECUTIVE_REJECTIONS
                 and stop_code is None and remaining != 0
                 and all(item.get("retryable", True) is not False for item in details)
@@ -536,6 +543,7 @@ class GeneralDiagnosisAgent:
                 "diagnosis_revision": revision,
                 "consecutive_rejections": consecutive_rejections,
                 "repeated": repeated,
+                **({"same_reference_attempts": prior_repeats + 1} if reference_retry else {}),
                 "retryable": retryable,
                 "remaining_corrections": max(
                     0, MAX_CONSECUTIVE_REJECTIONS - consecutive_rejections,
@@ -565,8 +573,6 @@ class GeneralDiagnosisAgent:
                             "Choose another available action or ABSTAIN if needed."
                         ),
                     }
-            correction_history.append(correction)
-            del correction_history[:-2]
             record_correction(correction)
             if retryable:
                 return None
@@ -642,7 +648,6 @@ class GeneralDiagnosisAgent:
                         "feedback": feedback,
                         "admission_feedback": admission_feedback,
                         "admission_correction": correction,
-                        "admission_correction_history": list(correction_history),
                         "committed_hypothesis_refs": committed_hypothesis_refs(),
                     }
                 project = getattr(self._model, "project_payload", lambda value: value)
@@ -945,9 +950,11 @@ class GeneralDiagnosisAgent:
                     record_correction({
                         "diagnosis_revision": revision, "consecutive_rejections": 0, "accepted": True,
                     })
-                    correction_history.clear()
                     consecutive_rejections = 0
-                    repeat_counts.clear()
+                if reasoning_call is not None and reasoning_receipt().get("changed"):
+                    for failure in tuple(repeat_counts):
+                        if failure[0] == "COGNITION_COMMITTED":
+                            del repeat_counts[failure]
                 continue
 
             if isinstance(turn, (ProposeHypotheses, ReviseHypothesis, SubmitClaims)):
@@ -1052,9 +1059,11 @@ class GeneralDiagnosisAgent:
                     "accepted": True,
                 })
                 correction = None
-                correction_history.clear()
                 consecutive_rejections = 0
-                repeat_counts.clear()
+            if not isinstance(action, CognitionRecorded) or reasoning_receipt().get("changed"):
+                for failure in tuple(repeat_counts):
+                    if failure[0] == action.kind:
+                        del repeat_counts[failure]
             if isinstance(action, ConcludeAction):
                 return DiagnosisStop("CONCLUDE", "Host accepted the diagnosis.",
                                      DiagnosisDecision.CONCLUDE)

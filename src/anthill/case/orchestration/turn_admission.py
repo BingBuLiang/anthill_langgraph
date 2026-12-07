@@ -194,7 +194,7 @@ class TurnAdmissionService:
                 current_material=self.projector.cognition_material,
                 resolve_report=self.projector.hypothesis_report,
                 delivered_claims=session.delivered_cognition_claims,
-                validate_transaction=self._require_response_snapshot,
+                validate_transaction=self._require_response_snapshot, evidence_access=session.access,
             )
         except (ContractViolation, PermissionDenied, ValidationError) as exc:
             return {}, self._reasoning_rejection(

@@ -101,12 +101,12 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
     result = []
     if not payload.get("final_turn"):
         if pool.get("available") and not pool_exhausted:
-            result.append(base_native_tool("query_topology"))
+            result.append(base_native_tool("query_topology", diagnosis=True))
     for name, model in _ACTIONS.items():
         if name not in names:
             continue
         if name in {"read_network", "load_skill", "inspect_evidence"}:
-            result.append(base_native_tool(name))
+            result.append(base_native_tool(name, diagnosis=True))
             continue
         description = model.__doc__ or f"Submit {name.replace('_', ' ')} for Host review."
         bound = () if model in (ProposeHypotheses, ReviseHypothesis) else ("kind",)

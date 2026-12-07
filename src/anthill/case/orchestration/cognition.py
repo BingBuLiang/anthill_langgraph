@@ -1,5 +1,9 @@
 """Bind an SDK cognition transaction against the Case's existing authorities."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from collections.abc import Callable, Collection, Mapping
 from copy import deepcopy
 from hashlib import sha256
@@ -36,6 +40,16 @@ type Material = Callable[[str, str], str]
 type HypothesisReport = Callable[[str, BoundRef, bool], str]
 
 DIRECTIONAL = frozenset({"SUPPORTED", "REFUTED", "PROVISIONAL"})
+
+
+if TYPE_CHECKING:
+    from anthill.case.evidence_access import EvidenceAccess
+
+
+def _project_relations(relations: tuple[Relation, ...]) -> tuple[Relation, ...]:
+    recent = sorted(reversed(range(len(relations))),
+                    key=lambda index: relations[index].relation != "REFUTES")[:48]
+    return tuple(relations[index] for index in sorted(recent))
 
 
 def _allocate_ref(case_id: str, tool_call: tuple[str, str], kind: str, alias: str) -> str:
@@ -148,10 +162,28 @@ def cognition_view(
         ):
             selected.update(upstream)
         claims.intersection_update(selected)
+    allowed_claims = frozenset(claims)
     if bounded:
-        last = [ref for ref in reversed(state.claims) if ref in claims][:24]
-        claims = set(last)
-        hypotheses = hypotheses[-24:]
+        # Keep authoritative counterevidence and divergent current evaluations ahead
+        # of recent, unrelated claims when the existing projection fills up.
+        assessed: dict[str, set[str]] = {}
+        for row in state.claim_evaluations.values():
+            if (
+                row.subject.ref in claims and row.status is not None
+                and _current(state, row.subject, material)
+                and all(_current(state, pin, material) for pin in row.basis)
+            ):
+                assessed.setdefault(row.subject.ref, set()).add(row.status)
+        disagreements = {ref for ref, statuses in assessed.items() if len(statuses) > 1}
+        counter = tuple(row for row in relations if row.relation == "REFUTES")
+        connected = {pin.ref for row in counter for pin in (row.source, row.target)}
+        important = disagreements | connected
+        recent_claims = [ref for ref in reversed(state.claims) if ref in claims]
+        selected_claims = sorted(recent_claims, key=lambda ref: ref not in important)[:24]
+        claims = set(selected_claims)
+        recent_hypotheses = tuple(reversed(hypotheses))
+        selected_hypotheses = set(sorted(recent_hypotheses, key=lambda ref: ref not in connected)[:24])
+        hypotheses = tuple(ref for ref in hypotheses if ref in selected_hypotheses)
     visible = claims | set(hypotheses)
     evaluations = [
         row
@@ -161,7 +193,7 @@ def cognition_view(
         and _current(state, row.subject, material)
         and all(
             _current(state, basis, material)
-            and (basis.ref not in state.claims or basis.ref in claims)
+            and (basis.ref not in state.claims or basis.ref in allowed_claims)
             for basis in row.basis
         )
         and (
@@ -180,7 +212,7 @@ def cognition_view(
         and (row.source.ref not in state.claims or row.source.ref in claims)
     )
     if bounded:
-        relations = relations[-48:]
+        relations = _project_relations(relations)
     by_claim = {}
     for row in evaluations:
         by_claim.setdefault(row.subject.ref, []).append(row.model_dump(mode="json"))
@@ -190,7 +222,7 @@ def cognition_view(
             *(row.source for row in relations),
             *(basis for row in evaluations for basis in row.basis),
         )
-        if pin.ref not in claims and not topology_ref(pin.ref)
+        if pin.ref not in state.claims and not topology_ref(pin.ref)
     }
     nodes = [{"kind": "evidence", "ref": ref} for ref in sorted(evidence)]
     for ref in sorted(claims):
@@ -247,9 +279,9 @@ def cognition_view(
         focus = set(focus_refs) & known
         if not focus:
             return {"nodes": [], "relations": []}
-        focused = tuple(
+        focused = _project_relations(tuple(
             row for row in relations if row.source.ref in focus or row.target.ref in focus
-        )[-48:]
+        ))
         neighbors = focus | {pin.ref for row in focused for pin in (row.source, row.target)}
         nodes = [node for node in nodes if node["ref"] in neighbors]
         relations = focused
@@ -501,6 +533,7 @@ def commit_cognition(
     validate_transaction: Callable[[DomainTransaction], None],
     assigned_hypotheses: Mapping[str, int] | None = None,
     resolve_report: HypothesisReport | None = None,
+    evidence_access: EvidenceAccess | None = None,
 ) -> tuple[bool, dict[str, str]]:
     for event in reversed(session.trace.events):
         if event["kind"] != "cognition_committed":
@@ -538,20 +571,22 @@ def commit_cognition(
     ):
         return False, commit.local_refs
 
+    material = {
+        pin.ref
+        for pin in (
+            *(row.source for row in commit.relations),
+            *(pin for row in commit.evaluations for pin in row.basis),
+            *(pin for basis in commit.hypothesis_evaluation_basis.values() for pin in basis),
+        )
+    }
+
     def persist(tx: DomainTransaction) -> None:
         validate_transaction(tx)
-        material = {
-            pin.ref
-            for pin in (
-                *(row.source for row in commit.relations),
-                *(pin for row in commit.evaluations for pin in row.basis),
-                *(pin for basis in commit.hypothesis_evaluation_basis.values() for pin in basis),
-            )
-            if pin.ref.startswith("ev:")
-        }
-        session.require_current_read_context(tx, tuple(sorted(material)))
+        session.require_current_read_context(tx, tuple(sorted(ref for ref in material if ref.startswith("ev:"))))
 
     session.trace.append("cognition_committed", commit.model_dump(mode="json"), commit=persist)
     session.epistemic = staged
     session.known_hypotheses.update(row.ref for row in commit.hypotheses)
+    if evidence_access is not None:
+        evidence_access.fold_committed_windows(material)
     return True, commit.local_refs

@@ -342,7 +342,7 @@ class HypothesisVerificationAgent:
                             code, _, detail = str(exc).partition(":")
                             outcome = "REJECTED"
                             action_codes.add(code)
-                            result_payload["detail"] = str(exc)
+                            result_payload["committed"] = False
                             field, _, guidance = detail.strip().partition(": ")
                             if hasattr(exc, "field"):
                                 result_payload["field_path"] = exc.field
@@ -363,9 +363,9 @@ class HypothesisVerificationAgent:
                             outcome = "REJECTED"
                             action_codes.add(str(exc))
                         else:
-                            rejected_evaluations = 0
-                            latest_reference_issues = ()
                             if changed:
+                                rejected_evaluations = 0
+                                latest_reference_issues = ()
                                 committed_cognition = True
                                 tracker.note_cognition_commit()
                             else:
@@ -396,7 +396,7 @@ class HypothesisVerificationAgent:
                             outcome = "REJECTED"
                             interaction_error = str(exc).split(":", 1)[0]
                             action_codes.add(interaction_error)
-                            result_payload["detail"] = str(exc)
+                            result_payload["committed"] = False
                             result_payload["field_path"] = getattr(exc, "field", "report")
                             latest_reference_issues = (VerificationReferenceIssue(
                                 field=getattr(exc, "field", "report"),
@@ -473,15 +473,14 @@ class HypothesisVerificationAgent:
                         material_after[0] - material_before[0]
                         or material_after[1] > material_before[1]
                     )
-                    if advanced:
+                    if advanced and not isinstance(action, (SubmitClaims, ReportVerification)):
+                        # A productive investigation gets room to continue. Keep the last
+                        # rejected reference visible until the Agent corrects its submission.
                         rejected_evaluations = 0
                     if note_result := getattr(self._planner, "note_action_result", None):
                         note_result({
                             "status": outcome,
                             "acquisition_status": acquisition_status,
-                            **({"reference_issues": [
-                                item.model_dump(mode="json") for item in latest_reference_issues
-                            ]} if latest_reference_issues else {}),
                             **({"stage": failure_stage or "HOST_ADMISSION",
                                 "retryable": failure_stage != "RESOURCE_EXHAUSTION"}
                                if outcome == "REJECTED" else {}),

@@ -1261,9 +1261,9 @@ async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
     (tmp_path / "projection.json").write_text(json.dumps(projected))
 
     assert [[row["source"] for row in turn] for turn in projected] == [
-        [], [], ["E1"], ["E1"], ["E1", "E2"], ["E1"] if evict else ["E1", "E2"],
+        [], [], ["E1"], ["E1"], ["E1", "E2"], ["E1"],
     ]
-    expected_bytes = [0, 0, 24, 24, 2856, 24 if evict else 2856]
+    expected_bytes = [0, 0, 24, 24, 2856, 24]
     assert [event["input_component_bytes"]["model_raw_bytes"]
             for event in events(result, "llm_started")
             if event["role"] == "diagnosis.general"] == expected_bytes

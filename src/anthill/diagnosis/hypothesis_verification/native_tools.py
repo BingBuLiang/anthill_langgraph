@@ -47,7 +47,7 @@ _KINDS = {"report": "REPORT_VERIFICATION"}
 
 def _action_tool(name: str, model: type, description: str) -> dict:
     if name in {"read_network", "load_skill", "inspect_evidence"}:
-        tool = base_native_tool(name)
+        tool = base_native_tool(name, diagnosis=True)
         tool["function"]["description"] += " " + description
         return tool
     tool = function_tool(name, model, description, "kind")
@@ -88,7 +88,7 @@ def verification_native_tools(
         for name, (model, description) in _ACTIONS.items() if name in names
     ]
     if evidence and not closing:
-        tools.append(base_native_tool("query_topology"))
+        tools.append(base_native_tool("query_topology", diagnosis=True))
     return tools
 
 

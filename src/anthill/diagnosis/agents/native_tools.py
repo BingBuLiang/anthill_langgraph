@@ -363,6 +363,19 @@ def compact_model_context(context: dict) -> dict:
     for row in context.get("evidence_summary", ()):
         if row.get("semantic_model_version") is None:
             row.pop("semantic_model_version", None)
+    lineage = context.get("evidence_lineage") or {}
+    groups = lineage.get("known_shared_sources", ())
+    visible = {row.get("evidence_id") for row in context.get("evidence_summary", ())}
+    for group in groups:
+        if set(group.get("evidence_ids", ())) <= visible:
+            group.pop("evidence_ids", None)
+    if groups:
+        # The grouped records already share their Observation ID.
+        lineage.pop("deduplication_note", None)
+    if constraints.get("allowed_operations") and (
+        transparency := context.get("capability_transparency")
+    ):
+        transparency.pop("policy_allowed_operations", None)
 
     if isinstance(capabilities := context.get("available_capabilities"), list):
         context["available_capabilities"] = [
@@ -395,11 +408,18 @@ _TOPOLOGY_SELECTORS = {
 }
 
 
-def base_native_tool(name: str) -> dict:
+def base_native_tool(name: str, *, diagnosis: bool = False) -> dict:
     model, description = _BASE_TOOLS[name]
     bound = {"query_topology": ("operation",), "inspect_evidence": ("kind",)}.get(name, ())
     tool = function_tool(name, model, description, *bound)
     schema = compact_schema(tool["function"]["parameters"])
+    if diagnosis:
+        # The function description is the only top-level tool explanation.
+        schema.pop("description", None)
+        if name == "query_topology":
+            tool["function"]["description"] = (
+                "Query current structural knowledge in scope. A candidate path does not establish forwarding."
+            )
     if name == "query_topology":
         schema["$defs"]["ObjectRef"]["description"] = "Network object type and its identifying keys."
         schema["oneOf"] = [

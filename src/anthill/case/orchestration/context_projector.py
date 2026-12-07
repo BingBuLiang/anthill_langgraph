@@ -16,7 +16,7 @@ from anthill.case.orchestration.decision_admission import (
 from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.report_admission import (
-    applicable_reports, delivered_report_refs, hypothesis_report_pin, proven_support, report_wire,
+    applicable_reports, delivered_report_refs, hypothesis_report_pin, proven_support, report_wire, report_is_current,
 )
 from anthill.case.references import ReferenceIssue
 from anthill.case.orchestration.cognition import cognition_view, evidence_pin, topology_ref, topology_version
@@ -227,6 +227,21 @@ class DiagnosisContextProjector:
             self.session.epistemic, self.cognition_material, bounded=bounded and not refs,
             resolve_report=self.hypothesis_report, focus_refs=refs,
         )
+
+    def cognition_query(self, refs: tuple[str, ...]) -> dict:
+        """Restore previously delivered report content alongside the requested graph slice."""
+        graph = self.cognition_graph(refs=refs) or {"nodes": [], "relations": []}
+        session = self.session
+        delivered = delivered_report_refs(session.trace.events)
+        reports = [
+            {**report_wire(report), "applicable": report_is_current(
+                report, session.epistemic, session.scope.revision, session.case.task.revision,
+                self.cognition_material,
+            )}
+            for report in session.completed_reports.values()
+            if report.report_ref in refs and report.report_ref in delivered
+        ]
+        return {**graph, **({"verification_reports": reports} if reports else {})}
 
     def replay_commands(self, devices: Collection[str], *, cli_allowed: bool) -> dict[str, JsonValue] | None:
         adapter = getattr(self.probe_gw, "_adapter", None)
@@ -700,14 +715,19 @@ class DiagnosisContextProjector:
             decision.pop(field, None)
         decision["conclusion_readiness"] = {}
         delivered = delivered_report_refs(session.trace.events)
+        explicit_reports = set()
         if context.epistemic_state.hypotheses:
-            for hypothesis in context.epistemic_state.hypotheses:
+            for hypothesis_ref in session.epistemic.hypothesis_refs:
                 current = applicable_reports(
-                    session, hypothesis.ref, self.cognition_material, delivered=False,
+                    session, hypothesis_ref, self.cognition_material, delivered=False,
                 )
                 refs, refutations = proven_support(current)
                 refs &= delivered
-                decision["conclusion_readiness"][hypothesis.ref] = {
+                explicit_reports.update(refutations & delivered)
+                newest_support = next((row.report_ref for row in reversed(current) if row.report_ref in refs), None)
+                if newest_support:
+                    explicit_reports.add(newest_support)
+                decision["conclusion_readiness"][hypothesis_ref] = {
                     "eligible_hva_report_refs": sorted(refs),
                     "full_mechanism_refutation_refs": sorted(refutations),
                     "e_gate": (
@@ -715,10 +735,16 @@ class DiagnosisContextProjector:
                         else "REQUIRES_INDEPENDENT_HVA_REPORT"
                     ),
                 }
+        reports = [report for report in session.completed_reports.values() if report.report_ref in delivered]
+        recent_refs = {report.report_ref for report in reports[-12:]} | explicit_reports
         decision["verification_reports"] = [
-            report_wire(report) for report in session.completed_reports.values()
-            if report.report_ref in delivered
-        ][-12:]
+            report_wire(report) if report.report_ref in explicit_reports else {
+                "report_ref": report.report_ref, "target_ref": report.target_ref,
+                "target_version": report.target_version, "coverage": report.coverage,
+                "status": report.conclusion, "indexed": True,
+            }
+            for report in reports if report.report_ref in recent_refs
+        ]
         current_stalls = [
             record
             for (scope_key, _), record in self.progress.stalled_actions.items()

@@ -942,7 +942,7 @@ class _VerificationAssignmentSession:
                 current_material=self.cognition_material,
                 delivered_claims=self.delivered_cognition_claims,
                 assigned_hypotheses=self.cognition_hypothesis_versions,
-                validate_transaction=validate_transaction,
+                validate_transaction=validate_transaction, evidence_access=self.verifier_access,
             )
         except (OSError, SQLiteError) as exc:
             raise RuntimeError("VERIFICATION_PERSISTENCE_ERROR") from exc
@@ -1293,7 +1293,7 @@ class _VerificationAssignmentSession:
                         delivered=False,
                     )
                     if report.conclusion == "REFUTED"
-                ][-12:],
+                ],
                 "cognition_graph": cognition_view(
                     session.epistemic, self.cognition_material,
                     hypothesis_refs=self.goal.hypothesis_refs,

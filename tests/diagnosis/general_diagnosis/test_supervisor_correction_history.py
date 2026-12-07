@@ -8,7 +8,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
 )
 
 
-async def test_correction_history_is_bounded_and_reset_after_acceptance():
+async def test_latest_correction_is_projected_and_full_history_is_audited():
     payloads = []
     recorded = []
 
@@ -57,23 +57,13 @@ async def test_correction_history_is_bounded_and_reset_after_acceptance():
 
     assert result.code == "ABSTAIN"
     assert payloads[0]["admission_correction"] is None
-    assert payloads[0]["admission_correction_history"] == []
-    assert [entry["diagnosis_revision"] for entry in
-            payloads[1]["admission_correction_history"]] == [0]
-    history = payloads[2]["admission_correction_history"]
-    assert [entry["detail"][0]["stage"] for entry in history] == [
-        "MODEL_SCHEMA_VALIDATION", "HOST_ADMISSION",
-    ]
-    assert history[0]["detail"][0]["field_path"] == "action.kind"
-    assert history[1]["detail"][0]["message"] == "Problem 1"
-    assert payloads[2]["admission_correction"] == history[-1]
-    assert [entry["diagnosis_revision"] for entry in
-            payloads[3]["admission_correction_history"]] == [1, 2]
-    assert payloads[3]["admission_correction"] == payloads[3]["admission_correction_history"][-1]
+    assert all("admission_correction_history" not in payload for payload in payloads)
+    assert payloads[1]["admission_correction"]["detail"][0]["field_path"] == "action.kind"
+    assert payloads[2]["admission_correction"]["detail"][0]["message"] == "Problem 1"
+    assert payloads[3]["admission_correction"]["diagnosis_revision"] == 2
     assert payloads[4]["admission_correction"] is None
-    assert payloads[4]["admission_correction_history"] == []
-    assert [entry["diagnosis_revision"] for entry in
-            payloads[5]["admission_correction_history"]] == [4]
+    assert payloads[5]["admission_correction"]["diagnosis_revision"] == 4
+    assert recorded[0]["detail"][0]["stage"] == "MODEL_SCHEMA_VALIDATION"
     assert payloads[5]["admission_correction"]["consecutive_rejections"] == 1
     assert [entry.get("accepted") for entry in recorded].count(True) == 2
 

@@ -544,9 +544,9 @@ async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monk
         payload = json.loads(wire["messages"][-1]["content"])
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
-            [window] = payload["evidence_working_set"]
-            basis = "receipt:" + window["receipt_id"]
             if verifier == 1:
+                [window] = payload["evidence_working_set"]
+                basis = "receipt:" + window["receipt_id"]
                 return tools_reply("submit_claims", {
                     "claims": [{
                         "ref": "local:deny", "statement": "Sequence five has a deny action.",
@@ -558,7 +558,10 @@ async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monk
             [claim] = [row for row in payload["context"]["cognition_graph"]["nodes"]
                        if row["kind"] == "claim"]
             if verifier == 3:
+                assert payload["evidence_working_set"]
                 assert claim["ref"] == local_ref
+            else:
+                assert not payload.get("evidence_working_set")
             return tools_reply("report", {
                 "status": "SUPPORTED", "basis_refs": [claim["ref"]],
                 "rationale": "The current configuration contains the cited deny action.",
@@ -621,6 +624,7 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
     general = verifier = 0
     refs = {}
     captures = []
+    hva_receipt = None
     statement = "FROM-ISP sequence five has a permit action."
     corrected = "FROM-ISP sequence five has a deny action."
 
@@ -629,7 +633,7 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
                     if row["fact"].get("kind") == "raw_cli")
 
     def provider(request):
-        nonlocal general, verifier
+        nonlocal general, verifier, hva_receipt
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
@@ -637,23 +641,24 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
         payload = json.loads(messages[-1]["content"])
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
-            [window] = payload["evidence_working_set"]
-            receipt = "receipt:" + window["receipt_id"]
             [claim] = [row for row in payload["context"]["cognition_graph"]["nodes"]
                        if row["kind"] == "claim"]
             assert claim["ref"] == refs["claim"] and claim["statement"] == statement
             first = verifier <= 2
             needle = "deny 5" if first else "permit 5"
-            assert needle in window["text"]
             status = "REFUTED" if first else "SUPPORTED"
             if verifier % 2 == 1:
+                [window] = payload["evidence_working_set"]
+                assert needle in window["text"]
+                hva_receipt = "receipt:" + window["receipt_id"]
                 captures.append(window["observation_id"])
                 return tools_reply("submit_claims", {"claims": [{
-                    "ref": claim["ref"], "status": status, "basis_refs": [receipt],
+                    "ref": claim["ref"], "status": status, "basis_refs": [hva_receipt],
                     "rationale": f"The independently delivered configuration includes {needle}.",
                 }]})
+            assert not payload.get("evidence_working_set")
             return tools_reply("report", {
-                "status": status, "basis_refs": [receipt],
+                "status": status, "basis_refs": [hva_receipt],
                 "rationale": f"The independently delivered configuration includes {needle}.",
             })
 
