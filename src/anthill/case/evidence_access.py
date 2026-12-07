@@ -598,6 +598,29 @@ class EvidenceAccess:
             return self.receipts[identity]
         return None
 
+    def raw_cognition_issue(self, observation_id: str, field: str, ref: str, *, delivered: bool) -> ReferenceIssue:
+        """Offer only current, role-owned stdout ranges when a model cites a raw locator."""
+        refs = []
+        if delivered:
+            sources = self.topology_sources()
+            for candidate in self.delivered_answer_receipts(observation_id):
+                receipt = self.receipts[candidate.removeprefix("receipt:")]
+                if sources(candidate) == observation_id:
+                    refs.append({"ref": candidate, "byte_range": [receipt.start, receipt.end]})
+        guidance = (
+            "Use a listed receipt for its confirmed byte range. A bare raw-cli ID only locates the capture."
+            if refs else
+            "A bare raw-cli ID only locates the capture. Cite a delivered normalized fact or use "
+            "INSPECT_EVIDENCE to retrieve the needed archive range and cite its receipt."
+        )
+        return ReferenceIssue(
+            "EVIDENCE", "QUOTE_REQUIRED" if refs or not delivered else "NOT_DELIVERED", field, ref,
+            guidance=guidance, details={
+                "observation_id": observation_id,
+                **({"usable_receipts": refs} if refs else {}),
+            },
+        )
+
     def topology_receipt_problem(self, ref: str) -> str:
         """Explain an unavailable reference using only this role's own delivery state."""
         if not self.allow_text:
@@ -1091,6 +1114,8 @@ class EvidenceAccess:
                                     "code": "MODEL_INPUT_CAPACITY"})
                     continue
                 if identity := piece["receipt_id"]:
+                    if receipt.stream == "stdout" and _substantive_text(piece["text"]):
+                        piece["source_ref"] = f"receipt:{identity}"
                     self._working_plan[identity] = (
                         replace(receipt, start=left, end=right, slice_digest=piece["slice_digest"]),
                         touched, display,
@@ -1250,7 +1275,9 @@ class EvidenceAccess:
             for window in windows
         )
 
-    def confirm_working_set(self, invocation: str, windows: list[dict]) -> tuple[str, ...]:
+    def confirm_working_set(
+        self, invocation: str, windows: list[dict], *, fold_idle: bool = False,
+    ) -> tuple[str, ...]:
         """Commit exactly the authorized locators in the trusted request."""
         old_pending = self._pending
         before = self.receipts.copy()
@@ -1284,7 +1311,14 @@ class EvidenceAccess:
                 "actor": self.actor, "invocation": invocation, "windows": self._working_set_omissions,
             })
         self._visible_receipts = tuple(visible)
-        self._working_set = visible
+        # A new read or explicit restore gets one follow-up turn. An automatic
+        # handoff is an initial view. Neither is kept alive by passive replays.
+        self._working_set = {
+            identity: visible[identity] for window in windows
+            if (identity := window.get("receipt_id")) in visible
+            and window.get("projection_source") != "HANDOFF"
+            and visible[identity][0] > self._access_sequence
+        } if fold_idle else visible
         self._working_plan.clear()
         self._access_sequence += 1
         return new_refs

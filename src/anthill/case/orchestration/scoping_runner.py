@@ -896,7 +896,7 @@ class _ScopingPass:
         self,
         read: DiagnosisReadProposal | CliReadProposal,
         allow_new_read: bool,
-    ) -> tuple[bool, JsonValue | None] | tuple[bool, JsonValue | None, str]:
+    ) -> tuple[bool, JsonValue | None] | tuple[bool, None, str, dict[str, JsonValue]]:
         session = self.runner.session
         context = self.child_pack()
         evidence_refs = read.evidence_refs if isinstance(read, DiagnosisReadProposal) else ()
@@ -988,6 +988,7 @@ class _ScopingPass:
             host.charge_read(
                 assignment, admitted.request.model_copy(update={"task_ref": assignment.assignment_ref}),
             )
+        before = session.network_context
         previously_known = self.runner.progress.trusted_context(
             permitted=self.permits_observation, relations=self.relation_projection(),
         )
@@ -1030,13 +1031,25 @@ class _ScopingPass:
             ref.stream == "stdout" and ref.captured_bytes for ref in observation.raw_output_refs
         ):
             self.read_limitations.append("RAW_CLI_EMPTY_STDOUT")
+        after = self.relation_projection()
+        updates: dict[str, JsonValue] = {}
+        if admitted.reused_from is None:
+            for label, previous, current, visible in (
+                ("nodes", before.nodes, session.network_context.nodes, (row.id for row in after.nodes)),
+                ("edges", before.edges, session.network_context.edges,
+                 (row.summary.id for row in after.edges)),
+            ):
+                changed = [ref for ref in visible if current.get(ref) != previous.get(ref)]
+                if changed:
+                    updates[label] = {"count": len(changed), "refs": changed[:12]}
         return (
             fresh_raw
             or bool(self.runner.progress.trusted_context(
-                permitted=self.permits_observation, relations=self.relation_projection(),
+                permitted=self.permits_observation, relations=after,
             ) - previously_known),
             None,
             observation.observation_id,
+            updates,
         )
 
     def child_load(self, proposal: SkillLoadProposal) -> tuple[bool, str | None]:

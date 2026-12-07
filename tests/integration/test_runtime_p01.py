@@ -1261,9 +1261,9 @@ async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
     (tmp_path / "projection.json").write_text(json.dumps(projected))
 
     assert [[row["source"] for row in turn] for turn in projected] == [
-        [], [], ["E1"], ["E1"], ["E1", "E2"], ["E1"],
+        [], [], ["E1"], ["E1"], ["E2"], [],
     ]
-    expected_bytes = [0, 0, 24, 24, 2856, 24]
+    expected_bytes = [0, 0, 24, 24, 2832, 0]
     assert [event["input_component_bytes"]["model_raw_bytes"]
             for event in events(result, "llm_started")
             if event["role"] == "diagnosis.general"] == expected_bytes
@@ -1273,7 +1273,7 @@ async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
     delivered = events(result, "evidence_window_delivered")
     assert [row["new_coverage_bytes"] for row in delivered] == [24, 2832]
     assert [row["slice_digest"] for row in delivered] == [projected[2][0]["digest"],
-                                                         projected[4][1]["digest"]]
+                                                         projected[4][0]["digest"]]
     assert all(row["reprojected_bytes"] <= row["raw_bytes"]
                for row in events(result, "evidence_working_set_dispatched"))
     assert result.status is CaseStatus.ABSTAINED

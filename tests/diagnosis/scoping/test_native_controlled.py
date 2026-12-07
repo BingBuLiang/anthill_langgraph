@@ -272,7 +272,7 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
         def raw_turn_capacity(self): return 8192
         def dispatch_working_set(self, *_args, **_kwargs): pass
         def revalidate_detached(self, state, _invocation): return state
-        def confirm_working_set(self, _, windows):
+        def confirm_working_set(self, _, windows, *, fold_idle):
             self.receipts.extend(windows)
             return ()
 
@@ -449,7 +449,7 @@ async def test_evidence_batch_delivers_every_result():
             pass
         def revalidate_detached(self, state, _invocation):
             return state
-        def confirm_working_set(self, *_):
+        def confirm_working_set(self, *_, fold_idle):
             return ()
 
     access = Access()

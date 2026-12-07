@@ -128,7 +128,8 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
         if rounds == 1:
             assert not pack.get("topology", {}).get("nodes", [])
             return tools_reply("read_cli", {"device": device, "command": command, "purpose": "Read local VRRP"})
-        material.update(payload["evidence_working_set"][0])
+        if windows := payload.get("evidence_working_set"):
+            material.update(windows[0])
         node = next(row for row in pack["topology"]["nodes"] if row["object"]["identity"].get("vrid") == "6")
         assert node["attributes"]["state"] == "Master"
         assert any(row["relation_type"] == "VRRP_INSTANCE_ON_INTERFACE" for row in pack["topology"]["edges"])

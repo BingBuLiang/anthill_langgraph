@@ -12,16 +12,24 @@ from anthill.contracts.relations import NetworkRelationType
 from anthill.contracts.scopes import ContextNeedProposal
 
 type MaterialRefs = Annotated[tuple[ProposalText, ...], Field(max_length=8)]
+TOPOLOGY_BASIS = (
+    "Use delivered normalized Evidence IDs, stdout source_ref (receipt:), or retained span: IDs. "
+    "Match the device and assertion. Bare raw-cli IDs and provenance-only IDs are locators."
+)
 
 
 class TopologyObjectUpdate(StrictModel):
-    ref: ProposalText | None = None
+    ref: ProposalText | None = Field(
+        default=None, description="Same-update alias matching [A-Za-z][A-Za-z0-9_-]{0,63}.",
+    )
     node_ref: ProposalText | None = None
     object_type: ObjectType | None = None
     identity: dict[str, str] = Field(default_factory=dict, max_length=12)
-    basis_refs: MaterialRefs = ()
+    basis_refs: MaterialRefs = Field(default=(), description="Overrides the shared basis_refs.")
     attributes: dict[str, JsonValue] = Field(default_factory=dict, max_length=12)
-    attribute_basis: dict[str, MaterialRefs] = Field(default_factory=dict, max_length=12)
+    attribute_basis: dict[str, MaterialRefs] = Field(
+        default_factory=dict, max_length=12, description="Sources by attribute name.",
+    )
 
     @model_validator(mode="after")
     def select_identity(self) -> Self:
@@ -38,9 +46,11 @@ class TopologyRelationUpdate(StrictModel):
     source: ProposalText
     target: ProposalText
     relation_type: NetworkRelationType
-    basis_refs: MaterialRefs = ()
+    basis_refs: MaterialRefs = Field(default=(), description="Overrides the shared basis_refs.")
     attributes: dict[str, JsonValue] = Field(default_factory=dict, max_length=12)
-    attribute_basis: dict[str, MaterialRefs] = Field(default_factory=dict, max_length=12)
+    attribute_basis: dict[str, MaterialRefs] = Field(
+        default_factory=dict, max_length=12, description="Sources by attribute name.",
+    )
 
 
 class TopologyRemoval(StrictModel):

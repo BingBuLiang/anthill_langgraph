@@ -205,8 +205,14 @@ class DiagnosisContextProjector:
             if not session.permits_general_source(source):
                 raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
             return ref
-        row = session.resolve_general_evidence(ref, field, require_delivery=delivered)
-        if row.fact.get("kind") == "raw_cli":
+        # Resolve authority first. A raw-cli record locates a capture, and can never
+        # itself pin an excerpt in the cognition graph.
+        candidate = session.ledger.get(ref)
+        raw = candidate is not None and candidate.fact.get("kind") == "raw_cli"
+        row = session.resolve_general_evidence(ref, field, require_delivery=delivered and not raw)
+        if raw:
+            if session.access is not None:
+                raise session.access.raw_cognition_issue(row.observation_id, field, ref, delivered=delivered)
             raise ReferenceIssue("EVIDENCE", "QUOTE_REQUIRED", field, ref)
         return evidence_pin(row)
 

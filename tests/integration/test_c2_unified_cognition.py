@@ -173,7 +173,9 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
             sources = {
                 ref: node["id"]
                 for node in pack["topology"]["nodes"]
-                for origin in node.get("attribute_sources", {}).get("reported_ip_prefix", [])
+                for origin in node.get("attribute_sources", {}).get(
+                    node.get("same_attribute_sources_as", {}).get("reported_ip_prefix", "reported_ip_prefix"), []
+                )
                 for ref in origin["refs"]
             }
             refs["e25"] = sorted(set(sources) - projected)[0]

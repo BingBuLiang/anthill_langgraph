@@ -34,17 +34,22 @@ _GUIDANCE = {
 
 
 class ReferenceIssue(ContractViolation):
-    def __init__(self, kind: str, problem: str, field: str, ref: str):
+    def __init__(
+        self, kind: str, problem: str, field: str, ref: str, *,
+        guidance: str | None = None, details: dict[str, JsonValue] | None = None,
+    ):
         self.code = f"{kind}_{problem}"
         self.field = field
         self.ref = ref
-        self.guidance = _GUIDANCE[problem]
+        self.guidance = guidance or _GUIDANCE[problem]
+        self.details = details or {}
         super().__init__(f"{self.code}: {self.guidance}")
 
     def feedback(self) -> dict[str, JsonValue]:
         return {
             "code": self.code, "field_path": self.field, "invalid_refs": [self.ref],
             "next_step": self.guidance,
+            **self.details,
         }
 
 

@@ -35,6 +35,7 @@ from anthill.contracts.topology_update import (
     TopologyObjectUpdate,
     TopologyRelationUpdate,
     TopologyRemoval,
+    TOPOLOGY_BASIS,
 )
 from anthill.diagnosis.agents.native_tools import (
     base_native_request,
@@ -73,7 +74,7 @@ type ScopingAction = (
 )
 
 class _GraphUpdate(StrictModel):
-    basis_refs: MaterialRefs = ()
+    basis_refs: MaterialRefs = Field(default=(), description="Default for objects and relations. " + TOPOLOGY_BASIS)
     objects: tuple[TopologyObjectUpdate, ...] = Field(default=(), max_length=12)
     relations: tuple[TopologyRelationUpdate, ...] = Field(default=(), max_length=12)
     removals: tuple[TopologyRemoval, ...] = Field(default=(), max_length=8)
@@ -104,8 +105,8 @@ _TOOLS: dict[str, tuple[str, type[StrictModel], str]] = {
     "submit_topology_update": (
         "SUBMIT_TOPOLOGY_UPDATE",
         _GraphUpdate,
-        "Update graph objects or relations atomically, close existing Leads, or answer existing Needs. "
-        "Use topology IDs in Need answers, and delivered fact IDs or source_ref values as evidence bases.",
+        "Supplement or correct committed topology. Reuse Parser nodes in context_pack.topology or query_topology. "
+        "Optional for return_result. Use topology IDs in Need answers.",
     ),
     "record_lead": (
         "SUBMIT_TOPOLOGY_UPDATE", _RecordLead,
@@ -161,7 +162,7 @@ def _describe_topology_schema(schema: dict[str, Any]) -> dict[str, Any]:
     )
     relation = definitions["TopologyRelationUpdate"]
     relation["description"] = (
-        "Use an existing topology:node ID or the alias of an object in this batch. "
+        "Endpoints use topology:node IDs or same-update object aliases. Match the ordered types. "
         + "; ".join(f"{kind.value}: {spec.endpoint_signature()}" for kind, spec in RELATION_SPECS.items())
     )
     return schema

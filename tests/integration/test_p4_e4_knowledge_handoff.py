@@ -135,7 +135,8 @@ async def test_initial_returns_parser_knowledge_to_formal_gda_without_writes(tmp
         {row["receipt_id"] for row in events(result, "evidence_window_delivered")
          if row["actor"].startswith(f"diagnosis.{role}:")} for role in ("scoping", "general")
     )
-    assert len(scoping_receipts) == len(gda_receipts) == 2 and not (scoping_receipts & gda_receipts)
+    assert len(scoping_receipts) == 2 and len(gda_receipts) == 1 and not (scoping_receipts & gda_receipts)
+    assert not requests["general"][1].get("evidence_working_set")
     with store.transaction(write=False) as tx:
         [handoff] = tx.scoping_results(result.case_id)
         assert handoff.summary == summary and handoff.unresolved == tuple(unresolved)

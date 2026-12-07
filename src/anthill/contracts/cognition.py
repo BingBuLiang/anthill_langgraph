@@ -11,27 +11,53 @@ RelationKind = Literal["GROUNDS", "SUPPORTS", "REFUTES"]
 Ref = Annotated[str, StringConstraints(min_length=1, max_length=400)]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1600)]
 
+LOCAL_ALIAS = (
+    "local:<name> (1–58 ASCII characters. Start with a letter, digit or underscore, then use "
+    "letters, digits, underscores, dots or hyphens.)"
+)
+MATERIAL_BASIS = (
+    "Use delivered, applicable normalized Evidence IDs, stdout receipt: IDs or retained span: IDs, "
+    "or committed Claim IDs. Bare raw-cli and Observation IDs locate archives only."
+)
+NEUTRAL_BASIS = MATERIAL_BASIS + " Delivered topology node and edge IDs are neutral GROUNDS only."
+DEVICE_TARGETS = "Exact Case-authorized, non-excluded device IDs only. Put interfaces or config entries in the mechanism."
+
 
 class ProposeHypothesis(StrictModel):
-    ref: Ref | None = None
+    ref: Ref | None = Field(
+        default=None,
+        description=f"Omit ref to get a formal hyp: ID from the Host. Never invent a hyp: ID. "
+        f"Optional unique alias in this response: {LOCAL_ALIAS}",
+    )
     mechanism: Text
     rationale: Text
-    fault_targets: tuple[Ref, ...] = Field(default=(), max_length=10)
-    basis_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
+    fault_targets: tuple[Ref, ...] = Field(default=(), max_length=10, description=DEVICE_TARGETS + " Omit if uncertain.")
+    basis_refs: tuple[Ref, ...] = Field(
+        default=(), max_length=8, description="Optional for an unassessed candidate. " + NEUTRAL_BASIS,
+    )
 
 
 class ProposeHypotheses(StrictModel):
+    """Create unassessed candidates. Omit ref, basis_refs and uncertain fault_targets. The Host generates formal hyp: IDs. Wait for the result before calling submit_claims or verify_open. Minimal input: {"hypotheses":[{"mechanism":"A local configuration rule blocks the affected traffic.","rationale":"Selective loss is consistent with a rule matching only that traffic."}]}"""
+
     hypotheses: tuple[ProposeHypothesis, ...] = Field(min_length=1, max_length=8)
 
 
 class ReviseHypothesis(StrictModel):
-    ref: Ref
+    """Edit a committed hypothesis by its Host-issued hyp: ID."""
+
+    ref: Ref = Field(description="Formal hyp: ID from a prior accepted submission. Local aliases cannot be used here.")
     mechanism: Text | None = None
     rationale: Text | None = None
-    fault_targets: tuple[Ref, ...] | None = Field(default=None, max_length=10)
+    fault_targets: tuple[Ref, ...] | None = Field(
+        default=None, max_length=10, description=DEVICE_TARGETS + " Omit to preserve existing targets.",
+    )
     status: EvidenceAssessment | None = None
-    basis_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
-    report_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
+    basis_refs: tuple[Ref, ...] = Field(default=(), max_length=8, description=NEUTRAL_BASIS)
+    report_refs: tuple[Ref, ...] = Field(
+        default=(), max_length=8,
+        description="Use delivered, applicable full-mechanism HVA REPORT: IDs for this hypothesis and an explicit status.",
+    )
 
     @model_validator(mode="after")
     def require_edit(self):
@@ -48,21 +74,30 @@ class ReviseHypothesis(StrictModel):
 
 
 class ClaimUpdate(StrictModel):
-    ref: Ref
+    ref: Ref = Field(
+        description=f"Use a delivered formal claim: ID to edit, or a unique same-submission {LOCAL_ALIAS} to create.",
+    )
     statement: Text | None = None
     status: EvidenceAssessment | None = None
     rationale: Text | None = None
-    basis_refs: tuple[Ref, ...] = Field(default=(), max_length=12)
+    basis_refs: tuple[Ref, ...] = Field(
+        default=(), max_length=12,
+        description=NEUTRAL_BASIS + " A Claim alias from this submit_claims call can also be used.",
+    )
 
 
 class RelationUpdate(StrictModel):
-    source_ref: Ref
-    target_ref: Ref
+    source_ref: Ref = Field(description=NEUTRAL_BASIS + " A same-submission Claim alias can also be used.")
+    target_ref: Ref = Field(
+        description="A delivered claim: ID, a same-submission Claim alias, or a committed hyp: ID in task scope.",
+    )
     relation: RelationKind
     reason: Text | None = None
 
 
 class SubmitClaims(StrictModel):
+    """Save Claim or Relation changes together. Use hypothesis IDs returned by earlier propose_hypotheses calls."""
+
     kind: Literal["SUBMIT_CLAIMS"] = "SUBMIT_CLAIMS"
     claims: tuple[ClaimUpdate, ...] = Field(default=(), max_length=8)
     relations: tuple[RelationUpdate, ...] = Field(default=(), max_length=16)

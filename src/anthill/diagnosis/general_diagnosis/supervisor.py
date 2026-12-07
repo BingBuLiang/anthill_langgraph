@@ -62,9 +62,12 @@ def _expose_native_actions(
     settle_delivery: bool,
 ) -> None:
     """Publish one action menu for initial dispatch, retry and final preparation."""
-    from anthill.diagnosis.general_diagnosis.native_tools import diagnosis_native_tools
+    from anthill.diagnosis.general_diagnosis.native_tools import PROPOSAL_CALL_ORDER, diagnosis_native_tools
 
     tools[:] = diagnosis_native_tools(current)
+    if current.get("replanning_correction") and not current["final_turn"]:
+        tools[:] = [tool for tool in tools if tool["function"]["name"] in {"propose_hypotheses", "abstain"}]
+        delivery.allow_pool_batch = False
     current["available_tools"] = [tool["function"]["name"] for tool in tools]
     if "read_network" not in current["available_tools"]:
         for capability in current["context_pack"].get("available_capabilities", ()):
@@ -94,10 +97,16 @@ def _expose_native_actions(
         "verification and delegation must each be proposed alone."
         if delivery.allow_pool_batch else "Use one tool call per response."
     )
+    current["call_combinations"] += " " + PROPOSAL_CALL_ORDER
     if replanning:
         current["required_next_action"] = (
             "The previous rounds made no observable progress. Choose a different "
             "applicable path from decision_input or finish with abstain."
+        )
+    if current.get("replanning_correction"):
+        current["required_next_action"] = (
+            "Correct the rejected propose_hypotheses call once. Omit ref so the Host generates the "
+            "formal ID. You can also abstain if you have no candidate to propose."
         )
     if settle_delivery:
         current["required_next_action"] = (
@@ -130,11 +139,43 @@ def _compact_verification_feedback(
 
 def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> dict:
     compact_model_context(pack_view)
+    # The same-source counts inform weighting. Expanding every ID from the
+    # full Case obscures the bounded facts and does not deliver those records.
+    for group in (pack_view.get("evidence_lineage") or {}).get("known_shared_sources", ()):
+        group.pop("evidence_ids", None)
+    _compact_topology_view(pack_view.get("topology", {}))
     if isinstance(rows := pack_view.get("evidence_summary"), list):
         pack_view["evidence_summary"] = [row for row in rows if (
             (row.get("fact") or {}).get("kind") not in ROUTE_PROJECTION_KINDS
         )]
     return _compact_config_evidence(pack_view)
+
+
+def _compact_topology_view(topology: dict) -> None:
+    nodes = topology.get("nodes", ())
+    node_ids = {to_json(node["object"]): node["id"] for node in nodes}
+    edges = topology.get("edges", ())
+    for edge in edges:
+        for endpoint in ("source", "target"):
+            key = f"{endpoint}_object"
+            if node_ref := node_ids.get(to_json(edge.get(key))):
+                ref_key = f"{endpoint}_node_ref"
+                if len(to_json({ref_key: node_ref})) < len(to_json({key: edge[key]})):
+                    edge[ref_key] = node_ref
+                    edge.pop(key)
+    for row in (*nodes, *edges):
+        sources = row.get("attribute_sources", {})
+        first_by_source = {}
+        shared_with = {}
+        for attribute, entries in sources.items():
+            first = first_by_source.setdefault(to_json(entries), attribute)
+            if first != attribute:
+                shared_with[attribute] = first
+        if shared_with:
+            reduced = {attribute: entries for attribute, entries in sources.items() if attribute not in shared_with}
+            candidate = {"attribute_sources": reduced, "same_attribute_sources_as": shared_with}
+            if len(to_json(candidate)) < len(to_json({"attribute_sources": sources})):
+                row.update(candidate)
 
 
 def _compact_config_evidence(pack_view: dict) -> dict:
@@ -229,34 +270,44 @@ class DelegateScopingAction(StrictModel):
 class VerificationPremise(StrictModel):
     mode: Literal["premise"]
     question: ProposalText
-    related_hypotheses: tuple[ProposalText, ...] = Field(default=(), max_length=4)
+    related_hypotheses: tuple[ProposalText, ...] = Field(
+        default=(), max_length=4, description="Optional committed hyp: IDs from earlier submissions.",
+    )
     purpose: VerificationPurpose = VerificationPurpose.DISCOVER_DEPENDENCY
     causal_scope: CausalScope | None = None
 
 
 class FullMechanism(StrictModel):
     mode: Literal["full_mechanism"]
-    hypothesis: ProposalText
+    hypothesis: ProposalText = Field(description="One committed hyp: ID returned by the Host.")
     investigation_focus: ProposalText | None = Field(default=None, max_length=600)
 
 
 class _VerificationRequest(StrictModel):
     goal: Annotated[VerificationPremise | FullMechanism, Field(discriminator="mode")]
     targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
-    parent_goal_ref: ProposalText | None = Field(default=None, max_length=64)
+    parent_goal_ref: ProposalText | None = Field(
+        default=None, max_length=64, description="ID of a previously issued goal in this Case.",
+    )
     conclusion_scope: ProposalText | None = None
 
 
 class VerifyOpenAction(_VerificationRequest):
-    """Delegate a premise or a single committed mechanism for independent in-depth investigation."""
+    """Call alone. Delegate a premise or a single committed mechanism for independent in-depth investigation. Use Host-issued hyp: IDs from earlier responses."""
 
     kind: Literal["VERIFY_OPEN"] = "VERIFY_OPEN"
     expected_decision_impact: ProposalText = Field(
         default="Determine how this result affects the current diagnosis.", max_length=600,
     )
-    evidence_refs: tuple[ProposalText, ...] | None = Field(default=None, max_length=12)
+    evidence_refs: tuple[ProposalText, ...] | None = Field(
+        default=None, max_length=12,
+        description="Current Evidence IDs in scope. A raw-cli Evidence ID selects a capture for Host handoff "
+        "and is not a cognition citation. Receipt, span, topology, Claim and alias IDs are not selectors here.",
+    )
     cli_reads: tuple[VerificationCliRead, ...] = Field(default=(), max_length=4)
-    object_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    object_refs: tuple[ProposalText, ...] = Field(
+        default=(), max_length=8, description="Investigation selectors from the subject_key of applicable Evidence.",
+    )
 
 
 class ReviseScopeAction(StrictModel):
@@ -304,10 +355,12 @@ class ConcludeAction(StrictModel):
     kind: Literal["CONCLUDE"] = "CONCLUDE"
     selected_hypotheses: tuple[ProposalText, ...] = Field(
         min_length=1,
-        description="Refs of selected hypotheses, including existing hypotheses from prior turns; do not resubmit unchanged hypotheses solely to conclude.",
+        description="Committed hyp: IDs. In a permitted paired reasoning response, a known same-response alias can be bound.",
     )
     anchors: tuple[FaultAnchor, ...] = Field(min_length=1)
-    report_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
+    report_refs: tuple[ProposalText, ...] = Field(
+        default=(), max_length=16, description="Applicable delivered full-mechanism HVA REPORT: IDs for each selected hypothesis.",
+    )
     causal_adequacy: DecisionBasis
     explained_symptoms: tuple[ProposalText, ...] = Field(min_length=1)
     alternatives: tuple[AlternativeJudgment, ...] = ()
@@ -489,6 +542,8 @@ class GeneralDiagnosisAgent:
         remaining_seconds = getattr(self._model, "remaining_seconds", lambda: None)
         replanning = False
         settle_delivery = False
+        pending_replanning_correction = False
+        replanning_correction = False
 
         def reject(
             revision: int, details: tuple[dict[str, JsonValue], ...], reason: str,
@@ -496,6 +551,7 @@ class GeneralDiagnosisAgent:
             candidate_key: str | None = None,
         ) -> DiagnosisStop | None:
             nonlocal consecutive_rejections, correction, admission_feedback, closing_after_rejection
+            nonlocal pending_replanning_correction
             consecutive_rejections += 1
             signature = frozenset(
                 dumps([action_kind, candidate_key, *(item.get(key) for key in (
@@ -526,13 +582,26 @@ class GeneralDiagnosisAgent:
             )
             exhausted = (repeated and not reference_retry
                          or consecutive_rejections >= MAX_CONSECUTIVE_REJECTIONS)
-            recovery_call = replanning or settle_delivery
+            recovery_call = replanning or settle_delivery or replanning_correction
+            # Preserve a terminal call and use the ordinary admission path for
+            # one correction of the first optional-ID error in replanning.
+            pending_replanning_correction = (
+                native and replanning and stop_code is None and not exhausted
+                and remaining is not None and remaining >= 2 and revision + 2 < self._max_turns
+                and len(details) == 1 and prior_repeats == 0
+                and details[0].get("stage") == "HOST_ADMISSION"
+                and details[0].get("retryable") is not False
+                and details[0].get("tool") == "propose_hypotheses"
+                and details[0].get("code") == "COGNITION_REF_WRONG_TYPE"
+                and str(details[0].get("field_path")).startswith("hypotheses[")
+                and str(details[0].get("field_path")).endswith("].ref")
+            )
             closing = (
-                native and (exhausted or recovery_call) and stop_code is None
+                native and (exhausted or recovery_call) and stop_code is None and not pending_replanning_correction
                 and remaining is not None
                 and remaining > 0 and revision + 1 < self._max_turns
             )
-            retryable = (
+            retryable = pending_replanning_correction or (
                 not recovery_call and (not repeated or reference_retry)
                 and consecutive_rejections < MAX_CONSECUTIVE_REJECTIONS
                 and stop_code is None and remaining != 0
@@ -545,7 +614,7 @@ class GeneralDiagnosisAgent:
                 "repeated": repeated,
                 **({"same_reference_attempts": prior_repeats + 1} if reference_retry else {}),
                 "retryable": retryable,
-                "remaining_corrections": max(
+                "remaining_corrections": 1 if pending_replanning_correction else max(
                     0, MAX_CONSECUTIVE_REJECTIONS - consecutive_rejections,
                 ) if retryable else 0,
                 "remaining_llm_calls": remaining,
@@ -609,19 +678,24 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
             if remaining == 1 and stop_code is None:
                 stop_code = "LLM_LAST_CALL"
+            replanning_correction = (
+                pending_replanning_correction and stop_code == "NO_PROGRESS"
+                and remaining is not None and remaining >= 2
+            )
+            pending_replanning_correction = False
             awaiting_material = awaiting_progress_delivery()
             settle_delivery = (
-                closing_after_rejection is None and stop_code == "NO_PROGRESS"
+                not replanning_correction and closing_after_rejection is None and stop_code == "NO_PROGRESS"
                 and remaining is not None and remaining >= 2 and revision + 1 < self._max_turns
                 and awaiting_material
             )
             replanning = (
-                not settle_delivery and closing_after_rejection is None
+                not replanning_correction and not settle_delivery and closing_after_rejection is None
                 and stop_code == "NO_PROGRESS"
                 and remaining is not None and remaining >= 2 and revision + 1 < self._max_turns
                 and try_replan(pack)
             )
-            if replanning or settle_delivery:
+            if replanning or settle_delivery or replanning_correction:
                 stop_code = None
             invocation = f"diagnosis:{revision}"
             evidence_feedback = evidence_input()
@@ -644,6 +718,7 @@ class GeneralDiagnosisAgent:
                         "diagnosis_revision": revision,
                         "final_turn": stop_code is not None,
                         **({"replanning": True} if replanning else {}),
+                        **({"replanning_correction": True} if replanning_correction else {}),
                         "required_stop": stop_code,
                         "feedback": feedback,
                         "admission_feedback": admission_feedback,
@@ -678,7 +753,7 @@ class GeneralDiagnosisAgent:
                             loads(wire[-1]["content"]), delivery.invocation,
                             lambda candidate: fits(encode(candidate)), list(tool_payloads.values()),
                         )
-                        if awaiting and not awaiting_progress_delivery() and not stop_code:
+                        if awaiting and not awaiting_progress_delivery() and not stop_code and not replanning_correction:
                             # The real selection found no deliverable Assignment material.
                             # Apply the original stop/recovery rule before sending any request.
                             settle_delivery = False
@@ -726,7 +801,7 @@ class GeneralDiagnosisAgent:
                     allow_pool_batch=(
                         self._first_action_batch and execute_pool_batch is not None and stop_code is None
                     ),
-                    max_retries=0 if replanning or settle_delivery else None,
+                    max_retries=0 if replanning or settle_delivery or replanning_correction else None,
                     prepare=prepare if evidence_prepare is not None else None,
                     on_dispatch=lambda current, results, call_id: evidence_dispatch(current, call_id, results),
                 )
@@ -797,7 +872,7 @@ class GeneralDiagnosisAgent:
                     )
                     calls = tool_calls(message)
                     try:
-                        if awaiting_material and not replanning and (
+                        if awaiting_material and not (replanning or replanning_correction) and (
                             delivery_stop := required_stop()
                         ) is not None:
                             if any(
@@ -813,7 +888,7 @@ class GeneralDiagnosisAgent:
                             calls, tools,
                             audit=lambda data, dispatch=delivery: record_tool_arguments({
                                 "invocation": dispatch.invocation, **data,
-                            }), first_action=self._first_action_batch,
+                            }), first_action=self._first_action_batch and not replanning_correction,
                             case_id=pack.case_id, capabilities=self._capabilities,
                             allow_pool_queries=delivery.allow_pool_batch,
                         )
@@ -1007,6 +1082,8 @@ class GeneralDiagnosisAgent:
                 }
                 detail: dict[str, JsonValue] = {
                     **issue,
+                    **({"tool": calls[reasoning_call[0]]["function"]["name"]}
+                       if reasoning_issue is not None and reasoning_call is not None else {}),
                     "stage": issue.get("stage", "HOST_ADMISSION"), "error_type": code,
                     "field_path": issue.get("field_path", "$"),
                     "constraint": issue.get("constraint", issue.get("constraints", code)),

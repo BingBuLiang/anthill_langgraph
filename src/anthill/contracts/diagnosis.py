@@ -17,7 +17,7 @@ Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max
 class FaultAnchor(StrictModel):
     """Agent's localization of a specific configuration entry or observed state."""
 
-    hypothesis_ref: Text
+    hypothesis_ref: Text = Field(description="Selected hyp: ID or an alias bound by the paired reasoning update.")
     kind: Literal["CONFIGURATION", "NON_CONFIGURATION"] = Field(
         description="CONFIGURATION requires a configuration source from the anchored device. Use NON_CONFIGURATION for an observed-state subject.",
     )
@@ -25,7 +25,9 @@ class FaultAnchor(StrictModel):
     localization: Text = Field(
         description="Specific configuration object or observed state in operator-facing terms.",
     )
-    evidence_ref: Text
+    evidence_ref: Text = Field(
+        description="Applicable delivered Evidence ID. Replayed CLI configuration anchors require span_ref.",
+    )
     span_ref: Text | EvidenceQuote | None = Field(
         default=None,
         description="A retained stdout span, a delivered receipt with optional byte coordinates, or an exact quote from the anchored observation.",
@@ -55,7 +57,9 @@ class DecisionBasis(StrictModel):
     """Agent interpretation grounded in current Evidence."""
 
     rationale: Text
-    evidence_refs: tuple[Text, ...] = ()
+    evidence_refs: tuple[Text, ...] = Field(
+        default=(), description="Current delivered Evidence IDs. Use anchors.span_ref for exact raw citations.",
+    )
 
     @model_validator(mode="after")
     def require_basis(self) -> "DecisionBasis":
@@ -69,14 +73,14 @@ class DecisionBasis(StrictModel):
 
 
 class AlternativeJudgment(DecisionBasis):
-    hypothesis_ref: Text
+    hypothesis_ref: Text = Field(description="Compared hyp: ID or an alias bound by the paired reasoning update.")
     disposition: Literal["REFUTED", "SAME_RCA", "COEXISTS", "CHANGES_RCA", "UNRESOLVED"]
-    anchor_evidence_ref: Text | None = None
+    anchor_evidence_ref: Text | None = Field(default=None, description="Current delivered Evidence ID for the alternative anchor.")
 
 
 class ContradictionJudgment(StrictModel):
     rationale: Text
-    evidence_refs: tuple[Text, ...] = ()
+    evidence_refs: tuple[Text, ...] = Field(default=(), description="Current delivered Evidence IDs for the contradiction.")
     disposition: Literal["SUPERSEDED_BY_REVISION", "NON_DECISIVE", "DECISIVE"]
 
     @model_validator(mode="after")

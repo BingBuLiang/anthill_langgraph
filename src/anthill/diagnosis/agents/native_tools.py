@@ -202,6 +202,7 @@ def validate_native_actions[T](
     first_action: bool, role: str, audit: Callable[[dict], None] | None = None,
     case_id: str | None = None, capabilities: "CapabilityRegistry | None" = None,
     check_batch: Callable[[tuple[T, ...]], None] | None = None,
+    split_hint: str = "",
 ) -> tuple[T, ...]:
     """Bind the complete, protocol-valid response before any Host admission."""
     if len(calls) == 1:
@@ -210,6 +211,8 @@ def validate_native_actions[T](
     names = tuple(call["function"]["name"] for call in calls)
     require_exposed(names, exposed)
     rejection = f"Received {', '.join(names)}. Choose one {role} tool and wait for its result."
+    if split_hint:
+        rejection += " " + split_hint
     if not first_action or (check_batch is None and not all(name in _BATCH_READ_TOOLS for name in names)):
         raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", rejection)
 

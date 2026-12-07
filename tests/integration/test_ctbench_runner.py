@@ -598,12 +598,11 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
         "question": {"text": "Determine which observations are available for CE's reported routing problem."},
     }))
     if scenario == "blocked_budget":
-        # Negative case: a Case-wide limit covers the six parent-source sends and three
-        # verifier requests, leaving less than the smallest new parent window.
+        # Cover the delivered parent preview and three verifier requests.
         from anthill.case.application import DEFAULT_QUOTAS
 
         monkeypatch.setitem(
-            DEFAULT_QUOTAS, BudgetResource.MODEL_RAW_BYTES, 6 * len(parent_body) + 3 * 10594
+            DEFAULT_QUOTAS, BudgetResource.MODEL_RAW_BYTES, len(parent_body) + 3 * 10594
         )
     capture_directory = tmp_path / "99" / "CE"
     capture_directory.mkdir(parents=True)
@@ -708,14 +707,11 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                 assert "submit_topology_update" in {item["function"]["name"] for item in wire["tools"]}
             return tools_reply("return_result", {"summary": "Scoping is complete."})
         if role == "general" and scenario == "four_archives":
-            assert sorted(len(row["text"].encode()) for row in windows) == sorted(source_lengths)
-            if step > 1:
-                _, _, first_windows = decode(observed["general"][0])
-                assert [row["observation_id"] for row in windows] == [
-                    row["observation_id"] for row in first_windows
-                ]
             if step == 1:
+                assert [len(row["text"].encode()) for row in windows] == [source_lengths[-1]]
                 return tools_reply("inspect_evidence", {"request": {"operation": "list_observations"}})
+            if step < 5:
+                assert not windows
             if step == 2:
                 return tools_reply("query_topology", {"mode": "LIST_DEVICES"})
             if step == 3:
@@ -724,11 +720,15 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                     "rationale": "The records describe different views whose implications need verification.",
                 }]})
             if step == 4:
-                return tools_reply("inspect_evidence", {"request": {
-                    "operation": "read", "observation_ids": [windows[-1]["observation_id"]],
-                    "stream": "stdout", "byte_range": [0, windows[-1]["end_byte"]],
-                }}, ("inspect_evidence", {"request": {"operation": "list_observations"}}))
-            assert paired["call-0"]["evidence_access_feedback"]["status"] == "ALREADY_IN_CONTEXT"
+                queries = [("inspect_evidence", {"request": {
+                    "operation": "read", "observation_ids": [row["observation_id"]],
+                    "stream": "stdout", "byte_range": [0, size],
+                }}) for row in payload["context_pack"]["observation_summary"]
+                    if (size := row["raw_output_refs"][0]["captured_bytes"])]
+                first, *rest = queries
+                return tools_reply(*first, *rest)
+            assert sorted(len(row["text"].encode()) for row in windows) == sorted(source_lengths)
+            assert all(row["evidence_access_feedback"]["status"] == "OK" for row in paired.values())
         elif role == "general" and long_case:
             if step == 1:
                 assert [row["text"] for row in windows] == [parent_body]
@@ -809,13 +809,10 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
             report = payload["feedback"]
             assert report["status"] == "PROVISIONAL"
             assert len(report["material_refs"]) == 2
-            first_payload = json.loads(observed["general"][0]["messages"][-1]["content"])
-            assert windows[0]["receipt_id"] == first_payload["evidence_working_set"][0]["receipt_id"]
-            assert windows[0]["text"] == parent_body and windows[0]["projection_source"] == "REPROJECT"
             expected_ranges = [(0, 1353), (0, 4096)]
             assert sorted((row["start_byte"], row["end_byte"])
-                          for row in windows[1:]) == expected_ranges
-            assert all(row["projection_source"] == "HANDOFF" for row in windows[1:])
+                          for row in windows) == expected_ranges
+            assert all(row["projection_source"] == "HANDOFF" for row in windows)
         elif role == "verifier":
             if step == 1:
                 [first, *rest] = cli_calls(role)
@@ -940,7 +937,9 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
     assert sum(row["charged_bytes"] for row in dispatched) == budget.used[BudgetResource.MODEL_RAW_BYTES]
     if scenario == "four_archives":
         assert len(observed["general"]) == 5
-        assert sum(row["raw_bytes"] for row in dispatched if row["actor"].startswith("diagnosis.general")) == 30300
+        assert sum(row["raw_bytes"] for row in dispatched if row["actor"].startswith("diagnosis.general")) == (
+            sum(source_lengths) + source_lengths[-1]
+        )
     if blocked:
         assert not spans
         [report] = [row["payload"] for row in trace if row["kind"] == "verification_report"]

@@ -239,7 +239,12 @@ def _write_rejected(feedback: dict, tool: str, *, delegated: bool) -> None:
             feedback["reason"] = reason.replace(f" at {path}", f" at {visible_path}", 1)
     next_actions = "Correct this item if useful, or continue with committed knowledge."
     if tool == "submit_topology_update":
-        next_actions = "Correct the sources for one needed graph change. "
+        if feedback.get("code") in {"TOPOLOGY_ENDPOINT_INVALID", "TOPOLOGY_NODE_REQUIRED", "TOPOLOGY_REF_UNAVAILABLE"}:
+            next_actions = ("Use topology node IDs or same-update object aliases. Match the source and "
+                            "target types in the selected relation's signature. ")
+        else:
+            next_actions = ("For a needed graph change, cite a delivered fact ID, stdout source_ref "
+                            "or retained span for the relevant device and assertion. ")
         if delegated:
             next_actions += ("Use record_lead for an independent sourced comparison, "
                              "record_unknown for an open question, or return_result with "
@@ -259,6 +264,7 @@ async def investigate_structure(
     project: Callable[[ContextPack], dict],
     read: Callable[[DiagnosisReadProposal | CliReadProposal, bool], Awaitable[
         tuple[bool, JsonValue | None] | tuple[bool, JsonValue | None, str]
+        | tuple[bool, None, str, dict[str, JsonValue]]
     ]],
     load_skill: Callable[[SkillLoadProposal], tuple[bool, str | None]],
     access: EvidenceAccess | None,
@@ -441,11 +447,7 @@ async def investigate_structure(
 
                     def encode(windows: list[dict]) -> list[dict]:
                         if windows:
-                            current["evidence_working_set"] = [
-                                {**window, "source_ref": f"receipt:{identity}"}
-                                if (identity := window.get("receipt_id")) else window
-                                for window in windows
-                            ]
+                            current["evidence_working_set"] = windows
                         else:
                             current.pop("evidence_working_set", None)
                         for message, content, _ in entries:
@@ -488,7 +490,7 @@ async def investigate_structure(
                              if isinstance(row.get("evidence_access_feedback"), dict)]
                     if access:
                         refs = access.confirm_working_set(
-                            invocation, current.get("evidence_working_set", []),
+                            invocation, current.get("evidence_working_set", []), fold_idle=True,
                         )
                         for ref in refs:
                             receipt = access.confirmed_stdout_receipt(ref)
@@ -764,6 +766,7 @@ async def investigate_structure(
                 })
                 continue
             action = turn.kind
+            parser_updates = None
             raw_room = access.raw_turn_capacity() if access else None
             unavailable_resource = None
             if action == "INSPECT_EVIDENCE" and accesses_left <= 0:
@@ -874,6 +877,7 @@ async def investigate_structure(
                     read_result = await read(proposal, reads_left > 0)
                     progress, feedback = read_result[:2]
                     observation_id = read_result[2] if len(read_result) > 2 else None
+                    parser_updates = read_result[3] if len(read_result) > 3 else None
                 except TimeoutError:
                     hard_stop = "SCOPING_DEADLINE"
                     feedback = _scoping_issue(hard_stop)
@@ -924,6 +928,7 @@ async def investigate_structure(
                                   "feedback": feedback,
                                   **({"knowledge_committed": False} if name in SCOPING_WRITE_TOOLS and feedback else {}),
                                   **({"observation_id": observation_id} if observation_id else {}),
+                                  **({"committed_parser_updates": parser_updates} if parser_updates else {}),
                                   **({"evidence_access_feedback": evidence_feedback}
                                      if evidence_feedback is not None and auto_state is None else {})}), ensure_ascii=False),
             }

@@ -338,10 +338,17 @@ class ReportVerification(StrictModel):
     kind: Literal["REPORT_VERIFICATION"]
     status: EvidenceAssessment | None
     rationale: VerificationStatement
-    basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
+    basis_refs: tuple[ProposalText, ...] = Field(
+        default=(), max_length=12,
+        description="Use delivered applicable normalized Evidence, your own stdout receipt: or retained span: IDs, "
+        "or delivered formal claim: IDs with a valid basis. Topology IDs are neutral only. "
+        "Bare raw-cli IDs and local aliases cannot be cited.",
+    )
     unresolved: tuple[VerificationStatement, ...] = Field(default=(), max_length=8)
     incomplete: bool = False
-    reviewed_report_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+    reviewed_report_refs: tuple[ProposalText, ...] = Field(
+        default=(), max_length=8, description="Delivered applicable REPORT: IDs for refutations reviewed for this mechanism.",
+    )
 
 
 class RequestVerificationRead(StrictModel):

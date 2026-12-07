@@ -37,6 +37,10 @@ if TYPE_CHECKING:
     from anthill.network.capabilities import CapabilityRegistry
 
 POOL_BATCH_LIMIT = 4
+PROPOSAL_CALL_ORDER = (
+    "Call propose_hypotheses first and wait for the Host-issued hyp: IDs. "
+    "Then submit_claims or verify_open in a later response."
+)
 _POOL_EVIDENCE_OPERATIONS = {"inspect", "list_observations", "search", "read", "get_cognition_graph"}
 _POOL_TOPOLOGY_MODES = {
     "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES", "GET_RELATION_DETAIL",
@@ -113,7 +117,10 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         action_schema = function_tool(name, model, description, *bound)["function"]["parameters"]
         definitions = action_schema.pop("$defs", {})
         action_schema["$defs"] = referenced_definitions(action_schema, definitions)
-        parameters = compact_schema(action_schema, description_limit=0)
+        parameters = compact_schema(
+            action_schema, description_limit=None
+            if name in {*_GRAPH_TOOLS, "verify_open", "conclude"} else 0,
+        )
         result.append({"type": "function", "function": {
             "name": name, "description": description, "parameters": parameters,
         }})
@@ -125,6 +132,7 @@ NativeDiagnosisCall = DiagnosisAction | ProposeHypotheses | ReviseHypothesis | S
 
 def _check_reasoning_batch(
     actions: tuple[NativeDiagnosisCall, ...], *, allow_pool_queries: bool,
+    names: tuple[str, ...], split_hint: str,
 ) -> None:
     cognition = [
         action for action in actions
@@ -152,7 +160,8 @@ def _check_reasoning_batch(
             return
     raise tool_failure(
         "SINGLE_ACTION_REQUIRED", "tool_calls",
-        "Combine one reasoning update with independent Pool queries or one terminal decision.",
+        f"{', '.join(names)} cannot share this response. "
+        "Use one reasoning update with independent Pool queries or one terminal decision. " + split_hint,
     )
 
 
@@ -162,13 +171,18 @@ def diagnosis_native_actions(
     capabilities: CapabilityRegistry | None = None, allow_pool_queries: bool = False,
 ) -> tuple[NativeDiagnosisCall, ...]:
     special = {"conclude", "abstain", *_GRAPH_TOOLS}
+    names = tuple(call["function"]["name"] for call in calls)
+    split_hint = PROPOSAL_CALL_ORDER if "propose_hypotheses" in names else ""
     return validate_native_actions(
         calls, exposed_tools(tools), bind_diagnosis_action,
         first_action=first_action, role="diagnosis", audit=audit,
         case_id=case_id, capabilities=capabilities,
         check_batch=(
-            lambda actions: _check_reasoning_batch(actions, allow_pool_queries=allow_pool_queries)
-        ) if first_action and any(call["function"]["name"] in special for call in calls) else None,
+            lambda actions: _check_reasoning_batch(
+                actions, allow_pool_queries=allow_pool_queries, names=names, split_hint=split_hint,
+            )
+        ) if first_action and special.intersection(names) else None,
+        split_hint=split_hint,
     )
 
 

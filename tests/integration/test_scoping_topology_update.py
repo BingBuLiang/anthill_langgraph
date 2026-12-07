@@ -418,7 +418,7 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
             assert {row["id"] for row in (*pack["topology"]["nodes"], *pack["topology"]["edges"])} == set(
                 handoff["topology_refs"]
             )
-            assert len(payload["evidence_working_set"]) == 2
+            assert len(payload["evidence_working_set"]) == 1
             assert not pack.get("leads")
             return tools_reply("abstain", {"reason": "The far-end dependency remains unverified."})
 
@@ -579,7 +579,8 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
     deliveries = events(result, "evidence_window_delivered")
     child = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
     gda = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
-    assert {row["observation_id"] for row in child} == {row["observation_id"] for row in gda}
+    [preview] = gda
+    assert preview["observation_id"] in {row["observation_id"] for row in child}
     assert not {row["receipt_id"] for row in child} & {row["receipt_id"] for row in gda}
     [stopped] = events(result, "diagnosis_stopped")
     assert not {row["observation_id"] for row in child} & {

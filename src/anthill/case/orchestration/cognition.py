@@ -316,7 +316,13 @@ def stage_cognition(
 
     def allocate(alias: str, kind: str, field: str) -> str:
         if not fullmatch(r"local:[A-Za-z0-9_][A-Za-z0-9_.-]{0,57}", alias) or alias in aliases:
-            raise ReferenceIssue("COGNITION_REF", "WRONG_TYPE", field, alias)
+            guidance = (
+                "Omit ref and resubmit propose_hypotheses. The Host generates the formal hyp: ID. "
+                "If you supply an alias, make it unique in this response and use local:<name>."
+                if kind == "hyp" else
+                "Use a unique local:<name> alias for each new Claim in this submission."
+            )
+            raise ReferenceIssue("COGNITION_REF", "WRONG_TYPE", field, alias, guidance=guidance)
         aliases[alias] = _allocate_ref(state.case_id, tool_call, kind, alias)
         return aliases[alias]
 
@@ -366,9 +372,19 @@ def stage_cognition(
             for row in basis
         )
 
-    def add_hypothesis(ref: str, payload: dict) -> None:
-        if any(device not in devices for device in payload["fault_targets"]):
-            raise ContractViolation("UNKNOWN_FAULT_TARGET: use an attested device")
+    def add_hypothesis(ref: str, payload: dict, field: str, *, creating: bool = False) -> None:
+        for index, device in enumerate(payload["fault_targets"]):
+            if device not in devices:
+                omit = ("Omit fault_targets if attribution is uncertain."
+                        if creating else "Omit fault_targets to keep the current targets.")
+                raise ReferenceIssue(
+                    "UNKNOWN_FAULT", "TARGET", f"{field}[{index}]", device,
+                    guidance=f"Use an exact permitted device ID from allowed_fault_targets. {omit}",
+                    details={
+                        "value": device,
+                        "allowed_fault_targets": sorted(name for name in devices if task.allows_fault_target(name)),
+                    },
+                )
         ensure_hypothesis_fault_targets(task, payload["fault_targets"], hypothesis_id=ref)
         row = Hypothesis.model_validate(payload)
         hypotheses.append(row)
@@ -385,6 +401,7 @@ def stage_cognition(
                     "rationale": item.rationale,
                     "fault_targets": item.fault_targets,
                 },
+                f"hypotheses[{index}].fault_targets", creating=True,
             )
             grounds(
                 tuple(
@@ -413,7 +430,7 @@ def stage_cognition(
             payload["evidence_assessment"] = None
         if "status" in action.model_fields_set:
             payload["evidence_assessment"] = action.status
-        add_hypothesis(action.ref, payload)
+        add_hypothesis(action.ref, payload, "fault_targets")
         basis = tuple(source(ref, f"basis_refs[{i}]") for i, ref in enumerate(action.basis_refs))
         subject = target(action.ref, "ref")
         if "status" in action.model_fields_set:

@@ -915,8 +915,12 @@ class _VerificationAssignmentSession:
                 raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
             self.verifier_access.resolve_span(ref, field, delivered=delivered)
             return ref
-        row = self.resolve_report_evidence(ref, field, delivered=delivered)
+        candidate = self.runner.session.ledger.get(ref)
+        raw = candidate is not None and candidate.fact.get("kind") == "raw_cli"
+        row = self.resolve_report_evidence(ref, field, delivered=delivered and not raw)
         if row.fact.get("kind") == "raw_cli":
+            if self.verifier_access is not None:
+                raise self.verifier_access.raw_cognition_issue(row.observation_id, field, ref, delivered=delivered)
             raise ReferenceIssue("EVIDENCE", "QUOTE_REQUIRED", field, ref)
         return evidence_pin(row)
 

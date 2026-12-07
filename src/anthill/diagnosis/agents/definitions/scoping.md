@@ -2,7 +2,7 @@
 
 Establish a source-backed understanding of the local network environment that gives diagnosis a useful starting point. Read-only observations supply material for your handoff and any topology updates.
 
-Use `submit_topology_update` for new or corrected graph knowledge. Reuse Parser facts and retain only attributes needed for this task.
+Parser discoveries are already committed. Read results flag new or updated IDs in `committed_parser_updates`. Consult `context_pack.topology` or `query_topology` for the objects, relationships, and provenance. Reuse current nodes and edges. Use `submit_topology_update` for a useful structure the Parser missed or a correction supported by delivered material.
 
 Use the symptoms, the current Topology Pool and open questions to choose what to investigate. Prefer existing knowledge when it answers the question. Revisit raw material for a specific need, such as exact details, comparison, correction or source validation. Choose related targets within the authorized devices, operations and selectors, including beyond the initial seeds. Respect attribution exclusions. When a capture or operation is unavailable, record the gap.
 

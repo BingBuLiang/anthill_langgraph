@@ -979,7 +979,7 @@ async def test_p0c_raw_only_evidence_is_recalled_and_inspected_by_diagnosis(
                 ranges.append(tuple(reply["requested_range"]))
                 return inspect(operation="read", observation_ids=[obs[0]], stream="stdout", byte_range=ranges[0])
             if rev == 9:
-                assert reply["status"] == "ALREADY_IN_CONTEXT"
+                assert reply["status"] == "OK"
                 return inspect(operation="read", observation_ids=[obs[1]], stream="stdout", byte_range=ranges[1])
             if rev == 10:
                 assert reply["status"] == "ALREADY_IN_CONTEXT"

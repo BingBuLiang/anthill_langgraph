@@ -906,7 +906,7 @@ class TurnAdmissionService:
                 session.require_current_model_context()
             first_event = len(session.trace.events)
             windows = payload.get("evidence_working_set", [])
-            new_refs = list(session.access.confirm_working_set(invocation, windows))
+            new_refs = list(session.access.confirm_working_set(invocation, windows, fold_idle=True))
             new_refs.extend(session.access.delivered(feedback, invocation))
             metadata_delivered = (
                 self.progress.pending_metadata_delivery and isinstance(feedback, dict)
@@ -1109,7 +1109,7 @@ class TurnAdmissionService:
                 ]}
             result["evidence_access_feedback"] = checked
             batch_feedback.append(checked)
-        handoffs, handoff_ranges = self._general_handoffs(invocation)
+        handoffs, handoff_ranges = self._general_handoffs(invocation, scoping_preview=not terminal)
         all_feedback = [row for row in (feedback, *batch_feedback, *handoffs) if row is not None]
 
         def fits_windows(windows: list[dict]) -> bool:
@@ -1175,29 +1175,33 @@ class TurnAdmissionService:
             self.pending_pool_metadata.clear()
 
     def _general_handoffs(
-        self, invocation: str,
+        self, invocation: str, *, scoping_preview: bool,
     ) -> tuple[list[dict], dict[tuple[str, int, int | None], tuple[int, int]]]:
         access = self.session.access
         assert access is not None
         locators = dict.fromkeys(self.session.verification_handoff_windows)
+        sources = {row.observation_id: row for row in self.session.committed_observations}
+        # The handoff already includes structured facts and archive locators.
+        # Give the recipient one fresh sample under its own authorization.
         if (
-            (handoff := self.projector.general_scoping) is not None
+            scoping_preview and access.raw_turn_capacity()
+            and (handoff := self.projector.general_scoping) is not None
             and handoff.delegation_id != self.scoping.delivered_scoping_id
         ):
-            raw_evidence = {
+            raw_observations = {
                 row.observation_id for row in self.session.ledger.active_for_case(self.session.case.case_id)
                 if row.fact.get("kind") == "raw_cli"
             }
-            for row in self.session.committed_observations:
-                if row.observation_id in handoff.observation_refs and (
-                    row.observation_id in raw_evidence or row.status is not ObservationStatus.SUCCEEDED
+            for row in reversed(self.session.committed_observations):
+                if (
+                    row.observation_id in handoff.observation_refs
+                    and row.observation_id in raw_observations
+                    and row.status is ObservationStatus.SUCCEEDED
+                    and self.session.permits_general_source(row)
+                    and access.archived_stdout_hint(row.observation_id)
                 ):
-                    locators[row.observation_id, 0, None] = None
-            for ref in handoff.span_refs:
-                if (span := access.visible_span(ref)) is not None and span.stream == "stdout":
-                    if (span.observation_id, 0, None) not in locators or span.end_byte > MAX_WINDOW_BYTES:
-                        locators[span.observation_id, span.start_byte, span.end_byte] = None
-        sources = {row.observation_id: row for row in self.session.committed_observations}
+                    locators.setdefault((row.observation_id, 0, None), None)
+                    break
         feedbacks = []
         staged = {}
         for index, locator in enumerate(locators):

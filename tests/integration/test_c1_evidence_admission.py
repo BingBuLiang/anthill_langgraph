@@ -134,7 +134,9 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
             sources = {
                 ref
                 for node in pack["topology"]["nodes"]
-                for origin in node.get("attribute_sources", {}).get("reported_ip_prefix", [])
+                for origin in node.get("attribute_sources", {}).get(
+                    node.get("same_attribute_sources_as", {}).get("reported_ip_prefix", "reported_ip_prefix"), []
+                )
                 for ref in origin["refs"]
             }
             refs["e25"] = sorted(sources - projected)[0]
