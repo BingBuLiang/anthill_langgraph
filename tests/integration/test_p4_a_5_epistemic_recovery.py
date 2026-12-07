@@ -5,7 +5,6 @@ import subprocess
 import sys
 
 import pytest
-from native_tool_fixture import ScriptedVerificationFixture
 from test_p4_a_1_vertical_slices import (
     IMPORT_CONFIG,
     DirectRouteModel,
@@ -103,7 +102,7 @@ async def test_identical_diagnosis_event_replay_rejects_conflicting_payload(tmp_
         assert tx.diagnosis_events(CASE) == events
 
 
-class FourStateVerificationModel(ScriptedVerificationFixture, DirectRouteModel):
+class FourStateVerificationModel(DirectRouteModel):
     states = ("PROVISIONAL", "SUPPORTED", "REFUTED", "UNDETERMINED")
     proposition = "The route observation is sufficient to explain the CE symptom."
 
@@ -115,91 +114,64 @@ class FourStateVerificationModel(ScriptedVerificationFixture, DirectRouteModel):
         self.inspected = False
         self.gda_assessment = "PROVISIONAL" if final_state == "UNDETERMINED" else "UNDETERMINED"
 
-    async def propose(self, role, instructions, payload, schema):
-        if role == "diagnosis.scoping" or (role == "diagnosis.general" and not self.calls):
-            return await super().propose(role, instructions, payload, schema)
-        if role == "diagnosis.verifier":
-            if not self.inspected:
-                self.inspected = True
-                evidence = payload["context"]["evidence_summary"][0]
-                return schema.model_validate({"action": inspect_stdout(evidence["observation_id"], "10.10.10.0/24")})
-            graph = payload["context"].get("cognition_graph") or {}
-            claim = next((node for node in graph.get("nodes", ()) if node["kind"] == "claim"), None)
-            if len(self.verifier_states) == len(self.states):
-                assert claim["evaluations"][0]["status"] == self.states[-1]
-                return schema.model_validate({"action": {
-                    "kind": "REPORT_VERIFICATION", "status": self.states[-1],
-                    "rationale": f"Agent's scoped review is {self.states[-1]}.",
-                    "basis_refs": [claim["ref"]],
-                    "unresolved": ["The original control-plane condition remains uncertain."],
-                }})
-            from native_tool_fixture import report_material
+    async def propose_tools(self, role, instructions, messages, tools):
+        from native_tool_fixture import native_call, native_payload, report_material
 
-            if claim is None:
-                self.receipt = report_material(payload, "10.10.10.0/24")
-            state = self.states[len(self.verifier_states)]
-            self.verifier_states.append(state)
-            return schema.model_validate({"action": {
-                "kind": "SUBMIT_CLAIMS", "claims": [{
-                    "ref": claim["ref"] if claim else "local:route",
-                    "statement": "The captured local routing view explains the scoped symptom.",
-                    "status": state, "rationale": f"Agent's local evaluation is {state}.",
-                    "basis_refs": [self.receipt],
-                }],
-            }})
-        assert role == "diagnosis.general"
-        self.calls += 1
-        if self.calls == 2:
-            self.evidence_id = payload["context_pack"]["evidence_summary"][0]["evidence_id"]
-            return schema.model_validate(
-                {
-                    "hypotheses": [
-                        {
-                            "ref": "H",
-                            "mechanism": "A route failure explains the incident.",
-                            "rationale": "A broader hypothesis about the fault.",
-                            "fault_targets": ["CE"],
-                        }
-                    ],
-                    "action": {
-                        "kind": "VERIFY_OPEN",
-                        "goal": {
-                            "mode": "premise",
-                            "question": self.proposition,
-                            "related_hypotheses": ["H"],
-                        },
-                        "targets": [
-                            {
-                                "device": "CE",
-                                "vrf": "default",
-                                "afi_safi": "ipv4",
-                                "table": "loc_rib",
-                                "prefix": "10.10.10.0/24",
-                            },
-                            {"device": "CE"},
-                        ],
-                    },
-                }
-            )
-        pack = payload["context_pack"]
-        if self.calls == 3:
+        if role != "diagnosis.verifier":
+            return await super().propose_tools(role, instructions, messages, tools)
+        payload = native_payload(messages)
+        if not self.inspected:
+            self.inspected = True
+            return native_call("inspect_evidence", {"request": inspect_stdout(
+                self.observation_id, self.prefix,
+            )["request"]})
+        graph = payload["context"].get("cognition_graph") or {}
+        claim = next((node for node in graph.get("nodes", ()) if node["kind"] == "claim"), None)
+        if len(self.verifier_states) == len(self.states):
+            assert claim["evaluations"][0]["status"] == self.states[-1]
+            return native_call("report", {
+                "status": self.states[-1], "rationale": f"Agent's scoped review is {self.states[-1]}.",
+                "basis_refs": [claim["ref"]],
+                "unresolved": ["The original control-plane condition remains uncertain."],
+            })
+        if claim is None:
+            self.receipt = report_material(payload, self.prefix)
+        state = self.states[len(self.verifier_states)]
+        self.verifier_states.append(state)
+        return native_call("submit_claims", {"claims": [{
+            "ref": claim["ref"] if claim else "local:route",
+            "statement": "The captured local routing view explains the scoped symptom.",
+            "status": state, "rationale": f"Agent's local evaluation is {state}.",
+            "basis_refs": [self.receipt],
+        }]})
+
+    def general_action(self, payload):
+        from native_tool_fixture import native_call, report_material
+
+        if self.calls <= 3:
+            return super().general_action(payload)
+        [hypothesis] = payload["committed_hypothesis_refs"]
+        if self.calls == 4:
+            return native_call("verify_open", {
+                "goal": {"mode": "premise", "question": self.proposition, "related_hypotheses": [hypothesis]},
+                "targets": [{"device": "CE", **self.route_scope, "prefix": self.prefix}, {"device": "CE"}],
+            })
+        if self.calls == 5:
             self.report = payload["feedback"]
-            [claim] = self.report.claims
-            assert any(row["ref"] == claim.ref for row in pack["cognition_graph"]["nodes"])
-            assert pack["epistemic_state"]["hypotheses"][0].get("evidence_assessment") is None
-            [source] = pack["evidence_summary"]
-            return schema.model_validate({"action": inspect_stdout(
-                source["observation_id"], "10.10.10.0/24",
-            )})
-        return schema.model_validate({
-            "hypotheses": [{
-                "ref": "H",
-                "rationale": "The Verifier addressed a scoped proposition. The full incident is open.",
-                "evidence_assessment": self.gda_assessment,
-                "supports": [{"meaning": "The observed route", "basis_ids": [self.evidence_id]}],
-            }],
-            "action": {"kind": "ABSTAIN", "reason": "The investigation leaves a material gap."},
-        })
+            graph = payload["context_pack"]["cognition_graph"]
+            [claim] = self.report["basis_refs"]
+            assert any(row["ref"] == claim for row in graph["nodes"])
+            assert payload["context_pack"]["epistemic_state"]["hypotheses"][0].get("evidence_assessment") is None
+            return native_call("inspect_evidence", {"request": inspect_stdout(
+                self.observation_id, self.prefix,
+            )["request"]})
+        if self.calls == 6:
+            return native_call("revise_hypothesis", {
+                "ref": hypothesis, "status": self.gda_assessment,
+                "rationale": "The verifier addressed a scoped proposition. The full incident is open.",
+                "basis_refs": [report_material(payload, self.prefix)],
+            })
+        return native_call("abstain", {"reason": "The investigation leaves a material gap."})
 
 
 @pytest.mark.asyncio
@@ -218,7 +190,11 @@ async def test_four_states_flow_to_gda_without_auto_stop_and_survive_sqlite_reco
         (row["kind"], row["payload"]) for row in result.diagnosis_trace
         if row["kind"] in {"diagnosis_turn_rejected", "verification_report"}
     ]
-    report = model.report
+    from anthill.contracts.goals import VerificationReport
+
+    report = VerificationReport.model_validate(next(
+        row["payload"] for row in result.diagnosis_trace if row["kind"] == "verification_report"
+    ))
     assert report.goal_question == model.proposition
     assert report.conclusion == final_state
     assert report.rationale == f"Agent's scoped review is {final_state}."
@@ -358,7 +334,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                 assert payload["decision_input"]["action_availability"]["VERIFY_OPEN"] == {
                     "available": True, "target_devices": ["CE"],
                 }
-                return reply("submit_reasoning_update", {"hypotheses": [
+                return reply("propose_hypotheses", {"hypotheses": [
                     {"ref": "local:H", "mechanism": "The routing view explains the symptom.",
                      "rationale": "Check the route."},
                     {"ref": "local:H2", "mechanism": "CE import policy suppresses the route.",
@@ -385,9 +361,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                 assert report["observation_refs"] and report["basis_refs"][0].startswith("receipt:")
                 assert report["stop_reason"] == "AGENT_STOPPED"
                 [follow_up] = report["unresolved"]
-                return reply("submit_reasoning_update", {"hypotheses": [
-                    {"ref": "H2", "rationale": follow_up},
-                ]})
+                return reply("revise_hypothesis", {"ref": "H2", "rationale": follow_up})
             return reply("abstain", {"reason": "The broader mechanism remains open."})
         assert "Scoping" in system and "tools" not in wire
         return completion(content={"seed_hints": ["CE"]})
@@ -427,7 +401,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
     assert actions[0]["resources"].get("NETWORK_READ", 0) == 0
     assert actions[-1]["outcome"] == "STOPPED"
     report = next(row["payload"] for row in result.diagnosis_trace if row["kind"] == "verification_report")
-    assert report["status"] == "UNRESOLVED"
+    assert report["conclusion"] == final_state and report["execution_outcome"] == "COMPLETED"
     assert "obligations" not in report
 
 
@@ -563,7 +537,7 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, mon
             }],
             "causal_adequacy": {"rationale": "The applied import policy suppresses the matching path.",
                                 "evidence_refs": [refs["config"]]},
-            "explained_symptoms": ["s1"],
+            "explained_symptoms": ["symptom-1"],
         })
 
     def provider(request):

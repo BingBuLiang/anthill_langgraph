@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import Field, JsonValue, StringConstraints, model_validator
+from pydantic import Field, StringConstraints, model_validator
 
 from anthill.contracts.base import StrictModel
 
@@ -113,8 +113,16 @@ class Relation(StrictModel):
     producer: Producer
 
 
+class Hypothesis(StrictModel):
+    ref: Ref
+    mechanism: Text
+    rationale: Text
+    fault_targets: tuple[Ref, ...] = ()
+    evidence_assessment: EvidenceAssessment | None = None
+
+
 class CognitionCommit(StrictModel):
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     case_id: str
     producer: Producer
     invocation: str
@@ -122,7 +130,7 @@ class CognitionCommit(StrictModel):
     request_digest: str
     local_refs: dict[str, str] = Field(default_factory=dict)
     revision: int
-    hypotheses: tuple[dict[str, JsonValue], ...] = ()
+    hypotheses: tuple[Hypothesis, ...] = ()
     hypothesis_evaluation_basis: dict[str, tuple[BoundRef, ...]] = Field(default_factory=dict)
     claims: tuple[Claim, ...] = ()
     evaluations: tuple[ClaimEvaluation, ...] = ()

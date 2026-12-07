@@ -8,7 +8,7 @@ from anthill.contracts.enums import NextAction
 from anthill.contracts.network import ReadRequest
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 
-EMPTY = {"hypotheses": [], "critical_unknowns": []}
+EMPTY = {}
 READ = {
     "device": "CE",
     "operation": "READ_DEVICE_CONFIG",
@@ -51,7 +51,8 @@ def test_read_deduplication_is_query_and_version_bound() -> None:
 
 
 def test_gate_uses_only_active_hypotheses() -> None:
-    rows = tuple(HypothesisStateSummary(ref=ref, assessment=status) for ref, status in (
-        ("active", "PROPOSED"), ("refuted", "REFUTED"), ("retired", "RETIRED"),
-    ))
+    rows = tuple(HypothesisStateSummary(
+        ref=ref, mechanism="An interface fault", rationale="Check interface behavior",
+        evidence_assessment=status,
+    ) for ref, status in (("active", None), ("refuted", "REFUTED")))
     assert _active_hypothesis_refs(rows) == {"active"}

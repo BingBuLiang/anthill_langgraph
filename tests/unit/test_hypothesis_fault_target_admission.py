@@ -13,10 +13,10 @@ r"""L4 假设准入的归因闸门（P0-1）单元测试。
 
 from __future__ import annotations
 
-import pytest
-from pydantic import ValidationError
 
-from anthill.case.orchestration.diagnosis import _cli_admission_issue, _review_turn
+from anthill.case.orchestration.diagnosis import (
+    _cli_admission_issue,
+)
 from anthill.contracts.case import DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
 from anthill.contracts.context_pack import (
@@ -34,12 +34,6 @@ from anthill.contracts.errors import CliCommandDenied
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.scopes import ScopeReadiness
-from anthill.diagnosis.general_diagnosis.supervisor import (
-    AbstainAction,
-    DiagnosisTurn,
-    Hypothesis,
-    HypothesisAdmissionIssue,
-)
 
 
 def _task(
@@ -113,132 +107,6 @@ def _pack(*, finding_summaries: tuple[FindingSummary, ...] = ()) -> ContextPack:
     )
 
 
-def _turn(*, hypotheses: tuple[Hypothesis, ...]) -> DiagnosisTurn:
-    return DiagnosisTurn(
-        hypotheses=hypotheses,
-        critical_unknowns=(),
-        action=AbstainAction(reason="unit-test abstain placeholder"),
-    )
-
-
-def _hypothesis(
-    ref: str, *, fault_targets=(), finding_refs=(), assessment="PROPOSED"
-) -> Hypothesis:
-    return Hypothesis(
-        ref=ref,
-        mechanism=f"{ref} mechanism",
-        rationale=f"{ref} rationale",
-        assessment=assessment,
-        supports=({"meaning": "Evidence from the comparison device", "basis_ids": finding_refs},)
-        if finding_refs else (),
-        fault_targets=fault_targets,
-    )
-
-
-def test_proposed_hypothesis_naming_excluded_fault_target_is_rejected_structured() -> None:
-    task = _task()
-    verdict = _review_turn(
-        _turn(hypotheses=(_hypothesis("H1", fault_targets=("ISP",)),)),
-        context=_pack(),
-        task=task,
-        known_hypotheses=set(),
-        required_stop=None,
-    )
-    assert verdict is not None
-    assert verdict.reason == "EXCLUDED_FAULT_TARGET"
-    assert verdict.rejected_hypothesis_refs == ("H1",)
-    assert verdict.rejected_fault_targets == ("ISP",)
-    assert verdict.constraints == ("ISP",)
-
-    # 反馈是结构化且可直接交给模型下一轮修复的 JSON。
-    assert isinstance(verdict.feedback, dict)
-    issue = HypothesisAdmissionIssue.model_validate(verdict.feedback)
-    assert issue.code == "EXCLUDED_FAULT_TARGET"
-    assert issue.rejected_hypothesis_refs == ("H1",)
-    assert issue.rejected_fault_targets == ("ISP",)
-    assert issue.constraints == ("ISP",)
-    assert issue.retryable is True
-    assert "evidence" in issue.reason and "fault target" in issue.reason
-
-
-def test_revision_retained_hypothesis_cannot_bypass_excluded_fault_target() -> None:
-    # RETAINED 是对已受理假设的修订：ref 必须在已知集合里，且该路径也过闸。
-    task = _task()
-    verdict = _review_turn(
-        _turn(hypotheses=(_hypothesis("H1", fault_targets=("ISP",), assessment="RETAINED"),)),
-        context=_pack(),
-        task=task,
-        known_hypotheses={"H1"},
-        required_stop=None,
-    )
-    assert verdict is not None
-    assert verdict.reason == "EXCLUDED_FAULT_TARGET"
-    assert verdict.rejected_hypothesis_refs == ("H1",)
-    assert verdict.rejected_fault_targets == ("ISP",)
-
-
-def test_excluded_device_evidence_source_is_not_rejected() -> None:
-    # 假设引用“被排除设备 ISP 上”的 Finding 作为证据来源，但 fault_targets 不指向它：
-    # 这是合法背景，不构成归因。只有 fault_targets 才受 E 约束。
-    task = _task()
-    verdict = _review_turn(
-        _turn(
-            hypotheses=(
-                _hypothesis(
-                    "H1",
-                    fault_targets=(),
-                    finding_refs=("finding:isp",),
-                ),
-            )
-        ),
-        context=_pack(finding_summaries=(_finding_summary("finding:isp", "ISP"),)),
-        task=task,
-        known_hypotheses=set(),
-        required_stop=None,
-    )
-    assert verdict is None
-
-
-def test_denied_read_device_is_not_an_attribution_rejection() -> None:
-    # 读 ≠ 归因：被剥夺读取权的设备（D_read）不等于排除归因（E）。
-    # 本闸门只校验 E；D_read 由读取授权层负责，不在假设准入处误拒。
-    task = _task(excluded=frozenset({"CORE1"}), denied_read=frozenset({"CORE2"}))
-    verdict = _review_turn(
-        _turn(hypotheses=(_hypothesis("H1", fault_targets=("CORE2",)),)),
-        context=_pack(),
-        task=task,
-        known_hypotheses=set(),
-        required_stop=None,
-    )
-    assert verdict is None
-
-
-def test_mixed_targets_reject_only_the_excluded_device() -> None:
-    task = _task()
-    verdict = _review_turn(
-        _turn(hypotheses=(_hypothesis("H1", fault_targets=("CE", "ISP")),)),
-        context=_pack(),
-        task=task,
-        known_hypotheses=set(),
-        required_stop=None,
-    )
-    assert verdict is not None
-    assert verdict.rejected_fault_targets == ("ISP",)
-    assert verdict.constraints == ("ISP",)
-
-
-def test_hypothesis_fault_targets_are_structured_and_unique() -> None:
-    with pytest.raises(ValidationError, match="fault_targets must be unique"):
-        _hypothesis("H1", fault_targets=("ISP", "ISP"))
-    # 空 fault_targets 合法：不是每一条假设都必须点名归因设备。
-    assert _hypothesis("H2").fault_targets == ()
-
-
-def test_hypothesis_accepts_ten_fault_targets() -> None:
-    targets = tuple(f"DEVICE_{index}" for index in range(10))
-    assert _hypothesis("H1", fault_targets=targets).fault_targets == targets
-
-
 def test_cli_command_denial_exposes_exact_device_catalog() -> None:
     issue = _cli_admission_issue(CliCommandDenied(
         code="COMMAND_FAMILY_DENIED",
@@ -254,16 +122,3 @@ def test_cli_command_denial_exposes_exact_device_catalog() -> None:
         "device": "CORE_SW_01",
         "allowed_commands": ["display ip routing-table", "display current-configuration"],
     }
-
-
-def test_issue_does_not_lose_rejected_objects_across_serialization() -> None:
-    issue = HypothesisAdmissionIssue(
-        code="EXCLUDED_FAULT_TARGET",
-        rejected_hypothesis_refs=("H1",),
-        rejected_fault_targets=("ISP",),
-        constraints=("ISP",),
-        reason="EXCLUDED_FAULT_TARGET: repair and re-propose.",
-    )
-    restored = HypothesisAdmissionIssue.model_validate_json(issue.model_dump_json())
-    assert restored == issue
-    assert restored.rejected_fault_targets == ("ISP",)

@@ -585,7 +585,7 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
     assert not {row["receipt_id"] for row in child} & {row["receipt_id"] for row in gda}
     [stopped] = events(result, "diagnosis_stopped")
     assert not {row["observation_id"] for row in child} & {
-        node["id"] for node in stopped["explanation_graph"]["nodes"]
+        node["ref"] for node in stopped["cognition_graph"]["nodes"]
     }
     (tmp_path / "scoping-proof.json").write_text(json.dumps({
         "scoping_requests": scoping_requests,
@@ -678,23 +678,23 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
             assert need["answer_refs"] == [refs["evidence"]]
             [resolved] = [row for row in pack["context_needs"]["resolved"] if row["need_id"] == refs["peer-need"]]
             assert resolved["resolution_refs"] == [refs["evidence"]]
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+            return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:upstream", "mechanism": "The peer session may be unavailable.",
                 "rationale": "Check whether the session is available to carry routes.",
                 "basis_refs": [refs["peer"]],
             }]})
         [hypothesis] = pack["epistemic_state"]["hypotheses"]
-        assert hypothesis["basis_refs"] == [refs["peer"]]
+        [ground] = pack["cognition_graph"]["relations"]
+        assert ground["source"]["ref"] == refs["peer"] and ground["relation"] == "GROUNDS"
         if general == 2:
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
-                "ref": hypothesis["ref"],
-                "supports": [{"meaning": "A peer was recorded.", "basis_ids": [refs["peer"]]}],
+            return tools_reply("submit_claims", {"relations": [{
+                "target_ref": hypothesis["ref"], "relation": "SUPPORTS", "source_ref": refs["peer"],
+                "reason": "A peer was recorded.",
             }]})
         if general == 3:
             issue = payload["admission_feedback"]
             assert issue["code"] == "STRUCTURE_NO_DIRECTIONAL_BASIS"
-            assert "neutral context in basis_refs" in issue["next_step"]
-            assert "INSPECT_EVIDENCE" in issue["next_step"]
+            assert "GROUNDS" in issue["next_step"] and "Evidence" in issue["next_step"]
             return tools_reply("query_topology", {"mode": "GET_NODE", "node_ref": refs["peer"]})
         assert pack["evidence_access_feedback"]["node"]["id"] == refs["peer"]
         return tools_reply("abstain", {"reason": "Independent route evidence is required."})
@@ -722,9 +722,9 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     assert (scoping, general) == (4, 4)
     assert len(events(result, "scoping_topology_committed")) == 2
-    [accepted] = [row for row in events(result, "diagnosis_turn") if row.get("structure_basis")]
-    [frozen] = accepted["structure_basis"].values()
-    assert frozen[refs["peer"]]["attributes"] == {"oper_status": "Established"}
+    [accepted] = events(result, "cognition_committed")
+    [ground] = accepted["relations"]
+    assert ground["source"]["ref"] == refs["peer"] and ground["relation"] == "GROUNDS"
     with store.transaction(write=False) as tx:
         graph = tx.topology(result.case_id)
         assert set(graph.edges) == {refs["parser_edge"]}
@@ -745,8 +745,7 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
 
     async def recovered_basis(accepted_epochs):
         recovered = await restarted.recover_diagnosis(result.case_id, current_epochs=accepted_epochs)
-        [hypothesis] = recovered["current_epistemic"]["epistemic_state"]["hypotheses"]
-        return hypothesis["basis_refs"]
+        return [row["source"]["ref"] for row in recovered["current_epistemic"]["cognition_graph"]["relations"]]
 
     assert await recovered_basis(epochs) == [refs["peer"]]
     assert await recovered_basis(epochs.model_copy(update={"state_epoch": "new-epoch"})) == []
@@ -756,7 +755,6 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
     with store.transaction() as tx:
         tx.replace_topology(graph, changed)
     assert await recovered_basis(epochs) == []
-    assert frozen[refs["peer"]]["attributes"] == {"oper_status": "Established"}
 
 
 @pytest.mark.parametrize("fault", ["retry-503", "cancel"])

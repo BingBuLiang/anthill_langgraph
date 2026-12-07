@@ -7,13 +7,13 @@ from datetime import UTC, datetime, timedelta
 from typing import TypeVar
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.verification_admission import (
     issue_verification_assignment,
 )
-from anthill.case.orchestration.verification_host import VerificationHost, goal_is_answered
+from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
 from anthill.contracts.context_pack import (
@@ -23,27 +23,18 @@ from anthill.contracts.enums import (
     BudgetResource,
     CaseStatus,
 )
-from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.contracts.errors import PermissionDenied
 from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.goals import (
-    AssessmentPremise,
-    AssessmentRecord,
-    EvaluateAction,
-    GoalResolutionStatus,
     VerificationGoal,
     VerificationGoalProposal,
     VerificationPurpose,
-    VerificationTurnProposal,
 )
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
-from anthill.diagnosis.hypothesis_verification.agent import HypothesisVerificationAgent
 from anthill.diagnosis.hypothesis_verification.planner import (
-    FakeVerificationPlanner,
     ModelVerificationPlanner,
 )
-from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.network.adapters.fake import FakeReadGateway
 from anthill.network.capabilities import containerlab_capabilities
 from anthill.verification.checkers.runtime import VerificationRuntime
 from anthill.verification.predicates import build_first_registry
@@ -96,7 +87,6 @@ def _open_goal(case_id: str = "case:p4a1", scope_id: str = "scope:case:p4a1") ->
         requested_scope_ref=scope_id,
         evaluation_context_ref=f"eval:{case_id}",
         hypothesis_refs=("h-mtu",),
-        critical_unknown_refs=(),
         expected_decision_impact="Determine whether MTU mismatch holds on CE-ISP link.",
     )
 
@@ -171,10 +161,6 @@ def _host_env(
             config_epoch="cfg:1", state_epoch="st:1", checker_model_version="bgp-route-v1"
         ),
         now=lambda: NOW + timedelta(seconds=1),
-        has_span=has_span,
-        available_knowledge_refs=available_knowledge_refs,
-        available_interpretation_refs=available_interpretation_refs,
-        grounded_interpretation_refs=grounded_interpretation_refs,
     )
     return host, assignment, budget, perms
 
@@ -187,7 +173,6 @@ def _host_env(
 def test_open_goal_without_cu_and_without_requested_operation() -> None:
     case, scope = _case_and_scope()
     goal = _open_goal(case.case_id, scope.scope_id)
-    assert goal.critical_unknown_refs == ()
     assert goal.hypothesis_refs == ("h-mtu",)
 
     call = VerificationGoalProposal(
@@ -212,25 +197,6 @@ def test_open_goal_without_cu_and_without_requested_operation() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_assessment_premise_forbids_authority_fields() -> None:
-    for forbidden in (
-        {"authority": "runtime"},
-        {"producer_ref": "checker:x"},
-        {"case_id": "case:other"},
-        {"truth_value": "TRUE"},
-        {"overall_assessment": "SUPPORTED"},
-        {"conclude_eligible": True},
-    ):
-        with pytest.raises(ValidationError):
-            AssessmentPremise.model_validate(
-                {
-                    "statement": "CE eth0 MTU is 1500.",
-                    "assessment": "SUPPORTED",
-                    "span_refs": ["span:1"],
-                    "explanation": "Observed.",
-                    **forbidden,
-                }
-            )
 
 
 # --------------------------------------------------------------------------- #
@@ -238,310 +204,20 @@ def test_assessment_premise_forbids_authority_fields() -> None:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("reference_field", ["finding_refs", "basis_refs"])
-@pytest.mark.parametrize("current", [True, False])
-def test_delivered_finding_reference_requires_current_finding(reference_field, current):
-    from anthill.contracts.claims import AtomicClaim
-
-    case, scope = _case_and_scope()
-    host, assignment, _, _ = _host_env(
-        case=case, scope=scope, goal=_open_goal(case.case_id, scope.scope_id),
-    )
-    claim = AtomicClaim.model_validate({
-        "predicate": "EXISTS",
-        "subject": {"object_type": "BGP_PEER", "identity": {
-            "device": "CE", "peer": "192.0.2.1", "vrf": "default",
-        }},
-        "scope": {"device": "CE"},
-    })
-    host.set_assessment_context(
-        available_finding_ids=lambda: {"finding:current"} if current else set(),
-        delivered_finding_claims=lambda: {"finding:current": claim},
-        finding_check=lambda _: True,
-    )
-    host.begin(assignment)
-    try:
-        result = host.admit(assignment, EvaluateAction.model_validate({
-            "kind": "EVALUATE",
-            "assessments": [{
-                "statement": "The CE peer exists.", "assessment": "SUPPORTED",
-                reference_field: ["finding:current"],
-                "finding_claim": claim.model_dump(mode="json"),
-                "explanation": "The delivered Finding supports the peer.",
-            }],
-        }))
-        if current:
-            [record] = result.accepted_assessments
-            assert record.proposal.finding_refs == ("finding:current",)
-            assert record.proposal.basis_refs == ()
-            assert not result.rejected_assessments
-        else:
-            assert not result.accepted_assessments
-            assert result.rejected_assessments[0].code == "INVALID_FINDING_REFERENCE"
-    finally:
-        host.close(assignment)
 
 
-@pytest.mark.parametrize("delivery_callback", [None, dict])
-def test_current_finding_must_also_be_delivered_to_the_verifier(delivery_callback):
-    case, scope = _case_and_scope()
-    host, assignment, _, _ = _host_env(
-        case=case, scope=scope, goal=_open_goal(case.case_id, scope.scope_id),
-    )
-    host.set_assessment_context(
-        available_finding_ids=lambda: {"finding:current"},
-        delivered_finding_claims=delivery_callback,
-    )
-    host.begin(assignment)
-    try:
-        admission = host.admit(assignment, EvaluateAction.model_validate({
-            "kind": "EVALUATE",
-            "assessments": [{
-                "statement": "CE eth0 has MTU 1500.",
-                "assessment": "SUPPORTED",
-                "finding_refs": ["finding:current"],
-                "explanation": "The assertion would need a delivered Finding.",
-            }],
-        }))
-        assert not admission.accepted_assessments
-        [issue] = admission.rejected_assessments
-        assert issue.code == "FINDING_NOT_DELIVERED"
-        assert issue.reference_issue.invalid_refs == ("finding:current",)
-    finally:
-        host.close(assignment)
 
 
-@pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("status", ["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"])
-def test_compact_answer_uses_bound_proposition_for_simple_and_causal_goals(causal, status):
-    case, scope = _case_and_scope()
-    goal = _open_goal(case.case_id, scope.scope_id)
-    if not causal:
-        goal = goal.model_copy(update={
-            "question": "Do the two interface values match?",
-            "assessment_scope": "The two interfaces under investigation",
-        })
-    host, assignment, _, _ = _host_env(case=case, scope=scope, goal=goal)
-    host.set_assessment_context(assessment_window=lambda _: "span:verified")
-    host.begin(assignment)
-    try:
-        result = host.admit(assignment, EvaluateAction.model_validate({
-            "kind": "EVALUATE",
-            "assessments": [{
-                "assessment": status, "basis_refs": ["actual-receipt"],
-                "explanation": "Both current windows show 1500.",
-            }],
-        }))
-        [record] = result.accepted_assessments
-        assert record.direct_goal_answer
-        assert record.proposal.statement == goal.question
-        assert record.proposal.span_refs == ("span:verified",)
-        assert record.proposal.basis_refs == ()
-        assert record.proposal.assessment == status
-        assert record.proposal.causal_scope == goal.causal_scope
-    finally:
-        host.close(assignment)
 
 
-@pytest.mark.parametrize("direct", [False, True])
-def test_window_relation_is_normalized_to_the_admitted_span(direct):
-    case, scope = _case_and_scope()
-    goal = _open_goal(case.case_id, scope.scope_id)
-    host, assignment, _, _ = _host_env(case=case, scope=scope, goal=goal)
-
-    def window(ref):
-        if ref != "receipt:delivered":
-            raise ContractViolation("ASSESSMENT_WINDOW_NOT_DELIVERED")
-        return "span:verified"
-
-    host.set_assessment_context(assessment_window=window)
-    host.begin(assignment)
-    try:
-        def submit(ref):
-            proposal = {
-                "assessment": "SUPPORTED", "basis_refs": [ref],
-                "basis_relations": [{"source_ref": ref, "relation": "WEAKENS",
-                                     "explanation": "This observation limits the conclusion."}],
-                "explanation": "The delivered observation is relevant.",
-            }
-            if not direct:
-                proposal["statement"] = "A local observation."
-            return host.admit(assignment, EvaluateAction.model_validate({
-                "kind": "EVALUATE", "assessments": [proposal],
-            }))
-        admitted = submit("receipt:delivered").accepted_assessments[0]
-        assert admitted.proposal.span_refs == ("span:verified",)
-        assert admitted.proposal.basis_relations[0].source_ref == "span:verified"
-        assert submit("receipt:foreign").rejected_assessments[0].code == "ASSESSMENT_WINDOW_NOT_DELIVERED"
-    finally:
-        host.close(assignment)
 
 
-def test_explicit_causal_link_admission_and_authority():
-    case, scope = _case_and_scope()
-    goal = _open_goal(case.case_id, scope.scope_id)
-    host, assignment, _, _ = _host_env(case=case, scope=scope, goal=goal,
-                                        has_span=lambda ref: ref == "span:valid")
-    host.set_assessment_context(span_basis=lambda ref: ref == "span:valid")
-    host.begin(assignment)
-    try:
-        proposal = {
-            "statement": "MTU mismatch causes ExStart", "assessment": "SUPPORTED",
-            "addresses_refs": ["h-mtu"], "span_refs": ["span:valid"],
-            "explanation": "Observed mismatch", "hypothesis_relations": [{
-                "hypothesis_ref": "h-mtu", "relation": "SUPPORTS", "explanation": "mismatch supports hypothesis",
-            }], "causal_link": {
-                "source_ref": "h-mtu", "target_ref": "sym-1", "mechanism": "MTU mismatch blocks adjacency",
-                "basis_relations": [{"source_ref": "span:valid", "relation": "SUPPORTS", "explanation": "Mismatch observed"}],
-            },
-        }
-        def submit(item):
-            return host.admit(assignment, EvaluateAction.model_validate({"kind": "EVALUATE", "assessments": [item]}))
-        record = submit(proposal).accepted_assessments[0]
-        restored = AssessmentRecord.model_validate_json(record.model_dump_json())
-        assert restored.proposal.causal_link.mechanism == "MTU mismatch blocks adjacency"
-        assert restored.proposal.hypothesis_relations[0].relation == "SUPPORTS"
-        for field, value, expected in (("source_ref", "h-other", "INVALID_CAUSAL_ENDPOINT"),
-                                       ("target_ref", "sym-foreign", "INVALID_CAUSAL_ENDPOINT")):
-            item = {**proposal, "statement": f"invalid {field}", "causal_link": {**proposal["causal_link"], field: value}}
-            assert submit(item).rejected_assessments[0].code == expected
-        item = {**proposal, "causal_link": {**proposal["causal_link"], "basis_relations": [
-            {"source_ref": "span:foreign", "relation": "SUPPORTS", "explanation": "forged"}]}}
-        assert submit(item).rejected_assessments[0].code == "INVALID_CAUSAL_BASIS_SOURCE"
-    finally:
-        host.close(assignment)
 
 
-@pytest.mark.parametrize("basis", [None, False, True])
-def test_causal_span_requires_positive_field_basis_validation(basis):
-    case, scope = _case_and_scope()
-    host, assignment, _, _ = _host_env(
-        case=case, scope=scope, goal=_open_goal(case.case_id, scope.scope_id),
-        has_span=lambda ref: ref == "span:valid",
-    )
-    if basis is not None:
-        host.set_assessment_context(span_basis=lambda ref: basis)
-    host.begin(assignment)
-    try:
-        action = EvaluateAction.model_validate({"kind": "EVALUATE", "assessments": [{
-            "statement": "cause", "assessment": "SUPPORTED", "addresses_refs": ["h-mtu"],
-            "span_refs": ["span:valid"], "explanation": "observed", "causal_link": {
-                "source_ref": "h-mtu", "target_ref": "sym-1", "mechanism": "mismatch",
-                "basis_relations": [{"source_ref": "span:valid", "relation": "SUPPORTS", "explanation": "observed"}],
-            },
-        }]})
-        result = host.admit(assignment, action)
-        if basis is True:
-            assert len(result.accepted_assessments) == 1
-        else:
-            assert not result.accepted_assessments
-            assert result.rejected_assessments[0].code == "CAUSAL_SUPPORT_REQUIRED"
-    finally:
-        host.close(assignment)
 
 
-def test_causal_link_requires_assignment_authority():
-    case, scope = _case_and_scope()
-    host, assignment, _, _ = _host_env(case=case, scope=scope, goal=_open_goal(),
-                                        has_span=lambda ref: ref == "span:valid", collaborative=True)
-    host.begin(assignment)
-    try:
-        action = EvaluateAction.model_validate({"kind": "EVALUATE", "assessments": [{
-            "statement": "cause", "assessment": "SUPPORTED", "addresses_refs": ["h-mtu"],
-            "span_refs": ["span:valid"], "explanation": "observed", "causal_link": {
-                "source_ref": "h-mtu", "target_ref": "sym-1", "mechanism": "mismatch",
-                "basis_relations": [{"source_ref": "span:valid", "relation": "SUPPORTS", "explanation": "observed"}],
-            },
-        }]})
-        assert host.admit(assignment, action).rejected_assessments[0].code == "CAUSAL_LINK_NOT_AUTHORIZED"
-    finally:
-        host.close(assignment)
 
 
-@pytest.mark.parametrize("status", ["SUPPORTED", "PROVISIONAL"])
-def test_assessment_admission_rejects_invalid_refs_and_skill_only(status) -> None:
-    case, scope = _case_and_scope()
-    goal = _open_goal(case.case_id, scope.scope_id)
-    host, assignment, _, _ = _host_env(
-        case=case,
-        scope=scope,
-        goal=goal,
-        has_span=lambda ref: ref == "span:valid",
-        available_knowledge_refs=lambda: ("diagnostic.ospf:mtu@1#abc",),
-        available_interpretation_refs=lambda: ("interp:grounded", "interp:ungrounded"),
-        grounded_interpretation_refs=lambda: ("interp:grounded",),
-    )
-    host.begin(assignment)
-    try:
-        # 1. Skill-only directional judgment -> rejected (SKILL_ONLY_ASSESSMENT_REJECTED)
-        res = host.admit(
-            assignment,
-            EvaluateAction.model_validate(
-                {
-                    "kind": "EVALUATE",
-                    "assessments": [
-                        {
-                            "statement": "OSPF ExStart is caused by MTU mismatch.",
-                            "assessment": status,
-                            "knowledge_refs": ["diagnostic.ospf:mtu@1#abc"],
-                            "explanation": "Skill says ExStart means MTU mismatch.",
-                        }
-                    ],
-                }
-            ),
-        )
-        assert not res.accepted_assessments
-        assert len(res.rejected_assessments) == 1
-        assert res.rejected_assessments[0].code == "SKILL_ONLY_ASSESSMENT_REJECTED"
-
-        # 2. Non-existent span -> rejected (EVIDENCE_SPAN_NOT_FOUND)
-        res2 = host.admit(
-            assignment,
-            EvaluateAction.model_validate(
-                {
-                    "kind": "EVALUATE",
-                    "assessments": [
-                        {
-                            "statement": "CE eth0 MTU is 1500.",
-                            "assessment": status,
-                            "span_refs": ["span:forged"],
-                            "explanation": "Forged span.",
-                        }
-                    ],
-                }
-            ),
-        )
-        assert not res2.accepted_assessments
-        assert res2.rejected_assessments[0].code == "EVIDENCE_SPAN_NOT_FOUND"
-
-        # 3. Valid span + valid knowledge -> accepted with Host-bound authority='agent'
-        res3 = host.admit(
-            assignment,
-            EvaluateAction.model_validate(
-                {
-                    "kind": "EVALUATE",
-                    "assessments": [
-                        {
-                            "statement": "CE eth0 MTU is 1500.",
-                            "assessment": status,
-                            "span_refs": ["span:valid"],
-                            "knowledge_refs": ["diagnostic.ospf:mtu@1#abc"],
-                            "addresses_refs": ["h-mtu"],
-                            "explanation": "Observed mtu=1500 in committed span:valid.",
-                        }
-                    ],
-                }
-            ),
-        )
-        assert len(res3.accepted_assessments) == 1
-        rec = res3.accepted_assessments[0]
-        assert rec.authority == "agent"
-        assert rec.producer_ref == assignment.assignment_ref
-        assert rec.checker_id is None
-        assert rec.case_id == case.case_id
-        assert rec.goal_id == goal.goal_id
-    finally:
-        host.close(assignment)
 
 
 # --------------------------------------------------------------------------- #
@@ -549,116 +225,8 @@ def test_assessment_admission_rejects_invalid_refs_and_skill_only(status) -> Non
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.asyncio
-async def test_agent_handles_checker_unavailable_alongside_assessment() -> None:
-    case, scope = _case_and_scope()
-    scope = InvestigationScope(
-        scope_id=scope.scope_id,
-        case_id=case.case_id,
-        targets=(
-            InvestigationTarget(
-                device="CE", vrf="default", afi_safi="ipv4", table="loc_rib", prefix="10.10.10.0/24"
-            ),
-            InvestigationTarget(device="ISP"),
-        ),
-        protocol_domains=frozenset({"ospf", "bgp"}),
-        revision=0,
-    )
-    goal = _open_goal(case.case_id, scope.scope_id)
-    host, assignment, _, _ = _host_env(
-        case=case,
-        scope=scope,
-        goal=goal,
-        requested_operations=("READ_BGP_ROUTE",),
-        checker_ids=(),
-        has_span=lambda ref: ref == "span:ce-mtu",
-    )
-    hybrid_plan = VerificationTurnProposal.model_validate(
-        {"action": {
-            "kind": "EVALUATE",
-            "claims": [
-                {
-                    "role": "DECISIVE",
-                    "relevance": "Check BGP route.",
-                    "addresses_refs": ["h-mtu"],
-                    "claim": {
-                        "predicate": "EXISTS",
-                        "subject": {
-                            "object_type": "BGP_ROUTE",
-                            "identity": {
-                                "device": "CE",
-                                "vrf": "default",
-                                "afi_safi": "ipv4",
-                                "table": "loc_rib",
-                                "prefix": "10.10.10.0/24",
-                            },
-                        },
-                        "scope": {"device": "CE"},
-                    },
-                }
-            ],
-            "assessments": [
-                {
-                    "statement": "CE eth0 MTU is 1500.",
-                    "assessment": "SUPPORTED",
-                    "span_refs": ["span:ce-mtu"],
-                    "addresses_refs": ["h-mtu"],
-                    "explanation": "Observed in span:ce-mtu.",
-                }
-            ],
-        }}
-    )
-    agent = HypothesisVerificationAgent(
-        planner=FakeVerificationPlanner([hybrid_plan]),
-        host=host,
-        gateway=FakeReadGateway({}),
-        interpreter=ObservationInterpreter(containerlab_capabilities()),
-        retry_rejected_claims=True,
-    )
-    report = await agent.run(assignment)
-
-    assert "CHECKER_UNAVAILABLE" in report.reason_codes
-    assert len(report.accepted_assessments) == 1
-    assert report.accepted_assessments
-    assert report.finding_refs == ()
-    assert report.current_finding_refs == ()
-    assert report.status is GoalResolutionStatus.UNRESOLVED
-    assert not goal_is_answered(host.required_claim_ids(assignment), ())
 
 
-@pytest.mark.asyncio
-async def test_receive_report_rejects_spoofed_assessments() -> None:
-    case, scope = _case_and_scope()
-    goal = _open_goal(case.case_id, scope.scope_id)
-    host, assignment, _, _ = _host_env(
-        case=case, scope=scope, goal=goal, has_span=lambda ref: ref == "span:1"
-    )
-    agent = HypothesisVerificationAgent(
-        planner=FakeVerificationPlanner(
-            [
-                VerificationTurnProposal.model_validate(
-                    {"action": {
-                        "kind": "EVALUATE",
-                        "assessments": [
-                            {
-                                "statement": "CE eth0 MTU is 1500.",
-                                "assessment": "SUPPORTED",
-                                "span_refs": ["span:1"],
-                                "explanation": "Observed.",
-                            }
-                        ],
-                    }}
-                )
-            ]
-        ),
-        host=host,
-        gateway=FakeReadGateway({}),
-        interpreter=ObservationInterpreter(containerlab_capabilities()),
-    )
-    report = await agent.run(assignment)
-    spoofed = report.model_copy(update={"accepted_assessments": ()})
-    with pytest.raises(PermissionDenied, match="VERIFICATION_REPORT_MISMATCH"):
-        host.receive_report(spoofed)
 
 
 # --------------------------------------------------------------------------- #
@@ -760,50 +328,6 @@ def test_observation_read_requires_a_live_grant(mode: str, denial: str) -> None:
     assert assignment.budget.lease_ref not in budget.reservations
 
 
-@pytest.mark.parametrize("parent_device_scope", [True, False])
-def test_collaborative_acquisition_before_premises_is_bounded_and_preserves_scope(
-    parent_device_scope,
-):
-    from anthill.contracts.goals import ReadNetworkAction
-    from anthill.contracts.network import ReadRequest
-
-    case, scope = _case_and_scope()
-    case = case.model_copy(update={"task": case.task.model_copy(update={
-        "allowed_operations": frozenset({"READ_DEVICE_CONFIG"}),
-        "allowed_config_sections": frozenset({"bgp"}),
-    })})
-    scope = scope.model_copy(update={
-        "targets": (InvestigationTarget(device="CE", vrf="default"),),
-    })
-    host, assignment, _, _ = _host_env(
-        case=case, scope=scope, goal=_open_goal(case.case_id, scope.scope_id), collaborative=True,
-        active_scope=scope.model_copy(update={"targets": ()}) if parent_device_scope else scope,
-    )
-    assert assignment.normalized_config_devices == ({"CE"} if parent_device_scope else set())
-    action = ReadNetworkAction.model_validate({
-        "kind": "READ_NETWORK",
-        "request": {"device": "CE", "operation": "READ_DEVICE_CONFIG",
-                    "args": {"section": "bgp"}, "purpose": "Check the relevant configuration binding."},
-    })
-    request = ReadRequest(
-        case_id=case.case_id, request_id="read:r1", task_ref=assignment.assignment_ref,
-        device="CE", operation=action.request.operation, args=action.request.args,
-    )
-    host.begin(assignment)
-    try:
-        assert host.permits_observation(assignment, request) is parent_device_scope
-        assert not host.permits_observation(assignment, request.model_copy(update={"device": "ISP"}))
-        assert not host.permits_observation(
-            assignment, request.model_copy(update={"args": {"section": "unapproved"}}),
-        )
-        assert not assignment.granted_scope.contains_exact_target(InvestigationTarget(device="CE"))
-        projected = host.executable_read_targets(assignment)
-        if parent_device_scope:
-            assert projected[action.request.operation][0]["device"] == "CE"
-        else:
-            assert action.request.operation not in projected
-    finally:
-        host.close(assignment)
 
 
 @pytest.mark.parametrize(("operation", "grant", "scope_fields", "args", "forbidden"), [

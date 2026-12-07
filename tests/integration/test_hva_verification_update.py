@@ -31,7 +31,7 @@ def prepare_independent_hva(monkeypatch, reasoning, verification, *, cli_reads=(
             await read_cli(action.request)
         revision = len(cli_reads)
         decision_input(context_pack())
-        delta = bind_diagnosis_action("submit_reasoning_update", reasoning)
+        delta = bind_diagnosis_action("propose_hypotheses", reasoning)
         refs, issue = review_reasoning(delta, revision, required_stop(), ("seed", "reasoning"), False)
         assert issue is None, issue
         decision_input(context_pack())
@@ -99,7 +99,8 @@ async def test_hva_runs_independently_from_admitted_goal(tmp_path, monkeypatch):
         [observation] = tx.observations(result.case_id)
         _, budget = tx.budget(result.case_id, "VERIFICATION")
     assert persisted == tuple(result.diagnosis_trace)
-    [reasoning, goal] = events(result, "diagnosis_turn")
+    [goal] = events(result, "diagnosis_turn")
+    [reasoning] = events(result, "cognition_committed")
     [hypothesis] = reasoning["hypotheses"]
     [assignment] = events(result, "verification_assignment")
     [started] = events(result, "verification_started")
@@ -131,7 +132,7 @@ async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mod
     unknown = {"status": "UNDETERMINED", "rationale": "No field evidence yet."}
     unsupported = {**unknown, "status": "SUPPORTED"}
 
-    def provider(request):
+    def handle(request):
         wire = json.loads(request.content)
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
@@ -155,8 +156,19 @@ async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mod
             }]})
         return tools_reply("report", unsupported)
 
+    errors = []
+
+    def provider(request):
+        try:
+            return handle(request)
+        except Exception as error:
+            errors.append(error)
+            raise
+
     quota = {BudgetResource.LLM_CALL: 5} if mode == "budget" else None
     result, _ = await run_independent_hva(tmp_path, monkeypatch, provider, quotas=quota)
+    if errors:
+        raise errors[0]
     [report] = events(result, "verification_report")
     updates = [row for row in events(result, "verification_action_result")
                if row["action_kind"] == "SUBMIT_CLAIMS"]
@@ -320,7 +332,7 @@ async def test_report_and_incremental_claims_use_authoritative_material(tmp_path
         if general == 2:
             raw_ref = next(row["evidence_id"] for row in payload["context_pack"]["evidence_summary"]
                            if row.get("fact", {}).get("kind") == "raw_cli")
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+            return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:H", "mechanism": mechanism, "fault_targets": ["CE"],
                 "rationale": "Compare the rule action with the reported route symptom.",
             }]})
@@ -405,7 +417,7 @@ async def test_supplemental_cli_requires_an_approved_exact_command(tmp_path, mon
             })
         general += 1
         if general == 1:
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+            return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:H", "mechanism": "The interface state contributes to the symptom.",
                 "rationale": "Check interface and route availability.",
             }]})
@@ -561,7 +573,7 @@ async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monk
         if general == 2:
             evidence = next(row["evidence_id"] for row in payload["context_pack"]["evidence_summary"]
                             if row.get("fact", {}).get("kind") == "raw_cli")
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+            return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:H", "mechanism": "Sequence five applies a deny action.",
                 "rationale": "The configured import policy may deny the route.", "fault_targets": ["CE"],
             }]})

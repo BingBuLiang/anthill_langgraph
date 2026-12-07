@@ -1,4 +1,4 @@
-"""Run a CTBench question through diagnosis, advisory repair, or both."""
+"""Run a CTBench question through diagnosis."""
 import argparse
 import asyncio
 import json
@@ -9,7 +9,6 @@ from ipaddress import ip_address
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from tempfile import mkdtemp
-from typing import cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -31,21 +30,15 @@ from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
 from anthill.ctbench.session import CTBenchEnvironment, capture_commands
 from anthill.diagnosis.agents.structured import verification_model_call
-from anthill.entrypoints.bootstrap import build_repair_model
 from anthill.entrypoints.pipeline import (
-    configured_repair_task,
     deepseek_thinking_enabled,
     load_pipeline_config,
-    pipeline_stages,
+    diagnosis_enabled,
     trace_action_tags_enabled,
 )
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.raw_outputs import RawOutputStore
-from anthill.repair.workflow import run_repair
-
-# Explicit proposal scope of this benchmark runner, independent of model-selected fault targets.
-Q1_CHANGE_DEVICES = frozenset({"CORE_SW_01"})
 
 REPLAY_GUIDANCE = (
     "These are static CTBench captures. For device acquisition, use authorized READ_CLI requests "
@@ -267,15 +260,11 @@ def _export_diagnosis_graphs(db_path: Path, case_id: str, directory: Path) -> No
 
 def _export_trajectory(
     directory: Path, case_id: str, diagnosis_events: tuple[dict[str, JsonValue], ...],
-    repair_outcome: dict[str, JsonValue] | None = None, *, show_action_tags: bool = False,
+    *, show_action_tags: bool = False,
 ) -> None:
-    repair_events = (
-        cast(list[dict[str, JsonValue]], repair_outcome["events"]) if repair_outcome else []
-    )
     try:
         svg = export_agent_trajectory(
-            directory, case_id, diagnosis_events, repair_events,
-            repair_run_id=repair_outcome["run_id"] if repair_outcome else None,
+            directory, case_id, diagnosis_events,
             show_action_tags=show_action_tags,
         )
     except OSError as exc:
@@ -286,7 +275,6 @@ def _export_trajectory(
 
 async def run(
     args: argparse.Namespace, case: CTBenchCase, directory: Path, config: dict[str, str | None],
-    *, diagnose: bool, repair: bool,
 ) -> int:
     case_prefix = f"case:ctbench-q{case.question_number}:"
     environment = _replay_environment(args, case)
@@ -297,71 +285,29 @@ async def run(
     if args.probe:
         return await _probe(args, directory, environment, case_prefix)
 
-    case_id = None
     show_action_tags = trace_action_tags_enabled(config)
-    diagnosis_events: tuple[dict[str, JsonValue], ...] = ()
-    db_path = args.state_db or directory / "state.sqlite3"
-    if diagnose:
-        result = await _diagnose(
-            args, case, SQLiteDomainStore(db_path), config, environment, case_prefix,
-        )
-        answer = (
-            _ctbench_answer(result.diagnosis_result, case.question)
-            if result.status is CaseStatus.COMPLETED and result.diagnosis_result is not None
-            else None
-        )
-        result = result.model_copy(update={"rendered_answer": answer})
-        (directory / f"{directory.name}.json").write_text(
-            result.model_dump_json(indent=2) + "\n", encoding="utf-8",
-        )
-        print(f"case_id={result.case_id} status={result.status.value}", flush=True)
-        if answer is not None:
-            print(answer, flush=True)
-        diagnosis_events = result.diagnosis_trace
-        _export_diagnosis_graphs(db_path, result.case_id, directory)
-        _export_trajectory(
-            directory, result.case_id, diagnosis_events, show_action_tags=show_action_tags,
-        )
-        if not repair:
-            return 2 if result.status is CaseStatus.FAILED else 0
-        if result.status is not CaseStatus.COMPLETED or result.diagnosis_result is None:
-            raise ValueError("CTBench repair requires a completed diagnosis RCA")
-        case_id = result.case_id
-
-    # Check the preexisting Case before migration, model setup or repair dispatch.
-    change_devices = (
-        frozenset(args.change_device) if args.change_device else Q1_CHANGE_DEVICES
+    db_path = directory / "state.sqlite3"
+    result = await _diagnose(
+        args, case, SQLiteDomainStore(db_path), config, environment, case_prefix,
     )
-    task = configured_repair_task(
-        db_path, case_id=case_id, question=case.question, change_devices=change_devices,
-        case_prefix=case_prefix,
+    answer = (
+        _ctbench_answer(result.diagnosis_result, case.question)
+        if result.status is CaseStatus.COMPLETED and result.diagnosis_result is not None
+        else None
     )
-    if not diagnose:
-        with SQLiteDomainStore(db_path, read_only=True).transaction(write=False) as tx:
-            archived = tx.get(task.case_id).diagnosis_result
-            diagnosis_events = tx.diagnosis_events(task.case_id)
-        assert archived is not None
-        _ctbench_answer(archived, case.question)
-        _export_diagnosis_graphs(db_path, task.case_id, directory)
-        _export_trajectory(
-            directory, task.case_id, diagnosis_events, show_action_tags=show_action_tags,
-        )
-    factory, allow_raw_output = build_repair_model(args.dotenv, args.model)
-    outcome = await run_repair(
-        SQLiteDomainStore(db_path), task, factory, allow_raw_output=allow_raw_output,
-        connect_reader=None if args.historical_only else environment.connect,
-        read_commands=environment.command_examples if not args.historical_only else (),
+    result = result.model_copy(update={"rendered_answer": answer})
+    (directory / f"{directory.name}.json").write_text(
+        result.model_dump_json(indent=2) + "\n", encoding="utf-8",
     )
-    trace_path = directory / "repair-run.json"
-    trace_json = json.dumps(outcome, ensure_ascii=False, indent=2)
-    trace_path.write_text(trace_json + "\n", encoding="utf-8")
+    print(f"case_id={result.case_id} status={result.status.value}", flush=True)
+    if answer is not None:
+        print(answer, flush=True)
+    diagnosis_events = result.diagnosis_trace
+    _export_diagnosis_graphs(db_path, result.case_id, directory)
     _export_trajectory(
-        directory, task.case_id, diagnosis_events, outcome, show_action_tags=show_action_tags,
+        directory, result.case_id, diagnosis_events, show_action_tags=show_action_tags,
     )
-    print(f"repair_run_id={outcome['run_id']} state_db={db_path.resolve()}", flush=True)
-    print(f"repair_trace={trace_path.resolve()}", flush=True)
-    print(trace_json)
-    return 0
+    return 2 if result.status is CaseStatus.FAILED else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -369,16 +315,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", nargs="?", type=Path, help="Optional public question JSON path")
     parser.add_argument("--question", type=int, help="CTBench question number (default: 1)")
-    parser.add_argument(
-        "--change-device", action="append", help="Authorize advisory changes on this device",
-    )
     parser.add_argument("--server", default="http://127.0.0.1:8030")
     parser.add_argument("--dotenv", type=Path, default=root / ".env")
     parser.add_argument("--run-dir", type=Path)
-    parser.add_argument("--state-db", type=Path, help="Existing diagnosis DB in repair-only mode")
-    parser.add_argument(
-        "--historical-only", action="store_true", help="Use only archived evidence during repair",
-    )
     parser.add_argument("--model")
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--probe", nargs=2, metavar=("DEVICE", "COMMAND"))
@@ -386,16 +325,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         config = load_pipeline_config(args.dotenv)
-        diagnose, repair = (False, False) if args.probe else pipeline_stages(config)
-        if args.state_db is not None and (args.probe or diagnose or not repair):
-            raise ValueError("--state-db is only for repair-only mode")
-        if not (args.probe or diagnose or repair):
-            print("CTBench diagnosis and repair are both disabled.")
+        if not args.probe and not diagnosis_enabled(config):
+            print("CTBench diagnosis is disabled.")
             return 0
-        if repair and not diagnose and (args.state_db is None or not args.state_db.is_file()):
-            raise ValueError(
-                "Repair-only mode requires --state-db pointing to an existing SQLite DB"
-            )
         if args.question is not None and args.question < 1:
             raise ValueError("--question must be positive")
         if args.input is None:
@@ -404,9 +336,7 @@ def main(argv: list[str] | None = None) -> int:
         case = CTBenchCase.load(args.input)
         if args.question is not None and args.question != case.question_number:
             raise ValueError("--question does not match the supplied question JSON")
-        if repair and case.question_number != 1 and not args.change_device:
-            raise ValueError("Repair requires --change-device for this question")
-        return _run_in_directory(args, root, config, case=case, diagnose=diagnose, repair=repair)
+        return _run_in_directory(args, root, config, case=case)
     except (DomainError, OSError, ValueError, SQLiteError) as exc:
         print(f"ctbench: {exc}", file=sys.stderr)
         return 2
@@ -414,7 +344,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run_in_directory(
     args: argparse.Namespace, root: Path, config: dict[str, str | None],
-    *, case: CTBenchCase, diagnose: bool, repair: bool,
+    *, case: CTBenchCase,
 ) -> int:
     directory = args.run_dir
     if directory is None:
@@ -429,7 +359,7 @@ def _run_in_directory(
             prefix=f"{run_id}-", suffix=f"-Q{case.question_number}", dir=directory.parent,
         ))
     print(f"ctbench_run_dir={directory.resolve()}", flush=True)
-    return asyncio.run(run(args, case, directory, config, diagnose=diagnose, repair=repair))
+    return asyncio.run(run(args, case, directory, config))
 
 
 if __name__ == "__main__":

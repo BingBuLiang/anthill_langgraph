@@ -6,34 +6,10 @@ import json
 from pathlib import Path
 from typing import TypeVar
 
-import pytest
-from gda_fixtures import validate_scripted_turn
 from pydantic import BaseModel
 
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.case.application import VerificationCaseApplication
-from anthill.case.policies.resolution import HostPolicy
-from anthill.case.sqlite_store import SQLiteDomainStore
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.diagnosis import CliReadProposal, SkillLoadProposal
-from anthill.contracts.enums import BudgetResource, CaseStatus
-from anthill.contracts.evidence_access import (
-    EvidenceAction,
-    ReadEvidenceAction,
-)
-from anthill.contracts.network import READ_CLI
-from anthill.diagnosis.agents.structured import StructuredModel
-from anthill.diagnosis.general_diagnosis.supervisor import (
-    AbstainAction,
-    DiagnosisTurn,
-    Hypothesis,
-    InspectEvidenceDiagnosisAction,
-    LoadSkillDiagnosisAction,
-    ReadCliDiagnosisAction,
-)
+from anthill.contracts.enums import CaseStatus
 from anthill.knowledge.skills import SkillRegistry, SkillSessionState
-from anthill.network.capabilities import READ_BGP_ROUTE, READ_DEVICE_CONFIG
-from anthill.network.environment import LabEnvironment
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -79,236 +55,53 @@ def _fake_frr_docker(tmp_path: Path) -> Path:
     return script
 
 
-class _SkillDrivenScriptedModel(StructuredModel):
-    def __init__(self) -> None:
-        self.general_calls: list[dict] = []
+async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path, monkeypatch):
+    from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
-    async def propose(
-        self,
-        role: str,
-        instructions: str,
-        payload: object,
-        schema: type[TModel],
-    ) -> TModel:
-        if role == "diagnosis.scoping":
-            return validate_scripted_turn(schema, payload, {
-                "goal": {
-                    "symptoms": [
-                        {
-                            "symptom_id": "sym-1",
-                            "description": "OSPF neighbor on CE stuck in ExStart.",
-                        }
-                    ]
-                },
-            })
-        assert role == "diagnosis.general"
-        assert isinstance(payload, dict)
-        self.general_calls.append(payload)
-        pack = payload["context_pack"]
-        step = len(self.general_calls)
+    general = 0
+    errors = []
 
-        if step == 1:
-            assert not pack.get("knowledge_slices")
-            assert any(
-                e["skill_id"] == "diagnostic.ospf" and not e.get("loaded_sections")
-                for e in pack["skill_catalog"]
-            )
-            turn = DiagnosisTurn(
-                hypotheses=(),
-                critical_unknowns=(),
-                action=LoadSkillDiagnosisAction(
-                    request=SkillLoadProposal(
-                        skill_id="diagnostic.ospf",
-                        purpose="Understand OSPF before investigating",
-                    ),
-                ),
-            )
-        elif step == 2:
-            assert pack["skill_feedback"]["status"] == "LOADED"
-            assert [(row["skill_id"], row["section_id"]) for row in pack["knowledge_slices"]] == [
-                ("diagnostic.ospf", "SKILL"),
-            ]
-            turn = DiagnosisTurn(
-                hypotheses=(),
-                critical_unknowns=(),
-                action=LoadSkillDiagnosisAction(
-                    request=SkillLoadProposal(
-                        skill_id="diagnostic.ospf",
-                        section="adjacency",
-                        purpose="Understand OSPF adjacency states before reading device",
-                    ),
-                ),
-            )
-        elif step == 3:
-            assert any(
-                s["skill_id"] == "diagnostic.ospf" and s["section_id"] == "adjacency"
-                for s in pack["knowledge_slices"]
-            )
-            turn = DiagnosisTurn(
-                hypotheses=(),
-                critical_unknowns=(),
-                action=LoadSkillDiagnosisAction(
-                    request=SkillLoadProposal(
-                        skill_id="vendor.frr",
-                        section="ospf",
-                        purpose="Check FRR OSPF neighbor command syntax and JSON fields",
-                    ),
-                ),
-            )
-        elif step == 4:
-            # Stage K3 reference must now be in actual model input
-            assert any(
-                s["skill_id"] == "vendor.frr" and s["section_id"] == "ospf"
-                for s in pack["knowledge_slices"]
-            )
-            turn = DiagnosisTurn(
-                hypotheses=(),
-                critical_unknowns=(),
-                action=ReadCliDiagnosisAction(
-                    request=CliReadProposal(
-                        device="CE",
-                        command="show ip ospf neighbor json",
-                        purpose="Observe OSPF neighbor state on CE",
-                    ),
-                ),
-            )
-        elif step == 5:
-            obs_id = pack["read_feedback"]["observation_id"]
-            turn = DiagnosisTurn(
-                hypotheses=(),
-                critical_unknowns=(),
-                action=InspectEvidenceDiagnosisAction(
-                    request=EvidenceAction(
-                        ReadEvidenceAction(
-                            operation="read",
-                            observation_ids=(obs_id,),
-                            stream="stdout",
-                            line=1,
-                        )
-                    ),
-                ),
-            )
-        elif step == 6:
-            window = payload["evidence_working_set"][-1]
-            turn = DiagnosisTurn(
-                hypotheses=(),
-                critical_unknowns=(),
-                action=InspectEvidenceDiagnosisAction(
-                    request=EvidenceAction(
-                        ReadEvidenceAction(
-                            operation="read", observation_ids=(window["observation_id"],),
-                            stream="stdout", byte_range=(window["start_byte"], window["end_byte"]),
-                        )
-                    ),
-                ),
-            )
-        elif step == 7:
-            # Adversarial isolation check: Skill ID cannot be cited as evidence_refs
-            turn = DiagnosisTurn(
-                hypotheses=(
-                    Hypothesis(
-                        ref="h_bad_ev",
-                        mechanism="Testing epistemic isolation",
-                        assessment="PROPOSED",
-                        rationale="Attempt to cite skill_id as evidence_ref",
-                        evidence_refs=("diagnostic.ospf",),
-                        fault_targets=("CE",),
-                    ),
-                ),
-                critical_unknowns=(),
-                action=AbstainAction(reason="Should be rejected by Host admission"),
-            )
-        else:
-            # After Host rejects invalid evidence_ref, submit valid span_ref and abstain honestly
-            evidence = [row["evidence_id"] for row in pack["evidence_summary"]]
-            turn = DiagnosisTurn(
-                hypotheses=(
-                    Hypothesis(
-                        ref="h_ospf_exstart",
-                        mechanism=(
-                            "OSPF neighbor 10.0.0.2 on CE eth0 is stuck in ExStart "
-                            "(possible MTU mismatch)"
-                        ),
-                        assessment="PROPOSED",
-                        rationale=(
-                            "Observed ExStart/- in raw CLI output; no deterministic OSPF Checker"
-                        ),
-                        evidence_refs=tuple(evidence),
-                        fault_targets=("CE",),
-                    ),
-                ),
-                critical_unknowns=(),
-                action=AbstainAction(
-                    reason=(
-                        "No deterministic OSPF Checker is installed; "
-                        "retaining candidate hypothesis."
-                    ),
-                ),
-            )
-        data = turn.model_dump(include={"hypotheses", "critical_unknowns", "action", "question_dispositions"})
-        if turn.hypotheses:
-            hypothesis = turn.hypotheses[0]
-            basis = hypothesis.evidence_refs or hypothesis.span_refs
-            data["hypotheses"] = [{
-                "ref": hypothesis.ref, "mechanism": hypothesis.mechanism,
-                "rationale": hypothesis.rationale, "fault_targets": hypothesis.fault_targets,
-                "supports": [{"meaning": "Observation", "basis_ids": basis}],
-            }]
-        return validate_scripted_turn(schema, payload, data)
+    def handle(request):
+        nonlocal general
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        payload = json.loads(wire["messages"][-1]["content"])
+        general += 1
+        if general == 1:
+            return tools_reply("load_skill", {"query": "OSPF"})
+        if general == 2:
+            return tools_reply("read_cli", {"request": {
+                "device": "CE", "command": "show ip ospf neighbor json",
+                "purpose": "Observe the neighbor state suggested by investigation guidance.",
+            }})
+        if general == 3:
+            return tools_reply("submit_claims", {"claims": [{
+                "ref": "local:neighbor", "statement": "The local neighbor is in ExStart.",
+                "status": "SUPPORTED", "rationale": "Try treating reference material as field evidence.",
+                "basis_refs": ["skill:protocol.ospf"],
+            }]})
+        assert payload["admission_feedback"]["code"] == "EVIDENCE_NOT_FOUND"
+        return tools_reply("abstain", {"reason": "A skill describes mechanisms but cannot establish current state."})
 
+    def provider(request):
+        try:
+            return handle(request)
+        except Exception as exc:
+            errors.append(exc)
+            raise
 
-@pytest.mark.asyncio
-async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path: Path) -> None:
-    docker_cli = _fake_frr_docker(tmp_path)
-    store = SQLiteDomainStore(tmp_path / "case.db")
-    model = _SkillDrivenScriptedModel()
-    app = VerificationCaseApplication(
-        environment=LabEnvironment(
-            lab_name=LAB,
-            docker_endpoint=ENDPOINT,
-            engine_id="eng-p2",
-            docker_cli=str(docker_cli),
-        ),
-        domain_store=store,
-        host_policy=HostPolicy(
-            readable_devices=frozenset({"CE", "ISP"}),
-            allowed_operations=frozenset({READ_CLI, READ_BGP_ROUTE, READ_DEVICE_CONFIG}),
-        ),
-        allow_model_raw_output=True,
-        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _trace: model,
-        quotas={
-            BudgetResource.NETWORK_READ: 4,
-            BudgetResource.ARCHIVE_SCAN_BYTES: 10000,
-            BudgetResource.MODEL_RAW_BYTES: 10000,
-        },
-    )
-    result = await app.start(
-        StartDiagnosisCommand(
-            case_id="case-sdo-p2",
-            scenario_id="sdo-p2-ospf",
-            question="OSPF neighbor on CE stuck in ExStart.",
-            requested_read_devices=("CE", "ISP"),
-        ),
-    )
-
-    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-    assert result.diagnosis_result is None
+    result, store = await run_case(tmp_path, monkeypatch, provider)
+    if errors:
+        raise errors[0]
+    assert result.status is CaseStatus.ABSTAINED and result.diagnosis_result is None
+    assert events(result, "skill_discovered")
+    assert not events(result, "cognition_committed")
     with store.transaction(write=False) as tx:
-        observations = tx.observations("case-sdo-p2")
-        evidence = tx.evidence("case-sdo-p2")
-        spans = tx.spans("case-sdo-p2")
-
-    assert len(observations) == 1
-    assert observations[0].operation == READ_CLI
-    assert len(evidence) == 1
-    assert evidence[0].fact["kind"] == "raw_cli"
-    assert not spans
-    # Verify Host rejected the attempt to cite skill_id as evidence_ref in step 6
-    assert any(
-        ev["kind"] == "diagnosis_turn_rejected"
-        and "INVALID_HYPOTHESIS_BASIS" in str(ev["payload"])
-        for ev in result.diagnosis_trace
-    )
+        [observation] = tx.observations(result.case_id)
+        assert observation.operation == "READ_CLI"
+        [evidence] = tx.evidence(result.case_id)
+        assert evidence.observation_id == observation.observation_id and evidence.fact["kind"] == "raw_cli"
 
 
 def test_declarative_skill_extension_cost_without_core_code_changes(tmp_path: Path) -> None:

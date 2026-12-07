@@ -13,9 +13,6 @@ from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,
     ScopingContext,
 )
-from anthill.case.orchestration.context_projector import (
-    _approved_turn_detail_evidence_ids as _approved_turn_detail_evidence_ids,
-)
 from anthill.case.orchestration.dynamic_scoping import (
     ScopingLimits,
 )
@@ -40,19 +37,7 @@ from anthill.case.orchestration.turn_admission import (
     TurnAdmissionService,
 )
 from anthill.case.orchestration.turn_admission import (
-    _bind_hypothesis_updates as _bind_hypothesis_updates,
-)
-from anthill.case.orchestration.turn_admission import (
-    _bind_interpretation_evidence_refs as _bind_interpretation_evidence_refs,
-)
-from anthill.case.orchestration.turn_admission import (
     _cli_admission_issue as _cli_admission_issue,
-)
-from anthill.case.orchestration.turn_admission import (
-    _review_turn as _review_turn,
-)
-from anthill.case.orchestration.turn_admission import (
-    _span_reference_verdict as _span_reference_verdict,
 )
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.case.orchestration.verification_runner import (
@@ -200,7 +185,7 @@ async def run_diagnosis(
                     session.permits_relation_source(row)
                     and (not session.scope.observation_targets or session.scope.observes(row.device))
                 )
-                session.access.reasoning_graph = lambda refs: projector.reasoning_graph(refs=refs)
+                session.access.cognition_graph = lambda refs: projector.cognition_graph(refs=refs)
             actions = DiagnosisActionExecutor(session, progress)
             admission = TurnAdmissionService(
                 session, projector, progress, read_coordinator, scoping_runner, model_calls_remaining,
@@ -258,8 +243,6 @@ async def run_diagnosis(
                 reasoning_receipt=lambda: admission.reasoning_receipt,
                 action_receipt=admission.action_receipt,
                 committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),
-                delivered_hypothesis_findings=lambda: session.delivered_question_basis,
-                current_hypothesis_evidence=lambda: session.current_general_evidence().keys(),
                 record_correction=admission.record_correction,
                 decision_input=projector.model_input,
             )

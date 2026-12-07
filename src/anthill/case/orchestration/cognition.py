@@ -5,11 +5,11 @@ from copy import deepcopy
 from hashlib import sha256
 from json import dumps, loads
 from re import fullmatch
+from uuid import NAMESPACE_URL, uuid5
 
 from pydantic_core import to_json
 
 from anthill.case.orchestration.epistemic_state import EpistemicState
-from anthill.case.orchestration.reasoning_update import _allocate_ref
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.policies.fault_targets import ensure_hypothesis_fault_targets
 from anthill.case.references import ReferenceIssue
@@ -20,6 +20,7 @@ from anthill.contracts.cognition import (
     Claim,
     ClaimEvaluation,
     CognitionCommit,
+    Hypothesis,
     Producer,
     ProposeHypotheses,
     Relation,
@@ -28,7 +29,6 @@ from anthill.contracts.cognition import (
 )
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.evidence import EvidenceRecord
-from anthill.diagnosis.general_diagnosis.supervisor import Hypothesis
 
 GRAPH_UPDATE_TYPES = (ProposeHypotheses, ReviseHypothesis, SubmitClaims)
 type CognitionUpdate = ProposeHypotheses | ReviseHypothesis | SubmitClaims
@@ -36,6 +36,11 @@ type Material = Callable[[str, str], str]
 type HypothesisReport = Callable[[str, BoundRef, bool], str]
 
 DIRECTIONAL = frozenset({"SUPPORTED", "REFUTED", "PROVISIONAL"})
+
+
+def _allocate_ref(case_id: str, tool_call: tuple[str, str], kind: str, alias: str) -> str:
+    identity = uuid5(NAMESPACE_URL, repr((case_id, *tool_call, kind, alias)))
+    return f"{kind}:{identity.hex}"
 
 
 def topology_ref(ref: str) -> bool:
@@ -116,6 +121,7 @@ def cognition_view(
     material: Material,
     *,
     hypothesis_refs: Collection[str] | None = None,
+    focus_refs: Collection[str] = (),
     assignment_ref: str | None = None,
     bounded: bool = True,
     resolve_report: HypothesisReport | None = None,
@@ -236,6 +242,17 @@ def cognition_view(
                 "status": evaluation or "UNASSESSED",
             }
         )
+    if focus_refs:
+        known = {node["ref"] for node in nodes}
+        focus = set(focus_refs) & known
+        if not focus:
+            return {"nodes": [], "relations": []}
+        focused = tuple(
+            row for row in relations if row.source.ref in focus or row.target.ref in focus
+        )[-48:]
+        neighbors = focus | {pin.ref for row in focused for pin in (row.source, row.target)}
+        nodes = [node for node in nodes if node["ref"] in neighbors]
+        relations = focused
     return {"nodes": nodes, "relations": [row.model_dump(mode="json") for row in relations]}
 
 
@@ -258,7 +275,7 @@ def stage_cognition(
         raise ContractViolation("HYPOTHESIS_WRITE_FORBIDDEN")
     aliases: dict[str, str] = {}
     claims: list[Claim] = []
-    hypotheses: list[dict] = []
+    hypotheses: list[Hypothesis] = []
     evaluations: list[ClaimEvaluation] = []
     hypothesis_basis: dict[str, tuple[BoundRef, ...]] = {}
     relations: list[Relation] = []
@@ -321,12 +338,9 @@ def stage_cognition(
         if any(device not in devices for device in payload["fault_targets"]):
             raise ContractViolation("UNKNOWN_FAULT_TARGET: use an attested device")
         ensure_hypothesis_fault_targets(task, payload["fault_targets"], hypothesis_id=ref)
-        row = Hypothesis.model_validate(payload).model_dump(mode="json")
+        row = Hypothesis.model_validate(payload)
         hypotheses.append(row)
-        staged.record_turn(
-            {"hypotheses": [row], "next_action": "SUBMIT_REASONING_UPDATE"},
-            revision=revision,
-        )
+        staged.record_hypothesis(row, revision)
 
     if isinstance(action, ProposeHypotheses):
         for index, item in enumerate(action.hypotheses):
@@ -335,7 +349,6 @@ def stage_cognition(
                 ref,
                 {
                     "ref": ref,
-                    "assessment": "PROPOSED",
                     "mechanism": item.mechanism,
                     "rationale": item.rationale,
                     "fault_targets": item.fault_targets,
@@ -365,18 +378,7 @@ def stage_cognition(
         if " ".join(payload["mechanism"].split()) != " ".join(prior.mechanism.split()) or set(
             payload["fault_targets"]
         ) != set(prior.fault_targets):
-            for field in (
-                "supports",
-                "conflicts",
-                "evidence_refs",
-                "span_refs",
-                "basis_refs",
-                "interpretation_refs",
-                "interpretation_revisions",
-                "knowledge_refs",
-            ):
-                payload[field] = ()
-            payload.update(evidence_assessment=None, explanation_status="INCOMPLETE")
+            payload["evidence_assessment"] = None
         if "status" in action.model_fields_set:
             payload["evidence_assessment"] = action.status
         add_hypothesis(action.ref, payload)
@@ -526,7 +528,7 @@ def commit_cognition(
     )
     if (
         all(
-            staged.hypothesis(row["ref"]) == session.epistemic.hypothesis(row["ref"])
+            staged.hypothesis(row.ref) == session.epistemic.hypothesis(row.ref)
             for row in commit.hypotheses
         )
         and staged.claims == session.epistemic.claims
@@ -551,5 +553,5 @@ def commit_cognition(
 
     session.trace.append("cognition_committed", commit.model_dump(mode="json"), commit=persist)
     session.epistemic = staged
-    session.known_hypotheses.update(row["ref"] for row in commit.hypotheses)
+    session.known_hypotheses.update(row.ref for row in commit.hypotheses)
     return True, commit.local_refs

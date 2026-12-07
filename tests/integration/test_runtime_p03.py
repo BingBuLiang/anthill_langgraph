@@ -115,7 +115,7 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
 
         gda += 1
         if gda == 1:
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+            return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:H", "mechanism": "Import policy affects prefix propagation",
                 "rationale": "The local route is missing", "fault_targets": ["CE"],
             }]})

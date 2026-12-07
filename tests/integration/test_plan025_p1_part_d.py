@@ -1,8 +1,8 @@
 """Diagnosis recovery and authorization using direct evidence conclusions."""
 
 import pytest
-from test_direct_conclude_e2e import IndependentlyVerifiedConclusionModel
-from test_p4_a_1_vertical_slices import _app
+from native_tool_fixture import native_call
+from test_p4_a_1_vertical_slices import IndependentRouteModel, _app
 from test_p4_a_2_vertical_slices import event_rows
 
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
@@ -11,9 +11,9 @@ from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import CaseStatus
 
 
-class RecoveryModel(IndependentlyVerifiedConclusionModel):
+class RecoveryModel(IndependentRouteModel):
     def __init__(self, *, always_invalid=False, unauthorized=False):
-        super().__init__(prior=True)
+        super().__init__()
         self.always_invalid = always_invalid
         self.unauthorized = unauthorized
         self.denied = False
@@ -21,31 +21,31 @@ class RecoveryModel(IndependentlyVerifiedConclusionModel):
         self.saw_pruned = False
         self.feedback = []
 
-    async def propose(self, role, instructions, payload, schema):
-        if role == "diagnosis.general" and self.unauthorized and not self.denied:
+    def general_action(self, payload):
+        if self.unauthorized and not self.denied:
             self.denied = True
-            return schema.model_validate({"action": {"kind": "READ_NETWORK", "request": {
+            self.calls -= 1
+            return native_call("read_network", {
                 "device": "ISP", "operation": "READ_BGP_ROUTE",
-                "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
-                "args": {"prefix": "10.10.10.0/24"}, "purpose": "Unauthorized read",
-            }}})
-        if role == "diagnosis.general":
-            feedback = payload.get("admission_feedback") or {}
-            if feedback:
-                self.feedback.append(feedback)
-            epistemic = payload["context_pack"].get("epistemic_state") or {}
-            if epistemic.get("hypotheses"):
-                assert "audits" not in epistemic["hypotheses"][0]
-                assert "revisions" not in epistemic["hypotheses"][0]
-                self.saw_pruned = True
-        turn = await super().propose(role, instructions, payload, schema)
-        if role == "diagnosis.general" and turn.action.kind == "CONCLUDE":
-            self.attempts += 1
-            if self.always_invalid or self.attempts == 1:
-                data = turn.model_dump(mode="json", exclude_unset=True)
-                data["action"]["causal_adequacy"]["evidence_refs"] = ["ev:missing"]
-                return schema.model_validate(data)
-        return turn
+                "scope": self.route_scope, "args": {"prefix": self.prefix},
+                "purpose": "Unauthorized read",
+            })
+        if feedback := payload.get("admission_feedback"):
+            self.feedback.append(feedback)
+        epistemic = payload["context_pack"].get("epistemic_state") or {}
+        if epistemic.get("hypotheses"):
+            assert not {"audits", "revisions"} & epistemic["hypotheses"][0].keys()
+            self.saw_pruned = True
+        if payload["final_turn"]:
+            return native_call("abstain", {"reason": "Evidence could not be established."})
+        return super().general_action(payload)
+
+    def conclusion(self, payload, report_ref=None):
+        self.attempts += 1
+        proposal = super().conclusion(payload, report_ref)
+        if self.always_invalid or self.attempts == 1:
+            proposal["causal_adequacy"]["evidence_refs"] = ["ev:missing"]
+        return proposal
 
 
 def command(case_id):

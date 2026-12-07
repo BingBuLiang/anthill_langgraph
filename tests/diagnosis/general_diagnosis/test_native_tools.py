@@ -15,36 +15,24 @@ def call(name, args):
     }}]}
 
 
-def test_native_reasoning_delta_combines_declarations():
+def test_retired_writes_are_rejected_by_the_native_parser():
     tools = diagnosis_native_tools({})
-    proposal = diagnosis_native_action(call("submit_reasoning_update", {
-        "hypotheses": [{"ref": "local:h1", "mechanism": "m", "rationale": "r"}],
-        "questions": [{"ref": "local:q", "question": "Why?", "hypothesis_refs": ["local:h1"]}],
-    }), tools)
-    assert proposal.hypotheses[0].ref == "local:h1"
-    assert proposal.questions[0].hypothesis_refs == ("local:h1",)
-    with pytest.raises(ModelCallFailed) as empty:
-        diagnosis_native_action(call("submit_reasoning_update", {"hypotheses": []}), tools)
-    assert empty.value.detail[0]["error_type"] == "empty_reasoning_update"
-    for retired in ("update_hypotheses", "update_interpretations", "update_critical_unknowns",
-                    "update_question_dispositions", "reassess"):
-        with pytest.raises(ModelCallFailed, match="unavailable"):
+    for retired in ("submit_reasoning_update", "update_hypotheses", "update_interpretations",
+                    "update_critical_unknowns", "update_question_dispositions", "reassess"):
+        with pytest.raises(ModelCallFailed) as failure:
             diagnosis_native_action(call(retired, {}), tools)
+        assert failure.value.detail[0]["error_type"] == "TOOL_NOT_EXPOSED"
 
 
 def test_semantic_schema_appears_only_in_its_update_tool():
     tools = diagnosis_native_tools({})
-    update = next(t["function"] for t in tools if t["function"]["name"] == "submit_reasoning_update")
-    rationale = update["parameters"]["$defs"]["HypothesisUpdate"]["properties"]["rationale"]
-    assert "Required" in rationale["description"] and "omit" in rationale["description"].lower()
-    assert "local:<name>" in update["description"]
     verify = next(t["function"] for t in tools if t["function"]["name"] == "verify_open")
     assert "in-depth investigation" in verify["description"]
     for tool in tools:
         function = tool["function"]
         properties = function["parameters"]["properties"]
         assert ("hypotheses" in properties) == (
-            function["name"] in {"submit_reasoning_update", "propose_hypotheses"}
+            function["name"] in {"propose_hypotheses"}
         )
         assert ("relations" in properties) == (function["name"] == "submit_claims")
     propose = next(t["function"]["parameters"] for t in tools
@@ -96,7 +84,7 @@ def test_read_gate_hides_physical_read_tool_only():
     names = {item["function"]["name"] for item in tools}
     assert not {"read_network", "read_cli"} & names
     assert {"inspect_evidence", "load_skill", "delegate_scoping", "verify_open",
-            "submit_reasoning_update"} <= names
+            "propose_hypotheses", "revise_hypothesis", "submit_claims"} <= names
 
 
 def test_wire_schemas_have_resolvable_references():
@@ -117,12 +105,12 @@ def test_wire_schemas_have_resolvable_references():
 
 @pytest.mark.parametrize(("name", "args", "path", "error_type", "constraint"), [
     ("abstain", {}, "reason", "missing", "required"),
-    ("submit_reasoning_update", {"hypotheses": [{"ref": "H", "mechanism": "x" * 601}]},
-     "hypotheses[0].mechanism", "string_too_long", "600"),
+    ("propose_hypotheses", {"hypotheses": [{"ref": "H", "mechanism": "x" * 1601, "rationale": "test"}]},
+     "hypotheses[0].mechanism", "string_too_long", "1600"),
     ("revise_scope", {"base_revision": -1, "rationale": "test"},
      "<extra>", "extra_forbidden", "Remove undeclared"),
-    ("submit_reasoning_update", {"hypotheses": [{"ref": "x", "fault_targets": ["a", "a"]}]},
-     "hypotheses[0].fault_targets", "diagnosis_unique_fault_targets", "unique"),
+    ("propose_hypotheses", {"hypotheses": [{"mechanism": "m", "rationale": "r", "fault_targets": ["a"] * 11}]},
+     "hypotheses[0].fault_targets", "too_long", "10"),
 ])
 def test_validation_feedback_is_specific_and_safe(name, args, path, error_type, constraint):
     with pytest.raises(ModelCallFailed) as exc:
@@ -161,8 +149,8 @@ async def test_validation_failure_reaches_retry_without_input_values():
         async def propose_tools(self, role, instructions, messages, tools):
             conversations.append(messages)
             if len(conversations) == 1:
-                return call("submit_reasoning_update", {
-                    "hypotheses": [{"ref": "H", "mechanism": secret * 100}],
+                return call("propose_hypotheses", {
+                    "hypotheses": [{"ref": "H", "mechanism": secret * 200, "rationale": "Test"}],
                     secret: secret,
                 })
             return call("abstain", {"reason": "Blocked"})
@@ -177,7 +165,7 @@ async def test_validation_failure_reaches_retry_without_input_values():
     assert result.code == "ABSTAIN"
     correction = json.loads(conversations[1][-1]["content"])["admission_correction"]
     assert {item["error_type"] for item in correction["detail"]} == {
-        "extra_forbidden", "string_too_long",
+        "extra_forbidden", "string_too_long", "too_short",
     }
     receipt = json.loads(conversations[1][2]["content"])
     assert receipt["detail"] == correction["detail"]

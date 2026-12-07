@@ -182,7 +182,7 @@ def exposed_tools(tools: list[dict]) -> set[str]:
 
 
 _BATCH_READ_TOOLS = {"read_network", "read_cli", "load_skill", "inspect_evidence", "query_topology"}
-_BATCH_EVIDENCE_QUERIES = {"inspect", "list_observations", "search", "read", "get_reasoning_graph"}
+_BATCH_EVIDENCE_QUERIES = {"inspect", "list_observations", "search", "read", "get_cognition_graph"}
 
 
 def select_native_action[T](
@@ -348,11 +348,6 @@ def compact_model_context(context: dict) -> dict:
     ):
         constraints.pop("allowed_config_sections", None)
         constraints.pop("denied_config_sections", None)
-    lineage = context.get("evidence_lineage", {})
-    for entry in context.get("hypothesis_lineage", ()):
-        specific = entry.get("lineage", {})
-        if specific.get("deduplication_note") == lineage.get("deduplication_note"):
-            specific.pop("deduplication_note", None)
     feedback = context.get("read_feedback") or {}
     observation = next((row for row in context.get("observation_summary", ())
                         if row.get("observation_id") == feedback.get("observation_id")), None)

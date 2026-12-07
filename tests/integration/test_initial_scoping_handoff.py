@@ -52,7 +52,7 @@ BGP_READ = {
     "purpose": "Identify CE peer leads",
 }
 DEFAULT_LIMITS = ScopingLimits(case_reserve=())
-EMPTY_TURN = {"hypotheses": [], "critical_unknowns": []}
+EMPTY_TURN = {}
 
 
 class Model:
@@ -73,21 +73,21 @@ class Model:
         from json import loads
         payload = loads(messages[-1]["content"])
         if role == "diagnosis.general":
-            from gda_fixtures import diagnosis_response
             self.roles.append(role)
             if self.first_gda is None:
                 self.first_gda = payload
             if not self.pending_general:
                 proposal = next(self.general)
                 result = proposal(payload) if callable(proposal) else proposal
-                result = diagnosis_response(payload, await result if isawaitable(result) else result)
-                action = dict(result.pop("action"))
-                from gda_fixtures import native_reasoning_delta
-                delta = native_reasoning_delta(payload, result)
-                if delta:
-                    self.pending_general.append(("submit_reasoning_update", delta))
-                name = action.pop("kind").lower()
-                self.pending_general.append((name, action))
+                result = await result if isawaitable(result) else result
+                if "action" in result:
+                    action = dict(result["action"])
+                    assert set(result) == {"action"}, result
+                    name = action.pop("kind").lower()
+                    self.pending_general.append((name, action))
+                else:
+                    [call] = result.items()
+                    self.pending_general.append(call)
             name, args = self.pending_general.pop(0)
             if name in {"read_network", "load_skill"}:
                 args = args["request"]

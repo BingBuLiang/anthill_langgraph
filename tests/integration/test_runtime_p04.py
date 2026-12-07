@@ -57,7 +57,7 @@ async def test_native_evaluation_correction_after_config_delivery(tmp_path, monk
 
         general += 1
         if general == 1:
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+            return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:H", "mechanism": "The configured import rule affects reachability",
                 "rationale": "The target route is missing.",
             }]})
@@ -206,13 +206,13 @@ async def test_internal_projection_preserves_pending_evidence_delivery(tmp_path,
                 return deepcopy((
                     session.case, session.epistemic.summary(), session.access._feedback,
                     session.access._pending, session.budget.used, session.budget.reservations,
-                    len(session.trace.events), session.completed_reports, session.delivered_claims,
+                    len(session.trace.events), session.completed_reports, session.delivered_cognition_claims,
                     session.skill_state.metrics,
                 ))
 
             before = snapshot()
             assert self.pack() == self.pack()
-            self.reasoning_graph()
+            self.cognition_graph()
             self.read_relation_projection()
             assert snapshot() == before
         return original(self)

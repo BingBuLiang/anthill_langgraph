@@ -9,8 +9,8 @@ PROMPT_FILES = {
     "diagnosis.scoping": "scoping.md",
     "diagnosis.general": "diagnosis.md",
     "diagnosis.verifier": "verifier.md",
-    "repair.synthesis": "repair/synthesis.md",
-    "repair.analysis": "repair/analysis.md",
+
+
 }
 
 HOST_LEAKS = (
@@ -42,14 +42,12 @@ ROLE_DUTIES = {
     "diagnosis.scoping": "Discover and refine network context, structural relationships, and dependencies relevant to diagnosis",
     "diagnosis.general": "Generate and refine fault hypotheses through evidence-grounded causal reasoning and progressive fault localization",
     "diagnosis.verifier": "Investigate assigned hypotheses through evidence acquisition, condition analysis, and counterevidence exploration",
-    "repair.synthesis": "Determine the local configuration changes needed to resolve the diagnosed failure",
-    "repair.analysis": "Evaluate the consequences and remaining requirements of a candidate revision",
+
+
 }
 
 
 def _registry(role_id: str) -> AgentRoleRegistry:
-    if role_id.startswith("repair."):
-        return AgentRoleRegistry.from_package(subdirectory="repair")
     return AgentRoleRegistry.from_package()
 
 

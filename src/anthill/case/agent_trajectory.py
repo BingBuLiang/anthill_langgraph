@@ -1,4 +1,4 @@
-"""Render the recorded diagnosis and repair execution order as SVG and JSON."""
+"""Render the recorded diagnosis execution order as SVG and JSON."""
 
 from collections.abc import Iterable
 from pathlib import Path
@@ -18,8 +18,6 @@ EVENT_KINDS = frozenset({
     "scoping_read_admitted", "scoping_read", "diagnosis_read", "verification_read",
     "diagnosis_correction", "diagnosis_turn", "diagnosis_turn_rejected",
     "diagnosis_stopped", "diagnosis_failed",
-    "agent_call", "agent_error", "network_read", "evidence_lookup", "proposal_rejected",
-    "candidate", "analysis", "revision_requested", "stopped",
 })
 
 
@@ -46,10 +44,6 @@ def _steps(
             calls[call] = role
         if not role and call:
             role = calls.get(call, "")
-        if not role:
-            role = {
-                "candidate": "repair.synthesis", "analysis": "repair.analysis",
-            }.get(kind, "host")
         action = payload.get("action")
         request = payload.get("request")
         command = ""
@@ -71,13 +65,12 @@ def _steps(
         action_tag = ""
         if show_action_tags:
             action_tag = _text(event.get("action_tag"))
-            if not action_tag and stage == "diagnosis":
+            if not action_tag:
                 action_tag = derive_trace_action_tag(kind, payload) or ""
         yield {
             **({"action_tag": action_tag} if action_tag else {}),
-            "stage": stage, "source_sequence": source_sequence, "kind": kind, "role": role,
+            "stage": stage, "source_sequence": source_sequence, "kind": kind, "role": role or "host",
             "recorded_at": _text(event.get("recorded_at")), "detail": detail[:800],
-            "candidate_revision": event.get("candidate_revision"),
         }
 
 
@@ -102,10 +95,8 @@ def _svg(steps: list[dict[str, JsonValue]], case_id: str) -> str:
     for step in steps:
         sequence = int(str(step["sequence"]))
         y = 109 + row_height * (sequence - 1)
-        color = "#17644f" if step["stage"] == "repair" else "#215990"
+        color = "#215990"
         heading = f'{step["stage"]} / {step["role"]} / {step["kind"]}'
-        if revision := step.get("candidate_revision"):
-            heading += f" / v{revision}"
         if tag := step.get("action_tag"):
             heading += f" · {tag}"
         detail = str(step["detail"])
@@ -126,16 +117,14 @@ def _svg(steps: list[dict[str, JsonValue]], case_id: str) -> str:
 
 def export_agent_trajectory(
     directory: Path, case_id: str, diagnosis_events: Iterable[dict[str, JsonValue]],
-    repair_events: Iterable[dict[str, JsonValue]] = (), *, repair_run_id: JsonValue = None,
-    show_action_tags: bool = False,
+    *, show_action_tags: bool = False,
 ) -> Path:
     steps = list(_steps("diagnosis", diagnosis_events, show_action_tags=show_action_tags))
-    steps.extend(_steps("repair", repair_events, show_action_tags=show_action_tags))
     for sequence, step in enumerate(steps, 1):
         step["sequence"] = sequence
     graph_path = directory / f"{TRACE_STEM}.svg"
     write_atomic(directory / f"{TRACE_STEM}.json", serialize({
-        "case_id": case_id, "repair_run_id": repair_run_id,
+        "case_id": case_id,
         "ordering": "recorded_execution_order", "events": steps,
     }))
     write_atomic(graph_path, _svg(steps, case_id))

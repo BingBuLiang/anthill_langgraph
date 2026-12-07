@@ -39,7 +39,7 @@ async def test_reasoning_then_delegation_requires_separate_responses(tmp_path, m
         gda += 1
         if gda == 1:
             assert "parallel_tool_calls" not in wire
-            return tools_reply("submit_reasoning_update", {"hypotheses": [hypothesis]}, ("verify_open", goal))
+            return tools_reply("propose_hypotheses", {"hypotheses": [hypothesis]}, ("verify_open", goal))
         if gda == 2:
             receipts = [(row["tool_call_id"], json.loads(row["content"]))
                         for row in messages if row["role"] == "tool"]
@@ -47,7 +47,7 @@ async def test_reasoning_then_delegation_requires_separate_responses(tmp_path, m
             assert [row["code"] for _, row in receipts] == ["SINGLE_ACTION_REQUIRED"] * 2
             assert not payload["committed_hypothesis_refs"]
             assert hva == 0
-            return tools_reply("submit_reasoning_update", {"hypotheses": [hypothesis]})
+            return tools_reply("propose_hypotheses", {"hypotheses": [hypothesis]})
         if gda == 3:
             assert payload["committed_hypothesis_refs"] == ["H"]
             return tools_reply("verify_open", goal)
@@ -112,7 +112,8 @@ async def test_report_rejects_inline_judgments_and_preserves_committed_work(
     [report] = events(result, "verification_report")
     assert report["agent_reported"]
     assert report["conclusion"] == "UNDETERMINED" and "accepted_assessments" not in report
-    assert len(events(result, "cognition_committed")) == int(with_prior)
+    assert sum(row["producer"]["role"] == "diagnosis.verifier"
+               for row in events(result, "cognition_committed")) == int(with_prior)
 
 
 async def test_precise_correction_reaches_provider_as_paired_result(tmp_path, monkeypatch):

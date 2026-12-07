@@ -1,7 +1,5 @@
 from types import SimpleNamespace
 
-from anthill.case.orchestration.diagnosis import _span_reference_verdict
-from anthill.contracts.context_pack import EpochMatch
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.general_diagnosis.supervisor import (
     AbstainAction,
@@ -168,52 +166,3 @@ async def test_missing_access_is_host_failure_without_retry():
     assert len(calls) == 1
     assert recorded[0]["retryable"] is False
     assert recorded[0]["detail"][0]["reference_status"] == "ACCESS_UNAVAILABLE"
-
-
-def test_span_feedback_only_discloses_authorized_retained_spans():
-    turn = SimpleNamespace(
-        hypotheses=(SimpleNamespace(ref="h1", span_refs=("invalid",)),),
-        candidate_interpretations=(), verification_goal=None,
-    )
-    context = SimpleNamespace(
-        evidence_summary=(),
-        retained_spans=(SimpleNamespace(span_id="allowed"), SimpleNamespace(span_id="denied")),
-    )
-    access = SimpleNamespace(has_span=lambda ref: ref == "allowed")
-    issue = _span_reference_verdict(turn, context, access).feedback
-    assert issue["invalid_refs"] == ["invalid"]
-    assert issue["available_span_refs"] == ["allowed"]
-    assert issue["reference_status"] == "NOT_ACCESSIBLE"
-    assert issue["committed"] is False
-    missing = _span_reference_verdict(turn, context, None).feedback
-    assert missing["available_span_refs"] == []
-    assert missing["responsibility"] == "HOST"
-    assert missing["retryable"] is False
-
-
-def test_span_feedback_classifies_only_evidence_in_model_snapshot():
-    def evidence(ref, *, active=True, epoch=EpochMatch.MATCH):
-        return SimpleNamespace(evidence_id=ref, active=active, epoch_match=epoch)
-
-    turn = SimpleNamespace(
-        hypotheses=(SimpleNamespace(ref="h1", span_refs=("current", "stale", "hidden", "unknown")),),
-        candidate_interpretations=(SimpleNamespace(ref="ci", span_refs=("inactive",)),),
-        verification_goal=None,
-    )
-    context = SimpleNamespace(
-        evidence_summary=(evidence("current"), evidence("stale", epoch=EpochMatch.MISMATCH),
-                          evidence("hidden"), evidence("inactive", active=False)),
-        retained_spans=(SimpleNamespace(span_id="allowed"), SimpleNamespace(span_id="new")),
-    )
-    model = SimpleNamespace(
-        evidence_summary=(evidence("current"), evidence("stale"), evidence("inactive")),
-        retained_spans=(SimpleNamespace(span_id="allowed"),),
-    )
-    access = SimpleNamespace(has_span=lambda ref: ref in {"allowed", "new"})
-    issue = _span_reference_verdict(turn, context, access, model).feedback
-    first, second = issue["invalid_fields"]
-    assert first["invalid_refs"] == ["current", "hidden", "stale", "unknown"]
-    assert first["misplaced_evidence_refs"] == ["current"]
-    assert first["stale_evidence_refs"] == ["stale"]
-    assert second["stale_evidence_refs"] == ["inactive"]
-    assert issue["available_span_refs"] == ["allowed"]

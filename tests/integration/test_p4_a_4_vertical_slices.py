@@ -16,7 +16,7 @@ async def test_independent_review_reuses_direct_evidence(tmp_path):
         requested_read_devices=("CE", "ISP"),
     ))
     assert result.status is CaseStatus.COMPLETED
-    assert model.calls == 4
+    assert model.calls == 6
     assert result.diagnosis_result.evidence_ids == (model.evidence_id,)
     [report] = [row["payload"] for row in result.diagnosis_trace if row["kind"] == "verification_report"]
     assert report["conclusion"] == "SUPPORTED" and report["report_ref"]

@@ -28,14 +28,13 @@ from anthill.contracts.evidence_access import (
     EvidenceAction,
     EvidenceQuote,
     EvidenceSpan,
-    GetReasoningGraphAction,
+    GetCognitionGraphAction,
     InspectMaterialAction,
     QueryTopologyAction,
     ReadEvidenceAction,
     SearchEvidenceAction,
     SelectStructureAction,
 )
-from anthill.contracts.explanation import ExplanationGraphSummary
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.relations import RELATION_SPECS
@@ -234,7 +233,7 @@ class EvidenceAccess:
         raw_turn_bytes: int = ROLE_RAW_TURN_BYTES["general"],
         availability: Callable[[BudgetResource], int] | None = None,
         observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
-        reasoning_graph: Callable[[tuple[str, ...]], ExplanationGraphSummary] | None = None,
+        cognition_graph: Callable[[tuple[str, ...]], dict | None] | None = None,
         publish_evidence: Callable[[EvidenceRecord], None] | None = None,
     ) -> None:
         self.store = store
@@ -247,7 +246,7 @@ class EvidenceAccess:
         self.seconds = remaining_seconds
         self.persist_budget = persist_budget
         self.relations = relations
-        self.reasoning_graph = reasoning_graph
+        self.cognition_graph = cognition_graph
         self.path_query = path_query
         self.publish_evidence = publish_evidence
         self.topology_devices: Callable[[], frozenset[str]] | None = None
@@ -267,7 +266,7 @@ class EvidenceAccess:
         self.used_spans: set[str] = set()
         self.receipts: dict[str, Receipt] = {}
         self._pending: dict[str, Receipt] = {}
-        self._assessment_windows: dict[str, EvidenceSpan] = {}
+        self._staged_spans: dict[str, EvidenceSpan] = {}
         self._cursors: dict[str, tuple[str, int, int, tuple[str, ...]]] = {}
         self._presented: set[tuple[object, ...]] = set()
         self._feedback: dict[str, JsonValue] | None = None
@@ -490,14 +489,14 @@ class EvidenceAccess:
             for identity, receipt in self.receipts.items()
         )
 
-    def assessment_span_source(
+    def verified_span_source(
         self, span_id: str, *, substantive: bool = False,
     ) -> ObservationRecord | None:
         """Recheck the committed slice and its original source for current consumption."""
         try:
             if not self.allow_text:
                 return None
-            span = self._assessment_windows.get(span_id)
+            span = self._staged_spans.get(span_id)
             if span is not None:
                 row, ref = self._raw_ref(span.observation_id, span.stream)
                 if self._epoch(row) != "HISTORICAL" and ref.digest == span.blob_digest:
@@ -749,7 +748,7 @@ class EvidenceAccess:
                 start_byte=position.start, end_byte=position.end, blob_digest=raw.digest,
                 slice_digest=position.slice_digest, retained_by=self.actor, receipt_id=owner,
             )
-            self._assessment_windows[span.span_id] = span
+            self._staged_spans[span.span_id] = span
             return span
         finally:
             self.budget.commit(call, spent)
@@ -758,8 +757,9 @@ class EvidenceAccess:
                 "archive_scan_bytes": spent.get(resource, 0),
             }, commit=self.persist_budget)
 
-    def assessment_window(self, reference: str) -> str:
-        """Prepare a verified, metered window for atomic assessment persistence."""
+
+    def stage_receipt_span(self, reference: str) -> str:
+        """Prepare a verified, metered window for atomic anchor persistence."""
         base, separator, coordinates = reference.partition("@")
         if not (base.startswith("receipt:") or base in self.receipts):
             base, separator = reference, ""
@@ -770,7 +770,7 @@ class EvidenceAccess:
                     "AMBIGUOUS_DELIVERED_WINDOW: cite one exact receipt_id from " + ", ".join(receipts)
                 )
             raise ContractViolation(
-                "ASSESSMENT_WINDOW_NOT_DELIVERED: cite a confirmed receipt or delivered Evidence ID."
+                "EVIDENCE_WINDOW_NOT_DELIVERED: cite a confirmed receipt or delivered Evidence ID."
             )
         if self.seconds() <= 0:
             raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
@@ -779,33 +779,33 @@ class EvidenceAccess:
         row, ref = self._current_receipt_source(receipt)
         if any(expected is not None and row.payload.get(key) != expected
                for key, expected in self.epochs.model_dump().items()):
-            raise ContractViolation("ASSESSMENT_WINDOW_EPOCH_NOT_CURRENT")
+            raise ContractViolation("EVIDENCE_WINDOW_EPOCH_NOT_CURRENT")
         start, end = receipt.start, receipt.end
         if separator:
             if not (match := fullmatch(r"([0-9]{1,12}):([0-9]{1,12})", coordinates)):
-                raise ContractViolation("ASSESSMENT_WINDOW_INVALID_RANGE: use receipt:<id>@start:end")
+                raise ContractViolation("EVIDENCE_WINDOW_INVALID_RANGE: use receipt:<id>@start:end")
             start, end = map(int, match.groups())
             if not (0 <= start < end <= ref.captured_bytes and start < receipt.end and receipt.start < end):
-                raise ContractViolation("ASSESSMENT_WINDOW_INVALID_RANGE")
+                raise ContractViolation("EVIDENCE_WINDOW_INVALID_RANGE")
             coverage = [(other.start, other.end, ref_id) for ref_id, other in self.receipts.items()
                         if other.source == receipt.source and ref_id in self._substantive_receipts]
             if self._range_gaps((start, end), coverage):
-                raise ContractViolation("ASSESSMENT_WINDOW_NOT_DELIVERED")
+                raise ContractViolation("EVIDENCE_WINDOW_NOT_DELIVERED")
         if end - start > 2048:
             raise ContractViolation(
-                "ASSESSMENT_WINDOW_TOO_WIDE: cite a confirmed subrange using receipt:<id>@start:end"
+                "EVIDENCE_WINDOW_TOO_WIDE: cite a confirmed subrange using receipt:<id>@start:end"
             )
         position = replace(receipt, start=start, end=end)
         if separator:
-            staged = next((span for span in self._assessment_windows.values()
+            staged = next((span for span in self._staged_spans.values()
                            if (span.observation_id, span.stream, span.blob_digest, span.start_byte, span.end_byte)
                            == (receipt.observation_id, receipt.stream, receipt.blob_digest, start, end)), None)
             if staged is not None:
                 return staged.span_id
         else:
             span_id = self._span_identity(position)
-            if (span_id in self._retained_deliveries and self.assessment_span_source(span_id)
-                    or span_id in self._assessment_windows):
+            if (span_id in self._retained_deliveries and self.verified_span_source(span_id)
+                    or span_id in self._staged_spans):
                 return span_id
         call = uuid4().hex
         spent = {BudgetResource.EVIDENCE_ACCESS: 1}
@@ -822,16 +822,16 @@ class EvidenceAccess:
             try:
                 text = window.data.decode()
             except UnicodeDecodeError as exc:
-                raise ContractViolation("ASSESSMENT_WINDOW_TEXT_BOUNDARY") from exc
+                raise ContractViolation("EVIDENCE_WINDOW_TEXT_BOUNDARY") from exc
             if window.start_byte != start or len(window.data) != end - start or not _substantive_text(text):
-                raise ContractViolation("ASSESSMENT_WINDOW_INVALID_RANGE")
+                raise ContractViolation("EVIDENCE_WINDOW_INVALID_RANGE")
             digest = sha256(window.data).hexdigest()
             if window.ref != ref or (not separator and digest != receipt.slice_digest):
-                raise ContractViolation("ASSESSMENT_WINDOW_SOURCE_CHANGED")
+                raise ContractViolation("EVIDENCE_WINDOW_SOURCE_CHANGED")
             if self.seconds() <= 0:
                 raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
             span_id = self._span_identity(replace(position, slice_digest=digest))
-            self._assessment_windows[span_id] = EvidenceSpan(
+            self._staged_spans[span_id] = EvidenceSpan(
                 span_id=span_id, observation_id=row.observation_id, stream=ref.stream,
                 start_byte=start, end_byte=end, blob_digest=ref.digest, slice_digest=digest,
                 retained_by=self.actor, receipt_id=identity,
@@ -847,19 +847,25 @@ class EvidenceAccess:
             span = self.quote_span(reference, field)
             row, _ = self._raw_ref(span.observation_id, span.stream)
             return span, row
+        if reference.startswith("receipt:"):
+            span_id = self.stage_receipt_span(reference)
+            if span := self._staged_spans.get(span_id):
+                row, _ = self._raw_ref(span.observation_id, span.stream)
+                return span, row
+            reference = span_id
         return self.resolve_span(reference, field, delivered=True)
 
-    def commit_assessment_windows(self, tx: DomainTransaction, refs: Collection[str]) -> None:
-        for ref in sorted(self._assessment_windows.keys() & refs):
-            tx.retain_span(self.case().case_id, self._assessment_windows[ref])
+    def commit_staged_spans(self, tx: DomainTransaction, refs: Collection[str]) -> None:
+        for ref in sorted(self._staged_spans.keys() & refs):
+            tx.retain_span(self.case().case_id, self._staged_spans[ref])
 
-    def discard_assessment_windows(self) -> None:
-        self._assessment_windows.clear()
+    def discard_staged_spans(self) -> None:
+        self._staged_spans.clear()
 
-    def assessment_windows_committed(self, refs: Collection[str]) -> None:
-        for ref in self._assessment_windows.keys() & refs:
+    def staged_spans_committed(self, refs: Collection[str]) -> None:
+        for ref in self._staged_spans.keys() & refs:
             self._retained_deliveries[ref] = True
-            del self._assessment_windows[ref]
+            del self._staged_spans[ref]
 
     @staticmethod
     def raw_bytes(feedback: dict | None) -> int:
@@ -1534,7 +1540,7 @@ class EvidenceAccess:
             inner = action.root
             if self._feedback_raw_ref is not None:
                 result = self._prepare_raw_delivery(action, feedback, invocation, quota, spent)
-            elif isinstance(inner, GetReasoningGraphAction):
+            elif isinstance(inner, GetCognitionGraphAction):
                 result = self._reasoning(inner)
             elif isinstance(inner, InspectMaterialAction):
                 if (projected := self._projected_feedback(feedback)) is not None:
@@ -1584,11 +1590,13 @@ class EvidenceAccess:
             }, commit=self.persist_budget)
         return prepared
 
-    def _reasoning(self, action: GetReasoningGraphAction) -> dict[str, JsonValue]:
-        if self.reasoning_graph is None:
-            raise ContractViolation("REASONING_GRAPH_UNAVAILABLE")
-        graph = self.reasoning_graph(action.refs)
-        return {"reasoning_graph": graph.model_dump(mode="json", exclude_defaults=True)}
+    def _reasoning(self, action: GetCognitionGraphAction) -> dict[str, JsonValue]:
+        if self.cognition_graph is None:
+            raise ContractViolation("COGNITION_GRAPH_UNAVAILABLE")
+        graph = self.cognition_graph(action.refs)
+        if graph is None or not graph["nodes"]:
+            raise ContractViolation("COGNITION_REFERENCE_NOT_AVAILABLE")
+        return {"cognition_graph": graph}
 
     def _prepare_raw_delivery(
         self, action: EvidenceAction, feedback: dict[str, JsonValue], invocation: str,
@@ -1886,15 +1894,6 @@ class EvidenceAccess:
             return {}, span.observation_id, span
         if ref.startswith("obs:"):
             return {}, ref, None
-        if ref.startswith("assess:"):
-            if has_coordinates:
-                raise ContractViolation("EVIDENCE_INSPECT_COORDINATES_REQUIRE_RAW_SOURCE")
-            result = self._reasoning(GetReasoningGraphAction.model_construct(refs=(ref,)))
-            graph = result["reasoning_graph"]
-            assert isinstance(graph, dict)
-            if not any(node["id"] == ref for node in graph.get("nodes", ())):
-                raise ReferenceIssue("ASSESSMENT", "NOT_FOUND", "ref", ref)
-            return result, None, None
         record, origin, active = self._resolve_pool_evidence(ref)
         if record.fact.get("kind") == "raw_cli":
             require_reference(
@@ -2192,7 +2191,7 @@ class EvidenceAccess:
                         details.update(window_result)
                 elif op == "list_observations":
                     details = self._inventory(action, key, offset)
-                elif isinstance(inner, GetReasoningGraphAction):
+                elif isinstance(inner, GetCognitionGraphAction):
                     details = self._reasoning(inner)
                 elif isinstance(inner, QueryTopologyAction):
                     details = self._topology(inner, key, offset)
@@ -2245,7 +2244,7 @@ class EvidenceAccess:
                    if details.get("status") == "REUSED" else {}),
             }
 
-            if isinstance(inner, GetReasoningGraphAction):
+            if isinstance(inner, GetCognitionGraphAction):
                 event["requested_refs"] = list(inner.refs)
             if "path_result" in details:
                 path = PathResult.model_validate(details["path_result"])

@@ -121,7 +121,7 @@ def main() -> int:
         command.append("--strict-single-action")
     environment = {
         **os.environ, "ANTHILL_CONTAINERLAB_NAME": args.lab, "ANTHILL_DIAGNOSE": "1",
-        "ANTHILL_REPAIR": "0", "ANTHILL_DEEPSEEK_THINKING": "0",
+        "ANTHILL_DEEPSEEK_THINKING": "0",
     }
     state.write_text(json.dumps({"status": "PREFLIGHT_PASSED"}))
     with (args.output / "run.json").open("w") as out, (args.output / "run.stderr").open("w") as err:

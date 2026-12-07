@@ -103,22 +103,22 @@ async def test_scoping_raw_automatically_delivered_before_general_citation(
                 "summary": "Observed local adjacency.", "unresolved": ["Remote side"]}}
 
     def cite_delivered(payload):
-        assert any(row["text"] == RAW for row in payload["evidence_working_set"])
-        evidence = payload["context_pack"]["scoping_result"]["evidence_refs"][0]
-        return {"hypotheses": [{"ref": "hyp:ospf", "mechanism": "Adjacency is incomplete",
-            "rationale": "The peer state may explain the symptom.", "supports": [{
-                "meaning": "The adjacency is incomplete.", "basis_ids": [evidence],
-            }]}], "critical_unknowns": [],
-            "action": {"kind": "ABSTAIN", "reason": "Remote side is unknown."}}
+        receipt = next(row["receipt_id"] for row in payload["evidence_working_set"] if row["text"] == RAW)
+        return {"propose_hypotheses": [{"mechanism": "Adjacency is incomplete",
+            "rationale": "The peer state may explain the symptom.", "fault_targets": ["CE"],
+            "basis_refs": ["receipt:" + receipt]}]}
 
     model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}},
-                   scoping_finish], [cite_delivered])
+                   scoping_finish], [lambda payload: {"propose_hypotheses": {
+                       "hypotheses": cite_delivered(payload)["propose_hypotheses"]}},
+                       {"action": {"kind": "ABSTAIN", "reason": "Remote side is unknown."}}])
     _, _, result = await run(tmp_path, monkeypatch, fake_docker, model, protocol="ospf")
     assert not event_rows(result, "diagnosis_turn_rejected")
     deliveries = event_rows(result, "evidence_window_delivered")
     child = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
     general = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
     assert child and general and child[0]["receipt_id"] != general[0]["receipt_id"]
+    assert len(result.context_pack.epistemic_state.hypotheses) == 1
 
 
 async def test_handoff_denied_raw_does_not_authorize_evidence_citation(
@@ -132,10 +132,9 @@ async def test_handoff_denied_raw_does_not_authorize_evidence_citation(
     def cite_undelivered(payload):
         assert not payload.get("evidence_working_set")
         evidence = payload["context_pack"]["scoping_result"]["evidence_refs"][0]
-        return {"hypotheses": [{"ref": "hyp:ospf", "mechanism": "Adjacency is incomplete",
-            "rationale": "The peer state may explain the symptom.", "supports": [{
-                "meaning": "The adjacency is incomplete.", "basis_ids": [evidence],
-            }]}], "action": {"kind": "ABSTAIN", "reason": "Remote side is unknown."}}
+        return {"propose_hypotheses": {"hypotheses": [{"mechanism": "Adjacency is incomplete",
+            "rationale": "The peer state may explain the symptom.", "fault_targets": ["CE"],
+            "basis_refs": [evidence]}]}}
 
     def stop(payload):
         assert payload["admission_feedback"]["code"] == "EVIDENCE_NOT_DELIVERED"

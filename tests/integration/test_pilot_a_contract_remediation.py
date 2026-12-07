@@ -14,16 +14,13 @@ from test_p4_a_1_vertical_slices import inspect_stdout
 
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
-from anthill.case.context_pack import aggregate_hypothesis_lineage
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseStatus, DiagnosisGoal, TaskContract
-from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
     EpistemicStateSummary,
-    EpochMatch,
     EvidenceSummary,
     FindingSummary,
     HypothesisStateSummary,
@@ -36,16 +33,9 @@ from anthill.contracts.enums import (
     CoverageCompleteness,
     EvidenceOrigin,
     NegativeProofStatus,
-    ObjectType,
-    PredicateName,
-    TruthValue,
 )
-from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
-from anthill.contracts.findings import VerificationFinding
+from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.scopes import ScopeReadiness
-from anthill.diagnosis.general_diagnosis.supervisor import (
-    Hypothesis,
-)
 from anthill.network.capabilities import (
     READ_DEVICE_CONFIG,
 )
@@ -177,68 +167,6 @@ def _context_pack(
     )
 
 
-def test_replay_struct_multihop_003_complementary_premises_same_observation() -> None:
-    """Replay 3: Complementary distinct claims from one observation are allowed; same-claim corroboration is rejected."""
-    e1 = _evidence("ev:obs:a219:binding", "obs:a219")
-    e2 = _evidence("ev:obs:a219:policy", "obs:a219")
-    claim_binding = AtomicClaim(
-        predicate=PredicateName.EXISTS,
-        subject=ObjectRef(
-            object_type=ObjectType.BGP_PEER,
-            identity={"device": "CE", "peer": "192.0.2.6", "vrf": "default"},
-        ),
-        scope=ClaimScope(device="CE"),
-    )
-    claim_policy = AtomicClaim(
-        predicate=PredicateName.POLICY_EVALUATES_TO,
-        subject=ObjectRef(
-            object_type=ObjectType.ROUTING_POLICY,
-            identity={"device": "CE", "policy_name": "FROM-ISP", "stage": "bgp_import"},
-        ),
-        args={"input_prefix": "10.10.10.0/24"},
-        scope=ClaimScope(device="CE"),
-    )
-    f_binding = VerificationFinding(
-        finding_id="vf-binding",
-        claim_id="claim:binding",
-        evaluation=EvaluationContext(
-            config_epoch="config:1", state_epoch="state:1", checker_model_version="bgp-1"
-        ),
-        predicate_truth=TruthValue.TRUE,
-        assertion_truth=TruthValue.TRUE,
-        evidence_refs=[e1.evidence_id],
-        checker_version="bgp-1",
-    )
-    f_policy = VerificationFinding(
-        finding_id="vf-policy",
-        claim_id="claim:policy",
-        evaluation=EvaluationContext(
-            config_epoch="config:1", state_epoch="state:1", checker_model_version="bgp-1"
-        ),
-        predicate_truth=TruthValue.TRUE,
-        assertion_truth=TruthValue.TRUE,
-        evidence_refs=[e2.evidence_id],
-        checker_version="bgp-1",
-    )
-    summaries = (
-        FindingSummary(claim=claim_binding, finding=f_binding, epoch_match=EpochMatch.MATCH),
-        FindingSummary(claim=claim_policy, finding=f_policy, epoch_match=EpochMatch.MATCH),
-    )
-    hyp = Hypothesis(
-        ref="H1",
-        mechanism="FROM-ISP bound to 192.0.2.6 denies 10.10.10.0/24",
-        assessment="SUPPORTED",
-        rationale="Both binding and policy evaluation hold.",
-        supports=({"meaning": "Binding and policy are complementary facts.",
-                   "basis_ids": ("vf-binding", "vf-policy")},),
-    )
-    lineage = aggregate_hypothesis_lineage(
-        {"H1": hyp.supports[0].basis_ids}, summaries, [e1, e2]
-    )
-    assert lineage[0].lineage.source_observation_count == 1
-    assert lineage[0].lineage.evidence_count == 2
-
-
 async def test_vertical_ordinary_revision_uses_direct_observation(
     tmp_path, fake_docker, monkeypatch
 ) -> None:
@@ -274,16 +202,16 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
             if rev == 1:
                 return native_call("inspect_evidence", {"request": inspect_stdout(row["observation_id"])["request"]})
             if rev == 2:
-                return native_call("submit_reasoning_update", {"hypotheses": [{
+                return native_call("propose_hypotheses", {"hypotheses": [{
                     "ref": "local:H1", "mechanism": "Route missing on CE.",
                     "rationale": "The delivered local route lookup supports a scoped investigation.",
-                    "supports": [{"meaning": "Observed route lookup.", "basis_ids": [row["evidence_id"]]}],
+                    "basis_refs": ["receipt:" + payload["evidence_working_set"][0]["receipt_id"]],
                 }]})
             if rev == 3:
-                return native_call("submit_reasoning_update", {"hypotheses": [{
-                    "ref": "H1", "investigation_priority": "PRIMARY",
-                    "rationale": "The upstream cause needs investigation.",
-                }]})
+                [h] = pack["epistemic_state"]["hypotheses"]
+                return native_call("revise_hypothesis", {
+                    "ref": h["ref"], "rationale": "The upstream cause needs investigation.",
+                })
             return native_call("abstain", {"reason": "Upstream cause requires further evidence."})
 
     result = await VerificationCaseApplication(
@@ -303,4 +231,5 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
     assert result.context_pack.evidence_summary
     assert not result.context_pack.finding_summary
     hypothesis = result.context_pack.epistemic_state.hypotheses[0]
-    assert hypothesis.investigation_priority == "PRIMARY"
+    assert hypothesis.rationale == "The upstream cause needs investigation."
+    assert hypothesis.mechanism_version == 1

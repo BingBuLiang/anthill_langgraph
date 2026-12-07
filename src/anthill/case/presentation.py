@@ -504,13 +504,13 @@ def render_diagnosis_stop(
         return lines[0]
     stop_code = partial.get("decision_stop_code")
     if isinstance(stop_code, str):
-        lines[0] = f"ABSTAINED [{stop_code}]"
+        lines[0] = f"ABSTAINED [{stop_code}] {reason}"
     candidates = partial.get("candidate_localizations")
     if isinstance(candidates, dict):
         lines.extend(f"Candidate {ref}: {label}" for ref, label in candidates.items())
-    blockers = partial.get("blocking_unknown_refs")
-    if isinstance(blockers, list) and blockers:
-        lines.append(f"Blocking conditions: {', '.join(str(ref) for ref in blockers)}")
+    unresolved = partial.get("unresolved")
+    if isinstance(unresolved, list):
+        lines.extend(f"Unresolved: {item}" for item in unresolved)
     follow_up = partial.get("follow_up")
     if isinstance(stop_code, str) and isinstance(follow_up, str):
         lines.append(f"Follow-up: {follow_up}")

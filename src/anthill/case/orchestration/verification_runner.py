@@ -1,11 +1,10 @@
 """Authorize verification work and bind each assignment’s host callbacks."""
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
 from functools import partial
-from hashlib import sha256
 from ipaddress import ip_address
 from json import dumps, loads
 from sqlite3 import Error as SQLiteError
@@ -19,9 +18,6 @@ from anthill.case.assembly import AssembleDelegation, Assembly
 from anthill.case.context_pack import build_context_pack
 from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
 from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
-from anthill.case.orchestration.assessment_projection import (
-    AssessmentContext,
-)
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.diagnosis_read import (
     admit_cli_read,
@@ -35,7 +31,6 @@ from anthill.case.orchestration.read_coordinator import (
 )
 from anthill.case.orchestration.scoping_runner import ScopingRunner
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.case.orchestration.verification_host import (
     CAPABILITY_GAP_CODES,
     VerificationHost,
@@ -59,14 +54,10 @@ from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
     ContextPackFocus,
-    CriticalUnknownStateSummary,
     EpochMatch,
-    HypothesisStateSummary,
-    QuestionInvestigationResult,
     ReadFeedback,
 )
 from anthill.contracts.enums import (
-    AssertionPolarity,
     BudgetResource,
     CaseStatus,
     CoverageCompleteness,
@@ -89,10 +80,7 @@ from anthill.contracts.evidence_access import (
 )
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
-    AssessmentPremise,
-    AssessmentRecord,
     CliCaptureAccess,
-    GoalAnalysis,
     GoalResolutionStatus,
     ReportVerification,
     InspectEvidenceAction,
@@ -100,7 +88,6 @@ from anthill.contracts.goals import (
     ReadCliAction,
     ReadNetworkAction,
     RequestVerificationRead,
-    VerificationCognitionRecord,
     VerificationGoal,
     VerificationGoalProposal,
     VerificationReferenceIssue,
@@ -119,7 +106,6 @@ from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationP
 from anthill.diagnosis.hypothesis_verification.tool import (
     VerificationWork,
 )
-from anthill.evidence.coverage import observed_absence_domain
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.knowledge.skills import SkillSessionState
@@ -151,7 +137,6 @@ VERIFICATION_OPERATIONS = frozenset(
 
 def _goal_reference_issue(
     goal: VerificationGoal,
-    turn: DiagnosisTurn,
     context: ContextPack,
     goal_ids: set[str],
     delivered_evidence: Mapping[str, EvidenceRecord],
@@ -179,16 +164,8 @@ def _goal_reference_issue(
         (
             "hypothesis_refs",
             goal.hypothesis_refs,
-            {item.ref for item in turn.hypotheses}
-            | {item.ref for item in context.epistemic_state.hypotheses},
+            {item.ref for item in context.epistemic_state.hypotheses},
             "new or committed hypotheses",
-        ),
-        (
-            "critical_unknown_refs",
-            goal.critical_unknown_refs,
-            {item.ref for item in turn.critical_unknowns}
-            | {item.ref for item in context.epistemic_state.critical_unknowns},
-            "new or committed critical unknowns",
         ),
         (
             "finding_refs",
@@ -393,10 +370,6 @@ def _goal_key(
         ),
         goal.purpose,
         tuple(sorted(goal.hypothesis_refs)),
-        tuple(sorted(
-            (row.ref, row.last_revision) for row in context.epistemic_state.critical_unknowns
-            if row.ref in goal.critical_unknown_refs
-        )),
         tuple(sorted(goal.object_refs)),
         tuple(sorted(goal.finding_refs)),
         tuple(sorted(call.evidence_refs)),
@@ -404,11 +377,10 @@ def _goal_key(
         tuple(sorted((read.device, read.command) for read in call.cli_reads)),
         tuple(sorted(goal.span_refs)),
         goal.parent_goal_ref,
-        goal.assessment_scope,
+        goal.conclusion_scope,
         goal.causal_scope,
         goal.verification_scope,
         goal.mechanism_subject,
-        goal.mechanism_revision,
         goal.mechanism_statement,
         # A peer selector alone does not express which property the verifier should check.
         goal.question,
@@ -461,7 +433,7 @@ class VerificationRunner:
             grants.setdefault(item.device.upper(), {})[command] = "ACQUIRE_AND_ARCHIVE"
         origins = {
             row.observation_id
-            for ref in set(call.evidence_refs) & session.delivered_question_basis
+            for ref in set(call.evidence_refs) & session.delivered_material_refs
             if (row := session.ledger.get(ref)) is not None
             and not session.ledger.invalidations(ref)
         }
@@ -505,7 +477,6 @@ class VerificationRunner:
                 decision_impact=goal.expected_decision_impact,
                 reason_codes=(stop,),
                 unresolved_conditions=(reason,),
-                unresolved_unknown_refs=goal.critical_unknown_refs,
                 reference_issues=(issue,) if issue else (),
             )
             session.trace.record("verification_report", report)
@@ -534,10 +505,7 @@ class VerificationRunner:
                              if row.ref == subject.ref), None) if sent is not None else None
             if original and (
                 original.mechanism != subject.mechanism
-                or set(original.fault_targets) != set(subject.fault_targets)
-                or any(audit.revision > original.last_revision and (
-                    audit.mechanism_changed or audit.fault_targets_changed
-                ) for audit in subject.audits)
+                or original.mechanism_version != subject.mechanism_version
             ):
                 code = "STALE_VERIFICATION_HYPOTHESIS"
                 return blocked(code, "The selected mechanism changed after dispatch.",
@@ -554,22 +522,16 @@ class VerificationRunner:
                 "mechanism_version": snapshot.mechanism_version,
                 "mechanism_fault_targets": tuple(snapshot.fault_targets),
                 "mechanism_subject": subject.ref,
-                "mechanism_revision": subject.last_revision,
                 "mechanism_statement": subject.mechanism,
             })
             call = call.model_copy(update={"question": goal.proposition})
 
         issue = _goal_reference_issue(
-            goal, turn, context, session.goal_ids,
+            goal, context, session.goal_ids,
             session.current_general_evidence(strict_epochs=True),
         )
         if issue is not None:
             return blocked("INVALID_REFERENCE", f"Invalid reference in {issue.field}", issue)
-        addressed = tuple(
-            item
-            for item in context.epistemic_state.critical_unknowns
-            if item.ref in goal.critical_unknown_refs
-        )
         if goal.goal_id in session.goal_ids:
             return blocked(
                 "INVALID_REFERENCE",
@@ -584,7 +546,7 @@ class VerificationRunner:
         try:
             if (
                 goal.route_input_evidence_ref is not None
-                and goal.route_input_evidence_ref not in session.delivered_question_basis
+                and goal.route_input_evidence_ref not in session.delivered_material_refs
             ):
                 return blocked(
                     "INVALID_REFERENCE",
@@ -658,12 +620,6 @@ class VerificationRunner:
                             "rounds": 0,
                             "observation_refs": (),
                             "span_refs": (),
-                            "accepted_assessments": (),
-                            "current_assessment_refs": (),
-                            "rejected_assessments": (),
-                            "agent_assessment": None,
-                            "goal_analysis": None,
-                            "goal_analysis_history": (),
                             "investigation": None,
                             "read_statuses": (),
                             "read_coverages": (),
@@ -691,7 +647,7 @@ class VerificationRunner:
         except (ContractViolation, PermissionDenied) as exc:
             return blocked("ASSIGNMENT_REJECTED", str(exc))
         assignment_session = _VerificationAssignmentSession(
-            self, assembly, call, goal, context, addressed, key,
+            self, assembly, call, goal, context, key,
         )
         try:
             work = assignment_session.create_work()
@@ -720,12 +676,6 @@ class VerificationRunner:
             raise
         session.goal_ids.add(goal.goal_id)
         session.assignment_hosts.append(assembly.host)
-        assignment = assembly.assignment
-        session.hypothesis_bindings[assignment.assignment_ref] = tuple(
-            (row.ref, row.last_revision)
-            for row in context.epistemic_state.hypotheses
-            if row.ref in goal.hypothesis_refs
-        )
         return work
 
     async def execute_verification(
@@ -765,7 +715,7 @@ class VerificationRunner:
             and event["payload"].get("requested_goal_id") == goal_id
         ), goal_id)
         if result_ref in related_reports:
-            report = VerificationReport.from_journal(related_reports[result_ref])
+            report = VerificationReport.model_validate(related_reports[result_ref])
             if not set(report.evidence_refs) <= session.active_evidence_ids():
                 raise ContractViolation("VERIFICATION_REPORT_STALE")
             return report if result_ref == goal_id else report.model_copy(
@@ -785,7 +735,6 @@ class VerificationRunner:
             requested_scope_ref=session.scope.scope_id,
             evaluation_context_ref=f"eval:{session.case.case_id}",
         )
-        link = session.question_action
         session.trace.append("verification_requested", {
             "primitive": "REQUEST", "task_type": "VERIFY", "diagnosis_revision": revision,
             "goal_id": goal_id,
@@ -798,33 +747,10 @@ class VerificationRunner:
             "task_type": "VERIFY", "diagnosis_revision": revision,
             "requested_goal_id": goal_id,
             "goal_id": report.goal_id, "assignment_ref": report.assignment_ref,
-            "status": report.conclusion if report.report_ref else report.status.value,
+            "status": report.conclusion if report.report_ref else report.status.value if report.status else None,
             "report_ref": report.report_ref, "stop_reason": report.stop_reason,
             "reused_goal_ref": report.reused_goal_ref,
         })
-        session.question_report = None
-        if link is not None and link.action == "VERIFY":
-            session.question_report = report
-            related = QuestionInvestigationResult(
-                link=link,
-                outcome="EXECUTED" if report.rounds or report.reused_goal_ref else "REJECTED",
-                status=report.status.value,
-                error_code=report.stop_reason,
-                observation_refs=report.observation_refs,
-                evidence_refs=report.evidence_refs,
-                span_refs=report.span_refs,
-                finding_refs=report.current_finding_refs,
-                assessment_refs=report.current_assessment_refs,
-                requires_disposition=True,
-            )
-            session.trace.append(
-                "diagnosis_verification_feedback",
-                {
-                    "goal_id": report.goal_id,
-                    "question_result": related.model_dump(mode="json"),
-                },
-            )
-            session.record_question_result(related)
         return report
 
 
@@ -836,7 +762,6 @@ class _VerificationAssignmentSession:
         call: VerificationGoalProposal,
         goal: VerificationGoal,
         context: ContextPack,
-        addressed: tuple[CriticalUnknownStateSummary, ...],
         key: tuple[object, ...],
     ) -> None:
         self.runner = runner
@@ -846,7 +771,6 @@ class _VerificationAssignmentSession:
         self.call = call
         self.goal = goal
         self.context = context
-        self.addressed = addressed
         self.key = key
 
     def create_work(self) -> VerificationWork:
@@ -912,27 +836,6 @@ class _VerificationAssignmentSession:
         self.verifier_pool_feedback: dict[str, tuple] = {}
         self.projected_verifier_findings: dict[str, AtomicClaim] = {}
 
-        self.host.set_assessment_context(
-            has_span=self.delivered_span,
-            span_basis=lambda ref: self.delivered_span(ref, substantive=True),
-            assessment_window=self.verifier_access.assessment_window
-            if self.verifier_access
-            else None,
-            delivered_evidence_refs=lambda: self.delivered_verifier_evidence,
-            delivered_finding_claims=lambda: self.delivered_verifier_findings,
-            resolve_evidence=self.resolve_assessment_evidence,
-            resolve_span=self.resolve_assessment_span,
-            available_finding_ids=lambda: tuple(
-                finding.finding_id for _, finding in self.verifier_findings()
-            ),
-            finding_check=self.finding_check,
-            available_interpretation_refs=lambda: tuple(self.goal_interpretations()),
-            interpretation_span_refs=self.grounded_interpretations,
-            interpretation_basis_digests=self.interpretation_basis_digests,
-            available_knowledge_refs=self.verifier_skills.knowledge_refs,
-            aggregation_context=self.aggregation_context,
-        )
-
         self.projected_knowledge: tuple[str, ...] = ()
         self.knowledge_deliveries: list[tuple[str, ...]] = []
 
@@ -941,15 +844,10 @@ class _VerificationAssignmentSession:
             self.verifier_access.topology_devices = lambda: self.assignment.granted_scope.devices
             self.verifier_access.path_query = lambda goal: self.verifier_path(goal)
             self.verifier_access.relations = self.verifier_relations
-            self.verifier_access.reasoning_graph = lambda refs: (
-                self.runner.projector.reasoning_graph(
-                    refs=refs,
-                    assignment=self.assignment,
-                    host=self.host,
-                    material=self.visible_evidence(),
-                    visible_spans=self.verifier_access.spans(),
-                    visible_findings=tuple(finding for _, finding in self.verifier_findings()),
-                )
+            self.verifier_access.cognition_graph = lambda refs: cognition_view(
+                session.epistemic, self.cognition_material,
+                hypothesis_refs=self.goal.hypothesis_refs, assignment_ref=self.assignment.assignment_ref,
+                focus_refs=refs, bounded=False,
             )
         planner = ModelVerificationPlanner(
             self.runner.model,
@@ -971,7 +869,6 @@ class _VerificationAssignmentSession:
             before_model_call=self.charge_verifier_model_call,
             remaining_assignment_resources=lambda: self.host.remaining_budget(self.assignment),
             remaining_seconds=self.verifier_seconds,
-            candidate_interpretations=lambda: tuple(self.goal_interpretations().values())[:12],
             remaining_case_resources=self.remaining_case_resources,
             read_targets=self.executable_read_targets,
             reported_symptoms=self.context.diagnosis_goal.symptoms,
@@ -986,9 +883,6 @@ class _VerificationAssignmentSession:
         # and A.3 applicability continue to use their original authority IDs.
         self.material_keys: dict[tuple[str, str], str] = {}
 
-        self.last_plan_records: tuple[AssessmentRecord, ...] = ()
-        self.last_cognition: tuple[VerificationCognitionRecord, ...] = ()
-        self.last_goal_analysis: GoalAnalysis | None = None
 
         self.last_findings: tuple[VerificationFinding, ...] = ()
 
@@ -1234,7 +1128,7 @@ class _VerificationAssignmentSession:
         session = self.runner.session
         return tuple(row for row in session.committed_observations if self.permits_observation(row))
 
-    def resolve_assessment_evidence(
+    def resolve_report_evidence(
         self, ref: str, field: str, *, delivered: bool = True,
     ) -> EvidenceRecord:
         session = self.runner.session
@@ -1255,11 +1149,6 @@ class _VerificationAssignmentSession:
             permitted=lambda row: special_input or self.permits_observation(row),
             delivered=not delivered or ref in self.delivered_verifier_evidence,
         )[0]
-
-    def resolve_assessment_span(self, ref: str, field: str) -> None:
-        if self.verifier_access is None:
-            raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
-        self.verifier_access.resolve_span(ref, field, delivered=True)
 
     def prepare_report(self, action: ReportVerification, rounds: int) -> VerificationReport:
         self.check_verifier_context()
@@ -1354,7 +1243,6 @@ class _VerificationAssignmentSession:
             span_refs=tuple(ref for ref in material if ref.startswith("span:")),
             reviewed_report_refs=action.reviewed_report_refs,
             unresolved_conditions=action.unresolved,
-            status=GoalResolutionStatus.UNRESOLVED,
             answer=action.rationale,
             execution_outcome="PARTIAL" if action.incomplete or self.planner.closing_reason else "COMPLETED",
             closing_reason=self.planner.closing_reason,
@@ -1386,7 +1274,7 @@ class _VerificationAssignmentSession:
                 raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
             self.verifier_access.resolve_span(ref, field, delivered=delivered)
             return ref
-        row = self.resolve_assessment_evidence(ref, field, delivered=delivered)
+        row = self.resolve_report_evidence(ref, field, delivered=delivered)
         if row.fact.get("kind") == "raw_cli":
             raise ReferenceIssue("EVIDENCE", "QUOTE_REQUIRED", field, ref)
         return evidence_pin(row)
@@ -1454,7 +1342,6 @@ class _VerificationAssignmentSession:
                             raise PermissionDenied("VERIFICATION_BATCH_OBSERVATION_NOT_VISIBLE")
                     elif isinstance(query, InspectMaterialAction):
                         visible = observations | {row.evidence_id for row in self.visible_evidence()}
-                        visible.update(row.assessment_id for row in self.host.current_assessments(self.assignment))
                         if self.verifier_access is not None:
                             visible.update(row.span_id for row in self.verifier_access.spans(limit=None))
                         if query.ref not in visible:
@@ -1525,194 +1412,16 @@ class _VerificationAssignmentSession:
             ),
         )
 
-    def finding_check(self, item: AssessmentPremise) -> bool:
-        applicable = {
-            finding.finding_id
-            for claim, finding in self.verifier_findings()
-            if item.finding_claim is None or claim == item.finding_claim
-        }
-        return set(item.finding_refs) <= applicable
-
-    def delivered_span(self, ref: str, *, substantive: bool = False) -> bool:
-        return self.verifier_access is not None and self.verifier_access.delivered_span(
-            ref,
-            substantive=substantive,
-        )
-
-    def goal_interpretations(self) -> dict[str, dict]:
-        session = self.runner.session
-        evidence = {row.evidence_id for row in self.visible_evidence()}
-        rows = tuple(
-            row
-            for row in session.epistemic.interpretations()
-            if set(row["hypothesis_refs"]).intersection(self.goal.hypothesis_refs)
-            and session.epistemic.interpretation_is_current(row["ref"], row["revision"])
-            and set(row["evidence_refs"]) <= evidence
-            and all(
-                self.verifier_access and self.verifier_access.has_span(ref)
-                for ref in row["span_refs"]
-            )
-        )
-        allowed: dict[str, dict] = {}
-        while True:
-            before = len(allowed)
-            for row in rows:
-                if all(dep in allowed for dep in row["depends_on_interpretations"]):
-                    allowed[row["ref"]] = row
-            if len(allowed) == before:
-                return allowed
-
-    def grounded_interpretations(self) -> dict[str, set[str]]:
-        rows = self.goal_interpretations()
-        grounded: dict[str, set[str]] = {}
-        while True:
-            before = len(grounded)
-            for ref, row in rows.items():
-                spans = row["span_refs"]
-                dependencies = row["depends_on_interpretations"]
-                if (
-                    ref not in grounded
-                    and (spans or dependencies)
-                    and not row["unresolved_preconditions"]
-                    and all(self.delivered_span(span, substantive=True) for span in spans)
-                    and all(dep in grounded for dep in dependencies)
-                ):
-                    grounded[ref] = {
-                        *spans,
-                        *(span for dep in dependencies for span in grounded[dep]),
-                    }
-            if len(grounded) == before:
-                return grounded
-
-    def interpretation_basis_digests(self) -> dict[str, str]:
-        digests: dict[str, str] = {}
-        for ref, row in self.goal_interpretations().items():
-            parents = {parent: digests[parent] for parent in row["depends_on_interpretations"]}
-            manifest = dumps((row, parents), sort_keys=True, separators=(",", ":"))
-            digests[ref] = sha256(manifest.encode()).hexdigest()
-        return digests
-
-    def aggregation_context(
-        self,
-        records: tuple[AssessmentRecord, ...],
-        now: datetime,
-    ) -> AssessmentContext:
-        session = self.runner.session
-        applicable = (
-            session.case.case_id == self.goal.case_id
-            and session.case.task.revision == self.assignment.granted_scope.task_contract_revision
-            and session.scope.revision == self.assignment.granted_scope.revision
-        )
-        if applicable and session.store is not None:
-            with session.store.transaction(write=False) as tx:
-                applicable = tx.get(session.case.case_id).task == session.case.task
-        # A changed assignment invalidates the assessment, not necessarily
-        # its evidence. Keep material checks independent of applicability.
-        if not records:
-            return AssessmentContext(session.scope.revision, applicable)
-
-        # Current assessment uses the Case's configured read horizon, anchored
-        # to physical collection. Finishing the subtask does not renew that clock.
-        observations = {row.observation_id: row for row in self.visible_rows()}
-        if self.input_source is not None:
-            observations[self.input_source.observation_id] = self.input_source
-        issues: dict[str, str] = {}
-        times: dict[str, datetime] = {}
-        versions: dict[str, tuple[str | None, str | None]] = {}
-
-        def usable(ref: str, source: ObservationRecord) -> bool:
-            if not self.observation_is_fresh(source, now):
-                issues[ref] = "OBSERVATION_OUTSIDE_FRESHNESS_WINDOW"
-                return False
-            if any(
-                expected is not None and source.payload.get(key) != expected
-                for key, expected in session.epochs.model_dump().items()
-            ):
-                issues[ref] = "OBSERVATION_EPOCH_NOT_CURRENT"
-                return False
-            times[source.observation_id] = source.collected_at
-            config_epoch = source.payload.get("config_epoch")
-            state_epoch = source.payload.get("state_epoch")
-            versions[source.observation_id] = (
-                config_epoch if isinstance(config_epoch, str) else None,
-                state_epoch if isinstance(state_epoch, str) else None,
-            )
-            return True
-
-        spans = {}
-        if self.verifier_access:
-            span_refs = {ref for record in records for ref in record.grounding_span_refs}
-            for ref in sorted(span_refs):
-                source = self.verifier_access.assessment_span_source(ref)
-                if source is not None and usable(ref, source):
-                    spans[ref] = source.observation_id
-
-        pairs = self.verifier_findings()
-        evidence = {}
-        absence_domains = {}
-        evidence_refs = {
-            *(ref for record in records for ref in record.proposal.evidence_refs),
-            *(ref for _, finding in pairs for ref in finding.evidence_refs),
-        }
-        for row in self.visible_evidence():
-            if row.evidence_id not in evidence_refs:
-                continue
-            source = observations[row.observation_id]
-            if row.version.observed_at != source.collected_at or any(
-                expected is not None and actual != expected
-                for expected, actual in (
-                    (session.epochs.config_epoch, row.version.config_epoch),
-                    (session.epochs.state_epoch, row.version.state_epoch),
-                )
-            ):
-                issues[row.evidence_id] = "EVIDENCE_VERSION_NOT_CURRENT"
-                continue
-            if usable(row.evidence_id, source):
-                evidence[row.evidence_id] = source.observation_id
-                if domain := observed_absence_domain(row):
-                    absence_domains[row.evidence_id] = domain
-
-        interpretations = self.grounded_interpretations()
-        current_claims = self.goal_interpretations()
-        assessment_issues = {
-            record.assessment_id: ("VERIFICATION_SUBJECT_REVISION_CHANGED",)
-            for record in records if record.argument and record.argument.subject_revision is not None
-            and current_claims.get(record.argument.subject_ref, {}).get("revision")
-            != record.argument.subject_revision
-        }
-        return AssessmentContext(
-            scope_revision=session.scope.revision,
-            assignment_applicable=applicable,
-            spans=spans,
-            evidence=evidence,
-            interpretations={
-                ref: tuple(sorted(closure))
-                for ref, closure in interpretations.items()
-                if closure <= spans.keys()
-            },
-            interpretation_basis_digests=self.interpretation_basis_digests(),
-            findings=tuple(
-                (claim, finding)
-                for claim, finding in pairs
-                if set(finding.evidence_refs) <= evidence.keys()
-            ),
-            absence_domains=absence_domains,
-            observation_times=times,
-            observation_epochs=versions,
-            material_issues=issues,
-            assessment_issues=assessment_issues,
-        )
-
-    def note_verifier_delivery(self, payload: dict, results: tuple[dict, ...], invocation: str) -> None:
-        context = payload.get("context", {})
-        graph = context.get("cognition_graph") or {}
+    def note_graph_delivery(self, graph: dict) -> None:
         note_claim_delivery(self.delivered_cognition_claims, graph)
         for node in graph.get("nodes", ()):
             if node.get("kind") != "claim":
                 continue
-            self.report_claim_basis[node["ref"], node["version"]] = [
-                ClaimEvaluation.model_validate(row).basis for row in node.get("evaluations", ())
-            ]
+            basis = self.report_claim_basis.setdefault((node["ref"], node["version"]), [])
+            for row in node.get("evaluations", ()):
+                evidence = ClaimEvaluation.model_validate(row).basis
+                if evidence not in basis:
+                    basis.append(evidence)
         for row in graph.get("relations", ()):
             relation = Relation.model_validate(row)
             key = (relation.target.ref, relation.target.version)
@@ -1720,6 +1429,13 @@ class _VerificationAssignmentSession:
                 basis = self.report_claim_basis.setdefault(key, [])
                 if (relation.source,) not in basis:
                     basis.append((relation.source,))
+
+    def note_verifier_delivery(self, payload: dict, results: tuple[dict, ...], invocation: str) -> None:
+        context = payload.get("context", {})
+        self.note_graph_delivery(context.get("cognition_graph") or {})
+        for result in (payload, *results):
+            if isinstance(feedback := result.get("evidence_access_feedback"), dict):
+                self.note_graph_delivery(feedback.get("cognition_graph") or {})
         self.delivered_verification_reports.update(
             row["report_ref"] for row in context.get("prior_verification_reports", ())
         )
@@ -1957,38 +1673,11 @@ class _VerificationAssignmentSession:
         }
         delegated = self.runner.projector.current_epistemic()
         assigned_refs = set(self.goal.hypothesis_refs)
-        relevant_refs = assigned_refs | {
-            row.ref for row in delegated.hypotheses if assigned_refs.intersection(row.alternative_to)
-        } | {
-            ref for row in delegated.hypotheses if row.ref in assigned_refs
-            for ref in row.alternative_to
-        }
-        result = result.model_copy(
-            update={
-                "epistemic_state": delegated.model_copy(
-                    update={
-                        "interpretations": (),
-                        "hypotheses": tuple(
-                            HypothesisStateSummary(
-                                ref=row.ref,
-                                mechanism=row.mechanism,
-                                assessment="PROPOSED",
-                                last_revision=row.last_revision,
-                                unresolved_preconditions=row.unresolved_preconditions,
-                                alternative_to=tuple(
-                                    ref
-                                    for ref in row.alternative_to
-                                    if ref in relevant_refs
-                                ),
-                            )
-                            for row in delegated.hypotheses
-                            if row.ref in relevant_refs
-                        ),
-                        "critical_unknowns": (),
-                    }
-                )
-            }
-        )
+        result = result.model_copy(update={
+            "epistemic_state": delegated.model_copy(update={
+                "hypotheses": tuple(row for row in delegated.hypotheses if row.ref in assigned_refs),
+            }),
+        })
         return result.model_copy(
             update={
                 "authorized_investigation": {
@@ -1996,17 +1685,6 @@ class _VerificationAssignmentSession:
                         lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
                     ),
                 },
-                "reasoning_graph": (
-                    self.runner.projector.reasoning_graph(
-                        assignment=self.assignment, host=self.host,
-                        material=tuple(row for row in records if (
-                            row.fact.get("kind") not in ROUTE_PROJECTION_KINDS
-                            or row.evidence_id in self.delivered_verifier_evidence
-                        )),
-                        visible_spans=result.retained_spans,
-                        visible_findings=tuple(finding for _, finding in applicable_pairs),
-                    )
-                ),
                 "prior_verification_reports": [
                     report_wire(report) for report in applicable_reports(
                         session, self.goal.subject_ref, self.cognition_material,
@@ -2041,7 +1719,7 @@ class _VerificationAssignmentSession:
                             and row.fact.get("kind") in ROUTE_PROJECTION_KINDS
                         ][-12:],
                         "remaining": self.verifier_access.remaining(),
-                        "get_reasoning_graph": True,
+                        "get_cognition_graph": True,
                         "query_topology": True,
                     }
                     if self.verifier_access
@@ -2380,23 +2058,11 @@ class _VerificationAssignmentSession:
 
     def checkpoint_verification_progress(self) -> None:
         session = self.runner.session
-        records = self.host.assessments(self.assignment)
-        analysis = self.host.goal_analysis(self.assignment)
         findings = self.assembly.findings.all()
-        cognition = self.host.cognition(self.assignment)
-        if (
-            records == self.last_plan_records
-            and cognition == self.last_cognition
-            and analysis == self.last_goal_analysis
-            and findings == self.last_findings
-        ):
+        if findings == self.last_findings:
             return
-        checkpoint = self.capture_checkpoint(records, "CHECKPOINT")
-        event = (
-            "verification_finding_committed"
-            if findings != self.last_findings
-            else "verification_assessment_committed"
-        )
+        checkpoint = self.capture_checkpoint("CHECKPOINT")
+        event = "verification_finding_committed"
         binding = {"assignment_ref": self.assignment.assignment_ref, "goal_id": self.goal.goal_id}
         budget_revision = session.budget_revision
         try:
@@ -2405,8 +2071,6 @@ class _VerificationAssignmentSession:
                 {
                     **binding,
                     "finding_refs": list(checkpoint.finding_claims),
-                    "assessment_refs": [record.assessment_id for record in records],
-                    "cognition_refs": [row.ref for row in cognition],
                     "storage": "SQLITE" if session.store is not None else "IN_MEMORY",
                     "obligations": [
                         row.model_dump(mode="json")
@@ -2414,7 +2078,7 @@ class _VerificationAssignmentSession:
                     ],
                 },
                 commit=lambda tx: self.persist_verification(tx, checkpoint, None),
-                authority=checkpoint.model_dump(mode="json", exclude={"knowledge"}),
+                authority=checkpoint.model_dump(mode="json"),
             )
         except Exception as error:
             session.budget_revision = budget_revision
@@ -2430,14 +2094,6 @@ class _VerificationAssignmentSession:
             except Exception as audit_error:
                 error.add_note(f"Could not record persistence error: {type(audit_error).__name__}")
             raise RuntimeError("VERIFICATION_PERSISTENCE_ERROR") from error
-        if self.verifier_access is not None:
-            self.verifier_access.assessment_windows_committed(
-                {ref for record in records for ref in record.grounding_span_refs}
-                | {ref for row in cognition for ref in row.field_basis_refs if ref.startswith("span:")}
-            )
-        self.last_plan_records = records
-        self.last_cognition = cognition
-        self.last_goal_analysis = analysis
         self.last_findings = findings
 
     def persist_verification(
@@ -2447,16 +2103,10 @@ class _VerificationAssignmentSession:
         report: VerificationReport | None,
     ) -> None:
         session = self.runner.session
-        if self.verifier_access is not None and checkpoint.termination == "CHECKPOINT":
-            session.require_current_read_context(tx, ())
-            self.verifier_access.commit_assessment_windows(
-                tx, {ref for record in checkpoint.records for ref in record.grounding_span_refs}
-                | {ref for row in checkpoint.cognition for ref in row.field_basis_refs if ref.startswith("span:")}
-            )
         if report is not None and report.report_ref:
             session.require_current_read_context(tx, ())
             if self.verifier_access is not None:
-                self.verifier_access.commit_assessment_windows(
+                self.verifier_access.commit_staged_spans(
                     tx, {pin.ref for pin in report.material if pin.ref.startswith("span:")},
                 )
         self.persist_formal_material(tx)
@@ -2469,7 +2119,6 @@ class _VerificationAssignmentSession:
 
     def capture_checkpoint(
         self,
-        records: tuple[AssessmentRecord, ...],
         termination: Literal[
             "REPORTED",
             "INTERRUPTED",
@@ -2481,17 +2130,8 @@ class _VerificationAssignmentSession:
         return EpistemicCommit(
             assignment=self.assignment,
             task=session.case.task,
-            hypothesis_revisions=dict(session.hypothesis_bindings[self.assignment.assignment_ref]),
-            interpretation_revisions={
-                row["ref"]: row["revision"] for row in session.epistemic.interpretations()
-            },
             epochs=session.epochs,
             freshness_seconds=self.runner.read_coordinator.read_wall_time_seconds,
-            context=replace(self.aggregation_context(records, now), findings=()),
-            records=records,
-            cognition=self.host.cognition(self.assignment),
-            goal_analysis=self.host.goal_analysis(self.assignment),
-            goal_analysis_history=self.host.goal_analysis_history(self.assignment),
             finding_claims={
                 finding.finding_id: claim
                 for finding in self.assembly.findings.all()
@@ -2518,15 +2158,13 @@ class _VerificationAssignmentSession:
             and not any(row.report_ref for row in session.completed_reports.values())
         )
         checkpoint = self.capture_checkpoint(
-            self.host.assessments(self.assignment),
             "REPORTED" if report else "INTERRUPTED",
         )
 
         def persist_checkpoint(tx: DomainTransaction) -> None:
             self.persist_verification(tx, checkpoint, report)
 
-        omitted = {"knowledge", "records"} if report and not report.report_ref else {"knowledge"}
-        authority = checkpoint.model_dump(mode="json", exclude=omitted)
+        authority = checkpoint.model_dump(mode="json")
         budget_revision = session.budget_revision
         try:
             if report is None:
@@ -2549,17 +2187,10 @@ class _VerificationAssignmentSession:
         except Exception:
             session.budget_revision = budget_revision
             raise
-        session.epistemic_commits.append(checkpoint)
         rows = self.assembly.observations.all_for_case(session.case.case_id)
-        reported = set(
-            report.observation_refs
-            if report is not None and report.agent_reported and not report.report_ref else ()
-        )
         has_handoff = False
         for row in (*session.committed_observations, *rows):
-            if row.request is None or not (
-                row.request.task_ref == self.assignment.assignment_ref or row.observation_id in reported
-            ):
+            if row.request is None or row.request.task_ref != self.assignment.assignment_ref:
                 continue
             if self.permits_observation(row) and self.permits_raw(row, "stdout"):
                 for raw in row.raw_output_refs:
@@ -2567,20 +2198,6 @@ class _VerificationAssignmentSession:
                         session.verification_handoff_windows[row.observation_id, 0, None] = (
                             raw.digest
                         )
-                        has_handoff = True
-        if self.verifier_access is not None and report is not None and report.agent_reported:
-            for assessment in report.accepted_assessments:
-                if assessment.assessment_id not in report.reported_assessment_refs:
-                    continue
-                for ref in assessment.grounding_span_refs:
-                    span = self.verifier_access.visible_span(ref)
-                    if span is None or span.stream != "stdout":
-                        continue
-                    prefix = (span.observation_id, 0, None)
-                    if prefix not in session.verification_handoff_windows or span.end_byte > MAX_WINDOW_BYTES:
-                        session.verification_handoff_windows[
-                            span.observation_id, span.start_byte, span.end_byte
-                        ] = span.blob_digest
                         has_handoff = True
         if self.verifier_access is not None:
             self.verifier_access.release_working_set()
@@ -2637,61 +2254,12 @@ class _VerificationAssignmentSession:
                     }
                 )
                 self.runner.answered_goals[self.key] = (reusable, session.active_evidence_ids())
-                if (
-                    self.call.requested_operation is not None
-                    and self.addressed
-                    and all(
-                        self.host.required_claims_address_question(self.assignment, cu.ref)
-                        for cu in self.addressed
-                    )
-                ):
-                    formal_result_key = (
-                        session.scope.revision,
-                        tuple(
-                            sorted(
-                                stable_claim_id(
-                                    session.case.case_id,
-                                    session.current[ref][0].model_copy(
-                                        update={"polarity": AssertionPolarity.POSITIVE}
-                                    ),
-                                )
-                                for ref in required
-                            )
-                        ),
-                    )
         capability_reasons = tuple(
             sorted({code for code in report.reason_codes if code in CAPABILITY_GAP_CODES})
         )
-        if report.agent_assessment is not None:
-            session.completed_assessments[self.goal.goal_id] = (self.host, self.assignment)
-        material_sources = (
-            report.agent_assessment.material_observation_refs if report.agent_assessment else {}
-        )
-        committed_knowledge: set[tuple[object, ...]] = {
-            ("claim", item.claim_id)
-            for item in report.obligations
-        }
-        if report.agent_reported and not report.interaction_error:
-            committed_knowledge.update(
-                ("goal_critique", self.goal.proposition, row.goal_critique,
-                 " ".join(row.statement.split()))
-                for row in checkpoint.cognition
-                if row.ref in report.cognition_refs and row.goal_critique is not None
-                and not row.withdrawn
-            )
-        hypothesis_refs = tuple(sorted(self.goal.hypothesis_refs))
-        for item in report.accepted_assessments:
-            if item.assessment_id not in report.current_assessment_refs:
-                continue
-            basis = {
-                self.material_identity(ref, material_sources.get(ref, ref))
-                for ref in (*item.grounding_span_refs, *item.proposal.evidence_refs,
-                            *item.proposal.finding_refs)
-            }
-            committed_knowledge.update(
-                ("assessment_basis", hypothesis_refs, item.proposal.assessment, ref)
-                for ref in basis
-            )
+        committed_knowledge = {("formal_finding", ref) for ref in report.current_finding_refs}
+        if report.report_ref is not None:
+            committed_knowledge.add(("report", report.target_ref, report.conclusion, report.material))
         settle = partial(
             self.runner.progress.record_progress, formal_result_key=formal_result_key,
             committed_knowledge=committed_knowledge,

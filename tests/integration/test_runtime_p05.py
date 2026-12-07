@@ -41,7 +41,7 @@ def _goal(target=PEER_TARGET):
 
 
 def _hypothesis():
-    return tools_reply("submit_reasoning_update", {"hypotheses": [{
+    return tools_reply("propose_hypotheses", {"hypotheses": [{
         "ref": "local:H", "mechanism": "Export filtering prevents route receipt",
         "rationale": "Check the advertised view.",
     }]})
@@ -169,7 +169,7 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
             "TOOL_NOT_EXPOSED" if closing == "old_tool" else "TOOL_ARGUMENTS_TOO_LARGE"
         )
     if closing == "bad_ref":
-        assert report["report_issues"][0]["code"] == "EVIDENCE_NOT_FOUND"
+        assert report["reference_issues"][0]["code"] == "EVIDENCE_NOT_FOUND"
     with store.transaction(write=False) as tx:
         [source] = tx.observations(result.case_id)
         projection = next(row for row in tx.evidence(result.case_id)
@@ -283,9 +283,9 @@ async def test_hypothesis_rephrasing_does_not_reset_case_stall_count(tmp_path, m
         if general == 1:
             return _hypothesis()
         if general <= 4:
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+            return tools_reply("revise_hypothesis", {
                 "ref": "H", "rationale": f"Revision {general} of an unverified explanation.",
-            }]})
+            })
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
         assert payload["required_stop"] == "NO_PROGRESS"
@@ -298,7 +298,7 @@ async def test_hypothesis_rephrasing_does_not_reset_case_stall_count(tmp_path, m
     assert general == 5 and result.status is CaseStatus.ABSTAINED
     assert not events(result, "diagnosis_replanning")
     steps = [row for row in events(result, "diagnosis_progress")
-             if row["outcome"] == "SUBMIT_REASONING_UPDATE"]
+             if row["outcome"] == "COGNITION_COMMITTED"]
     assert [step["consecutive_no_progress"] for step in steps] == [0, 1, 2, 3]
     assert steps[0]["changes"] == ["NEW_COMMITTED_KNOWLEDGE"]
     assert all(step["changes"] == [] for step in steps[1:])

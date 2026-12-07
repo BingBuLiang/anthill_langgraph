@@ -63,47 +63,13 @@ async def test_verifier_discovers_loads_and_recovers_skill_feedback(
                 general.append(payload)
                 if len(general) == 1:
                     assert not payload["context_pack"].get("knowledge_slices")
-                    return schema.model_validate(
-                        {
-                            "hypotheses": [
-                                {"ref": "H1", "mechanism": "Missing route", "rationale": "Symptom"}
-                            ],
-                            "critical_unknowns": [
-                                {
-                                    "ref": "U1",
-                                    "question": "Is the route present?",
-                                    "hypothesis_refs": ["H1"],
-                                }
-                            ],
-                            "action": {
-                                "kind": "VERIFY_FORMAL",
-                                "requested_operation": "READ_BGP_ROUTE",
-                                "goal": {
-                                    "mode": "premise",
-                                    "question": "Is the route present?",
-                                    "related_hypotheses": ["H1"],
-                                    "purpose": "RESOLVE_CAUSAL_LINK",
-                                },
-                                "question_ref": "U1",
-                                "targets": [
-                                    {
-                                        "device": "CE",
-                                        "vrf": "default",
-                                        "afi_safi": "ipv4",
-                                        "table": "loc_rib",
-                                        "prefix": "10.10.10.0/24",
-                                    }
-                                ],
-                            },
-                        }
-                    )
-                return schema.model_validate(
-                    {
-                        "hypotheses": [],
-                        "critical_unknowns": [],
-                        "action": {"kind": "ABSTAIN", "reason": "Need more evidence"},
-                    }
-                )
+                    return schema.model_validate({"action": {
+                        "kind": "VERIFY_FORMAL", "requested_operation": "READ_BGP_ROUTE",
+                        "goal": {"mode": "premise", "question": "Is the route present?"},
+                        "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4",
+                                     "table": "loc_rib", "prefix": "10.10.10.0/24"}],
+                    }})
+                return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "Need more evidence"}})
             assert role == "diagnosis.verifier"
             calls.append(payload)
             step = len(calls)

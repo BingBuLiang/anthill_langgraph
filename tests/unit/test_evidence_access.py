@@ -92,14 +92,14 @@ def send(session, invocation, *feedbacks, terminal=False):
 
 def cite(session, receipt, bounds=None):
     selector = f"{receipt}@{bounds[0]}:{bounds[1]}" if bounds else receipt
-    ref = session.assessment_window(selector)
+    ref = session.stage_receipt_span(selector)
     case_id = session.case().case_id
     try:
         with session.store.transaction() as tx:
-            session.commit_assessment_windows(tx, (ref,))
-        session.assessment_windows_committed((ref,))
+            session.commit_staged_spans(tx, (ref,))
+        session.staged_spans_committed((ref,))
     finally:
-        session.discard_assessment_windows()
+        session.discard_staged_spans()
     with session.store.transaction(write=False) as tx:
         return tx.span(case_id, ref)
 
@@ -357,7 +357,7 @@ def test_cross_agent_span_identity_and_overlap_preserve_receipt_scope(archive):
         return feedback["windows"][0]["receipt_id"]
 
     receipt = delivered_window(first, "obs:one")
-    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+    with pytest.raises(ContractViolation, match="EVIDENCE_WINDOW_NOT_DELIVERED"):
         cite(second, receipt)
     first_span = cite(first, receipt, (0, 16))
     span_id = first_span.span_id
@@ -431,7 +431,7 @@ def test_legacy_span_identity_reused_only_after_authorized_delivery(archive):
     session.epochs = ContextEpochs(config_epoch="old")
     feedback = read(session, obs.observation_id, start, end)
     receipt = feedback["windows"][0]["receipt_id"]
-    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+    with pytest.raises(ContractViolation, match="EVIDENCE_WINDOW_NOT_DELIVERED"):
         cite(session, receipt)
     feedback = read(session, obs.observation_id, start, end)
     session.delivered(feedback, "test")
@@ -442,7 +442,7 @@ def test_legacy_span_identity_reused_only_after_authorized_delivery(archive):
     denied = open_access(actor="denied")
     denied.permits_raw = lambda *_: False
     assert perform(denied, operation="inspect", ref=legacy_id)["status"] == "REJECTED"
-    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+    with pytest.raises(ContractViolation, match="EVIDENCE_WINDOW_NOT_DELIVERED"):
         cite(denied, receipt)
 
 
@@ -499,7 +499,7 @@ def test_large_structure_selection_is_contiguous_and_delivered(archive):
     assert b"".join(page["text"].encode() for page in pages) == block
     assert all(a["end_byte"] == b["start_byte"] for a, b in zip(pages, pages[1:]))
     receipt = pages[0]["receipt_id"]
-    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_TOO_WIDE"):
+    with pytest.raises(ContractViolation, match="EVIDENCE_WINDOW_TOO_WIDE"):
         cite(session, receipt, (pages[0]["start_byte"], pages[1]["end_byte"]))
     span = cite(session, receipt, (len(prefix), len(prefix) + 16))
     other = open_access(actor="verifier")
@@ -533,7 +533,7 @@ def test_retention_requires_delivery_contiguous_range_and_matching_bytes(archive
     session.epochs = ContextEpochs(config_epoch="old")
     first = read(session, observation.observation_id, 0, 8)
     (window,) = first["windows"]
-    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+    with pytest.raises(ContractViolation, match="EVIDENCE_WINDOW_NOT_DELIVERED"):
         cite(session, window["receipt_id"])
     delivered = read(session, observation.observation_id, 0, 8)
     (window,) = delivered["windows"]
@@ -541,9 +541,9 @@ def test_retention_requires_delivery_contiguous_range_and_matching_bytes(archive
     receipt = window["receipt_id"]
     later = read(session, observation.observation_id, 10, 17)
     session.delivered(later, "diag:2")
-    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+    with pytest.raises(ContractViolation, match="EVIDENCE_WINDOW_NOT_DELIVERED"):
         cite(session, receipt, (0, 17))
-    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+    with pytest.raises(ContractViolation, match="EVIDENCE_WINDOW_NOT_DELIVERED"):
         cite(open_access(actor="verifier"), receipt)
     invalid = read(session, observation.observation_id, 19, 20)
     assert invalid["windows"][0]["receipt_id"] is None
@@ -736,7 +736,7 @@ def test_visibility_partitions_capacity_closure_and_subrange(archive):
     receipt = first[0]["receipt_id"]
     assert cite(session, receipt, (640, 980)).end_byte == 980
     assert cite(session, receipt, (2000, 2050)).end_byte == 2050
-    with pytest.raises(ContractViolation, match="ASSESSMENT_WINDOW_NOT_DELIVERED"):
+    with pytest.raises(ContractViolation, match="EVIDENCE_WINDOW_NOT_DELIVERED"):
         cite(session, windows[0]["receipt_id"], (4000, 4200))
     recalled = read(session, source.observation_id, 0, 2048)
     assert recalled["status"] == "OK"
@@ -851,7 +851,7 @@ def test_quote_requires_unique_confirmed_bytes_and_charges_scans(archive):
     assert access.budget.used[BudgetResource.MODEL_RAW_BYTES] == raw_before
     with store.transaction(write=False) as tx:
         assert tx.span(case.case_id, span.span_id) is None
-    access.discard_assessment_windows()
+    access.discard_staged_spans()
     with pytest.raises(ValidationError):
         EvidenceQuote(source=oid, quote="same", stream="stderr")
     access.epochs = ContextEpochs(config_epoch="changed")

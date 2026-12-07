@@ -119,7 +119,7 @@ class InspectMaterialAction(StrictModel):
     """View a Case reference. For raw material optionally select a stream or byte range."""
 
     operation: Literal["inspect"] = "inspect"
-    ref: str = Field(min_length=1, max_length=400, description="Evidence, Observation, Span or Assessment reference.")
+    ref: str = Field(min_length=1, max_length=400, description="Evidence, Observation, or Span reference.")
     stream: OutputStream | None = None
     byte_range: tuple[Offset, Offset] | None = None
 
@@ -186,16 +186,16 @@ class QueryTopologyAction(StrictModel):
         return self
 
 
-class GetReasoningGraphAction(StrictModel):
-    operation: Literal["get_reasoning_graph"] = "get_reasoning_graph"
+class GetCognitionGraphAction(StrictModel):
+    operation: Literal["get_cognition_graph"] = "get_cognition_graph"
     refs: tuple[ObservationId, ...] = Field(
         min_length=1, max_length=4,
-        description="Select committed hypothesis, goal, or assessment refs in the current case.",
+        description="Select current Evidence, Claim or Hypothesis refs in your task scope.",
     )
 
 
 EvidenceActionUnion = Annotated[
-    GetReasoningGraphAction
+    GetCognitionGraphAction
     | ListObservationsAction
     | SearchEvidenceAction
     | ReadEvidenceAction

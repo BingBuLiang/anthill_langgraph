@@ -37,7 +37,7 @@ class Experiment:
     target: dict[str, str]
     operation: str | None = None
     stage_config: bool = False
-    assessment_scope: str | None = None
+    conclusion_scope: str | None = None
 
 
 EXPERIMENTS = {
@@ -51,16 +51,16 @@ EXPERIMENTS = {
     "E3": Experiment(
         "CE's running configuration contains a deny entry in route-map FROM-ISP "
         "that matches prefix-list P.",
-        {"device": "CE"}, stage_config=True, assessment_scope="CE running configuration",
+        {"device": "CE"}, stage_config=True, conclusion_scope="CE running configuration",
     ),
     "E3-text": Experiment(
         "The literal line 'match ip address prefix-list P' occurs in the deny sequence "
         "of route-map FROM-ISP in CE's running configuration.",
-        {"device": "CE"}, stage_config=True, assessment_scope="CE running configuration",
+        {"device": "CE"}, stage_config=True, conclusion_scope="CE running configuration",
     ),
     "E4": Experiment(
         "CE's BGP peer 192.0.2.6 is Established.",
-        PEER, assessment_scope="CE default IPv4 peer 192.0.2.6",
+        PEER, conclusion_scope="CE default IPv4 peer 192.0.2.6",
     ),
     "E6": Experiment(
         "Determine whether CE rejected an UPDATE for 10.10.10.10 from ISP before the "
@@ -83,50 +83,40 @@ class ControlledDelegation(OpenAIStructuredModel):
     async def propose[T: BaseModel](
         self, role: str, instructions: str, payload: object, schema: type[T],
     ) -> T:
-        experiment = self._experiment
-        if role == "diagnosis.verifier":
+        if role != "diagnosis.scoping":
             return await super().propose(role, instructions, payload, schema)
-        if role == "diagnosis.scoping":
-            return schema.model_validate({"goal": {"symptoms": [{
-                "symptom_id": "sym:experiment", "description": experiment.question,
-                "object_hints": ["CE"],
-            }]}, "seed_hints": ["CE"]})
+        return schema.model_validate({"goal": {"symptoms": [{
+            "symptom_id": "sym:experiment", "description": self._experiment.question,
+            "object_hints": ["CE"],
+        }]}, "seed_hints": ["CE"]})
+
+    async def propose_tools(self, role, instructions, messages, tools):
         if role != "diagnosis.general":
-            raise ValueError(f"Unexpected experimental role {role}")
-        turn: dict[str, object] = {"hypotheses": [], "critical_unknowns": []}
+            return await super().propose_tools(role, instructions, messages, tools)
+        experiment = self._experiment
         if experiment.stage_config and not self._prepared:
             self._prepared = True
-            turn["read_network"] = {
-                "device": "CE", "operation": "READ_DEVICE_CONFIG",
-                "args": {"section": "bgp"}, "purpose": "Stage current CE configuration for review.",
+            name, arguments = "read_network", {
+                "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
+                "purpose": "Stage current CE configuration for review.",
             }
         elif not self._issued:
             self._issued = True
-            turn["hypotheses"] = [{
-                "ref": "H1", "mechanism": experiment.question,
-                "rationale": "This is the proposition assigned for the controlled experiment.",
-            }]
-            goal: dict[str, object] = {
-                "question": experiment.question, "purpose": "CONFIRM_MECHANISM",
-                "hypothesis_refs": ["H1"],
+            name = "verify_formal" if experiment.operation else "verify_open"
+            arguments = {
+                "goal": {"mode": "premise", "question": experiment.question},
+                "targets": [experiment.target],
             }
-            if experiment.assessment_scope:
-                goal.update(
-                    assessment_scope=experiment.assessment_scope,
-                )
-            delegation: dict[str, object] = {"goal": goal, "targets": [experiment.target]}
+            if experiment.conclusion_scope:
+                arguments["conclusion_scope"] = experiment.conclusion_scope
             if experiment.operation:
-                turn["critical_unknowns"] = [{
-                    "ref": "U1", "hypothesis_refs": ["H1"],
-                    "question": experiment.question,
-                    "observation_operation": experiment.operation,
-                }]
-                goal.update(purpose="DISCOVER_DEPENDENCY", critical_unknown_refs=["U1"])
-                delegation["requested_operation"] = experiment.operation
-            turn["verify_hypothesis"] = delegation
+                arguments["requested_operation"] = experiment.operation
         else:
-            turn["abstain"] = "The controlled Verifier assignment has returned."
-        return schema.model_validate(turn)
+            name, arguments = "abstain", {"reason": "The controlled Verifier assignment has returned."}
+        return {"role": "assistant", "content": None, "tool_calls": [{
+            "id": f"plan01-{name}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }]}
 
 
 async def run(args: argparse.Namespace) -> None:

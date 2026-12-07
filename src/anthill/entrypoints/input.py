@@ -27,7 +27,6 @@ from anthill.case.interpretation import TaskInterpretationDraft, draft_interpret
 from anthill.contracts.base import StrictModel
 from anthill.contracts.goals import VerificationTurnProposal
 from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
-from anthill.repair.contracts import Text
 
 
 class ScenarioTaskInput(StrictModel):
@@ -50,12 +49,6 @@ class ScenarioTaskInput(StrictModel):
         return value
 
 
-class ScenarioRepairInput(StrictModel):
-    change_devices: frozenset[Text] = Field(min_length=1)
-    goal: Text | None = None
-    known_requirements: tuple[Text, ...] = Field(default=(), max_length=16)
-
-
 class ScenarioInput(StrictModel):
     r"""最小场景输入：场景标识 + 任务描述。
 
@@ -66,7 +59,6 @@ class ScenarioInput(StrictModel):
 
     scenario_id: str = Field(min_length=1)
     task: ScenarioTaskInput
-    repair: ScenarioRepairInput | None = None
 
 
 def read_scenario(path: Path) -> ScenarioInput:

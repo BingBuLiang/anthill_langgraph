@@ -83,7 +83,7 @@ def test_path_derivation_requires_unambiguous_compatible_objects():
 
 def test_diagnosis_delegation_is_an_exclusive_continue_action():
     proposal = {key: value for key, value in goal().items() if key != "expected_result"}
-    turn = {"hypotheses": [], "critical_unknowns": [], "action": {"kind": "DELEGATE_SCOPING", "goal": proposal}}
+    turn = {"action": {"kind": "DELEGATE_SCOPING", "goal": proposal}}
     assert DiagnosisTurn.model_validate(turn).next_action is NextAction.DELEGATE_SCOPING
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         DiagnosisTurn.model_validate(turn | {"action": {

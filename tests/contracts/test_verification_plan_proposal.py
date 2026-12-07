@@ -11,7 +11,7 @@ CLI = {
     "kind": "READ_CLI",
     "request": {"device": "CE", "command": "show ip ospf", "purpose": "Check OSPF adjacencies"},
 }
-STOP = {"kind": "STOP", "reason": "The remaining condition is unobservable"}
+REPORT = {"kind": "REPORT_VERIFICATION", "status": None, "rationale": "The remaining condition is unobservable"}
 CLAIM = {
     "claim": {
         "predicate": "EXISTS",
@@ -22,12 +22,6 @@ CLAIM = {
     "role": "DECISIVE",
     "relevance": "A direct route check",
 }
-ASSESSMENT = {
-    "statement": "Peer is established",
-    "assessment": "UNDETERMINED",
-    "explanation": "Peer state is currently unobserved",
-}
-
 
 @pytest.mark.parametrize("action", [
     NETWORK,
@@ -35,11 +29,9 @@ ASSESSMENT = {
     {"kind": "INSPECT_EVIDENCE", "request": {"operation": "inspect", "ref": "ev"}},
     {"kind": "LOAD_SKILL", "request": {"query": "OSPF"}},
     {"kind": "EVALUATE", "claims": [CLAIM]},
-    {"kind": "EVALUATE", "assessments": [ASSESSMENT]},
-    {"kind": "EVALUATE", "claims": [CLAIM], "assessments": [ASSESSMENT]},
     {"kind": "DISCOVER_BINDING", "token": "binding:1"},
     {"kind": "RETRY_OBLIGATION", "obligation_refs": ["ob:1"]},
-    STOP,
+    REPORT,
 ])
 def test_verification_action_branches(action) -> None:
     assert VerificationTurnProposal.model_validate({"action": action}).action.kind == action["kind"]
@@ -49,20 +41,18 @@ def test_verification_action_branches(action) -> None:
     {},
     {"action": {}},
     {"action": {"kind": "UNKNOWN"}},
-    {"action": [NETWORK, STOP]},
-    {"action": NETWORK, "stop": STOP},
+    {"action": [NETWORK, REPORT]},
+    {"action": NETWORK, "stop": REPORT},
     {"action": {**NETWORK, "claims": [CLAIM]}},
     {"action": {**NETWORK, "investigation_refs": ["premise:1"]}},
-    {"action": {**STOP, "read_network": NETWORK["request"]}},
+    {"action": {**REPORT, "read_network": NETWORK["request"]}},
     {"action": {"kind": "LOAD_SKILL", "request": {"query": "x"}, "assessments": []}},
     {"action": {"kind": "EVALUATE"}},
     {"action": {"kind": "EVALUATE", "claims": [CLAIM, {}]}},
-    {"action": {"kind": "EVALUATE", "assessments": [ASSESSMENT, {}]}},
-    {"action": {"kind": "EVALUATE", "assessments": [ASSESSMENT] * 17}},
     {"action": {"kind": "RETRY_OBLIGATION", "obligation_refs": []}},
     {"action": {"kind": "DISCOVER_BINDING", "token": " "}},
-    {"action": {"kind": "STOP", "reason": " "}},
-    *({"action": STOP, identity: "forged"} for identity in (
+    {"action": {"kind": "REPORT_VERIFICATION", "status": None, "rationale": " "}},
+    *({"action": REPORT, identity: "forged"} for identity in (
         "goal_id", "assignment_ref", "case_id", "authorization_ref",
     )),
 ])
@@ -81,15 +71,12 @@ def test_read_refresh_requires_a_non_empty_reason_when_given(read):
         })
 
 
-@pytest.mark.parametrize("form", ["AssessmentPremise", "DirectAssessment"])
-def test_runtime_schema_exposes_exactly_the_four_assessment_states(form):
-    fields = VerificationTurnProposal.model_json_schema()["$defs"][form]["properties"]
-    assert fields["assessment"]["enum"] == ["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
-    assert "historical_assessment" not in fields
-    candidate = {**ASSESSMENT, "assessment": "UNRESOLVED"}
-    if form == "DirectAssessment":
-        del candidate["statement"]
+def test_native_report_uses_shared_evaluation_states():
+    from anthill.contracts.goals import ReportVerification
+
+    fields = ReportVerification.model_json_schema()["properties"]
+    assert fields["status"]["anyOf"][0]["enum"] == ["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
+    assert fields["status"]["anyOf"][1] == {"type": "null"}
+    assert "assessments" not in fields
     with pytest.raises(ValidationError):
-        VerificationTurnProposal.model_validate({
-            "action": {"kind": "EVALUATE", "assessments": [candidate]},
-        })
+        ReportVerification.model_validate({**REPORT, "status": "UNRESOLVED"})

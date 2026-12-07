@@ -86,11 +86,11 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
     def proposal(alias, ref):
         return candidate | {
             "ref": alias,
-            "supports": [{"meaning": "The interface has reported state.", "basis_ids": [ref]}],
+            "basis_refs": [ref],
         }
 
-    def submit(*hypotheses, **other):
-        return tools_reply("submit_reasoning_update", {"hypotheses": list(hypotheses), **other})
+    def submit(*hypotheses):
+        return tools_reply("propose_hypotheses", {"hypotheses": list(hypotheses)})
 
     def handle(request):
         wire = json.loads(request.content)
@@ -157,20 +157,25 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
             [grounded] = state["hypotheses"]
             refs["grounded"] = grounded["ref"]
             assert grounded["ref"].startswith("hyp:")
-            assert grounded["supports"][0]["basis_ids"] == [evidence]
-            assert grounded["evidence_refs"] == [evidence]
-            return submit({"ref": refs["grounded"], "basis_refs": [evidence]}, interpretations=[{
+            assert not grounded.get("evidence_assessment")
+            return tools_reply("submit_claims", {"claims": [{
                 "ref": "local:observation", "statement": "The interface table reports an IP prefix.",
+                "status": "SUPPORTED", "rationale": "The delivered table entry shows its IP prefix.",
                 "basis_refs": [evidence],
-            }])
+            }], "relations": [{
+                "source_ref": evidence, "target_ref": refs["grounded"],
+                "relation": "SUPPORTS", "reason": "The entry reports the matching interface state.",
+            }]})
         if stage == 5:
-            [grounded] = state["hypotheses"]
-            assert grounded["supports"][0]["basis_ids"] == [evidence]
-            assert grounded["basis_refs"] == grounded["evidence_refs"] == [evidence]
-            return submit({"ref": refs["grounded"], "rationale": "Recheck the same mechanism."})
+            graph = pack["cognition_graph"]
+            assert any(row["relation"] == "SUPPORTS" and row["source"]["ref"] == evidence
+                       and row["target"]["ref"] == refs["grounded"] for row in graph["relations"])
+            return tools_reply("revise_hypothesis", {
+                "ref": refs["grounded"], "rationale": "Recheck the same mechanism.",
+            })
         if stage == 6:
-            [grounded] = state["hypotheses"]
-            assert grounded["supports"][0]["basis_ids"] == grounded["basis_refs"] == [evidence]
+            assert any(row["source"]["ref"] == evidence and row["target"]["ref"] == refs["grounded"]
+                       for row in pack["cognition_graph"]["relations"])
             return submit(candidate | {"ref": "local:min"})
         if stage == 7:
             [minimal] = [row for row in state["hypotheses"] if row["ref"] != refs["grounded"]]
@@ -245,9 +250,8 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
         "EVIDENCE_NOT_DELIVERED", "EVIDENCE_NOT_FOUND", "EXCLUDED_FAULT_TARGET", "EVIDENCE_STALE",
     ]
     assert all(issue["committed"] is False for issue in issues if "committed" in issue)
-    updates = [row["payload"] for row in persisted if row["kind"] == "diagnosis_turn"
-               and row["payload"].get("hypotheses")]
+    updates = [event["payload"] for event in persisted if event["kind"] == "cognition_committed"]
     assert [[row["ref"] for row in update["hypotheses"]] for update in updates] == [
-        [refs["grounded"]], [refs["grounded"]], [refs["grounded"]], [refs["minimal"]],
+        [refs["grounded"]], [], [refs["grounded"]], [refs["minimal"]],
     ]
-    assert updates[1]["candidate_interpretations"][0]["evidence_refs"] == [refs["e25"]]
+    assert updates[1]["evaluations"][0]["basis"][0]["ref"] == refs["e25"]

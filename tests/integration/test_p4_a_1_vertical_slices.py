@@ -6,8 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
-from gda_fixtures import validate_scripted_turn
-from native_tool_fixture import ScriptedVerificationFixture
+from native_tool_fixture import native_call, native_payload, report_material
 
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
@@ -129,128 +128,109 @@ def inspect_stdout(observation_id, query='"'):
 
 
 class DirectRouteModel:
-    """Collect route Evidence and use it directly in the diagnosis decision."""
+    """Drive the native GDA tools with a concrete direct Evidence basis."""
+
+    supports_native_tools = True
+    prefix = "10.10.10.0/24"
+    route_scope = {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"}
 
     def __init__(self, *, invalid=False):
         self.calls = 0
         self.invalid = invalid
         self.roles = []
         self.evidence_id = None
+        self.observation_id = None
 
     async def propose(self, role, instructions, payload, schema):
+        assert role == "diagnosis.scoping"
         self.roles.append(role)
-        if role == "diagnosis.scoping":
-            return validate_scripted_turn(schema, payload, {"goal": {"symptoms": [{
-                "symptom_id": "s1", "description": "CE has a route", "object_hints": ["CE"],
-            }]}})
-        assert role == "diagnosis.general"
-        self.calls += 1
-        if self.calls == 1:
-            return schema.model_validate({"action": {"kind": "READ_NETWORK", "request": {
-                "device": "CE", "operation": "READ_BGP_ROUTE",
-                "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
-                "args": {"prefix": "10.10.10.0/24"}, "purpose": "Inspect CE route",
-            }}})
-        pack = payload["context_pack"]
-        if self.calls > 3 or not pack.get("evidence_summary"):
-            return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "No usable basis."}})
-        evidence = pack["evidence_summary"][0]
-        if self.calls == 2:
-            return schema.model_validate({"action": inspect_stdout(evidence["observation_id"], "10.10.10.0/24")})
-        self.evidence_id = evidence["evidence_id"]
-        hypothesis = {
-            "ref": "H", "mechanism": "The route is present", "rationale": "CE reports the route",
-            "fault_targets": ["CE"],
-            "supports": [{"meaning": "The observed route", "basis_ids": [self.evidence_id]}],
-        }
-        basis = "ev:missing" if self.invalid else self.evidence_id
-        return schema.model_validate({"hypotheses": [hypothesis], "action": {
-            "kind": "CONCLUDE", "selected_hypotheses": ["H"],
-            "anchors": [{"hypothesis_ref": "H", "kind": "NON_CONFIGURATION", "device": "CE",
+        return schema.model_validate({"goal": {"symptoms": [{
+            "symptom_id": "s1", "description": "CE has a route", "object_hints": ["CE"],
+        }]}, "seed_hints": ["CE"]})
+
+    def conclusion(self, payload, report_ref=None):
+        [hypothesis] = payload["committed_hypothesis_refs"]
+        return {
+            "selected_hypotheses": [hypothesis],
+            "report_refs": [report_ref] if report_ref else [],
+            "anchors": [{"hypothesis_ref": hypothesis, "kind": "NON_CONFIGURATION", "device": "CE",
                          "localization": "CE route or policy entry", "evidence_ref": self.evidence_id,
                          "contribution": "Route observed"}],
-            "causal_adequacy": {"rationale": "Route explains observation", "evidence_refs": [basis]},
-            "explained_symptoms": ["s1"],
-        }})
+            "causal_adequacy": {
+                "rationale": "Route explains observation",
+                "evidence_refs": ["ev:missing" if self.invalid else self.evidence_id],
+            },
+            "explained_symptoms": ["symptom-1"],
+        }
+
+    def general_action(self, payload):
+        pack = payload["context_pack"]
+        if self.calls == 1:
+            return native_call("read_network", {
+                "device": "CE", "operation": "READ_BGP_ROUTE", "scope": self.route_scope,
+                "args": {"prefix": self.prefix}, "purpose": "Inspect CE route",
+            })
+        if self.calls == 2 and pack.get("evidence_summary"):
+            evidence = pack["evidence_summary"][0]
+            self.evidence_id = evidence["evidence_id"]
+            self.observation_id = evidence["observation_id"]
+            return native_call("inspect_evidence", {"request": inspect_stdout(
+                self.observation_id, self.prefix,
+            )["request"]})
+        if self.calls == 3:
+            return native_call("propose_hypotheses", {"hypotheses": [{
+                "mechanism": "The route is present", "rationale": "Check the local route",
+                "fault_targets": ["CE"],
+            }]})
+        if self.calls == 4 and self.invalid:
+            return native_call("conclude", self.conclusion(payload))
+        return native_call("abstain", {"reason": "No usable basis."})
+
+    async def propose_tools(self, role, instructions, messages, tools):
+        assert role == "diagnosis.general"
+        self.roles.append(role)
+        self.calls += 1
+        return self.general_action(native_payload(messages))
 
 
-class IndependentRouteModel(ScriptedVerificationFixture, DirectRouteModel):
+class IndependentRouteModel(DirectRouteModel):
     report_ref = None
     checked = False
 
-    async def propose(self, role, instructions, payload, schema):
-        if role == "diagnosis.scoping" or (role == "diagnosis.general" and not self.calls):
-            return await super().propose(role, instructions, payload, schema)
-        if role == "diagnosis.verifier":
-            self.roles.append(role)
-            evidence = payload["context"]["evidence_summary"][0]
-            if not self.checked:
-                self.checked = True
-                return schema.model_validate({"action": inspect_stdout(
-                    evidence["observation_id"], "10.10.10.0/24",
-                )})
-            from native_tool_fixture import report_material
-
-            return schema.model_validate({"action": {
-                "kind": "REPORT_VERIFICATION", "status": "SUPPORTED",
-                "basis_refs": [report_material(payload, "10.10.10.0/24")],
-                "rationale": "The assigned route is present in the delivered output.",
-            }})
-        self.calls += 1
-        pack = payload["context_pack"]
-        if self.calls == 2:
-            return schema.model_validate(
-                {
-                    "hypotheses": [
-                        {
-                            "ref": "H",
-                            "mechanism": "The route is present",
-                            "rationale": "Check the local route",
-                            "fault_targets": ["CE"],
-                        }
-                    ],
-                    "action": {
-                        "kind": "VERIFY_OPEN",
-                        "goal": {
-                            "mode": "full_mechanism",
-                            "hypothesis": "H",
-                            "investigation_focus": "Is the local route present?",
-                        },
-                        "targets": [
-                            {
-                                "device": "CE",
-                                "vrf": "default",
-                                "afi_safi": "ipv4",
-                                "table": "loc_rib",
-                                "prefix": "10.10.10.0/24",
-                            },
-                            {"device": "CE"},
-                        ],
-                    },
-                }
-            )
-        evidence = pack["evidence_summary"][0]
-        self.evidence_id = evidence["evidence_id"]
-        if self.calls == 3:
-            report = payload["feedback"]
-            assert report.conclusion == "SUPPORTED"
-            self.report_ref = report.report_ref
-            return schema.model_validate({"action": inspect_stdout(
-                evidence["observation_id"], "10.10.10.0/24",
-            )})
-        return schema.model_validate({
-            "hypotheses": [{"ref": "H", "rationale": "The scoped observation supports this hypothesis.",
-                            "evidence_assessment": "SUPPORTED", "supports": [
-                                {"meaning": "Route observed", "basis_ids": [self.evidence_id]}]}],
-            "action": {"kind": "CONCLUDE", "selected_hypotheses": ["H"],
-                       "report_refs": [self.report_ref],
-                       "anchors": [{"hypothesis_ref": "H", "kind": "NON_CONFIGURATION", "device": "CE",
-                                    "localization": "CE route or policy entry", "evidence_ref": evidence["evidence_id"],
-                                    "contribution": "Route observed"}],
-                       "causal_adequacy": {"rationale": "Route explains observation",
-                                           "evidence_refs": [evidence["evidence_id"]]},
-                       "explained_symptoms": ["s1"]},
+    async def propose_tools(self, role, instructions, messages, tools):
+        if role != "diagnosis.verifier":
+            return await super().propose_tools(role, instructions, messages, tools)
+        self.roles.append(role)
+        payload = native_payload(messages)
+        if not self.checked:
+            self.checked = True
+            return native_call("inspect_evidence", {"request": inspect_stdout(
+                self.observation_id, self.prefix,
+            )["request"]})
+        return native_call("report", {
+            "status": "SUPPORTED", "basis_refs": [report_material(payload, self.prefix)],
+            "rationale": "The assigned route is present in the delivered output.",
         })
+
+    def general_action(self, payload):
+        if self.calls <= 3:
+            return super().general_action(payload)
+        [hypothesis] = payload["committed_hypothesis_refs"]
+        if self.calls == 4:
+            return native_call("verify_open", {
+                "goal": {"mode": "full_mechanism", "hypothesis": hypothesis,
+                         "investigation_focus": "Is the local route present?"},
+                "targets": [{"device": "CE", **self.route_scope, "prefix": self.prefix}, {"device": "CE"}],
+            })
+        if self.calls == 5:
+            report = payload["feedback"]
+            assert report["status"] == "SUPPORTED"
+            self.report_ref = report["report_ref"]
+            return native_call("revise_hypothesis", {
+                "ref": hypothesis, "status": "SUPPORTED", "report_refs": [self.report_ref],
+            })
+        return native_call("conclude", self.conclusion(payload, self.report_ref))
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [False, True])

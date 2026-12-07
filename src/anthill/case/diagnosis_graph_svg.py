@@ -7,27 +7,13 @@ from xml.etree import ElementTree as ET
 
 PALETTE = {
     "EVIDENCE": ("#EAF1F8", "#4E79A7", "Evidence"),
-    "CLAIM": ("#EAF3EC", "#4C956C", "Claim / assessment"),
+    "CLAIM": ("#EAF3EC", "#4C956C", "Claim"),
     "HYPOTHESIS": ("#F0EAF7", "#8064A2", "Hypothesis"),
-    "RCA": ("#F0EAF7", "#624584", "RCA / candidate"),
-    "RESULT": ("#EAE2F4", "#624584", "Diagnosis result"),
-    "ROOT_CAUSE": ("#F9ECEC", "#BC5252", "Fault factor"),
-    "MECHANISM": ("#FCF3E5", "#9E6C24", "Mechanism"),
-    "STATE": ("#FCF3E5", "#9E6C24", "Network state"),
-    "SYMPTOM": ("#EAF1F8", "#4E79A7", "Reported symptom"),
-    "CONDITION": ("#F3F4F6", "#667387", "Condition"),
-    "CONTEXT": ("#F3F4F6", "#667387", "Context"),
-    "GAP": ("#F3F4F6", "#667387", "Causal gap"),
 }
 
 EDGE_STYLES = {
     "recorded": ("#54657B", "", "Recorded relation"),
     "counter": ("#A14253", "7 3", "Counterevidence"),
-    "reference": ("#66698B", "2 4", "Result / declaration reference"),
-    "condition": ("#946820", "6 4", "Dependency / condition"),
-    "historical": ("#86909E", "2 5", "Historical"),
-    "causal": ("#48645E", "", "Supported causal relation"),
-    "causal_candidate": ("#946820", "7 4", "Unconfirmed causal relation"),
 }
 UNCERTAIN = {
     "ABSTAINED",
@@ -98,25 +84,12 @@ def wrap(value, width=36, max_lines=3):
 
 
 def style_for(link):
-    if link["status"] == "HISTORICAL":
-        return "historical"
-    relation = link["relation"]
-    if relation in {"CAUSES", "CONTRIBUTES_TO", "JOINTLY_CAUSES"}:
-        return "causal" if link["status"] == "SUPPORTED" else "causal_candidate"
-    if relation in {"WEAKENS", "COUNTERINDICATES", "COUNTEREVIDENCE", "CONTRADICTION_REVIEW"}:
-        return "counter"
-    if relation in {"DEPENDS_ON", "REQUIRED_UNKNOWN", "BLOCKING_UNKNOWN", "REQUIRED_CONDITION"}:
-        return "condition"
-    return "reference" if link["display_only"] else "recorded"
+    return "counter" if link["relation"] == "REFUTES" else "recorded"
 
 
-def layers(nodes, edges, causal):
+def layers(nodes, edges):
     by_id = {item["id"]: item for item in nodes}
-    pinned = (
-        {"ROOT_CAUSE": 0, "MECHANISM": 1, "STATE": 2, "GAP": 3, "SYMPTOM": 4}
-        if causal
-        else {"CLAIM": 1, "HYPOTHESIS": 1, "RCA": 2}
-    )
+    pinned = {"CLAIM": 1, "HYPOTHESIS": 2}
     ranks = {identity: pinned.get(item["role"], 0) for identity, item in by_id.items()}
     incoming = dict.fromkeys(by_id, 0)
     successors = defaultdict(list)
@@ -132,17 +105,6 @@ def layers(nodes, edges, causal):
             incoming[target] -= 1
             if not incoming[target]:
                 pending.append(target)
-    if not causal:
-        claim_end = max((ranks[n["id"]] for n in nodes if n["role"] == "CLAIM"), default=0)
-        for item in nodes:
-            if item["role"] == "RCA":
-                ranks[item["id"]] = max(ranks[item["id"]], claim_end + 1)
-        last_rank = max(
-            (ranks[item["id"]] for item in nodes if item["role"] != "RESULT"), default=-1
-        )
-        for item in nodes:
-            if item["role"] == "RESULT":
-                ranks[item["id"]] = last_rank + 1
     group = defaultdict(list)
     for identity, rank in ranks.items():
         group[rank].append(identity)
@@ -154,11 +116,10 @@ def layers(nodes, edges, causal):
 
 
 def render_svg(view):
-    causal = view["view_type"] == "fault_causal"
-    title = "Fault causal graph" if causal else "Diagnostic reasoning graph"
-    subtitle = "Why did it happen?" if causal else "How did Anthill arrive at this result?"
+    title = "Evidence–Claim–Hypothesis graph"
+    subtitle = "Recorded evidence and reasoning"
     by_id = {item["id"]: item for item in view["nodes"]}
-    rows = layers(view["nodes"], view["edges"], causal)
+    rows = layers(view["nodes"], view["edges"])
     indices = {identity: idx for idx, row in enumerate(rows) for identity in row}
     routes = []
     outgoing, incoming = defaultdict(list), defaultdict(list)
@@ -179,7 +140,7 @@ def render_svg(view):
         incoming[target].append(link["id"])
         routes.append((link, start, end, rail))
 
-    content_width = max(720, max(map(len, rows)) * (CARD_WIDTH + CARD_GUTTER) - CARD_GUTTER)
+    content_width = max(720, max(map(len, rows), default=0) * (CARD_WIDTH + CARD_GUTTER) - CARD_GUTTER)
     left = 36 + sides[0] * 7
     width = left + content_width + 36 + sides[1] * 7
     card_x = {}
@@ -240,14 +201,14 @@ def render_svg(view):
     notes = []
     if scope.get("readable_devices") or scope.get("excluded_fault_targets"):
         scope_text = "Read scope · " + (", ".join(scope["readable_devices"]) or "—")
-        if scope["excluded_fault_targets"]:
+        if scope.get("excluded_fault_targets"):
             scope_text += "  /  Excluded fault targets · " + ", ".join(
                 scope["excluded_fault_targets"]
             )
         notes.append(scope_text)
     visible_kinds = {
         "missing_anchor",
-        "blocking_unknown",
+        "external_basis",
         "unresolved_precondition",
         "missing_reference",
         "verification_limitation",
@@ -265,7 +226,7 @@ def render_svg(view):
         notes.append(f"{len(limitations) - 4} more limitations in the JSON.")
     note_lines = [wrap(note, min(132, (width - 100) // 8), 3) for note in notes]
     legend = list(dict.fromkeys(style_for(link) for link in view["edges"]))
-    if not causal and not legend:
+    if not legend:
         legend = ["recorded"]
     legend_rows = (len(legend) + 1) // 2
     details_height = 34 + 21 * sum(map(len, note_lines)) if note_lines else 0

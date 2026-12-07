@@ -7,37 +7,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from gda_fixtures import validate_scripted_turn
-from native_tool_fixture import native_call, native_payload
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
-from gda_fixtures import verifier_evidence_feedback
 
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.case.application import VerificationCaseApplication
-from anthill.case.context_pack import aggregate_hypothesis_lineage
-from anthill.case.orchestration.diagnosis import _bind_hypothesis_updates
-from anthill.case.orchestration.epistemic_state import HypothesisSnapshot
-from anthill.case.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseStatus
-from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.context_pack import EpochMatch, FindingSummary
-from anthill.contracts.enums import (
-    CoverageCompleteness,
-    EvidenceOrigin,
-    NegativeProofStatus,
-    ObjectType,
-    PredicateName,
-    TruthValue,
-)
-from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.findings import VerificationFinding
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.infrastructure.agent_backends.structured_openai import _validation_detail
-from anthill.network.capabilities import READ_DEVICE_CONFIG
-from anthill.network.environment import LabEnvironment
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
@@ -109,8 +84,6 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
     # Mutually exclusive byte_range + line in read
     with pytest.raises(ValidationError) as exc_info:
         DiagnosisTurn.model_validate({
-            "hypotheses": [],
-            "critical_unknowns": [],
             "action": {
                 "kind": "INSPECT_EVIDENCE",
                 "request": {
@@ -130,8 +103,6 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
     # Foreign field (receipt_id) on read
     with pytest.raises(ValidationError) as exc_foreign:
         DiagnosisTurn.model_validate({
-            "hypotheses": [],
-            "critical_unknowns": [],
             "action": {
                 "kind": "INSPECT_EVIDENCE",
                 "request": {
@@ -161,183 +132,3 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
     ):
         action = EvidenceAction.model_validate(payload)
         assert action.operation == payload["operation"]
-
-
-def test_hypothesis_patch_does_not_inherit_formal_support():
-    from anthill.contracts.context_pack import ContextPack, HypothesisBasis
-    from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
-
-    previous = HypothesisSnapshot(
-        ref="H1", assessment="SUPPORTED", rationale="Prior evidence suggests a filter.",
-        supports=(HypothesisBasis(meaning="Earlier result", basis_ids=("vf-1",)),),
-        fault_targets=("CE",), mechanism="A policy could filter the route.",
-        revision=1,
-    )
-    reply = DiagnosisProposal.model_validate({
-        "hypotheses": [{"ref": "H1", "investigation_priority": "DEPRIORITIZED"}],
-        "action": {"kind": "ABSTAIN", "reason": "More evidence is needed."},
-    })
-    context = ContextPack.model_construct(evidence_summary=(), finding_summary=())
-    resolved = _bind_hypothesis_updates(reply, {"H1": previous}, context)
-    (row,) = resolved.hypotheses
-    assert row.mechanism == previous.mechanism
-    assert row.fault_targets == previous.fault_targets
-    assert row.investigation_priority == "DEPRIORITIZED"
-    assert row.assessment == "RETAINED"
-    assert row.supports[0].basis_ids == ()
-    assert resolved.action.reason == "More evidence is needed."
-    schema = DiagnosisProposal.model_json_schema()["$defs"]["HypothesisUpdate"]["properties"]
-    assert {"assessment", "assessment_basis_refs"}.isdisjoint(schema)
-    assert schema["evidence_assessment"]
-
-
-def test_af3_partial_shared_roots_preserve_lineage_dependency() -> None:
-    """AF3: Partial shared roots (O1 in both F1 and F2) preserve shared source count accurately."""
-    e1 = EvidenceRecord(
-        evidence_id="ev:1",
-        observation_id="obs:1",
-        case_id="case:af3",
-        subject_key="CE/config/bgp",
-        fact={"kind": "device_config"},
-        coverage=Coverage(
-            domain="CE/config/bgp",
-            completeness=CoverageCompleteness.COMPLETE,
-            negative_proof=NegativeProofStatus.OPEN_WORLD,
-        ),
-        version=VersionAnchor(config_epoch="c1", state_epoch="s1", observed_at=_TIME),
-        origin=EvidenceOrigin.OBSERVED_STATE,
-        capability=READ_DEVICE_CONFIG,
-        parser_version="frr/test",
-    )
-    e2 = e1.model_copy(update={"evidence_id": "ev:2", "observation_id": "obs:2"})
-    claim = AtomicClaim(
-        predicate=PredicateName.EXISTS,
-        subject=ObjectRef(
-            object_type=ObjectType.BGP_PEER,
-            identity={"device": "CE", "peer": "192.0.2.6", "vrf": "default"},
-        ),
-        scope=ClaimScope(device="CE"),
-    )
-    f1 = VerificationFinding(
-        finding_id="vf-1",
-        claim_id="c1",
-        evaluation=EvaluationContext(config_epoch="c1", state_epoch="s1", checker_model_version="v1"),
-        predicate_truth=TruthValue.TRUE,
-        assertion_truth=TruthValue.TRUE,
-        evidence_refs=["ev:1"],
-        checker_version="v1",
-    )
-    f2 = f1.model_copy(update={"finding_id": "vf-2", "evidence_refs": ["ev:1", "ev:2"]})
-    summaries = (
-        FindingSummary(claim=claim, finding=f1, epoch_match=EpochMatch.MATCH),
-        FindingSummary(claim=claim, finding=f2, epoch_match=EpochMatch.MATCH),
-    )
-    (proj,) = aggregate_hypothesis_lineage({"H1": ("vf-1", "vf-2")}, summaries, [e1, e2])
-    assert proj.lineage.source_observation_count == 2
-    assert proj.lineage.evidence_count == 2
-
-
-async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
-    tmp_path, fake_docker, monkeypatch
-) -> None:
-    """An ordinary hypothesis may omit its assessment while consuming an independent HVA result."""
-    fake_docker.configure(_local_scenario())
-    environment = LabEnvironment.from_env(
-        dotenv_path=_write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-    )
-    store = SQLiteDomainStore(tmp_path / "state.db")
-    case_id = "case:af-vertical"
-
-    class Model:
-        async def propose[T: BaseModel](self, role, instructions, payload, schema: type[T]) -> T:
-            assert role == "diagnosis.scoping"
-            return validate_scripted_turn(schema, payload, {"goal": {"symptoms": [{
-                "symptom_id": "sym-1", "description": "10.10.10.10 is unreachable from CE.",
-            }]}})
-
-        async def propose_tools(self, role, instructions, messages, tools):
-            payload = native_payload(messages)
-            if role == "diagnosis.verifier":
-                [record] = payload["context"]["evidence_summary"]
-                if not verifier_evidence_feedback(payload, messages):
-                    return native_call("inspect_evidence", {"request": {
-                        "operation": "inspect", "ref": record["evidence_id"],
-                    }})
-                feedback = verifier_evidence_feedback(payload, messages)
-                assert not feedback.get("windows")
-                projection = feedback["normalized_evidence"]
-                assert projection["fact"]["requested_prefix"] == "10.10.10.10/32"
-                assert projection["fact"]["presence"] == "ABSENT"
-                return native_call("report", {
-                    "status": "SUPPORTED", "basis_refs": [projection["evidence_id"]],
-                    "rationale": "The exact host lookup returns an empty route collection.",
-                })
-            rev = payload["diagnosis_revision"]
-            pack = payload["context_pack"]
-            target = {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"}
-            if rev == 0:
-                return native_call("read_network", {
-                    "device": "CE", "operation": "READ_BGP_ROUTE",
-                    "scope": {key: target[key] for key in ("vrf", "afi_safi", "table")},
-                    "args": {"prefix": "10.10.10.10/32", "semantics": "exact_prefix"},
-                    "purpose": "Check CE's local route for the destination.",
-                })
-            [record] = pack["evidence_summary"]
-            ref = record["evidence_id"]
-            if rev == 1:
-                return native_call("inspect_evidence", {"request": {"operation": "inspect", "ref": ref}})
-            if rev == 2:
-                [window] = payload["evidence_working_set"]
-                assert json.loads(window["text"])["routes"] == {}
-                return native_call("submit_reasoning_update", {"hypotheses": [{
-                    "ref": "local:H1", "mechanism": "Route missing on CE.",
-                    "rationale": "The exact local lookup returned an empty route collection.",
-                    "fault_targets": ["CE"],
-                    "supports": [{"meaning": "Observed local route lookup.", "basis_ids": [ref]}],
-                }]})
-            if rev == 3:
-                return native_call(
-                    "verify_open",
-                    {
-                        "goal": {
-                            "mode": "full_mechanism",
-                            "hypothesis": "H1",
-                            "investigation_focus": (
-                                "Is the destination's exact route missing at CE?"
-                            ),
-                        },
-                        "targets": [{**target, "prefix": "10.10.10.10/32"}],
-                    },
-                )
-            report = payload["feedback"]
-            assert report["status"] == "SUPPORTED"
-            return native_call("conclude", {
-                "selected_hypotheses": ["H1"],
-                "report_refs": [report["report_ref"]],
-                "anchors": [{"hypothesis_ref": "H1", "kind": "NON_CONFIGURATION",
-                             "device": "CE", "localization": "CE Loc-RIB lookup for 10.10.10.10",
-                             "evidence_ref": ref, "contribution": "No exact route is present."}],
-                "causal_adequacy": {"rationale": "The route is absent on CE.", "evidence_refs": [ref]},
-                "explained_symptoms": ["sym-1"],
-            })
-
-    result = await VerificationCaseApplication(
-        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
-        allow_model_raw_output=True,
-    ).start(
-        StartDiagnosisCommand(
-            case_id=case_id,
-            scenario_id="pilot-a-followup-vertical",
-            question="10.10.10.10 is unreachable from CE.",
-            requested_read_devices={"CE"},
-        )
-    )
-    assert result.status is CaseStatus.COMPLETED, result.diagnosis_trace[-5:]
-    assert result.diagnosis_result is not None
-    assert result.diagnosis_result.evidence_ids
-    assert result.context_pack is not None
-    hypothesis = result.context_pack.epistemic_state.hypotheses[0]
-    assert hypothesis.evidence_assessment is None
-    refs = {ref for binding in hypothesis.supports for ref in binding.basis_ids}
-    assert any(ref.startswith("ev:") for ref in refs)
-    assert result.diagnosis_result.proposal.report_refs[0].startswith("REPORT:")

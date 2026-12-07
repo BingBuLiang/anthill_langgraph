@@ -14,7 +14,6 @@ _CUSTOM_PREFIXES = (
     "evidence_",
     "verification_",
     "scoping_",
-    "assessment_",
     "addressing_",
 )
 

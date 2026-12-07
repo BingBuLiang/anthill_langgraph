@@ -204,8 +204,8 @@ def recover_verification_tasks(
             if kind == "verification_started":
                 task["state"] = "INTERRUPTED"
                 task["started"] = True
-            elif kind in {"verification_assessment_committed", "verification_finding_committed"}:
-                task["assessment_refs"] = payload.get("assessment_refs", [])
+            elif kind == "verification_finding_committed":
+                task["finding_refs"] = payload.get("finding_refs", [])
             elif kind == "verification_interrupted":
                 task.update(state="INTERRUPTED", interruption=payload.get("reason_code"))
             elif kind == "verification_report":
@@ -213,9 +213,6 @@ def recover_verification_tasks(
                     state="BLOCKED" if payload.get("execution_outcome") == "BLOCKED" else "REPORTED",
                     assignment_ref=ref, report=payload,
                 )
-                task["assessment_refs"] = [
-                    record["assessment_id"] for record in payload.get("accepted_assessments", ())
-                ]
             elif kind == "verification_report_delivered":
                 task.setdefault("delivery_invocations", []).append(payload.get("invocation"))
                 delivered.add(goal_id)
@@ -223,13 +220,9 @@ def recover_verification_tasks(
                 task.setdefault("status_delivery_invocations", []).append(payload.get("invocation"))
 
     current_reports = {
-        row["assessment"]["goal_id"] for row in (projection or {}).get("open_assessments", ())
-        if row["feedback_reusable"]
-    }
-    current_reports.update(
         row["goal_id"] for row in (projection or {}).get("verification_reports", ())
-        if row["applicable"]
-    )
+        if row["applicable"] and row["delivered"]
+    }
     for goal_id, operation in reads.values():
         tasks[goal_id].setdefault("uncommitted_reads", []).append(operation)
     for goal_id, task in tasks.items():
@@ -241,6 +234,8 @@ def recover_verification_tasks(
         if budget is None or (lease := leases.get(goal_id)) is None:
             continue
         if lease in budget.completed:
+            if task["state"] == "ISSUED":
+                task["state"] = "INTERRUPTED"
             task["budget_settlement"] = "SETTLED"
             task["resource_usage"] = {
                 resource.value: amount for resource, amount in budget.completed[lease].items()
@@ -324,23 +319,10 @@ def recover_diagnosis_trace(
         current_partial = None
         if case is not None and case.status is CaseStatus.ABSTAINED and projection is not None:
             verified = projection["verified_claims"]
-            current_partial = {}
-            if isinstance(partial, dict):
-                for key in (
-                    "decision_stop_code", "follow_up",
-                    "blocking_unknown_refs", "competing_hypotheses",
-                ):
-                    current_partial[key] = partial.get(key)
+            current_partial = dict(partial or {})
             current_partial.update(
-                open_assessments=projection["open_assessments"],
-                verified_claims=list(verified) if isinstance(verified, dict) else [],
-                verified_claim_details=(
-                    list(verified.values()) if isinstance(verified, dict) else []
-                ),
-                candidate_interpretations=projection["candidate_interpretations"],
+                verified_claims=list(verified), verified_claim_details=list(verified.values()),
                 supporting_spans=projection["supporting_spans"],
-                candidate_localizations=projection["candidate_localizations"],
-                open_critical_unknowns=projection["open_critical_unknowns"],
             )
             if isinstance(reason, str):
                 rendered = render_diagnosis_stop(case.status, reason, current_partial)
@@ -353,6 +335,11 @@ def recover_diagnosis_trace(
             if result is not None:
                 current_fields["historical_rendered_answer"] = rendered
                 rendered = None
+                current_refs = {
+                    row["report_ref"] for row in projection["verification_reports"]
+                    if row["eligible_for_rca"]
+                }
+                invalid_result_refs.extend(sorted(set(result.proposal.report_refs) - current_refs))
                 verified = projection["verified_claims"]
                 if isinstance(verified, dict):
                     invalid_result_refs.extend(sorted({

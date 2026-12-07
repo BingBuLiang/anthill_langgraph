@@ -190,11 +190,11 @@ async def test_report_scope_delivery_and_cross_assignment_reuse(tmp_path, monkey
     if outside or second == "undelivered":
         assert final["stop_reason"] == "BUDGET_EXCEEDED"
         assert not final["agent_reported"]
-        [issue] = final["report_issues"]
+        [issue] = final["reference_issues"]
         assert issue["code"] == ("EVIDENCE_OUTSIDE_SCOPE" if outside else "EVIDENCE_NOT_DELIVERED")
         assert issue["invalid_refs"] == [refs["projection"] if outside else refs["config"]]
         assert issue["field"] == "basis_refs"
-        assert reports[-1]["report_issues"] == [issue]
+        assert reports[-1]["reference_issues"] == [issue]
         assert issue["code"] in events(result, "verification_action_result")[-1]["reason_codes"]
         assert not final.get("report_ref")
     else:
@@ -254,7 +254,7 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
             "unexposed": ("unknown_read", {}),
             "business_write": ("submit_verification_update", {"assessments": [{}]})
             if role == "verifier"
-            else ("submit_reasoning_update", {"hypotheses": [{
+            else ("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:h", "mechanism": "An unverified cause", "rationale": "Fixture",
             }]}),
             "delegate": ("request_discovery" if role == "verifier" else "verify_open", {}),
@@ -471,78 +471,3 @@ async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, varia
         ), exchange[0]
     assert budget["used"].get("NETWORK_READ", 0) == int(role == "general" and variant == "cli_first")
     assert not budget["pending_leases"]
-
-
-async def test_rivals_are_atomic_and_correction_lists_legal_refs(tmp_path, monkeypatch):
-    gda = 0
-
-    def provider(request):
-        nonlocal gda
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        gda += 1
-        payload = json.loads(wire["messages"][-1]["content"])
-        if gda == 1:
-            return _hypothesis()
-        first = {
-            "ref": "local:H1",
-            "mechanism": "A local policy filters the route",
-            "rationale": "The local route is missing",
-        }
-        second = {
-            "ref": "local:H2",
-            "mechanism": "A remote policy filters the route",
-            "rationale": "The route may be missing upstream",
-        }
-        if gda == 2:
-            return tools_reply(
-                "submit_reasoning_update",
-                {
-                    "hypotheses": [
-                        first,
-                        {
-                            **second,
-                            "rivals": ["UNKNOWN"],
-                        },
-                    ]
-                },
-            )
-        if gda == 3:
-            issue = payload["admission_feedback"]
-            assert issue["code"] == "INVALID_HYPOTHESIS_RIVALS"
-            assert issue["field_path"] == "hypotheses[1].rivals"
-            assert issue["invalid_refs"] == ["UNKNOWN"]
-            assert issue["available_rival_refs"] == ["H", "H1"]
-            assert payload["committed_hypothesis_refs"] == ["H"]
-            return tools_reply(
-                "submit_reasoning_update",
-                {
-                    "hypotheses": [
-                        {**first, "rivals": ["local:H2", "H"]},
-                        second,
-                    ]
-                },
-            )
-        assert payload["committed_hypothesis_refs"] == ["H", "H1", "H2"]
-        return tools_reply("abstain", {"reason": "Evidence is incomplete."})
-
-    result, store = await run_case(tmp_path, monkeypatch, provider)
-    assert result.status is CaseStatus.ABSTAINED
-    assert gda == 4
-    [rejected] = events(result, "diagnosis_turn_rejected")
-    assert rejected["admission_issue"]["invalid_refs"] == ["UNKNOWN"]
-    accepted = events(result, "diagnosis_turn")
-    batches = [row["hypotheses"] for row in accepted if row.get("hypotheses")]
-    assert [[hyp["ref"] for hyp in batch] for batch in batches] == [["H"], ["H1", "H2"]]
-    projected = {row.ref: row for row in result.context_pack.epistemic_state.hypotheses}
-    assert projected["H"].alternative_to == ("H1",)
-    assert projected["H1"].alternative_to == ("H2",)
-    with store.transaction(write=False) as tx:
-        persisted = tx.diagnosis_events(result.case_id)
-    assert sum(row.get("kind") == "diagnosis_turn_rejected" for row in persisted) == 1
-    assert [
-        row["payload"]["hypotheses"]
-        for row in persisted
-        if row["kind"] == "diagnosis_turn" and row["payload"]["hypotheses"]
-    ] == batches

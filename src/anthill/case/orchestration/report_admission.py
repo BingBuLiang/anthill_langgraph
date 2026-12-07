@@ -89,7 +89,7 @@ def report_fingerprint(report: VerificationReport) -> str:
     # The action is recorded before the terminal transaction. The public ID
     # and optional formal artifacts belong to the committed verdict.
     return sha256(report.model_dump_json(exclude={
-        "report_ref", "finding_refs", "current_finding_refs",
+        "report_ref", "finding_refs", "current_finding_refs", "investigation",
     }).encode()).hexdigest()
 
 

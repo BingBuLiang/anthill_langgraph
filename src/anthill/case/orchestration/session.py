@@ -9,7 +9,7 @@ from pydantic import JsonValue
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
+from anthill.case.epistemic_history import KnowledgeProjection
 from anthill.case.evidence_access import EvidenceAccess, ROLE_RAW_TURN_BYTES
 from anthill.case.inventory import AttestedInventory
 from anthill.case.orchestration.diagnosis_read import (
@@ -30,8 +30,6 @@ from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import (
     ContextEpochs,
     HypothesisStateSummary,
-    QuestionActionLink,
-    QuestionInvestigationResult,
     ReadFeedback,
 )
 from anthill.contracts.diagnosis import (
@@ -55,7 +53,6 @@ from anthill.contracts.evidence_access import (
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
-    VerificationAssignment,
     VerificationReport,
 )
 from anthill.contracts.network import ReadRequest
@@ -81,7 +78,7 @@ from anthill.network.topology_query import TopologySelection
 
 
 def _active_hypothesis_refs(hypotheses: Sequence[HypothesisStateSummary]) -> set[str]:
-    return {row.ref for row in hypotheses if row.assessment not in {"REFUTED", "RETIRED"}}
+    return {row.ref for row in hypotheses if row.evidence_assessment != "REFUTED"}
 
 
 class _QueryPath(Protocol):
@@ -135,27 +132,14 @@ class DiagnosisSession:
     pending_skill_load: SkillLoadProposal | None = None
     pending_access: tuple[EvidenceAction, tuple[str, str] | None] | None = None
     pending_scoping: tuple[ScopingGoal, int, str] | None = None
-    question_action: QuestionActionLink | None = None
-    latest_question_result: QuestionInvestigationResult | None = None
-    question_report: VerificationReport | None = None
-    acknowledged_question_results: set[str] = field(default_factory=set)
-    delivered_question_results: set[str] = field(default_factory=set)
-    pending_question_results: dict[str, QuestionInvestigationResult] = field(default_factory=dict)
-    delivered_question_basis: set[str] = field(default_factory=set)
+    delivered_material_refs: set[str] = field(default_factory=set)
     delivered_cognition_claims: dict[str, int] = field(default_factory=dict)
-    delivered_direct_assessments: dict[str, tuple[str, str]] = field(default_factory=dict)
-    delivered_claims: set[str] = field(default_factory=set)
     delivered_structure: dict[str, dict] = field(default_factory=dict)
     verification_handoff_windows: dict[tuple[str, int, int | None], str] = field(
         default_factory=dict
     )
     completed_reports: dict[str, VerificationReport] = field(default_factory=dict)
-    epistemic_commits: list[EpistemicCommit] = field(default_factory=list)
     historical_findings: dict[str, VerificationFinding] = field(default_factory=dict)
-    completed_assessments: dict[str, tuple[VerificationHost, VerificationAssignment]] = field(
-        default_factory=dict
-    )
-    hypothesis_bindings: dict[str, tuple[tuple[str, int], ...]] = field(default_factory=dict)
     def read_seconds(self) -> float:
         remaining = self.read_deadline - monotonic()
         seconds = self.model_seconds()
@@ -251,10 +235,6 @@ class DiagnosisSession:
             item.evidence_id for item in self.ledger.active_for_case(self.case.case_id)
         )
 
-    def record_question_result(self, result: QuestionInvestigationResult) -> None:
-        self.latest_question_result = result
-        self.epistemic.record_question_result(result)
-
     def permits_relation_source(self, observation: ObservationRecord) -> bool:
         if observation.request is None:
             return False
@@ -280,7 +260,7 @@ class DiagnosisSession:
             self.case.case_id, field, ref, record, source, epochs=self.epochs,
             active=not self.ledger.invalidations(ref), strict_epochs=strict_epochs,
             permitted=self.permits_general_source,
-            delivered=not require_delivery or ref in self.delivered_question_basis,
+            delivered=not require_delivery or ref in self.delivered_material_refs,
         )
         if (
             record.fact.get("kind") in ROUTE_PROJECTION_KINDS
@@ -297,7 +277,7 @@ class DiagnosisSession:
     def current_general_evidence(self, *, strict_epochs: bool = False) -> dict[str, EvidenceRecord]:
         """Current Evidence actually delivered to GDA, independent of the wire projection."""
         records = {}
-        for ref in self.delivered_question_basis:
+        for ref in self.delivered_material_refs:
             try:
                 records[ref] = self.resolve_general_evidence(
                     ref, "evidence_refs", strict_epochs=strict_epochs,

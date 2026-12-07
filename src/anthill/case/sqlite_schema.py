@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 """Current Case topology. Previous Case schemas require their original Anthill version."""
 
 SCHEMA = """
@@ -82,20 +82,6 @@ SCHEMA = """
         FOREIGN KEY (case_id, observation_id) REFERENCES observations(case_id, observation_id)
     );
     CREATE INDEX evidence_spans_source ON evidence_spans (case_id, observation_id);
-    CREATE TABLE repair_runs (
-        run_id TEXT PRIMARY KEY,
-        case_id TEXT NOT NULL REFERENCES cases(case_id),
-        sequence INTEGER NOT NULL DEFAULT 0,
-        candidate_revision INTEGER NOT NULL DEFAULT 0,
-        finished INTEGER NOT NULL DEFAULT 0,
-        payload TEXT NOT NULL
-    );
-    CREATE TABLE repair_events (
-        run_id TEXT NOT NULL REFERENCES repair_runs(run_id),
-        sequence INTEGER NOT NULL CHECK (sequence > 0),
-        payload TEXT NOT NULL,
-        PRIMARY KEY (run_id, sequence)
-    );
     CREATE TABLE topology_nodes (
         case_id TEXT NOT NULL REFERENCES cases(case_id),
         node_id TEXT NOT NULL,

@@ -37,7 +37,6 @@ from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import (
     ContextPack,
     EpochMatch,
-    QuestionInvestigationResult,
 )
 from anthill.contracts.diagnosis import (
     CliReadProposal,
@@ -171,35 +170,10 @@ class ScopingRunner:
         ):
             raise ContractViolation("SCOPING_TURN_NOT_COMMITTED")
         goal = pending[0]
-        link = session.question_action
         await _ScopingPass(
             self, goal, pending[2], self.delegated_limits,
             gda_reads_blocked=session.gda_read_gate_blocked(session.epistemic.summary().hypotheses),
         ).run()
-        if (
-            link is not None
-            and link.action == "DELEGATE_SCOPING"
-            and self.projector.scoping.result is not None
-        ):
-            related = QuestionInvestigationResult(
-                link=link,
-                outcome="EXECUTED",
-                status=self.projector.scoping.result.outcome,
-                error_code=self.projector.scoping.result.stop_reason,
-                observation_refs=self.projector.scoping.result.observation_refs,
-                evidence_refs=self.projector.scoping.result.evidence_refs,
-                span_refs=self.projector.scoping.result.span_refs,
-                requires_disposition=True,
-            )
-            session.trace.append(
-                "diagnosis_scoping_feedback",
-                {
-                    "delegation_id": self.projector.scoping.result.delegation_id,
-                    "question_result": related.model_dump(mode="json"),
-                },
-            )
-            session.record_question_result(related)
-
     async def discover_for_verification(
         self, proposal: RequestDiscoveryAction, assignment: VerificationAssignment, host: VerificationHost,
         *, permits_raw: Callable[[ObservationRecord, OutputStream], bool],

@@ -4,16 +4,14 @@ from collections.abc import Callable, Iterable, Mapping
 from hashlib import sha256
 from json import dumps
 
-from pydantic import ValidationError
 
+from anthill.case.policies.fault_targets import ensure_decision_fault_target, ensure_hypothesis_fault_targets
 from anthill.case.references import ReferenceIssue, resolve_evidence
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
-    EpistemicStateSummary,
     EpochMatch,
-    HypothesisStateSummary,
 )
 from anthill.contracts.diagnosis import (
     DiagnosisDecisionProposal,
@@ -25,10 +23,9 @@ from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceQuote, EvidenceSpan
-from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.contracts.network import READ_CLI, STATIC_REPLAY_CONFIGURATION
 from anthill.contracts.observations import ObservationRecord
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
+from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.network.capabilities import READ_DEVICE_CONFIG
 
 
@@ -59,14 +56,6 @@ def validate_conclusion_selection(proposal: DiagnosisDecisionProposal) -> None:
         "SELECTED_HYPOTHESIS_REFUTED",
         f"Selected hypotheses also marked REFUTED: {rejected}. "
         "Continue investigating a supported alternative or use ABSTAIN if evidence is exhausted.",
-    )
-
-
-def mechanism_binding_current(hypothesis: HypothesisStateSummary, bound_revision: int) -> bool:
-    """Citations may change while the assigned mechanism and attribution are still current."""
-    return not any(
-        audit.revision > bound_revision and (audit.mechanism_changed or audit.fault_targets_changed)
-        for audit in hypothesis.audits
     )
 
 
@@ -139,16 +128,12 @@ def admit_conclusion(
     case: CaseRecord,
     turn: DiagnosisTurn,
     context: ContextPack,
-    projected: EpistemicStateSummary,
-    decision_input: DiagnosisDecisionInput,
     evidence: Mapping[str, EvidenceRecord],
     observations: Mapping[str, ObservationRecord],
     *,
     is_active: Callable[[str], bool] = lambda _: True,
     permitted: Callable[[ObservationRecord], bool] = lambda _: True,
     delivered: Callable[[str], bool] = lambda _: True,
-    claim_evidence: frozenset[str] = frozenset(),
-    require_hypothesis_evidence: bool = True,
     resolve_span: Callable[[str | EvidenceQuote, str], tuple[EvidenceSpan, ObservationRecord]]
     | None = None,
 ) -> DiagnosisResult:
@@ -156,42 +141,35 @@ def admit_conclusion(
     proposal = turn.decision_proposal
     _require(proposal is not None, "MISSING_DECISION_PROPOSAL")
     assert proposal is not None
-    hypotheses = {row.ref: row for row in turn.hypotheses}
-    prior = {row.ref: row for row in context.epistemic_state.hypotheses}
+    hypotheses = {row.ref: row for row in context.epistemic_state.hypotheses}
     selected = set(proposal.selected_hypotheses)
     _require(
-        bool(selected)
-        and len(selected) == len(proposal.selected_hypotheses)
-        and selected <= (hypotheses.keys() | prior.keys()),
-        "UNKNOWN_SELECTED_HYPOTHESIS",
-        str(sorted(selected - (hypotheses.keys() | prior.keys()))),
+        selected and len(selected) == len(proposal.selected_hypotheses)
+        and selected <= hypotheses.keys(),
+        "UNKNOWN_SELECTED_HYPOTHESIS", str(sorted(selected - hypotheses.keys())),
     )
-    for ref in selected - hypotheses.keys():
-        try:
-            hypotheses[ref] = Hypothesis.model_validate(
-                prior[ref].model_dump(include=set(Hypothesis.model_fields))
-            )
-        except ValidationError as exc:
-            raise ContractViolation(f"INVALID_COMMITTED_HYPOTHESIS: {ref}") from exc
     chosen = tuple(hypotheses[ref] for ref in proposal.selected_hypotheses)
+    for row in chosen:
+        ensure_hypothesis_fault_targets(case.task, row.fault_targets, hypothesis_id=row.ref)
+    expected = {row.symptom_id for row in case.task.goal.symptoms}
+    _require(
+        set(proposal.explained_symptoms) == expected,
+        "RCA_UNEXPLAINED_SYMPTOMS",
+        f"Expected symptom refs: {sorted(expected)}. Use partial diagnosis for material gaps.",
+    )
     current: dict[str, EvidenceRecord] = {}
 
-    def resolve(ref: str, field: str, *, from_claim: bool = False):
+    def resolve(ref: str, field: str):
         row = evidence.get(ref)
         row, source = resolve_evidence(
             case.case_id, field, ref, row, observations.get(row.observation_id) if row else None,
             active=context.target_epochs.config_epoch is not None and is_active(ref),
             epochs=context.target_epochs, strict_epochs=True, permitted=permitted,
-            delivered=delivered(ref) or (from_claim and ref in claim_evidence),
+            delivered=delivered(ref),
         )
         current[ref] = row
         return row, source
 
-    for index, row in enumerate(chosen):
-        if require_hypothesis_evidence:
-            _require(bool(row.evidence_refs), "HYPOTHESIS_EVIDENCE_REQUIRED", row.ref)
-        for ref in row.evidence_refs:
-            resolve(ref, f"selected_hypotheses[{index}].evidence_refs", from_claim=True)
     validate_conclusion_selection(proposal)
     findings = {
         row.finding.finding_id: row.finding
@@ -252,15 +230,21 @@ def admit_conclusion(
     bindings = {}
     for index, anchor in enumerate(proposal.anchors):
         field = f"action.anchors[{index}].evidence_ref"
+        ensure_decision_fault_target(case.task, anchor.device.upper())
         row, source = resolve(anchor.evidence_ref, field)
         bindings[anchor.hypothesis_ref] = bind_fault_anchor(
             anchor, row, source, f"action.anchors[{index}]", resolve_span,
         )
+        subject = hypotheses[anchor.hypothesis_ref]
+        _require(
+            anchor.device.upper() in {device.upper() for device in subject.fault_targets},
+            "RCA_ANCHOR_OUTSIDE_MECHANISM_FAULT_TARGETS", f"action.anchors[{index}].device",
+        )
     for ref in cited_findings:
         for basis in findings[ref].evidence_refs:
-            resolve(basis, "action.contradictions.finding_refs", from_claim=True)
+            resolve(basis, "action.contradictions.finding_refs")
     used_evidence = (
-        {ref for row in chosen for ref in row.evidence_refs} | cited_evidence | anchor_evidence
+        cited_evidence | anchor_evidence
         | {ref for finding in cited_findings for ref in findings[finding].evidence_refs}
     )
     return DiagnosisResult(
@@ -271,8 +255,7 @@ def admit_conclusion(
             if isinstance(anchor.span_ref, EvidenceQuote) else anchor for anchor in proposal.anchors
         )}),
         localization={
-            row.ref: anchors[row.ref].localization if anchors[row.ref].kind == "CONFIGURATION"
-            else row.most_specific_localization or anchors[row.ref].localization
+            row.ref: anchors[row.ref].localization
             for row in chosen
         },
         mechanisms={row.ref: row.mechanism for row in chosen},

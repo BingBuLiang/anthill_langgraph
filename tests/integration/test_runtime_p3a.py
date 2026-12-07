@@ -20,7 +20,7 @@ def _request(request):
     return wire, payload, receipts, verifier
 
 
-def _goal(hypothesis, question=None):
+def _goal(hypothesis):
     return {
         "goal": {
             "mode": "premise",
@@ -29,7 +29,6 @@ def _goal(hypothesis, question=None):
         },
         "targets": [{"device": "CE", "interface": "eth1"}],
         "cli_reads": [{"device": "CE", "command": CLI["command"]}],
-        **({"question_ref": question} if question is not None else {}),
     }
 
 
@@ -38,7 +37,7 @@ def _read(observation_id):
             "stream": "stdout", "byte_range": [0, 24]}
 
 
-async def test_reasoning_receipt_and_question_link_survive_new_assignment_and_read_reuse(tmp_path, monkeypatch):
+async def test_hypothesis_reference_survives_new_assignment_and_authorized_read_reuse(tmp_path, monkeypatch):
     general = verifier = 0
     refs = {}
 
@@ -67,31 +66,18 @@ async def test_reasoning_receipt_and_question_link_survive_new_assignment_and_re
             assert receipt["issue"]["can_omit_hypothesis_refs"] and not receipt["executed"]
             return tools_reply("read_cli", {"request": CLI})
         if general == 3:
-            return tools_reply("submit_reasoning_update", {
-                "hypotheses": [HYPOTHESIS],
-                "questions": [{
-                    "ref": "local:q", "question": "Which interface properties can be established?",
-                    "hypothesis_refs": ["local:h"],
-                }],
-            })
+            return tools_reply("propose_hypotheses", {"hypotheses": [HYPOTHESIS]})
         if general == 4:
             [receipt] = receipts
             refs.update(receipt["local_refs"])
-            decision = payload["decision_input"]
-            assert receipt["capability_change"] == decision["action_availability"]
-            assert receipt["changed"] and refs["local:q"].startswith("question:")
-            assert decision["investigation_focus"]["open_question_refs"] == [refs["local:q"]]
+            assert receipt["changed"] and refs["local:h"].startswith("hyp:")
             assert "read_cli" not in payload["available_tools"]
-            return tools_reply("verify_open", _goal(refs["local:h"], refs["local:h"]))
-        if general == 5:
-            assert receipts[0]["code"] == "UNKNOWN_VERIFICATION_QUESTION"
-            return tools_reply("verify_open", _goal(refs["local:h"], refs["local:q"]))
-        assert payload["decision_input"]["investigation_focus"]["open_question_refs"] == [refs["local:q"]]
+            return tools_reply("verify_open", _goal(refs["local:h"]))
         assert payload["feedback"]["status"] == "PROVISIONAL"
-        if general == 6:
+        if general == 5:
             assert "read_cli" not in payload["available_tools"]
             refs["first_report"] = payload["feedback"]["report_ref"]
-            return tools_reply("verify_open", _goal(refs["local:h"], refs["local:q"]))
+            return tools_reply("verify_open", _goal(refs["local:h"]))
         assert "read_cli" in payload["available_tools"]
         assert payload["feedback"]["report_ref"] != refs["first_report"]
         return tools_reply("abstain", {"reason": "The full mechanism remains unresolved."})
@@ -101,10 +87,10 @@ async def test_reasoning_receipt_and_question_link_survive_new_assignment_and_re
         quotas={BudgetResource.LLM_CALL: 16}, first_action_batch=True,
     )
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
-    assert (general, verifier) == (7, 6)
+    assert (general, verifier) == (6, 6)
     assignments = events(result, "verification_assignment")
     assert len(assignments) == 2
-    assert all(row["goal"]["critical_unknown_refs"] == [refs["local:q"]] for row in assignments)
+    assert all(row["goal"]["hypothesis_refs"] == [refs["local:h"]] for row in assignments)
     reads = events(result, "verification_read")
     assert not reads, reads
     with store.transaction(write=False) as tx:
@@ -131,9 +117,7 @@ async def test_no_progress_allows_one_replan_and_preserves_an_honest_close(
         if general == 1:
             return tools_reply("read_cli", {"request": CLI})
         if general == 2:
-            return tools_reply("submit_reasoning_update", {"hypotheses": [
-                HYPOTHESIS | {"unknowns": ["The interface role is unverified."]},
-            ]})
+            return tools_reply("propose_hypotheses", {"hypotheses": [HYPOTHESIS]})
         [hypothesis] = payload["committed_hypothesis_refs"]
         if payload.get("replanning"):
             assert general == 6
@@ -147,7 +131,7 @@ async def test_no_progress_allows_one_replan_and_preserves_an_honest_close(
             [abstain] = wire["tools"]
             assert "blocking_unknown_refs" not in abstain["function"]["parameters"]["properties"]
             return tools_reply("abstain", {"reason": "The full mechanism is still tentative.",
-                                           "blocking_unknown_refs": [hypothesis]})
+                                           "unresolved": ["The interface role is unverified."]})
         if valid_report and general == 7:
             assert payload["feedback"]["report_ref"]
             assert "read_cli" not in payload["available_tools"]
@@ -161,12 +145,10 @@ async def test_no_progress_allows_one_replan_and_preserves_an_honest_close(
     [replan] = events(result, "diagnosis_replanning")
     assert replan["consecutive_no_progress"] == 3
     [stop] = events(result, "diagnosis_stopped")
-    assert stop["terminal_action"] is None and stop["system_stop_code"] == "NO_PROGRESS"
-    assert stop["interaction_error"] == "UNKNOWN_BLOCKING_PRECONDITION"
+    assert stop["terminal_action"] == "ABSTAIN" and stop["system_stop_code"] == "NO_PROGRESS"
+    assert stop.get("interaction_error") is None
     assert stop["partial_diagnosis"]["candidate_hypotheses"]
-    assert list(stop["partial_diagnosis"]["unresolved_candidate_preconditions"].values()) == [
-        ["The interface role is unverified."],
-    ]
+    assert stop["partial_diagnosis"]["unresolved"] == ["The interface role is unverified."]
     assert result.diagnosis_result is None
     handoffs = [
         row for row in events(result, "diagnosis_progress")
@@ -194,7 +176,7 @@ async def test_sdk_projects_budget_after_raw_delivery_and_keeps_metadata_tools(t
         if general == 3:
             assert payload["remaining_after_planned_dispatch"]["MODEL_RAW_BYTES"] == 0
             assert not pack["evidence_access_options"]["raw_window_available_after_dispatch"]
-            assert {"inspect_evidence", "query_topology", "submit_reasoning_update", "abstain"} <= set(
+            assert {"inspect_evidence", "query_topology", "submit_claims", "abstain"} <= set(
                 payload["available_tools"],
             )
             feedback = pack["evidence_access_feedback"]
@@ -248,10 +230,10 @@ async def test_replanning_uses_new_coverage_only_after_the_sdk_acknowledges_it(
                 assert not feedback.get("windows")
                 return tools_reply("inspect_evidence", {"request": {"operation": "list_observations"}})
             assert payload["evidence_working_set"]
-            [source] = pack["evidence_summary"]
-            return tools_reply("submit_reasoning_update", {"interpretations": [{
+            [window] = payload["evidence_working_set"]
+            return tools_reply("submit_claims", {"claims": [{
                 "ref": "local:i", "statement": "This capture provides interface state.",
-                "basis_refs": [source["evidence_id"]],
+                "basis_refs": ["receipt:" + window["receipt_id"]],
             }]})
         assert payload["decision_input"]["investigation_progress"]["consecutive_no_progress"] == (
             0 if delivery_fits else 4

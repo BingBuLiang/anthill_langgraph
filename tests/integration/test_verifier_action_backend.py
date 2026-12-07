@@ -24,10 +24,7 @@ def model_rows(trace: DiagnosisTrace, kind: str) -> list[dict[str, Any]]:
     ("diagnosis.scoping", "https://api.deepseek.com", "true", "enabled"),
     ("diagnosis.general", "https://api.deepseek.com/v1", None, "enabled"),
     ("diagnosis.verifier", "https://api.deepseek.com", "true", "enabled"),
-    ("repair.synthesis", "https://api.deepseek.com", "true", "enabled"),
-    ("repair.analysis", "https://api.deepseek.com", "true", "enabled"),
     ("diagnosis.scoping", "https://api.deepseek.com", "false", "disabled"),
-    ("repair.synthesis", "https://api.deepseek.com", "0", "disabled"),
     ("diagnosis.general", "https://provider.invalid/v1", "true", None),
 ])
 async def test_structured_model_thinking_request(monkeypatch, role, base_url, config_value, mode):
@@ -35,7 +32,6 @@ async def test_structured_model_thinking_request(monkeypatch, role, base_url, co
     from native_tool_fixture import native_call
     from pydantic import BaseModel
 
-    from anthill.diagnosis.agents.registry import AgentRoleRegistry
     from anthill.entrypoints.pipeline import deepseek_thinking_enabled
 
     openai = pytest.importorskip("openai")
@@ -65,10 +61,7 @@ async def test_structured_model_thinking_request(monkeypatch, role, base_url, co
 
     monkeypatch.setattr(openai, "AsyncOpenAI", client)
     trace = DiagnosisTrace("case:thinking", None)
-    roles = (
-        AgentRoleRegistry.from_package(subdirectory="repair")
-        if role.startswith("repair.") else None
-    )
+    roles = None
     config = {} if config_value is None else {"ANTHILL_DEEPSEEK_THINKING": config_value}
     thinking = deepseek_thinking_enabled(config)
     backend = OpenAIStructuredModel(

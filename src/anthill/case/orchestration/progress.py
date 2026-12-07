@@ -8,7 +8,7 @@ from pydantic import JsonValue
 
 from anthill.case.context_pack import _epoch_match
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.contracts.context_pack import EpistemicStateSummary, EpochMatch
+from anthill.contracts.context_pack import EpochMatch
 from anthill.contracts.enums import (
     BudgetResource,
     ObservationStatus,
@@ -174,56 +174,6 @@ class ProgressAndStallTracker:
             and not ref.truncated and ref.captured_bytes
         }
 
-    @staticmethod
-    def committed_revisions(
-        before: EpistemicStateSummary, after: EpistemicStateSummary,
-        interpretations: tuple[dict, ...] = (),
-    ) -> set[tuple[object, ...]]:
-        old_questions = {row.ref: row for row in before.critical_unknowns}
-        old_hypotheses = {row.ref: row for row in before.hypotheses}
-        mechanisms = {row.ref: " ".join(row.mechanism.split()) for row in after.hypotheses}
-        changes: set[tuple[object, ...]] = {
-            ("hypothesis_basis", " ".join(row.mechanism.split()), direction, ref)
-            for row in after.hypotheses
-            for direction, entries in (("support", row.supports), ("conflict", row.conflicts))
-            for item in entries for ref in item.basis_ids
-            if ref not in row.unavailable_assessment_basis
-        }
-        changes.update(
-            ("hypothesis_mechanism", mechanisms[row.ref], tuple(sorted(row.fault_targets)))
-            for row in after.hypotheses if row.ref not in old_hypotheses
-        )
-        changes.update(
-            ("competitor", *sorted((mechanisms[row.ref], mechanisms[ref])))
-            for row in after.hypotheses for ref in row.alternative_to
-            if ref in mechanisms
-        )
-        changes.update(
-            ("question", " ".join(row.question.split()), row.disposition,
-             " ".join((row.answer or "").split()), tuple(sorted(row.answer_basis_refs)))
-            for row in after.critical_unknowns
-            if old_questions.get(row.ref) != row
-        )
-        changes.update(
-            ("hypothesis_revision", mechanisms[row.ref],
-             tuple(sorted(row.fault_targets)), row.investigation_priority,
-             tuple(sorted(" ".join(value.split()) for value in row.unresolved_preconditions)),
-             tuple(sorted(row.necessary_unknown_refs)))
-            for row in after.hypotheses
-            if (old := old_hypotheses.get(row.ref)) is not None
-            and (row.mechanism, row.fault_targets, row.investigation_priority,
-                 row.unresolved_preconditions, row.necessary_unknown_refs)
-            != (old.mechanism, old.fault_targets, old.investigation_priority,
-                old.unresolved_preconditions, old.necessary_unknown_refs)
-        )
-        changes.update(
-            ("interpretation", row["kind"], " ".join(row["claim_text"].split()),
-             *(tuple(sorted(row[field])) for field in (
-                 "target_objects", "span_refs", "evidence_refs", "depends_on_interpretations",
-             )))
-            for row in interpretations
-        )
-        return changes
 
     def record_progress(
         self,

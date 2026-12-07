@@ -191,62 +191,6 @@ def evaluation(*claims) -> EvaluateAction:
     return EvaluateAction.model_validate({"kind": "EVALUATE", "claims": list(claims)})
 
 
-@pytest.mark.parametrize(("delivered", "completeness", "direct", "present", "expected"), [
-    (True, CoverageCompleteness.COMPLETE, False, False, None),
-    (True, CoverageCompleteness.COMPLETE, True, False, None),
-    (False, CoverageCompleteness.COMPLETE, True, False, "EVIDENCE_NOT_DELIVERED"),
-    (None, CoverageCompleteness.COMPLETE, True, False, "EVIDENCE_NOT_DELIVERED"),
-    (True, CoverageCompleteness.PARTIAL, True, False, "ASSESSMENT_ABSENCE_NOT_COVERED"),
-    (True, CoverageCompleteness.COMPLETE, True, True, "ASSESSMENT_ABSENCE_NOT_COVERED"),
-])
-def test_absence_reuses_only_a_delivered_closed_domain(
-    host, delivered, completeness, direct, present, expected,
-) -> None:
-    evidence = EvidenceRecord(
-        evidence_id="ev:route", observation_id="obs:route", case_id=host["case"].case_id,
-        subject_key="route-domain", fact={"present": present, "prefix": PREFIX},
-        coverage=Coverage(
-            domain="route-domain", completeness=completeness,
-            negative_proof=NegativeProofStatus.CLOSED_WORLD,
-        ),
-        version=VersionAnchor(observed_at=NOW, config_epoch="C1", state_epoch="S1"),
-        origin=EvidenceOrigin.OBSERVED_STATE, parser_version="frr",
-        semantic_model_version="bgp-v1",
-    )
-    statement = "The target prefix is absent from the observed route view."
-    judgment = {
-        "assessment": "SUPPORTED", "explanation": "Test the scoped observation.",
-        "absence_domain": "route-domain",
-    }
-    if direct:
-        assignment = host["assignments"]["assignment"]
-        goal = assignment.goal.model_copy(update={
-            "question": statement, "assessment_scope": "CE target route",
-        })
-        host["assignments"] = {"assignment": assignment.model_copy(update={"goal": goal})}
-        judgment["basis_refs"] = [evidence.evidence_id]
-    else:
-        judgment.update(statement=statement, conclusion_scope="CE target route",
-                        evidence_refs=[evidence.evidence_id])
-    # Use the typed evidence field in the undelivered case to test that admission boundary.
-    if not delivered:
-        judgment = {
-            "statement": statement, "assessment": "SUPPORTED",
-            "conclusion_scope": "CE target route", "evidence_refs": [evidence.evidence_id],
-            "explanation": "The scoped route observation reports absence.",
-        }
-    proposal = EvaluateAction.model_validate({"kind": "EVALUATE", "assessments": [judgment]})
-    result = admit_verification_plan(
-        proposal, **host, available_evidence=(evidence,),
-        delivered_evidence_refs=(evidence.evidence_id,) if delivered else None if delivered is None else (),
-    )
-    if expected:
-        assert not result.accepted_assessments
-        assert [issue.code for issue in result.rejected_assessments] == [expected]
-    else:
-        (accepted,) = result.accepted_assessments
-        assert accepted.direct_goal_answer is direct
-        assert accepted.proposal.absence_domain == "route-domain"
 
 
 

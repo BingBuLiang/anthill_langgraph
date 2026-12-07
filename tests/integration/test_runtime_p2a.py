@@ -3,7 +3,6 @@
 import json
 from asyncio import CancelledError
 from hashlib import sha256
-from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 import pytest
@@ -69,7 +68,7 @@ async def test_comparison_device_can_supply_hva_evidence_but_cannot_be_attribute
         gda += 1
         if gda == 1:
             return tools_reply(
-                "submit_reasoning_update", {"hypotheses": [HYPOTHESIS | {"fault_targets": ["CE"]}]}
+                "propose_hypotheses", {"hypotheses": [HYPOTHESIS | {"fault_targets": ["CE"]}]}
             )
         [ref] = payload["committed_hypothesis_refs"]
         if gda == 2:
@@ -91,18 +90,7 @@ async def test_comparison_device_can_supply_hva_evidence_but_cannot_be_attribute
                 "The local mechanism remains untested."
                 in payload["feedback"]["unresolved"]
             )
-            return tools_reply(
-                "submit_reasoning_update",
-                {
-                    "hypotheses": [
-                        HYPOTHESIS
-                        | {
-                            "ref": ref,
-                            "fault_targets": ["ISP"],
-                        }
-                    ]
-                },
-            )
+            return tools_reply("revise_hypothesis", {"ref": ref, "fault_targets": ["ISP"]})
         assert payload["admission_feedback"]["code"] == "EXCLUDED_FAULT_TARGET"
         return tools_reply(
             "abstain", {"reason": "The comparison alone does not establish an eligible cause."}
@@ -218,7 +206,7 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
                 },
             )
         if gda == 3:
-            return tools_reply("submit_reasoning_update", {"hypotheses": [HYPOTHESIS]})
+            return tools_reply("propose_hypotheses", {"hypotheses": [HYPOTHESIS]})
         if gda == 4:
             [ref] = payload["committed_hypothesis_refs"]
             return tools_reply(
@@ -394,7 +382,7 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
         gda += 1
         if gda == 1:
             assert "read_cli" in names
-            return tools_reply("submit_reasoning_update", {"hypotheses": [HYPOTHESIS]})
+            return tools_reply("propose_hypotheses", {"hypotheses": [HYPOTHESIS]})
         if gda == 2:
             assert "read_cli" not in names and "verify_open" in names
             availability = payload["decision_input"]["action_availability"]
@@ -459,55 +447,21 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
             assert len(events(result, "verification_read_rejected")) == 1
 
 
-@pytest.mark.parametrize("ref_kind", ["canonical", "internal", "unknown"])
-async def test_terminal_abstain_requires_current_question_ref(tmp_path, monkeypatch, ref_kind):
-    questions = []
+async def test_terminal_abstain_preserves_explicit_unresolved_condition(tmp_path, monkeypatch):
+    unresolved = "The local interface state remains unknown."
 
     def provider(request):
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
-        messages = wire["messages"]
-        payload = json.loads(messages[-1]["content"])
-        if not payload["final_turn"]:
-            return tools_reply(
-                "submit_reasoning_update",
-                {
-                    "hypotheses": [HYPOTHESIS],
-                    "questions": [
-                        {
-                            "ref": "local:q",
-                            "question": "Is the interface up?",
-                            "hypothesis_refs": ["local:h"],
-                        }
-                    ],
-                },
-            )
-        [question] = payload["context_pack"]["epistemic_state"]["critical_unknowns"]
-        assert "question_id" not in question
-        questions.append(question)
-        internal = f"question:{uuid5(NAMESPACE_URL, 'case:p01/' + question['ref']).hex}"
-        questions.append(internal)
-        assert internal != question["ref"]
-        ref = {"canonical": question["ref"], "internal": internal, "unknown": "question:unknown"}[
-            ref_kind
-        ]
-        return tools_reply(
-            "abstain", {"reason": "The question remains open.", "blocking_unknown_refs": [ref]}
-        )
+        payload = json.loads(wire["messages"][-1]["content"])
+        if not payload["committed_hypothesis_refs"]:
+            return tools_reply("propose_hypotheses", {"hypotheses": [HYPOTHESIS]})
+        assert payload["final_turn"]
+        return tools_reply("abstain", {"reason": "A material condition is unknown.", "unresolved": [unresolved]})
 
     result, _ = await run_case(tmp_path, monkeypatch, provider, quotas={BudgetResource.LLM_CALL: 3})
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-5:]
-    question, internal = questions
-    [committed] = result.context_pack.epistemic_state.critical_unknowns
-    assert (committed.ref, committed.question_id) == (question["ref"], internal)
     [stop] = events(result, "diagnosis_stopped")
-    if ref_kind == "canonical":
-        assert stop["terminal_action"] == "ABSTAIN"
-    else:
-        assert stop["terminal_action"] is None
-        assert stop["stop_code"] == "LLM_CALL_BUDGET_EXHAUSTED"
-        assert stop["interaction_error"] == "UNKNOWN_BLOCKING_PRECONDITION"
-        correction = events(result, "diagnosis_correction")[-1]
-        assert not correction["retryable"]
-        assert question["ref"] in json.dumps(correction)
+    assert stop["terminal_action"] == "ABSTAIN"
+    assert stop["partial_diagnosis"]["unresolved"] == [unresolved]

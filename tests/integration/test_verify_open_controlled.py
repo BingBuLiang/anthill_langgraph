@@ -1,138 +1,122 @@
-"""Controlled VERIFY_OPEN handoff through assessment and diagnosis."""
+"""Open handoff and optional deterministic verification through native SDK calls."""
 
-import pytest
-from native_tool_fixture import ScriptedVerificationFixture
-from test_p4_a_1_vertical_slices import IndependentRouteModel, _app
+import json
 
-from anthill.case.policies.resolution import HostPolicy
-from anthill.contracts.commands import StartDiagnosisCommand
+from test_p4_a_1_vertical_slices import inspect_stdout
+from test_runtime_p01 import PREFIX, READ_ROUTE, ROUTE_SCOPE, SCOPING, completion, events, run_case, tools_reply
+
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
-pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
-async def test_direct_report_supports_non_configuration_conclusion(tmp_path):
-    model = IndependentRouteModel()
-    app, store = _app(tmp_path, model)
-    result = await app.start(StartDiagnosisCommand(
-        case_id="case:open-nonconfig", scenario_id="scenario:open-nonconfig",
-        question="Does CE have the route?", requested_read_devices=("CE",),
-    ))
-    assert result.status is CaseStatus.COMPLETED, result.diagnosis_trace[-8:]
+async def test_direct_report_supports_non_configuration_conclusion(tmp_path, monkeypatch):
+    gda, hva = [], []
+    refs = {}
+
+    def handle(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
+        if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
+            hva.append(payload)
+            if len(hva) == 1:
+                return tools_reply("inspect_evidence", {"request": inspect_stdout(
+                    refs["observation"], PREFIX,
+                )["request"]})
+            receipt = next(row["receipt_id"] for row in payload["evidence_working_set"]
+                           if PREFIX in row["text"])
+            return tools_reply("report", {"status": "SUPPORTED", "basis_refs": ["receipt:" + receipt],
+                                          "rationale": "The local route is present with a selected next hop."})
+        gda.append(payload)
+        pack = payload["context_pack"]
+        if len(gda) == 1:
+            return tools_reply("read_network", READ_ROUTE)
+        if len(gda) == 2:
+            [item] = pack["evidence_summary"]
+            refs.update(evidence=item["evidence_id"], observation=item["observation_id"])
+            return tools_reply("inspect_evidence", {"request": inspect_stdout(
+                refs["observation"], PREFIX,
+            )["request"]})
+        if len(gda) == 3:
+            return tools_reply("propose_hypotheses", {"hypotheses": [{
+                "mechanism": "The route is installed and selected for the destination.",
+                "rationale": "Check the next hop and selected route.", "fault_targets": ["CE"],
+            }]})
+        if len(gda) == 4:
+            [hypothesis] = pack["epistemic_state"]["hypotheses"]
+            refs["hypothesis"] = hypothesis["ref"]
+            return tools_reply("verify_open", {
+                "goal": {"mode": "full_mechanism", "hypothesis": refs["hypothesis"]},
+                "targets": [{"device": "CE", **ROUTE_SCOPE, "prefix": PREFIX}, {"device": "CE"}],
+            })
+        if len(gda) == 5:
+            refs["report"] = payload["feedback"]["report_ref"]
+            return tools_reply("revise_hypothesis", {"ref": refs["hypothesis"], "status": "SUPPORTED",
+                                                    "report_refs": [refs["report"]]})
+        return tools_reply("conclude", {
+            "selected_hypotheses": [refs["hypothesis"]], "report_refs": [refs["report"]],
+            "anchors": [{
+                "hypothesis_ref": refs["hypothesis"], "kind": "NON_CONFIGURATION", "device": "CE",
+                "localization": "The selected CE route", "evidence_ref": refs["evidence"],
+                "contribution": "CE has a selected route to the destination.",
+            }],
+            "causal_adequacy": {"rationale": "The observed route matches the destination.",
+                                "evidence_refs": [refs["evidence"]]},
+            "explained_symptoms": ["symptom-1"],
+        })
+
+    errors = []
+
+    def provider(request):
+        try:
+            return handle(request)
+        except Exception as error:
+            errors.append(error)
+            raise
+
+    result, store = await run_case(tmp_path, monkeypatch, provider)
+    if errors:
+        raise errors[0]
+    assert result.status is CaseStatus.COMPLETED, result.diagnosis_trace[-6:]
     assert result.diagnosis_result.proposal.anchors[0].kind == "NON_CONFIGURATION"
     [hypothesis] = result.context_pack.epistemic_state.hypotheses
     assert hypothesis.evidence_assessment == "SUPPORTED"
-    assert result.diagnosis_result.proposal.report_refs == (model.report_ref,)
+    assert result.diagnosis_result.proposal.report_refs == (refs["report"],)
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 1
         assert tx.get(result.case_id).diagnosis_result == result.diagnosis_result
 
 
-async def test_native_independent_updates_commit_and_reject_atomically(tmp_path):
-    import json
+async def test_open_verifier_cannot_read_denied_operation(tmp_path, monkeypatch):
+    general = []
+    verifier = []
 
-    def call(name, args):
-        return {"role": "assistant", "tool_calls": [{"id": "call-1", "type": "function",
-            "function": {"name": name, "arguments": json.dumps(args)}}]}
+    def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
+        if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
+            verifier.append(payload)
+            return tools_reply("report", {"status": None, "rationale": "The material is unavailable."})
+        general.append(payload)
+        if len(general) == 1:
+            return tools_reply("verify_open", {
+                "goal": {"mode": "premise", "question": "What is CE's configuration?"},
+                "cli_reads": [{"device": "CE", "command": "show running-config bgpd"}],
+                "targets": [{"device": "CE"}],
+            })
+        return tools_reply("abstain", {"reason": "The configuration read is unauthorized."})
 
-    class Model:
-        supports_native_tools = True
-        general = 0
-        packs = []
-
-        async def propose(self, role, instructions, payload, schema):
-            return schema.model_validate({"goal": {"symptoms": [{
-                "symptom_id": "s1", "description": "CE route is impaired", "object_hints": ["CE"],
-            }]}, "seed_hints": ["CE"]})
-
-        async def propose_tools(self, role, instructions, messages, tools):
-            self.general += 1
-            payload = json.loads(messages[-1]["content"])
-            self.packs.append(payload)
-            if self.general == 1:
-                return call("submit_reasoning_update", {"hypotheses": [
-                    {"ref": "local:bad", "mechanism": "Bad candidate"}]})
-            if self.general == 2:
-                assert payload["admission_feedback"]["code"] == "HYPOTHESIS_DESCRIPTION_REQUIRED"
-                return call("submit_reasoning_update", {"hypotheses": [
-                    {"ref": "local:H", "mechanism": "Policy blocks route", "rationale": "Route is missing"}]})
-            if self.general == 3:
-                assert [h["ref"] for h in payload["context_pack"]["epistemic_state"]["hypotheses"]] == ["H"]
-                return call("submit_reasoning_update", {"questions": [
-                    {"ref": "local:Q", "question": "Does policy block the route?", "hypothesis_refs": ["H"]}]})
-            return call("abstain", {"reason": "The policy is not yet verified."})
-
-    model = Model()
-    app, store = _app(tmp_path, model)
-    result = await app.start(StartDiagnosisCommand(
-        case_id="case:native-updates", scenario_id="scenario:native-updates",
-        question="Why is the route missing?", requested_read_devices=("CE",),
-    ))
-    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
-    assert [h.ref for h in result.context_pack.epistemic_state.hypotheses] == ["H"]
-    assert [q.ref for q in result.context_pack.epistemic_state.critical_unknowns] == ["Q"]
-    with store.transaction(write=False) as tx:
-        assert tx.get(result.case_id).status is CaseStatus.ABSTAINED
-    admitted = [row["payload"] for row in result.diagnosis_trace if row["kind"] == "diagnosis_turn"]
-    assert sum(row["next_action"] == "SUBMIT_REASONING_UPDATE" for row in admitted) == 2
-
-
-async def test_open_verifier_cannot_read_denied_operation(tmp_path):
-    class Model(ScriptedVerificationFixture):
-        general = 0
-        verifier = 0
-
-        async def propose(self, role, instructions, payload, schema):
-            if role == "diagnosis.scoping":
-                return schema.model_validate({"goal": {"symptoms": [{
-                    "symptom_id": "s1", "description": "CE route is impaired", "object_hints": ["CE"],
-                }]}, "seed_hints": ["CE"]})
-            if role == "diagnosis.general":
-                self.general += 1
-                if self.general == 1:
-                    return schema.model_validate(
-                        {
-                            "hypotheses": [
-                                {
-                                    "ref": "H",
-                                    "mechanism": "CE policy impairs the route",
-                                    "rationale": "Check the configuration",
-                                }
-                            ],
-                            "action": {
-                                "kind": "VERIFY_OPEN",
-                                "goal": {
-                                    "mode": "premise",
-                                    "question": "What is CE's configuration?",
-                                    "related_hypotheses": ["H"],
-                                },
-                                "targets": [{"device": "CE"}],
-                            },
-                        }
-                    )
-                return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "Read is unauthorized."}})
-            self.verifier += 1
-            if self.verifier == 1:
-                return schema.model_validate({"action": {"kind": "READ_CLI", "request": {
-                    "device": "CE", "command": "show running-config bgpd", "purpose": "Check policy",
-                }}})
-            return schema.model_validate({"action": {"kind": "STOP", "reason": "Read is unauthorized."}})
-
-    model = Model()
-    app, store = _app(tmp_path, model, host_policy=HostPolicy(
-        readable_devices={"CE"}, allowed_operations={"READ_BGP_ROUTE"}, denied_operations={"READ_CLI"},
-    ))
-    result = await app.start(StartDiagnosisCommand(
-        case_id="case:open-denied", scenario_id="scenario:open-denied",
-        question="What is CE's configuration?", requested_read_devices=("CE",),
-    ))
-    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
-    assert model.verifier == 0, result.diagnosis_trace
-    actions = [row["payload"] for row in result.diagnosis_trace if row["kind"] == "verification_action_result"]
-    assert not any(row["action_kind"] == "READ_CLI" for row in actions)
-    [report] = [
-        row["payload"] for row in result.diagnosis_trace if row["kind"] == "verification_report"
-    ]
-    assert report["stop_reason"] == "NO_AUTHORIZED_VERIFICATION_PATH"
+    result, store = await run_case(tmp_path, monkeypatch, provider, operations={"READ_BGP_ROUTE"})
+    assert result.status is CaseStatus.ABSTAINED and not verifier
+    assert not events(result, "verification_read")
+    [report] = events(result, "verification_report")
+    assert report["execution_outcome"] == "BLOCKED"
+    assert report["stop_reason"] == "UNSUPPORTED"
+    assert report.get("report_ref") is None
     assert report["assignment_ref"].startswith("unissued:")
     with store.transaction(write=False) as tx:
         assert not tx.observations(result.case_id)
@@ -142,10 +126,6 @@ async def test_open_verifier_cannot_read_denied_operation(tmp_path):
 
 
 async def exercise_formal_assignment(tmp_path, monkeypatch, *, check):
-    import json
-
-    from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
-
     seen = []
 
     def provider(request):

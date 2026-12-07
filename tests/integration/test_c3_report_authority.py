@@ -7,6 +7,9 @@ from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import CONFIG, LOCALIZATION, SCOPING, completion, events, run_case, tools_reply
 
 from anthill.case.application import VerificationCaseApplication
+from anthill.case.diagnosis_graph_export import export_graphs
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -14,15 +17,18 @@ from anthill.network.environment import LabEnvironment
 
 
 @pytest.mark.parametrize("scenario", [
-    "supported", "refuted", "premise", "revised", "stale", "forged", "commit_failed",
-    "claim_basis", "wrong_target", "forged_citation", "id_only", "scope_revised", "relation_only",
+    "supported", "refuted", "undetermined", "premise", "revised", "stale", "forged", "commit_failed",
+    "claim_basis", "wrong_target", "forged_citation", "id_only", "scope_revised", "relation_only", "scoping_history", "unexplained",
 ])
 async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenario):
     refs = {}
     general = []
     verifier = []
     errors = []
-    independent_status = {"refuted": "REFUTED", "relation_only": None}.get(scenario, "SUPPORTED")
+    independent_status = {
+        "refuted": "REFUTED", "undetermined": "UNDETERMINED", "relation_only": None,
+    }.get(scenario, "SUPPORTED")
+    use_claim = scenario in {"claim_basis", "commit_failed", "scoping_history"}
     action = "permit" if scenario == "refuted" else "deny"
     needle = f"route-map FROM-ISP {action} 5"
     config = CONFIG.replace("route-map FROM-ISP deny 5", needle)
@@ -31,6 +37,9 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         if scenario == "refuted"
         else "The inbound policy matches the destination prefix on the relevant peer and rejects it."
     )
+
+    if scenario == "undetermined":
+        rationale = "The local entry is visible, but its role in the reported path is unresolved."
 
     if scenario == "id_only":
         from anthill.diagnosis.general_diagnosis import supervisor
@@ -62,6 +71,19 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
         tools = {row["function"]["name"]: row["function"] for row in wire["tools"]}
+        if messages[0]["content"].startswith("# Scoping Agent"):
+            pack = payload["context_pack"]
+            if not pack.get("observation_summary"):
+                return tools_reply("read_cli", {
+                    "device": "CE", "command": "show ip ospf neighbor json",
+                    "purpose": "Observe the initial environment.",
+                })
+            return tools_reply("return_result", {
+                "summary": "A local neighbor has been observed.",
+                "unresolved": ["The actual communication path is not fully known."],
+                "limitations": ["The peer has not been investigated."],
+            })
+        assert not {"submit_reasoning_update", "submit_verification_update"} & tools.keys()
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier.append(payload)
             assert "submit_verification_update" not in tools
@@ -79,11 +101,14 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                         "source_ref": refs["hva_receipt"], "target_ref": refs["hypothesis"],
                         "relation": "SUPPORTS", "reason": "The entry has the predicted policy action.",
                     }]})
-                if scenario in {"claim_basis", "commit_failed"}:
+                if use_claim:
                     return tools_reply("submit_claims", {"claims": [{
                         "ref": "local:policy", "statement": "The matching policy entry rejects the prefix.",
                         "status": "SUPPORTED", "rationale": rationale,
                         "basis_refs": [refs["hva_receipt"]],
+                    }], "relations": [{
+                        "source_ref": refs["hva_receipt"], "target_ref": "local:policy",
+                        "relation": "SUPPORTS", "reason": "The matching policy entry is a deny.",
                     }]})
                 if scenario == "forged":
                     return tools_reply("report", {
@@ -94,7 +119,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             if scenario == "forged":
                 assert len(verifier) == 3
                 assert "TOOL_ARGUMENT_VALIDATION" in json.dumps(wire)
-            if scenario in {"claim_basis", "commit_failed"}:
+            if use_claim:
                 assert len(verifier) == 3
                 [claim] = [row for row in payload["context"]["cognition_graph"]["nodes"]
                            if row["kind"] == "claim"]
@@ -131,7 +156,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 "rationale": "An ingress policy could account for the missing route.",
                 "fault_targets": ["CE"],
             }]
-            if scenario == "wrong_target":
+            if scenario in {"wrong_target", "scoping_history"}:
                 hypotheses.append({
                     "mechanism": "A different mechanism explains the missing route.",
                     "rationale": "Keep a second candidate mechanism.",
@@ -140,9 +165,16 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             return tools_reply("propose_hypotheses", {"hypotheses": hypotheses})
         if turn == 4:
             node, *others = pack["epistemic_state"]["hypotheses"]
-            if scenario == "wrong_target":
+            if scenario in {"wrong_target", "scoping_history"}:
                 [other] = others
-                refs["wrong_target"] = other["ref"]
+                assert other.get("evidence_assessment") is None
+                if scenario == "wrong_target":
+                    refs["wrong_target"] = other["ref"]
+                else:
+                    refs["competitor"] = other["ref"]
+                    assert pack["scoping_result"]["unresolved"] == [
+                        "The actual communication path is not fully known.",
+                    ]
             refs["hypothesis"] = node["ref"]
             assert "read_network" not in tools
             goal = (
@@ -202,13 +234,19 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                     "contribution": "Rejects the route before candidate selection.",
                 }],
                 "causal_adequacy": {"rationale": rationale, "evidence_refs": [refs["anchor"]]},
-                "explained_symptoms": ["s1"],
+                "explained_symptoms": ["symptom-1"],
             })
         assert turn == (8 if scenario == "scope_revised" else 7)
         assert payload["admission_feedback"]["code"] in {
             "RCA_INDEPENDENT_HVA_REPORT_REQUIRED", "RCA_CONTESTED_MECHANISM",
-            "REASONING_CONTEXT_CHANGED", "EVIDENCE_STALE",
+            "REASONING_CONTEXT_CHANGED", "EVIDENCE_STALE", "RCA_UNEXPLAINED_SYMPTOMS",
         }
+        if scenario == "unexplained":
+            assert payload["admission_feedback"]["code"] == "RCA_UNEXPLAINED_SYMPTOMS"
+            return tools_reply("abstain", {
+                "reason": "The remaining symptom requires a separate explanation.",
+                "unresolved": ["No observation establishes the cause of the second symptom."],
+            })
         return tools_reply("abstain", {"reason": "Independent support for the selected mechanism is absent."})
 
     def provider(request):
@@ -218,7 +256,10 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             errors.append(exc)
             raise
 
-    result, store = await run_case(tmp_path, monkeypatch, provider, config=config)
+    options = {"scoping_limits": ScopingLimits(max_calls=3, case_reserve=())} if scenario == "scoping_history" else {}
+    if scenario == "unexplained":
+        options["question"] = "The destination route on CE is missing. The BGP session on CE is down."
+    result, store = await run_case(tmp_path, monkeypatch, provider, config=config, **options)
     (tmp_path / "c3-events.json").write_text(json.dumps(result.diagnosis_trace, indent=2))
     if errors:
         raise errors[0]
@@ -279,13 +320,41 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             assert tx.scope(result.case_id).revision > report["scope_revision"]
             assert not tx.invalidations(result.case_id, refs["anchor"])
             assert any(row["kind"] == "scope_revised" for row in journal)
-    if scenario in {"supported", "forged", "claim_basis"}:
+    if scenario in {"supported", "forged", "claim_basis", "scoping_history"}:
         assert result.status == CaseStatus.COMPLETED, result.rendered_answer
         assert result.diagnosis_result.proposal.report_refs == (refs["report"],)
         assert result.diagnosis_result.anchor_bindings[refs["hypothesis"]].span is not None
     else:
         assert result.status == CaseStatus.ABSTAINED, result.rendered_answer
         assert result.diagnosis_result is None
+    assert export_graphs(store.path, result.case_id, tmp_path / "graphs") == {}
+    graph_path = tmp_path / "graphs" / "cognition_graph.json"
+    export = json.loads(graph_path.read_text())
+    assert export["cognition_graph"] == result.context_pack.cognition_graph
+    assert (tmp_path / "graphs" / "cognition_graph.svg").is_file()
+    assert {node["kind"] for node in export["cognition_graph"]["nodes"]} <= {
+        "claim", "hypothesis", "evidence",
+    }
+    if result.diagnosis_result:
+        anchor = export["diagnosis_result"]["anchor_bindings"][refs["hypothesis"]]
+        assert anchor["observation_id"] == refs["observation"]
+        assert anchor["span"]["stream"] == "stdout"
+    if scenario == "scoping_history":
+        [handoff] = events(result, "scoping_result")
+        assert handoff["outcome"] == "PARTIAL"
+        assert any(row.ref == refs["competitor"] and row.evidence_assessment is None
+                   for row in result.context_pack.epistemic_state.hypotheses)
+        assert export["partial_diagnosis"] is None
+        [hva_commit] = [row for row in events(result, "cognition_committed")
+                        if row["producer"]["role"] == "diagnosis.verifier"]
+        [relation] = hva_commit["relations"]
+        assert relation["relation"] == "SUPPORTS"
+        assert relation["target"]["ref"] == refs["claim"]
+        assert relation["source"]["ref"] == refs["hva_receipt"]
+    if scenario == "unexplained":
+        assert export["partial_diagnosis"]["unresolved"] == [
+            "No observation establishes the cause of the second symptom.",
+        ]
     restarted = VerificationCaseApplication(
         environment=LabEnvironment(lab_name="offline", docker_endpoint="unused",
                                    docker_cli="/unavailable-device-transport"),
@@ -301,6 +370,31 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
     assert projection["report_ref"] == refs["report"]
     assert projection["delivered"] is (scenario != "id_only")
     assert projection["applicable"] is (scenario not in {"revised", "stale", "scope_revised"})
+    assert projection["eligible_for_rca"] is (scenario in {
+        "supported", "forged", "claim_basis", "scoping_history", "unexplained",
+        "wrong_target", "forged_citation",
+    })
+    if scenario == "supported":
+        revoked = VerificationCaseApplication(
+            environment=LabEnvironment(lab_name="offline", docker_endpoint="unused",
+                                       docker_cli="/unavailable-device-transport"),
+            domain_store=SQLiteDomainStore(store.path, read_only=True),
+            host_policy=HostPolicy(
+                readable_devices={"CE"}, allowed_operations={"READ_BGP_ROUTE"},
+                denied_operations={"READ_DEVICE_CONFIG"},
+            ),
+            allow_model_raw_output=True,
+        )
+        historical = await revoked.recover_diagnosis(
+            result.case_id, current_epochs=ContextEpochs(
+                config_epoch=observation.payload["config_epoch"],
+                state_epoch=observation.payload["state_epoch"],
+            ),
+        )
+        [withdrawn] = historical["current_epistemic"]["verification_reports"]
+        assert withdrawn["report_ref"] == refs["report"] and withdrawn["delivered"]
+        assert not withdrawn["applicable"] and not withdrawn["eligible_for_rca"]
+
 
 
 async def test_distinct_hva_material_changes_decision_after_same_prefeedback_state(tmp_path, monkeypatch):
@@ -350,10 +444,15 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                     "mechanism": "The matching import policy rejects the route before selection.",
                     "rationale": "Evaluate the import decision as a candidate explanation.",
                     "fault_targets": ["CE"],
+                }, {
+                    "mechanism": "A downstream session problem prevents route propagation.",
+                    "rationale": "Keep a competing mechanism open until evidence distinguishes them.",
+                    "fault_targets": ["CE"],
                 }]})
             if len(gda) == 2:
-                [hypothesis] = payload["context_pack"]["epistemic_state"]["hypotheses"]
-                refs["hypothesis"] = hypothesis["ref"]
+                hypothesis, competitor = payload["context_pack"]["epistemic_state"]["hypotheses"]
+                assert competitor.get("evidence_assessment") is None
+                refs.update(hypothesis=hypothesis["ref"], competitor=competitor["ref"])
                 return tools_reply("verify_open", {
                     "goal": {"mode": "full_mechanism", "hypothesis": refs["hypothesis"]},
                     "targets": [{"device": "CE"}],
@@ -371,7 +470,7 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
             if len(gda) == 4:
                 [hypothesis_node] = [
                     node for node in payload["context_pack"]["cognition_graph"]["nodes"]
-                    if node["kind"] == "hypothesis"
+                    if node["ref"] == refs["hypothesis"]
                 ]
                 assert hypothesis_node["status"] == status and hypothesis_node["version"] == 1
                 return tools_reply("inspect_evidence", {
@@ -387,7 +486,7 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                         "contribution": "The ingress action applies to the destination route.",
                     }],
                     "causal_adequacy": {"rationale": rationale, "evidence_refs": [refs["raw"]]},
-                    "explained_symptoms": ["s1"],
+                    "explained_symptoms": ["symptom-1"],
                 })
             assert len(gda) == 6 and not support
             assert payload["admission_feedback"]["code"] == "RCA_CONTESTED_MECHANISM"
@@ -416,11 +515,15 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
         assert report["basis_refs"] == [refs["hva_basis"]]
         assert len(events(result, "verification_read")) == 1
         pack = gda[1]["context_pack"]
-        [candidate] = pack["epistemic_state"]["hypotheses"]
+        candidates = pack["epistemic_state"]["hypotheses"]
+        assert len(candidates) == 2 and all(row.get("evidence_assessment") is None for row in candidates)
         assert not pack.get("observation_summary")
         assert not pack.get("evidence_summary")
         return (
-            result.status, {key: candidate[key] for key in ("mechanism", "rationale", "fault_targets")},
+            result.status, [
+                {key: row[key] for key in ("mechanism", "rationale", "fault_targets")}
+                for row in candidates
+            ],
             refs["hva_text"], gda[2]["feedback"],
         )
 
@@ -434,6 +537,8 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
 async def test_accepted_formal_goal_with_no_budget_is_blocked_without_handoff(tmp_path, monkeypatch):
     general = []
     errors = []
+    refs = {}
+    quote = "route-map FROM-ISP deny 5"
 
     def handle(request):
         wire = json.loads(request.content)
@@ -445,13 +550,26 @@ async def test_accepted_formal_goal_with_no_budget_is_blocked_without_handoff(tm
         general.append(payload)
         tools = {row["function"]["name"] for row in wire["tools"]}
         if len(general) == 1:
+            return tools_reply("read_network", {
+                "device": "CE", "operation": "READ_DEVICE_CONFIG",
+                "args": {"section": "bgp"}, "purpose": "Read the local policy configuration.",
+            })
+        if len(general) == 2:
+            [source] = payload["context_pack"]["evidence_summary"]
+            refs.update(evidence=source["evidence_id"], observation=source["observation_id"])
+            return tools_reply("inspect_evidence", {
+                "request": inspect_stdout(refs["observation"], quote)["request"],
+            })
+        if len(general) == 3:
+            assert any(quote in row["text"] for row in payload["evidence_working_set"])
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "mechanism": "The selected route is absent.", "rationale": "Check the local routing state.",
                 "fault_targets": ["CE"],
             }]})
-        if len(general) == 2:
+        if len(general) == 4:
             assert "verify_formal" in tools
             [hypothesis] = payload["context_pack"]["epistemic_state"]["hypotheses"]
+            refs["hypothesis"] = hypothesis["ref"]
             return tools_reply("verify_formal", {
                 "goal": {"mode": "premise", "question": "Check the selected route.",
                          "related_hypotheses": [hypothesis["ref"]]},
@@ -459,9 +577,23 @@ async def test_accepted_formal_goal_with_no_budget_is_blocked_without_handoff(tm
                              "vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"}],
                 "requested_operation": "READ_BGP_ROUTE",
             })
-        assert len(general) == 3
-        assert payload["feedback"]["execution_outcome"] == "BLOCKED"
-        assert "read_network" not in tools
+        if len(general) == 5:
+            assert payload["feedback"]["execution_outcome"] == "BLOCKED"
+            assert "read_network" not in tools
+            return tools_reply("conclude", {
+                "selected_hypotheses": [refs["hypothesis"]],
+                "anchors": [{
+                    "hypothesis_ref": refs["hypothesis"], "kind": "CONFIGURATION", "device": "CE",
+                    "localization": LOCALIZATION, "evidence_ref": refs["evidence"],
+                    "span_ref": {"source": refs["observation"], "quote": quote},
+                    "contribution": "The policy filters the selected prefix.",
+                }],
+                "causal_adequacy": {"rationale": "The current CE configuration contains the policy.",
+                                    "evidence_refs": [refs["evidence"]]},
+                "explained_symptoms": ["symptom-1"],
+            })
+        assert len(general) == 6
+        assert payload["admission_feedback"]["code"] == "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"
         return tools_reply("abstain", {"reason": "No formal verification budget remains."})
 
     def provider(request):
@@ -476,6 +608,7 @@ async def test_accepted_formal_goal_with_no_budget_is_blocked_without_handoff(tm
     )
     if errors:
         raise errors[0]
+    assert result.status == CaseStatus.ABSTAINED and result.diagnosis_result is None
     [requested] = events(result, "verification_requested")
     assert not events(result, "verification_started")
     [report] = events(result, "verification_report")
@@ -515,7 +648,7 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
                 "rationale": "The configured peer binding and matching policy jointly explain the symptom.",
                 "evidence_refs": [observations["raw"]],
             },
-            "explained_symptoms": ["s1"],
+            "explained_symptoms": ["symptom-1"],
         })
 
     general = 0
@@ -594,7 +727,8 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
     assert len({row["assignment_ref"] for row in persisted}) == 2
 
 
-async def test_current_full_refutation_requires_an_independent_review(tmp_path, monkeypatch):
+@pytest.mark.parametrize("local_only", [False, True])
+async def test_only_full_refutation_requires_an_independent_review(tmp_path, monkeypatch, local_only):
     from test_runtime_p01 import READ_ROUTE
 
     turns = 0
@@ -608,8 +742,12 @@ async def test_current_full_refutation_requires_an_independent_review(tmp_path, 
     )
 
     def verify():
+        goal = {"mode": "full_mechanism", "hypothesis": refs["hyp"]}
+        if local_only and "support" in refs:
+            goal = {"mode": "premise", "question": "Does this captured local policy entry deny the prefix?",
+                    "related_hypotheses": [refs["hyp"]]}
         return tools_reply("verify_open", {
-            "goal": {"mode": "full_mechanism", "hypothesis": refs["hyp"]},
+            "goal": goal,
             "targets": [{"device": "CE"}],
             "cli_reads": [{"device": "CE", "command": "show running-config bgpd"}],
         })
@@ -625,7 +763,7 @@ async def test_current_full_refutation_requires_an_independent_review(tmp_path, 
             "causal_adequacy": {
                 "rationale": "The route observation and independent policy evaluation support the adopted mechanism.",
                 "evidence_refs": [refs["anchor"]],
-            }, "explained_symptoms": ["s1"],
+            }, "explained_symptoms": ["symptom-1"],
         })
 
     def change_policy(old, new):
@@ -737,7 +875,73 @@ async def test_current_full_refutation_requires_an_independent_review(tmp_path, 
     with store.transaction(write=False) as tx:
         reports = [event["payload"] for event in tx.diagnosis_events(result.case_id)
                    if event["kind"] == "verification_report"]
-    assert [report["conclusion"] for report in reports] == ["SUPPORTED", "REFUTED", "SUPPORTED"]
-    assert len({report["basis_refs"][0] for report in reports}) == 3
-    assert reports[-1]["reviewed_report_refs"] == [reports[1]["report_ref"]]
-    assert result.diagnosis_result.proposal.report_refs == (reports[-1]["report_ref"],)
+    if local_only:
+        assert [report["conclusion"] for report in reports] == ["SUPPORTED", "REFUTED"]
+        assert reports[-1]["coverage"] == "PREMISE_ONLY"
+        assert result.diagnosis_result.proposal.report_refs == (reports[0]["report_ref"],)
+    else:
+        assert [report["conclusion"] for report in reports] == ["SUPPORTED", "REFUTED", "SUPPORTED"]
+        assert len({report["basis_refs"][0] for report in reports}) == 3
+        assert reports[-1]["reviewed_report_refs"] == [reports[1]["report_ref"]]
+        assert result.diagnosis_result.proposal.report_refs == (reports[-1]["report_ref"],)
+
+
+async def test_retired_tools_are_unavailable_even_when_named_in_a_native_reply(tmp_path, monkeypatch):
+    menus = {}
+    general = 0
+    verifier = 0
+
+    def provider(request):
+        nonlocal general, verifier
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
+        menu = {item["function"]["name"] for item in wire["tools"]}
+        retired = {"submit_reasoning_update", "submit_verification_update", "resolve_unknown",
+                   "record_assessment", "apply_config"}
+        assert not retired & menu
+        if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
+            verifier += 1
+            menus["hva"] = menu
+            assert "submit_claims" in menu and "report" in menu
+            if verifier == 1:
+                return tools_reply("submit_verification_update", {})
+            assert "TOOL_NOT_EXPOSED" in json.dumps(wire)
+            return tools_reply("report", {"status": None, "rationale": "No evidence was gathered."})
+        general += 1
+        menus["gda"] = menu
+        if general == 1:
+            assert {"propose_hypotheses", "submit_claims"} <= menu
+            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                "mechanism": "Retired tool must not write this candidate.",
+                "rationale": "This argument belongs to an exited interface.",
+                "fault_targets": ["CE"],
+            }]})
+        if general == 2:
+            assert "TOOL_NOT_EXPOSED" in json.dumps(wire)
+            assert not payload["context_pack"].get("epistemic_state", {}).get("hypotheses")
+            return tools_reply("verify_open", {
+                "goal": {"mode": "premise", "question": "Is the destination route installed?"},
+                "targets": [{"device": "CE"}],
+            })
+        assert payload["feedback"]["status"] is None
+        return tools_reply("abstain", {"reason": "Independence was not established."})
+
+    result, store = await run_case(tmp_path, monkeypatch, provider)
+    assert result.status == CaseStatus.ABSTAINED and verifier == 2, json.dumps(result.diagnosis_trace[-12:])
+    assert set(menus) == {"gda", "hva"}
+    with store.transaction(write=False) as tx:
+        assert not any(row["kind"] == "cognition_committed" for row in tx.diagnosis_events(result.case_id))
+        assert not tx.observations(result.case_id)
+
+
+def test_legacy_repair_cli_is_rejected_before_opening_a_database(tmp_path):
+    from anthill.entrypoints.cli import build_parser
+
+    path = tmp_path / "unused.sqlite3"
+    with pytest.raises(SystemExit) as error:
+        build_parser().parse_args(["repair", "--state-db", str(path)])
+    assert error.value.code == 2
+    assert not path.exists()

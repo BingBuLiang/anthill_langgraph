@@ -8,7 +8,6 @@ from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.goals import AssessmentRecord
 from anthill.contracts.observations import ObservationRecord
 
 _GUIDANCE = {
@@ -20,8 +19,8 @@ _GUIDANCE = {
     "NOT_DELIVERED": "Use INSPECT_EVIDENCE to retrieve the fact or archive window before citing it.",
     "STALE": "Obtain current evidence or reassess using current dependencies.",
     "NO_DIRECTIONAL_BASIS": (
-        "Use this reference as neutral context in basis_refs. For supports or conflicts, "
-        "retrieve the actual Evidence with INSPECT_EVIDENCE or cite an applicable directional assessment."
+        "Use this Topology reference as a neutral GROUNDS source. For SUPPORTS or REFUTES, "
+        "retrieve actual Evidence with INSPECT_EVIDENCE or cite an applicable Claim."
     ),
     "NOT_CURRENT_OR_DELIVERED": "Retrieve the current topology node or edge before citing it.",
     "RANGE_MISMATCH": "Retrieve the current archive range and use its delivered span or receipt ID.",
@@ -100,16 +99,3 @@ def resolve_evidence(
         "EVIDENCE", field, ref, exists=True, applicable=active and matches, delivered=delivered,
     )
     return record, source
-
-
-def resolve_assessment(
-    case_id: str, field: str, ref: str, record: AssessmentRecord | None, *,
-    permitted: bool = True, applicable: bool = True, delivered: bool = True,
-) -> AssessmentRecord:
-    require_reference(
-        "ASSESSMENT", field, ref,
-        exists=record is not None and record.case_id == case_id and record.assessment_id == ref,
-        permitted=permitted, applicable=applicable, delivered=delivered,
-    )
-    assert record is not None
-    return record

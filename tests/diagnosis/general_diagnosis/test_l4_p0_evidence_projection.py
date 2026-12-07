@@ -39,14 +39,12 @@ entry at sequence 5"*，正是这条投影缺陷的直接后果。本文件把�
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
-from anthill.case.orchestration.diagnosis import _approved_turn_detail_evidence_ids
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
 from anthill.contracts.context import CaseContext
@@ -64,7 +62,6 @@ from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.scopes import InvestigationScope
-from anthill.diagnosis.general_diagnosis.supervisor import Hypothesis
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import (
     CONFIG_PARSER_VERSION,
@@ -566,56 +563,3 @@ def _finding(finding_id: str, evidence_refs: list[str]) -> VerificationFinding:
 
 def _pairs(*findings: VerificationFinding) -> tuple[tuple[AtomicClaim, VerificationFinding], ...]:
     return tuple((_claim(), finding) for finding in findings)
-
-
-def test_approved_turn_detail_evidence_maps_finding_refs_to_evidence_ids() -> None:
-    approved = SimpleNamespace(
-        hypotheses=(
-            Hypothesis(
-                ref="H1",
-                mechanism="import policy drops the route",
-                rationale="seq 5 matches the target prefix",
-                supports=({"meaning": "Policy analysis", "basis_ids": ("f:route-map", "f:missing")},),
-            ),
-            Hypothesis(
-                ref="H2",
-                mechanism="peer binding applies the policy",
-                rationale="binding in references FROM policy",
-                supports=({"meaning": "Policy analysis", "basis_ids": ("f:binding",)},),
-            ),
-        )
-    )
-    pairs = _pairs(
-        _finding("f:route-map", ["ev:seq5", "ev:prefix-list"]),
-        _finding("f:binding", ["ev:binding"]),
-    )
-    # f:missing 未入库 → 被忽略；只投影已入库 finding 的证据，且排序稳定。
-    assert _approved_turn_detail_evidence_ids(approved, pairs) == (
-        "ev:binding",
-        "ev:prefix-list",
-        "ev:seq5",
-    )
-
-
-def test_approved_turn_detail_evidence_empty_without_approved_turn() -> None:
-    assert _approved_turn_detail_evidence_ids(None, _pairs()) == ()
-
-
-def test_approved_turn_detail_evidence_ignores_undeclared_findings() -> None:
-    approved = SimpleNamespace(
-        hypotheses=(
-            Hypothesis(
-                ref="H1",
-                mechanism="m",
-                rationale="r",
-                supports=({"meaning": "Policy analysis", "basis_ids": ("f:never-recorded",)},),
-            ),
-        )
-    )
-    # hypothesis 引用任何已入库 finding 都没有的 id → 空投影，不伪造。
-    assert (
-        _approved_turn_detail_evidence_ids(
-            approved, _pairs(_finding("f:real", ["ev:real"]))
-        )
-        == ()
-    )

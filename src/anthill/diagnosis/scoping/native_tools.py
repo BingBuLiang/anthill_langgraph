@@ -17,7 +17,6 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import ObjectType
 from anthill.contracts.goals import ProposalText
 from anthill.contracts.scopes import ContextNeedKind, NeedAnswerTarget
-from anthill.contracts.evidence_access import InspectMaterialAction
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scoping import (
     ScopingTopologyUpdate,
@@ -240,8 +239,6 @@ def scoping_native_action(
         action = ScopingInspectEvidence.model_validate({**arguments, "kind": "INSPECT_EVIDENCE"})
         if action.request.operation == "query_topology":
             raise ValueError("Call query_topology directly")
-        if isinstance(action.request.root, InspectMaterialAction) and action.request.root.ref.startswith("assess:"):
-            raise ValueError("Inspect authorized network evidence")
         return action
     kind, model, _ = _TOOLS[name]
     if name == "record_lead":

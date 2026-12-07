@@ -73,7 +73,6 @@ from anthill.case.interpretation import (
     extract_seeds,
 )
 from anthill.case.inventory import attested_inventory
-from anthill.case.orchestration.assessment_projection import AssessmentContext
 from anthill.case.orchestration.diagnosis import VERIFICATION_OPERATIONS, run_diagnosis
 from anthill.case.orchestration.dynamic_scoping import (
     DELEGATED_SCOPING_LIMITS, ScopingLimits,
@@ -846,12 +845,18 @@ class VerificationCaseApplication:
             with self._domain_store.transaction() as tx:
                 tx.replace(running, case.revision)
             case = running
+        trace = DiagnosisTrace(case.case_id, self._domain_store)
+        trace.append("verification_assignment", assembly.assignment.model_dump(mode="json"))
         agent = HypothesisVerificationAgent(
             planner=FakeVerificationPlanner(self._plans),
             host=assembly.host,
             gateway=assembly.gateway,
             interpreter=ObservationInterpreter(assembly.capabilities),
             max_rounds=self._max_rounds,
+            started=lambda: trace.append("verification_started", {
+                "case_id": case.case_id, "goal_id": assembly.assignment.goal.goal_id,
+                "assignment_ref": assembly.assignment.assignment_ref,
+            }),
         )
 
         report = await assembly.host.delegate(assembly.assignment.assignment_ref, agent)
@@ -937,10 +942,9 @@ class VerificationCaseApplication:
                 tx.append_finding(case.case_id, finding)
             now = datetime.now(UTC)
             checkpoint = EpistemicCommit(
-                assignment=assembly.assignment, task=case.task, hypothesis_revisions={},
-                interpretation_revisions={}, epochs=epochs, freshness_seconds=freshness_seconds,
-                context=AssessmentContext(assembly.assignment.granted_scope.revision, False),
-                records=report.accepted_assessments, finding_claims={
+                assignment=assembly.assignment, task=case.task,
+                epochs=epochs, freshness_seconds=freshness_seconds,
+                obligations=report.obligations, finding_claims={
                     ref: claim for ref in findings
                     if (claim := assembly.host.claim_for_finding(ref)) is not None
                 },
@@ -955,9 +959,7 @@ class VerificationCaseApplication:
                 "kind": "verification_report",
                 "recorded_at": now.isoformat(),
                 "payload": report.model_dump(mode="json"),
-                "epistemic_commit": checkpoint.model_dump(
-                    mode="json", exclude={"records", "knowledge"},
-                ),
+                "epistemic_commit": checkpoint.model_dump(mode="json"),
             })
             tx.replace(
                 case.advance(CaseStatus.ABSTAINED),

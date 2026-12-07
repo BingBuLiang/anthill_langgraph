@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal, Protocol
 
 from pydantic import JsonValue
@@ -24,7 +24,6 @@ from anthill.contracts.context_pack import (
     EvidenceSourceGroup,
     EvidenceSummary,
     FindingSummary,
-    HypothesisLineage,
     KnowledgeSlice,
     ObservationSummary,
     PackCapabilityTransparency,
@@ -80,7 +79,6 @@ def build_context_pack(
     epochs: ContextEpochs | None = None,
     focus: ContextPackFocus | None = None,
     findings: Sequence[tuple[AtomicClaim, VerificationFinding]] = (),
-    hypotheses: Mapping[str, Sequence[str]] | None = None,
     read_feedback: ReadFeedback | None = None,
     observations: Sequence[ObservationRecord] = (),
     relation_projection: TopologySelection | None = None,
@@ -333,12 +331,6 @@ def build_context_pack(
             sorted({record.capability for record in active.values() if record.capability})
         ),
     )
-    # Group material cited by each hypothesis by its physical observation source.
-    hypothesis_lineage = (
-        aggregate_hypothesis_lineage(hypotheses, finding_summaries, tuple(active.values()))
-        if hypotheses
-        else ()
-    )
     visible_observations = tuple(
         row
         for row in reversed(observations)
@@ -414,7 +406,6 @@ def build_context_pack(
         network_intents=derive_network_intents(task) if scoped_operations is None else (),
         evidence_summary=visible_evidence,
         evidence_lineage=lineage,
-        hypothesis_lineage=hypothesis_lineage,
         omitted_evidence=len(evidence) - len(visible_evidence),
         finding_summary=tuple(visible_findings),
         omitted_findings=len(finding_summaries) - len(visible_findings),
@@ -729,31 +720,6 @@ def _shared_source_counts(records: Sequence[EvidenceRecord]) -> dict[str, int]:
     for record in records:
         counts[record.observation_id] = counts.get(record.observation_id, 0) + 1
     return counts
-
-
-def aggregate_hypothesis_lineage(
-    hypothesis_refs: Mapping[str, Sequence[str]],
-    finding_summary: Sequence[FindingSummary],
-    active_records: Sequence[EvidenceRecord],
-) -> tuple[HypothesisLineage, ...]:
-    """Group cited Evidence and Checker provenance by physical observation."""
-    evidence_by_id = {record.evidence_id: record for record in active_records}
-    finding_by_id = {item.finding.finding_id: item for item in finding_summary}
-
-    projections: list[HypothesisLineage] = []
-    for hypothesis_ref, basis_refs in hypothesis_refs.items():
-        evidence_ids = set(basis_refs) & evidence_by_id.keys()
-        for ref in basis_refs:
-            if (item := finding_by_id.get(ref)) is not None:
-                evidence_ids.update(item.finding.evidence_refs)
-        records = [evidence_by_id[ref] for ref in sorted(evidence_ids & evidence_by_id.keys())]
-        projections.append(
-            HypothesisLineage(
-                hypothesis_ref=hypothesis_ref,
-                lineage=_evidence_lineage(records),
-            )
-        )
-    return tuple(projections)
 
 
 def _evidence_lineage(records: Sequence[EvidenceRecord]) -> EvidenceLineage:

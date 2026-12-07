@@ -1,4 +1,4 @@
-"""Stage selection and repair-only preflight for the CTBench Q1 command."""
+"""Offline CTBench diagnosis and trajectory regression."""
 
 import json
 from asyncio import CancelledError
@@ -19,7 +19,6 @@ from test_runtime_p2a import verification_report
 
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import ContractViolation
@@ -63,7 +62,6 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
     for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHILL_DEEPSEEK_THINKING"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("ANTHILL_DIAGNOSE", "true")
-    monkeypatch.setenv("ANTHILL_REPAIR", "false")
     reads = []
     wire_requests = []
     turns = Counter()
@@ -143,7 +141,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
             })
         if step == 2:
             refs["span"] = {"source": refs["observation"], "quote": disposition}
-            return reply("submit_reasoning_update", {"hypotheses": [{
+            return reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:h",
                 "mechanism": "Configured shutdown prevents forwarding on CE eth1.",
                 "rationale": "The interface configuration can explain the absence of forwarding.",
@@ -215,7 +213,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
         if step == pivot + 2 and mode != "recover":
             return reply("conclude", {
                 "selected_hypotheses": [hypothesis], "report_refs": [refs["report"]],
-                "explained_symptoms": ["s1"],
+                "explained_symptoms": ["symptom-1"],
                 "anchors": [{
                     "hypothesis_ref": hypothesis, "kind": "CONFIGURATION", "device": "CE",
                     "fault_port": "eth1", "fault_reason": "Administrative shutdown",
@@ -294,13 +292,12 @@ def test_q37_default_directory_and_replay_use_the_same_question(tmp_path, monkey
         assert replay.question_number == 37
         assert "ip route" in replay.command_catalog["EMPLOYEE_WIFI_CLIENT02"]
         assert "show ip route" in replay.command_catalog["BJHQ_CSR1000V_GW_01"]
-        assert stages == {"diagnose": True, "repair": False}
+        assert not stages
         return 0
 
     monkeypatch.setattr(runner, "_run_in_directory", use_test_root)
     monkeypatch.setattr(runner, "run", capture)
     monkeypatch.setenv("ANTHILL_DIAGNOSE", "true")
-    monkeypatch.setenv("ANTHILL_REPAIR", "false")
     assert runner.main(["--question", "37"]) == 0
     assert runner.main(["--question", "37"]) == 0
     assert len(list((tmp_path / ".anthill/ctbench").glob("*-Q37"))) == 2
@@ -434,7 +431,7 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
     args = Namespace(input=source, server="http://127.0.0.1:8037", timeout=10,
                      probe=None, model=None, state_db=None)
     assert await runner.run(
-        args, case, tmp_path, {"OPENAI_API_KEY": "test"}, diagnose=True, repair=False,
+        args, case, tmp_path, {"OPENAI_API_KEY": "test"},
     ) == 0
     result = json.loads((tmp_path / f"{tmp_path.name}.json").read_text())
     assert result["status"] == "ABSTAINED"
@@ -448,79 +445,36 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
     }
 
 
-@pytest.mark.parametrize(("diagnose", "repair"), [(True, True), (True, False), (False, True)])
-def test_runner_selects_stages_from_dotenv(tmp_path, monkeypatch, diagnose, repair):
+@pytest.mark.parametrize("diagnose", [True, False])
+def test_runner_honors_diagnosis_dotenv(tmp_path, monkeypatch, diagnose):
     dotenv = tmp_path / ".env"
-    dotenv.write_text(
-        f"ANTHILL_DIAGNOSE={diagnose}\nANTHILL_REPAIR={repair}\n",
-    )
+    dotenv.write_text(f"ANTHILL_DIAGNOSE={diagnose}\n")
     monkeypatch.delenv("ANTHILL_DIAGNOSE", raising=False)
-    monkeypatch.delenv("ANTHILL_REPAIR", raising=False)
     received = []
 
-    def capture(args, _root, _config, *, case, **stages):
-        assert case.question_number == 1
-        received.append((args.state_db, stages))
+    def capture(args, _root, _config, *, case):
+        received.append(case.question_number)
         return 0
 
     monkeypatch.setattr(runner, "_run_in_directory", capture)
-    argv = ["--dotenv", str(dotenv)]
-    db = None
-    if not diagnose:
-        db = tmp_path / "archived.sqlite3"
-        db.touch()
-        argv.extend(["--state-db", str(db)])
-    assert runner.main(argv) == 0
-    assert received == [(db, {"diagnose": diagnose, "repair": repair})]
+    assert runner.main(["--dotenv", str(dotenv)]) == 0
+    assert received == ([1] if diagnose else [])
 
-
-def test_repair_only_requires_existing_db(monkeypatch, capsys):
-    monkeypatch.setenv("ANTHILL_DIAGNOSE", "false")
-    monkeypatch.setenv("ANTHILL_REPAIR", "true")
-    assert runner.main([]) == 2
-    assert "requires --state-db" in capsys.readouterr().err
-
-
-def test_repair_only_stops_before_model_setup_without_completed_rca(
-    tmp_path, monkeypatch, capsys,
-):
-    db = tmp_path / "archived.sqlite3"
-    case = CTBenchCase.load(ROOT / "CTBench_question/q1_full_question_information.json")
-    case_id = "case:ctbench-q1:incomplete"
-    with SQLiteDomainStore(db).transaction() as tx:
-        tx.create(CaseRecord(case_id=case_id, task=TaskContract(
-            question=case.question, goal=DiagnosisGoal.single_symptom("VRRP dual-master"),
-            readable_devices=frozenset({"CORE_SW_01"}),
-        )))
-    monkeypatch.setenv("ANTHILL_DIAGNOSE", "false")
-    monkeypatch.setenv("ANTHILL_REPAIR", "true")
-
-    def unexpected_model(*_args):
-        pytest.fail("Incomplete diagnosis should be rejected before model setup")
-
-    monkeypatch.setattr(runner, "build_repair_model", unexpected_model)
-    directory = tmp_path / "repair"
-    assert runner.main(["--state-db", str(db), "--run-dir", str(directory)]) == 2
-    assert "requires a completed diagnosis RCA" in capsys.readouterr().err
-    assert not (directory / "repair-run.json").exists()
 
 async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
     case = CTBenchCase.load(ROOT / "CTBench_question/q1_full_question_information.json")
 
     class MissingFieldsFirst(IndependentRouteModel):
-        async def propose(self, role, instructions, payload, schema):
-            if role == "diagnosis.general" and self.calls == 4:
+        def conclusion(self, payload, report_ref=None):
+            decision = super().conclusion(payload, report_ref)
+            if self.calls == 7:
                 feedback = payload["admission_feedback"]
                 assert feedback["code"] == "CTBENCH_ANSWER_FIELDS"
                 assert "fault_reason is required" in feedback["reason"]
-            turn = await super().propose(role, instructions, payload, schema)
-            if role == "diagnosis.general" and self.calls == 5:
-                data = turn.model_dump(mode="json", exclude_unset=True)
-                data["action"]["anchors"][0].update({
+                decision["anchors"][0].update({
                     "fault_reason": "INTERFACE IP ERROR", "fault_port": "Vlanif120",
                 })
-                return schema.model_validate(data)
-            return turn
+            return decision
 
     def validate(result):
         runner._ctbench_answer(result, case.question)
@@ -533,7 +487,7 @@ async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
         requested_read_devices=("CE",),
     ))
     assert result.status is CaseStatus.COMPLETED
-    assert result.diagnosis_result is not None and model.calls == 5
+    assert result.diagnosis_result is not None and model.calls == 7
     assert runner._ctbench_answer(result.diagnosis_result, case.question) == (
         "CE;Vlanif120;interface IP error"
     )
@@ -555,30 +509,20 @@ async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
     assert runner._ctbench_answer(route, case.question) == "CE;192.0.2.1;blackhole route"
 
 
-def test_trajectory_keeps_diagnosis_and_repair_order(tmp_path):
+def test_trajectory_keeps_diagnosis_order(tmp_path):
     diagnosis = (
         {"kind": "llm_started", "payload": {"call_id": "llm:1", "role": "diagnosis.scoping"}},
         {"kind": "evidence_inline_projection", "payload": {"private": "Unselected event"}},
         {"kind": "llm_finished", "payload": {"call_id": "llm:1", "outcome": "VALIDATED"}},
         {"kind": "diagnosis_stopped", "payload": {"status": "COMPLETED"}},
     )
-    runner._export_trajectory(tmp_path, "case:ctbench", diagnosis, {
-        "run_id": "repair:test",
-        "events": [
-            {"kind": "candidate", "candidate_revision": 1, "payload": {"summary": "A & B"}},
-            {"kind": "analysis", "candidate_revision": 1, "payload": {"assessment": "ACCEPTABLE"}},
-            {"kind": "stopped", "payload": {"status": "ADVISORY"}},
-        ],
-    })
+    runner._export_trajectory(tmp_path, "case:ctbench", diagnosis)
     graph = json.loads((tmp_path / "multi_agent_trace.json").read_text())
     events = graph["events"]
-    assert graph["repair_run_id"] == "repair:test"
-    assert [event["sequence"] for event in events] == list(range(1, 7))
+    assert [event["sequence"] for event in events] == [1, 2, 3]
     assert events[1]["role"] == "diagnosis.scoping" and events[1]["source_sequence"] == 3
-    assert events[3]["stage"] == "repair" and events[3]["candidate_revision"] == 1
-    assert events[-1]["detail"] == "ADVISORY"
-    svg = parse(tmp_path / "multi_agent_trace.svg")
-    assert "A & B" in " ".join(svg.getroot().itertext())
+    assert events[-1]["detail"] == "COMPLETED"
+    assert "COMPLETED" in " ".join(parse(tmp_path / "multi_agent_trace.svg").getroot().itertext())
 
 
 @pytest.mark.parametrize("setting", ["false", "true"])
@@ -673,7 +617,6 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
     for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHILL_DEEPSEEK_THINKING"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ANTHILL_DIAGNOSE", "true")
-    monkeypatch.setenv("ANTHILL_REPAIR", "false")
     directory = tmp_path / "run"
     observed = {"scoping": [], "general": [], "verifier": []}
     request_failures = []
@@ -776,7 +719,7 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
             if step == 2:
                 return tools_reply("query_topology", {"mode": "LIST_DEVICES"})
             if step == 3:
-                return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                return tools_reply("propose_hypotheses", {"hypotheses": [{
                     "ref": "local:h", "mechanism": "The symptoms may depend on CE's local route selection.",
                     "rationale": "The records describe different views whose implications need verification.",
                 }]})
@@ -789,7 +732,7 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
         elif role == "general" and long_case:
             if step == 1:
                 assert [row["text"] for row in windows] == [parent_body]
-                return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                return tools_reply("propose_hypotheses", {"hypotheses": [{
                     "ref": "local:h", "mechanism": "CE's local configuration may account for the symptom.",
                     "rationale": "Verify the local operational and configured views.", "fault_targets": ["CE"],
                 }]})
@@ -833,7 +776,7 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                             "abstain", {"reason": "No new material fits the remaining quota."}
                         )
                     assert "inspect_evidence" in tools and not payload["final_turn"]
-                    assert payload["feedback"]["execution_outcome"] in {"BLOCKED", "FAILED"}
+                    assert payload["feedback"]["execution_outcome"] == "PARTIAL"
                     assert not payload["feedback"].get("report_ref")
                     assert payload["decision_input"]["investigation_progress"][
                         "awaiting_evidence_confirmation"
@@ -1001,7 +944,7 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
     if blocked:
         assert not spans
         [report] = [row["payload"] for row in trace if row["kind"] == "verification_report"]
-        assert report["execution_outcome"] in {"BLOCKED", "FAILED"} and not report["agent_reported"]
+        assert report["execution_outcome"] == "PARTIAL" and not report["agent_reported"]
         assert not report.get("report_ref")
         deliveries = [row["payload"] for row in trace if row["kind"] == "evidence_window_delivered"]
         child = {row["observation_id"]: row["receipt_id"] for row in deliveries

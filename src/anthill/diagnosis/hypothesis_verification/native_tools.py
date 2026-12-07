@@ -130,7 +130,7 @@ def check_verification_batch(actions: tuple[VerificationAction, ...]) -> None:
     reports = [action for action in actions if isinstance(action, ReportVerification)]
     reads = [action for action in actions if isinstance(action, (ReadCliAction, ReadNetworkAction))
              or isinstance(action, InspectEvidenceAction) and action.request.operation in {
-                 "search", "list_observations", "inspect", "read", "get_reasoning_graph",
+                 "search", "list_observations", "inspect", "read", "get_cognition_graph",
              }]
     archive_queries = sum(isinstance(action, InspectEvidenceAction) for action in reads)
     if len(updates) > 1 or len(reports) > 1 or (

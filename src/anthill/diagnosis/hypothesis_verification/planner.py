@@ -23,10 +23,7 @@ from anthill.contracts.errors import (
 )
 from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
-    AssessmentRecord,
     EvaluateAction,
-    GoalAnalysis,
-    GoalAssessment,
     InspectEvidenceAction,
     InvestigationProgress,
     ReadNetworkAction,
@@ -34,7 +31,6 @@ from anthill.contracts.goals import (
     RetryObligationAction,
     VerificationAction,
     VerificationAssignment,
-    VerificationCognitionRecord,
     VerificationGoal,
     VerificationObligation,
     VerificationReferenceIssue,
@@ -77,25 +73,10 @@ class VerificationProgress:
     obligations: tuple[VerificationObligation, ...] = ()
     remaining_budget: dict[str, int] = field(default_factory=dict)
     requirements: tuple[dict[str, object], ...] = ()
-    admitted_assessments: tuple[AssessmentRecord, ...] = ()
-    rejected_assessments: tuple[VerificationReferenceIssue, ...] = ()
-    omitted_assessments: int = 0
-    agent_assessment: GoalAssessment | None = None
     investigation: InvestigationProgress | None = None
     formal_answered: bool = False
     remaining_seconds: float | None = None
-    goal_analysis: GoalAnalysis | None = None
     closing_reason: str | None = None
-    cognition: tuple[VerificationCognitionRecord, ...] = ()
-
-
-def _compact_assessment_records(rows: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Keep each premise and its basis together, with assignment metadata supplied once."""
-    fields = {
-        "assessment_id", "premise_id", "plan_revision", "previous_assessment_ref",
-        "proposal", "direct_goal_answer", "grounding_span_refs", "argument",
-    }
-    return [{key: value for key, value in row.items() if key in fields} for row in rows]
 
 
 class PlannerExhausted(Exception):
@@ -145,7 +126,6 @@ class ModelVerificationPlanner:
         check_dispatch: Callable[[], None] = lambda: None,
         remaining_assignment_resources: Callable[[], dict[str, int]] | None = None,
         remaining_seconds: Callable[[], float] | None = None,
-        candidate_interpretations: Callable[[], tuple[dict[str, JsonValue], ...]] = lambda: (),
         remaining_case_resources: Callable[[], dict[str, int]] = dict,
         read_targets: Callable[[], dict[str, list[dict]]] | None = None,
         reported_symptoms: tuple[ReportedSymptom, ...] = (),
@@ -169,7 +149,6 @@ class ModelVerificationPlanner:
         self._check_dispatch = check_dispatch
         self._remaining_assignment_resources = remaining_assignment_resources
         self._remaining_seconds = remaining_seconds
-        self._candidate_interpretations = candidate_interpretations
         self._remaining_case_resources = remaining_case_resources
         self._read_targets = read_targets or dict
         self._constrain_reads = read_targets is not None
@@ -521,14 +500,12 @@ class ModelVerificationPlanner:
                 "target_epochs",
                 "remaining_budget",
                 "budget_stage",
-                "hypothesis_lineage",
             },
         )
         if scope := context.get("investigation_scope"):
             scope.pop("scope_id", None)
             scope.pop("revision", None)
         for hypothesis in context.get("epistemic_state", {}).get("hypotheses", ()):
-            hypothesis.pop("assessment", None)
             if (cli_only and hypothesis["ref"] == goal.mechanism_subject
                     and hypothesis.get("mechanism") == goal.proposition):
                 hypothesis.pop("mechanism")
@@ -538,12 +515,6 @@ class ModelVerificationPlanner:
                 constraints.pop("allowed_config_sections", None)
                 constraints.pop("denied_config_sections", None)
             context.get("evidence_access_options", {}).pop("remaining", None)
-        if graph := context.get("reasoning_graph"):
-            for node in graph.get("nodes", ()):
-                if node["kind"] == "hypothesis":
-                    node.pop("status", None)
-                    for field in ("assessment", "evidence_assessment", "rationale", "investigation_priority"):
-                        node["payload"].pop(field, None)
         own_findings = {row.finding_id for row in progress.findings}
         if own_findings and (summaries := context.get("finding_summary")):
             context["finding_summary"] = [
@@ -604,35 +575,14 @@ class ModelVerificationPlanner:
             payload["action_contract"] = (
                 "Formal completion requires discharged obligations. Report outstanding work."
             )
-        candidates = self._candidate_interpretations()
-        if candidates or not cli_only:
-            payload["candidate_interpretations"] = candidates
         if not cli_only:
             payload["remaining_case_resources"] = self._remaining_case_resources()
         progress_view = to_jsonable_python(payload["progress"])
         if cli_only:
-            for field in ("obligations", "requirements", "formal_answered", "goal_analysis"):
+            for field in ("obligations", "requirements", "formal_answered"):
                 if not progress_view.get(field):
                     progress_view.pop(field, None)
-            aggregate = progress_view.get("agent_assessment") or {}
-            if aggregate.get("statement") == goal.proposition:
-                aggregate.pop("statement")
-            for field in ("case_id", "goal_id", "assignment_ref", "diagnosis_revision",
-                          "scope_revision", "authority"):
-                aggregate.pop(field, None)
-        progress_view["admitted_assessments"] = _compact_assessment_records(
-            [
-                row.model_dump(mode="json", exclude_defaults=True)
-                | {"direct_goal_answer": row.direct_goal_answer}
-                for row in progress.admitted_assessments
-            ],
-        )
         payload["progress"] = progress_view
-        if progress.cognition:
-            progress_view["cognition"] = [
-                row.model_dump(mode="json", exclude_defaults=True, exclude={"assignment_ref", "field_basis_refs"})
-                for row in progress.cognition
-            ]
         if progress.closing_reason:
             payload["closing_reason"] = progress.closing_reason
             payload["action_contract"] = (
@@ -655,7 +605,7 @@ class ModelVerificationPlanner:
         # Model-supplied text can quote delivered material. Keep a bounded fingerprint.
         projection["parameters_sha256"] = sha256(action.model_dump_json().encode()).hexdigest()
         if isinstance(action, EvaluateAction):
-            projection.update(claims=len(action.claims), assessments=len(action.assessments))
+            projection.update(claims=len(action.claims))
         elif isinstance(action, ReadNetworkAction):
             if action.request.operation in self._assignment.observation_operations:
                 projection["operation"] = action.request.operation

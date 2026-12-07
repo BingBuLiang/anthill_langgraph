@@ -20,7 +20,6 @@ from anthill.diagnosis.general_diagnosis import supervisor
 from anthill.infrastructure.agent_backends import structured_openai
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.network.environment import LabEnvironment
-from anthill.repair.handoff import load_handoff
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
@@ -173,13 +172,15 @@ async def test_gda_completion_acknowledges_exact_material_before_tool_parsing(
                     assert PREFIX in window["text"]
                     material["receipt"] = window["receipt_id"]
                 extra = (("abstain", {"reason": "Second call"}),) if invalid == "multiple" else ()
-                return tools_reply("submit_reasoning_update", {"hypotheses": []}, *extra)
+                return tools_reply("propose_hypotheses", {"hypotheses": []}, *extra)
             case 4:
                 assert payload["admission_correction"]["detail"]
                 assert "evidence_access_feedback" not in pack
-                return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                return tools_reply("propose_hypotheses", {"hypotheses": [{
                     "ref": "local:H", "mechanism": "CE has a local route", "rationale": "Local route",
-                    "supports": [{"meaning": "Observed on CE", "basis_ids": [material["evidence_id"]]}],
+                    "basis_refs": [
+                        material["evidence_id"] if invalid == "cropped" else "receipt:" + material["receipt"],
+                    ],
                 }]})
             case 5:
                 if invalid == "cropped":
@@ -312,7 +313,7 @@ async def test_native_open_to_rca_requires_independent_support(
     tmp_path, monkeypatch, state, relation,
 ):
     general = verifier = 0
-    gda_anchor = None
+    gda_anchor = gda_receipt = None
     report_ref = None
     basis = None
     wire_requests = []
@@ -341,13 +342,13 @@ async def test_native_open_to_rca_requires_independent_support(
 
         def omit_graph(pack, decision):
             pack = compact(pack, decision)
-            pack.pop("reasoning_graph", None)
+            pack.pop("cognition_graph", None)
             return pack
 
         monkeypatch.setattr(supervisor, "_compact_diagnosis_view", omit_graph)
 
     def provider(request):
-        nonlocal general, verifier, gda_anchor, report_ref, basis
+        nonlocal general, verifier, gda_anchor, gda_receipt, report_ref, basis
         wire = json.loads(request.content)
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
@@ -413,12 +414,13 @@ async def test_native_open_to_rca_requires_independent_support(
         if general == 3:
             [window] = payload["evidence_working_set"]
             gda_anchor = {"source": window["observation_id"], "quote": window["text"]}
+            gda_receipt = "receipt:" + window["receipt_id"]
             return tools_reply("inspect_evidence", {"request": {
                 "operation": "read", "observation_ids": [window["observation_id"]],
                 "stream": "stdout", "byte_range": [window["start_byte"], window["end_byte"]],
             }})
         if general == 4:
-            return tools_reply("submit_reasoning_update", {"hypotheses": [
+            return tools_reply("propose_hypotheses", {"hypotheses": [
                 {"ref": "local:H", "mechanism": "The import policy filters the prefix",
                  "rationale": "An inbound policy matches this prefix", "fault_targets": ["CE"]},
                 {"ref": "local:other", "mechanism": "A different prefix is rejected",
@@ -450,7 +452,7 @@ async def test_native_open_to_rca_requires_independent_support(
             assert report["basis_refs"] == ([basis] if relation else [])
             assert not report.get("finding_refs")
             if relation == "report":
-                assert "reasoning_graph" not in pack
+                assert "cognition_graph" not in pack
             report_ref = report["report_ref"]
             if mixed:
                 span = gda_anchor
@@ -463,18 +465,14 @@ async def test_native_open_to_rca_requires_independent_support(
                     }],
                     "causal_adequacy": {"rationale": "The inbound filter matches the route",
                                        "evidence_refs": [raw["evidence_id"]]},
-                    "explained_symptoms": ["s1"],
-                }, ("submit_reasoning_update", {"hypotheses": [{
-                    "ref": "H", "supports": [{
-                        "meaning": "The delivered configuration supports the CE policy", "basis_ids": [raw["evidence_id"]],
-                    }],
-                }]}))
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                    "explained_symptoms": ["symptom-1"],
+                }, ("revise_hypothesis", {
+                    "ref": "H", "basis_refs": [gda_receipt],
+                }))
+            return tools_reply("revise_hypothesis", {
                 "ref": "H", "rationale": "Use the scoped material",
-                "supports": [{"meaning": "The CE policy was observed", "basis_ids": [
-                    raw["evidence_id"],
-                ]}],
-            }]})
+                "basis_refs": [gda_receipt],
+            })
         if general == 7:
             if relation == "stale":
                 with SQLiteDomainStore(tmp_path / "p01.db").transaction() as tx:
@@ -489,7 +487,7 @@ async def test_native_open_to_rca_requires_independent_support(
                 }],
                 "causal_adequacy": {"rationale": "The inbound filter matches the route",
                                    "evidence_refs": [raw["evidence_id"]]},
-                "explained_symptoms": ["s1"],
+                "explained_symptoms": ["symptom-1"],
             })
         assert general == 8
         assert payload["admission_feedback"]["code"] == (
@@ -521,8 +519,9 @@ async def test_native_open_to_rca_requires_independent_support(
         [batch] = [row for row in events(result, "native_tool_batch")
                    if row["role"] == "diagnosis.general"]
         assert [row["status"] for row in batch["results"]] == ["ADMITTED", "ADMITTED"]
+        commits = [row for row in events(result, "cognition_committed") if row["invocation"] == "diagnosis:5"]
         turns = [row for row in events(result, "diagnosis_turn") if row.get("invocation") == "diagnosis:5"]
-        assert [row["tool_call_id"] for row in turns] == ["call-1", "call-0"]
+        assert [row["tool_call_id"] for row in (*commits, *turns)] == ["call-1", "call-0"]
     if relation == "mixed_raw_zero":
         with store.transaction(write=False) as tx:
             _, budget = tx.budget(result.case_id, "VERIFICATION")
@@ -534,14 +533,12 @@ async def test_native_open_to_rca_requires_independent_support(
     assert binding.operation == "READ_DEVICE_CONFIG"
     assert binding.config_path is None and binding.span is not None
     assert binding.version == diagnosis.evidence_versions[binding.evidence_id]
-    handoff = load_handoff(store, result.case_id, allow_raw_output=True)
-    [anchor] = handoff.context["diagnosis"]["configuration_anchors"]
-    assert anchor["localization"] == LOCALIZATION
-    assert anchor["source"] == binding.model_dump(mode="json")
-    [item] = handoff.context["relevant_evidence"]
-    assert "deny 5" in item["raw_window"]["text"]
-    assert item["raw_window"]["start_byte"] == binding.span.start_byte
-    assert item["observation_id"] == binding.observation_id
+    with store.transaction(write=False) as tx:
+        record = tx.get(result.case_id)
+        assert record.diagnosis_result.anchor_bindings["H"] == binding
+    raw = store.read_raw_output(record, binding.observation_id, binding.span.stream,
+                                byte_range=(binding.span.start_byte, binding.span.end_byte))
+    assert "deny 5" in raw.text
 
 
 async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp_path, monkeypatch):
@@ -640,22 +637,21 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
                            and row["evidence_id"] != route_ref)
             if problem == "NOT_FOUND":
                 raw_ref = "ev:missing"
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+            return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:H", "mechanism": "Inbound route-map filters the route",
                 "rationale": "Look at the applied policy", "fault_targets": ["CE"],
-                "supports": [{"meaning": "Current route observation", "basis_ids": [route_ref]}],
             }]})
         if general == 5:
             if problem == "STALE":
                 with SQLiteDomainStore(tmp_path / "p01.db").transaction() as tx:
                     tx.mark_evidence_invalid("case:p01", raw_ref, "Controlled invalidation")
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
-                "ref": "H", "supports": [{"meaning": "Raw configuration", "basis_ids": [raw_ref]}],
-            }]})
+            return tools_reply("revise_hypothesis", {
+                "ref": "H", "basis_refs": [raw_ref],
+            })
         if general == 6:
             issue = payload["admission_feedback"]
             assert issue["code"] == code
-            assert issue["field_path"] == "hypotheses[0].supports[0].basis_ids"
+            assert issue["field_path"] == "basis_refs[0]"
             return tools_reply(
                 "verify_open",
                 {
@@ -674,7 +670,7 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
                              "localization": LOCALIZATION, "evidence_ref": raw_ref,
                              "contribution": "Filters the route"}],
                 "causal_adequacy": {"rationale": "Current route observation", "evidence_refs": [route_ref]},
-                "explained_symptoms": ["s1"],
+                "explained_symptoms": ["symptom-1"],
             })
         assert general == 8
         issue = payload["admission_feedback"]
@@ -697,9 +693,9 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
     discover = ScopingRunner.discover_for_verification
 
     async def track_graph(runner, proposal, assignment, host, **permissions):
-        before = runner.projector.reasoning_graph(refs=assignment.goal.hypothesis_refs)
+        before = runner.projector.cognition_graph(refs=assignment.goal.hypothesis_refs)
         report = await discover(runner, proposal, assignment, host, **permissions)
-        assert runner.projector.reasoning_graph(refs=assignment.goal.hypothesis_refs) == before
+        assert runner.projector.cognition_graph(refs=assignment.goal.hypothesis_refs) == before
         return report
 
     monkeypatch.setattr(ScopingRunner, "discover_for_verification", track_graph)
@@ -792,7 +788,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
             return tools_reply("report", {"status": None, "rationale": "The requested structure remains uncertain."})
         gda += 1
         if gda == 1:
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+            return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:H", "mechanism": "A local dependency is unavailable.",
                 "rationale": "The device has no usable route.", "fault_targets": ["CE"],
             }]})
@@ -915,7 +911,7 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
             })
         general += 1
         if general == 1:
-            return tools_reply("submit_reasoning_update", {"hypotheses": [hypothesis]})
+            return tools_reply("propose_hypotheses", {"hypotheses": [hypothesis]})
         if general == 2:
             return tools_reply(
                 "verify_open",
@@ -1122,7 +1118,7 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
             return tools_reply("read_network", read)
         phase = gda - int(already_collected)
         if phase == 1:
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+            return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:H", "mechanism": "An attached filter affects the local route",
                 "rationale": "Check the policy attached to the session", "fault_targets": ["CE"],
             }]})
@@ -1218,11 +1214,13 @@ async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
                     original = evidence_access.EvidenceAccess.raw_turn_capacity
                     monkeypatch.setattr(evidence_access.EvidenceAccess, "raw_turn_capacity",
                                         lambda access: min(24, original(access)))
-                return tools_reply("submit_reasoning_update", {"hypotheses": [{
+                return tools_reply("propose_hypotheses", {"hypotheses": [{
                     "ref": "local:H", "mechanism": "Local routing and configuration may be related",
                     "rationale": "Compare the current routing and configuration observations",
-                    "supports": [{"meaning": "Local configuration is available",
-                                  "basis_ids": [sources["configuration"]["evidence_id"]]}],
+                    "basis_refs": ["receipt:" + next(
+                        row["receipt_id"] for row in payload["evidence_working_set"]
+                        if row["observation_id"] == sources["configuration"]["observation_id"]
+                    )],
                 }]})
             case 6:
                 return tools_reply("abstain", {"reason": "The alternative has not been verified."})
@@ -1282,8 +1280,9 @@ async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
     assert result.status is CaseStatus.ABSTAINED
     [hypothesis] = result.context_pack.epistemic_state.hypotheses
     assert hypothesis.ref == "H"
-    assert hypothesis.supports[0].basis_ids == (sources["configuration"]["evidence_id"],)
-    assert not hypothesis.unavailable_assessment_basis
+    [relation] = result.context_pack.cognition_graph["relations"]
+    assert relation["target"]["ref"] == hypothesis.ref and relation["relation"] == "GROUNDS"
+    assert relation["source"]["ref"] == "receipt:" + delivered[1]["receipt_id"]
 
 
 async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch):
@@ -1364,7 +1363,7 @@ async def test_gda_sdk_working_set_charges_each_dispatch_and_only_confirms_envel
                 raise CancelledError
             if len(gda_requests) == 3:
                 return httpx.Response(503, json={"error": "controlled provider failure"})
-            return tools_reply("submit_reasoning_update", {"hypotheses": []})
+            return tools_reply("propose_hypotheses", {"hypotheses": []})
         [window] = payload["evidence_working_set"]
         assert window["receipt_id"] == retries[0]
         return tools_reply("abstain", {"reason": "Controlled termination."})
@@ -1514,7 +1513,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
                 if mode == "partial":
                     tail.insert(0, ("inspect_evidence", read(bad_id, 0, 24)))
                 elif mode == "reasoning":
-                    tail.insert(0, ("submit_reasoning_update", {"hypotheses": [{
+                    tail.insert(0, ("propose_hypotheses", {"hypotheses": [{
                         "ref": "local:H", "mechanism": "Potential routing policy",
                         "rationale": "Resolve the material gap with both archived captures",
                     }]}))
@@ -1641,7 +1640,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
             ("load_skill", {"skill_id": "diagnostic.bgp", "purpose": "Read the mechanism guide"}),
             "FIRST_ACTION_ONLY",
         ),
-        (("submit_reasoning_update", {"hypotheses": []}), "INVALID_TOOL_ARGUMENTS"),
+        (("propose_hypotheses", {"hypotheses": []}), "INVALID_TOOL_ARGUMENTS"),
         (
             (
                 "verify_open",
@@ -1962,16 +1961,18 @@ async def test_dispatched_mechanism_revision_must_still_be_current(tmp_path, mon
         rounds += 1
         payload = json.loads(wire["messages"][-1]["content"])
         if rounds == 1:
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+            return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:h", "mechanism": "An interface loses packets.",
                 "rationale": "The reported connection is intermittent.", "fault_targets": ["CE"],
             }]})
         if rounds == 2:
             [sent] = projector.model_context.epistemic_state.hypotheses
             # Inject a competing accepted revision while the original request is in flight.
-            projector.session.epistemic.record_turn({"hypotheses": [{
-                **sent.model_dump(mode="json"), "mechanism": "An interface rejects frames.",
-            }]}, revision=sent.last_revision + 1)
+            prior = projector.session.epistemic.hypothesis(sent.ref)
+            projector.session.epistemic.record_hypothesis(
+                prior.hypothesis.model_copy(update={"mechanism": "An interface rejects frames."}),
+                revision=sent.last_revision + 1,
+            )
             return tools_reply("verify_open", {
                 "goal": {"mode": "full_mechanism", "hypothesis": sent.ref},
                 "targets": [{"device": "CE"}],

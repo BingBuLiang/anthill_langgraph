@@ -9,7 +9,6 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.context import initial_case_context
 from anthill.case.context_pack import build_context_pack
 from anthill.case.orchestration.decision_admission import admit_conclusion
-from anthill.case.orchestration.explanation_graph import build_decision_input
 from anthill.case.presentation import render_diagnosis_result
 from anthill.case.scoping import initialize_scope
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, OutputSpec, TaskContract
@@ -20,7 +19,6 @@ from anthill.contracts.context_pack import (
     EpochMatch,
     EvidenceSummary,
     FindingSummary,
-    HypothesisAssessmentAudit,
     HypothesisStateSummary,
 )
 from anthill.contracts.enums import EvidenceOrigin, ObservationStatus, TruthValue
@@ -266,23 +264,13 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
             ),
         }
     )
-    refs = ["f:policy", "f:route"] if truth is TruthValue.TRUE else ["f:policy"]
-    refs += [row.finding.finding_id for row in relation_rows]
-    turn = DiagnosisTurn.model_validate(
-        {
-            "hypotheses": [
-                {
-                    "ref": "H",
-                    "mechanism": "Import policy rejects the received prefix.",
-                    "rationale": "Policy runs on the route received from the bound peer.",
-                    "explanation_status": "ADEQUATE",
-                    "fault_targets": [DEVICE],
-                    "supports": [{"meaning": "Local policy analysis", "basis_ids": refs}],
-                    "evidence_refs": [entry.evidence_id],
-                    "most_specific_localization": "IMPORT-UPLINK seq 5",
-                }
-            ],
-            "critical_unknowns": [],
+    hypothesis = HypothesisStateSummary(
+        ref="H", mechanism="Import policy rejects the received prefix.",
+        rationale="Policy runs on the route received from the bound peer.",
+        fault_targets=(DEVICE,),
+    )
+    pack = pack.model_copy(update={"epistemic_state": EpistemicStateSummary(hypotheses=(hypothesis,))})
+    turn = DiagnosisTurn.model_validate({
             "action": {
                 "kind": "CONCLUDE",
                 "selected_hypotheses": ["H"],
@@ -304,18 +292,6 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
                 ],
             },
         }
-    )
-    precheck = build_decision_input(
-        case_id=case.case_id,
-        scope_revision=0,
-        evidence_version="test",
-        hypotheses=[row.model_dump(mode="json") for row in turn.hypotheses],
-        critical_unknowns=[],
-        budget_used={},
-        budget_limits={},
-        constraints=(),
-        selected_refs=frozenset({"H"}),
-        grounded_anchor_refs=frozenset({"H"}),
     )
     if history in {"processed", "omitted"}:
         peer_record = evidence(
@@ -356,27 +332,6 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
                     }),
                     epoch_match=EpochMatch.MATCH, active=True,
                 )),
-                "epistemic_state": EpistemicStateSummary(
-                    hypotheses=(
-                        HypothesisStateSummary(
-                            ref="H",
-                            assessment="SUPPORTED",
-                            mechanism=turn.hypotheses[0].mechanism,
-                            last_revision=2,
-                            audits=(
-                                HypothesisAssessmentAudit(
-                                    revision=1,
-                                    explanation_status="CONTRADICTED",
-                                ),
-                                HypothesisAssessmentAudit(
-                                    revision=2,
-                                    explanation_status="ADEQUATE",
-                                    mechanism_changed=True,
-                                ),
-                            ),
-                        ),
-                    )
-                ),
             }
         )
         if history == "processed":
@@ -403,7 +358,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
         observation_id=row.observation_id, request_id="request:fixture", case_id=row.case_id,
         device=DEVICE, operation="READ_CLI", status="SUCCEEDED", collected_at=row.version.observed_at,
     ) for row in records.values()}
-    result = admit_conclusion(case, turn, pack, EpistemicStateSummary(), precheck, records, observations)
+    result = admit_conclusion(case, turn, pack, records, observations)
     assert result.configuration_sources["H"] == entry.source_span
     expected_evidence = {entry.evidence_id, *({"ev:peer"} if history == "processed" else set())}
     assert set(result.evidence_ids) == expected_evidence
@@ -412,7 +367,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
     assert rendered == f"{DEVICE};{DESTINATION};import-policy"
     assert result.proposal.anchors[0].evidence_ref == entry.evidence_id
 
-    second = turn.hypotheses[0].model_copy(update={"ref": "H2"})
+    second = hypothesis.model_copy(update={"ref": "H2"})
     original_anchor = turn.decision_proposal.anchors[0]
     for anchors, expected in (
         ((original_anchor,), "missing anchor for ['H2']"),
@@ -422,13 +377,14 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
          "anchors for unselected hypotheses ['H3']"),
     ):
         invalid = turn.model_copy(update={
-            "hypotheses": (*turn.hypotheses, second),
             "decision_proposal": turn.decision_proposal.model_copy(update={
                 "selected_hypotheses": ("H", "H2"), "anchors": anchors,
             }),
         })
         with pytest.raises(ContractViolation) as error:
-            admit_conclusion(case, invalid, pack, EpistemicStateSummary(), precheck, records, observations)
+            admit_conclusion(case, invalid, pack.model_copy(update={
+                "epistemic_state": EpistemicStateSummary(hypotheses=(hypothesis, second)),
+            }), records, observations)
         assert "C3_MISSING_OR_DUPLICATE_FAULT_ANCHOR" in str(error.value)
         assert "selected_hypotheses ['H', 'H2']" in str(error.value)
         assert expected in str(error.value)
@@ -442,7 +398,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
     anchor_turn = turn.model_copy(update={
         "decision_proposal": turn.decision_proposal.model_copy(update={"anchors": (anchor,)})
     })
-    anchored = admit_conclusion(case, anchor_turn, pack, EpistemicStateSummary(), precheck, records, observations)
+    anchored = admit_conclusion(case, anchor_turn, pack, records, observations)
     assert anchored.proposal.anchors[0].evidence_ref == binding.evidence_id
     assert set(anchored.evidence_ids) == expected_evidence | {binding.evidence_id}
     assert anchored.evidence_versions[binding.evidence_id] == binding.version
@@ -458,14 +414,14 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
          "EVIDENCE_OUTSIDE_SCOPE"),
     ):
         with pytest.raises(ContractViolation, match=code) as error:
-            admit_conclusion(case, anchor_only_turn, pack, EpistemicStateSummary(), precheck,
+            admit_conclusion(case, anchor_only_turn, pack,
                              records, observations, **gate)
         assert error.value.feedback()["field_path"] == "action.anchors[0].evidence_ref"
     wrong_device = anchor.model_copy(update={"device": "unrelated"})
     mismatched = anchor_only_turn.model_copy(update={"decision_proposal":
         anchor_only_turn.decision_proposal.model_copy(update={"anchors": (wrong_device,)})})
     with pytest.raises(ContractViolation, match="CONFIGURATION_ANCHOR_DEVICE_MISMATCH") as error:
-        admit_conclusion(case, mismatched, pack, EpistemicStateSummary(), precheck,
+        admit_conclusion(case, mismatched, pack,
                          records, observations)
     assert error.value.feedback()["field_path"] == "action.anchors[0].device"
     for invalid_records, invalid_observations in (
@@ -479,25 +435,11 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
         )}),
     ):
         with pytest.raises(ContractViolation, match="EVIDENCE_(NOT_FOUND|SOURCE_UNAVAILABLE|STALE)"):
-            admit_conclusion(case, anchor_only_turn, pack, EpistemicStateSummary(), precheck,
+            admit_conclusion(case, anchor_only_turn, pack,
                              invalid_records, invalid_observations)
-
-    for refs, code in (
-        ((), "HYPOTHESIS_EVIDENCE_REQUIRED"),
-        (("ev:missing",), "EVIDENCE_NOT_FOUND"),
-    ):
-        invalid_turn = turn.model_copy(
-            update={"hypotheses": (turn.hypotheses[0].model_copy(update={"evidence_refs": refs}),)}
-        )
-        with pytest.raises(ContractViolation, match=code):
-            admit_conclusion(case, invalid_turn, pack, EpistemicStateSummary(), precheck,
-                             records, observations)
-
 
 def test_conclude_cannot_delegate_or_omit_causal_basis() -> None:
     payload = {
-        "hypotheses": [{"ref": "H", "mechanism": "Example", "rationale": "Example"}],
-        "critical_unknowns": [],
         "action": {
             "kind": "CONCLUDE",
             "case_revision": 0,
@@ -510,8 +452,6 @@ def test_conclude_cannot_delegate_or_omit_causal_basis() -> None:
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         DiagnosisTurn.model_validate(
             {
-                "hypotheses": payload["hypotheses"],
-                "critical_unknowns": [],
-                "action": {**payload["action"], "reason": "Mixed actions"},
+                        "action": {**payload["action"], "reason": "Mixed actions"},
             }
         )

@@ -83,7 +83,6 @@ def test_certainty_disclaimer_distinguishes_stop_reasons_and_preserves_multiple(
     no_checker = _build_certainty_disclaimer(
         stop_code="ABSTAIN",
         stop_reason="No checker available",
-        unresolved_unknowns=(SimpleNamespace(disposition="OPEN"),),
         trace_events=(
             {"kind": "verification_report", "payload": {"reason_codes": ["CHECKER_UNAVAILABLE"]}},
         ),
@@ -98,14 +97,12 @@ def test_certainty_disclaimer_distinguishes_stop_reasons_and_preserves_multiple(
     budget_only = _build_certainty_disclaimer(
         stop_code="INVESTIGATION_BUDGET_EXHAUSTED",
         stop_reason="Budget exhausted",
-        unresolved_unknowns=(SimpleNamespace(disposition="OPEN"),),
         trace_events=(),
         observations=(),
         competing_hypotheses=False,
         archive_failed=False,
     )
     assert "resource budget or turn/deadline limit exhausted" in budget_only
-    assert "insufficient field evidence or unresolved critical unknowns" in budget_only
     assert "Checker unavailable" not in budget_only
     assert "without a deterministic Checker" not in budget_only
 
@@ -113,7 +110,6 @@ def test_certainty_disclaimer_distinguishes_stop_reasons_and_preserves_multiple(
     perm = _build_certainty_disclaimer(
         stop_code="ABSTAIN",
         stop_reason="READ_NOT_AUTHORIZED: ISP",
-        unresolved_unknowns=(),
         trace_events=(
             {"kind": "verification_report", "payload": {"stop_reason": "ASSIGNMENT_REJECTED", "reason_codes": ["READ_NOT_AUTHORIZED"]}},
         ),
@@ -128,10 +124,9 @@ def test_certainty_disclaimer_distinguishes_stop_reasons_and_preserves_multiple(
     multi = _build_certainty_disclaimer(
         stop_code="LLM_CALL_BUDGET_EXHAUSTED",
         stop_reason="LLM budget exhausted",
-        unresolved_unknowns=(SimpleNamespace(disposition="OPEN"),),
         trace_events=(
             {"kind": "verification_report",
-             "payload": {"reason_codes": ["CHECKER_UNAVAILABLE", "UNSUPPORTED_SEMANTICS"]}},
+             "payload": {"reason_codes": ["CHECKER_UNAVAILABLE", "UNSUPPORTED_SEMANTICS", "MISSING_EVIDENCE"]}},
         ),
         observations=(SimpleNamespace(status=ObservationStatus.FAILED, error_code="TIMEOUT", raw_archive_status="FAILED"),),
         competing_hypotheses=True,
@@ -141,5 +136,5 @@ def test_certainty_disclaimer_distinguishes_stop_reasons_and_preserves_multiple(
     assert "deterministic Checker unavailable" in multi
     assert "resource budget or turn/deadline limit exhausted" in multi
     assert "read or verification execution failed" in multi
-    assert "insufficient field evidence or unresolved critical unknowns" in multi
+    assert "insufficient field evidence or unresolved material conditions" in multi
     assert "multiple competing explanations remain unresolved" in multi

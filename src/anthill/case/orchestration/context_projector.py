@@ -1,54 +1,36 @@
 """Project the case and model-visible diagnosis context."""
 
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from time import monotonic
 
 from pydantic import JsonValue
 
-from anthill.case.context_pack import _epoch_match, build_context_pack
+from anthill.case.context_pack import build_context_pack
 from anthill.case.evidence_access import EvidenceAccess, topology_source_lookup
 from anthill.case.interpretation import scoping_task_limits
 from anthill.case.orchestration.decision_admission import (
     evidence_version,
-    mechanism_binding_current,
-)
-from anthill.case.orchestration.epistemic_state import (
-    topology_citation_pins,
-    project_hypothesis_basis,
-)
-from anthill.case.orchestration.explanation_graph import (
-    build_decision_input,
-    build_explanation_graph,
 )
 from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.case.orchestration.verification_host import (
-    VerificationHost,
-)
 from anthill.case.orchestration.report_admission import (
     applicable_reports, delivered_report_refs, hypothesis_report_pin, proven_support, report_wire,
 )
-from anthill.case.references import ReferenceIssue, resolve_assessment
+from anthill.case.references import ReferenceIssue
 from anthill.case.orchestration.cognition import cognition_view, evidence_pin, topology_ref, topology_version
-from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context import ContextBlockReason, ContextNeedStatus
 from anthill.contracts.context_pack import (
-    CandidateInterpretationView,
     CapabilitySummary,
     ContextPack,
     ContextPackFocus,
-    CriticalUnknownStateSummary,
     EpistemicStateSummary,
     EpochMatch,
-    QuestionInvestigationResult,
 )
 from anthill.contracts.enums import (
     BudgetResource,
-    DiagnosisDecision,
     ObservationStatus,
-    TruthValue,
 )
 from anthill.contracts.errors import (
     ContractViolation,
@@ -56,14 +38,7 @@ from anthill.contracts.errors import (
     UnsupportedCapability,
 )
 from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.explanation import DiagnosisDecisionInput, ExplanationGraphSummary
-from anthill.contracts.findings import VerificationFinding
-from anthill.contracts.goals import (
-    AssessmentRecord,
-    GoalAssessment,
-    VerificationAssignment,
-)
+from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
@@ -75,34 +50,12 @@ from anthill.contracts.scoping import (
     ScopingGoal,
     ScopingResult,
 )
-from anthill.diagnosis.general_diagnosis.supervisor import (
-    DiagnosisTurn,
-)
 from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.topology_query import TopologySelection, select_topology
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
-
-
-def _approved_turn_detail_evidence_ids(
-    approved_turn: DiagnosisTurn | EpistemicStateSummary | None,
-    pairs: tuple[tuple[AtomicClaim, VerificationFinding], ...],
-) -> tuple[str, ...]:
-    """Select detail IDs from Findings cited by accepted hypotheses."""
-    if approved_turn is None:
-        return ()
-    by_finding = {finding.finding_id: finding for _, finding in pairs}
-    declared = {
-        evidence_ref
-        for hypothesis in approved_turn.hypotheses
-        for binding in (*hypothesis.supports, *hypothesis.conflicts)
-        for finding_ref in binding.basis_ids
-        if finding_ref in by_finding
-        for evidence_ref in by_finding[finding_ref].evidence_refs
-    }
-    return tuple(sorted(declared))
 
 
 @dataclass
@@ -119,8 +72,6 @@ class DiagnosisContextProjector:
     probe_gw: GatekeepingReadGateway
     general_knowledge: tuple[str, ...] = ()
     general_scoping: ScopingResult | None = None
-    general_questions: list[JsonValue] = dataclass_field(default_factory=list)
-    general_question_result: QuestionInvestigationResult | None = None
     model_snapshot: tuple[int, int, str] | None = None
     model_context: ContextPack | None = None
 
@@ -210,621 +161,23 @@ class DiagnosisContextProjector:
         record = session.ledger.get(ref)
         return record if record is not None and not session.ledger.invalidations(ref) else None
 
-    def assessment_records(
-        self,
-        sources: Iterable[tuple[VerificationHost, VerificationAssignment]],
-    ) -> tuple[dict[str, AssessmentRecord], dict[str, GoalAssessment]]:
-        records: dict[str, AssessmentRecord] = {}
-        outcomes: dict[str, GoalAssessment] = {}
-        for source_host, source_assignment in sources:
-            if (outcome := source_host.assessment_projection(source_assignment)) is None:
-                continue
-            outcomes[outcome.goal_id] = outcome
-            applicable = set(outcome.applicable_assessment_refs)
-            rows = {}
-            for row in source_host.current_assessments(source_assignment):
-                try:
-                    resolve_assessment(
-                        self.session.case.case_id, "assessment_refs", row.assessment_id, row,
-                        permitted=row.assignment_ref == source_assignment.assignment_ref,
-                        applicable=row.assessment_id in applicable,
-                    )
-                except ReferenceIssue:
-                    continue
-                rows[row.premise_id] = row
-            while True:
-                available = {
-                    ref: row
-                    for ref, row in rows.items()
-                    if set(row.proposal.requires_premise_refs) <= rows.keys()
-                }
-                if available.keys() == rows.keys():
-                    break
-                rows = available
-            records.update((row.assessment_id, row) for row in rows.values())
-        return records, outcomes
-
-    def reasoning_graph(
-        self,
-        context: ContextPack | None = None,
-        *,
-        refs: Collection[str] = (),
-        assignment: VerificationAssignment | None = None,
-        host: VerificationHost | None = None,
-        material: Sequence[EvidenceRecord] | None = None,
-        visible_spans: Sequence[EvidenceSpan] | None = None,
-        visible_findings: Sequence[VerificationFinding] | None = None,
-    ) -> ExplanationGraphSummary:
-        session = self.session
-        sources = list(session.completed_assessments.values())
-        if assignment is not None and host is not None:
-            sources.append((host, assignment))
-        records, outcomes = self.assessment_records(sources)
-        if context is not None:
-            evidence = {
-                row.evidence_id: row for row in context.evidence_summary
-                if row.active and row.epoch_match is not EpochMatch.MISMATCH
-            }
-            # A REPORT's provenance can extend beyond the default Evidence summary.
-            # It does not deliver the underlying Evidence for direct citation.
-            if assignment is None and session.access is not None:
-                grounding_refs = {ref for row in records.values() for ref in row.proposal.evidence_refs}
-                for ref in grounding_refs - evidence.keys():
-                    try:
-                        record = session.resolve_general_evidence(
-                            ref, "report.evidence_refs", require_delivery=False,
-                        )
-                    except ReferenceIssue:
-                        continue
-                    evidence[ref] = record
-            spans = {row.span_id: row for row in context.retained_spans}
-            findings = {
-                row.finding.finding_id: row.finding for row in context.finding_summary
-                if row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
-            }
-            hypotheses = {row.ref: row for row in context.epistemic_state.hypotheses}
-        else:
-            if assignment is not None and (
-                material is None or visible_spans is None or visible_findings is None
-            ):
-                raise ValueError("Assignment graph requires authorized material")
-            if material is None:
-                observations = {
-                    row.observation_id for row in session.committed_observations
-                    if session.permits_relation_source(row)
-                }
-                material = tuple(
-                    row for row in session.ledger.active_for_case(session.case.case_id)
-                    if row.observation_id in observations
-                )
-            evidence = {
-                row.evidence_id: row for row in material
-                if _epoch_match(row.version, session.epochs) is not EpochMatch.MISMATCH
-            }
-            if visible_spans is None:
-                visible_spans = session.access.spans() if session.access else ()
-            spans = {row.span_id: row for row in visible_spans}
-            if visible_findings is None:
-                visible_findings = tuple(finding for _, finding in session.current_pairs())
-            findings = {
-                row.finding_id: row for row in visible_findings
-                if _epoch_match(row.evaluation, session.epochs) is EpochMatch.MATCH
-                and set(row.evidence_refs) <= evidence.keys()
-            }
-            hypotheses = {
-                row.ref: row for row in self.current_epistemic().hypotheses
-                if assignment is None or row.ref in assignment.goal.hypothesis_refs
-            }
-        bound = {target.goal.goal_id: target.goal.hypothesis_refs for _, target in sources}
-        assignments = {target.assignment_ref: target for _, target in sources}
-        permitted = {
-            ref: row
-            for ref, row in records.items()
-            if (
-                assignment is None
-                or row.assignment_ref == assignment.assignment_ref
-            )
-            and set(row.proposal.evidence_refs) <= evidence.keys()
-            and (set(row.grounding_span_refs) | set(row.proposal.span_refs)) <= spans.keys()
-            and set(row.proposal.finding_refs) <= findings.keys()
-        }
-        visible_material = evidence.keys() | spans.keys() | findings.keys()
-        cognition = {}
-        for source_host, source_assignment in sources:
-            if assignment is not None and assignment.assignment_ref != source_assignment.assignment_ref:
-                continue
-            history = source_host.cognition(source_assignment)
-            retired = {row.supersedes for row in history if row.supersedes}
-            for row in history:
-                if (
-                    not row.withdrawn and row.ref not in retired
-                    and set(row.field_basis_refs) <= visible_material
-                ):
-                    cognition[row.ref] = row
-        while incomplete := {
-            ref for ref, row in cognition.items()
-            if not set(row.basis_refs) <= visible_material | cognition.keys() | permitted.keys()
-        }:
-            for ref in incomplete:
-                del cognition[ref]
-        premises = {
-            (row.assignment_ref, row.premise_id): row.assessment_id for row in permitted.values()
-        }
-        selected = {}
-        for ref, row in reversed(tuple(permitted.items())):
-            if (
-                refs
-                and ref not in refs
-                and row.goal_id not in refs
-                and not set(bound.get(row.goal_id, ())).intersection(refs)
-            ):
-                continue
-            closure = {ref: row}
-            pending = [row]
-            valid = True
-            while pending and valid:
-                current_row = pending.pop()
-                if current_row.argument:
-                    for depends in set(current_row.argument.basis_refs) & permitted.keys():
-                        if depends not in closure:
-                            closure[depends] = permitted[depends]
-                            pending.append(permitted[depends])
-                for premise in current_row.proposal.requires_premise_refs:
-                    depends = premises.get((current_row.assignment_ref, premise))
-                    if depends is None:
-                        valid = False
-                        break
-                    if depends not in closure:
-                        closure[depends] = permitted[depends]
-                        pending.append(permitted[depends])
-            if valid and len(selected.keys() | closure.keys()) <= 8:
-                selected.update(closure)
-        selected_goals = {row.goal_id for row in selected.values()}
-        interpretations = {}
-        conflict_refs = {
-            row.argument.premise_conflict.invalidated_ref
-            for row in selected.values()
-            if row.argument and row.argument.premise_conflict
-        }
-        claim_subjects = {
-            row.argument.subject_ref for row in selected.values()
-            if row.argument and row.argument.subject_revision is not None
-        }
-        if (refs or conflict_refs or claim_subjects) and assignment is None:
-            current = self.current_epistemic()
-            eligible = {row.ref for row in current.interpretations}
-            interpretations = {
-                row["ref"]: row for row in session.epistemic.interpretations()
-                if row["ref"] in eligible and set(row["evidence_refs"]) <= evidence.keys()
-                and set(row["span_refs"]) <= spans.keys()
-            }
-            pending = list((set(refs) | conflict_refs | claim_subjects) & interpretations.keys())
-            pending.extend(ref for key in refs if key in hypotheses for ref in hypotheses[key].interpretation_refs)
-            relevant = set()
-            while pending:
-                ref = pending.pop()
-                if ref not in interpretations or ref in relevant:
-                    continue
-                relevant.add(ref)
-                pending.extend(interpretations[ref]["depends_on_interpretations"])
-            interpretations = {ref: row for ref, row in interpretations.items() if ref in relevant}
-            while incomplete := {
-                ref for ref, row in interpretations.items()
-                if not set(row["depends_on_interpretations"]) <= interpretations.keys()
-            }:
-                for ref in incomplete:
-                    del interpretations[ref]
-        own_goal = assignment.goal if assignment is not None else None
-        goal_refs = selected_goals | ({own_goal.goal_id} if own_goal is not None else set())
-        eligible_refs = (
-            hypotheses.keys() | goal_refs | selected.keys() | interpretations.keys() | cognition.keys()
-        )
-        if refs and not set(refs) <= eligible_refs:
-            raise ContractViolation("REASONING_REF_NOT_CURRENT_OR_VISIBLE")
-        hypothesis_refs = {
-            ref for goal_id in selected_goals for ref in bound.get(goal_id, ())
-        } | set(refs) | {
-            href for row in interpretations.values() for href in row["hypothesis_refs"]
-        }
-        if assignment:
-            hypothesis_refs.update(assignment.goal.hypothesis_refs)
-        else:
-            # Include explicitly declared competitors for the visible GDA hypotheses.
-            # HVA remains scoped to its delegated hypotheses.
-            selected_refs = set(hypothesis_refs)
-            hypothesis_refs.update(
-                other
-                for ref, row in hypotheses.items()
-                for rival in row.alternative_to
-                for other in (
-                    (rival,) if ref in selected_refs else (ref,) if rival in selected_refs else ()
-                )
-                if other in hypotheses
-            )
-        selected_hypotheses = [
-            row.model_dump(mode="json") for ref, row in hypotheses.items() if ref in hypothesis_refs
-        ][:8]
-        projected_goals = []
-        for ref in sorted(selected_goals):
-            outcome = outcomes[ref]
-            goal = assignments[outcome.assignment_ref].goal
-            view = outcome.model_dump(
-                mode="json",
-                include={
-                    "goal_id",
-                    "assignment_ref",
-                    "diagnosis_revision",
-                    "statement",
-                    "status",
-                    "applicable_assessment_refs",
-                    "basis_assessment_refs",
-                },
-            )
-            view["applicable_assessment_refs"] = sorted(
-                set(outcome.applicable_assessment_refs) & selected.keys()
-            )
-            view["basis_assessment_refs"] = sorted(
-                set(outcome.basis_assessment_refs) & selected.keys()
-            )
-            if not view["basis_assessment_refs"]:
-                view["status"] = None
-            if (
-                assignment is not None
-                and not view["basis_assessment_refs"]
-                and ref != assignment.goal.goal_id
-            ):
-                view["statement"] = "Earlier investigation"
-            projected_goals.append(
-                {
-                    "assessment": view,
-                    "hypothesis_refs": [h for h in bound.get(ref, ()) if h in hypotheses],
-                    "binding_current": all(
-                        h in hypotheses and (
-                            mechanism_binding_current(hypotheses[h], revision)
-                            if goal.mechanism_subject == h else hypotheses[h].last_revision == revision
-                        )
-                        for h, revision in session.hypothesis_bindings.get(
-                            outcome.assignment_ref, ()
-                        )
-                    ),
-                }
-            )
-        if own_goal is not None and own_goal.goal_id not in selected_goals:
-            projected_goals.append({
-                "assessment": {
-                    "goal_id": own_goal.goal_id, "statement": own_goal.question, "status": None,
-                    "assignment_ref": assignment.assignment_ref,
-                    "diagnosis_revision": own_goal.diagnosis_revision,
-                    "applicable_assessment_refs": [],
-                    "basis_assessment_refs": [],
-                },
-                "hypothesis_refs": list(own_goal.hypothesis_refs),
-                "binding_current": True,
-            })
-        cited = {
-            ref
-            for row in selected.values()
-            for ref in (
-                *row.proposal.evidence_refs,
-                *row.proposal.finding_refs,
-                *row.proposal.span_refs,
-                *row.grounding_span_refs,
-            )
-        } | {
-            ref
-            for row in selected_hypotheses
-            for ref in (
-                *row["evidence_refs"],
-                *row["span_refs"],
-                *row["basis_refs"],
-                *(
-                    ref
-                    for binding in (*row["supports"], *row["conflicts"])
-                    for ref in binding["basis_ids"]
-                ),
-            )
-        }
-        cited.update(
-            source for row in interpretations.values() for source in (*row["evidence_refs"], *row["span_refs"])
-        )
-        cited.update(ref for row in cognition.values() for ref in row.field_basis_refs)
-        cited.update(
-            basis
-            for ref, row in findings.items()
-            if ref in cited
-            for basis in row.evidence_refs
-        )
-        graph_revision = max((
-            0,
-            *(row["last_revision"] for row in selected_hypotheses),
-            *(row.case_revision for row in selected.values()),
-            *(row["revision"] for row in interpretations.values()),
-        ))
-        return build_explanation_graph(
-            case_id=session.case.case_id,
-            revision=graph_revision,
-            evidence_version=evidence_version(
-                session.epochs,
-                (row for ref in sorted(cited & evidence.keys())
-                 if (row := session.ledger.get(ref)) is not None),
-            ),
-            hypotheses=selected_hypotheses,
-            symptoms=session.case.task.goal.symptoms,
-            critical_unknowns=[],
-            evidence=[
-                {
-                    "evidence_id": ref,
-                    "observation_id": row.observation_id,
-                    "subject_key": row.subject_key,
-                }
-                for ref, row in evidence.items()
-                if ref in cited
-            ],
-            spans=[row.model_dump(mode="json") for ref, row in spans.items() if ref in cited],
-            findings=[
-                row.model_dump(mode="json") | {"epoch_match": "MATCH"}
-                for ref, row in findings.items()
-                if ref in cited
-            ],
-            interpretations=interpretations.values(),
-            assessment_records=(row for ref, row in records.items() if ref in selected),
-            verification_cognition=cognition.values(),
-            open_assessments=projected_goals,
-        )
-
-    def shared_claim_material(self, context: ContextPack) -> dict[str, tuple[str, ...]]:
-        session = self.session
-        records, _ = self.assessment_records(session.completed_assessments.values())
-        graph = self.reasoning_graph(context)
-        eligible = {node.id for node in graph.nodes if node.kind == "assessment_record"}
-        # Explicit lookups may have selected a different bounded neighborhood.
-        for ref in session.delivered_claims - eligible:
-            if ref in records:
-                try:
-                    selected = self.reasoning_graph(context, refs=(ref,))
-                except ContractViolation:
-                    continue
-                eligible.update(
-                    node.id for node in selected.nodes if node.kind == "assessment_record"
-                )
-        spans = {row.span_id: row.observation_id for row in context.retained_spans}
-        evidence_by_source: dict[str, list[str]] = {}
-        for row in context.evidence_summary:
-            if (
-                row.active
-                and row.epoch_match is not EpochMatch.MISMATCH
-                and row.fact.get("kind") == "raw_cli"
-            ):
-                evidence_by_source.setdefault(row.observation_id, []).append(row.evidence_id)
-        findings = {
-            row.finding.finding_id: row.finding.evidence_refs for row in context.finding_summary
-        }
-        premise_records = {(row.assignment_ref, row.premise_id): row for row in records.values()}
-        material = {}
-        for ref in sorted(eligible):
-            row = records[ref]
-            if row.proposal.assessment == "UNDETERMINED":
-                continue
-            basis = set()
-            pending = [row]
-            seen = set()
-            while pending:
-                source = pending.pop()
-                if source.assessment_id in seen:
-                    continue
-                seen.add(source.assessment_id)
-                proposal = source.proposal
-                basis.update(proposal.evidence_refs)
-                for finding in proposal.finding_refs:
-                    basis.update(findings.get(finding, ()))
-                for span in (*proposal.span_refs, *source.grounding_span_refs):
-                    basis.add(span)
-                    basis.update(evidence_by_source.get(spans.get(span, ""), ()))
-                pending.extend(
-                    premise_records[(source.assignment_ref, premise)]
-                    for premise in proposal.requires_premise_refs
-                )
-            if basis:
-                material[ref] = tuple(sorted(basis))
-        return material
-
-    def current_claim_evidence(
-        self, claim_material: Mapping[str, tuple[str, ...]], *, strict_epochs: bool = False,
-    ) -> set[str]:
-        session = self.session
-        refs = {
-            ref for claim in claim_material.keys() & session.delivered_claims
-            for ref in claim_material[claim]
-        }
-        current = set()
-        for ref in refs:
-            try:
-                session.resolve_general_evidence(
-                    ref, "report.evidence_refs", require_delivery=False, strict_epochs=strict_epochs,
-                )
-            except ReferenceIssue:
-                continue
-            current.add(ref)
-        return current
-
-    def interpretation_source_is_current(self, ref: str) -> bool:
-        session = self.session
-        if not self.question_basis_is_current(ref, frozenset(), verify_span=True):
-            return False
-        row = session.ledger.get(ref)
-        if row is None:
-            return ref.startswith("span:")
-        return any(
-            source.observation_id == row.observation_id and session.scope.observes(source.device)
-            for source in session.committed_observations
-        ) and (
-            row.fact.get("kind") not in ROUTE_PROJECTION_KINDS
-            or session.access is not None and session.access.projection_is_current(row)
-        )
-
     def current_epistemic(self) -> EpistemicStateSummary:
-        session = self.session
-        applicable_findings = frozenset(
-            finding.finding_id
-            for _, finding in session.current_pairs()
-            if finding.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}
-        )
-        summary = session.epistemic.summary(
-            current_answer_basis=lambda ref: self.question_basis_is_current(
-                ref, applicable_findings, verify_span=True,
-            ),
-        )
-        valid_evidence = {
-            item.evidence_id
-            for item in session.ledger.active_for_case(session.case.case_id)
-            if not any(
-                expected and observed and expected != observed
-                for expected, observed in (
-                    (session.epochs.config_epoch, item.version.config_epoch),
-                    (session.epochs.state_epoch, item.version.state_epoch),
-                )
-            )
-        }
-        valid_findings = {
-            finding.finding_id
-            for _, finding in session.current_pairs()
-            if set(finding.evidence_refs) <= valid_evidence
-        }
-        current_claims, _ = self.assessment_records(session.completed_assessments.values())
-        interpretations = {
-            row["ref"]: row for row in session.epistemic.interpretations()
-            if session.epistemic.interpretation_is_current(
-                row["ref"], row["revision"], self.interpretation_source_is_current,
-            )
-        }
-        structure = self.structural_projection().citation_basis() if session.network_context.nodes else {}
-        pins_by_hypothesis = topology_citation_pins(session.trace.events)
-        cognition_status = {
+        summary = self.session.epistemic.summary()
+        statuses = {
             node["ref"]: node["status"]
-            for node in (self.cognition_graph(bounded=False) or {})["nodes"]
-            if node["kind"] == "hypothesis" and node["ref"] in session.epistemic.hypothesis_evaluation_basis
-        } if session.epistemic.hypothesis_evaluation_basis else {}
-        hypotheses = []
-        for row in summary.hypotheses:
-            if cognition_status.get(row.ref) == "UNASSESSED":
-                row = row.model_copy(update={"evidence_assessment": None})
-            pins = dict(session.epistemic._hypotheses[row.ref].current.interpretation_revisions)
-            hypotheses.append(project_hypothesis_basis(
-                row,
-                lambda ref, pins=pins: (
-                    ref in current_claims
-                    or ref in valid_findings
-                    or ref in valid_evidence
-                    or (ref in structure
-                        and structure[ref] == pins_by_hypothesis.get(row.ref, {}).get(ref))
-                    or (ref in interpretations and pins.get(ref) == interpretations[ref]["revision"])
-                    or (ref.startswith("span:") and session.access is not None
-                        and session.access.assessment_span_source(ref) is not None)
-                ),
-            ))
-        return summary.model_copy(update={
-            "hypotheses": tuple(hypotheses),
-            "interpretations": tuple(CandidateInterpretationView(
-                ref=row["ref"],
-                statement=row["claim_text"],
-                basis_refs=(*row["evidence_refs"], *row["span_refs"], *row["depends_on_interpretations"]),
-                hypothesis_refs=row["hypothesis_refs"],
-                relation_to_hypothesis=row["relation_to_hypothesis"],
-                target_objects=row["target_objects"],
-                knowledge_refs=row["knowledge_refs"],
-                unresolved_preconditions=row["unresolved_preconditions"],
-                supersedes_ref=row.get("supersedes_ref"),
-            ) for row in interpretations.values()),
-        })
-
-    def current_direct_assessment(self, ref: str) -> bool:
-        session = self.session
-        binding = session.delivered_direct_assessments.get(ref)
-        if binding is None or (completed := session.completed_assessments.get(binding[0])) is None:
-            return False
-        host, assignment = completed
-        assessment = host.assessment_projection(assignment)
-        return (
-            assessment is not None
-            and assessment.status in {"SUPPORTED", "REFUTED"}
-            and ref in assessment.basis_assessment_refs
-        )
-
-    def direct_answer_basis(
-        self,
-        question: CriticalUnknownStateSummary | None,
-        refs: tuple[str, ...],
-    ) -> tuple[str, set[str]] | None:
-        session = self.session
-        if question is None:
-            return None
-        for assessment_ref, (goal_id, question_id) in session.delivered_direct_assessments.items():
-            if question.question_id != question_id:
-                continue
-            assignment = session.completed_assessments[goal_id][1]
-            if question.question.strip() != assignment.goal.question.strip():
-                continue
-            report = session.completed_reports[goal_id]
-            row = next(
-                row for row in report.accepted_assessments if row.assessment_id == assessment_ref
-            )
-            sources = {
-                *row.proposal.span_refs,
-                *row.proposal.finding_refs,
-                *row.proposal.evidence_refs,
-            }
-            if (
-                assessment_ref in refs or (sources and sources <= set(refs))
-            ) and self.current_direct_assessment(assessment_ref):
-                return assessment_ref, sources | {assessment_ref}
-        return None
-
-    def question_basis_is_current(
-        self,
-        ref: str,
-        finding_refs: frozenset[str],
-        *,
-        verify_span: bool = False,
-    ) -> bool:
-        session = self.session
-        if ref in finding_refs:
-            return True
-        if ref.startswith("assess:"):
-            return self.current_direct_assessment(ref)
-        if ref.startswith("receipt:"):
-            return session.access is not None and bool(
-                session.access.delivered_answer_receipts(ref, verify_archive=verify_span)
-            )
-        if ref.startswith("span:"):
-            if session.access is None or not session.access.delivered_span(ref, substantive=True):
-                return False
-            return not verify_span or session.access.assessment_span_source(ref) is not None
-        row = session.ledger.get(ref)
-        if row is None or ref not in session.active_evidence_ids():
-            return False
-        if any(
-            expected is not None and getattr(row.version, key) != expected
-            for key, expected in session.epochs.model_dump().items()
-        ):
-            return False
-        return any(
-            source.observation_id == row.observation_id
-            and source.status is ObservationStatus.SUCCEEDED
-            and not source.truncated
-            and session.permits_general_source(source)
-            for source in session.committed_observations
-        )
+            for node in (self.cognition_graph(bounded=False) or {}).get("nodes", ())
+            if node["kind"] == "hypothesis"
+        }
+        return EpistemicStateSummary(hypotheses=tuple(
+            row.model_copy(update={
+                "evidence_assessment": None if statuses.get(row.ref) == "UNASSESSED"
+                else row.evidence_assessment,
+            })
+            for row in summary.hypotheses
+        ))
 
     def supervisor_pack(self) -> ContextPack:
-        context = self.pack()
-        return context.model_copy(
-            update={
-                "reasoning_graph": (
-                    self.reasoning_graph(context) if self.session.completed_assessments else None
-                ),
-                "cognition_graph": self.cognition_graph(),
-            }
-        )
+        return self.pack().model_copy(update={"cognition_graph": self.cognition_graph()})
 
     def cognition_material(self, ref: str, field: str, *, delivered: bool = False) -> str:
         session = self.session
@@ -867,12 +220,12 @@ class DiagnosisContextProjector:
             delivered=ref in delivered_report_refs(session.trace.events), directional=directional,
         )
 
-    def cognition_graph(self, *, bounded: bool = True) -> dict | None:
+    def cognition_graph(self, refs: tuple[str, ...] = (), *, bounded: bool = True) -> dict | None:
         if not self.session.epistemic.has_cognition:
             return None
         return cognition_view(
-            self.session.epistemic, self.cognition_material, bounded=bounded,
-            resolve_report=self.hypothesis_report,
+            self.session.epistemic, self.cognition_material, bounded=bounded and not refs,
+            resolve_report=self.hypothesis_report, focus_refs=refs,
         )
 
     def replay_commands(self, devices: Collection[str], *, cli_allowed: bool) -> dict[str, JsonValue] | None:
@@ -915,12 +268,6 @@ class DiagnosisContextProjector:
         pairs = session.current_pairs() if goal is None else ()
         active_ids = session.active_evidence_ids()
         state = self.current_epistemic() if goal is None else EpistemicStateSummary()
-        declared_evidence = tuple(
-            ref for row in state.hypotheses for ref in row.evidence_refs if ref in active_ids
-        )
-        finding_evidence = tuple(
-            ref for ref in _approved_turn_detail_evidence_ids(state, pairs) if ref in active_ids
-        )
         scoping_evidence = (
             (*goal.evidence_refs, *evidence_refs)
             if goal
@@ -1036,8 +383,6 @@ class DiagnosisContextProjector:
                 dict.fromkeys(
                     (
                         *(ref for ref in scoping_evidence if ref in active_ids),
-                        *declared_evidence,
-                        *finding_evidence,
                     )
                 )
             ),
@@ -1080,17 +425,6 @@ class DiagnosisContextProjector:
                 state_skills.take_feedback() if goal is None or take_skill_feedback else None
             ),
             retained_spans=projection_access.spans() if projection_access else (),
-            hypotheses={
-                row.ref: (
-                    *row.evidence_refs,
-                    *(
-                        ref
-                        for binding in (*row.supports, *row.conflicts)
-                        for ref in binding.basis_ids
-                    ),
-                )
-                for row in state.hypotheses
-            },
             focus=focus,
         )
         context_needs = result.context_needs
@@ -1188,20 +522,7 @@ class DiagnosisContextProjector:
                     for item in result.finding_summary
                     if item.epoch_match is EpochMatch.MATCH and not item.unavailable_evidence_refs
                 ),
-                # L4-P1：持久认识状态随 Pack 投影，Agent 能看到跨轮假设/未知历史，
-                # 不需要靠自己的 memory 重建“这条未知之前是否已解决”。
                 "epistemic_state": state,
-                "question_result": (
-                    session.latest_question_result.model_copy(
-                        update={"requires_disposition": False}
-                    )
-                    if session.latest_question_result is not None
-                    and session.latest_question_result.link.action_ref
-                    in session.acknowledged_question_results
-                    else session.latest_question_result
-                )
-                if goal is None
-                else None,
                 "authorized_investigation": {
                     **({"static_replay": replay} if replay is not None else {}),
                     "network_view_capabilities": session.network_view_capabilities(permitted),
@@ -1284,7 +605,7 @@ class DiagnosisContextProjector:
                         "raw_text_authorized": session.allow_model_raw_output,
                         "remaining": projection_access.remaining(),
                         "query_topology": True,
-                        "get_reasoning_graph": goal is None,
+                        "get_cognition_graph": goal is None,
                     }
                     if projection_access
                     else {}
@@ -1327,65 +648,24 @@ class DiagnosisContextProjector:
                 row.pop("revision", None)
         return view
 
-    def decision_input(
-        self,
-        context: ContextPack,
-        *,
-        category: DiagnosisDecision = DiagnosisDecision.CONTINUE,
-        state: EpistemicStateSummary | None = None,
-        turn: DiagnosisTurn | None = None,
-        claim_material: Mapping[str, tuple[str, ...]] | None = None,
-    ) -> DiagnosisDecisionInput:
+    def decision_input(self, context: ContextPack) -> DiagnosisDecisionInput:
         session = self.session
-        state = state if state is not None else context.epistemic_state
-        proposal = turn.decision_proposal if turn else None
-        handled = (
-            {
-                ref
-                for row in proposal.contradictions
-                for ref in (*row.evidence_refs, *row.finding_refs)
-            }
-            if proposal
-            else set()
-        )
-        active_evidence = set(session.current_general_evidence(strict_epochs=True))
-        if claim_material:
-            active_evidence.update(self.current_claim_evidence(claim_material, strict_epochs=True))
-        if handled and claim_material:
-            for ref, material in claim_material.items():
-                sources = active_evidence.intersection(material)
-                if sources and sources <= handled:
-                    handled.add(ref)
-        return build_decision_input(
+        return DiagnosisDecisionInput(
             case_id=session.case.case_id,
             case_revision=session.case.revision,
             scope_revision=context.investigation_scope.revision,
-            decision_category=category.value,
             evidence_version=evidence_version(
                 session.epochs, session.ledger.active_for_case(session.case.case_id)
             ),
-            hypotheses=[row.model_dump(mode="json") for row in state.hypotheses],
-            critical_unknowns=[row.model_dump(mode="json") for row in state.critical_unknowns],
-            available_evidence=frozenset(active_evidence),
             budget_used={key.value: value for key, value in session.budget.used.items()},
             budget_limits={key.value: value for key, value in session.budget.limits.items()},
             constraints=tuple(sorted(session.case.task.excluded_fault_targets)),
-            selected_refs=frozenset(proposal.selected_hypotheses if proposal else ()),
-            grounded_anchor_refs=frozenset(row.hypothesis_ref for row in proposal.anchors)
-            if proposal
-            else frozenset(),
-            handled_conflicts=frozenset(handled),
         )
 
     def model_input(self, context: ContextPack) -> JsonValue:
         session = self.session
         self.model_context = context
         self.general_scoping = context.scoping_result
-        self.general_question_result = context.question_result
-        self.general_questions = [
-            {"question_id": row.question_id, "ref": row.ref, "disposition": row.disposition}
-            for row in context.epistemic_state.critical_unknowns
-        ]
         self.general_knowledge = tuple(
             session.skill_state.canonical_ref(item) for item in context.knowledge_slices
         )
@@ -1429,23 +709,6 @@ class DiagnosisContextProjector:
         )
         for field in ("case_revision", "scope_revision", "evidence_version"):
             decision.pop(field, None)
-        records, _ = self.assessment_records(session.completed_assessments.values())
-        decision["current_hva_assessment_ids"] = sorted(records)
-        decision["verification_goal_critiques"] = [
-            {"goal_id": checkpoint.assignment.goal.goal_id, "ref": row.ref,
-             "kind": row.goal_critique, "statement": row.statement}
-            for checkpoint in session.epistemic_commits[-8:]
-            if checkpoint.termination == "REPORTED" and checkpoint.epochs == session.epochs
-            and checkpoint.task == session.case.task
-            and checkpoint.context.scope_revision == session.scope.revision
-            and (report := session.completed_reports.get(checkpoint.assignment.goal.goal_id))
-            and report.agent_reported and not report.interaction_error
-            for row in checkpoint.cognition
-            if row.ref in report.cognition_refs
-            and row.goal_critique is not None and not row.withdrawn
-        ][-8:]
-        material = self.shared_claim_material(context) if records else {}
-        decision["directional_hva_assessment_ids"] = sorted(material)
         decision["conclusion_readiness"] = {}
         delivered = delivered_report_refs(session.trace.events)
         if context.epistemic_state.hypotheses:
@@ -1462,72 +725,11 @@ class DiagnosisContextProjector:
                         "SATISFIED" if refs else "CONTESTED" if refutations
                         else "REQUIRES_INDEPENDENT_HVA_REPORT"
                     ),
-                    "unresolved_necessary_conditions": sorted(
-                        set(hypothesis.necessary_unknown_refs) - {
-                            row.ref for row in context.epistemic_state.critical_unknowns
-                            if row.disposition == "ANSWERED"
-                        }
-                    ),
                 }
         decision["verification_reports"] = [
             report_wire(report) for report in session.completed_reports.values()
             if report.report_ref in delivered
         ][-12:]
-        questions = context.epistemic_state.critical_unknowns
-        latest = context.question_result
-        decision["investigation_focus"] = {
-            "pending_question_results": [
-                {
-                    "question_ref": ref,
-                    "result_ref": pending.link.action_ref,
-                    "status": pending.status,
-                    "outcome": pending.outcome,
-                    "evidence_refs": list(pending.evidence_refs),
-                    "finding_refs": list(pending.finding_refs),
-                    "assessment_refs": list(pending.assessment_refs),
-                }
-                for ref, pending in session.pending_question_results.items()
-            ],
-            "last_targeted_question": next(
-                (
-                    row.question
-                    for row in questions
-                    if latest is not None and row.question_id == latest.link.question_id
-                ),
-                None,
-            ),
-            "established_answers": [
-                {
-                    "question_ref": row.ref,
-                    "question": row.question,
-                    "answer": row.answer,
-                    "basis_refs": list(row.answer_basis_refs),
-                }
-                for row in sorted(questions, key=lambda item: item.last_revision, reverse=True)
-                if row.disposition == "ANSWERED"
-            ][:4],
-            "open_question_refs": [row.ref for row in questions if row.disposition == "OPEN"][:8],
-            "applicable_direct_report_answers": [
-                {
-                    "basis_ref": row.assessment_id,
-                    "question_ref": latest.link.question_ref,
-                    "explanation": row.proposal.explanation,
-                    "limitations": list(row.proposal.limitations),
-                }
-                for row in session.question_report.accepted_assessments
-                if row.direct_goal_answer
-                and row.assessment_id in latest.assessment_refs
-                and row.assessment_id
-                in session.question_report.agent_assessment.basis_assessment_refs
-            ]
-            if (
-                latest is not None
-                and session.question_report is not None
-                and session.question_report.agent_assessment is not None
-                and session.question_report.agent_assessment.status in {"SUPPORTED", "REFUTED"}
-            )
-            else [],
-        }
         current_stalls = [
             record
             for (scope_key, _), record in self.progress.stalled_actions.items()
@@ -1598,7 +800,6 @@ class DiagnosisContextProjector:
             },
             "verification_request_guidance": (
                 "Use authorized material or an executable collection path. "
-                "A local goal may omit question_ref."
             ),
             "authorized_network_operations": list[JsonValue](sorted(allowed_reads))
             if read_unavailable is None else [],
@@ -1612,16 +813,12 @@ class DiagnosisContextProjector:
             availability["read_gate_guidance"] = {
                 "hypothesis_refs": [
                     row.ref for row in state.hypotheses
-                    if row.assessment not in {"REFUTED", "RETIRED"}
-                    and row.investigation_priority != "STOPPED"
+                    if row.evidence_assessment != "REFUTED"
                 ],
-                "open_question_refs": [
-                    row.ref for row in state.critical_unknowns if row.disposition == "OPEN"
-                ][:8],
                 "next_step": (
                     "GDA physical reads, including delegated Scoping reads, await a valid HVA "
                     "handoff. Propose verify_open with a concrete target and authorized material "
-                    "or collection needs. A local goal may omit question_ref. Pool queries, "
+                    "or collection needs. Pool queries, "
                     "reasoning revisions and abstain remain available."
                 ),
             }
@@ -1641,12 +838,10 @@ class DiagnosisContextProjector:
             row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
             for row in context.finding_summary
         )
-        finding_refs = frozenset(row.finding.finding_id for row in context.finding_summary)
-        delivered = any(self.question_basis_is_current(ref, finding_refs)
-                        for ref in session.delivered_question_basis)
+        delivered = bool(session.current_general_evidence(strict_epochs=True))
         access = session.access
         if material or delivered or (access is not None and access.delivered_windows()):
-            paths.append("Revise reasoning using applicable delivered evidence or assessments.")
+            paths.append("Revise reasoning using applicable delivered evidence or reports.")
         archive = False
         if access is not None and access.available(BudgetResource.EVIDENCE_ACCESS) > 0:
             for row in context.observation_summary:

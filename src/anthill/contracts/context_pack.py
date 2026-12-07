@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, JsonValue, StringConstraints
 
+from anthill.contracts.cognition import Hypothesis
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import DiagnosisGoal
 from anthill.contracts.claims import AtomicClaim
@@ -18,9 +19,7 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.evidence import Coverage, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.explanation import ExplanationGraphSummary, HypothesisBasis
 from anthill.contracts.findings import VerificationFinding
-from anthill.contracts.goals import EvidenceAssessment
 from anthill.contracts.intent import NetworkIntent
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ArchiveStatus, NormalizationStatus, RawOutputRef
@@ -191,13 +190,6 @@ class FindingSummary(StrictModel):
     unavailable_evidence_refs: tuple[str, ...] = ()
 
 
-class HypothesisLineage(StrictModel):
-    """Count physical observations underlying a hypothesis’s cited Evidence."""
-
-    hypothesis_ref: str
-    lineage: EvidenceLineage = EvidenceLineage()
-
-
 class CapabilitySummary(StrictModel):
     """任务允许提议的已注册能力，具体读取仍由 Host 准入。"""
 
@@ -329,109 +321,17 @@ class PackCapabilityTransparency(StrictModel):
     observed_evidence_operations: tuple[str, ...] = ()
 
 
-class HypothesisAssessmentAudit(StrictModel):
-    """A recorded change to an admitted hypothesis."""
+class HypothesisStateSummary(Hypothesis):
+    """A projection of the current hypothesis and its record revisions."""
 
-    revision: int
-    previous_assessment: str | None = None
-    assessment: str = ""
-    explanation_status: str | None = None
-    mechanism_changed: bool = False
-    fault_targets_changed: bool = False
-
-
-class HypothesisStateSummary(StrictModel):
-    """Case projection of an admitted hypothesis, its material and revision history."""
-
-    investigation_priority: Literal["PRIMARY", "COMPETING", "DEPRIORITIZED", "STOPPED"] | None = None
-    ref: str
-    assessment: str
-    rationale: str = ""
-    mechanism: str = ""
-    evidence_refs: tuple[str, ...] = ()
-    span_refs: tuple[str, ...] = ()
-    basis_refs: tuple[str, ...] = ()
-    interpretation_refs: tuple[str, ...] = ()
-    fault_targets: tuple[str, ...] = ()
-    explanation_status: str | None = None
-    unresolved_preconditions: tuple[str, ...] = ()
-    necessary_unknown_refs: tuple[str, ...] = ()
-    most_specific_localization: str | None = None
-    alternative_to: tuple[str, ...] = ()
-    evidence_assessment: EvidenceAssessment | None = None
-    supports: tuple[HypothesisBasis, ...] = ()
-    conflicts: tuple[HypothesisBasis, ...] = ()
-    unavailable_assessment_basis: tuple[str, ...] = ()
-    audits: tuple[HypothesisAssessmentAudit, ...] = ()
+    mechanism_version: int = 1
     first_revision: int = 0
     last_revision: int = 0
     revisions: tuple[int, ...] = ()
 
 
-class QuestionActionLink(StrictModel):
-    action_ref: str
-    question_id: str
-    question_ref: str
-    revision: int
-    action: str
-
-
-class QuestionInvestigationResult(StrictModel):
-    link: QuestionActionLink
-    outcome: Literal["EXECUTED", "REJECTED"]
-    status: str
-    error_code: str | None = None
-    observation_refs: tuple[str, ...] = ()
-    evidence_refs: tuple[str, ...] = ()
-    span_refs: tuple[str, ...] = ()
-    finding_refs: tuple[str, ...] = ()
-    assessment_refs: tuple[str, ...] = ()
-    requires_disposition: bool = False
-
-
-class CriticalUnknownStateSummary(StrictModel):
-    """Current investigation question and its admitted disposition."""
-
-    ref: str
-    question_id: str | None = None
-    question: str
-    questions: tuple[str, ...] = ()
-    hypothesis_refs: tuple[str, ...] = ()
-    investigation_value: str | None = None
-    target_objects: tuple[str, ...] = ()
-    disposition: Literal["OPEN", "ANSWERED", "DROPPED"] = "OPEN"
-    disposition_reason: str | None = None
-    answer: str | None = None
-    answer_basis_refs: tuple[str, ...] = ()
-    latest_investigation: QuestionInvestigationResult | None = None
-    supersedes_ref: str | None = None
-    superseded_by: str | None = None
-    first_revision: int = 0
-    last_revision: int = 0
-
-
-class CandidateInterpretationView(StrictModel):
-    ref: str
-    statement: str
-    basis_refs: tuple[str, ...]
-    hypothesis_refs: tuple[str, ...] = ()
-    relation_to_hypothesis: Literal["INDICATES", "COUNTERINDICATES"] | None = None
-    target_objects: tuple[str, ...] = ()
-    knowledge_refs: tuple[str, ...] = ()
-    unresolved_preconditions: tuple[str, ...] = ()
-    supersedes_ref: str | None = None
-
-
 class EpistemicStateSummary(StrictModel):
-    r"""L4-P1 Case 级持久认识状态投影（宿主侧确定性累加）。
-
-    只包含经 `_review_turn` 受理的假设/未知，与经验证报告决议的解析——
-    两个权威来源都不是模型自述。默认空元组。
-    """
-
     hypotheses: tuple[HypothesisStateSummary, ...] = ()
-    interpretations: tuple[CandidateInterpretationView, ...] = ()
-    critical_unknowns: tuple[CriticalUnknownStateSummary, ...] = ()
 
 
 class ReadFeedback(StrictModel):
@@ -503,7 +403,6 @@ class ContextPack(StrictModel):
     不断言跨源独立，也不删除任何语义不同的事实。归入 `evidence_summary` 一起
     交给 L4，使“多次独立交叉验证”的表述落到真实采样次数。
     """
-    hypothesis_lineage: tuple[HypothesisLineage, ...] = ()
     r"""**假设级**谱系去重投影（Phase 2，经 E-C-H 引用聚合）。
 
     L4 提出 Hypothesis 后，按 `finding_refs → findings → evidence_refs →
@@ -527,11 +426,9 @@ class ContextPack(StrictModel):
     budget_stage: Literal["INITIALIZATION", "VERIFICATION"]
     remaining_budget: dict[BudgetResource, int]
     read_feedback: ReadFeedback | None = None
-    question_result: QuestionInvestigationResult | None = None
     authorized_investigation: dict[str, JsonValue] = {}
     observation_summary: tuple[ObservationSummary, ...] = ()
     omitted_observations: int = 0
-    reasoning_graph: ExplanationGraphSummary | None = None
     scoping_result: ScopingResult | None = None
     path_result: PathResult | None = None
     prior_path_goals: tuple[PathGoal, ...] = ()

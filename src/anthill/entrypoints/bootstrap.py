@@ -1,6 +1,6 @@
 """Composition root for initialization, scripted verification and live diagnosis."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from os import environ
 from pathlib import Path
 
@@ -12,13 +12,11 @@ from anthill.case.orchestration.dynamic_scoping import DELEGATED_SCOPING_LIMITS,
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.goals import VerificationTurnProposal
-from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.entrypoints.pipeline import deepseek_thinking_enabled, trace_action_tags_enabled
 from anthill.infrastructure.agent_backends.structured_openai import (
     OpenAIStructuredModel,
 )
 from anthill.network.environment import DEFAULT_DOTENV_PATH, LabEnvironment
-from anthill.repair.workflow import RepairAudit
 
 
 def build_application(
@@ -90,21 +88,3 @@ def build_application(
         trace_action_tags=trace_action_tags or trace_action_tags_enabled(trace_config),
         first_action_batch=first_action_batch,
     )
-
-
-def build_repair_model(
-    dotenv_path: Path, model: str | None,
-) -> tuple[Callable[[RepairAudit, AgentRoleRegistry], OpenAIStructuredModel], bool]:
-    config = {**dotenv_values(dotenv_path), **environ}
-    api_key = config.get("OPENAI_API_KEY")
-    if not api_key:
-        raise ValueError("OPENAI_API_KEY is required for model-backed repair")
-    thinking = deepseek_thinking_enabled(config)
-
-    def factory(audit: RepairAudit, roles: AgentRoleRegistry) -> OpenAIStructuredModel:
-        return OpenAIStructuredModel(
-            audit, api_key=api_key, base_url=config.get("OPENAI_BASE_URL"),
-            model=model, roles=roles, deepseek_thinking=thinking,
-        )
-
-    return factory, config.get("ANTHILL_ALLOW_MODEL_RAW_OUTPUT", "1") == "1"

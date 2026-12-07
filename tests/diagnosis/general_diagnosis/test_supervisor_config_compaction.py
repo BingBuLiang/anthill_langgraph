@@ -5,7 +5,6 @@ from pydantic import BaseModel
 
 from anthill.contracts.context_pack import (
     EpistemicStateSummary,
-    HypothesisAssessmentAudit,
     HypothesisStateSummary,
 )
 from anthill.diagnosis.general_diagnosis.supervisor import (
@@ -63,31 +62,6 @@ def test_compaction_preserves_all_records_and_isolates_sources():
     assert len(dumps(compact)) < len(dumps(original))
 
 
-def test_diagnosis_view_preserves_open_obligations_and_schema_constraints():
-    original = {
-        "available_capabilities": [{"operation": "READ", "parameters": {
-            "title": "Read", "description": "x" * 300, "type": "object",
-            "properties": {"table": {"type": "string", "enum": ["loc-rib"],
-                                      "description": "Choose a table."}},
-            "required": ["table"],
-        }}],
-        "epistemic_state": {"critical_unknowns": [
-            {"ref": "u1", "question": "q", "disposition": "ANSWERED", "answer": "a",
-             "answer_basis_refs": ["e1"],
-             "latest_investigation": {"evidence_refs": ["e1"]}},
-            {"ref": "u2", "question": "q2", "disposition": "OPEN",
-             "latest_investigation": {"evidence_refs": ["e2"]}},
-        ]},
-    }
-    compact = _compact_diagnosis_view(deepcopy(original))
-    schema = compact["available_capabilities"][0]["parameters"]
-    assert "title" not in schema and "description" not in schema
-    assert schema["required"] == ["table"]
-    assert schema["properties"]["table"]["enum"] == ["loc-rib"]
-    answered, opened = compact["epistemic_state"]["critical_unknowns"]
-    assert "latest_investigation" not in answered
-    assert answered["answer_basis_refs"] == ["e1"]
-    assert opened == original["epistemic_state"]["critical_unknowns"][1]
 
 
 async def test_supervisor_sends_compacted_view_without_changing_pack():
@@ -112,10 +86,8 @@ async def test_supervisor_sends_compacted_view_without_changing_pack():
     pack = Pack(
         evidence_summary=rows,
         epistemic_state=EpistemicStateSummary(hypotheses=(HypothesisStateSummary(
-            ref="H1", assessment="SUPPORTED", mechanism="route filtering",
-            unresolved_preconditions=("check route",), alternative_to=("H2",),
-            evidence_refs=("ev:state",), explanation_status="INCOMPLETE",
-            audits=(HypothesisAssessmentAudit(revision=1, assessment="SUPPORTED"),),
+            ref="H1", evidence_assessment="SUPPORTED", mechanism="route filtering",
+            rationale="A local policy may cause route filtering.",
             revisions=(1,),
         ),)),
     )
@@ -128,16 +100,9 @@ async def test_supervisor_sends_compacted_view_without_changing_pack():
     assert payloads[0]["formal_verification_operations"] == ["READ_BGP_ROUTE", "READ_DEVICE_CONFIG"]
     assert result.code == "ABSTAIN"
     assert pack.model_dump(mode="json") == before
-    assert before["epistemic_state"]["hypotheses"][0]["assessment"] == "SUPPORTED"
-    assert before["epistemic_state"]["hypotheses"][0]["audits"]
     [hypothesis] = payloads[0]["context_pack"]["epistemic_state"]["hypotheses"]
     assert hypothesis["ref"] == "H1" and hypothesis["mechanism"] == "route filtering"
-    assert hypothesis["assessment"] == "SUPPORTED" and "audits" not in hypothesis
-    assert "revisions" not in hypothesis
-    assert hypothesis["unresolved_preconditions"] == ["check route"]
-    assert hypothesis["alternative_to"] == ["H2"]
-    assert hypothesis["evidence_refs"] == ["ev:state"]
-    assert hypothesis["explanation_status"] == "INCOMPLETE"
+    assert hypothesis["evidence_assessment"] == "SUPPORTED"
     view = _compact_diagnosis_view(payloads[0]["context_pack"])
     assert any(row.get("group_type") == "shared_config_evidence"
                for row in view["evidence_summary"])

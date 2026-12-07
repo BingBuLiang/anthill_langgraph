@@ -414,12 +414,10 @@ async def test_reordered_and_duplicated_issues_stop_as_the_same_failure():
     assert rows[1]["decision"] == "REPEATED_SCHEMA_ERROR"
 
 
-def test_model_context_compacts_capabilities_and_assessments_without_losing_data():
-    import json
+def test_model_context_compacts_capabilities_without_losing_data():
     from copy import deepcopy
 
     from anthill.diagnosis.agents.native_tools import compact_model_context
-    from anthill.diagnosis.hypothesis_verification.planner import _compact_assessment_records
 
     schema = {
         "title": "Read", "description": "detail " * 100, "type": "object",
@@ -441,25 +439,9 @@ def test_model_context_compacts_capabilities_and_assessments_without_losing_data
     assert "description" not in parameters and "title" not in parameters
     assert original["available_capabilities"][0]["parameters"] == schema
 
-    assessments = [
-        {"assessment_id": f"a{i}", "case_id": "case", "goal_id": "goal",
-         "assignment_ref": "assignment", "authority": "agent",
-         "proposal": {"assessment": "SUPPORTED", "basis_refs": [f"ev{i}"]}}
-        for i in range(12)
-    ]
-    before = deepcopy(assessments)
-    projected = _compact_assessment_records(assessments)
-    assert projected == [
-        {"assessment_id": row["assessment_id"], "proposal": row["proposal"]} for row in before
-    ]
-    assert assessments == before
-    assert len(json.dumps(projected)) < len(json.dumps(before))
-
 
 
 async def test_verifier_wire_receives_compacted_progress_and_context():
-    from anthill.contracts.goals import AssessmentPremise, AssessmentRecord
-
     assignment, runtime, context = harness()
     context.model_dump.return_value = {"available_capabilities": [{
         "operation": READ_BGP_ROUTE, "parameters": {
@@ -468,15 +450,6 @@ async def test_verifier_wire_receives_compacted_progress_and_context():
             "properties": {"prefix": {"type": "string", "minLength": 1}},
         },
     }]}
-    records = tuple(AssessmentRecord(
-        assessment_id=f"assessment:{i}", case_id="case", goal_id="goal",
-        assignment_ref="assignment", producer_ref="assignment", case_revision=1,
-        scope_revision=1, admitted_at=NOW,
-        proposal=AssessmentPremise(
-            statement=f"premise {i}", premise_role="FACTUAL", assessment="SUPPORTED",
-            conclusion_scope="scope", explanation="Supported by evidence.",
-        ),
-    ) for i in range(8))
     payloads = []
 
     class Model:
@@ -485,46 +458,12 @@ async def test_verifier_wire_receives_compacted_progress_and_context():
             return native_call("report", {"status": None, "rationale": "Finished."})
 
     planner = build_planner(Model(), assignment, runtime, context)
-    progress = VerificationProgress(rounds=1, findings=(), gaps=(), admitted_assessments=records)
+    progress = VerificationProgress(rounds=1, findings=(), gaps=("A related route needs investigation.",))
     await planner.propose_next(assignment.goal, progress)
     payload = payloads[0]
     parameters = payload["context"]["available_capabilities"][0]["parameters"]
     assert "description" not in parameters
     assert parameters["properties"]["prefix"]["minLength"] == 1
-    assert [row["assessment_id"] for row in payload["progress"]["admitted_assessments"]] == [
-        row.assessment_id for row in records
-    ]
-    assert all("assignment_ref" not in row for row in payload["progress"]["admitted_assessments"])
-    assert progress.admitted_assessments == records
+    assert payload["progress"]["rounds"] == 1
+    assert payload["progress"]["gaps"] == ["A related route needs investigation."]
     assert payload["allowed_operations"] == sorted(assignment.allowed_operations)
-
-
-def test_general_feedback_projects_only_current_assessment_records():
-    from anthill.contracts.goals import AssessmentPremise, AssessmentRecord, VerificationReport
-    from anthill.diagnosis.general_diagnosis.supervisor import _compact_verification_feedback
-
-    records = tuple(AssessmentRecord(
-        assessment_id=f"a{i}", case_id="case", goal_id="goal", assignment_ref="assignment",
-        producer_ref="assignment", case_revision=1, scope_revision=1, admitted_at=NOW,
-        proposal=AssessmentPremise(
-            statement=f"premise {i}", premise_role="FACTUAL", assessment="SUPPORTED",
-            conclusion_scope="scope", explanation="Supported by evidence.",
-        ),
-    ) for i in range(8))
-    report = VerificationReport(
-        goal_id="goal", case_id="case", assignment_ref="assignment", status="UNRESOLVED",
-        answer="Further evidence required", decision_impact="Continue", stop_reason="GAP",
-        rounds=1, accepted_assessments=records, current_assessment_refs=("a0", "a1"),
-    )
-    before = report.model_dump(mode="json")
-    projected = _compact_verification_feedback(report, directional=("a1",))
-    assert [row["assessment_id"] for row in projected["accepted_assessments"]] == [
-        row.assessment_id for row in records[:2]
-    ]
-    assert [row["proposal"] for row in projected["accepted_assessments"]] == [
-        row.proposal.model_dump(mode="json", exclude_defaults=True) for row in records[:2]
-    ]
-    assert projected["current_assessment_refs"] == ["a0", "a1"]
-    assert projected["directional_assessment_refs"] == ["a1"]
-    assert "neutral basis" in projected["citation_guidance"]
-    assert report.model_dump(mode="json") == before

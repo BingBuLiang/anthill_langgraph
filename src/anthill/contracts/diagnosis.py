@@ -28,7 +28,7 @@ class FaultAnchor(StrictModel):
     evidence_ref: Text
     span_ref: Text | EvidenceQuote | None = Field(
         default=None,
-        description="A retained stdout span or an exact quote from the anchored observation.",
+        description="A retained stdout span, a delivered receipt with optional byte coordinates, or an exact quote from the anchored observation.",
     )
     contribution: Text
     destination: Text | None = None
@@ -131,32 +131,6 @@ class SkillLoadProposal(StrictModel):
         return self
 
 
-class CandidateInterpretation(StrictModel):
-    """Agent's evidence-grounded candidate interpretation of raw observations (SDO-P3).
-
-    Never constitutes a deterministic Fact, EvidenceRecord, or VerificationFinding.
-    """
-
-    ref: Text = Field(max_length=64)
-    kind: Literal["DIRECT_READING", "COMBINATION_INFERENCE"] = "DIRECT_READING"
-    claim_text: Text
-    target_objects: tuple[Text, ...] = Field(default=(), max_length=6)
-    span_refs: tuple[Text, ...] = Field(
-        default=(), max_length=8, description="Retained raw evidence span IDs, not Evidence IDs."
-    )
-    evidence_refs: tuple[Text, ...] = Field(
-        default=(), max_length=12,
-        description="Current structured Evidence IDs from evidence_summary.",
-    )
-    depends_on_interpretations: tuple[Text, ...] = Field(default=(), max_length=6)
-    knowledge_refs: tuple[Text, ...] = Field(default=(), max_length=6)
-    hypothesis_refs: tuple[Text, ...] = Field(default=(), max_length=4)
-    relation_to_hypothesis: Literal["INDICATES", "COUNTERINDICATES"] | None = "INDICATES"
-    unresolved_preconditions: tuple[Text, ...] = Field(default=(), max_length=6)
-
-    supersedes_ref: Text | None = Field(default=None, max_length=64)
-
-
 class DiagnosisDecisionProposal(StrictModel):
     """The actionable part of delta is carried by the enclosing DiagnosisTurn."""
 
@@ -171,7 +145,6 @@ class DiagnosisDecisionProposal(StrictModel):
     explained_symptoms: tuple[Text, ...] = ()
     alternatives: tuple[AlternativeJudgment, ...] = ()
     contradictions: tuple[ContradictionJudgment, ...] = ()
-    blocking_unknown_refs: tuple[Text, ...] = ()
     investigation_value: Text | None = None
     follow_up: Text | None = None
 
@@ -192,21 +165,3 @@ class DiagnosisResult(StrictModel):
     config_epoch: str | None = None
     semantic_profile_digests: tuple[str, ...] = ()
     host_admission: Literal["ACCEPTED_GROUNDED_AGENT_JUDGMENT"] = "ACCEPTED_GROUNDED_AGENT_JUDGMENT"
-
-    @model_validator(mode="before")
-    @classmethod
-    def read_historical_anchors(cls, value: object) -> object:
-        # Old SQLite results used subject_key in the embedded proposal. Decode only
-        # saved results here, without admitting the legacy field in model proposals.
-        if not isinstance(value, dict) or not isinstance(proposal := value.get("proposal"), dict):
-            return value
-        if not isinstance(saved := proposal.get("anchors", ()), (tuple, list)):
-            return value
-        anchors = []
-        for anchor in saved:
-            if isinstance(anchor, dict) and "subject_key" in anchor:
-                anchor = dict(anchor)
-                subject = anchor.pop("subject_key")
-                anchor.setdefault("localization", subject)
-            anchors.append(anchor)
-        return {**value, "proposal": {**proposal, "anchors": anchors}}

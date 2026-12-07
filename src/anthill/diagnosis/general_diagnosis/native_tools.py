@@ -30,7 +30,6 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
     ReviseScopeAction,
-    SubmitReasoningUpdate,
     VerifyFormalAction,
     VerifyOpenAction,
 )
@@ -39,7 +38,7 @@ if TYPE_CHECKING:
     from anthill.network.capabilities import CapabilityRegistry
 
 POOL_BATCH_LIMIT = 4
-_POOL_EVIDENCE_OPERATIONS = {"inspect", "list_observations", "search", "read", "get_reasoning_graph"}
+_POOL_EVIDENCE_OPERATIONS = {"inspect", "list_observations", "search", "read", "get_cognition_graph"}
 _POOL_TOPOLOGY_MODES = {
     "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES", "GET_RELATION_DETAIL",
 }
@@ -58,7 +57,6 @@ _ACTIONS = {
     "propose_hypotheses": ProposeHypotheses,
     "revise_hypothesis": ReviseHypothesis,
     "submit_claims": SubmitClaims,
-    "submit_reasoning_update": SubmitReasoningUpdate,
     "read_network": ReadNetworkDiagnosisAction,
     "read_cli": ReadCliDiagnosisAction,
     "inspect_evidence": InspectEvidenceDiagnosisAction,
@@ -82,7 +80,7 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         names &= {"conclude", "abstain"}
         readiness = decision.get("conclusion_readiness")
         if readiness is not None and not any(
-            row.get("e_gate") == "SATISFIED" and not row.get("unresolved_necessary_conditions")
+            row.get("e_gate") == "SATISFIED"
             for row in readiness.values()
         ):
             names.discard("conclude")
@@ -115,35 +113,18 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
             result.append(base_native_tool(name))
             continue
         description = model.__doc__ or f"Submit {name.replace('_', ' ')} for Host review."
-        bound = () if model in (SubmitReasoningUpdate, ProposeHypotheses, ReviseHypothesis) else ("kind",)
+        bound = () if model in (ProposeHypotheses, ReviseHypothesis) else ("kind",)
         action_schema = function_tool(name, model, description, *bound)["function"]["parameters"]
         definitions = action_schema.pop("$defs", {})
         action_schema["$defs"] = referenced_definitions(action_schema, definitions)
         parameters = compact_schema(action_schema, description_limit=0)
-        if model is AbstainAction and payload.get("final_turn") and not (
-            decision.get("investigation_focus", {}).get("open_question_refs")
-        ):
-            parameters["properties"].pop("blocking_unknown_refs", None)
-        if model is SubmitReasoningUpdate:
-            parameters["anyOf"] = [
-                {"required": [field], "properties": {field: {"minItems": 1}}}
-                for field in model.model_fields
-            ]
-            for field, hint in {
-                "rationale": "Required with mechanism for new hypotheses. Omit to retain.",
-                "basis_refs": "Neutral delivered sources; omit to retain or [] to clear.",
-                "supports": "Directional support with reasons and delivered basis IDs; omit to retain or [] to clear.",
-                "conflicts": "Directional counterevidence with reasons and delivered basis IDs; omit to retain or [] to clear.",
-                "necessary_question_refs": "Questions explicitly required to conclude this hypothesis.",
-            }.items():
-                parameters["$defs"]["HypothesisUpdate"]["properties"][field]["description"] = hint
         result.append({"type": "function", "function": {
             "name": name, "description": description, "parameters": parameters,
         }})
     return result
 
 
-NativeDiagnosisCall = DiagnosisAction | SubmitReasoningUpdate | ProposeHypotheses | ReviseHypothesis | SubmitClaims
+NativeDiagnosisCall = DiagnosisAction | ProposeHypotheses | ReviseHypothesis | SubmitClaims
 
 
 def _check_reasoning_batch(
@@ -151,9 +132,9 @@ def _check_reasoning_batch(
 ) -> None:
     cognition = [
         action for action in actions
-        if isinstance(action, (SubmitReasoningUpdate, ProposeHypotheses, ReviseHypothesis, SubmitClaims))
+        if isinstance(action, (ProposeHypotheses, ReviseHypothesis, SubmitClaims))
     ]
-    companions = [action for action in actions if not isinstance(action, SubmitReasoningUpdate)]
+    companions = [action for action in actions if not isinstance(action, (ProposeHypotheses, ReviseHypothesis, SubmitClaims))]
     if len(cognition) == 1:
         if len(companions) == 1 and isinstance(companions[0], (ConcludeAction, AbstainAction)):
             return
@@ -184,7 +165,7 @@ def diagnosis_native_actions(
     first_action: bool = False, case_id: str | None = None,
     capabilities: CapabilityRegistry | None = None, allow_pool_queries: bool = False,
 ) -> tuple[NativeDiagnosisCall, ...]:
-    special = {"submit_reasoning_update", "conclude", "abstain", *_GRAPH_TOOLS}
+    special = {"conclude", "abstain", *_GRAPH_TOOLS}
     return validate_native_actions(
         calls, exposed_tools(tools), bind_diagnosis_action,
         first_action=first_action, role="diagnosis", audit=audit,
@@ -207,6 +188,6 @@ def bind_diagnosis_action(name: str, args: dict) -> NativeDiagnosisCall:
         return InspectEvidenceDiagnosisAction(request=base_native_request(name, args))
     if name in {"read_network", "load_skill", "inspect_evidence"}:
         return _ACTIONS[name](request=base_native_request(name, args))
-    if name in {"submit_reasoning_update", "propose_hypotheses", "revise_hypothesis"}:
+    if name in {"propose_hypotheses", "revise_hypothesis"}:
         return validate_arguments(_ACTIONS[name], args)
     return validate_arguments(_ACTIONS[name], args, kind=name.upper())
