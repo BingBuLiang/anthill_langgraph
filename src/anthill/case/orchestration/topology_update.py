@@ -6,18 +6,15 @@ from typing import TYPE_CHECKING
 
 from pydantic import JsonValue
 
-from anthill.case.context import add_context_needs, resolve_context_need
-from anthill.case.need_evaluation import NeedEvaluationContext, evaluate_context_need
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context import CaseLead
 from anthill.contracts.enums import CaseStatus, ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import NetworkRelationType, RelationOrigin, TopologyEdge, TopologyNode, TopologySource
-from anthill.contracts.scopes import ContextNeedKind, ContextNeedProposal, InvestigationScope
-from anthill.contracts.topology_update import TopologyNeedProposal, TopologyUpdate
+from anthill.contracts.relations import RelationOrigin, TopologyEdge, TopologyNode, TopologySource
+from anthill.contracts.scopes import InvestigationScope
+from anthill.contracts.topology_update import TopologyUpdate
 from anthill.evidence.ledger import source_observation_ids
-from anthill.network.context import canonical_object, compare_sources, topology_id, update_attributes
+from anthill.network.context import canonical_object, compare_sources, update_attributes
 from anthill.network.topology_query import material_anchor, object_within_devices
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
@@ -38,10 +35,8 @@ def commit_topology_update(
         raise ContractViolation("TOPOLOGY_STORE_UNAVAILABLE")
     original = session.network_context
     graph = original.model_copy(deep=True)
-    context = session.case_context
     allowed = set(visible_refs)
     aliases: dict[str, str] = {}
-    leads = {lead.id: lead for lead in context.leads}
     observed = {row.observation_id: row for row in session.committed_observations}
     evidence = {row.evidence_id: row for row in session.ledger.active_for_case(graph.case_id)}
     material_roots: dict[str, tuple[str, ...]] = {}
@@ -188,15 +183,6 @@ def commit_topology_update(
                            "separate and cite both devices.")
             raise PermissionDenied(f"TOPOLOGY_SOURCE_SCOPE_MISMATCH at {field}{detail}")
 
-    def put_lead(statement: str, objects: tuple[ObjectRef, ...], refs: tuple[str, ...]) -> str:
-        ref = topology_id("lead", graph.case_id, statement, [obj.model_dump(mode="json") for obj in objects])
-        if (existing := leads.get(ref)) is not None:
-            refs = tuple(dict.fromkeys((*existing.basis_refs, *refs)))
-            if refs == existing.basis_refs:
-                return ref
-        leads[ref] = CaseLead(id=ref, statement=statement, objects=objects, basis_refs=refs)
-        return ref
-
     def put_attributes(
         entity: TopologyNode | TopologyEdge, proposal, source: TopologySource | None,
         objects: tuple[ObjectRef, ...], field: str,
@@ -218,10 +204,7 @@ def commit_topology_update(
                 local=isinstance(entity, TopologyNode),
             )
             updates[name] = (value, evidence_source)
-        attributes, sources, conflicts = update_attributes(entity, updates, locate)
-        for name in conflicts:
-            refs = tuple(dict.fromkeys(ref for source in sources[name] for ref in source.refs))
-            put_lead(f"Resolve conflicting current observations of {name}.", objects, refs)
+        attributes, sources, _ = update_attributes(entity, updates, locate)
         replacement = entity.model_copy(update={"attributes": attributes, "attribute_sources": sources})
         if isinstance(entity, TopologyNode):
             graph.nodes[entity.id] = replacement
@@ -279,21 +262,6 @@ def commit_topology_update(
                 edge = graph.put_edge(item.relation_type, source, target, material)
             except ValueError as exc:
                 raise ContractViolation(f"TOPOLOGY_ENDPOINT_INVALID at {field}: {exc}") from exc
-        if edge.relation_type is NetworkRelationType.PHYSICAL_LINK:
-            for other in graph.edges.values():
-                if other.id == edge.id or other.relation_type is not edge.relation_type:
-                    continue
-                if {edge.source, edge.target} & {other.source, other.target}:
-                    conflict_objects = (*objects, *graph.endpoints(other))
-                    if all(object_within_devices(obj, devices) for obj in conflict_objects):
-                        by_node = {graph.node_id(obj): obj for obj in conflict_objects}
-                        put_lead(
-                            "Resolve competing physical links reported for an interface.",
-                            tuple(by_node[key] for key in sorted(by_node)),
-                            tuple(dict.fromkeys(
-                                ref for support in (*other.sources, material) for ref in support.refs
-                            )),
-                        )
         allowed.add(edge.id)
         bind(item.ref, edge.id, field)
         put_attributes(edge, item, material, objects, field)
@@ -349,108 +317,15 @@ def commit_topology_update(
             allowed.discard(ref)
             removed.append(ref)
 
-    for index, item in enumerate(update.leads):
-        field = f"leads[{index}]"
-        objects = (*endpoints(item.object_refs, f"{field}.object_refs"), *item.objects)
-        if any(not object_within_devices(obj, devices) for obj in objects):
-            raise PermissionDenied(f"TOPOLOGY_LEAD_OUTSIDE_SCOPE at {field}")
-        refs = default_basis(item)
-        source = basis(refs, field) if refs or "basis_refs" in item.model_fields_set else None
-        if source:
-            check_scope(objects, source, field)
-        ref = put_lead(item.statement, objects, source.refs if source else ())
-        bind(item.ref, ref, field)
-    for ref in update.close_leads:
-        actual = aliases.get(ref, ref)
-        lead = leads.get(actual)
-        if lead is None or any(not object_within_devices(obj, devices) for obj in lead.objects) or any(
-            material_ref not in material_roots and (
-                (anchor := locate(material_ref)) is None
-                or anchor.config_epoch != session.epochs.config_epoch
-                or anchor.state_epoch != session.epochs.state_epoch
-            ) for material_ref in lead.basis_refs
-        ):
-            raise ContractViolation("TOPOLOGY_LEAD_UNAVAILABLE")
-        leads[actual] = lead.model_copy(update={"status": "CLOSED"})
-
-    for index, item in enumerate(update.context_need_updates):
-        field = f"context_need_updates[{index}]"
-        if isinstance(item, TopologyNeedProposal):
-            objects = endpoints(item.object_refs, field)
-            anchors = tuple(lookup(ref, field) for ref in item.object_refs)
-            if any(hint.upper() in session.inventory.devices - devices for hint in item.related_object_hints):
-                raise PermissionDenied(f"TOPOLOGY_NEED_OUTSIDE_SCOPE at {field}")
-            hints = [obj.identity["device"] for obj in objects if "device" in obj.identity]
-            if not hints and len(devices) == 1:
-                hints.extend(devices)
-            proposal = ContextNeedProposal.model_validate({
-                **item.model_dump(exclude={"ref", "object_refs"}),
-                "related_symptom_indices": item.related_symptom_indices or (
-                    (0,) if len(session.case.task.goal.symptoms) == 1 else ()
-                ),
-                "related_object_hints": tuple(dict.fromkeys((*hints, *item.related_object_hints))),
-            })
-            addition = add_context_needs(context, (proposal,), source_refs=anchors)
-            context = addition.context
-            bind(item.ref, (addition.added or addition.skipped)[0], field)
-            continue
-        need = context.need(aliases.get(item.need_ref, item.need_ref))
-        if need is None or need.terminal or need.kind is ContextNeedKind.INTENT_CLARIFICATION:
-            raise ContractViolation(f"TOPOLOGY_NEED_UNAVAILABLE at {field}")
-        targets = {hint.upper() for hint in need.related_object_hints if hint.upper() in session.inventory.devices}
-        if targets - devices:
-            raise PermissionDenied(f"TOPOLOGY_NEED_OUTSIDE_SCOPE at {field}")
-        node_refs = set()
-        material_refs = set()
-        for ref in item.topology_refs:
-            actual = lookup(ref, field)
-            if actual in graph.nodes:
-                node_refs.add(actual)
-                materials = graph.nodes[actual].sources
-            else:
-                edge = graph.edges[actual]
-                node_refs.update((edge.source, edge.target))
-                materials = edge.sources
-            material_refs.update(ref for source in materials for ref in source.refs)
-        local = {graph.nodes[ref].object.identity.get("device") for ref in node_refs}
-        anchors = {ref for ref in need.source_refs if ref.startswith("topology:node:")}
-        if (targets and not targets & local) or (anchors and not anchors & node_refs):
-            raise ContractViolation(f"TOPOLOGY_NEED_TARGET_MISMATCH at {field}")
-        answer_revision = context.revision
-        if item.completeness == "ANSWERED" and targets <= local and anchors <= node_refs:
-            assessment = evaluate_context_need(
-                need, topology=graph, ledger=session.ledger, inventory=session.inventory,
-                context=NeedEvaluationContext(
-                    config_epoch=session.epochs.config_epoch, state_epoch=session.epochs.state_epoch,
-                ),
-            )
-            if assessment.sufficient and set(assessment.supporting_refs) <= material_refs:
-                context = resolve_context_need(context, need.need_id, resolution_refs=assessment.supporting_refs)
-                need = context.need(need.need_id)
-                assert need is not None
-        summary = {"answer_summary": item.answer, "answer_refs": tuple(sorted(material_refs))}
-        if any(getattr(need, key) != value for key, value in summary.items()):
-            if context.revision == answer_revision:
-                summary["revision"] = need.revision + 1
-                context = context.model_copy(update={"revision": context.revision + 1})
-            context = context.model_copy(update={"needs": tuple(
-                row.model_copy(update=summary) if row.need_id == need.need_id else row for row in context.needs
-            )})
-
-    if tuple(leads.values()) != context.leads:
-        context = context.model_copy(update={"leads": tuple(leads.values()), "revision": context.revision + 1})
     changed = {
         ref for old, new in ((original.nodes, graph.nodes), (original.edges, graph.edges))
         for ref, row in new.items() if old.get(ref) != row
     }
-    lead_refs = [ref for ref, row in leads.items() if row not in session.case_context.leads]
     receipt: dict[str, JsonValue] = {
         "status": "COMMITTED", "refs": dict(aliases),
         "topology_refs": sorted(changed), "removed_refs": sorted(removed),
-        "lead_refs": lead_refs,
-        "need_refs": [need.need_id for need in context.needs if need != session.case_context.need(need.need_id)],
     }
-    if graph == original and context == session.case_context:
+    if graph == original:
         return {**receipt, "status": "NO_CHANGE"}
     scope = session.scope
     if advance_footprint and changed:
@@ -479,7 +354,6 @@ def commit_topology_update(
                 raise ContractViolation("TOPOLOGY_SOURCE_CHANGED")
         tx.replace(successor, session.case.revision)
         tx.replace_topology(original, graph)
-        tx.replace_context(context, session.case_context.revision)
         if scope != session.scope:
             tx.replace_scope(scope, session.scope.revision)
 
@@ -492,6 +366,6 @@ def commit_topology_update(
             "removals": removals,
         }, commit=persist,
     )
-    session.case, session.network_context, session.case_context = successor, graph, context
+    session.case, session.network_context = successor, graph
     session.scope = scope
     return receipt

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -22,12 +22,10 @@ from time import monotonic, sleep
 from pydantic import JsonValue, TypeAdapter
 
 from anthill.case.budget import BudgetLedger
-from anthill.case.context import resolve_context_need
 from anthill.case.inventory import AttestedInventory
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.sqlite_schema import SCHEMA, SCHEMA_VERSION
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.context import CaseContext, CaseLead, ContextNeed, ContextNeedStatus
 from anthill.contracts.enums import BudgetResource, CaseStatus, DiagnosisDecision
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
@@ -46,18 +44,7 @@ from anthill.network.raw_outputs import (
 )
 
 _BUDGET = TypeAdapter(BudgetLedger)
-_LEADS = TypeAdapter(tuple[CaseLead, ...])
 _BUSY_TIMEOUT_SECONDS = 5
-_NEED_LIFECYCLE_FIELDS = {
-    "status",
-    "revision",
-    "resolution_refs",
-    "answer_summary",
-    "answer_refs",
-    "blocked_reason",
-    "block_code",
-    "superseded_by",
-}
 
 
 class SQLiteDomainStore:
@@ -338,99 +325,6 @@ class DomainTransaction:
             ),
         )
         _check_cas(result.rowcount, "SCOPE", scope.case_id)
-
-    def context(self, case_id: str) -> CaseContext:
-        row = self._one("SELECT revision, leads_json FROM case_contexts WHERE case_id = ?", case_id)
-        needs = self._db.execute(
-            "SELECT payload FROM context_needs WHERE case_id = ? ORDER BY rowid", (case_id,)
-        )
-        return CaseContext(
-            case_id=case_id,
-            revision=row["revision"],
-            needs=tuple(ContextNeed.model_validate_json(need["payload"]) for need in needs),
-            leads=_LEADS.validate_json(row["leads_json"]),
-        )
-
-    def create_context(self, context: CaseContext) -> None:
-        self._db.execute(
-            "INSERT INTO case_contexts VALUES (?, ?, ?)",
-            (context.case_id, context.revision, _LEADS.dump_json(context.leads).decode()),
-        )
-        for need in context.needs:
-            self._insert_need(need)
-
-    def _insert_need(self, need: ContextNeed) -> None:
-        self._db.execute(
-            "INSERT INTO context_needs VALUES (?, ?, ?, ?)",
-            (need.case_id, need.need_id, need.revision, need.model_dump_json()),
-        )
-
-    def replace_context(self, context: CaseContext, expected_revision: int) -> None:
-        """Persist changes made by the Case Context domain functions since the given revision."""
-        current = self.context(context.case_id)
-        _check_cas(int(current.revision == expected_revision), "CONTEXT", context.case_id)
-        if context == current:
-            return
-        count = len(current.needs)
-        if [need.need_id for need in context.needs[:count]] != [
-            need.need_id for need in current.needs
-        ]:
-            raise ContractViolation("existing Context Needs must retain identity and order")
-
-        updates: list[tuple[ContextNeed, ContextNeed]] = []
-        additions = context.needs[count:]
-        revision_delta = sum(need.revision + 1 for need in additions) + (context.leads != current.leads)
-        for old, new in zip(current.needs, context.needs[:count], strict=True):
-            if new == old:
-                continue
-            if new.revision <= old.revision:
-                raise ContractViolation(f"CONTEXT_NEED_REVISION_CONFLICT: {new.need_id}")
-            if old.model_dump(exclude=_NEED_LIFECYCLE_FIELDS) != new.model_dump(
-                exclude=_NEED_LIFECYCLE_FIELDS
-            ):
-                raise ContractViolation(f"Context Need definition is frozen: {new.need_id}")
-            if old.resolution_refs and new.resolution_refs != old.resolution_refs:
-                raise ContractViolation(f"CONTEXT_NEED_ANSWER_CONFLICT: {new.need_id}")
-            if old.terminal and not (
-                old.status is ContextNeedStatus.RESOLVED
-                and new.status is ContextNeedStatus.SUPERSEDED
-            ):
-                raise ContractViolation(f"cannot revise a terminal Context Need: {new.need_id}")
-            updates.append((old, new))
-            revision_delta += new.revision - old.revision
-        if revision_delta <= 0 or context.revision != expected_revision + revision_delta:
-            raise ContractViolation("Context revision must reflect the number of Need changes")
-
-        result = self._db.execute(
-            "UPDATE case_contexts SET revision = ?, leads_json = ? WHERE case_id = ? AND revision = ?",
-            (context.revision, _LEADS.dump_json(context.leads).decode(), context.case_id, expected_revision),
-        )
-        _check_cas(result.rowcount, "CONTEXT", context.case_id)
-        for old, new in updates:
-            result = self._db.execute(
-                """UPDATE context_needs SET revision = ?, payload = ?
-                   WHERE case_id = ? AND need_id = ? AND revision = ?""",
-                (new.revision, new.model_dump_json(), new.case_id, new.need_id, old.revision),
-            )
-            _check_cas(result.rowcount, "CONTEXT_NEED", new.need_id)
-        for need in additions:
-            self._insert_need(need)
-
-    def resolve_need(
-        self, case_id: str, need_id: str, *, expected_revision: int, resolution_refs: Sequence[str]
-    ) -> CaseContext:
-        """Resolve via the Need's own CAS and preserve same-answer replay semantics."""
-        if expected_revision < 0:
-            raise ContractViolation("expected Need revision must be non-negative")
-        context = self.context(case_id)
-        need = context.need(need_id)
-        if need is None:
-            raise KeyError(need_id)
-        if need.status is not ContextNeedStatus.RESOLVED:
-            _check_cas(int(need.revision == expected_revision), "CONTEXT_NEED", need_id)
-        updated = resolve_context_need(context, need_id, resolution_refs=resolution_refs)
-        self.replace_context(updated, context.revision)
-        return updated
 
     def observations(self, case_id: str) -> tuple[ObservationRecord, ...]:
         rows = self._db.execute(

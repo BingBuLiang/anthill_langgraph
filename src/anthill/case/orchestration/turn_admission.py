@@ -24,7 +24,6 @@ from anthill.case.orchestration.diagnosis_read import (
     DiagnosisReadAlreadyObserved,
 )
 from anthill.case.orchestration.dynamic_scoping import (
-    derive_path_goal,
     scoping_goal_key,
     validate_scoping_goal,
 )
@@ -66,7 +65,6 @@ from anthill.contracts.evidence_access import (
 from anthill.contracts.goals import (
     VerificationGoalProposal,
 )
-from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scoping import (
     ScopingGoal,
 )
@@ -108,11 +106,7 @@ class _ScopingAdmission(Protocol):
     @delivered_scoping_id.setter
     def delivered_scoping_id(self, value: str | None) -> None: ...
 
-    def scoping_snapshot(
-        self,
-        goal: PathGoal | None,
-        path: PathResult | None = None,
-    ) -> tuple[object, ...]: ...
+    def scoping_snapshot(self) -> tuple[object, ...]: ...
 
 
 @dataclass
@@ -163,7 +157,7 @@ class TurnAdmissionService:
         extra: dict | None = None,
     ) -> dict:
         reason = str(exc)
-        if reason == "MODEL_CASE_CONTEXT_CHANGED":
+        if reason in {"MODEL_CASE_CONTEXT_CHANGED", "TOPOLOGY_CONTEXT_CHANGED"}:
             self.session.decision_conflict = True
         issue = {
             "stage": "HOST_ADMISSION", "code": reason.partition(":")[0], "reason": reason,
@@ -493,7 +487,6 @@ class TurnAdmissionService:
                         expected_result=action.goal.expected_result or action.goal.objective,
                         hypothesis_refs=tuple(sorted(session.epistemic.hypothesis_refs))[:4],
                     )
-                    goal = goal.model_copy(update={"path_goal": derive_path_goal(goal)})
                     scoped_refs = self.projector.structural_projection().citation_basis()
                     visible_observations = {
                         row.observation_id
@@ -525,7 +518,7 @@ class TurnAdmissionService:
                     )
                     if (
                         previous_snapshot is not None
-                        and previous_snapshot == self.scoping.scoping_snapshot(goal.path_goal)
+                        and previous_snapshot == self.scoping.scoping_snapshot()
                     ):
                         raise ContractViolation("SCOPING_GOAL_ALREADY_INVESTIGATED")
                     payload["scoping_delegation_id"] = (
@@ -599,20 +592,16 @@ class TurnAdmissionService:
                     successor = session.case.advance(CaseStatus.RUNNING)
 
                     def commit_turn(tx: DomainTransaction) -> None:
-                        if tool_call is not None:
-                            session.require_current_read_context(tx, ())
-                        tx.replace(successor, session.case.revision)
-                        if admitted_read is not None:
+                        if tool_call is not None or admitted_read is not None:
                             evidence_refs = (
                                 action.request.evidence_refs
                                 if isinstance(action, ReadNetworkDiagnosisAction)
                                 else ()
                             )
                             session.require_current_read_context(tx, evidence_refs)
-                            if admitted_read.reused_from is None:
-                                session.budget.reserve(
-                                    admitted_read.lease, {BudgetResource.NETWORK_READ: 1}
-                                )
+                        tx.replace(successor, session.case.revision)
+                        if admitted_read is not None and admitted_read.reused_from is None:
+                            session.budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
                         session.persist_budget(tx)
 
                     if admitted_read is not None:
@@ -683,7 +672,7 @@ class TurnAdmissionService:
                     reason = f"{code}: {reason}"
                 if reason.startswith("SQLite domain constraint failed"):
                     raise
-                if reason.startswith(("CASE_REVISION_CONFLICT", "MODEL_CASE_CONTEXT_CHANGED")):
+                if reason.startswith(("CASE_REVISION_CONFLICT", "MODEL_CASE_CONTEXT_CHANGED", "TOPOLOGY_CONTEXT_CHANGED")):
                     session.decision_conflict = True
                 feedback: dict[str, JsonValue] = {
                     "stage": "HOST_ADMISSION",
@@ -893,7 +882,6 @@ class TurnAdmissionService:
                     "diagnosis_revision": int(invocation.split(":")[1]),
                     "invocation": invocation,
                     "topology_refs": (wire.get("scoping_result") or {}).get("topology_refs", []),
-                    "lead_refs": (wire.get("scoping_result") or {}).get("lead_refs", []),
                     "observation_refs": list(self.projector.general_scoping.observation_refs),
                     "evidence_refs": list(self.projector.general_scoping.evidence_refs),
                     "span_refs": list(self.projector.general_scoping.span_refs),

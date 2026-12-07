@@ -23,7 +23,7 @@ def obj(kind, device, **identity):
 def path_action():
     return {
         "mode": "FIND_PATH",
-        "path_goal": {"kind": "TOPOLOGICAL", "start": obj("DEVICE", "CE"),
+        "path_query": {"kind": "TOPOLOGICAL", "start": obj("DEVICE", "CE"),
                       "target": obj("DEVICE", "ISP")},
     }
 
@@ -218,7 +218,6 @@ async def test_p2_t05_unconfirmed_selector_is_handed_off_without_an_edge(tmp_pat
     with store.transaction(write=False) as tx:
         graph = tx.topology(result.case_id)
         assert not graph.nodes and not graph.edges
-        assert not tx.context(result.case_id).leads
 
 
 async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path, monkeypatch):
@@ -285,7 +284,7 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
                 "basis_refs": [raw[new]],
             }]}
         if step == 8:
-            assert len(prior[-1]["lead_refs"]) == 2
+            assert set(prior[-1]["topology_refs"])
             return "query_topology", path_action()
         path = PathResult.model_validate(prior[-1]["evidence_access_feedback"]["path_result"])
         assert not any(candidate.reaches_target for candidate in path.paths)
@@ -299,8 +298,6 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
         node = graph.nodes[ids["ce"]]
         assert node.attributes == {"description": "uplink"}
         assert ids["initial"] in graph.edges and len(graph.edges) == 2
-        leads = tx.context(result.case_id).leads
-        assert len(leads) == 2 and all(lead.basis_refs for lead in leads)
 
 
 @pytest.mark.parametrize("target_kind", ["wire", "CE"])
@@ -385,3 +382,104 @@ async def test_p2_t12_explicit_current_removal_cascades_without_inventing_absenc
         assert set(graph.nodes) == {refs["ISP"]} | ({refs["CE"]} if target_kind == "wire" else set())
     [removal] = runtime.events(result, "scoping_topology_committed")[-1]["removals"]
     assert removal["ref"] == refs[target_kind] and removal["material_refs"][0].startswith("receipt:")
+
+
+@pytest.mark.parametrize("normalized", [False, True])
+async def test_configuration_path_query_keeps_policy_and_source_on_wire(tmp_path, monkeypatch, normalized):
+    from anthill.network.adapters.containerlab import ContainerlabReadGateway
+    from anthill.network.capabilities import ConfigSnapshotResponse
+    from anthill.network.frr import config_body_digest
+
+    if normalized:
+        capture_record = ContainerlabReadGateway._capture_record
+
+        def fixture_config(self, request, capture, payload, started):
+            row = capture_record(self, request, capture, payload, started)
+            if request.operation != "READ_DEVICE_CONFIG":
+                return row
+            raw_lines = tuple(capture.stdout.decode().splitlines())
+            snapshot = ConfigSnapshotResponse(
+                section="bgp", view="bgpd", daemon="bgpd", command=payload["command"],
+                raw_lines=raw_lines, banner_offset=0, source_config_digest=config_body_digest(raw_lines),
+                completeness="COMPLETE", config_epoch=row.payload["config_epoch"],
+                state_epoch=row.payload["state_epoch"], diagnostics=(),
+            )
+            return row.model_copy(update={
+                "normalization_status": "READY",
+                "payload": row.payload | snapshot.model_dump(mode="json"),
+            })
+
+        monkeypatch.setattr(ContainerlabReadGateway, "_capture_record", fixture_config)
+
+    rounds = 0
+    state = {}
+    query = {
+        "kind": "CONFIGURATION_DEPENDENCY",
+        "start": obj("BGP_PEER", "CE", peer="192.0.2.6", vrf="default", afi_safi="ipv4"),
+        "target_prefix_list": "P",
+        "policy_stage": "bgp_import",
+        "max_paths": 1,
+        "max_hops": 2,
+    }
+
+    def provider(request):
+        nonlocal rounds
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return runtime.completion(content=runtime.SCOPING)
+        assert wire["messages"][0]["content"].startswith("# Scoping Agent")
+        rounds += 1
+        if rounds == 1:
+            return runtime.tools_reply("read_network", {
+                "device": "CE", "operation": "READ_DEVICE_CONFIG",
+                "args": {"section": "bgp"}, "purpose": "Read configured policy dependencies.",
+            })
+        if rounds == 2:
+            return runtime.tools_reply(
+                "query_topology", {"mode": "FIND_PATH", "path_query": query},
+                ("query_topology", {"mode": "FIND_PATH", "path_query": query | {"policy_stage": "bgp_export"}}),
+                ("query_topology", {"mode": "FIND_PATH", "path_query": query | {"start": obj(
+                    "BGP_PEER", "OUTSIDE", peer="192.0.2.6", vrf="default", afi_safi="ipv4",
+                )}}),
+            )
+        replies = [json.loads(msg["content"]) for msg in wire["messages"] if msg["role"] == "tool"]
+        inbound, outbound, denied = replies
+        found = PathResult.model_validate(inbound["evidence_access_feedback"]["path_result"])
+        assert found.operational_status == "UNVERIFIED" and found.query.policy_stage == "bgp_import"
+        if normalized:
+            [chain] = found.paths
+            assert chain.reaches_target
+            assert any(hop.prefix_list == "P" and hop.evidence_refs for hop in chain.hops)
+        else:
+            assert not found.paths and found.completeness == "UNKNOWN"
+        missing = PathResult.model_validate(outbound["evidence_access_feedback"]["path_result"])
+        assert missing.completeness == "UNKNOWN" and not missing.paths
+        assert "TOPOLOGY_PATH_OUTSIDE_SCOPE" in json.dumps(denied)
+        state["found"] = found
+        return runtime.tools_reply("return_result", {
+            "summary": "The configured inbound binding references P.",
+            "unresolved": ["Operational acceptance of the prefix"],
+        })
+
+    errors = []
+
+    def checked_provider(request):
+        try:
+            return provider(request)
+        except Exception as exc:
+            errors.append(exc)
+            raise
+
+    result, store = await runtime.run_case(
+        tmp_path, monkeypatch, checked_provider, scoping_only=True, config=runtime.CONFIG + "end\n",
+        scoping_limits=ScopingLimits(max_calls=5, case_reserve=()),
+    )
+    if errors:
+        raise errors[0]
+    assert rounds == 3 and bool(state["found"].paths) == normalized
+    with store.transaction(write=False) as tx:
+        [handoff] = tx.scoping_results(result.case_id)
+        assert handoff.unresolved == ("Operational acceptance of the prefix",)
+        assert {"path_query", "path_goal", "path_result"}.isdisjoint(handoff.model_dump())
+        assert {"path_query", "path_goal"}.isdisjoint(handoff.goal.model_dump())
+        assert bool(tx.topology(result.case_id).edges) == normalized

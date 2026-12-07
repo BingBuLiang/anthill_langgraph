@@ -15,8 +15,6 @@ from pydantic import Field
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import ObjectType
-from anthill.contracts.goals import ProposalText
-from anthill.contracts.scopes import ContextNeedKind, NeedAnswerTarget
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scoping import (
     ScopingTopologyUpdate,
@@ -28,10 +26,7 @@ from anthill.contracts.scoping import (
     ScopingReturnResult,
 )
 from anthill.contracts.topology_update import (
-    CaseLeadProposal,
     MaterialRefs,
-    TopologyNeedAnswer,
-    TopologyNeedProposal,
     TopologyObjectUpdate,
     TopologyRelationUpdate,
     TopologyRemoval,
@@ -65,7 +60,6 @@ class ScopingToolAvailability:
     cli_devices: frozenset[str] | None = None
     relations_available: bool = False
     topology_update_available: bool = True
-    delegated: bool = False
 
 
 type ScopingAction = (
@@ -78,25 +72,7 @@ class _GraphUpdate(StrictModel):
     objects: tuple[TopologyObjectUpdate, ...] = Field(default=(), max_length=12)
     relations: tuple[TopologyRelationUpdate, ...] = Field(default=(), max_length=12)
     removals: tuple[TopologyRemoval, ...] = Field(default=(), max_length=8)
-    close_leads: MaterialRefs = ()
-    context_need_updates: tuple[TopologyNeedAnswer, ...] = Field(default=(), max_length=8)
 
-
-class _RecordLead(StrictModel):
-    statement: ProposalText = Field(max_length=600)
-    basis_refs: MaterialRefs = Field(min_length=1)
-    object_refs: MaterialRefs = ()
-
-
-class _RecordUnknown(StrictModel):
-    kind: ContextNeedKind
-    question: ProposalText
-    object_refs: MaterialRefs = ()
-    related_symptom_indices: tuple[int, ...] = ()
-    answer_target: NeedAnswerTarget | None = None
-
-
-SCOPING_WRITE_TOOLS = frozenset({"submit_topology_update", "record_lead", "record_unknown"})
 
 _TOOLS: dict[str, tuple[str, type[StrictModel], str]] = {
     "read_network": ("READ_NETWORK", ScopingReadNetwork, "Read an authorized network capability."),
@@ -106,15 +82,7 @@ _TOOLS: dict[str, tuple[str, type[StrictModel], str]] = {
         "SUBMIT_TOPOLOGY_UPDATE",
         _GraphUpdate,
         "Supplement or correct committed topology. Reuse Parser nodes in context_pack.topology or query_topology. "
-        "Optional for return_result. Use topology IDs in Need answers.",
-    ),
-    "record_lead": (
-        "SUBMIT_TOPOLOGY_UPDATE", _RecordLead,
-        "Record one sourced investigation lead. Cite delivered fact IDs or source_ref values, not graph provenance.",
-    ),
-    "record_unknown": (
-        "SUBMIT_TOPOLOGY_UPDATE", _RecordUnknown,
-        "Record one open environmental question. Optionally anchor it to existing topology nodes.",
+        "Optional for return_result.",
     ),
     "return_result": (
         "RETURN_RESULT",
@@ -130,8 +98,6 @@ def _enabled(availability: ScopingToolAvailability) -> set[str]:
     names = {"return_result"}
     if availability.topology_update_available:
         names.add("submit_topology_update")
-        if availability.delegated:
-            names.update(SCOPING_WRITE_TOOLS)
     if availability.network_reads_available and availability.device_operations:
         if any(availability.device_operations.values()):
             names.add("read_network")
@@ -175,7 +141,7 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
     for name, (_, model, description) in _TOOLS.items():
         if name not in enabled:
             continue
-        bound_fields = () if name in SCOPING_WRITE_TOOLS else ("kind",)
+        bound_fields = () if name == "submit_topology_update" else ("kind",)
         schema = function_tool(name, model, description, *bound_fields)["function"]["parameters"]
         if name == "read_cli":
             devices = availability.device_operations
@@ -229,7 +195,7 @@ def scoping_native_action(
     """
     if name not in _enabled(availability):
         raise ValueError(f"Scoping tool unavailable: {name}")
-    if name != "record_unknown" and "kind" in arguments:
+    if "kind" in arguments:
         raise ValueError("kind is supplied by the host")
     if name == "query_topology":
         return ScopingInspectEvidence(
@@ -242,16 +208,6 @@ def scoping_native_action(
             raise ValueError("Call query_topology directly")
         return action
     kind, model, _ = _TOOLS[name]
-    if name == "record_lead":
-        lead = _RecordLead.model_validate(arguments)
-        return ScopingTopologyUpdate(kind="SUBMIT_TOPOLOGY_UPDATE", leads=(
-            CaseLeadProposal(**lead.model_dump(exclude_unset=True)),
-        ))
-    if name == "record_unknown":
-        need = _RecordUnknown.model_validate(arguments)
-        return ScopingTopologyUpdate(kind="SUBMIT_TOPOLOGY_UPDATE", context_need_updates=(
-            TopologyNeedProposal(**need.model_dump(exclude_unset=True)),
-        ))
     if name == "submit_topology_update":
         update = _GraphUpdate.model_validate(arguments)
         return ScopingTopologyUpdate(kind="SUBMIT_TOPOLOGY_UPDATE", **update.model_dump(exclude_unset=True))

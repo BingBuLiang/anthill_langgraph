@@ -25,7 +25,6 @@ from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.references import ReferenceIssue, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import (
     ContextEpochs,
     HypothesisStateSummary,
@@ -55,7 +54,7 @@ from anthill.contracts.goals import (
 )
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream
-from anthill.contracts.paths import PathGoal, PathResult
+from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import (
     ScopingGoal,
@@ -82,9 +81,8 @@ def _active_hypothesis_refs(hypotheses: Sequence[HypothesisStateSummary]) -> set
 class _QueryPath(Protocol):
     def __call__(
         self,
-        requested: PathGoal | None,
+        requested: PathQuery,
         *,
-        goal: PathGoal | None,
         seconds: float,
     ) -> PathResult: ...
 
@@ -93,7 +91,6 @@ class _QueryPath(Protocol):
 class DiagnosisSession:
     case: CaseRecord
     scope: InvestigationScope
-    case_context: CaseContext
     network_context: TopologyPool
     capabilities: CapabilityRegistry
     epochs: ContextEpochs
@@ -171,7 +168,6 @@ class DiagnosisSession:
         self,
         actor: str,
         seconds: Callable[[], float],
-        goal: PathGoal | None = None,
         *,
         access_budget: BudgetLedger | None = None,
         raw_role: str = "general",
@@ -204,7 +200,7 @@ class DiagnosisSession:
             persist_budget=self.persist_budget,
             relations=relations if permits_observation is None else None,
             path_query=(
-                (lambda requested: query_path(requested, goal=goal, seconds=seconds()))
+                (lambda requested: query_path(requested, seconds=seconds()))
                 if permits_observation is None and query_path is not None
                 else None
             ),
@@ -331,6 +327,8 @@ class DiagnosisSession:
                     stored = tx.get(self.case.case_id)
                     if stored.status is CaseStatus.RUNNING:
                         self.case = stored
+                        if tx.scope(stored.case_id) == self.scope:
+                            self.network_context = tx.topology(stored.case_id)
                     self.decision_conflict = False
                 for event in tx.case_invalidations(self.case.case_id):
                     if self.ledger.get(event.evidence_id) is not None:
@@ -341,11 +339,10 @@ class DiagnosisSession:
         tx: DomainTransaction,
         evidence_refs: tuple[str, ...],
     ) -> None:
-        if (
-            tx.scope(self.case.case_id) != self.scope
-            or tx.context(self.case.case_id).revision != self.case_context.revision
-        ):
+        if tx.scope(self.case.case_id) != self.scope:
             raise ContractViolation("DIAGNOSIS_READ_SCOPE_CHANGED")
+        if tx.topology(self.case.case_id) != self.network_context:
+            raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")
         if evidence_refs and not set(evidence_refs) <= {
             row.evidence_id for row in tx.evidence(self.case.case_id)
         }:

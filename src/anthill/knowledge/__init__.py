@@ -7,7 +7,6 @@ r"""``anthill.knowledge``：L1 结构化领域知识。
 协议知识的消费者：
 
 - ``anthill.case.interpretation``：从症状 / 上下文文本推断 $\Pi$；
-- ``anthill.case.scoping_seed``：协议域已确立时的候选机制方向与精确发现需求模板；
 - ``anthill.case.context_pack``：把已确立协议域的结构化知识带给 General Diagnosis
   （辅助 Agent 可直接消费的取证线索）；
 - ``anthill.network.capabilities``：校验能力声明的协议域词汇表与知识模型一致。
@@ -18,7 +17,6 @@ from anthill.knowledge.protocols import (
     ForensicLead,
     ProtocolDomainKnowledge,
     ProtocolKnowledgeRegistry,
-    candidate_domains_for,
     forensics_for,
     get_protocol,
     knowledge_for_domains,
@@ -38,7 +36,6 @@ __all__ = [
     "ForensicLead",
     "ProtocolDomainKnowledge",
     "ProtocolKnowledgeRegistry",
-    "candidate_domains_for",
     "forensics_for",
     "get_protocol",
     "known_domains",

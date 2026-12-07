@@ -11,7 +11,6 @@ from pydantic import ValidationError
 from test_diagnose_entry import LAB, _peer_summary, scenario, write_dotenv
 from test_p4_a_2_vertical_slices import event_rows
 
-from anthill.case import application as case_application
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.orchestration.scoping_runner import _ScopingPass
@@ -56,11 +55,10 @@ EMPTY_TURN = {}
 
 
 class Model:
-    def __init__(self, scoping, general=None, *, interpret_domains=(), context_needs=()):
+    def __init__(self, scoping, general=None, *, interpret_domains=()):
         self.scoping = iter(scoping)
         self.general = iter(general or [EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "More investigation is needed."}}])
         self.interpret_domains = interpret_domains
-        self.context_needs = context_needs
         self.roles = []
         self.first_gda = None
         self.structured_turns = []
@@ -187,9 +185,7 @@ async def run(
         quotas={BudgetResource.NETWORK_READ: reads, BudgetResource.LLM_CALL: call_limit},
     )
     if question is None:
-        question = (
-            "CE is behaving unexpectedly." if model.context_needs else QUESTION
-        ) if protocol == "bgp" else "OSPF adjacency on CE is stuck before Full."
+        question = QUESTION if protocol == "bgp" else "OSPF adjacency on CE is stuck before Full."
     result = await app.start(
         StartDiagnosisCommand(
             case_id="case:initial",
@@ -434,7 +430,6 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     assert pack["scoping_result"]["summary"].startswith("CE reports OSPF peer")
     with SQLiteDomainStore(tmp_path / "case.db").transaction(write=False) as tx:
         [returned] = tx.scoping_results(result.case_id)
-        assert not returned.lead_refs and not tx.context(result.case_id).leads
         [node] = tx.topology(result.case_id).nodes.values()
         [source] = node.sources[0].refs
         assert source.startswith("receipt:")
@@ -707,27 +702,15 @@ async def test_case_deadline_is_not_restarted_after_scoping(tmp_path, monkeypatc
     assert model.roles == ["diagnosis.scoping"]
 
 
-def seed_initial_needs(monkeypatch, *proposals):
-    from anthill.contracts.scopes import ContextNeedProposal, ScopePrior
-
-    monkeypatch.setattr(case_application, "operator_scope_prior", lambda domains, **kwargs: ScopePrior(
-        protocol_domains=domains,
-        context_need_proposals=tuple(ContextNeedProposal.model_validate(need) for need in proposals),
-    ))
-
-
-async def test_initial_scoping_owns_open_need_and_without_automatic_probe(
+async def test_initial_scoping_handoff_without_automatic_probe(
     tmp_path, monkeypatch, fake_docker,
 ):
     from anthill.case.diagnosis_trace import recover_diagnosis_trace
 
     def read(payload):
         pack = payload["context_pack"]
-        [need] = [
-            item for item in pack["context_needs"]["open"] if item["question"] == question
-        ]
         assert not pack.get("observation_summary") and not pack["evidence_summary"]
-        assert not pack["context_needs"].get("resolved")
+        assert "context_needs" not in pack
         assert sum("exec" in call for call in fake_docker.calls()) == 0
         with SQLiteDomainStore(tmp_path / "case.db", read_only=True).transaction(write=False) as tx:
             revision, budget = tx.budget("case:initial", "VERIFICATION")
@@ -736,7 +719,6 @@ async def test_initial_scoping_owns_open_need_and_without_automatic_probe(
             assert budget.used[BudgetResource.LLM_CALL] >= 1
             assert budget.reservations == {}
             assert tx.get("case:initial").status is CaseStatus.RUNNING
-            assert tx.context("case:initial").need(need["need_id"]).status.value == "PENDING"
             assert len(tx.inventories("case:initial")) == 1
         return {"read_network": BGP_READ}
 
@@ -751,15 +733,10 @@ async def test_initial_scoping_owns_open_need_and_without_automatic_probe(
             "return_result": {"summary": "CE reports a BGP peer.", "unresolved": ["RIB"]},
         }
 
-    question = "Which BGP peers does CE report?"
-    need = {
-        "kind": "LOGICAL_RELATION", "answer_target": "BGP_PEER_LEAD",
-        "question": question, "purpose": "Identify peer leads.",
-        "related_object_hints": ["CE"], "related_symptom_indices": [0],
-    }
-    seed_initial_needs(monkeypatch, need)
-    model = Model([read, commit], interpret_domains=("bgp",), context_needs=(need,))
-    _, store, result = await run(tmp_path, monkeypatch, fake_docker, model)
+    model = Model([read, commit], interpret_domains=("bgp",))
+    _, store, result = await run(
+        tmp_path, monkeypatch, fake_docker, model, question="CE is behaving unexpectedly.",
+    )
     [dispatch] = event_rows(result, "scoping_read")
     [update] = event_rows(result, "scoping_topology_committed")
     assert dispatch["physical_reads"] == 1
@@ -997,8 +974,8 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
         assert not event_rows(result, "evidence_window_delivered")
     with store.transaction(write=False) as tx:
         [stored] = tx.scoping_results(result.case_id)
-        assert stored.outcome == outcome and not stored.topology_refs and not stored.lead_refs
-        assert not tx.topology(result.case_id).nodes and not tx.context(result.case_id).open_needs
+        assert stored.outcome == outcome and not stored.topology_refs
+        assert not tx.topology(result.case_id).nodes
         assert len(tx.observations(result.case_id)) == 1
         assert not tx.spans(result.case_id)
 
@@ -1200,11 +1177,7 @@ async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_sou
             "return_result": {"summary": "CE investigation handoff.", "sufficiency": "SUFFICIENT"},
         }
 
-    model = Model([{"read_network": BGP_READ}, submit_invalid, submit_corrected], interpret_domains=("bgp",), context_needs=({
-        "kind": "LOGICAL_RELATION", "answer_target": "BGP_PEER_LEAD",
-        "question": "Which BGP peers does CE report?", "purpose": "Identify peer leads.",
-        "related_object_hints": ["CE"], "related_symptom_indices": [0],
-    },))
+    model = Model([{"read_network": BGP_READ}, submit_invalid, submit_corrected], interpret_domains=("bgp",))
     _, store, result = await run(
         tmp_path, monkeypatch, fake_docker, model, reads=4,
         limits=ScopingLimits(max_reads=1, case_reserve=()),

@@ -459,8 +459,7 @@ class DiagnosisReadCoordinator:
         scope = advance_footprint((observation,)) if advance_footprint else session.scope
 
         def persist_read(tx: DomainTransaction) -> None:
-            if assignment is not None or advance_footprint is not None:
-                session.require_current_read_context(tx, ())
+            session.require_current_read_context(tx, ())
             tx.replace(successor, session.case.revision)
             self.persist_material(tx, session.case.case_id, admitted.observations, staged)
             tx.replace_topology(session.network_context, topology)

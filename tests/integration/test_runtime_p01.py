@@ -728,14 +728,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                     })
             ending = {"unresolved": ["No applicable neighborhood report."]}
             if collect:
-                payload = json.loads(messages[-1]["content"])
-                pack = payload["context_pack"]
-                peer_list = next(row for row in pack["evidence_summary"] if row["fact"].get("peers"))
-                peer = next(row for row in pack["topology"]["nodes"] if row["object"]["object_type"] == "BGP_PEER")
-                return tools_reply("record_lead", {
-                    "statement": "The observed peer may be an upstream dependency.",
-                    "object_refs": [peer["id"]], "basis_refs": [peer_list["evidence_id"]],
-                }, ("return_result", ending))
+                ending["summary"] = "The observed peer may be an upstream dependency."
             return tools_reply("return_result", ending)
         if instructions.startswith("# Hypothesis Verification Agent"):
             hva += 1
@@ -843,7 +836,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
             assert report.budget_used["NETWORK_READ"] == 1
             assert report.budget_used["MODEL_RAW_BYTES"] == 167
             assert report.budget_used["ARCHIVE_SCAN_BYTES"] == 334
-            assert report.topology_refs and len(report.lead_refs) == 1
+            assert report.topology_refs and "upstream dependency" in report.summary
         else:
             assert set(report.budget_used) == {"LLM_CALL", "EVIDENCE_ACCESS"}
     if collect:
@@ -979,10 +972,10 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
             [tool] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
             window = next(row for row in payload["evidence_working_set"] if "neighbor" in row["text"])
             if scoping == 4:
-                return tools_reply("record_lead", {
-                    "statement": "A neighbor declaration is present in the BGP configuration.",
-                    "object_refs": [tool["refs"]["peer"]], "basis_refs": [window["observation_id"]],
-                }, ("return_result", {"unresolved": ["Operational binding verification remains open."]}))
+                return tools_reply("return_result", {
+                    "summary": "A neighbor declaration is present in the BGP configuration.",
+                    "unresolved": ["Operational binding verification remains open."],
+                })
             if scoping == 2:
                 return tools_reply("inspect_evidence", {"request": {
                     "operation": "read", "observation_ids": [window["observation_id"]],
@@ -1011,9 +1004,10 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
                 "boundary_devices": ["CE"], "expected_result": "Report the configured neighbor and source.",
             }})
         received.append(feedback)
-        [candidate] = payload["context_pack"]["leads"]
-        assert candidate["statement"].startswith("A neighbor declaration")
-        assert candidate["basis_refs"][0].startswith("receipt:")
+        pack = payload["context_pack"]
+        assert pack["scoping_result"]["summary"].startswith("A neighbor declaration")
+        assert pack["scoping_result"]["topology_refs"]
+        assert "leads" not in pack
         assert all(edge["relation_type"] != "PHYSICAL_LINK" for edge in feedback["edges"])
         return tools_reply("abstain", {"reason": "The recorded candidate is a structural lead."})
 
@@ -1674,7 +1668,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
                 "query_topology",
                 {
                     "mode": "FIND_PATH",
-                    "path_goal": {
+                    "path_query": {
                         "kind": "TOPOLOGICAL",
                         "start": {"object_type": "DEVICE", "identity": {"device": "CE"}},
                         "target": {"object_type": "DEVICE", "identity": {"device": "ISP"}},

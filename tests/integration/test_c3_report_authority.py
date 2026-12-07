@@ -211,9 +211,8 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             return tools_reply("revise_hypothesis", revise)
         if turn == 6 and scenario == "scope_revised":
             return tools_reply("revise_scope", {
-                "candidate_domains": [{"domain": "L2_CONNECTIVITY", "related_symptom_indices": [0],
-                                       "rationale": "Consider competing path explanations."}],
-                "rationale": "Expand the set of investigation directions.",
+                "proposed_targets": [{"device": "ISP"}],
+                "rationale": "Inspect the upstream comparison device.",
             })
         if turn == (7 if scenario == "scope_revised" else 6):
             assert ("read_network" in tools) is (scenario != "id_only")
@@ -257,6 +256,8 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             raise
 
     options = {"scoping_limits": ScopingLimits(max_calls=3, case_reserve=())} if scenario == "scoping_history" else {}
+    if scenario == "scope_revised":
+        options["devices"] = ("CE", "ISP")
     if scenario == "unexplained":
         options["question"] = "The destination route on CE is missing. The BGP session on CE is down."
     result, store = await run_case(tmp_path, monkeypatch, provider, config=config, **options)

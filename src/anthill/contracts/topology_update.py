@@ -1,15 +1,13 @@
-"""Agent proposals for an atomic topology and Case metadata update."""
+"""Agent proposals for an atomic topology update."""
 
-from typing import Annotated, Literal, Self
+from typing import Annotated, Self
 
 from pydantic import Field, JsonValue, model_validator
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType
 from anthill.contracts.goals import ProposalText
 from anthill.contracts.relations import NetworkRelationType
-from anthill.contracts.scopes import ContextNeedProposal
 
 type MaterialRefs = Annotated[tuple[ProposalText, ...], Field(max_length=8)]
 TOPOLOGY_BASIS = (
@@ -60,35 +58,8 @@ class TopologyRemoval(StrictModel):
     attribute: ProposalText | None = None
 
 
-class CaseLeadProposal(StrictModel):
-    ref: ProposalText | None = None
-    statement: ProposalText = Field(max_length=600)
-    object_refs: MaterialRefs = ()
-    objects: tuple[ObjectRef, ...] = Field(default=(), max_length=8)
-    basis_refs: MaterialRefs = ()
-
-
-class TopologyNeedProposal(ContextNeedProposal):
-    purpose: str = Field(default="Guide investigation of the reported symptom.", min_length=1)
-    related_symptom_indices: tuple[int, ...] = ()
-    ref: ProposalText | None = None
-    object_refs: MaterialRefs = ()
-
-
-class TopologyNeedAnswer(StrictModel):
-    need_ref: ProposalText
-    answer: ProposalText = Field(max_length=600)
-    topology_refs: MaterialRefs
-    completeness: Literal["PARTIAL", "ANSWERED"] = "PARTIAL"
-
-
 class TopologyUpdate(StrictModel):
     basis_refs: MaterialRefs = ()
     objects: tuple[TopologyObjectUpdate, ...] = Field(default=(), max_length=12)
     relations: tuple[TopologyRelationUpdate, ...] = Field(default=(), max_length=12)
     removals: tuple[TopologyRemoval, ...] = Field(default=(), max_length=8)
-    leads: tuple[CaseLeadProposal, ...] = Field(default=(), max_length=8)
-    close_leads: MaterialRefs = ()
-    context_need_updates: tuple[TopologyNeedProposal | TopologyNeedAnswer, ...] = Field(
-        default=(), max_length=8,
-    )

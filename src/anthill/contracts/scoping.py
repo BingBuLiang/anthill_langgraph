@@ -18,7 +18,6 @@ from anthill.contracts.evidence_access import (
 )
 from anthill.contracts.goals import ProposalText
 from anthill.contracts.network import ReadScope
-from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.relations import RelationOrigin
 from anthill.contracts.relations import PremiseStatus as PremiseStatus
 from anthill.contracts.relations import RelationPremise as RelationPremise
@@ -27,7 +26,6 @@ from anthill.contracts.topology_update import TopologyUpdate
 
 class ScopingGoal(StrictModel):
     mode: Literal["INITIAL_SCOPE", "SCOPE_REVISIT", "SCOPE_PIVOT"] = "SCOPE_REVISIT"
-    path_goal: PathGoal | None = None
     objective: ProposalText = Field(max_length=600)
     known_objects: tuple[ObjectRef, ...] = Field()
     structural_unknowns: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
@@ -122,11 +120,8 @@ class ScopingResult(StrictModel):
     stop_reason: str
     case_revision: int
     scope_revision: int
-    path_result: PathResult | None = None
     model_calls: int
     topology_refs: tuple[str, ...] = ()
-    lead_refs: tuple[str, ...] = ()
-    unresolved_need_refs: tuple[str, ...] = ()
     agent_sufficiency: Literal["SUFFICIENT", "PARTIAL"] | None = None
     physical_reads: int
     evidence_accesses: int

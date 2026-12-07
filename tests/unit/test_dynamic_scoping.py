@@ -9,7 +9,6 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration import scoping_runner
 from anthill.case.orchestration.dynamic_scoping import (
     ScopingLimits,
-    derive_path_goal,
     scoping_goal_key,
 )
 from anthill.contracts.enums import BudgetResource, NextAction
@@ -67,18 +66,6 @@ def goal() -> dict:
 def test_scoping_goal_requires_structural_fields_and_excludes_host_authority(field, value):
     with pytest.raises(ValidationError):
         ScopingGoal.model_validate(goal() | {field: value})
-
-
-def test_path_derivation_requires_unambiguous_compatible_objects():
-    peer = {"object_type": "BGP_PEER", "identity": {"device": "CE", "peer": "192.0.2.1"}}
-    prefix = {"object_type": "PREFIX_LIST", "identity": {"device": "ISP", "name": "P"}}
-    assert derive_path_goal(ScopingGoal.model_validate(goal() | {"known_objects": [peer, prefix]})) is None
-    prefix["identity"]["device"] = "CE"
-    result = derive_path_goal(ScopingGoal.model_validate(goal() | {"known_objects": [peer, prefix]}))
-    assert result and result.target_prefix_list == "P" and result.policy_stage is None
-    assert derive_path_goal(ScopingGoal.model_validate(goal() | {
-        "known_objects": [peer, prefix, prefix],
-    })) is None
 
 
 def test_diagnosis_delegation_is_an_exclusive_continue_action():
@@ -147,7 +134,6 @@ def test_unrelated_relation_cannot_answer_a_structural_goal():
             stop_reason="RETURN_RESULT", model_calls=1, case_revision=1, scope_revision=1,
             topology_refs=("topology:edge:example",),
             relevant_topology=relation.source_object.identity["device"] == "CE",
-            lead_refs=(),
             observation_operations={}, new_evidence=(),
             new_spans=(), budget_used={}, allow_raw=True, local_access_available=True,
         )

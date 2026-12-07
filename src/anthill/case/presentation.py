@@ -22,11 +22,9 @@ from ipaddress import ip_address
 
 from pydantic import JsonValue
 
-from anthill.case.coordination import ContextRevisions, open_context_gaps
 from anthill.case.intent import derive_network_intents
 from anthill.contracts.case import OutputSpec, TaskContract
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context import CaseContext, ContextNeedStatus
 from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.relations import RELATION_SPECS
@@ -52,24 +50,17 @@ def render_task_initialization(
     scope: InvestigationScope,
     context: Mapping[str, str] | None = None,
     notes: Sequence[str] = (),
-    case_context: CaseContext | None = None,
     network_context: TopologyPool | None = None,
     network_gaps: Sequence[DerivationGap] = (),
     capabilities: CapabilityRegistry | None = None,
 ) -> str:
     r"""渲染任务初始化结果：$g,\pi,\omega,\eta$ 与 $\rho_0$。
 
-    同时展示三类状态的修订号（范围 / 网络视图 / Case Context）与当前上下文缺口。
-    三者刻意独立：回答一条需求不会前进范围版本，登记一条关系也不会。展示层因此
-    只并列显示真实修订号，不合成“统一版本”，也不缓存它们。
-
     Args:
         task: 已冻结的核心契约。
         scope: 初始调查范围。
         context: 接入上下文（实验名、可读设备、快照标签），仅用于展示。
         notes: 任务解释阶段的说明，供人工复核。
-        case_context: Case 级需求记录；给出时展示需求状态，否则只展示范围里的
-            初始提议快照。两者不会同时出现，避免同一需求被显示两遍。
         network_context: 局部网络关系视图 $\widehat T_0$；给出时展示已知关系。
             展示的每条关系都带来源，且明确标注“不是已验证拓扑”。
         network_gaps: 没有派生出关系的输入及其原因；与关系一起展示，
@@ -133,22 +124,6 @@ def render_task_initialization(
             f"  rationale: {scope.rationale}",
         ]
     )
-    revisions = ContextRevisions.of(
-        scope=scope, case_context=case_context
-    )
-    lines.append(f"revisions: {revisions.label()}")
-    lines.extend(_candidate_domain_lines(scope))
-    lines.extend(_context_need_lines(scope, case_context))
-    if case_context is not None:
-        gaps = open_context_gaps(case_context)
-        blocked = sum(
-            1 for need in gaps if need.status is ContextNeedStatus.BLOCKED
-        )
-        lines.append(
-            "  context-gaps: (none)"
-            if not gaps
-            else f"  context-gaps: {len(gaps)} open (blocked: {blocked})"
-        )
     if network_context is not None:
         lines.extend(_network_context_lines(network_context, network_gaps))
 
@@ -188,67 +163,6 @@ def _ref_line(ref: ObjectRef) -> str:
     r"""把一个对象引用渲染成 `TYPE(key=value, ...)`；缺失的身份键不补。"""
     identity = ", ".join(f"{key}={value}" for key, value in sorted(ref.identity.items()))
     return f"{ref.object_type.value}({identity})"
-
-
-def _candidate_domain_lines(scope: InvestigationScope) -> list[str]:
-    r"""渲染候选机制领域 $\Phi$：带理由与关联症状，明确标注“未验证”。"""
-    if not scope.candidate_domains:
-        return ["  candidate-domains: (none)"]
-    lines = ["  candidate-domains (unverified investigation directions):"]
-    for proposal in scope.candidate_domains:
-        symptoms = ",".join(str(index) for index in proposal.related_symptom_indices)
-        lines.append(
-            f"  - {proposal.domain.value} (symptoms: {symptoms}): {proposal.rationale}"
-        )
-    return lines
-
-
-def _context_need_lines(
-    scope: InvestigationScope, case_context: CaseContext | None
-) -> list[str]:
-    r"""渲染上下文需求 $N$。
-
-    有 `CaseContext` 时展示权威记录（身份 + 状态 + 版本）；否则只展示范围里的
-    初始提议快照，并明确标注“尚未纳入跟踪”——提议不是状态记录。
-    """
-    if case_context is not None:
-        if not case_context.needs:
-            return [f"  context-needs (case context rev {case_context.revision}): (none)"]
-        lines = [
-            f"  context-needs (case context rev {case_context.revision}, "
-            f"{len(case_context.open_needs)} open):"
-        ]
-        for need in case_context.needs:
-            symptoms = ",".join(str(index) for index in need.related_symptom_indices)
-            suffix = f" (symptoms: {symptoms})" if symptoms else ""
-            lines.append(
-                f"  - {need.need_id} [{need.status.value}] "
-                f"{need.kind.value}{suffix}: {need.question}"
-            )
-            lines.append(f"    purpose: {need.purpose}")
-            if need.related_object_hints:
-                lines.append("    objects: " + ", ".join(need.related_object_hints))
-            if need.source_refs:
-                lines.append("    source: " + ", ".join(need.source_refs))
-            if need.resolution_refs:
-                lines.append("    resolved-by: " + ", ".join(need.resolution_refs))
-            if need.blocked_reason:
-                code = f"[{need.block_code.value}] " if need.block_code is not None else ""
-                lines.append(f"    blocked: {code}{need.blocked_reason}")
-            if need.superseded_by:
-                lines.append(f"    superseded-by: {need.superseded_by}")
-        return lines
-
-    if not scope.context_need_seeds:
-        return ["  context-needs: (none)"]
-    lines = ["  context-need-seeds (initial proposals, not yet tracked):"]
-    for need in scope.context_need_seeds:
-        symptoms = ",".join(str(index) for index in need.related_symptom_indices)
-        lines.append(f"  - {need.kind.value} (symptoms: {symptoms}): {need.question}")
-        lines.append(f"    purpose: {need.purpose}")
-        if need.related_object_hints:
-            lines.append("    objects: " + ", ".join(need.related_object_hints))
-    return lines
 
 
 def _intent_lines(task: TaskContract) -> list[str]:

@@ -11,7 +11,6 @@ StartDiagnosisCommand (question + 操作者请求)
   -> TaskContract          K_core = (g, π, ω, η)          # 冻结核心契约
   -> InitializeScope       ρ_0 = f(g, η, π, T_known)      # 症状驱动，不看 Claim Plan
   -> CaseRecord            权威外壳
-  -> CaseContext           N_0 提议 -> 带身份的 PENDING 需求
   -> NetworkContext        T̂_0 = f(η)                   # 只有明确的连接陈述才成边
   -> [模型诊断] Scoping 调查并交接 -> Supervisor -> Verification Agent
   -> [无模型且无显式计划] 返回 CREATED
@@ -55,7 +54,6 @@ from pydantic import JsonValue
 
 from anthill.case.assembly import Assembly
 from anthill.case.budget import BudgetLedger
-from anthill.case.context import initial_case_context
 from anthill.case.context_pack import build_context_pack
 from anthill.case.diagnosis_trace import (
     DiagnosisTrace,
@@ -89,11 +87,10 @@ from anthill.case.policies.resolution import (
 )
 from anthill.case.presentation import render_task_initialization
 from anthill.case.scoping import grant_exact_targets, initialize_scope
-from anthill.case.scoping_seed import operator_scope_prior
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
-from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -103,7 +100,6 @@ from anthill.contracts.goals import (
     VerificationGoal,
 )
 from anthill.contracts.network import READ_CLI
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopePrior
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.structured import (
     CASE_MODEL_CALL_LIMIT,
@@ -303,7 +299,7 @@ class VerificationCaseApplication:
             })
 
         # 4-5. 核定用户约束，只有解释缺口需要模型参与。
-        policy, interpretation, notes, scope_prior, seed_hints = await self._interpret(
+        policy, interpretation, notes, seed_hints = await self._interpret(
             command, draft=draft, session=session, capabilities=capabilities,
             model=model, trace=trace
         )
@@ -315,12 +311,10 @@ class VerificationCaseApplication:
 
         # 7. 初始范围来自 TaskContract，不依赖任何预设 Claim Plan。
         scope, case = self._initialize_scope(
-            task=task, command=command, session=session, prior=scope_prior
+            task=task, command=command, session=session
         )
-        # 7b/7c. 需求提议获得身份与状态；局部网络关系只从连接陈述派生，
-        #        节点清单不生成任何边，派生不出的陈述留在 gaps 里随结果展示。
-        case_context, network_context, relation_derivation = self._seed_domain(
-            case=case, scope=scope, task=task, session=session
+        network_context, relation_derivation = self._initial_topology(
+            case=case, task=task, session=session
         )
         context = self._context(session, sorted(policy.readable_devices))
         epochs = ContextEpochs(
@@ -331,7 +325,6 @@ class VerificationCaseApplication:
         return await self._initial_result(
             case=case,
             scope=scope,
-            case_context=case_context,
             network_context=network_context,
             session=session,
             capabilities=capabilities,
@@ -383,7 +376,7 @@ class VerificationCaseApplication:
         capabilities: CapabilityRegistry,
         model: StructuredModel | None = None,
         trace: DiagnosisTrace | None = None,
-    ) -> tuple[EffectivePolicy, TaskInterpretation, list[str], ScopePrior | None, tuple[str, ...]]:
+    ) -> tuple[EffectivePolicy, TaskInterpretation, list[str], tuple[str, ...]]:
         r"""在确定性 draft 之上核定授权，必要时用 Scoping Agent 补齐调查线索。
 
         `draft` 由调用方先算好传入：它是纯函数，必须在连接实验之前完成，
@@ -399,9 +392,6 @@ class VerificationCaseApplication:
         检测到未解析的限制时，候选和原文引用不足以证明每条限制均已正确处理，
         因此必须阻断并要求澄清。其他非阻塞缺口可写入 notes 后继续。
 
-        Returns:
-            `(核定后的策略, 完整解释, 备注, Scope 先验)`；`ScopePrior` 在操作者
-            给出协议域提示或 Agent 参与时非空，两者会先合并再一起核定。
         """
         # 先按确定性解释核定一次策略：Agent 需要知道当前能读哪些设备。
         policy = self._resolve_policy(
@@ -417,16 +407,6 @@ class VerificationCaseApplication:
         )
 
         interpretation: TaskInterpretation | None = None
-        # 操作者的协议域提示也只是一条待核定的提议：它不写进 π，也不绕过范围审定。
-        operator_prior = operator_scope_prior(
-            command.protocol_domains,
-            rationale=(
-                "operator explicitly asked to look at "
-                + ", ".join(sorted(command.protocol_domains))
-                if command.protocol_domains
-                else ""
-            ),
-        )
         seed_hints: tuple[str, ...] = ()
         notes = list(draft.notes)
         # An unknown protocol is a question for investigation, not incomplete user intent.
@@ -512,7 +492,7 @@ class VerificationCaseApplication:
 
         if interpretation is None:
             interpretation = draft.require_goal(gaps=gaps)
-        return policy, interpretation, notes, operator_prior, seed_hints
+        return policy, interpretation, notes, seed_hints
 
     def _contract(
         self,
@@ -550,7 +530,6 @@ class VerificationCaseApplication:
         task: TaskContract,
         command: StartDiagnosisCommand,
         session: DiagnosisSession,
-        prior: ScopePrior | None,
     ) -> tuple[InvestigationScope, CaseRecord]:
         r"""由 $g,\eta,\pi$ 建立初始范围，并生成 Case 外壳。
 
@@ -561,41 +540,31 @@ class VerificationCaseApplication:
             task=task,
             case_id=command.case_id,
             known_topology=session.topology.devices,
-            prior=prior,
+            protocol_domains=command.protocol_domains,
         )
         return scope, CaseRecord(case_id=command.case_id, task=task)
 
-    def _seed_domain(
+    def _initial_topology(
         self,
         *,
         case: CaseRecord,
-        scope: InvestigationScope,
         task: TaskContract,
         session: DiagnosisSession,
-    ) -> tuple[CaseContext, TopologyPool, RelationDerivation]:
-        r"""播种 Case Context 与局部网络关系视图。
-
-        **需求在这里获得身份与状态**：范围只保留不可变快照，回答一条需求不会产生
-        新的范围版本（`revision(N)` 与 `revision(ρ)` 相互独立）。
-
-        **只有明确的连接陈述才成边**：节点清单不生成任何关系，派生不出的陈述留在
-        gaps 里随结果一起展示，不猜、不补接口。
-        """
-        case_context = initial_case_context(case_id=case.case_id, scope=scope)
+    ) -> tuple[TopologyPool, RelationDerivation]:
+        """Build topology from reported connections with their original provenance."""
         relation_derivation = relations_from_reported_context(
             case_id=case.case_id,
             reported_context=task.reported_context,
             known_devices=session.topology.devices,
         )
         network_context = TopologyPool(case_id=case.case_id).ingest(relation_derivation.relations)
-        return case_context, network_context, relation_derivation
+        return network_context, relation_derivation
 
     async def _initial_result(
         self,
         *,
         case: CaseRecord,
         scope: InvestigationScope,
-        case_context: CaseContext,
         network_context: TopologyPool,
         session: DiagnosisSession,
         capabilities: CapabilityRegistry,
@@ -628,7 +597,6 @@ class VerificationCaseApplication:
                 self._domain_store,
                 case,
                 scope,
-                case_context,
                 network_context,
                 budget,
                 "VERIFICATION" if model is not None else "INITIALIZATION",
@@ -636,7 +604,7 @@ class VerificationCaseApplication:
         if model is not None:
             trace.record("scoping_approved", scope)
             return await run_diagnosis(
-                case=case, scope=scope, case_context=case_context,
+                case=case, scope=scope,
                 network_context=network_context, capabilities=capabilities,
                 epochs=epochs, ledger=ledger, model=model, trace=trace,
                 budget=budget, read_deadline=deadline,
@@ -670,7 +638,6 @@ class VerificationCaseApplication:
                 scope=scope,
                 context=context,
                 notes=notes,
-                case_context=case_context,
                 network_context=network_context,
                 network_gaps=network_gaps,
                 capabilities=capabilities,
@@ -678,7 +645,6 @@ class VerificationCaseApplication:
             context_pack=build_context_pack(
                 case=case,
                 scope=scope,
-                context=case_context,
                 network_view=network_context,
                 ledger=ledger,
                 capabilities=capabilities,
@@ -694,7 +660,6 @@ class VerificationCaseApplication:
         store: SQLiteDomainStore,
         case: CaseRecord,
         scope: InvestigationScope,
-        context: CaseContext,
         view: TopologyPool,
         budget: BudgetLedger,
         stage: str,
@@ -702,7 +667,6 @@ class VerificationCaseApplication:
         with store.transaction() as tx:
             tx.create(case)
             tx.create_scope(scope)
-            tx.create_context(context)
             tx.replace_topology(TopologyPool(case_id=case.case_id), view)
             tx.create_budget(case.case_id, stage, budget)
 

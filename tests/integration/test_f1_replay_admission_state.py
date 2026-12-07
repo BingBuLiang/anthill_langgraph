@@ -11,7 +11,7 @@ from anthill.contracts.enums import BudgetResource, CaseStatus
 async def test_rejected_span_does_not_commit_domain_delta(tmp_path, monkeypatch):
     snapshots = []
     payloads = []
-    tables = ("cases", "scopes", "case_contexts", "observations",
+    tables = ("cases", "scopes", "topology_nodes", "topology_edges", "observations",
               "evidence", "topology_nodes", "topology_edges", "evidence_spans")
 
     def snapshot():

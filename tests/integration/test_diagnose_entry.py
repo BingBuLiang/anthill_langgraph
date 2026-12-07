@@ -382,7 +382,7 @@ def _peer_summary(total_peers: int = 1) -> str:
     )
 
 
-def test_initialization_without_open_needs_reads_nothing(
+def test_initialization_reads_nothing(
     tmp_path, capsys, fake_docker, monkeypatch
 ) -> None:
     r"""没有 BGP 提示时不产生协议级需求，也不读设备：方向不能靠猜。"""
@@ -397,14 +397,11 @@ def test_initialization_without_open_needs_reads_nothing(
     result = json.loads(capsys.readouterr().out)
     pack = result["context_pack"]
     assert pack["investigation_scope"]["protocol_domains"] == []
-    assert pack["context_needs"]["resolved"] == []
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert verbs.count("exec") == 0
-    assert not pack["context_needs"]["blocked"]
-    assert not pack["context_needs"]["open"]
 
 
-def test_initialization_does_not_fabricate_an_answerable_need(
+def test_initialization_preserves_protocol_without_network_reads(
     tmp_path, capsys, fake_docker, monkeypatch,
 ) -> None:
     scenario_data = scenario(present=False)
@@ -422,10 +419,9 @@ def test_initialization_does_not_fabricate_an_answerable_need(
     assert result["status"] == "CREATED"
     assert result["diagnosis_ref"] is None and result["diagnosis_result"] is None
     assert pack["investigation_scope"]["protocol_domains"] == ["bgp"]
+    assert "context_needs" not in pack
     assert pack["budget_stage"] == "INITIALIZATION"
     assert pack["remaining_budget"]["NETWORK_READ"] == 0
-    assert not any(need["kind"] == "LOGICAL_RELATION" for need in pack["context_needs"]["open"])
-    assert not pack["context_needs"]["resolved"]
     assert "discovery_feedback" not in pack
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert "exec" not in verbs
@@ -434,7 +430,6 @@ def test_initialization_does_not_fabricate_an_answerable_need(
         assert tx.observations(result["case_id"]) == ()
         assert tx.topology(result["case_id"]).edges == {}
         assert tx.get(result["case_id"]).status is CaseStatus.CREATED
-        assert all(need.status.value == "PENDING" for need in tx.context(result["case_id"]).open_needs)
         assert tx.budget(result["case_id"], "INITIALIZATION")[1].limits == {
             BudgetResource.NETWORK_READ: 0,
         }

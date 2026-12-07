@@ -86,7 +86,7 @@ def device_verbs(calls: list[list[str]]) -> list[str]:
     return [verb for verb in verbs if verb not in ENVIRONMENT_VERBS]
 
 
-def test_builtin_seeding_supplies_directions_without_automatic_reads(
+def test_initial_scope_is_ready_without_automatic_reads(
     tmp_path, capsys, fake_docker, monkeypatch
 ) -> None:
     fake_docker.configure(scenario())
@@ -102,7 +102,7 @@ def test_builtin_seeding_supplies_directions_without_automatic_reads(
             str(dotenv),
             "--execute",
             "--case-id",
-            "case:reachability-seeds",
+            "case:reachability-initial",
             "--request-device",
             "CE",
             "--state-db",
@@ -115,8 +115,8 @@ def test_builtin_seeding_supplies_directions_without_automatic_reads(
     # 已经完成“任务解释 → 策略核定 → 初始范围”，所以不是空范围。
     assert "readiness: READY" in answer
     assert "observation: CE" in answer
-    # 范围理由里带着来源分界：内置播种负责一个最小方向集合，没有 Agent 参与。
-    assert "DETERMINISTIC_SEED: 2 candidate domain(s) from symptoms and protocol context" in answer
+    assert "rationale: initial symptom-driven scope" in answer
+    assert "DETERMINISTIC_SEED" not in answer
     assert "AGENT_PROPOSED" not in answer
     assert "PROTOCOL_CONTEXT" not in answer
     assert device_verbs(fake_docker.calls()) == []

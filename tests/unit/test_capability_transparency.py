@@ -21,7 +21,6 @@ from anthill.case.context_pack import build_context_pack
 from anthill.case.presentation import render_task_initialization
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedKind, ContextNeedStatus
 from anthill.contracts.context_pack import ContextEpochs, ContextPack
 from anthill.contracts.enums import (
     BudgetResource,
@@ -94,18 +93,6 @@ def _peer_relation() -> RelationInput:
            )
 
 
-def _need(need_id: str, device: str) -> ContextNeed:
-    return ContextNeed(
-        need_id=need_id,
-        case_id=_CASE,
-        kind=ContextNeedKind.LOGICAL_RELATION,
-        question=f"Which neighbors are on {device}?",
-        purpose="locate adjacency",
-        related_object_hints=(device,),
-        status=ContextNeedStatus.PENDING,
-    )
-
-
 @pytest.fixture
 def transparency_materials():
     record = _evidence("ev:peer", "CE")
@@ -130,11 +117,6 @@ def transparency_materials():
         revision=1,
         observation_targets=frozenset({"CE"}),
     )
-    context = CaseContext(
-        case_id=_CASE,
-        revision=1,
-        needs=(_need("need:ce", "CE"),),
-    )
     budget = BudgetLedger({BudgetResource.NETWORK_READ: 3})
     capabilities = CapabilityRegistry(
         [
@@ -145,7 +127,6 @@ def transparency_materials():
     return dict(
         case=case,
         scope=scope,
-        context=context,
         network_view=view,
         ledger=ledger,
         capabilities=capabilities,

@@ -17,13 +17,12 @@ class PathKind(StrEnum):
     BEHAVIOR_CANDIDATE = "BEHAVIOR_CANDIDATE"
 
 
-class PathGoal(StrictModel):
+class PathQuery(StrictModel):
     kind: PathKind
     start: ObjectRef
     target: ObjectRef | None = None
     target_prefix_list: str | None = Field(default=None, min_length=1, max_length=120)
     policy_stage: Literal["bgp_import", "bgp_export"] | None = None
-    investigation_topic: str | None = Field(default=None, max_length=160)
     max_hops: int = Field(default=4, ge=1, le=6)
     max_paths: int = Field(default=3, ge=1, le=5)
 
@@ -105,7 +104,7 @@ class StructuralPath(StrictModel):
 
 
 class PathResult(StrictModel):
-    goal: PathGoal
+    query: PathQuery
     paths: tuple[StructuralPath, ...] = ()
     gaps: tuple[PathGap, ...] = ()
     completeness: Literal["COMPLETE", "PARTIAL", "UNKNOWN"] = "UNKNOWN"
@@ -114,4 +113,3 @@ class PathResult(StrictModel):
     omitted_gaps: int = 0
     search_limited: bool = False
     case_revision: int | None = None
-    delegation_id: str | None = None

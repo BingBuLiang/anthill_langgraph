@@ -30,7 +30,6 @@ from anthill.contracts.case import (
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
-    PackContextNeeds,
     PackTopology,
     PackScope,
     PackTaskConstraints,
@@ -198,11 +197,9 @@ def test_context_pack_carries_intents_and_round_trips() -> None:
             fault_search_targets=(),
             frontier_targets=(),
             protocol_domains=(),
-            candidate_domains=(),
         ),
         target_epochs=ContextEpochs(config_epoch="C1", state_epoch="S1"),
         topology=PackTopology(),
-        context_needs=PackContextNeeds(revision=0),
         network_intents=derive_network_intents(
             _task(reported_context=(_assumption("no NAT."),))
         ),

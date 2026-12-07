@@ -46,7 +46,6 @@ from anthill.case.orchestration.verification_runner import (
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.commands import CaseRunResult
-from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
@@ -78,7 +77,6 @@ async def run_diagnosis(
     *,
     case: CaseRecord,
     scope: InvestigationScope,
-    case_context: CaseContext,
     network_context: TopologyPool,
     capabilities: CapabilityRegistry,
     epochs: ContextEpochs,
@@ -118,7 +116,6 @@ async def run_diagnosis(
     session = DiagnosisSession(
         case=case,
         scope=scope,
-        case_context=case_context,
         network_context=network_context,
         capabilities=capabilities,
         epochs=epochs,
@@ -157,7 +154,8 @@ async def run_diagnosis(
         scoping = await scoping_runner.initialize_scoping()
         integrity_failure = session.archive_failed or scoping.stop_reason in {
             "SCOPING_READ_COMMIT_FAILED", "RAW_OUTPUT_ARCHIVE_FAILED",
-            "MODEL_CASE_CONTEXT_CHANGED", "DIAGNOSIS_READ_SCOPE_CHANGED", "SCOPING_EPOCH_CHANGED",
+            "MODEL_CASE_CONTEXT_CHANGED", "DIAGNOSIS_READ_SCOPE_CHANGED",
+            "TOPOLOGY_CONTEXT_CHANGED", "SCOPING_EPOCH_CHANGED",
             "TOPOLOGY_COMMIT_REJECTED",
         }
         if integrity_failure:

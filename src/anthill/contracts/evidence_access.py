@@ -7,7 +7,7 @@ from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.observations import OutputStream
-from anthill.contracts.paths import PathGoal
+from anthill.contracts.paths import PathQuery
 
 ObservationId = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 Offset = Annotated[int, Field(strict=True, ge=0)]
@@ -139,7 +139,7 @@ class QueryTopologyAction(StrictModel):
     device: str | None = Field(default=None, max_length=120)
     relation_type: str | None = Field(default=None, max_length=100)
     relation_ref: str | None = Field(default=None, max_length=400)
-    path_goal: PathGoal | None = None
+    path_query: PathQuery | None = None
     cursor: str | None = Field(default=None, max_length=80)
     node_ref: str | None = Field(default=None, max_length=400)
 
@@ -153,11 +153,11 @@ class QueryTopologyAction(StrictModel):
                 "Supply relation_ref for GET_RELATION_DETAIL. Omit it for other modes.",
                 {"field": "relation_ref"},
             )
-        if (self.mode == "FIND_PATH") != (self.path_goal is not None):
+        if (self.mode == "FIND_PATH") != (self.path_query is not None):
             raise PydanticCustomError(
                 "evidence_topology_path_selector",
-                "Supply path_goal for FIND_PATH. Omit it for other modes.",
-                {"field": "path_goal"},
+                "Supply path_query for FIND_PATH. Omit it for other modes.",
+                {"field": "path_query"},
             )
         if self.mode == "GET_NEIGHBORS" and not self.device:
             raise PydanticCustomError(

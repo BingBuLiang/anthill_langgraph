@@ -588,7 +588,7 @@ def test_reported_and_observed_links_are_not_merged_into_one_edge() -> None:
     }
 
 
-def test_derived_relations_do_not_resolve_context_needs() -> None:
+def test_derived_relations_only_use_reported_material() -> None:
     derivation = _reported("Router CE is directly connected to router ISP.")
 
     view = TopologyPool(case_id=_CASE).ingest(derivation.relations)

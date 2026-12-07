@@ -406,7 +406,7 @@ _TOPOLOGY_SELECTORS = {
     "GET_DEPENDENCIES": (("device", "relation_type", "cursor"), ()),
     "GET_NEIGHBORS": (("device", "relation_type", "cursor"), ("device",)),
     "GET_RELATION_DETAIL": (("relation_ref", "cursor"), ("relation_ref",)),
-    "FIND_PATH": (("path_goal",), ("path_goal",)),
+    "FIND_PATH": (("path_query",), ("path_query",)),
     "GET_NODE": (("node_ref",), ("node_ref",)),
 }
 

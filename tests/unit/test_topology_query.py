@@ -10,7 +10,6 @@ from anthill.case.context_pack import build_context_pack
 from anthill.case.inventory import AttestedInventory, EndpointAlias
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus
 from anthill.contracts.enums import ObjectType, ObservationStatus
 from anthill.contracts.network import ReadRequest
@@ -242,7 +241,6 @@ def test_current_config_conflict_preserves_both_sources_and_blocks_premise():
             revision=0,
             observation_targets=frozenset({"CE"}),
         ),
-        context=CaseContext(case_id=CASE),
         network_view=view,
         ledger=ledger,
         capabilities=capabilities,
@@ -307,13 +305,13 @@ def test_expiring_inventory_attestation_leaves_the_observed_endpoint_untouched()
 
 
 def test_p1c_path_honors_joint_time_and_bounds():
-    from anthill.contracts.paths import PathGoal
+    from anthill.contracts.paths import PathQuery
     from anthill.network.path_reconstruction import reconstruct_path
 
     a = lldp("A", "a1", "B", "b1")
     b = lldp("B", "b2", "C", "c1", observed_at=NOW + timedelta(minutes=2))
     _, projection = project_lldp((a, b), (inventory((a, "B", "b1", "B"), (b, "C", "c1", "C")),))
-    goal = PathGoal.model_validate({
+    goal = PathQuery.model_validate({
         "kind": "TOPOLOGICAL",
         "start": {"object_type": "DEVICE", "identity": {"device": "C"}},
         "target": {"object_type": "DEVICE", "identity": {"device": "A"}},
@@ -332,13 +330,13 @@ def test_p1c_path_honors_joint_time_and_bounds():
 
 
 def test_p1c_same_name_without_attestation_never_joins():
-    from anthill.contracts.paths import PathGoal
+    from anthill.contracts.paths import PathQuery
     from anthill.network.path_reconstruction import reconstruct_path
 
     a = lldp("A", "a1", "B", "b1")
     b = lldp("B", "b2", "C", "c1")
     _, projection = project_lldp((a, b), (inventory((b, "C", "c1", "C")),))
-    goal = PathGoal.model_validate({
+    goal = PathQuery.model_validate({
         "kind": "TOPOLOGICAL",
         "start": {"object_type": "DEVICE", "identity": {"device": "A"}},
         "target": {"object_type": "DEVICE", "identity": {"device": "C"}},
@@ -350,7 +348,7 @@ def test_p1c_same_name_without_attestation_never_joins():
 
 
 def test_p1_observed_reciprocal_path_retains_sources_and_operational_uncertainty():
-    from anthill.contracts.paths import PathGoal, PathKind
+    from anthill.contracts.paths import PathQuery, PathKind
     from anthill.network.path_reconstruction import reconstruct_path
 
     a = lldp("A", "a1", "B", "b1")
@@ -358,7 +356,7 @@ def test_p1_observed_reciprocal_path_retains_sources_and_operational_uncertainty
     view, projection = project_lldp(
         (a, b), (inventory((a, "B", "b1", "B"), (b, "A", "a1", "A")),)
     )
-    goal = PathGoal.model_validate({
+    goal = PathQuery.model_validate({
         "kind": "TOPOLOGICAL",
         "start": {"object_type": "DEVICE", "identity": {"device": "A"}},
         "target": {"object_type": "DEVICE", "identity": {"device": "B"}},
@@ -412,7 +410,7 @@ def test_topology_query_cannot_expand_hidden_endpoints_or_cross_epochs():
 
 
 def test_physical_paths_keep_alternatives_when_forwarding_is_unknown():
-    from anthill.contracts.paths import PathGoal, PathKind
+    from anthill.contracts.paths import PathQuery, PathKind
     from anthill.network.path_reconstruction import reconstruct_path
 
     a_to_b = lldp("A", "a1", "B", "b1")
@@ -430,7 +428,7 @@ def test_physical_paths_keep_alternatives_when_forwarding_is_unknown():
             (c_to_b, "B", "b2", "B"), (b_to_c, "C", "c2", "C"),
         ),),
     )
-    goal = PathGoal.model_validate({
+    goal = PathQuery.model_validate({
         "kind": "TOPOLOGICAL",
         "start": {"object_type": "DEVICE", "identity": {"device": "A"}},
         "target": {"object_type": "DEVICE", "identity": {"device": "B"}},
@@ -450,7 +448,7 @@ def test_physical_paths_keep_alternatives_when_forwarding_is_unknown():
 
 
 def test_path_no_physical_connectivity_for_logical_configuration():
-    from anthill.contracts.paths import PathGoal
+    from anthill.contracts.paths import PathQuery
     from anthill.contracts.relations import RelationInput, RelationOrigin, TopologySource
     from anthill.network.path_reconstruction import reconstruct_path
 
@@ -474,7 +472,7 @@ def test_path_no_physical_connectivity_for_logical_configuration():
                       target_object=right, material=declared)
         for kind, left, right in pairs
     ))
-    goal = PathGoal(kind="TOPOLOGICAL", start=endpoint("DEVICE", "A"), target=endpoint("DEVICE", "B"))
+    goal = PathQuery(kind="TOPOLOGICAL", start=endpoint("DEVICE", "A"), target=endpoint("DEVICE", "B"))
 
     def path(topology):
         selection = select_topology(
@@ -498,7 +496,7 @@ def test_path_no_physical_connectivity_for_logical_configuration():
 def test_path_state_budget_and_required_target(monkeypatch):
     from pydantic import ValidationError
 
-    from anthill.contracts.paths import PathGoal
+    from anthill.contracts.paths import PathQuery
     from anthill.network import path_reconstruction
 
     a = lldp("A", "a1", "B", "b1")
@@ -509,8 +507,8 @@ def test_path_state_budget_and_required_target(monkeypatch):
     ),))
     start = ObjectRef(object_type="DEVICE", identity={"device": "A"})
     with pytest.raises(ValidationError, match="Provide either target"):
-        PathGoal(kind="TOPOLOGICAL", start=start)
-    goal = PathGoal(
+        PathQuery(kind="TOPOLOGICAL", start=start)
+    goal = PathQuery(
         kind="TOPOLOGICAL", start=start, target=ObjectRef(object_type="DEVICE", identity={"device": "X"}),
     )
     monkeypatch.setattr(path_reconstruction, "_MAX_STATES", 1)

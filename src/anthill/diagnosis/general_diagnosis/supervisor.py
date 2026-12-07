@@ -36,7 +36,6 @@ from anthill.contracts.goals import (
     VerificationReport,
 )
 from anthill.contracts.scopes import (
-    CandidateDomainProposal,
     InvestigationTarget,
     ScopeExpansionRequest,
 )
@@ -313,16 +312,15 @@ class VerifyOpenAction(_VerificationRequest):
 class ReviseScopeAction(StrictModel):
     kind: Literal["REVISE_SCOPE"] = "REVISE_SCOPE"
     proposed_targets: tuple[InvestigationTarget, ...] = ()
-    candidate_domains: tuple[CandidateDomainProposal, ...] = ()
     rationale: ProposalText
     supporting_evidence_refs: tuple[ProposalText, ...] = ()
 
     @model_validator(mode="after")
     def has_something_to_revise(self) -> Self:
-        if not self.proposed_targets and not self.candidate_domains:
+        if not self.proposed_targets:
             raise PydanticCustomError(
                 "diagnosis_scope_revision_empty",
-                "Supply at least one proposed_targets or candidate_domains entry for REVISE_SCOPE.",
+                "Supply at least one proposed_targets entry for REVISE_SCOPE.",
                 {"field": "proposed_targets"},
             )
         return self
@@ -343,7 +341,6 @@ class ReviseScopeAction(StrictModel):
             current_scope_ref=current_scope_ref,
             base_revision=base_revision,
             proposed_targets=self.proposed_targets,
-            candidate_domains=self.candidate_domains,
             rationale=self.rationale,
             supporting_evidence_refs=self.supporting_evidence_refs,
         )

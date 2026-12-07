@@ -130,7 +130,7 @@ async def test_initial_returns_parser_knowledge_to_formal_gda_without_writes(tmp
         assert handoff["outcome"] == "PARTIAL"
         assert handoff["topology_refs"] and handoff["evidence_refs"] and handoff["observation_refs"]
         assert pack["topology"]["nodes"] and pack["topology"]["edges"] and pack["evidence_summary"]
-        assert not pack.get("leads") and not pack.get("context_needs", {}).get("open")
+        assert {"leads", "context_needs"}.isdisjoint(pack)
     scoping_receipts, gda_receipts = (
         {row["receipt_id"] for row in events(result, "evidence_window_delivered")
          if row["actor"].startswith(f"diagnosis.{role}:")} for role in ("scoping", "general")
@@ -142,7 +142,6 @@ async def test_initial_returns_parser_knowledge_to_formal_gda_without_writes(tmp
         assert handoff.summary == summary and handoff.unresolved == tuple(unresolved)
         assert set(limitations) <= set(handoff.limitations)
         assert handoff.stop_reason == "RETURN_RESULT"
-        assert not tx.context(result.case_id).leads and not tx.context(result.case_id).open_needs
 
 
 @pytest.mark.parametrize("partial_source", [False, True])
@@ -189,7 +188,8 @@ async def test_graph_provenance_does_not_confirm_missing_fact(tmp_path, monkeypa
     assert any("source metadata is not a delivered fact" in str(event.get("reason"))
                for event in events(result, "scoping_turn"))
     with store.transaction(write=False) as tx:
-        assert not tx.context(result.case_id).leads
+        assert all("uncommitted_field" not in node.attributes
+                   for node in tx.topology(result.case_id).nodes.values())
     assert not events(result, "evidence_window_delivered")
 
 
@@ -288,4 +288,4 @@ async def test_initial_free_text_alone_cannot_supply_material(tmp_path, monkeypa
     assert pack.scoping_result.outcome == "BLOCKED" and not pack.topology.nodes
     assert pack.scoping_result.unresolved == ("Which interface is physically attached?",)
     with store.transaction(write=False) as tx:
-        assert not tx.context(result.case_id).open_needs and not tx.evidence(result.case_id)
+        assert not tx.topology(result.case_id).nodes

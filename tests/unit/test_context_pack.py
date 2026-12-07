@@ -6,7 +6,6 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedKind, ContextNeedStatus
 from anthill.contracts.context_pack import ContextEpochs, ContextPack, ContextPackFocus
 from anthill.contracts.enums import (
     BudgetResource,
@@ -92,19 +91,6 @@ def _peer_relation(record: EvidenceRecord) -> RelationInput:
            )
 
 
-def _need(need_id: str, device: str, *, resolution: str | None = None) -> ContextNeed:
-    return ContextNeed(
-        need_id=need_id,
-        case_id=_CASE,
-        kind=ContextNeedKind.LOGICAL_RELATION,
-        question=f"Which neighbors are on {device}?",
-        purpose="locate the reported adjacency",
-        related_object_hints=(device,),
-        status=ContextNeedStatus.PENDING if resolution is None else ContextNeedStatus.RESOLVED,
-        resolution_refs=() if resolution is None else (resolution,),
-    )
-
-
 @pytest.fixture
 def materials():
     current = _evidence("ev:current", "CE", 2)
@@ -145,11 +131,6 @@ def materials():
         revision=7,
         observation_targets=frozenset({"CE"}),
     )
-    context = CaseContext(
-        case_id=_CASE,
-        revision=2,
-        needs=(_need("need:ce", "CE", resolution=current.evidence_id), _need("need:isp", "ISP")),
-    )
     budget = BudgetLedger({BudgetResource.NETWORK_READ: 3})
     budget.reserve("in-flight", {BudgetResource.NETWORK_READ: 1})
     capabilities = CapabilityRegistry(
@@ -161,7 +142,6 @@ def materials():
     return dict(
         case=case,
         scope=scope,
-        context=context,
         network_view=view,
         ledger=ledger,
         capabilities=capabilities,
@@ -175,8 +155,6 @@ def test_pack_keeps_independent_versions_sources_and_usable_facts(materials) -> 
     pack = build_context_pack(**materials)
 
     assert pack.investigation_scope.revision == 7
-    assert pack.context_needs.revision == 2
-    assert pack.context_needs.resolved[0].resolution_refs == ("ev:current",)
     assert pack.remaining_budget == {BudgetResource.NETWORK_READ: 2}
     assert [item.operation for item in pack.available_capabilities] == [READ_BGP_PEER_STATUS]
     assert pack.available_capabilities[0].parameters["properties"]["scope"]["required"] == [
@@ -213,7 +191,6 @@ def test_focused_pack_keeps_matching_peer_and_bounds_evidence(materials) -> None
     pack = build_context_pack(
         **materials, focus=ContextPackFocus(object_hints=("192.0.2.2",), max_items=1)
     )
-    assert pack.context_needs.open == ()
     [edge] = pack.topology.edges
     assert edge.relation_type == "BGP_PEER_ON_DEVICE"
     assert edge.sources[0].origin is RelationOrigin.OBSERVATION_DERIVED
@@ -225,7 +202,7 @@ def test_focused_pack_keeps_matching_peer_and_bounds_evidence(materials) -> None
 
 
 def test_context_pack_rejects_a_foreign_case_state(materials) -> None:
-    materials["context"] = CaseContext(case_id="another-case")
+    materials["network_view"] = TopologyPool(case_id="another-case")
 
     with pytest.raises(ContractViolation, match="CASE_MISMATCH"):
         build_context_pack(**materials)
@@ -299,30 +276,3 @@ def test_bgp_contract_agrees_with_runtime(table, peer, semantics, valid) -> None
         with pytest.raises(ContractViolation):
             capability.validate_request(request)
     assert schema_valid == valid
-
-
-def test_scoped_pack_hides_lead_and_answer_when_their_material_is_not_authorized(materials):
-    from anthill.contracts.context import CaseLead
-
-    context = materials["context"]
-    need = next(need for need in context.needs if "CE" in need.related_object_hints)
-    resolved = need.model_copy(update={
-        "status": ContextNeedStatus.RESOLVED, "resolution_refs": ("ev:scoped",),
-        "answer_summary": "A scoped material conclusion.", "answer_refs": ("ev:scoped",),
-    })
-    lead = CaseLead(
-        id="lead:private", statement="Check the scoped finding.", basis_refs=("ev:scoped",),
-    )
-    materials["context"] = context.model_copy(update={"needs": (resolved,), "leads": (lead,)})
-
-    allowed = build_context_pack(**materials, permitted_context_material=lambda ref: ref == "ev:scoped")
-    assert allowed.leads == (lead,)
-    assert allowed.context_needs.resolved == (resolved,)
-
-    denied = build_context_pack(**materials, permitted_context_material=lambda _: False)
-    assert not denied.leads and not denied.context_needs.resolved
-    [open_need] = denied.context_needs.open
-    assert open_need.need_id == need.need_id
-    assert open_need.answer_summary is None and not open_need.answer_refs
-    assert not open_need.resolution_refs
-    assert materials["context"].needs == (resolved,)

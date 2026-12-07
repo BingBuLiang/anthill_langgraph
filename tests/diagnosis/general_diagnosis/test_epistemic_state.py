@@ -34,7 +34,6 @@ def test_context_pack_carries_empty_epistemic_state_by_default() -> None:
     from anthill.case.budget import BudgetLedger
     from anthill.case.context_pack import build_context_pack
     from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-    from anthill.contracts.context import CaseContext
     from anthill.contracts.context_pack import ContextEpochs
     from anthill.contracts.enums import BudgetResource
     from anthill.contracts.scopes import InvestigationScope
@@ -56,7 +55,6 @@ def test_context_pack_carries_empty_epistemic_state_by_default() -> None:
             scope_id="scope:1", case_id=case.case_id, revision=1,
             observation_targets=frozenset({_RTR}),
         ),
-        context=CaseContext(case_id=case.case_id),
         network_view=TopologyPool(case_id=case.case_id),
         ledger=InMemoryEvidenceLedger(),
         capabilities=CapabilityRegistry([]),

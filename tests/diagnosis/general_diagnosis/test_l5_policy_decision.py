@@ -6,7 +6,6 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.case.budget import BudgetLedger
-from anthill.case.context import initial_case_context
 from anthill.case.context_pack import build_context_pack
 from anthill.case.orchestration.decision_admission import admit_conclusion
 from anthill.case.presentation import render_diagnosis_result
@@ -135,7 +134,6 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history):
     pack = build_context_pack(
         case=case,
         scope=scope,
-        context=initial_case_context(case_id=case.case_id, scope=scope),
         network_view=TopologyPool(case_id=case.case_id),
         ledger=ledger,
         capabilities=containerlab_capabilities(),

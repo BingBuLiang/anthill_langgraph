@@ -5,7 +5,7 @@ r"""Scoping Agent 兜底链路：缺口判定、候选合并与范围提示的�
 1. 确定性解释够用时不**必须**调用 Agent：VRRP 示例没有缺口；BGP 示例只缺协议域，
    而“协议未知”不阻塞初始化（范围仍可 `READY`），Agent 只是把它补成候选；
 2. Agent 只能补候选，不能扩大授权、不能撤销用户已经声明的限制；
-3. `ScopePrior` 只是范围提示：未授权设备只能进 frontier。
+3. 未授权设备只能进 frontier。
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from anthill.case.policies.resolution import default_lab_host_policy, resolve_po
 from anthill.case.scoping import initialize_scope
 from anthill.contracts.case import DiagnosisGoal, SymptomType, TaskContract
 from anthill.contracts.errors import TaskInterpretationError
-from anthill.contracts.scopes import ScopePrior, ScopeReadiness
+from anthill.contracts.scopes import ScopeReadiness
 from anthill.contracts.scoping import ScopingReturnResult
 from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.diagnosis.scoping.merge import (
@@ -52,7 +52,7 @@ def build_task(
     nodes: tuple[str, ...],
     readable: frozenset[str],
 ) -> TaskContract:
-    r"""构造契约；这里不经过 Agent，只用于验证 ScopePrior 的边界。"""
+    r"""构造契约；用于验证任务解释和读取授权。"""
     draft = draft_interpretation(text)
     policy = resolve_policy(
         deployed_devices=nodes,
@@ -291,7 +291,7 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
         requested_constraints=_requested(denied_read=("ISP",)),
         constraint_source_quotes=("keep ISP untouched",),
     )
-    policy, interpretation, notes, _, _ = await app._interpret(
+    policy, interpretation, notes, _ = await app._interpret(
         command, draft_interpretation(text), session=session, model=agent,
         capabilities=containerlab_capabilities(),
     )
@@ -316,7 +316,7 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
         )
     text = "Destination unreachable."
     explicit = command.model_copy(update={"question": text, "requested_read_devices": {"ISP"}})
-    policy, interpretation, _, _, _ = await app._interpret(
+    policy, interpretation, _, _ = await app._interpret(
         explicit, draft_interpretation(text), session=session, model=agent,
         capabilities=containerlab_capabilities(),
     )
@@ -465,7 +465,7 @@ async def test_initial_constraints_remain_separate_from_observation_authority(
         with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
             await app._interpret(command, draft, **kwargs)
         return
-    policy, _, _, _, _ = await app._interpret(command, draft, **kwargs)
+    policy, _, _, _ = await app._interpret(command, draft, **kwargs)
     assert policy.readable_devices == readable
     assert policy.excluded_fault_targets == excluded
     assert policy.denied_read_devices == ({"ISP"} if mode == "no_read" else set())
@@ -481,59 +481,6 @@ def test_merge_still_refuses_a_task_without_a_goal() -> None:
 def test_proposal_has_no_authorization_fields() -> None:
     with pytest.raises(ValidationError, match="readable_devices"):
         TaskInterpretationProposal.model_validate({"readable_devices": ["RR1"]})
-
-
-# ------------------------------------------------------------- scope priors
-
-
-def test_scope_prior_cannot_turn_an_unreadable_device_into_a_footprint() -> None:
-    task = build_task(
-        "Destination 10.9.9.9 is unreachable.", nodes=_BGP_NODES, readable=frozenset({"CE"})
-    )
-
-    scope = initialize_scope(
-        task=task,
-        case_id="case:bgp",
-        known_topology=_BGP_NODES,
-        prior=ScopePrior(observation_targets=("ORIGIN",), rationale="agent suspects origin"),
-    )
-
-    # ORIGIN 在拓扑里但未授权读取：它只能进入 frontier，
-    # 既不能凭空成为足迹，也不能因为“没有别的线索”而把 CE 拉进来。
-    assert task.can_read("ORIGIN") is False
-    assert scope.observation_targets == frozenset()
-    assert "ORIGIN" in scope.frontier_targets
-    assert scope.readiness is ScopeReadiness.DISCOVERY_REQUIRED
-
-
-def test_scope_prior_narrows_fault_targets_and_adds_domains() -> None:
-    task = build_task(
-        "Core_SW_01 and Core_SW_02 both report VRRP dual-master.",
-        nodes=_VRRP_NODES,
-        readable=frozenset({"CORE_SW_01", "CORE_SW_02"}),
-    )
-
-    scope = initialize_scope(
-        task=task,
-        case_id="case:vrrp",
-        known_topology=_VRRP_NODES,
-        prior=ScopePrior(
-            observation_targets=("CORE_SW_01", "CORE_SW_02"),
-            fault_search_targets=("CORE_SW_01",),
-            protocol_domains=("VRRP",),
-            rationale="only Core_SW_01 advertises the virtual MAC",
-        ),
-    )
-
-    assert scope.observation_targets == frozenset({"CORE_SW_01", "CORE_SW_02"})
-    assert scope.fault_search_targets == frozenset({"CORE_SW_01"})
-    assert "vrrp" in scope.protocol_domains
-    assert "scope prior" in scope.rationale
-
-
-def test_scope_prior_must_keep_fault_targets_inside_observation() -> None:
-    with pytest.raises(ValidationError, match="fault_search_targets must be inside"):
-        ScopePrior(observation_targets=("CE",), fault_search_targets=("ISP",))
 
 
 def _requested(

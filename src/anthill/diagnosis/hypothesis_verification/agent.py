@@ -455,7 +455,6 @@ class HypothesisVerificationAgent:
                                 "summary": report.summary, "unresolved": report.unresolved,
                                 "limitations": report.limitations,
                                 "topology_refs": report.topology_refs,
-                                "unresolved_need_refs": report.unresolved_need_refs,
                                 "observation_refs": report.observation_refs,
                             }
                         continue

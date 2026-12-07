@@ -10,7 +10,6 @@ r"""P1：结构化协议知识模型及其四个消费点。
    对象线索过滤行为不漂移；
 4. **消费点边界**：
    - `interpretation.infer_protocol_domains` 由知识模型供给；
-   - `scoping_seed` 在协议域已确立时用知识中的候选方向与发现模板；
    - `context_pack` 不根据协议域自动投影诊断知识；
    - `capabilities.CapabilityRegistry` 校验能力声明的协议域词汇表。
 """
@@ -20,7 +19,6 @@ from __future__ import annotations
 import pytest
 
 from anthill.case.interpretation import infer_protocol_domains
-from anthill.case.scoping_seed import seed_initial_scoping
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import (
     CaseRecord,
@@ -33,12 +31,10 @@ from anthill.contracts.enums import ObjectType
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.relations import NetworkRelationType
 from anthill.contracts.scopes import (
-    CandidateDomain,
     InvestigationScope,
 )
 from anthill.knowledge import (
     ProtocolDomainKnowledge,
-    candidate_domains_for,
     get_protocol,
     knowledge_for_domains,
     known_domains,
@@ -155,33 +151,11 @@ def test_acronym_vocabulary_is_complete() -> None:
 # ---------------------------------------------------------------- scoping 消费
 
 
-def test_bgp_directions_come_from_knowledge() -> None:
-    directions = candidate_domains_for("bgp")
-    assert CandidateDomain.ROUTE_PROPAGATION in {domain for domain, _ in directions}
-    assert CandidateDomain.ROUTING_POLICY in {domain for domain, _ in directions}
-    assert all(rationale.strip() for _, rationale in directions)
-
-
-def test_accepted_bgp_domain_seeds_backed_by_knowledge() -> None:
-    task = _task("Destination 10.9.9.9 is unreachable from CE.")
-    seeded = seed_initial_scoping(task, accepted_protocol_domains=("bgp",))
-    assert seeded is not None
-    # 协议知识携带的方向进入设备级候选方向集合。
-    assert {
-        proposal.domain for proposal in seeded.candidate_domains
-    } >= {CandidateDomain.ROUTE_PROPAGATION, CandidateDomain.ROUTING_POLICY}
-    assert seeded.context_need_proposals == ()
-    # 播种仍然不给设备、协议域与故障归因。
-    assert seeded.protocol_domains == ()
-    assert seeded.observation_targets == ()
-
-
 # ------------------------------------------------------------ context pack 消费
 
 
 def test_context_pack_does_not_inject_knowledge_for_established_domains() -> None:
     from anthill.case.budget import BudgetLedger
-    from anthill.case.context import initial_case_context
     from anthill.case.context_pack import build_context_pack
     from anthill.contracts.context_pack import ContextEpochs
     from anthill.contracts.enums import BudgetResource
@@ -199,13 +173,11 @@ def test_context_pack_does_not_inject_knowledge_for_established_domains() -> Non
         observation_targets=frozenset({"CE"}),
         protocol_domains=frozenset({"bgp"}),
     )
-    context = initial_case_context(case_id=case.case_id, scope=scope)
     ledger = InMemoryEvidenceLedger()
     budget = BudgetLedger({BudgetResource.NETWORK_READ: 1})
     pack = build_context_pack(
         case=case,
         scope=scope,
-        context=context,
         network_view=TopologyPool(case_id=case.case_id),
         ledger=ledger,
         budget=budget,

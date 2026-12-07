@@ -2,7 +2,6 @@
 
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
-from dataclasses import field as dataclass_field
 from time import monotonic
 
 from pydantic import JsonValue
@@ -20,7 +19,6 @@ from anthill.case.orchestration.report_admission import (
 )
 from anthill.case.references import ReferenceIssue
 from anthill.case.orchestration.cognition import cognition_view, evidence_pin, topology_ref, topology_version
-from anthill.contracts.context import ContextBlockReason, ContextNeedStatus
 from anthill.contracts.context_pack import (
     CapabilitySummary,
     ContextPack,
@@ -41,7 +39,7 @@ from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.paths import PathGoal, PathResult
+from anthill.contracts.paths import PathQuery, PathResult
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 from anthill.diagnosis.agents.native_tools import compact_schema
@@ -61,7 +59,6 @@ from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 @dataclass
 class ScopingContext:
     result: ScopingResult | None = None
-    history: list[ScopingResult] = dataclass_field(default_factory=list)
 
 
 @dataclass
@@ -127,30 +124,15 @@ class DiagnosisContextProjector:
 
     def query_path(
         self,
-        requested: PathGoal | None,
+        requested: PathQuery,
         *,
-        goal: PathGoal | None,
         seconds: float,
     ) -> PathResult:
         session = self.session
-        if goal is not None and requested is not None and requested != goal:
-            raise ContractViolation("PATH_GOAL_OUTSIDE_DELEGATION")
-        selected = goal or requested
-        if selected is None:
-            selected = next(
-                (
-                    result.goal.path_goal
-                    for result in reversed(self.scoping.history)
-                    if result.goal.path_goal is not None
-                ),
-                None,
-            )
-        if selected is None:
-            raise ContractViolation("PATH_GOAL_REQUIRED")
         deadline = monotonic() + max(0, seconds)
         projection = self.read_relation_projection()
         return reconstruct_path(
-            selected,
+            requested,
             projection,
             self.current_path_evidence,
             deadline=deadline,
@@ -371,25 +353,8 @@ class DiagnosisContextProjector:
         boundary = scoped_devices if scoped_devices is not None else (
             {name.upper() for name in goal.boundary_devices} if goal else set()
         )
-        normalized_goal_hints = {hint.casefold() for hint in goal_hints}
-        outside_boundary = session.inventory.devices - boundary
-        symptom_indices = {
-            index for index, symptom in enumerate(session.case.task.goal.symptoms)
-            if any(hint.upper() in boundary or hint.casefold() in normalized_goal_hints
-                   for hint in symptom.object_hints)
-        } if goal else set()
-        handoff_needs = (
-            self.scoping.result.unresolved_need_refs
-            if goal is None and self.scoping.result is not None else ()
-        )
         focus = ContextPackFocus(
             object_hints=goal_hints,
-            need_ids=tuple(
-                need.need_id for need in session.case_context.needs
-                if need.status is not ContextNeedStatus.SUPERSEDED
-                and (need.need_id in handoff_needs or symptom_indices.intersection(need.related_symptom_indices))
-                and not any(hint.upper() in outside_boundary for hint in need.related_object_hints)
-            ),
             evidence_max_items=24 if goal is None else None,
             topology_refs=relation_refs,
             observation_refs=goal.observation_refs
@@ -417,7 +382,6 @@ class DiagnosisContextProjector:
         result = build_context_pack(
             case=session.case,
             scope=scope or session.scope,
-            context=session.case_context,
             network_view=session.network_context,
             ledger=ledger,
             capabilities=session.capabilities,
@@ -442,41 +406,6 @@ class DiagnosisContextProjector:
             retained_spans=projection_access.spans() if projection_access else (),
             focus=focus,
         )
-        context_needs = result.context_needs
-        if goal is not None:
-            outside = session.inventory.devices - boundary
-            open_needs, resolved_needs, blocked_needs = [], [], []
-            for need in (*context_needs.open, *context_needs.resolved, *context_needs.blocked):
-                if goal is not None and any(hint.upper() in outside for hint in need.related_object_hints):
-                    continue
-                if need.status is ContextNeedStatus.RESOLVED:
-                    resolved_needs.append(need)
-                elif need.status is not ContextNeedStatus.BLOCKED:
-                    open_needs.append(need)
-                elif need.block_code is ContextBlockReason.NO_SUPPORTED_CAPABILITY:
-                    open_needs.append(need.model_copy(update={
-                        "status": ContextNeedStatus.PENDING, "blocked_reason": "", "block_code": None,
-                    }))
-                else:
-                    blocked_needs.append(need)
-            context_needs = context_needs.model_copy(update={
-                "open": tuple(open_needs), "resolved": tuple(resolved_needs),
-                "blocked": tuple(blocked_needs),
-            })
-        recent_paths = tuple(
-            row for row in reversed(self.scoping.history) if row.goal.path_goal is not None
-        )[:3]
-        path = None
-        if goal is None and recent_paths:
-            previous = recent_paths[0]
-            assert previous.goal.path_goal is not None
-            path = reconstruct_path(previous.goal.path_goal, projection, self.current_path_evidence)
-            path = path.model_copy(
-                update={
-                    "case_revision": session.case.revision,
-                    "delegation_id": previous.delegation_id,
-                }
-            )
         focused_devices = (scope or session.scope).observation_targets
         visible_devices = (
             sorted(boundary) if goal else sorted(
@@ -512,7 +441,6 @@ class DiagnosisContextProjector:
         current_refs = projection.citation_basis()
         return result.model_copy(
             update={
-                "context_needs": context_needs,
                 "question": session.case.task.question,
                 "inventory_devices": tuple(visible_devices) if goal is None else (),
                 "omitted_inventory_devices": len(session.inventory.devices) - len(visible_devices) if goal is None else 0,
@@ -559,20 +487,12 @@ class DiagnosisContextProjector:
                     "footprint": sorted((scope or session.scope).observation_targets & boundary),
                     "network_view_capabilities": session.network_view_capabilities(permitted),
                 },
-                "path_result": path,
-                "prior_path_goals": tuple(
-                    row.goal.path_goal for row in recent_paths if row.goal.path_goal is not None
-                ),
                 "scoping_result": (
                     self.scoping.result.model_copy(
                         update={
                             "topology_refs": tuple(
                                 ref for ref in self.scoping.result.topology_refs
                                 if ref in current_refs
-                            ),
-                            "lead_refs": tuple(
-                                lead.id for lead in result.leads
-                                if lead.id in self.scoping.result.lead_refs
                             ),
                             "observation_refs": tuple(
                                 row.observation_id
@@ -598,7 +518,6 @@ class DiagnosisContextProjector:
                                 and row.active
                                 and row.epoch_match is EpochMatch.MATCH
                             ),
-                            "path_result": None,
                             "span_refs": tuple(
                                 ref
                                 for ref in self.scoping.result.span_refs
@@ -636,8 +555,8 @@ class DiagnosisContextProjector:
                     "denied_operations", "allowed_config_sections", "denied_config_sections",
                 },
                 "authorized_investigation": True,
-                "topology": True, "context_needs": {"open", "resolved", "blocked"},
-                "leads": True, "evidence_summary": True, "observation_summary": True,
+                "topology": True,
+                "evidence_summary": True, "observation_summary": True,
                 "available_capabilities": True, "retained_spans": True,
                 "skill_catalog": True, "knowledge_slices": True, "skill_feedback": True,
             },
@@ -653,9 +572,6 @@ class DiagnosisContextProjector:
             row.pop("epochs", None)
         for row in view.get("evidence_summary", []):
             row.pop("version", None)
-        for bucket in view.get("context_needs", {}).values():
-            for row in bucket:
-                row.pop("revision", None)
         return view
 
     def decision_input(self, context: ContextPack) -> DiagnosisDecisionInput:
@@ -679,25 +595,6 @@ class DiagnosisContextProjector:
         self.general_knowledge = tuple(
             session.skill_state.canonical_ref(item) for item in context.knowledge_slices
         )
-        if context.path_result is not None:
-            path = context.path_result
-            session.trace.append(
-                "diagnosis_path_context",
-                {
-                    "delegation_id": path.delegation_id,
-                    "case_revision": session.case.revision,
-                    "completeness": path.completeness,
-                    "relation_refs": list(
-                        dict.fromkeys(
-                            ref
-                            for chain in path.paths
-                            for hop in chain.hops
-                            for ref in hop.edge_refs
-                        )
-                    ),
-                    "gaps": [gap.reason for gap in path.gaps],
-                },
-            )
         if context.read_feedback is not None:
             session.trace.append(
                 "diagnosis_read_context",

@@ -12,7 +12,6 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.intent import derive_network_intents
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
 from anthill.contracts.context_pack import (
     CapabilitySummary,
     ContextEpochs,
@@ -25,7 +24,6 @@ from anthill.contracts.context_pack import (
     KnowledgeSlice,
     ObservationSummary,
     PackCapabilityTransparency,
-    PackContextNeeds,
     PackTopology,
     PackScope,
     PackTaskConstraints,
@@ -49,7 +47,6 @@ from anthill.network.topology_query import (
     TopologySelection,
     select_topology,
     edge_detail,
-    object_within_devices,
 )
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
@@ -67,7 +64,6 @@ def build_context_pack(
     *,
     case: CaseRecord,
     scope: InvestigationScope,
-    context: CaseContext,
     network_view: TopologyPool,
     ledger: ContextPackEvidence,
     capabilities: CapabilityRegistry,
@@ -89,7 +85,7 @@ def build_context_pack(
 ) -> ContextPack:
     """只读投影同一个 Case 的已提交状态，并用对象线索和条目上限控制材料范围。
 
-    默认沿用活动范围和报告对象线索。调用方可指定需求身份或确切对象线索来提取
+    默认沿用活动范围和报告对象线索。调用方可指定确切对象线索来提取
     更窄的视图。已有版本、来源和覆盖声明原样保留；Epoch 匹配只用于提示时效。
 
 
@@ -98,7 +94,7 @@ def build_context_pack(
     本模块只按 `EvidenceRecord.capability` 分派，新增协议不需要改这里；
     找不到能力时退化为不依赖协议的安全摘要。
     """
-    if not scope.case_id == context.case_id == network_view.case_id == case.case_id:
+    if not scope.case_id == network_view.case_id == case.case_id:
         raise ContractViolation("CASE_MISMATCH: context pack inputs belong to different cases")
     if scope.task_contract_revision != case.task.revision:
         raise ContractViolation("TASK_REVISION_MISMATCH: context pack scope has a different task")
@@ -107,32 +103,12 @@ def build_context_pack(
     target = epochs or ContextEpochs()
     selection = focus or ContextPackFocus()
     limit = selection.max_items
-    selected_needs, hints = _select_needs(case, scope, context, selection)
-    needs = selected_needs[:limit]
-    if permitted_context_material is not None:
-        needs = [
-            need.model_copy(update={
-                "answer_summary": None, "answer_refs": (), "resolution_refs": (),
-                "status": ContextNeedStatus.PENDING if need.status is ContextNeedStatus.RESOLVED else need.status,
-            })
-            if need.answer_refs and not all(permitted_context_material(ref) for ref in need.answer_refs)
-            else need
-            for need in needs
-        ]
-    context_needs = PackContextNeeds(
-        revision=context.revision,
-        open=tuple(
-            need
-            for need in needs
-            if need.status
-            in (
-                ContextNeedStatus.PENDING,
-                ContextNeedStatus.ACTIVE,
-            )
-        ),
-        resolved=tuple(need for need in needs if need.status is ContextNeedStatus.RESOLVED),
-        blocked=tuple(need for need in needs if need.status is ContextNeedStatus.BLOCKED),
-        omitted=len(selected_needs) - len(needs),
+    symptom_hints = _normalized(tuple(
+        hint for symptom in case.task.goal.symptoms for hint in symptom.object_hints
+    ))
+    hints = (
+        _normalized(selection.object_hints) if selection.object_hints
+        else _normalized(tuple(scope.observation_targets)) | symptom_hints
     )
 
     active = {record.evidence_id: record for record in ledger.active_for_case(case.case_id)}
@@ -151,9 +127,7 @@ def build_context_pack(
         observations=observations, ledger=ledger, capabilities=capabilities, epochs=target,
         invalidations=getattr(ledger, "invalidations", None),
     )
-    specific_topology_hints = (
-        hints | _normalized(tuple(hint for symptom in case.task.goal.symptoms for hint in symptom.object_hints))
-    ) - _normalized(tuple(case.task.readable_devices))
+    specific_topology_hints = (hints | symptom_hints) - _normalized(tuple(case.task.readable_devices))
     selected_groups = _select_relation_groups(
         projection, hints, requested_relations, recent_read_refs, specific_topology_hints,
     )
@@ -174,22 +148,7 @@ def build_context_pack(
             not bool(hints & _selection_tokens(row.object)),
         ),
     )
-    visible_devices = frozenset(scope.observation_targets)
-    leads = tuple(
-        lead for lead in context.leads
-        if all(object_within_devices(obj, visible_devices) for obj in lead.objects)
-        and (
-            not lead.basis_refs
-            or permitted_context_material is not None and all(
-                permitted_context_material(ref) for ref in lead.basis_refs
-            )
-        )
-    )[:limit]
-
-    source_refs = (
-        {ref for item in relations for source in item.sources for ref in source.evidence_refs}
-        | {ref for need in needs for ref in (*need.source_refs, *need.resolution_refs)}
-    )
+    source_refs = {ref for item in relations for source in item.sources for ref in source.evidence_refs}
     read_refs = set(read_feedback.evidence_refs) & active.keys() if read_feedback else set()
     # A graph citation is metadata. Deliver bounded, complete fact rows separately
     # when they support already-visible Scoping knowledge.
@@ -353,8 +312,6 @@ def build_context_pack(
             fault_search_targets=tuple(sorted(scope.fault_search_targets)),
             frontier_targets=tuple(sorted(scope.frontier_targets)),
             protocol_domains=tuple(sorted(scope.protocol_domains)),
-            candidate_domains=scope.candidate_domains[:limit],
-            omitted_candidate_domains=max(0, len(scope.candidate_domains) - limit),
         ),
         target_epochs=target,
         topology=PackTopology(
@@ -363,8 +320,6 @@ def build_context_pack(
             omitted_nodes=max(0, len(nodes) - limit),
             omitted_edges=max(0, len(selected_groups) - limit),
         ),
-        leads=leads,
-        context_needs=context_needs,
         network_intents=derive_network_intents(task) if scoped_operations is None else (),
         evidence_summary=visible_evidence,
         evidence_lineage=lineage,
@@ -467,55 +422,6 @@ def _select_relation_groups(
         not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows),
         not any(recent.intersection(row.source.evidence_refs) for row in group.rows),
     ))
-
-
-def _select_needs(
-    case: CaseRecord,
-    scope: InvestigationScope,
-    context: CaseContext,
-    focus: ContextPackFocus,
-) -> tuple[list[ContextNeed], set[str]]:
-    current = [need for need in context.needs if need.status is not ContextNeedStatus.SUPERSEDED]
-    explicit = set(focus.need_ids)
-    unknown = explicit - {need.need_id for need in current}
-    if unknown:
-        raise ContractViolation("UNKNOWN_CONTEXT_NEED: " + ", ".join(sorted(unknown)))
-    hints = _normalized(focus.object_hints)
-    hints.update(
-        hint
-        for need in current
-        if need.need_id in explicit
-        for hint in _normalized(need.related_object_hints)
-    )
-    if explicit and not hints:
-        symptoms = case.task.goal.symptoms
-        for need in current:
-            if need.need_id in explicit:
-                for index in need.related_symptom_indices:
-                    if index < len(symptoms):
-                        hints.update(_normalized(symptoms[index].object_hints))
-    if focus.object_hints or explicit:
-        current = [
-            need
-            for need in current
-            if need.need_id in explicit or bool(hints & _normalized(need.related_object_hints))
-        ]
-    else:
-        hints = _normalized(tuple(scope.observation_targets))
-        hints.update(
-            hint
-            for symptom in case.task.goal.symptoms
-            for hint in _normalized(symptom.object_hints)
-        )
-        for need in current:
-            hints.update(_normalized(need.related_object_hints))
-    current.sort(
-        key=lambda need: (
-            need.need_id not in explicit,
-            need.status is ContextNeedStatus.RESOLVED,
-        )
-    )
-    return current, hints
 
 
 def _normalized(values: Sequence[str | None]) -> set[str]:

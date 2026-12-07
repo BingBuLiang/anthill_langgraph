@@ -9,7 +9,6 @@ from pydantic import Field, JsonValue, StringConstraints
 from anthill.contracts.cognition import Hypothesis
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import DiagnosisGoal
-from anthill.contracts.context import CaseLead, ContextNeed
 from anthill.contracts.enums import (
     BudgetResource,
     EvidenceOrigin,
@@ -21,19 +20,17 @@ from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.intent import NetworkIntent
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ArchiveStatus, NormalizationStatus, RawOutputRef
-from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.relations import TopologyNode
-from anthill.contracts.scopes import CandidateDomainProposal, ScopeReadiness
+from anthill.contracts.scopes import ScopeReadiness
 from anthill.contracts.scoping import ScopingResult, TopologyEdgeDetail
 
 FocusRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class ContextPackFocus(StrictModel):
-    """显式对象线索或需求身份；省略时由当前调查范围提供线索。"""
+    """显式对象线索；省略时由当前调查范围提供线索。"""
 
     object_hints: tuple[FocusRef, ...] = ()
-    need_ids: tuple[FocusRef, ...] = ()
     # 请求按证据 ID 投影**已提交**证据的明细（如被裁剪的 prefix-list 条目 /
     # route-map 序号）。只读已入库的 EvidenceRecord，绝不触发新的网络读取。
     evidence_detail_ids: tuple[FocusRef, ...] = ()
@@ -76,8 +73,6 @@ class PackScope(StrictModel):
     fault_search_targets: tuple[str, ...]
     frontier_targets: tuple[str, ...]
     protocol_domains: tuple[str, ...]
-    candidate_domains: tuple[CandidateDomainProposal, ...]
-    omitted_candidate_domains: int = 0
 
 
 class PackTopology(StrictModel):
@@ -85,14 +80,6 @@ class PackTopology(StrictModel):
     edges: tuple[TopologyEdgeDetail, ...] = ()
     omitted_nodes: int = 0
     omitted_edges: int = 0
-
-
-class PackContextNeeds(StrictModel):
-    revision: int
-    open: tuple[ContextNeed, ...] = ()
-    resolved: tuple[ContextNeed, ...] = ()
-    blocked: tuple[ContextNeed, ...] = ()
-    omitted: int = 0
 
 
 class EvidenceSummary(StrictModel):
@@ -215,7 +202,6 @@ class PackProtocolKnowledge(StrictModel):
         version: 该知识条目的语义版本。
         description: 语义面说明。
         object_types / operations / relation_types: 与该协议域相关的登记项名称。
-        candidate_domains: 已确立协议域时的候选机制方向 `(方向, 理由)`。
         forensic_leads: 面向 Agent 的主动取证线索。
         source: 知识来源。
     """
@@ -227,7 +213,6 @@ class PackProtocolKnowledge(StrictModel):
     object_types: tuple[str, ...] = ()
     operations: tuple[str, ...] = ()
     relation_types: tuple[str, ...] = ()
-    candidate_domains: tuple[tuple[str, str], ...] = ()
     forensic_leads: tuple[PackForensicLead, ...] = ()
     source: str = ""
 
@@ -372,8 +357,6 @@ class ContextPack(StrictModel):
     investigation_scope: PackScope
     target_epochs: ContextEpochs
     topology: PackTopology
-    leads: tuple[CaseLead, ...] = ()
-    context_needs: PackContextNeeds
     protocol_knowledge: tuple[PackProtocolKnowledge, ...] = ()
     r"""范围已确立协议域的结构化知识投影（供辅助 Agent 消费）。
 
@@ -413,8 +396,6 @@ class ContextPack(StrictModel):
     observation_summary: tuple[ObservationSummary, ...] = ()
     omitted_observations: int = 0
     scoping_result: ScopingResult | None = None
-    path_result: PathResult | None = None
-    prior_path_goals: tuple[PathGoal, ...] = ()
     retained_spans: tuple[EvidenceSpan, ...] = ()
     omitted_retained_spans: int = 0
     evidence_access_options: dict[str, JsonValue] = {}

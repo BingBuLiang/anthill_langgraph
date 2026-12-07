@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 """Current Case topology. Previous Case schemas require their original Anthill version."""
 
 SCHEMA = """
@@ -14,18 +14,6 @@ SCHEMA = """
         revision INTEGER NOT NULL CHECK (revision >= 0),
         payload TEXT NOT NULL,
         PRIMARY KEY (case_id, revision)
-    );
-    CREATE TABLE case_contexts (
-        case_id TEXT PRIMARY KEY NOT NULL REFERENCES cases(case_id),
-        revision INTEGER NOT NULL CHECK (revision >= 0),
-        leads_json TEXT NOT NULL
-    );
-    CREATE TABLE context_needs (
-        case_id TEXT NOT NULL REFERENCES case_contexts(case_id),
-        need_id TEXT NOT NULL,
-        revision INTEGER NOT NULL CHECK (revision >= 0),
-        payload TEXT NOT NULL,
-        PRIMARY KEY (case_id, need_id)
     );
     CREATE TABLE observations (
         case_id TEXT NOT NULL REFERENCES cases(case_id),

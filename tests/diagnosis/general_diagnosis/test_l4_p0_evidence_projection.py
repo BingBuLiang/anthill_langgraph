@@ -46,7 +46,6 @@ import pytest
 from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus
 from anthill.contracts.enums import (
     BudgetResource,
@@ -435,7 +434,6 @@ def _materials(records: tuple[EvidenceRecord, ...]) -> dict[str, Any]:
             revision=1,
             observation_targets=frozenset({_RTR}),
         ),
-        context=CaseContext(case_id=_CASE),
         network_view=TopologyPool(case_id=_CASE),
         ledger=ledger,
         capabilities=CapabilityRegistry(

@@ -238,7 +238,7 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
     assert report["material"][0]["ref"] == refs["e25"]
     [handoff] = events(result, "scoping_result")
     assert handoff["outcome"] == "PARTIAL"
-    assert handoff["lead_refs"] == handoff["unresolved_need_refs"] == []
+    assert {"lead_refs", "unresolved_need_refs"}.isdisjoint(handoff)
     assert all(
         not row["payload"].get("candidate_interpretations")
         for row in result.diagnosis_trace if row["kind"] == "scoping_turn"

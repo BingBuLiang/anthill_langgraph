@@ -158,7 +158,6 @@ Question u
   -> TaskContract         K_core = (g, π, ω, η)
   -> InitializeScope      ρ_0 = f(g, η, π)           # 症状驱动，不读 Claim Plan
   -> CaseRecord                                      # 权威外壳
-  -> CaseContext          N_0 提议 -> 带身份的 PENDING 需求
 ```
 
 自然语言 Question **不要求确定性规则全部解释完**。规则只负责有明确标记的部分
@@ -169,7 +168,7 @@ Question u
 - 缺症状是**阻塞**缺口：没有配置 Agent 时直接拒绝，并给出缺口码；
 - 其余是提示性缺口：没有 Agent 时只写进 `notes`，不阻止初始化。
 
-Agent 的输出只能补候选，不能扩大授权：`ScopingAgentProposal` 里没有
+Agent 的输出只能补候选，不能扩大授权：`TaskInterpretationProposal` 里没有
 `readable_devices` / `allowed_operations` 字段；合并规则对禁止项取并集、
 对“只查哪些设备”取交集，所以它无法撤销用户已经声明的排除。
 补齐后 Host 会**重新核定**一次策略，不会沿用 Agent 参与前的授权。
@@ -177,32 +176,8 @@ Agent 的输出只能补候选，不能扩大授权：`ScopingAgentProposal` 里
 端口、缺口判定与合并规则都在 `src/anthill/diagnosis/scoping/`；Host 侧的
 调查范围 $\rho_t$ 构造仍在 `src/anthill/case/scoping.py`，两者不共用状态。
 
-Agent 还能给出三类**调查建议**，它们都只是候选，不是结论：
-
-- `symptom_type`：症状的语义标签（可达性失败、邻接断开、双主等）。确定性规则
-  优先，Agent 只能补 `UNCLASSIFIED`；它不证明协议事实，也不证明根因。
-- `candidate_domains`：值得优先调查的机制领域（$\Phi$），必须带理由与症状下标。
-- `context_need_proposals`：还缺哪类对象、关系或意图上下文（$N$），只有问题与
-  目的，没有 `PENDING/RESOLVED` 生命周期，也没有 Evidence 引用。
-
-协议未知、症状 `UNCLASSIFIED` 都不阻塞初始化；范围可以 `READY` 而
-`protocol-domains` 为空。Agent 提议的片段由 Host 核定（`src/anthill/case/scoping_prior.py`）：
-症状下标越界、重复需求、没有理由的协议域都会被拒绝并记入 `rationale`。
-
-**上下文需求在进入 Case 后才有身份与状态**（`src/anthill/case/context.py`）。
-范围里的 `context_need_seeds` 只是不可变的初始提议快照；`CaseContext` 才是唯一
-权威记录，每条需求有 `need:<case_id>:<n>` 身份、`PENDING/ACTIVE/RESOLVED/BLOCKED/
-SUPERSEDED` 状态与自己的修订号：
-
-```text
-scope.context_need_seeds  --seed-->  CaseContext.needs
-                                     └─ resolve/block/supersede -> revision + 1
-```
-
-两个版本号刻意独立：回答一条需求**不会**产生新的 $\rho_t$（$\Delta N_t
-\not\Rightarrow \Delta\rho_t$），扩域也**不会**清空或重置需求历史。`RESOLVED`
-必须带可信材料引用，`BLOCKED` 必须说明原因，`SUPERSEDED` 必须指向后继，
-互相冲突的答案不会被悄悄覆盖。
+任务解释可补充症状标签和经过核定的设备种子。协议未知或症状为 `UNCLASSIFIED` 时，
+仍可初始化。Host 将操作者明确指定的协议域与任务推断的协议域合并后写入范围。
 
 **当前拓扑**保存在单一 Topology Pool（`src/anthill/network/context.py`）。`TopologyNode`
 保存规范对象身份及当前属性，`TopologyEdge` 通过规范节点 ID 表达类型化连接。对象、关系和属性
@@ -247,48 +222,20 @@ VRRP / 策略”绝不等于“VRRP / 策略不存在”。
 保留报告设备和远端局部身份。查询从原始观测和 Evidence 检查采集时间、Epoch 及关系
 前提。执行失败、解析缺口或单侧报告的含义分别保留。
 
-**候选机制领域随范围版本演进，但不被关系自动改写**（P2-C1：`revise_scope()`）。
-一次范围修订可以只提议新的调查方向（`candidate_domains`），也可以同时提议新设备；
-两者都通过审查才提交新版本，而且只有内容真的变化才 `revision + 1`（重复提议返回
-原范围）。就绪状态不被方向改变：只增补 $\Phi_t$ 时，`DISCOVERY_REQUIRED` 与
-`BLOCKED` 都保持原状——多一个方向不等于多一个可调查对象。请求必须带
-`base_revision`，避免两份基于旧版本的提议互相覆盖。关系提交只更新拓扑与调用明确指定的 Case 元数据。
+范围修订使用 `revise_scope()`。Host 核对 `base_revision` 与 Task 读取授权，
+实际扩大调查足迹时保存新版本。故障归因范围仍服从用户排除项。拓扑写入在同一 SQLite
+事务内核对 Case、调查范围、当前图和材料依据。
 
-**需求是否被回答要单独评估**（P2-C2：`src/anthill/case/need_evaluation.py`）。
-评估分三步：找相关关系 → 按来源与版本筛适用 → 判断关系类型是否足以回答。只有
-“适用 + 观测来源 + 两端身份完整 + 至少一条真实 Evidence”才判 `SUFFICIENT`；
-`USER_REPORTED` / `LAB_DECLARED` / `AGENT_PROPOSED` 一律停在 `PARTIAL`。
-`supporting_refs` 只写 Evidence Ledger 里的 `evidence_id`，不写关系记录 ID。
-评估本身不改状态，只有 `resolve_need_if_sufficient()` 才会提交 `RESOLVED`。
-
-`revisions` 展示调查范围和 Case Context 的修订号。`context-gaps` 统计仍待回答的
-需要。当前拓扑通过稳定 ID 查询，写入沿用 Case CAS 和 SQLite 事务。
-
-**回答条件与需求类型分开**（P3-A：`src/anthill/case/need_evaluation.py`）。
-`resolve_answer_requirement()` 给出每类需求“什么材料才算回答”：
-
-```text
-OBJECT_IDENTITY    -> 设备目录（带来源），或端点身份完整的观测关系
-PHYSICAL_ADJACENCY -> 只有 PHYSICAL_LINK（REPORTED_CONNECTIVITY 只算相关）
-LOGICAL_RELATION   -> VRRP_INSTANCE_ON_INTERFACE / BGP_PEER_CONFIGURED
-CONFIG_DEPENDENCY  -> ROUTE_MAP_BOUND_TO_PEER
-PROTOCOL_CONTEXT   -> 无确定性条件（需要实例运行状态）
-INTENT_CLARIFICATION -> 无确定性条件（需要设计意图）
-```
-
-没有确定性条件的需求一律停在 `PARTIAL`（`NO_DETERMINISTIC_ANSWER_CRITERION`），
-不会被类型匹配强行判成已回答。设备身份可以只靠 `AttestedInventory` 回答——它是
-接入时固定的设备清单，带 `source_ref`，因此“哪台设备是 CE”不必先产生一条关系；
-但它只覆盖设备级身份，线索里带接口名（`{CE, eth1}`）时不会作答。
-
-**Scoping 调查与证据交付。** 模型诊断把初始范围、已知关系和未解需求交给 Scoping。
+**Scoping 调查与证据交付。** 模型诊断把初始范围和已知关系交给 Scoping。
 Scoping 通过原生 Function Calling 请求只读操作。Host 校验范围、权限、参数和预算，
 通过 Gateway 执行读取并归档原始回显。解释器保留覆盖声明和证据来源。Scoping 可引用
 已交付的材料提交结构记录，后续诊断按自身权限读取原始证据。初始种子用于提示调查起点，
-Case 授权决定可读取设备，实际读取形成调查足迹。
+Case 授权决定可读取设备，实际读取形成调查足迹。Scoping 通过 `summary`、`unresolved`
+与 `limitations` 交接，保留合法材料和拓扑引用。即时路径查询使用 `query_topology`
+的 `FIND_PATH` 模式和 `path_query` 参数。
 
-**上下文包与持久化。** `context_pack` 提供目标、授权、调查范围、关系、需求状态、
-证据摘要、可用能力与剩余预算。初始化模式保留开放需求并返回 `CREATED`。
+**上下文包与持久化。** `context_pack` 提供目标、授权、调查范围、关系、
+证据摘要、可用能力与剩余预算。初始化模式返回 `CREATED`。
 模型诊断使用 `--live-agents`。
 任务解释有缺口时，Application 使用独立的结构化模型调用补充任务候选。
 `--live-agents --scoping-only` 通过相同的生产管线运行初始 Scoping，持久化交接后结束 Case。

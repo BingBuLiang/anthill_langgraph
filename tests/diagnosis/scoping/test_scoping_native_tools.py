@@ -101,7 +101,7 @@ def test_topology_wire_exposes_compact_proposals_and_catalog_keys():
     assert "PHYSICAL_LINK: INTERFACE <-> INTERFACE" in relation
     assert set(definitions["NetworkRelationType"]["enum"]) == {kind.value for kind in RELATION_SPECS}
     assert "CaseLeadProposal" not in definitions and "TopologyNeedProposal" not in definitions
-    assert {"close_leads", "context_need_updates"} <= schema["properties"].keys()
+    assert not {"close_leads", "context_need_updates", "leads"} & schema["properties"].keys()
     assert "EvidenceQuote" not in definitions
 
 
@@ -109,13 +109,11 @@ def test_topology_wire_exposes_compact_proposals_and_catalog_keys():
     ("record_lead", {"statement": "Check the neighbor.", "basis_refs": ["ev:fixture"]}),
     ("record_unknown", {"kind": "PHYSICAL_ADJACENCY", "question": "Which interface connects it?"}),
 ])
-def test_independent_knowledge_writes_require_a_delegated_scope(name, args):
+def test_legacy_scoping_writes_are_unavailable(name, args):
     initial = ScopingToolAvailability({})
-    delegated = ScopingToolAvailability({}, delegated=True)
-    assert name not in names(initial) and name in names(delegated)
+    assert name not in names(initial)
     with pytest.raises(ValueError, match="unavailable"):
         scoping_native_action(name, args, initial)
-    assert scoping_native_action(name, args, delegated).kind == "SUBMIT_TOPOLOGY_UPDATE"
 
 
 def test_topology_follows_view_and_budget_availability():
@@ -125,7 +123,7 @@ def test_topology_follows_view_and_budget_availability():
     function = next(t["function"] for t in scoping_native_tools(state)
                     if t["function"]["name"] == "query_topology")
     assert "mode" in function["parameters"]["required"]
-    assert "path_goal" in function["parameters"]["properties"]
+    assert "path_query" in function["parameters"]["properties"]
     assert "operation" not in function["parameters"]["properties"]
     for unavailable in (
         ScopingToolAvailability({}, evidence_available=True),
@@ -147,12 +145,12 @@ def test_topology_query_uses_shared_evidence_access():
         assert action.request.operation == "query_topology"
     goal = {"kind": "TOPOLOGICAL", "start": {"object_type": "DEVICE", "identity": {"device": "CE"}},
             "target": {"object_type": "DEVICE", "identity": {"device": "ISP"}}, "max_hops": 3}
-    path = scoping_native_action("query_topology", {"mode": "FIND_PATH", "path_goal": goal}, state)
-    assert path.request.root.path_goal.max_hops == 3
+    path = scoping_native_action("query_topology", {"mode": "FIND_PATH", "path_query": goal}, state)
+    assert path.request.root.path_query.max_hops == 3
     with pytest.raises(ModelCallFailed):
         scoping_native_action("query_topology", {"mode": "GET_RELATION_DETAIL"}, state)
     with pytest.raises(ModelCallFailed):
-        scoping_native_action("query_topology", {"mode": "FIND_PATH", "path_goal": {"kind": "TOPOLOGICAL"}}, state)
+        scoping_native_action("query_topology", {"mode": "FIND_PATH", "path_query": {"kind": "TOPOLOGICAL"}}, state)
     with pytest.raises(ModelCallFailed) as failure:
         scoping_native_action("query_topology", {"operation": "reconstruct_path"}, state)
     assert failure.value.code == "HOST_BOUND_FIELD"

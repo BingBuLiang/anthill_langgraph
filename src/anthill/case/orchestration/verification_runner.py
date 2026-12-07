@@ -85,7 +85,7 @@ from anthill.contracts.goals import (
 )
 from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
 from anthill.contracts.observations import ObservationRecord, OutputStream
-from anthill.contracts.paths import PathGoal, PathResult
+from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.scopes import InvestigationTarget
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
@@ -1139,9 +1139,7 @@ class _VerificationAssignmentSession:
             "confirmed_new_coverage_refs": list(refs), "novel_material_refs": new,
         })
 
-    def verifier_path(self, goal: PathGoal | None) -> PathResult:
-        if goal is None:
-            raise ContractViolation("PATH_GOAL_REQUIRED")
+    def verifier_path(self, goal: PathQuery) -> PathResult:
         return reconstruct_path(
             goal, self.verifier_relations(),
             self.runner.projector.current_path_evidence,
@@ -1216,7 +1214,6 @@ class _VerificationAssignmentSession:
         result = build_context_pack(
             case=session.case,
             scope=self.assignment.granted_scope,
-            context=session.case_context,
             network_view=session.network_context,
             ledger=material,
             capabilities=session.capabilities,

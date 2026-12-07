@@ -14,10 +14,9 @@ from anthill.case.references import ReferenceIssue
 from anthill.contracts.case import TaskContract
 from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
-from anthill.contracts.enums import BudgetResource, ObjectType
+from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
 from anthill.contracts.evidence_access import EvidenceAction, InspectMaterialAction
-from anthill.contracts.paths import PathGoal, PathKind
 from anthill.contracts.scoping import (
     ScopingTopologyUpdate,
     ScopingGoal,
@@ -39,7 +38,6 @@ from anthill.diagnosis.agents.native_tools import (
 from anthill.diagnosis.agents.structured import ModelDelivery, invoke_with_delivery
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.diagnosis.scoping.native_tools import (
-    SCOPING_WRITE_TOOLS,
     ScopingToolAvailability,
     scoping_native_action,
     scoping_native_tools,
@@ -125,39 +123,11 @@ DELEGATED_SCOPING_LIMITS = ScopingLimits(
 )
 
 
-def derive_path_goal(goal: ScopingGoal) -> PathGoal | None:
-    """Derive only unambiguous, explicitly identified structural endpoints."""
-    objects = goal.known_objects
-    if len(objects) != 2 or objects[0] == objects[1]:
-        return None
-    start, target = objects
-    if start.object_type == target.object_type == ObjectType.DEVICE:
-        return PathGoal(kind=PathKind.TOPOLOGICAL, start=start, target=target)
-    if start.object_type == ObjectType.BGP_PEER and target.object_type == ObjectType.PREFIX_LIST:
-        name = target.identity.get("name")
-        device = target.identity.get("device")
-        if not name or not device or device.upper() != start.identity.get("device", "").upper():
-            return None
-        stage = target.identity.get("stage")
-        if stage not in (None, "bgp_import", "bgp_export"):
-            return None
-        return PathGoal(
-            kind=PathKind.CONFIGURATION_DEPENDENCY, start=start,
-            target_prefix_list=name, policy_stage=stage,
-        )
-    return None
-
-
 def scoping_goal_key(goal: ScopingGoal) -> str:
     data = goal.model_dump(mode="json", exclude={
         "mode", "observation_refs", "span_refs", "relation_refs", "evidence_refs",
     })
-    if goal.path_goal is not None:
-        data = {"path_goal": data["path_goal"]}
     data["boundary_devices"] = sorted({item.upper() for item in goal.boundary_devices})
-    if goal.path_goal is not None:
-        data["hypothesis_refs"] = sorted(set(goal.hypothesis_refs))
-        return dumps(data, sort_keys=True)
     data["known_objects"] = sorted(
         dumps(obj.model_dump(mode="json"), sort_keys=True) for obj in goal.known_objects
     )
@@ -196,7 +166,8 @@ _FINAL_INTERACTION = (
     "Investigation has ended. Call return_result once using committed, currently visible knowledge. "
     "Report gaps and limitations. No changes can be saved on this interaction."
 )
-_RECORDED_ACTIONS = SCOPING_WRITE_TOOLS | {
+_RECORDED_ACTIONS = {
+    "submit_topology_update",
     "read_network", "read_cli", "inspect_evidence", "query_topology", "load_skill", "return_result",
 }
 _RECORDED_ERRORS = {
@@ -224,19 +195,12 @@ def _summarize_exchange(exchange: list[dict]) -> list[dict]:
         summary.append({
             "tool": name, "status": status,
             **({"code": code} if isinstance(code, str) and code in _RECORDED_ERRORS else {}),
-            **({"knowledge_committed": status == "COMMITTED"} if name in SCOPING_WRITE_TOOLS else {}),
+            **({"knowledge_committed": status == "COMMITTED"} if name == "submit_topology_update" else {}),
         })
     return summary if len(dumps(summary).encode()) <= 2048 else []
 
 
-def _write_rejected(feedback: dict, tool: str, *, delegated: bool) -> None:
-    prefix = {"record_lead": "leads[0]", "record_unknown": "context_need_updates[0]"}.get(tool)
-    path = feedback.get("field_path")
-    if prefix and isinstance(path, str) and (path == prefix or path.startswith(f"{prefix}.")):
-        visible_path = path.removeprefix(prefix).removeprefix(".") or "$"
-        feedback["field_path"] = visible_path
-        if isinstance(reason := feedback.get("reason"), str):
-            feedback["reason"] = reason.replace(f" at {path}", f" at {visible_path}", 1)
+def _write_rejected(feedback: dict, tool: str) -> None:
     next_actions = "Correct this item if useful, or continue with committed knowledge."
     if tool == "submit_topology_update":
         if feedback.get("code") in {"TOPOLOGY_ENDPOINT_INVALID", "TOPOLOGY_NODE_REQUIRED", "TOPOLOGY_REF_UNAVAILABLE"}:
@@ -245,13 +209,8 @@ def _write_rejected(feedback: dict, tool: str, *, delegated: bool) -> None:
         else:
             next_actions = ("For a needed graph change, cite a delivered fact ID, stdout source_ref "
                             "or retained span for the relevant device and assertion. ")
-        if delegated:
-            next_actions += ("Use record_lead for an independent sourced comparison, "
-                             "record_unknown for an open question, or return_result with "
-                             "committed knowledge.")
-        else:
-            next_actions += ("Use return_result to hand off comparisons in summary, open questions "
-                             "in unresolved, and coverage limits in limitations.")
+        next_actions += ("Use return_result to hand off comparisons in summary, open questions "
+                         "in unresolved, and coverage limits in limitations.")
     feedback.update(status="REJECTED", knowledge_committed=False, next_actions=next_actions)
 
 
@@ -282,7 +241,6 @@ async def investigate_structure(
     material_identity: Callable[[str], object] = lambda ref: ref,
 ) -> tuple[ScopingReturnResult | None, str, int]:
     """Execute one serial assignment against the remaining global budget."""
-    delegated = goal.mode != "INITIAL_SCOPE"
     no_progress = calls = 0
     messages: list[dict] = []
     retrieved: set[str] = set()
@@ -344,7 +302,6 @@ async def investigate_structure(
             "evidence_refs": [row.evidence_id for row in context.evidence_summary],
             "span_refs": [row.span_id for row in context.retained_spans],
             "topology_refs": [row.id for row in (*context.topology.nodes, *context.topology.edges)],
-            "lead_refs": [row.id for row in context.leads],
         })
         calls_in_response = []
         batch_issue = None
@@ -382,7 +339,6 @@ async def investigate_structure(
                 }
                 availability = ScopingToolAvailability(
                     device_operations=device_operations,
-                    delegated=delegated,
                     network_reads_available=True,
                     topology_update_available=submit is not None,
                     cli_available=any("READ_CLI" in ops for ops in operations.values()),
@@ -606,7 +562,7 @@ async def investigate_structure(
                 try:
                     names = tuple(call["function"]["name"] for call in calls_in_response)
                     endings = names.count("return_result")
-                    updates = sum(name in SCOPING_WRITE_TOOLS for name in names)
+                    updates = sum(name == "submit_topology_update" for name in names)
                     actions = len(names) - updates - endings
                     if terminal and names != ("return_result",):
                         raise tool_failure(
@@ -624,7 +580,7 @@ async def investigate_structure(
                         "Previous Scoping actions.", assistant, calls_in_response, exc,
                     )[1:]
                     batch_issue = error_result(exc)
-                    if any(name in SCOPING_WRITE_TOOLS for name in names):
+                    if any(name == "submit_topology_update" for name in names):
                         batch_issue["knowledge_committed"] = False
                     audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": batch_issue})
                     for call in calls_in_response:
@@ -669,7 +625,7 @@ async def investigate_structure(
         # end decision, while evidence reads are bound to the pre-response snapshot.
         for tool_call in sorted(
             calls_in_response, key=lambda call: (
-                0 if call["function"]["name"] in SCOPING_WRITE_TOOLS
+                0 if call["function"]["name"] == "submit_topology_update"
                 else 2 if call["function"]["name"] == "return_result" else 1
             ),
         ):
@@ -683,7 +639,7 @@ async def investigate_structure(
                 except (ContractViolation, PermissionDenied, BudgetExceeded) as exc:
                     hard_stop = str(exc)
             if hard_stop or (
-                ending and name not in SCOPING_WRITE_TOOLS | {"return_result"}
+                ending and name not in {"submit_topology_update", "return_result"}
             ):
                 code = hard_stop or "SCOPING_RETURN_BATCH_ACTION_REJECTED"
                 messages.append(tool_result(tool_id, {"status": "REJECTED", "code": code}))
@@ -701,7 +657,6 @@ async def investigate_structure(
             availability = ScopingToolAvailability(
                 device_operations={name: frozenset(op for op in ops if op != "READ_CLI")
                                    for name, ops in operations.items() if ops},
-                delegated=delegated,
                 network_reads_available=True,
                 topology_update_available=submit is not None,
                 cli_available=any("READ_CLI" in ops for ops in operations.values()),
@@ -752,8 +707,8 @@ async def investigate_structure(
                                       stage="HOST_ADMISSION")
                 )
                 feedback = error_result(failure, tool=name)
-                if name in SCOPING_WRITE_TOOLS:
-                    _write_rejected(feedback, name, delegated=delegated)
+                if name == "submit_topology_update":
+                    _write_rejected(feedback, name)
                     update_issue = feedback
                 if failure.code == "TOOL_ARGUMENTS_TOO_LARGE":
                     # Retain the provider's call ID without replaying the rejected oversized arguments.
@@ -785,7 +740,7 @@ async def investigate_structure(
                     receipt = submit(turn, retrieved)
                 except ReferenceIssue as exc:
                     feedback = {"stage": "HOST_ADMISSION", **exc.feedback()}
-                    _write_rejected(feedback, name, delegated=delegated)
+                    _write_rejected(feedback, name)
                     update_issue = feedback
                 except (ContractViolation, PermissionDenied, BudgetExceeded, ValidationError, SQLiteError) as exc:
                     reason = (
@@ -804,7 +759,7 @@ async def investigate_structure(
                         resource = _EVIDENCE_BUDGET_ERRORS.get(code)
                         if resource is not None and access is not None:
                             feedback.update(resource=resource.value, available=access.available(resource))
-                    _write_rejected(feedback, name, delegated=delegated)
+                    _write_rejected(feedback, name)
                     update_issue = feedback
                     if isinstance(exc, SQLiteError):
                         hard_stop = "TOPOLOGY_COMMIT_REJECTED"
@@ -926,7 +881,7 @@ async def investigate_structure(
                 "role": "tool", "tool_call_id": tool_id,
                 "content": dumps(agent.project_payload({"status": "rejected" if feedback else "executed",
                                   "feedback": feedback,
-                                  **({"knowledge_committed": False} if name in SCOPING_WRITE_TOOLS and feedback else {}),
+                                  **({"knowledge_committed": False} if name == "submit_topology_update" and feedback else {}),
                                   **({"observation_id": observation_id} if observation_id else {}),
                                   **({"committed_parser_updates": parser_updates} if parser_updates else {}),
                                   **({"evidence_access_feedback": evidence_feedback}
@@ -972,7 +927,6 @@ def build_scoping_result(
     case_revision: int,
     scope_revision: int,
     topology_refs: tuple[str, ...],
-    lead_refs: tuple[str, ...],
     observation_operations: dict[str, str],
     new_evidence: tuple[str, ...],
     new_spans: tuple[str, ...],
@@ -980,23 +934,18 @@ def build_scoping_result(
     allow_raw: bool,
     local_access_available: bool,
     read_limitations: tuple[str, ...] = (),
-    unresolved_need_refs: tuple[str, ...] = (),
     relevant_topology: bool = False,
-    saved_unresolved_need: bool = False,
     delivered_material: bool = False,
 ) -> ScopingResult:
     references = tuple(dict.fromkeys(topology_refs))
     spans = tuple(dict.fromkeys(new_spans))
     evidence = tuple(dict.fromkeys(new_evidence))
     observations = tuple(observation_operations)
-    material = bool(
-        relevant_topology or references or lead_refs or saved_unresolved_need
-        or (goal.mode == "INITIAL_SCOPE" and returned is not None and delivered_material)
-    )
+    material = bool(relevant_topology or references or (returned is not None and delivered_material))
     answered = (
         returned is not None and returned.sufficiency == "SUFFICIENT"
         and relevant_topology
-        and not returned.unresolved and not unresolved_need_refs
+        and not returned.unresolved
     )
     unresolved = returned.unresolved if returned is not None else goal.structural_unknowns
     return ScopingResult(
@@ -1015,8 +964,6 @@ def build_scoping_result(
         observation_refs=observations, evidence_refs=evidence, span_refs=spans,
         summary=returned.summary if returned else None,
         topology_refs=references[:RESULT_RELATION_LIMIT],
-        lead_refs=lead_refs[:RESULT_RELATION_LIMIT],
-        unresolved_need_refs=unresolved_need_refs,
         agent_sufficiency=returned.sufficiency if returned else None,
         unresolved=unresolved,
         limitations=tuple(dict.fromkeys((

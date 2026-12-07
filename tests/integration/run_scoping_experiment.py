@@ -87,7 +87,6 @@ async def run(args, public, environment, config, *, working_set_bytes=None, quot
             return {
                 "case": tx.get(case_id).model_dump(mode="json"),
                 "scope": tx.scope(case_id).model_dump(mode="json"),
-                "context": tx.context(case_id).model_dump(mode="json"),
                 "inventory": [item.model_dump(mode="json") for item in tx.inventories(case_id)],
                 "topology": tx.topology(case_id).model_dump(mode="json"),
                 "observations": [row.model_dump(mode="json") for row in tx.observations(case_id)],

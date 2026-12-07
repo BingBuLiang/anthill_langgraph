@@ -10,7 +10,7 @@ r"""P2-B3 / P3-C 关系派生：从 $\eta$、观测与证据得到可追溯的�
   `BGP_PEER_ON_DEVICE`，来源引用是真实 `evidence_id`。
 
 派生结果通过 `TopologyPool.ingest()` 写入当前图。
-本模块不持有视图、不改 `ContextNeed.status`、不产生任何结论。
+本模块从输入材料推导局部网络关系及其来源。
 
 **派生不是解释**
 
@@ -377,7 +377,7 @@ def relations_from_observation(
         observation: 已归档的观测记录。
         source_refs: 关系的来源引用；省略时用 `observation:<id>`。P3-C 会传入
             真实 `evidence_id`，让关系可以被需求评估当作可信材料；只给观测 ID
-            时关系仍可展示，但不能单独回答需要证据的 Context Need。
+            时关系仍可以按来源和适用性展示。
 
     Returns:
         派生结果；失败观测只产出缺口，空邻接列表只产出空关系。
@@ -775,7 +775,7 @@ def relations_from_bgp_peer_evidence(
 
     `source_refs` 只接受调用方给出的 `evidence_id`。没有证据记录时返回
     `NO_EVIDENCE` 缺口，而不是退回到 `observation:<id>`：观测 ID 可以展示，
-    但不能单独回答需要证据的 Context Need。关系版本锚点直接取证据的
+    具体的关系适用性仍取决于其来源。关系版本锚点直接取证据的
     `VersionAnchor`，确保关系与证据使用同一观测时间与 Epoch。
 
     **空列表不产生关系**

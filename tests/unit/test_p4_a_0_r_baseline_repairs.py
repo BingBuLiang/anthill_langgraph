@@ -5,7 +5,6 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
 from anthill.case.orchestration.diagnosis import _build_certainty_disclaimer
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
-from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus
 from anthill.contracts.enums import BudgetResource, ObservationStatus
 from anthill.contracts.evidence_access import EvidenceSpan
@@ -52,7 +51,6 @@ def _pack_inputs() -> dict[str, object]:
     return {
         "case": case,
         "scope": scope,
-        "context": CaseContext(case_id=_CASE),
         "network_view": TopologyPool(case_id=_CASE),
         "ledger": InMemoryEvidenceLedger(),
         "capabilities": CapabilityRegistry(()),

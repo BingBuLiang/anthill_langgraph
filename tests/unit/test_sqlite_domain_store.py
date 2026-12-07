@@ -13,13 +13,11 @@ from threading import Barrier
 import pytest
 
 from anthill.case.budget import BudgetLedger
-from anthill.case.context import activate_context_need
 from anthill.case.scoping import initialize_scope
 from anthill.case.sqlite_schema import SCHEMA_VERSION
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
 from anthill.contracts.enums import BudgetResource, CaseStatus, ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.relations import (
@@ -28,7 +26,6 @@ from anthill.contracts.relations import (
     NetworkRelationType,
     RelationOrigin,
 )
-from anthill.contracts.scopes import ContextNeedKind
 from anthill.evidence.observations import ObservationRecord
 
 CASE_ID = "case:p3-f1"
@@ -45,20 +42,9 @@ def store(tmp_path: Path) -> SQLiteDomainStore:
         readable_devices=frozenset({"CE"}),
     )
     scope = initialize_scope(task=task, case_id=CASE_ID, known_topology=("CE",))
-    needs = tuple(
-        ContextNeed(
-            case_id=CASE_ID,
-            need_id=f"need-{i}",
-            kind=ContextNeedKind.OBJECT_IDENTITY,
-            question=f"Which device owns interface {i}?",
-            purpose="resolve the device identity",
-        )
-        for i in (1, 2)
-    )
     with store.transaction() as tx:
         tx.create(CaseRecord(case_id=CASE_ID, task=task))
         tx.create_scope(scope)
-        tx.create_context(CaseContext(case_id=CASE_ID, revision=2, needs=needs))
         tx.create_budget(CASE_ID, "VERIFICATION", BudgetLedger({READ: 3}))
     return store
 
@@ -93,7 +79,6 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
     print(json.dumps({
         "status": case.status,
         "scope_revisions": [tx.scope(case.case_id, 0).revision, tx.scope(case.case_id).revision],
-        "needs": [need.need_id for need in tx.context(case.case_id).needs],
         "budget": [revision, budget.used[BudgetResource.NETWORK_READ], list(budget.reservations),
                    list(budget.completed), sorted(budget.released)],
     }))
@@ -108,7 +93,6 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
     assert json.loads(process.stdout) == {
         "status": "RUNNING",
         "scope_revisions": [0, 1],
-        "needs": ["need-1", "need-2"],
         "budget": [1, 1, ["pending"], ["charged"], ["released"]],
     }
     with sqlite3.connect(store.path) as db:
@@ -117,7 +101,7 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11])
+@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12])
 @pytest.mark.parametrize("journal_mode", ["DELETE", "WAL"])
 def test_refuses_legacy_schema_without_touching_database_or_archive(
     tmp_path, legacy_version, journal_mode,
@@ -129,6 +113,10 @@ def test_refuses_legacy_schema_without_touching_database_or_archive(
     with sqlite3.connect(path) as db:
         db.execute("CREATE TABLE discovery_executions (result TEXT)")
         db.execute("INSERT INTO discovery_executions VALUES ('historical')")
+        if legacy_version == 12:
+            db.execute("CREATE TABLE case_contexts (leads_json TEXT)")
+            db.execute("INSERT INTO case_contexts VALUES ('[]')")
+            db.execute("CREATE TABLE context_needs (payload TEXT)")
         if legacy_version == 11:
             db.execute("CREATE TABLE findings (payload TEXT)")
             db.execute("INSERT INTO findings VALUES ('archived verification result')")
@@ -148,7 +136,8 @@ def test_new_schema_only_creates_current_tables(store):
     forbidden = {
         "discovery_executions", "discovery_rounds", "discovery_progress_events",
         "discovery_actions", "discovery_attempts", "discovery_bindings",
-        "discovery_event_receipts", "discovery_one_in_flight", "repair_runs", "repair_events", "findings",
+        "case_contexts", "context_needs", "discovery_event_receipts",
+        "discovery_one_in_flight", "repair_runs", "repair_events", "findings",
     }
     with sqlite3.connect(store.path) as db:
         objects = {name for (name,) in db.execute("SELECT name FROM sqlite_master")}
@@ -156,7 +145,7 @@ def test_new_schema_only_creates_current_tables(store):
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     assert forbidden.isdisjoint(objects)
     assert tables == {
-        "cases", "scopes", "case_contexts", "context_needs", "observations", "evidence",
+        "cases", "scopes", "observations", "evidence",
         "evidence_invalidations", "topology_nodes", "topology_edges",
         "budget_ledgers", "case_inventories", "diagnosis_events", "evidence_spans",
     }
@@ -164,7 +153,7 @@ def test_new_schema_only_creates_current_tables(store):
         assert tx.get(CASE_ID).status is CaseStatus.CREATED
 
 
-@pytest.mark.parametrize("version", [8, 9, 10, 11, SCHEMA_VERSION + 1])
+@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, SCHEMA_VERSION + 1])
 def test_refuses_legacy_schema_still_in_wal_without_opening_for_write(tmp_path, monkeypatch, version):
     path = tmp_path / "legacy.db"
 
@@ -235,47 +224,6 @@ def test_stale_case_and_scope_cannot_overwrite_new_versions(store: SQLiteDomainS
         assert tx.scope(CASE_ID, 0) == scope
 
 
-def test_need_cas_conflict_and_same_answer_replay(store: SQLiteDomainStore) -> None:
-    with store.transaction() as tx:
-        context = tx.context(CASE_ID)
-        active = activate_context_need(context, "need-1")
-        tx.replace_context(active, context.revision)
-
-    with store.transaction() as tx:
-        with pytest.raises(ContractViolation, match="CONTEXT_NEED_REVISION_CONFLICT"):
-            tx.resolve_need(CASE_ID, "need-1", expected_revision=0, resolution_refs=("ref",))
-
-    ready = Barrier(2)
-
-    def resolve(need_id: str, expected: int) -> None:
-        ready.wait(timeout=5)
-        with store.transaction() as tx:
-            tx.resolve_need(
-                CASE_ID, need_id, expected_revision=expected, resolution_refs=(f"ref:{need_id}",)
-            )
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(resolve, "need-1", 1)
-        second = pool.submit(resolve, "need-2", 0)
-        first.result(timeout=10)
-        second.result(timeout=10)
-
-    with store.transaction() as tx:
-        resolved = tx.context(CASE_ID)
-        assert resolved.revision == 5
-        assert all(need.status is ContextNeedStatus.RESOLVED for need in resolved.needs)
-        assert (
-            tx.resolve_need(
-                CASE_ID, "need-1", expected_revision=1, resolution_refs=(" ref:need-1 ",)
-            )
-            == resolved
-        )
-        with pytest.raises(ContractViolation, match="CONTEXT_NEED_ANSWER_CONFLICT"):
-            tx.resolve_need(CASE_ID, "need-1", expected_revision=1, resolution_refs=("other",))
-        assert tx.scope(CASE_ID).revision == 0
-        assert tx.topology(CASE_ID).edges == {}
-
-
 def test_topology_reopens_and_merges_sources_on_one_edge(store: SQLiteDomainStore) -> None:
     def endpoint(device):
         return ObjectRef(object_type=ObjectType.INTERFACE, identity={"device": device, "name": "eth1"})
@@ -305,7 +253,6 @@ def test_topology_reopens_and_merges_sources_on_one_edge(store: SQLiteDomainStor
         assert {row.origin for edge in combined.edges.values() for row in edge.sources} == {
             RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED,
         }
-        assert tx.context(CASE_ID).revision == 2
     with reopened.transaction(write=False) as tx:
         assert tx.topology(CASE_ID) == combined
 

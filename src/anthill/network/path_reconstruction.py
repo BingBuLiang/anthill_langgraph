@@ -8,7 +8,7 @@ from time import monotonic
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType
 from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.paths import PathGap, PathGoal, PathHop, PathKind, PathResult, StructuralPath
+from anthill.contracts.paths import PathGap, PathQuery, PathHop, PathKind, PathResult, StructuralPath
 from anthill.contracts.relations import object_fingerprint
 from anthill.contracts.scoping import RelationApplicability
 from anthill.evidence.applicability import (
@@ -74,11 +74,11 @@ def _make_hop(row: EdgeUse, *, inverse: bool = False) -> PathHop:
 
 def _index(
     projection: TopologySelection,
-    goal: PathGoal,
+    query: PathQuery,
     lookup: Callable[[str], EvidenceRecord | None],
     deadline: float,
 ) -> tuple[dict[tuple, list[_Edge]], dict[tuple, list[PathGap]], bool]:
-    config = goal.kind is PathKind.CONFIGURATION_DEPENDENCY
+    config = query.kind is PathKind.CONFIGURATION_DEPENDENCY
     relation_rows: dict[str, list[EdgeUse]] = defaultdict(list)
     for group in projection.edges:
         for row in group.rows:
@@ -99,7 +99,7 @@ def _index(
         for row in choices:
             if monotonic() >= deadline:
                 return edges, gaps, True
-            if config and goal.policy_stage and row.left.identity.get("stage") != goal.policy_stage:
+            if config and query.policy_stage and row.left.identity.get("stage") != query.policy_stage:
                 continue
             source = row.source
             blocked = (
@@ -107,9 +107,9 @@ def _index(
                 or "IDENTITY_CONFLICT" in source.reasons
             )
             config_forward = (
-                goal.start.object_type is ObjectType.ROUTING_POLICY
-                and goal.target is not None
-                and goal.target.object_type is ObjectType.BGP_PEER
+                query.start.object_type is ObjectType.ROUTING_POLICY
+                and query.target is not None
+                and query.target.object_type is ObjectType.BGP_PEER
             )
             directions = (not config_forward,) if config else (False, True)
             for inverse in directions:
@@ -222,12 +222,12 @@ def _index(
                 edges[key].append(
                     _Edge(hop, materials, not row.trusted and not hop.origin.model_proposed)
                 )
-            if config and row.trusted and not blocked and goal.target_prefix_list is not None:
+            if config and row.trusted and not blocked and query.target_prefix_list is not None:
                 for item in group.summary.compositions:
                     if (
                         item.kind != "BGP_ROUTE_MAP_PREFIX_LIST_REFERENCE"
                         or source.edge_ref not in item.supporting_relation_refs
-                        or item.prefix_list != goal.target_prefix_list
+                        or item.prefix_list != query.target_prefix_list
                     ):
                         continue
                     refs = tuple(
@@ -276,17 +276,17 @@ def _joint(edges: tuple[_Edge, ...], config: bool) -> EvidenceApplicability:
 
 def _path(
     edges: tuple[_Edge, ...],
-    goal: PathGoal,
+    query: PathQuery,
     reached: bool,
 ) -> StructuralPath:
-    verdict = _joint(edges, goal.kind is PathKind.CONFIGURATION_DEPENDENCY)
+    verdict = _joint(edges, query.kind is PathKind.CONFIGURATION_DEPENDENCY)
     complete = (
         reached
-        and goal.kind is not PathKind.BEHAVIOR_CANDIDATE
+        and query.kind is not PathKind.BEHAVIOR_CANDIDATE
         and not any(edge.blocked for edge in edges)
         and (
             verdict is EvidenceApplicability.APPLICABLE
-            or (goal.kind is PathKind.TOPOLOGICAL and len(edges) == 1 and edges[0].hop.origin.model_proposed)
+            or (query.kind is PathKind.TOPOLOGICAL and len(edges) == 1 and edges[0].hop.origin.model_proposed)
         )
     )
     return StructuralPath(
@@ -299,7 +299,7 @@ def _path(
 
 
 def reconstruct_path(
-    goal: PathGoal,
+    query: PathQuery,
     projection: TopologySelection,
     lookup: Callable[[str], EvidenceRecord | None],
     *,
@@ -307,11 +307,11 @@ def reconstruct_path(
 ) -> PathResult:
     """Bounded typed BFS over the full authorized projection, with open-world gaps."""
     stop = min(monotonic() + 0.25, deadline) if deadline is not None else monotonic() + 0.25
-    topology = goal.kind is not PathKind.CONFIGURATION_DEPENDENCY
-    adjacency, rejected, timed_out = _index(projection, goal, lookup, stop)
-    start = _node(goal.start, topology)
+    topology = query.kind is not PathKind.CONFIGURATION_DEPENDENCY
+    adjacency, rejected, timed_out = _index(projection, query, lookup, stop)
+    start = _node(query.start, topology)
     queue: deque[tuple[ObjectRef, tuple[_Edge, ...], frozenset[tuple]]] = deque(
-        [(goal.start, (), frozenset({start}))]
+        [(query.start, (), frozenset({start}))]
     )
     complete: list[StructuralPath] = []
     partial: list[StructuralPath] = []
@@ -336,14 +336,14 @@ def reconstruct_path(
                     gaps[generic] = gap
             omitted += 1
 
-    while queue and len(complete) < goal.max_paths and not timed_out:
+    while queue and len(complete) < query.max_paths and not timed_out:
         frontier, chain, nodes = queue.popleft()
         key = _node(frontier, topology)
         remember(rejected.get(key, ()))
-        if len(chain) == goal.max_hops:
+        if len(chain) == query.max_hops:
             limited |= bool(adjacency.get(key))
-            if chain and len(partial) < goal.max_paths:
-                partial.append(_path(chain, goal, False))
+            if chain and len(partial) < query.max_paths:
+                partial.append(_path(chain, query, False))
             continue
         extended = False
         for edge in adjacency.get(key, ()):
@@ -353,7 +353,7 @@ def reconstruct_path(
                 break
             examined += 1
             hop = edge.hop
-            if not chain and not _matches(goal.start, hop.start, topology):
+            if not chain and not _matches(query.start, hop.start, topology):
                 continue
             if (
                 hop.direction == "LOCAL_COMPOSITION"
@@ -384,15 +384,15 @@ def reconstruct_path(
             )
             reached = (
                 end is None
-                and goal.target_prefix_list == hop.prefix_list
+                and query.target_prefix_list == hop.prefix_list
                 or end is not None
-                and goal.target is not None
+                and query.target is not None
                 and not unresolved
-                and _matches(goal.target, end, topology)
+                and _matches(query.target, end, topology)
             )
             extended = True
             if reached or unresolved or edge.blocked or end is None:
-                result = _path(path, goal, reached)
+                result = _path(path, query, reached)
                 signature = tuple(
                     (part.start, part.end, part.prefix_list, part.route_map_sequence)
                     for part in result.hops
@@ -402,7 +402,7 @@ def reconstruct_path(
                     visited_paths.add(signature)
                     if result.completeness == "COMPLETE":
                         complete.append(result)
-                    elif len(partial) < goal.max_paths:
+                    elif len(partial) < query.max_paths:
                         partial.append(result)
                 if result.joint_applicability != "APPLICABLE":
                     remember(
@@ -432,9 +432,9 @@ def reconstruct_path(
             else:
                 assert end is not None
                 queue.append((end, path, nodes | {identity}))
-        if not extended and len(partial) < goal.max_paths:
+        if not extended and len(partial) < query.max_paths:
             if chain:
-                partial.append(_path(chain, goal, False))
+                partial.append(_path(chain, query, False))
             remember(
                 (
                     PathGap(
@@ -447,28 +447,28 @@ def reconstruct_path(
             )
         if examined >= _MAX_STATES:
             break
-    if goal.kind is PathKind.BEHAVIOR_CANDIDATE:
+    if query.kind is PathKind.BEHAVIOR_CANDIDATE:
         remember(
             (
                 PathGap(
                     reason="CAPABILITY_GAP",
-                    frontier=goal.start,
+                    frontier=query.start,
                     detail="The available structural observations establish no per-flow behavior.",
                 ),
             )
         )
-    limited |= len(complete) >= goal.max_paths and bool(queue)
+    limited |= len(complete) >= query.max_paths and bool(queue)
     if limited or timed_out:
         gaps.append(
             PathGap(
                 reason="DEADLINE_EXCEEDED" if timed_out else "SEARCH_LIMIT_REACHED",
-                frontier=goal.start,
+                frontier=query.start,
                 detail="The bounded structural search left states unexplored.",
             )
         )
-    paths = tuple((complete + sorted(partial, key=lambda path: -len(path.hops)))[: goal.max_paths])
+    paths = tuple((complete + sorted(partial, key=lambda path: -len(path.hops)))[: query.max_paths])
     return PathResult(
-        goal=goal,
+        query=query,
         paths=paths,
         gaps=tuple(gaps),
         states_examined=examined,

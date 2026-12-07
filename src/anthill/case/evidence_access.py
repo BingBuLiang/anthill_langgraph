@@ -36,7 +36,7 @@ from anthill.contracts.evidence_access import (
     SelectStructureAction,
 )
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
-from anthill.contracts.paths import PathGoal, PathResult
+from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.evidence.observations import observation_version_scope
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES, RawOutputWindow
@@ -227,7 +227,7 @@ class EvidenceAccess:
         remaining_seconds: Callable[[], float],
         persist_budget: Callable[[DomainTransaction], None],
         relations: Callable[[], TopologySelection] | None = None,
-        path_query: Callable[[PathGoal | None], PathResult] | None = None,
+        path_query: Callable[[PathQuery], PathResult] | None = None,
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
         raw_turn_bytes: int = ROLE_RAW_TURN_BYTES["general"],
@@ -2008,16 +2008,16 @@ class EvidenceAccess:
         if device and device not in devices:
             raise PermissionDenied("TOPOLOGY_DEVICE_OUTSIDE_SCOPE")
         coverage = "CURRENT_CASE_STRUCTURAL_KNOWLEDGE"
-        if query.path_goal is not None:
+        if query.path_query is not None:
             if not all(object_within_devices(obj, devices) for obj in (
-                query.path_goal.start, query.path_goal.target,
+                query.path_query.start, query.path_query.target,
             ) if obj is not None):
                 raise PermissionDenied("TOPOLOGY_PATH_OUTSIDE_SCOPE")
             if self.path_query is None:
                 raise ContractViolation("PATH_QUERY_UNAVAILABLE")
-            path = self.path_query(query.path_goal)
+            path = self.path_query(query.path_query)
             return {
-                "mode": query.mode, "coverage": coverage, "path_kind": query.path_goal.kind.value,
+                "mode": query.mode, "coverage": coverage, "path_kind": query.path_query.kind.value,
                 "interpretation": "Structural relationships only. Forwarding requires separate evidence.",
                 "path_result": path.model_dump(mode="json", exclude_defaults=True),
             }

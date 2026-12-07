@@ -9,7 +9,6 @@ r"""L1 结构化协议知识模型：带版本、可校验、可被 L1 各层消
 引擎）都能消费同一份事实：
 
 - ``anthill.case.interpretation``：症状 / 上下文文本 → $\Pi$（文本证据推断协议域）；
-- ``anthill.case.scoping_seed``：$\Pi$ 已确立 → 候选机制方向 $\Phi$ + 精确发现需求；
 - ``anthill.case.context_pack``：$\Pi$ → 面向辅助 Agent 的结构化协议知识摘要；
 - ``anthill.network.capabilities``：能力声明的 `protocol_domains` 词汇表校验。
 
@@ -41,7 +40,6 @@ from pydantic import Field, field_validator, model_validator
 from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import ObjectType
 from anthill.contracts.relations import NetworkRelationType
-from anthill.contracts.scopes import CandidateDomain
 
 DEFAULT_SCHEMA_VERSION = "protocol-knowledge-v1"
 """知识表 schema 版本；注册表复用该值标记整表的可校验性。
@@ -90,7 +88,6 @@ class ProtocolDomainKnowledge(StrictModel):
         object_types: 与该协议域相关的已登记对象类型。
         operations: 与该协议域相关的观测操作名（与能力注册表一致）。
         relation_types: 与该协议域相关的已登记关系类型。
-        candidate_domains: 协议域已确立时值得优先调查的机制方向 $\Phi$（方向，不是结论）。
         forensics: 面向辅助 Agent 的主动取证线索。
         source: 条目来源；用于审计知识是内置还是外部引入。
         notes: 自由文本备注（不参与判定）。
@@ -106,7 +103,6 @@ class ProtocolDomainKnowledge(StrictModel):
     object_types: tuple[ObjectType, ...] = ()
     operations: tuple[str, ...] = ()
     relation_types: tuple[NetworkRelationType, ...] = ()
-    candidate_domains: tuple[tuple[CandidateDomain, str], ...] = ()
     forensics: tuple[ForensicLead, ...] = ()
     source: str = "anthill-builtin"
     notes: str = ""
@@ -130,10 +126,6 @@ class ProtocolDomainKnowledge(StrictModel):
         ):
             if len(set(values)) != len(values):
                 raise ValueError(f"{name} must not repeat a value")
-        if len({domain for domain, _ in self.candidate_domains}) != len(
-            self.candidate_domains
-        ):
-            raise ValueError("candidate_domains must not repeat a domain")
         return self
 
 
@@ -194,13 +186,6 @@ class ProtocolKnowledgeRegistry:
     def relation_types_for(self, domain: str) -> tuple[NetworkRelationType, ...]:
         entry = self._entries.get(domain.strip().casefold())
         return () if entry is None else entry.relation_types
-
-    def candidate_domains_for(
-        self, domain: str
-    ) -> tuple[tuple[CandidateDomain, str], ...]:
-        r"""协议域已确立时的候选机制方向（$\Phi$ 的种子，不是结论）。"""
-        entry = self._entries.get(domain.strip().casefold())
-        return () if entry is None else entry.candidate_domains
 
     def forensics_for(self, domain: str) -> tuple[ForensicLead, ...]:
         entry = self._entries.get(domain.strip().casefold())
@@ -281,23 +266,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
             NetworkRelationType.BGP_PEER_CONFIGURED,
             NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER,
         ),
-        candidate_domains=(
-            (
-                CandidateDomain.ROUTE_PROPAGATION,
-                "bgp is a routing protocol; the symptom may be a gap in how the route "
-                "is produced or propagated",
-            ),
-            (
-                CandidateDomain.ROUTING_POLICY,
-                "bgp import/export policies can filter a prefix before it reaches the "
-                "routing table",
-            ),
-            (
-                CandidateDomain.ROUTE_SELECTION_INSTALLATION,
-                "the route may exist in an adj-rib view yet fail best-path selection or "
-                "installation into loc-rib",
-            ),
-        ),
         forensics=(
             ForensicLead(
                 question="Which BGP neighbours does the device currently report, and in "
@@ -340,12 +308,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         description="Open Shortest Path First: an IGP with adjacency, LSA flooding and SPF.",
         keywords=("ospf",),
         acronyms=("OSPF", "ISIS"),
-        candidate_domains=(
-            (
-                CandidateDomain.ROUTE_PROPAGATION,
-                "ospf is an IGP; adjacency or LSA-flooding issues land here",
-            ),
-        ),
     ),
     ProtocolDomainKnowledge(
         domain="vrrp",
@@ -359,18 +321,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         acronyms=("VRRP",),
         object_types=(ObjectType.VRRP_INSTANCE, ObjectType.INTERFACE),
         relation_types=(NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE,),
-        candidate_domains=(
-            (
-                CandidateDomain.FIRST_HOP_REDUNDANCY,
-                "vrrp defines the roles (master/backup) behind a virtual address; role "
-                "and state are the direct mechanism",
-            ),
-            (
-                CandidateDomain.L2_CONNECTIVITY,
-                "vrrp advertisements travel inside an L2 domain; a split L2 domain can "
-                "produce the same symptom without any redundancy misconfiguration",
-            ),
-        ),
         forensics=(
             ForensicLead(
                 question="Which VRRP instances and VRIDs does the device report, and in "
@@ -393,13 +343,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         keywords=("vlan", "vlanif", "trunk"),
         acronyms=("VLAN", "VXLAN"),
         object_types=(ObjectType.INTERFACE,),
-        candidate_domains=(
-            (
-                CandidateDomain.L2_CONNECTIVITY,
-                "vlan membership and trunking define the L2 broadcast domain between "
-                "interfaces",
-            ),
-        ),
     ),
     ProtocolDomainKnowledge(
         domain="l2",
@@ -412,17 +355,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         keywords=("stp", "lacp", "eth-trunk", "port-channel", "链路聚合"),
         acronyms=("LACP", "STP", "RSTP", "LLDP"),
         object_types=(ObjectType.INTERFACE,),
-        candidate_domains=(
-            (
-                CandidateDomain.L2_CONNECTIVITY,
-                "stp/lacp/eth-trunk govern the L2 topology between interfaces",
-            ),
-            (
-                CandidateDomain.INTERFACE_STATE,
-                "a blocked spanning-tree port or a down aggregate link reads as "
-                "interface state",
-            ),
-        ),
     ),
     ProtocolDomainKnowledge(
         domain="mpls",
@@ -431,12 +363,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         description="Multiprotocol Label Switching: label distribution on top of routing.",
         keywords=("mpls", "ldp", "vpnv4"),
         acronyms=("MPLS",),
-        candidate_domains=(
-            (
-                CandidateDomain.ROUTE_PROPAGATION,
-                "mpls label distribution rides on routing information propagation",
-            ),
-        ),
     ),
     ProtocolDomainKnowledge(
         domain="nat",
@@ -465,12 +391,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         keywords=("route-policy", "route-map", "路由策略"),
         object_types=(ObjectType.ROUTING_POLICY, ObjectType.ROUTE_MAP_ENTRY),
         relation_types=(NetworkRelationType.ROUTE_MAP_BOUND_TO_PEER,),
-        candidate_domains=(
-            (
-                CandidateDomain.ROUTING_POLICY,
-                "route-policy / route-map is the routing-policy mechanism layer",
-            ),
-        ),
     ),
     ProtocolDomainKnowledge(
         domain="forwarding",
@@ -478,12 +398,6 @@ _BUILTINS: tuple[ProtocolDomainKnowledge, ...] = (
         version="v1",
         description="The FIB and data-plane behaviour that carries traffic once selected.",
         keywords=("forwarding", "fib", "转发表"),
-        candidate_domains=(
-            (
-                CandidateDomain.FORWARDING,
-                "the forwarding table and data-plane behaviour live here",
-            ),
-        ),
     ),
     ProtocolDomainKnowledge(
         domain="tcp-ip",
@@ -565,11 +479,6 @@ def relation_types_for(domain: str) -> tuple[NetworkRelationType, ...]:
     return _REGISTRY.relation_types_for(domain)
 
 
-def candidate_domains_for(domain: str) -> tuple[tuple[CandidateDomain, str], ...]:
-    r"""协议域已确立时的候选机制方向（方向，不是结论）。"""
-    return _REGISTRY.candidate_domains_for(domain)
-
-
 def forensics_for(domain: str) -> tuple[ForensicLead, ...]:
     return _REGISTRY.forensics_for(domain)
 
@@ -591,7 +500,6 @@ __all__ = [
     "ForensicLead",
     "ProtocolDomainKnowledge",
     "ProtocolKnowledgeRegistry",
-    "candidate_domains_for",
     "forensics_for",
     "get_protocol",
     "known_domains",

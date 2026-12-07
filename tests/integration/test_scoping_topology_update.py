@@ -6,7 +6,6 @@ from sqlite3 import OperationalError
 import httpx
 import pytest
 import test_runtime_p01 as runtime_fixture
-from test_initial_scoping_handoff import seed_initial_needs
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 from anthill.case.application import VerificationCaseApplication
@@ -90,7 +89,7 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
         if scoping == 1:
             assert not physical
             pack = payload["context_pack"]
-            assert not pack.get("context_needs", {}).get("resolved")
+            assert "context_needs" not in pack
             with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(
                 write=False
             ) as tx:
@@ -218,7 +217,6 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
                     if row["receipt_id"] == receipt_ref.removeprefix("receipt:")]
         assert window["observation_id"] == long_source and window["stream"] == "stdout"
         assert (window["start_byte"], window["end_byte"]) == (0, 2313)
-        assert not tx.context(result.case_id).open_needs
         assert tx.scoping_results(result.case_id)[0].unresolved == ("What is the physical uplink?",)
         assert not tx.spans(result.case_id)
 
@@ -419,7 +417,7 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
                 handoff["topology_refs"]
             )
             assert len(payload["evidence_working_set"]) == 1
-            assert not pack.get("leads")
+            assert not {"leads", "context_needs"} & pack.keys()
             return tools_reply("abstain", {"reason": "The far-end dependency remains unverified."})
 
         scoping_requests.append(wire)
@@ -574,7 +572,6 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
             base[0].refs[0].startswith("receipt:") for node in graph.nodes.values()
             for base in node.attribute_sources.values()
         )
-        assert not tx.context(result.case_id).open_needs
         assert tx.budget(result.case_id, "VERIFICATION")[1].used[BudgetResource.NETWORK_READ] == 2
     deliveries = events(result, "evidence_window_delivered")
     child = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
@@ -600,15 +597,6 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
 
 
 async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_path, monkeypatch):
-    seed_initial_needs(
-        monkeypatch,
-        {"kind": "PROTOCOL_CONTEXT", "question": "Which route is received?",
-         "purpose": "Describe the received route.", "related_object_hints": ["CE"],
-         "related_symptom_indices": [0]},
-        {"kind": "LOGICAL_RELATION", "answer_target": "BGP_PEER_LEAD",
-         "question": "Which peer is observed on CE?", "purpose": "Identify the observed peer.",
-         "related_object_hints": ["CE"], "related_symptom_indices": [0]},
-    )
     scoping = general = 0
     refs = {}
 
@@ -653,30 +641,14 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
             if scoping == 4:
                 assert not replies[-1]["topology_refs"] and replies[-1]["refs"]["peer"] == refs["peer"]
                 assert refs["binding"] == refs["parser_edge"]
-                need_ids = {row["question"]: row["need_id"] for row in pack["context_needs"]["open"]}
-                refs["need"] = need_ids["Which route is received?"]
-                refs["peer-need"] = need_ids["Which peer is observed on CE?"]
-                return tools_reply("submit_topology_update", {
-                    "context_need_updates": [{
-                        "need_ref": refs["need"], "topology_refs": [refs["peer"]],
-                        "answer": "The peer is known. The upstream route remains open.",
-                        "completeness": "PARTIAL",
-                    }, {
-                        "need_ref": refs["peer-need"], "topology_refs": [refs["binding"]],
-                        "answer": "The normalized local observation lists peer 192.0.2.6.",
-                        "completeness": "ANSWERED",
-                    }],
-                }, ("return_result", {"unresolved": ["Upstream route"]}))
+                return tools_reply("return_result", {"unresolved": ["Upstream route"]})
             pytest.fail("unexpected Scoping turn")
 
         general += 1
         if general == 1:
             assert any(node["id"] == refs["peer"] for node in pack["topology"]["nodes"])
-            assert not pack.get("leads")
-            [need] = [row for row in pack["context_needs"]["open"] if row["need_id"] == refs["need"]]
-            assert need["answer_refs"] == [refs["evidence"]]
-            [resolved] = [row for row in pack["context_needs"]["resolved"] if row["need_id"] == refs["peer-need"]]
-            assert resolved["resolution_refs"] == [refs["evidence"]]
+            assert not {"leads", "context_needs"} & pack.keys()
+            assert pack["scoping_result"]["unresolved"] == ["Upstream route"]
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:upstream", "mechanism": "The peer session may be unavailable.",
                 "rationale": "Check whether the session is available to carry routes.",
@@ -720,7 +692,7 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
         raise failures[0]
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     assert (scoping, general) == (4, 4)
-    assert len(events(result, "scoping_topology_committed")) == 2
+    assert len(events(result, "scoping_topology_committed")) == 1
     [accepted] = events(result, "cognition_committed")
     [ground] = accepted["relations"]
     assert ground["source"]["ref"] == refs["peer"] and ground["relation"] == "GROUNDS"
@@ -730,8 +702,6 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
         assert {source.origin for source in graph.edges[refs["parser_edge"]].sources} == {
             "OBSERVATION_DERIVED", "AGENT_PROPOSED",
         }
-        assert not tx.context(result.case_id).leads
-        assert tx.context(result.case_id).need(refs["peer-need"]).status == "RESOLVED"
         [observation] = tx.observations(result.case_id)
     epochs = ContextEpochs(
         config_epoch=observation.payload["config_epoch"], state_epoch=observation.payload["state_epoch"],
@@ -840,7 +810,7 @@ async def test_topology_transport_boundaries(tmp_path, monkeypatch, fault):
     ("bare-raw-evidence", "objects[0].basis_refs[0]"),
     ("old-exact-quote", "objects[0].basis_refs[0]"),
     ("obsolete-lead-field", "<extra>"),
-    ("obsolete-need-create", "context_need_updates[0].<extra>"),
+    ("obsolete-need-create", "<extra>"),
     ("expired-local-alias", "relations[0].source"),
     ("wrong-relation-endpoint", "relations[0]"),
     ("open-world-absence", "<extra>"),
@@ -957,3 +927,83 @@ async def test_invalid_alias_and_independent_cli_on_native_wire(
         if defect == "wrong-relation-endpoint":
             assert "INTERFACE <-> INTERFACE" in rejected["feedback"]["reason"]
         assert not events(result, "scoping_topology_committed")
+
+
+@pytest.mark.parametrize(("changed", "error"), [
+    ("topology", "TOPOLOGY_CONTEXT_CHANGED"),
+    ("scope", "DIAGNOSIS_READ_SCOPE_CHANGED"),
+    ("evidence", "DIAGNOSIS_READ_EVIDENCE_CHANGED"),
+])
+async def test_scoping_commit_rejects_stale_authority_and_writes_no_partial_delta(
+    tmp_path, monkeypatch, changed, error,
+):
+    from anthill.case.diagnosis_trace import DiagnosisTrace
+    from anthill.contracts.claims import ObjectRef
+    from anthill.contracts.relations import RelationOrigin, TopologySource
+
+    append = DiagnosisTrace.append
+    injected = []
+
+    def change_before_commit(self, kind, payload, **kwargs):
+        if kind == "scoping_topology_committed" and not injected:
+            with self.store.transaction() as tx:
+                previous = tx.topology(self.case_id)
+                if changed == "topology":
+                    graph = previous.model_copy(deep=True)
+                    graph.put_node(
+                        ObjectRef(object_type="INTERFACE", identity={"device": "CE", "name": "eth9"}),
+                        TopologySource(origin=RelationOrigin.USER_REPORTED, refs=("report:fixture",)),
+                    )
+                    tx.replace_topology(previous, graph)
+                elif changed == "scope":
+                    scope = tx.scope(self.case_id)
+                    tx.replace_scope(scope.model_copy(update={"revision": scope.revision + 1}), scope.revision)
+                else:
+                    tx.mark_evidence_invalid(self.case_id, evidence_ref, "The fixture source was withdrawn.")
+                injected.append(tx.topology(self.case_id))
+        return append(self, kind, payload, **kwargs)
+
+    monkeypatch.setattr(DiagnosisTrace, "append", change_before_commit)
+    evidence_ref = None
+    calls = 0
+
+    def provider(request):
+        nonlocal calls, evidence_ref
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        calls += 1
+        if calls == 1:
+            return tools_reply("read_network", {
+                "device": "CE", "operation": "READ_BGP_PEER_STATUS",
+                "scope": {"vrf": "default", "afi_safi": "ipv4"}, "purpose": "Observe local peer state.",
+            })
+        if calls == 2:
+            pack = json.loads(wire["messages"][-1]["content"])["context_pack"]
+            evidence_ref = next(
+                row["evidence_id"] for row in pack["evidence_summary"] if row["fact"].get("peers")
+            )
+            return tools_reply("submit_topology_update", {
+                "basis_refs": [evidence_ref],
+                "objects": [{
+                    "object_type": "DEVICE", "identity": {"device": "CE"},
+                    "attributes": {"fixture_update": True},
+                }],
+            })
+        return tools_reply("return_result", {"unresolved": ["The source or active structure changed."]})
+
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, scoping_only=True,
+        scoping_limits=ScopingLimits(max_calls=4, case_reserve=()),
+        bgp_summary={
+            "vrfName": "default", "totalPeers": 1, "displayedPeers": 1, "as": 65000,
+            "routerId": "192.0.2.5", "peers": {"192.0.2.6": {"remoteAs": 65001, "state": "Established"}},
+        },
+        extra_operations=("READ_BGP_PEER_STATUS",),
+    )
+    assert len(injected) == 1
+    assert error in json.dumps(result.diagnosis_trace)
+    assert not events(result, "scoping_topology_committed")
+    with store.transaction(write=False) as tx:
+        assert tx.topology(result.case_id) == injected[0]
+        assert len(tx.observations(result.case_id)) == 1

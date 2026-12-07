@@ -95,7 +95,7 @@ async def test_scoping_follows_material_beyond_initial_seed(tmp_path, monkeypatc
                     refs["upstream"], refs["downstream"],
                 }
                 assert "NEARBY-SW4 is an unconfirmed label" in report["summary"]
-                assert not report.get("lead_refs")
+                assert {"lead_refs", "unresolved_need_refs", "path_result"}.isdisjoint(report)
                 return runtime.tools_reply("inspect_evidence", {"request": {
                     "operation": "inspect", "ref": windows["SW1"]["observation_id"],
                 }})
@@ -164,7 +164,7 @@ async def test_scoping_follows_material_beyond_initial_seed(tmp_path, monkeypatc
                 "query_topology", {"mode": "GET_NEIGHBORS", "device": "SW2"},
                 ("query_topology", {"mode": "GET_RELATIONS", "relation_type": "PHYSICAL_LINK"}),
                 ("query_topology", {"mode": "GET_NODE", "node_ref": refs["SW2-Gi0_1"]}),
-                ("query_topology", {"mode": "FIND_PATH", "path_goal": {
+                ("query_topology", {"mode": "FIND_PATH", "path_query": {
                     "kind": "TOPOLOGICAL",
                     "start": endpoint("SW1", "Gi0/1"), "target": endpoint("SW2", "Gi0/1"),
                 }}),
