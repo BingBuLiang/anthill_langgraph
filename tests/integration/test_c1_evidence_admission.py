@@ -201,7 +201,7 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
             return tools_reply("verify_open", {
                 "goal": {"mode": "premise", "question": "Does the archived interface table answer the premise?",
                          "related_hypotheses": [refs["minimal"]]},
-                "targets": [{"device": "CE"}], "evidence_refs": [],
+                "targets": [{"device": "CE"}],
                 "cli_reads": [{"device": "CE", "command": command}],
             })
         assert {row["ref"] for row in state["hypotheses"]} == {refs["grounded"], refs["minimal"]}

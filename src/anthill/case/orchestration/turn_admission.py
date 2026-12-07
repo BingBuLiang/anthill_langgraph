@@ -10,7 +10,7 @@ from typing import Protocol
 from pydantic import JsonValue, ValidationError
 
 from anthill.case.orchestration.cognition import (
-    CognitionUpdate, commit_cognition, note_claim_delivery,
+    CognitionUpdate, commit_cognition, note_cognition_delivery,
 )
 from anthill.case.orchestration.action_executor import DiagnosisActionExecutor
 from anthill.case.orchestration.context_projector import (
@@ -37,10 +37,10 @@ from anthill.case.orchestration.read_coordinator import (
 from anthill.case.orchestration.reasoning_update import bind_decision_refs
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.report_admission import report_matches_delivery, report_wire, require_independent_reports
-from anthill.case.references import ReferenceIssue
+from anthill.case.references import ReferenceIssue, canonical_ref, note_topology_delivery
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import SymptomType
-from anthill.contracts.cognition import Producer, ReviseHypothesis
+from anthill.contracts.cognition import BoundRef, Producer, ReviseHypothesis
 from anthill.contracts.context_pack import (
     EpochMatch,
 )
@@ -188,7 +188,7 @@ class TurnAdmissionService:
                 resolve_material=partial(self.projector.cognition_material, delivered=True),
                 current_material=self.projector.cognition_material,
                 resolve_report=self.projector.hypothesis_report,
-                delivered_claims=session.delivered_cognition_claims,
+                bind_version=session.bind_cognition_version,
                 validate_transaction=self._require_response_snapshot, evidence_access=session.access,
             )
         except (ContractViolation, PermissionDenied, ValidationError) as exc:
@@ -248,6 +248,20 @@ class TurnAdmissionService:
                 self.session.access.discard_staged_spans()
 
 
+    def bind_hypothesis(self, ref: str, field: str) -> BoundRef:
+        session = self.session
+        canonical = canonical_ref(ref)
+        row = session.epistemic.hypothesis(canonical)
+        if row is None:
+            raise ReferenceIssue(
+                "UNKNOWN_SELECTED" if field.startswith("selected_hypotheses")
+                else "UNKNOWN_VERIFICATION" if field.startswith("goal.") else "UNKNOWN",
+                "HYPOTHESIS", field, ref,
+                guidance="Use a committed hypothesis from the current Workbench.",
+            )
+        session.bind_cognition_version(ref, field, row.snapshot_version, "HYPOTHESIS")
+        return BoundRef(ref=canonical, version=row.snapshot_version)
+
     def _admit_action(
         self,
         incoming: DiagnosisAction | DiagnosisProposal,
@@ -301,37 +315,18 @@ class TurnAdmissionService:
         try:
             if isinstance(turn.action, VerifyOpenAction):
                 action = turn.action
-                assert self.projector.model_context is not None
-                proposal_context = self.projector.model_context
-                known = {row.ref for row in proposal_context.epistemic_state.hypotheses}
                 spec = action.goal
                 full = isinstance(spec, FullMechanism)
                 refs = (spec.hypothesis,) if full else spec.related_hypotheses
-                states = {row.ref: row for row in proposal_context.epistemic_state.hypotheses}
-                for index, ref in enumerate(refs):
-                    goal_error_path = (
-                        "goal.hypothesis" if full else f"goal.related_hypotheses[{index}]"
-                    )
-                    if ref not in known:
-                        raise ContractViolation("UNKNOWN_VERIFICATION_HYPOTHESIS")
-                if full and tool_call and spec.hypothesis not in states:
-                    raise ContractViolation("FULL_MECHANISM_SUBJECT_REQUIRED")
-                evidence = tuple(
-                    row.evidence_id
-                    for row in proposal_context.evidence_summary
-                    if row.active and row.epoch_match is EpochMatch.MATCH
+                bindings = tuple(
+                    self.bind_hypothesis(ref, "goal.hypothesis" if full else
+                                         f"goal.related_hypotheses[{index}]")
+                    for index, ref in enumerate(refs)
                 )
-                selected_evidence = evidence
-                if isinstance(action, VerifyOpenAction) and action.evidence_refs is not None:
-                    for index, ref in enumerate(action.evidence_refs):
-                        if ref not in evidence:
-                            session.resolve_general_evidence(
-                                ref, f"evidence_refs[{index}]", strict_epochs=True,
-                            )
-                    selected_evidence = tuple(dict.fromkeys(action.evidence_refs))
                 if full:
-                    selected = states.get(spec.hypothesis)
-                    if selected and any(
+                    selected = session.epistemic.hypothesis(bindings[0].ref)
+                    assert selected is not None
+                    if any(
                         not session.case.task.allows_fault_target(device)
                         for device in selected.fault_targets
                     ):
@@ -350,23 +345,40 @@ class TurnAdmissionService:
                         if isinstance(action, VerifyOpenAction)
                         else {}
                     ),
-                    hypothesis_refs=refs,
+                    hypothesis_refs=tuple(pin.ref for pin in bindings),
+                    hypothesis_bindings=bindings,
                     conclusion_scope=action.conclusion_scope,
                     causal_scope="ACTUAL_FAULT_CONTRIBUTION" if full else spec.causal_scope,
                     verification_scope="FULL_MECHANISM" if full else "PREMISE_ONLY",
                     parent_goal_ref=action.parent_goal_ref,
-                    evidence_refs=selected_evidence,
-                    evidence_handoff_requested=isinstance(action, VerifyOpenAction)
-                    and action.evidence_refs is not None,
-                    span_refs=tuple(row.span_id for row in proposal_context.retained_spans[:8]),
+                    reference_cues=action.reference_cues,
                     targets=action.targets,
                 )
                 turn = turn.model_copy(update={"verification_goal": request})
             if isinstance(turn.action, ConcludeAction):
                 assert self.projector.model_snapshot is not None
+                bound = tuple(
+                    self.bind_hypothesis(ref, f"selected_hypotheses[{index}]").ref
+                    for index, ref in enumerate(turn.action.selected_hypotheses)
+                )
+                decision = turn.action.model_copy(update={
+                    "selected_hypotheses": bound,
+                    "anchors": tuple(
+                        row.model_copy(update={"hypothesis_ref": self.bind_hypothesis(
+                            row.hypothesis_ref, f"anchors[{index}].hypothesis_ref",
+                        ).ref})
+                        for index, row in enumerate(turn.action.anchors)
+                    ),
+                    "alternatives": tuple(
+                        row.model_copy(update={"hypothesis_ref": self.bind_hypothesis(
+                            row.hypothesis_ref, f"alternatives[{index}].hypothesis_ref",
+                        ).ref})
+                        for index, row in enumerate(turn.action.alternatives)
+                    ),
+                })
                 turn = turn.model_copy(
                     update={
-                        "decision_proposal": turn.action.to_decision_proposal(
+                        "decision_proposal": decision.to_decision_proposal(
                             case_revision=self.projector.model_snapshot[0],
                             scope_revision=self.projector.model_snapshot[1],
                             evidence_version=self.projector.model_snapshot[2],
@@ -399,11 +411,8 @@ class TurnAdmissionService:
                     feedback["field_path"] = {
                         "hypothesis_refs": "goal.related_hypotheses", "purpose": "goal.purpose",
                     }.get(field, field)
-                elif feedback["code"] in {
-                    "FULL_MECHANISM_SUBJECT_REQUIRED",
-                    "UNKNOWN_VERIFICATION_HYPOTHESIS", "VERIFICATION_FAULT_TARGET_EXCLUDED",
-                }:
-                    feedback["field_path"] = goal_error_path
+                elif feedback["code"] == "VERIFICATION_FAULT_TARGET_EXCLUDED":
+                    feedback["field_path"] = "goal.hypothesis"
             session.trace.append(
                 "diagnosis_turn_rejected",
                 {
@@ -862,13 +871,13 @@ class TurnAdmissionService:
     ) -> None:
         session = self.session
         wire = payload.get("context_pack", {})
-        note_claim_delivery(session.delivered_cognition_claims, wire.get("cognition_graph"))
+        session.request_cognition_versions.clear()
+        note_cognition_delivery(
+            session.request_cognition_versions, wire.get("cognition_graph"),
+            wire.get("epistemic_state", {}).get("hypotheses", ()),
+        )
         feedback = wire.get("evidence_access_feedback")
-        topology = wire.get("topology", {})
-        current = self.projector.structural_projection().citation_basis() if topology else {}
-        for row in (*topology.get("nodes", ()), *topology.get("edges", ())):
-            if isinstance(row, dict) and row.get("id") in current:
-                session.delivered_structure[row["id"]] = current[row["id"]]
+        note_topology_delivery(session.request_cognition_versions, wire.get("topology", {}))
         if (
             self.projector.general_scoping is not None
             and (wire.get("scoping_result") or {}).get("delegation_id")
@@ -945,12 +954,7 @@ class TurnAdmissionService:
         for item in delivered_feedback:
             if not isinstance(item, dict) or item.get("operation") != "query_topology":
                 continue
-            current = self.projector.structural_projection().citation_basis()
-            nodes = (*item.get("nodes", ()), item.get("node"))
-            edges = (*item.get("edges", ()), item.get("edge"))
-            for row in (*nodes, *edges):
-                if isinstance(row, dict) and row.get("id") in current:
-                    session.delivered_structure[row["id"]] = current[row["id"]]
+            note_topology_delivery(session.request_cognition_versions, item)
         if self.projector.general_knowledge:
             session.trace.append(
                 "diagnosis_knowledge_delivered",
@@ -996,7 +1000,7 @@ class TurnAdmissionService:
         for item in delivered_feedback:
             if session.access is None or not isinstance(item, dict):
                 continue
-            note_claim_delivery(session.delivered_cognition_claims, item.get("cognition_graph"))
+            note_cognition_delivery(session.request_cognition_versions, item.get("cognition_graph"))
             retained = item.get("span")
             if isinstance(retained, dict) and isinstance(ref := retained.get("span_id"), str):
                 if session.access.delivered_span(ref, substantive=True):
@@ -1010,6 +1014,8 @@ class TurnAdmissionService:
                     and normalized.get("fact")
                 ):
                     session.delivered_material_refs.add(ref)
+        for ref, versions in session.request_cognition_versions.items():
+            session.delivered_cognition_versions.setdefault(ref, set()).update(versions)
         if session.access is not None:
             session.access.discard_feedback()
 
@@ -1018,6 +1024,8 @@ class TurnAdmissionService:
         return access.take_feedback(consume=False) if access is not None else None
 
     def action_receipt(self, action: DiagnosisAction) -> dict[str, JsonValue]:
+        if isinstance(action, VerifyOpenAction) and self.session.verification_cue_warnings:
+            return {"warnings": self.session.verification_cue_warnings}
         if isinstance(action, InspectEvidenceDiagnosisAction):
             feedback = self.take_general_evidence() or {}
             status = feedback.get("status", "UNAVAILABLE")

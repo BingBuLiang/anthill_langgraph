@@ -349,17 +349,20 @@ def project_workbench(context: dict) -> dict:
     for row in context.get("evidence_summary", ()):
         fact = row.get("fact")
         if fact and fact.get("kind") != "raw_cli":
-            facts.append(row)
+            facts.append({**row, "evidence_ref": row["evidence_id"]})
         else:
             catalog.append({
                 "evidence_id": row["evidence_id"],
                 "observation_id": row["observation_id"],
+                **({"capture_ref": row["observation_id"]} if fact else {}),
                 "subject_key": row["subject_key"],
                 "origin": row["origin"],
                 "active": row.get("active", True),
                 "epoch_match": row.get("epoch_match"),
                 "content_kind": "RAW_CAPTURE" if fact else "FACT_LOCATOR",
             })
+    for row in context.get("observation_summary", ()):
+        row["capture_ref"] = row["observation_id"]
     if "evidence_summary" in context:
         context["evidence_summary"] = facts
     if catalog:
@@ -367,6 +370,9 @@ def project_workbench(context: dict) -> dict:
     hypotheses = {
         row["ref"]: row for row in context.get("epistemic_state", {}).get("hypotheses", ())
     }
+    for ref, row in hypotheses.items():
+        version = row.setdefault("snapshot_version", 1)
+        row["version_ref"] = f"{ref}@{version}"
     for node in (context.get("cognition_graph") or {}).get("nodes", ()):
         if node.get("kind") == "hypothesis" and (summary := hypotheses.get(node["ref"])):
             for key in ("mechanism", "rationale"):

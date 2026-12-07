@@ -22,7 +22,7 @@ from anthill.case.orchestration.verification_host import (
     VerificationHost,
 )
 from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.case.references import ReferenceIssue, resolve_evidence
+from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
@@ -125,8 +125,9 @@ class DiagnosisSession:
     pending_access: tuple[EvidenceAction, tuple[str, str] | None] | None = None
     pending_scoping: tuple[ScopingGoal, int, str] | None = None
     delivered_material_refs: set[str] = field(default_factory=set)
-    delivered_cognition_claims: dict[str, int] = field(default_factory=dict)
-    delivered_structure: dict[str, dict] = field(default_factory=dict)
+    verification_cue_warnings: list[dict[str, JsonValue]] = field(default_factory=list)
+    delivered_cognition_versions: dict[str, set[int | str]] = field(default_factory=dict)
+    request_cognition_versions: dict[str, set[int | str]] = field(default_factory=dict)
     verification_handoff_windows: dict[tuple[str, int, int | None], str] = field(
         default_factory=dict
     )
@@ -223,6 +224,12 @@ class DiagnosisSession:
 
     def permits_general_source(self, observation: ObservationRecord) -> bool:
         return self.scope.observes(observation.device) and self.permits_relation_source(observation)
+
+    def bind_cognition_version(self, ref: str, field: str, version: int | str, kind: str) -> str:
+        return bind_delivered_version(
+            ref, field, current=version, delivered=self.delivered_cognition_versions,
+            request=self.request_cognition_versions, kind=kind,
+        )
 
     def resolve_general_evidence(
         self, ref: str, field: str, *,

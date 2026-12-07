@@ -431,7 +431,7 @@ class DiagnosisReadCoordinator:
             origin = delivered.get(ref, ref.removeprefix("observation:"))
             if ref.startswith("span:") and session.store is not None:
                 with session.store.transaction(write=False) as tx:
-                    span = tx.span(session.case.case_id, ref)
+                    span = tx.span(session.case.case_id, ref, include_delivered=True)
                 origin = span.observation_id if span else ref
             row = observations.get(origin)
             return material_anchor(row) if row else None

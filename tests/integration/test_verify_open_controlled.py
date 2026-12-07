@@ -49,17 +49,23 @@ async def test_direct_report_supports_non_configuration_conclusion(tmp_path, mon
             [hypothesis] = pack["epistemic_state"]["hypotheses"]
             refs["hypothesis"] = hypothesis["ref"]
             return tools_reply("verify_open", {
-                "goal": {"mode": "full_mechanism", "hypothesis": refs["hypothesis"]},
+                "goal": {"mode": "full_mechanism", "hypothesis": hypothesis["version_ref"]},
                 "targets": [{"device": "CE", **ROUTE_SCOPE, "prefix": PREFIX}, {"device": "CE"}],
             })
+        [current] = pack["epistemic_state"]["hypotheses"]
         if len(gda) == 5:
             refs["report"] = payload["feedback"]["report_ref"]
-            return tools_reply("revise_hypothesis", {"ref": refs["hypothesis"], "status": "SUPPORTED",
-                                                    "report_refs": [refs["report"]]})
+            refs["verified_version"] = current["version_ref"]
+            return tools_reply("revise_hypothesis", {
+                "ref": current["version_ref"], "status": "SUPPORTED",
+                "report_refs": [refs["report"]],
+            })
+        assert current["version_ref"] != refs["verified_version"]
+        assert current.get("mechanism_version", 1) == 1
         return tools_reply("conclude", {
-            "selected_hypotheses": [refs["hypothesis"]], "report_refs": [refs["report"]],
+            "selected_hypotheses": [current["version_ref"]], "report_refs": [refs["report"]],
             "anchors": [{
-                "hypothesis_ref": refs["hypothesis"], "kind": "NON_CONFIGURATION", "device": "CE",
+                "hypothesis_ref": current["version_ref"], "kind": "NON_CONFIGURATION", "device": "CE",
                 "localization": "The selected CE route", "evidence_ref": refs["evidence"],
                 "contribution": "CE has a selected route to the destination.",
             }],
@@ -83,7 +89,7 @@ async def test_direct_report_supports_non_configuration_conclusion(tmp_path, mon
     assert result.status is CaseStatus.COMPLETED, result.diagnosis_trace[-6:]
     assert result.diagnosis_result.proposal.anchors[0].kind == "NON_CONFIGURATION"
     [hypothesis] = result.context_pack.epistemic_state.hypotheses
-    assert hypothesis.evidence_assessment == "SUPPORTED"
+    assert hypothesis.evidence_assessment == "SUPPORTED" and hypothesis.mechanism_version == 1
     assert result.diagnosis_result.proposal.report_refs == (refs["report"],)
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 1

@@ -120,6 +120,16 @@ async def test_comparison_device_can_supply_hva_evidence_but_cannot_be_attribute
 async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch, mode):
     gda = hva = 0
     origin = None
+    from anthill.case.evidence_access import EvidenceAccess
+
+    prepare_handoff = EvidenceAccess.prepare_handoff
+
+    def explicit_archive_only(access, *args, **kwargs):
+        if access.actor.startswith("assignment:"):
+            return None
+        return prepare_handoff(access, *args, **kwargs)
+
+    monkeypatch.setattr(EvidenceAccess, "prepare_handoff", explicit_archive_only)
     sdk_windows = []
 
     def provider(request):
@@ -224,6 +234,7 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
                     "targets": [
                         {"device": "ISP" if mode == "other_device" else "CE", "interface": "eth1"}
                     ],
+                    "reference_cues": [origin["capture_ref"]],
                     "cli_reads": [{"device": "ISP", "command": CLI["command"]}]
                     if mode == "other_device"
                     else [],

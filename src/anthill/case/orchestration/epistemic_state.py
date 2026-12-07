@@ -14,6 +14,7 @@ class HypothesisSnapshot:
     hypothesis: Hypothesis
     revision: int
     mechanism_version: int
+    snapshot_version: int
 
     @property
     def ref(self) -> str:
@@ -59,6 +60,10 @@ class EpistemicState:
         track = self._hypotheses.get(ref)
         return track.current if track else None
 
+    def hypothesis_at(self, ref: str, revision: int) -> HypothesisSnapshot | None:
+        track = self._hypotheses.get(ref)
+        return next((row for row in track.history if row.snapshot_version == revision), None) if track else None
+
     def record_hypothesis(self, hypothesis: Hypothesis, revision: int) -> None:
         track = self._hypotheses.setdefault(hypothesis.ref, _HypothesisTrack())
         previous = track.current if track.history else None
@@ -73,7 +78,7 @@ class EpistemicState:
             version = previous.mechanism_version + int(substantive)
             if substantive or previous.evidence_assessment != hypothesis.evidence_assessment:
                 self.hypothesis_evaluation_basis.pop(hypothesis.ref, None)
-        track.history.append(HypothesisSnapshot(hypothesis, revision, version))
+        track.history.append(HypothesisSnapshot(hypothesis, revision, version, len(track.history) + 1))
 
     def record_cognition(self, commit: CognitionCommit) -> None:
         if commit.case_id != self.case_id or (
@@ -114,6 +119,7 @@ class EpistemicState:
             HypothesisStateSummary(
                 **track.current.hypothesis.model_dump(),
                 mechanism_version=track.current.mechanism_version,
+                snapshot_version=track.current.snapshot_version,
                 first_revision=track.history[0].revision,
                 last_revision=track.current.revision,
                 revisions=tuple(snapshot.revision for snapshot in track.history),

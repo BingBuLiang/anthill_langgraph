@@ -387,7 +387,7 @@ class _ScopingPass:
             if tx.get(session.case.case_id) != session.case:
                 raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
             session.require_current_read_context(tx, result.evidence_refs)
-            if any(tx.span(session.case.case_id, ref) is None for ref in result.span_refs):
+            if any(tx.span(session.case.case_id, ref, include_delivered=True) is None for ref in result.span_refs):
                 raise ContractViolation("SCOPING_SPAN_CONTEXT_CHANGED")
             session.persist_budget(tx)
         if self.parent is not None:

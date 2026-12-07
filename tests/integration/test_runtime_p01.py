@@ -1969,15 +1969,15 @@ async def test_dispatched_mechanism_revision_must_still_be_current(tmp_path, mon
                 "goal": {"mode": "full_mechanism", "hypothesis": sent.ref},
                 "targets": [{"device": "CE"}],
             })
-        assert payload["feedback"]["reference_issue"]["field_path"] == "goal.hypothesis"
+        assert payload["admission_feedback"]["field_path"] == "goal.hypothesis"
+        assert payload["admission_feedback"]["code"] == "HYPOTHESIS_STALE"
         return tools_reply(
             "abstain", {"reason": "The proposed verification used an older mechanism."}
         )
 
     result, _ = await run_case(tmp_path, monkeypatch, provider)
     assert result.status is CaseStatus.ABSTAINED
-    [report] = events(result, "verification_report")
-    assert report["stop_reason"] == "STALE_VERIFICATION_HYPOTHESIS"
+    assert not events(result, "verification_report")
     assert not events(result, "verification_started") and not events(
         result, "verification_assignment"
     )

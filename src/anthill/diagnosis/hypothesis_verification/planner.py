@@ -493,7 +493,7 @@ class ModelVerificationPlanner:
             context.get("evidence_access_options", {}).pop("remaining", None)
         goal_view = goal.model_dump(mode="json", exclude={
             "case_id", "goal_id", "diagnosis_revision", "scope_revision",
-            "mechanism_subject", "mechanism_revision", "mechanism_statement",
+            "mechanism_subject", "mechanism_revision", "mechanism_statement", "hypothesis_bindings",
             "requested_scope_ref", "question",
         })
         if goal.question != goal.proposition:
@@ -501,6 +501,9 @@ class ModelVerificationPlanner:
         context.pop("diagnosis_goal", None)
         goal_material = context.get("evidence_access_options", {}).get("goal_material_access", {})
         visible_evidence = {row["evidence_id"] for row in context.get("evidence_summary", ())}
+        goal_view["reference_cues"] = context.get("evidence_access_options", {}).pop(
+            "reference_cues", [],
+        )
         goal_view["evidence_refs"] = [
             ref for ref in goal.evidence_refs if ref in goal_material or ref in visible_evidence
         ]

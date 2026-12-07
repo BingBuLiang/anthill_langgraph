@@ -15,12 +15,13 @@ def test_workbench_prefers_explicit_fact_body_and_keeps_locators_separate():
     raw = {"evidence_id": "ev:raw", "observation_id": "obs:raw", "subject_key": "cli", "origin": "OBSERVED_STATE", "fact": {"kind": "raw_cli"}}
     view = project_workbench({"evidence_summary": [fact, empty, raw]})
 
-    assert view["evidence_summary"] == [fact]
+    expected = [fact | {"evidence_ref": "ev:fact"}]
+    assert view["evidence_summary"] == expected
     assert [row["content_kind"] for row in view["evidence_catalog"]] == ["FACT_LOCATOR", "RAW_CAPTURE"]
     assert all("fact" not in row for row in view["evidence_catalog"])
     explicit = {"active": True, "epoch_match": "MATCH", "normalized_evidence": fact}
     assert suppress_delivered_fact_duplicates(view, explicit)["evidence_summary"] == []
-    assert suppress_delivered_fact_duplicates(view, explicit | {"active": False})["evidence_summary"] == [fact]
+    assert suppress_delivered_fact_duplicates(view, explicit | {"active": False})["evidence_summary"] == expected
 
 
 async def test_supervisor_sends_one_view_without_changing_pack():

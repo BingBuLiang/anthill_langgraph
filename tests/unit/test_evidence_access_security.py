@@ -202,7 +202,8 @@ def test_duplicate_read_hint_respects_raw_access_and_case(archive) -> None:
     observation_id = observation.observation_id
     session = access()
     assert session.archived_stdout_hint(observation_id) == {
-        "observation_ids": [observation_id], "stream": "stdout", "captured_bytes": 16,
+        "observation_ids": [observation_id], "capture_ref": observation_id,
+        "stream": "stdout", "captured_bytes": 16,
         "truncated": False, "capture_complete": True,
     }
     assert not session.receipts

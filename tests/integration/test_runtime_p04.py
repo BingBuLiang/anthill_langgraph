@@ -207,7 +207,7 @@ async def test_internal_projection_preserves_pending_evidence_delivery(tmp_path,
                 return deepcopy((
                     session.case, session.epistemic.summary(), session.access._feedback,
                     session.access._pending, session.budget.used, session.budget.reservations,
-                    len(session.trace.events), session.completed_reports, session.delivered_cognition_claims,
+                    len(session.trace.events), session.completed_reports, session.delivered_cognition_versions,
                     session.skill_state.metrics,
                 ))
 

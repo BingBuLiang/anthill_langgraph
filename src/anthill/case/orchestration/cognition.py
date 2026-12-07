@@ -7,16 +7,14 @@ from typing import TYPE_CHECKING
 from collections.abc import Callable, Collection, Mapping
 from copy import deepcopy
 from hashlib import sha256
-from json import dumps, loads
 from re import fullmatch
 from uuid import NAMESPACE_URL, uuid5
 
-from pydantic_core import to_json
 
 from anthill.case.orchestration.epistemic_state import EpistemicState
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.policies.fault_targets import ensure_hypothesis_fault_targets
-from anthill.case.references import ReferenceIssue
+from anthill.case.references import ReferenceIssue, canonical_ref, topology_version
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import TaskContract
 from anthill.contracts.cognition import (
@@ -61,23 +59,21 @@ def topology_ref(ref: str) -> bool:
     return ref.startswith(("topology:node:", "topology:edge:"))
 
 
-def topology_version(basis: object) -> str:
-    return sha256(dumps(loads(to_json(basis)), sort_keys=True).encode()).hexdigest()
-
-
 def evidence_pin(row: EvidenceRecord) -> str:
     return topology_version(row.version.model_dump(mode="json"))
 
 
-def note_claim_delivery(versions: dict[str, int], graph: object) -> None:
-    if isinstance(graph, dict):
-        versions.update(
-            {
-                node["ref"]: node["version"]
-                for node in graph.get("nodes", ())
-                if node.get("kind") == "claim"
-            }
-        )
+def note_cognition_delivery(
+    versions: dict[str, set[int | str]], graph: object, hypotheses: Collection[dict] = (),
+) -> None:
+    for row in (*hypotheses, *(graph.get("nodes", ()) if isinstance(graph, dict) else ())):
+        if "statement" in row:
+            version = row["version"]
+        elif "mechanism" in row and "version_ref" in row:
+            version = row["snapshot_version"]
+        else:
+            continue
+        versions.setdefault(row["ref"], set()).add(version)
 
 
 def material_binding(material: Material, ref: str) -> str | None:
@@ -232,6 +228,7 @@ def cognition_view(
             {
                 "kind": "claim",
                 **claim.model_dump(mode="json"),
+                "version_ref": f"{ref}@{claim.version}",
                 "evaluations": current,
                 **({"status": "UNASSESSED"} if not current else {}),
             }
@@ -271,6 +268,8 @@ def cognition_view(
                 "rationale": hyp.rationale,
                 "fault_targets": list(hyp.fault_targets),
                 "version": hyp.mechanism_version,
+                "snapshot_version": hyp.snapshot_version,
+                "version_ref": f"{ref}@{hyp.snapshot_version}",
                 "status": evaluation or "UNASSESSED",
             }
         )
@@ -299,7 +298,7 @@ def stage_cognition(
     devices: Collection[str],
     resolve_material: Material,
     current_material: Material,
-    delivered_claims: Mapping[str, int],
+    bind_version: Callable[[str, str, int, str], str],
     assigned_hypotheses: Mapping[str, int] | None = None,
     resolve_report: HypothesisReport | None = None,
 ) -> tuple[CognitionCommit, EpistemicState]:
@@ -327,13 +326,13 @@ def stage_cognition(
         return aliases[alias]
 
     def claim_ref(ref: str, field: str) -> Claim:
-        actual = aliases.get(ref, ref)
+        actual = aliases.get(ref, canonical_ref(ref))
         original = state.claims.get(actual)
         current = staged.claims.get(actual)
         if current is None:
             raise ReferenceIssue("CLAIM", "NOT_FOUND", field, ref)
-        if original and delivered_claims.get(actual) != original.version:
-            raise ReferenceIssue("CLAIM", "NOT_DELIVERED", field, ref)
+        if original:
+            bind_version(ref, field, original.version, "CLAIM")
         return current
 
     def claim_pin(ref: str, field: str) -> BoundRef:
@@ -341,17 +340,17 @@ def stage_cognition(
         return BoundRef(ref=row.ref, version=row.version)
 
     def source(ref: str, field: str, *, neutral: bool = True) -> BoundRef:
-        actual = aliases.get(ref, ref)
+        actual = aliases.get(ref, canonical_ref(ref))
         if actual in staged.claims or ref.startswith(("claim:", "local:")):
             return claim_pin(ref, field)
         if staged.hypothesis(actual) or actual.startswith("hyp:"):
             raise ReferenceIssue("COGNITION_SOURCE", "WRONG_TYPE", field, ref)
         if topology_ref(actual) and not neutral:
             raise ReferenceIssue("STRUCTURE", "NO_DIRECTIONAL_BASIS", field, ref)
-        return BoundRef(ref=actual, version=resolve_material(actual, field))
+        return BoundRef(ref=actual, version=resolve_material(ref, field))
 
     def target(ref: str, field: str) -> BoundRef:
-        actual = aliases.get(ref, ref)
+        actual = aliases.get(ref, canonical_ref(ref))
         if hyp := staged.hypothesis(actual):
             if producer.assignment_ref:
                 bound = (assigned_hypotheses or {}).get(actual)
@@ -359,6 +358,8 @@ def stage_cognition(
                     raise ReferenceIssue("HYPOTHESIS", "OUTSIDE_SCOPE", field, ref)
                 if bound != hyp.mechanism_version:
                     raise ReferenceIssue("HYPOTHESIS", "STALE", field, ref)
+            if (original := state.hypothesis(actual)) is not None:
+                bind_version(ref, field, original.snapshot_version, "HYPOTHESIS")
             return BoundRef(ref=actual, version=hyp.mechanism_version)
         if actual in staged.claims or ref.startswith(("claim:", "local:")):
             return claim_pin(ref, field)
@@ -411,9 +412,11 @@ def stage_cognition(
                 target(ref, "ref"),
             )
     elif isinstance(action, ReviseHypothesis):
-        prior = state.hypothesis(action.ref)
+        ref = canonical_ref(action.ref)
+        prior = state.hypothesis(ref)
         if prior is None:
             raise ReferenceIssue("HYPOTHESIS", "NOT_FOUND", "ref", action.ref)
+        bind_version(action.ref, "ref", prior.snapshot_version, "HYPOTHESIS")
         payload = {
             field: getattr(prior, field)
             for field in Hypothesis.model_fields
@@ -430,7 +433,7 @@ def stage_cognition(
             payload["evidence_assessment"] = None
         if "status" in action.model_fields_set:
             payload["evidence_assessment"] = action.status
-        add_hypothesis(action.ref, payload, "fault_targets")
+        add_hypothesis(ref, payload, "fault_targets")
         basis = tuple(source(ref, f"basis_refs[{i}]") for i, ref in enumerate(action.basis_refs))
         subject = target(action.ref, "ref")
         if "status" in action.model_fields_set:
@@ -440,14 +443,14 @@ def stage_cognition(
                 BoundRef(ref=ref, version=resolve_report(ref, subject, action.status in DIRECTIONAL))
                 for ref in action.report_refs
             )
-            hypothesis_basis[action.ref] = basis + reports
+            hypothesis_basis[canonical_ref(action.ref)] = basis + reports
         grounds(basis, subject)
     else:
         for i, item in enumerate(action.claims):
             field = f"claims[{i}].ref"
-            if item.ref in seen:
+            if (canonical := canonical_ref(item.ref)) in seen:
                 raise ReferenceIssue("CLAIM", "WRONG_TYPE", field, item.ref)
-            seen.add(item.ref)
+            seen.add(canonical)
             if item.ref.startswith("local:"):
                 ref = allocate(item.ref, "claim", field)
                 if item.statement is None:
@@ -521,7 +524,7 @@ def stage_cognition(
     ground = _grounded(committed, _valid_relations(committed, current_material), current_material)
     directional_basis = [row.basis for row in evaluations if row.status in DIRECTIONAL]
     if isinstance(action, ReviseHypothesis) and action.status in DIRECTIONAL:
-        directional_basis.append(hypothesis_basis[action.ref])
+        directional_basis.append(hypothesis_basis[canonical_ref(action.ref)])
     for basis in directional_basis:
         if not any(
             pin.ref in ground or (pin.ref not in committed.claims and not topology_ref(pin.ref))
@@ -546,7 +549,7 @@ def commit_cognition(
     revision: int,
     resolve_material: Material,
     current_material: Material,
-    delivered_claims: Mapping[str, int],
+    bind_version: Callable[[str, str, int, str], str],
     validate_transaction: Callable[[DomainTransaction], None],
     assigned_hypotheses: Mapping[str, int] | None = None,
     resolve_report: HypothesisReport | None = None,
@@ -572,7 +575,7 @@ def commit_cognition(
         devices=session.inventory.devices,
         resolve_material=resolve_material,
         current_material=current_material,
-        delivered_claims=delivered_claims,
+        bind_version=bind_version,
         assigned_hypotheses=assigned_hypotheses,
         resolve_report=resolve_report,
     )

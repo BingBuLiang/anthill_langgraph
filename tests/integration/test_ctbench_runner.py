@@ -195,7 +195,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
                         ),
                     },
                     "targets": [{"device": "CE", "interface": "eth1"}],
-                    "evidence_refs": [refs["evidence"]],
+                    "reference_cues": [refs["observation"]],
                 },
             )
         if step == pivot + 1:

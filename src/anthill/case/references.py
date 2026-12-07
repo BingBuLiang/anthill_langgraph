@@ -1,8 +1,11 @@
 """Basic reference checks shared by Case consumers. Role and operation gates stay with callers."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from hashlib import sha256
+from json import dumps, loads
 
 from pydantic import JsonValue
+from pydantic_core import to_json
 
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import ObservationStatus
@@ -104,3 +107,58 @@ def resolve_evidence(
         "EVIDENCE", field, ref, exists=True, applicable=active and matches, delivered=delivered,
     )
     return record, source
+
+
+def bind_delivered_version(
+    ref: str, field: str, *, current: int | str,
+    delivered: dict[str, set[int | str]], request: dict[str, set[int | str]],
+    kind: str,
+) -> str:
+    """Resolve a current object without replacing the Agent's delivered version."""
+    canonical, marker, _ = ref.rpartition("@")
+    if not marker:
+        canonical = ref
+    known = delivered.get(canonical, set())
+    shown = request.get(canonical, set())
+    guidance = (
+        "Use the version_ref from the current Workbench or retrieve the canonical ref "
+        "with INSPECT_EVIDENCE before retrying."
+    )
+    if marker:
+        binding = {version for version in known if ref == f"{canonical}@{version}"}
+    else:
+        binding = shown or known
+    if len(binding) > 1:
+        raise ReferenceIssue(kind, "AMBIGUOUS", field, ref, guidance=guidance)
+    if not binding:
+        raise ReferenceIssue(kind, "NOT_DELIVERED", field, ref, guidance=guidance)
+    if binding != {current}:
+        raise ReferenceIssue(kind, "STALE", field, ref, guidance=guidance)
+    return canonical
+
+
+def canonical_ref(ref: str) -> str:
+    return ref.rsplit("@", 1)[0]
+
+
+def topology_version(basis: object) -> str:
+    return sha256(dumps(loads(to_json(basis)), sort_keys=True).encode()).hexdigest()
+
+
+def _topology_rows(view: dict):
+    rows = (*view.get("nodes", ()), *view.get("edges", ()), view.get("node"))
+    return (row for row in rows if isinstance(row, dict))
+
+
+def present_topology_versions(view: dict, basis: Mapping[str, dict]) -> dict:
+    for row in _topology_rows(view):
+        if (ref := row["id"]) in basis:
+            row["version_ref"] = f"{ref}@{topology_version(basis[ref])}"
+    return view
+
+
+def note_topology_delivery(versions: dict[str, set[int | str]], view: dict) -> None:
+    for row in _topology_rows(view):
+        if binding := row.get("version_ref"):
+            ref, stamp = binding.rsplit("@", 1)
+            versions.setdefault(ref, set()).add(stamp)

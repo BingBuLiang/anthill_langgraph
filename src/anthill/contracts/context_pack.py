@@ -301,6 +301,7 @@ class HypothesisStateSummary(Hypothesis):
     """A projection of the current hypothesis and its record revisions."""
 
     mechanism_version: int = 1
+    snapshot_version: int = 1
     first_revision: int = 0
     last_revision: int = 0
     revisions: tuple[int, ...] = ()

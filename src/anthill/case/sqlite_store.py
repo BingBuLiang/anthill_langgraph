@@ -368,12 +368,35 @@ class DomainTransaction:
             (row["rowid"], ObservationRecord.model_validate_json(row["payload"])) for row in rows
         )
 
-    def span(self, case_id: str, span_id: str) -> EvidenceSpan | None:
+    def span(
+        self, case_id: str, span_id: str, *, include_delivered: bool = False,
+    ) -> EvidenceSpan | None:
         row = self._db.execute(
             "SELECT payload FROM evidence_spans WHERE case_id = ? AND span_id = ?",
             (case_id, span_id),
         ).fetchone()
-        return EvidenceSpan.model_validate_json(row["payload"]) if row else None
+        if row is not None:
+            return EvidenceSpan.model_validate_json(row["payload"])
+        if not include_delivered:
+            return None
+        delivery = self._db.execute(
+            """SELECT json_extract(payload, '$.payload') AS content
+            FROM diagnosis_events
+            WHERE case_id = ?
+              AND json_extract(payload, '$.kind') = 'evidence_window_delivered'
+              AND json_extract(payload, '$.payload.evidence_ref') = ?
+            ORDER BY sequence DESC LIMIT 1""",
+            (case_id, span_id),
+        ).fetchone()
+        if delivery is None:
+            return None
+        entry = loads(delivery["content"])
+        return EvidenceSpan(
+            span_id=span_id, observation_id=entry["observation_id"], stream=entry["stream"],
+            start_byte=entry["start_byte"], end_byte=entry["end_byte"],
+            blob_digest=entry["blob_digest"], slice_digest=entry["slice_digest"],
+            retained_by=entry["actor"], receipt_id=entry["receipt_id"],
+        )
 
     def spans(self, case_id: str, *, limit: int = 12) -> tuple[EvidenceSpan, ...]:
         rows = self._db.execute(

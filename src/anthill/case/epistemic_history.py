@@ -114,8 +114,14 @@ class EpistemicCommit(StrictModel):
                     receipt = receipts.get(ref)
                     origin = receipt["observation_id"] if receipt is not None else None
                 else:
-                    span = tx.span(case_id, ref)
-                    origin = span.observation_id if span is not None else None
+                    own_window = next(
+                        (row for row in receipts.values() if row.get("evidence_ref") == ref), None,
+                    )
+                    span = tx.span(case_id, ref) if own_window is None else None
+                    origin = (
+                        own_window["observation_id"] if own_window is not None
+                        else span.observation_id if span is not None else None
+                    )
                 if (
                     origin is None or tx.observation(case_id, origin) is None
                     or tx.invalidations(case_id, f"ev:{origin}:raw-cli")

@@ -107,10 +107,11 @@ class VerificationGoalProposal(_VerificationCoverage):
     question: str = Field(min_length=1)
     purpose: VerificationPurpose = VerificationPurpose.CONFIRM_MECHANISM
     hypothesis_refs: tuple[Ref, ...] = ()
+    hypothesis_bindings: tuple[BoundRef, ...] = ()
     object_refs: tuple[Ref, ...] = ()
     span_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[Ref, ...] = ()
-    evidence_handoff_requested: bool = False
+    reference_cues: tuple[Ref, ...] = Field(default=(), max_length=12)
     expected_decision_impact: str = Field(
         default="Determine whether the targeted hypothesis mechanism holds.",
         min_length=1,
@@ -146,9 +147,11 @@ class VerificationGoalProposal(_VerificationCoverage):
             purpose=self.purpose,
             requested_scope_ref=requested_scope_ref,
             hypothesis_refs=self.hypothesis_refs,
+            hypothesis_bindings=self.hypothesis_bindings,
             object_refs=self.object_refs,
             span_refs=self.span_refs,
             evidence_refs=self.evidence_refs,
+            reference_cues=self.reference_cues,
             expected_decision_impact=self.expected_decision_impact,
             parent_goal_ref=self.parent_goal_ref,
             conclusion_scope=self.conclusion_scope,
@@ -169,9 +172,11 @@ class VerificationGoal(_VerificationCoverage):
     # Proposed references resolved by the Host. A reference is NOT authority.
     requested_scope_ref: Ref
     hypothesis_refs: tuple[Ref, ...] = ()
+    hypothesis_bindings: tuple[BoundRef, ...] = ()
     object_refs: tuple[Ref, ...] = ()
     span_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[Ref, ...] = ()
+    reference_cues: tuple[Ref, ...] = Field(default=(), max_length=12)
     expected_decision_impact: str = Field(min_length=1)
     parent_goal_ref: Ref | None = None
     mechanism_subject: Ref | None = None

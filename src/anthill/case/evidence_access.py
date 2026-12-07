@@ -12,7 +12,7 @@ from pydantic import JsonValue
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.case.references import ReferenceIssue, require_reference, resolve_evidence
+from anthill.case.references import ReferenceIssue, require_reference, resolve_evidence, present_topology_versions
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import ContextEpochs
@@ -122,6 +122,7 @@ def topology_source_lookup(
         for item in trace.events if item.get("kind") == "evidence_window_delivered"
         and item["payload"].get("substantive")
     } if trace.case_id == case.case_id else {}
+    events.update({row["evidence_ref"]: row for row in tuple(events.values()) if row.get("evidence_ref")})
     evidence: dict[str, EvidenceRecord] | None = None
     raw_store = store.raw_outputs(case.case_id)
 
@@ -293,6 +294,16 @@ class EvidenceAccess:
             return legacy
         return _retained_span_id(case_id, receipt)
 
+    def _window_evidence_ref(self, receipt: Receipt) -> dict[str, str]:
+        try:
+            return {"evidence_ref": self._span_identity(receipt)}
+        except ContractViolation as exc:
+            if str(exc) != "EVIDENCE_LEGACY_SPAN_CONFLICT":
+                raise
+            # Preserve the authentic raw window. A conflicting historical span
+            # cannot give this window a directly citable identity.
+            return {}
+
     def spans(self, *, limit: int | None = 12) -> tuple[EvidenceSpan, ...]:
         case = self.case()
         with self.store.transaction(write=False) as tx:
@@ -318,7 +329,7 @@ class EvidenceAccess:
     ) -> tuple[EvidenceSpan, ObservationRecord]:
         case = self.case()
         with self.store.transaction(write=False) as tx:
-            span = tx.span(case.case_id, span_id)
+            span = tx.span(case.case_id, span_id, include_delivered=True)
         require_reference("EVIDENCE_SPAN", field, span_id, exists=span is not None)
         assert span is not None
         if not self.allow_text:
@@ -333,9 +344,11 @@ class EvidenceAccess:
             raise ReferenceIssue("EVIDENCE_SPAN", "SOURCE_UNAVAILABLE", field, span_id) from None
         if ref.digest != span.blob_digest or span.end_byte > ref.captured_bytes:
             raise ReferenceIssue("EVIDENCE_SPAN", "RANGE_MISMATCH", field, span_id)
+        with self.store.transaction(write=False) as tx:
+            active = not tx.invalidations(case.case_id, f"ev:{row.observation_id}:raw-cli")
         require_reference(
             "EVIDENCE_SPAN", field, span_id, exists=True,
-            applicable=not current or self._epoch(row) != "HISTORICAL",
+            applicable=not current or active and self._epoch(row) != "HISTORICAL",
             delivered=not delivered or self._delivered(span, row, substantive=True),
         )
         return span, row
@@ -457,6 +470,7 @@ class EvidenceAccess:
             return None
         return {
             "observation_ids": [observation_id],
+            "capture_ref": observation_id,
             "stream": ref.stream,
             "captured_bytes": ref.captured_bytes,
             "truncated": ref.truncated,
@@ -483,6 +497,7 @@ class EvidenceAccess:
         return any(
             receipt.observation_id == span.observation_id and receipt.stream == span.stream
             and receipt.blob_digest == span.blob_digest
+            and receipt.task_revision == self.case().task.revision
             and (receipt.start, receipt.end, receipt.slice_digest)
             == (span.start_byte, span.end_byte, span.slice_digest)
             and (not substantive or identity in self._substantive_receipts)
@@ -965,6 +980,7 @@ class EvidenceAccess:
         identity = sha256(dumps([window["receipt_id"], start, end, digest]).encode()).hexdigest()
         piece = {**window, "start_byte": start, "end_byte": end, "text": text,
                  "slice_digest": digest, "receipt_id": identity}
+        piece.pop("evidence_ref", None)
         if isinstance(piece.get("start_line"), int):
             piece["start_line"] += window["text"].encode()[:start-offset].count(b"\n")
         if "next_byte" in piece and end < window["end_byte"]:
@@ -1105,6 +1121,10 @@ class EvidenceAccess:
                 touched = (self._access_sequence + 1 if priority < 3 else
                            active[candidate][0])
                 prior = confirmed_locators.get((*receipt.source, left, right))
+                if piece.get("receipt_id") and receipt.stream == "stdout" and _substantive_text(piece["text"]):
+                    position = replace(receipt, start=left, end=right, slice_digest=piece["slice_digest"])
+                    piece = {**piece, "capture_ref": receipt.observation_id,
+                             **self._window_evidence_ref(position)}
                 if prior is not None and prior[1] == piece["slice_digest"] and piece["receipt_id"]:
                     piece = {**piece, "receipt_id": prior[0]}
                 entry = display, left, piece
@@ -1213,6 +1233,10 @@ class EvidenceAccess:
         for ref in refs:
             if ref.startswith("receipt:"):
                 self._working_set.pop(ref.removeprefix("receipt:"), None)
+            elif ref.startswith("span:"):
+                for identity in tuple(self._working_set):
+                    if self._window_evidence_ref(self.receipts[identity]).get("evidence_ref") == ref:
+                        self._working_set.pop(identity, None)
 
     def release_working_set(self) -> None:
         self._working_set.clear()
@@ -1408,6 +1432,8 @@ class EvidenceAccess:
                 windows.append({
                     "receipt_id": identity, "device": row.device, "operation": row.operation,
                     "observation_id": receipt.observation_id,
+                    "capture_ref": receipt.observation_id,
+                    **self._window_evidence_ref(receipt),
                     "stream": receipt.stream,
                     "start_byte": receipt.start,
                     "end_byte": receipt.end,
@@ -1786,6 +1812,8 @@ class EvidenceAccess:
             new_coverage = new_bytes > 0
             self.trace.append("evidence_window_delivered", {
                 **receipt.audit(identity), "actor": self.actor, "invocation": invocation,
+                **(self._window_evidence_ref(receipt)
+                   if substantive and receipt.stream == "stdout" else {}),
                 "raw_bytes": receipt.end - receipt.start,
                 "projection_source": window.get("projection_source", "ACCESS"),
                 **{key: window[key] for key in ("tool_call_id", "query_invocation") if key in window},
@@ -1861,7 +1889,10 @@ class EvidenceAccess:
                 self.case().task.revision,
             )
         return {
-            "observation_id": row.observation_id, "stream": ref.stream, "text": text,
+            "observation_id": row.observation_id, "capture_ref": row.observation_id,
+            "stream": ref.stream, "text": text,
+            **(self._window_evidence_ref(self._pending[receipt])
+               if receipt and ref.stream == "stdout" and _substantive_text(text) else {}),
             "device": row.device, "operation": row.operation,
             **({"command": row.request.args["command"]}
                if row.request is not None and "command" in row.request.args else {}),
@@ -1905,6 +1936,7 @@ class EvidenceAccess:
             except (PermissionDenied, ContractViolation, UnsupportedCapability):
                 continue
             rows.append(item.model_dump(mode="json", exclude={"payload"}) | {
+                "capture_ref": item.observation_id,
                 "epoch_match": self._epoch(item),
             })
         if self.permits_observation is not None:
@@ -1989,7 +2021,7 @@ class EvidenceAccess:
         return len(dumps(feedback["normalized_evidence"]["fact"], ensure_ascii=False).encode())
 
     def _normalized(self, row: EvidenceRecord, origin: ObservationRecord, active: bool) -> dict[str, JsonValue]:
-        data = row.model_dump(mode="json", exclude={"fact"})
+        data = row.model_dump(mode="json", exclude={"fact"}) | {"evidence_ref": row.evidence_id}
         # Bound the existing normalized fact projection separately from raw text.
         fact = row.fact
         if len(dumps(fact, ensure_ascii=False).encode()) <= MAX_WINDOW_BYTES:
@@ -2034,11 +2066,11 @@ class EvidenceAccess:
             }
         if query.mode == "GET_NODE":
             node = next((item for item in selection.nodes if item.id == query.node_ref), None)
-            return {
+            return present_topology_versions({
                 "mode": query.mode, "coverage": coverage,
                 "node": node.model_dump(mode="json") if node else None,
                 "gap": None if node else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
-            }
+            }, selection.citation_basis())
         rows = selection.select_edges(
             mode=query.mode, device=device,
             relation_type=query.relation_type.upper() if query.relation_type else None,
@@ -2049,7 +2081,7 @@ class EvidenceAccess:
             if query.relation_ref else len(rows) > 12
         )
         page_size = 4 if query.relation_ref else 12
-        return {
+        return present_topology_versions({
             "mode": query.mode,
             "coverage": coverage,
             "gap": None if rows else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
@@ -2059,7 +2091,7 @@ class EvidenceAccess:
                 for row in rows[:12]
             ],
             "next_cursor": self._cursor(key, 0, offset + page_size) if more else None,
-        }
+        }, selection.citation_basis())
 
     def execute(
         self, action: EvidenceAction, *, in_context: Collection[str] = (), automatic: bool = False,

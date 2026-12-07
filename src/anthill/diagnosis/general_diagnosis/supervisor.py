@@ -220,10 +220,10 @@ class VerifyOpenAction(_VerificationRequest):
     expected_decision_impact: ProposalText = Field(
         default="Determine how this result affects the current diagnosis.", max_length=600,
     )
-    evidence_refs: tuple[ProposalText, ...] | None = Field(
-        default=None, max_length=12,
-        description="Current Evidence IDs in scope. A raw-cli Evidence ID selects a capture for Host handoff "
-        "and is not a cognition citation. Receipt, span, topology, Claim and alias IDs are not selectors here.",
+    reference_cues: tuple[ProposalText, ...] = Field(
+        default=(), max_length=12,
+        description="Optional capture_ref values from the Workbench or Evidence Pool inventory. "
+        "An authorized archived capture can be selected before you read it.",
     )
     cli_reads: tuple[VerificationCliRead, ...] = Field(default=(), max_length=4)
     object_refs: tuple[ProposalText, ...] = Field(

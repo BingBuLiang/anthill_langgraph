@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from ipaddress import ip_address
 from json import dumps
@@ -29,12 +29,14 @@ from anthill.case.orchestration.read_coordinator import (
 )
 from anthill.case.orchestration.scoping_runner import ScopingRunner
 from anthill.case.orchestration.session import DiagnosisSession
+from anthill.case.orchestration.verification_admission import observation_grant_target, observation_target
 from anthill.case.orchestration.verification_host import (
     VerificationHost,
 )
 from anthill.case.orchestration.verification_material import capture_is_exact
 from anthill.case.orchestration.cognition import (
-    cognition_view, commit_cognition, evidence_pin, note_claim_delivery, topology_ref, topology_version,
+    cognition_view, commit_cognition, evidence_pin, note_cognition_delivery,
+    topology_ref,
 )
 from anthill.case.orchestration.report_admission import (
     applicable_reports,
@@ -42,7 +44,12 @@ from anthill.case.orchestration.report_admission import (
     report_wire,
 )
 from anthill.contracts.cognition import BoundRef, ClaimEvaluation, Producer, Relation, SubmitClaims
-from anthill.case.references import ReferenceIssue, resolve_evidence
+from anthill.case.references import (
+    topology_version,
+    present_topology_versions,
+    note_topology_delivery,
+    ReferenceIssue, bind_delivered_version, canonical_ref, resolve_evidence,
+)
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.context_pack import (
     ContextEpochs,
@@ -137,8 +144,8 @@ def _goal_reference_issue(
         (
             "evidence_refs",
             goal.evidence_refs,
-            active_evidence.keys(),
-            "current assignment context or applicable Evidence delivered to GDA",
+            delivered_evidence.keys(),
+            "applicable Evidence delivered to GDA",
         ),
         (
             "object_refs",
@@ -176,49 +183,93 @@ class VerificationRunner:
     scoping_runner: ScopingRunner | None = None
     def cli_capture_grants(
         self, call: VerificationGoalProposal,
-    ) -> dict[str, dict[str, CliCaptureAccess]]:
-        """Bind whole captures to exact commands within an explicitly device-wide parent."""
+    ) -> tuple[dict[str, dict[str, CliCaptureAccess]], tuple[str, ...]]:
+        """Check exact CLI reads and resolve capture cues without borrowing GDA delivery."""
         session = self.session
         targets = {target.device.upper() for target in call.targets}
 
-        def authorized(device: str, command: str) -> str:
-            device = device.upper()
-            target = InvestigationTarget(device=device)
-            if device not in targets or not session.scope.admits(target):
+        def authorized(request: ReadRequest) -> str:
+            target = InvestigationTarget(device=request.device)
+            if request.device not in targets or not session.scope.admits(target):
                 raise PermissionDenied("CLI_CAPTURE_OUTSIDE_PARENT_SCOPE")
-            request = ReadRequest(
-                case_id=session.case.case_id, request_id="verification-cli-grant",
-                operation=READ_CLI, device=device, args={"command": command},
-            )
             normalized, _ = self.probe_gw.admit_cli_request(request)
             return normalized.args["command"]
 
         grants: dict[str, dict[str, CliCaptureAccess]] = {}
         for item in call.cli_reads:
-            command = authorized(item.device, item.command)
-            grants.setdefault(item.device.upper(), {})[command] = "ACQUIRE_AND_ARCHIVE"
-        origins = {
-            row.observation_id
-            for ref in set(call.evidence_refs) & session.delivered_material_refs
-            if (row := session.ledger.get(ref)) is not None
-            and not session.ledger.invalidations(ref)
+            request = ReadRequest(
+                case_id=session.case.case_id, request_id="verification-cli-grant",
+                operation=READ_CLI, device=item.device.upper(), args={"command": item.command},
+            )
+            command = authorized(request)
+            grants.setdefault(request.device, {})[command] = "ACQUIRE_AND_ARCHIVE"
+
+        captures = {
+            row.observation_id: row for row in session.committed_observations
+            if row.device in targets
         }
-        for row in session.committed_observations:
-            request = row.request
+        invalid_captures = {
+            item.observation_id for item in session.ledger.all_for_case(session.case.case_id)
+            if item.fact.get("kind") == "raw_cli" and session.ledger.invalidations(item.evidence_id)
+        }
+        selected = []
+        now = datetime.now(UTC)
+        cutoff = now - timedelta(seconds=self.read_coordinator.read_wall_time_seconds)
+        for index, ref in enumerate(call.reference_cues):
+            row = captures.get(ref)
+            request = row.request if row is not None else None
             if (
-                row.observation_id not in origins or row.status is not ObservationStatus.SUCCEEDED
-                or request is None or request.operation != READ_CLI or request.scope != ReadScope()
-                or not row.matches_request(request)
-                or not isinstance(command := request.args.get("command"), str)
+                row is not None and request is not None and row.matches_request(request)
+                and row.status is ObservationStatus.SUCCEEDED
+                and cutoff <= row.collected_at <= now
+                and all(expected is None or row.payload.get(name) == expected
+                        for name, expected in session.epochs.model_dump().items())
+                and session.access is not None
+                and session.permits_general_source(row)
+                and session.access.archived_stdout_hint(ref, include_incomplete=True) is not None
+                and ref not in invalid_captures
             ):
-                continue
-            try:
-                normalized = authorized(row.device, command)
-            except (ContractViolation, PermissionDenied, UnsupportedCapability):
-                continue
-            if normalized == command:
-                grants.setdefault(row.device.upper(), {}).setdefault(command, "ARCHIVE")
-        return grants
+                if request.operation != READ_CLI:
+                    target = observation_target(request)
+                    device_target = InvestigationTarget(device=row.device)
+                    if (
+                        target is not None and request.operation in session.capabilities.operations
+                        and (device_target in call.targets or capture_is_exact(row))
+                        and (
+                            request.operation == "READ_DEVICE_CONFIG"
+                            and request.args == {"section": "bgp"}
+                            and session.scope.admits(device_target)
+                            or any(
+                                observation_grant_target(request.operation, item).matches_exactly(target)
+                                for item in call.targets
+                            ) and (
+                                not session.scope.targets or any(
+                                    observation_grant_target(request.operation, item).matches_exactly(target)
+                                    for item in session.scope.targets
+                                )
+                            )
+                        )
+                    ):
+                        selected.append(ref)
+                        continue
+                elif request.scope == ReadScope() and set(request.args) == {"command"}:
+                    try:
+                        command = authorized(request)
+                        if command == request.args["command"]:
+                            grants.setdefault(row.device, {}).setdefault(command, "ARCHIVE")
+                            selected.append(ref)
+                            continue
+                    except (ContractViolation, PermissionDenied, UnsupportedCapability):
+                        pass
+            self.warn_cue(index)
+        return grants, tuple(dict.fromkeys(selected))
+
+    def warn_cue(self, index: int) -> None:
+        self.session.verification_cue_warnings.append({
+            "code": "REFERENCE_CUE_UNAVAILABLE",
+            "field_path": f"reference_cues[{index}]",
+            "next_step": "Use an available capture_ref from the authorized Evidence Pool inventory.",
+        })
 
     def authorize(
         self, turn: DiagnosisTurn, goal: VerificationGoal, call: VerificationGoalProposal,
@@ -248,6 +299,14 @@ class VerificationRunner:
             self.progress.record_progress(outcome=stop)
             return report
 
+        if tuple(pin.ref for pin in goal.hypothesis_bindings) != goal.hypothesis_refs or any(
+            (row := session.epistemic.hypothesis(pin.ref)) is None or row.snapshot_version != pin.version
+            for pin in goal.hypothesis_bindings
+        ):
+            return blocked(
+                "STALE_VERIFICATION_HYPOTHESIS",
+                "Retrieve the current hypothesis and retry with its version_ref.",
+            )
         if goal.verification_scope == "FULL_MECHANISM":
             subject = next((
                 row for row in context.epistemic_state.hypotheses
@@ -258,22 +317,6 @@ class VerificationRunner:
                     "FULL_MECHANISM_SUBJECT_REQUIRED",
                     "Assign one current hypothesis for full mechanism verification.",
                 )
-            sent = self.projector.model_context
-            original = next((row for row in sent.epistemic_state.hypotheses
-                             if row.ref == subject.ref), None) if sent is not None else None
-            if original and (
-                original.mechanism != subject.mechanism
-                or original.mechanism_version != subject.mechanism_version
-            ):
-                code = "STALE_VERIFICATION_HYPOTHESIS"
-                return blocked(code, "The selected mechanism changed after dispatch.",
-                               VerificationReferenceIssue(
-                                   field="goal.hypothesis", code=code, invalid_refs=(subject.ref,),
-                                   reference_source=(
-                                       "Select the current mechanism in the refreshed hypothesis "
-                                       "list."
-                                   ),
-                               ))
             snapshot = session.epistemic.hypothesis(subject.ref)
             assert snapshot is not None
             goal = goal.model_copy(update={
@@ -317,7 +360,8 @@ class VerificationRunner:
                         raise ContractViolation(
                             "UNKNOWN_PEER_IP: use a concrete peer IP from approved context"
                         ) from exc
-            cli_capture_commands = self.cli_capture_grants(call)
+            cli_capture_commands, cues = self.cli_capture_grants(call)
+            goal = goal.model_copy(update={"reference_cues": cues})
             assembly = self.assemble(
                 session.scope, goal, call.targets, session.budget,
                 cli_capture_commands,
@@ -329,7 +373,7 @@ class VerificationRunner:
         except (ContractViolation, PermissionDenied) as exc:
             return blocked("ASSIGNMENT_REJECTED", str(exc))
         assignment_session = _VerificationAssignmentSession(
-            self, assembly, call, goal, context,
+            self, assembly, goal, context,
         )
         try:
             work = assignment_session.create_work()
@@ -337,6 +381,10 @@ class VerificationRunner:
         except Exception:
             session.budget.release(assembly.assignment.budget.lease_ref)
             raise
+        allowed = set(assignment_session.reference_cues())
+        for index, ref in enumerate(call.reference_cues):
+            if ref in cues and ref not in allowed:
+                self.warn_cue(index)
         if not path:
             session.budget.release(assembly.assignment.budget.lease_ref)
             return blocked(
@@ -365,6 +413,7 @@ class VerificationRunner:
         action: object,
     ) -> VerificationReport:
         session = self.session
+        session.verification_cue_warnings.clear()
         turn = session.approved_turn
         if turn is None or turn.action != action or turn.verification_goal is None:
             raise ContractViolation("VERIFICATION_TURN_NOT_COMMITTED")
@@ -432,7 +481,6 @@ class _VerificationAssignmentSession:
         self,
         runner: VerificationRunner,
         assembly: Assembly[VerificationHost],
-        call: VerificationGoalProposal,
         goal: VerificationGoal,
         context: ContextPack,
     ) -> None:
@@ -440,7 +488,6 @@ class _VerificationAssignmentSession:
         self.assembly = assembly
         self.host = assembly.host
         self.assignment = assembly.assignment
-        self.call = call
         self.goal = goal
         self.context = context
 
@@ -479,10 +526,10 @@ class _VerificationAssignmentSession:
         self.attempted_queries: set[tuple[str, str | None, str | None]] = set()
 
         self.delivered_verifier_evidence: set[str] = set()
-        self.delivered_cognition_claims: dict[str, int] = {}
+        self.delivered_cognition_versions: dict[str, set[int | str]] = {}
+        self.request_cognition_versions: dict[str, set[int | str]] = {}
         self.report_claim_basis: dict[tuple[str, int], list[tuple[BoundRef, ...]]] = {}
         self.delivered_verification_reports: set[str] = set()
-        self.delivered_cognition_structure: dict[str, str] = {}
         self.cognition_hypothesis_versions = {
             ref: row.mechanism_version for ref in self.goal.hypothesis_refs
             if (row := self.runner.session.epistemic.hypothesis(ref)) is not None
@@ -596,14 +643,17 @@ class _VerificationAssignmentSession:
             "goal_id": self.goal.goal_id,
         })
         access = self.verifier_access
-        if access is None or not self.call.evidence_handoff_requested or not access.raw_turn_capacity():
-            return
-        refs = {ref: index for index, ref in enumerate(self.goal.evidence_refs)}
-        self.stage_verifier_handoff([
-            row.observation_id
-            for row in sorted(self.visible_evidence(), key=lambda row: refs.get(row.evidence_id, len(refs)))
-            if row.evidence_id in refs and row.fact.get("kind") == "raw_cli"
-        ])
+        if access is not None and access.raw_turn_capacity():
+            self.stage_verifier_handoff(self.reference_cues())
+
+    def reference_cues(self) -> tuple[str, ...]:
+        access = self.verifier_access
+        if access is None:
+            return ()
+        return tuple(
+            ref for ref in self.goal.reference_cues
+            if access.archived_stdout_hint(ref, include_incomplete=True) is not None
+        )
 
     def clear_verifier_feedback(self) -> None:
         if self.verifier_access:
@@ -617,6 +667,9 @@ class _VerificationAssignmentSession:
     ) -> list[dict]:
         access = self.verifier_access
         assert access is not None
+        present_topology_versions(
+            payload.get("context", {}).get("topology", {}), self.verifier_relations().citation_basis(),
+        )
         feedbacks = []
         if direct := access.take_feedback(consume=False):
             prepared = access.prepare_delivery(direct, invocation)
@@ -791,6 +844,12 @@ class _VerificationAssignmentSession:
             delivered=not delivered or ref in self.delivered_verifier_evidence,
         )[0]
 
+    def bind_cognition_version(self, ref: str, field: str, version: int | str, kind: str) -> str:
+        return bind_delivered_version(
+            ref, field, current=version, delivered=self.delivered_cognition_versions,
+            request=self.request_cognition_versions, kind=kind,
+        )
+
     def prepare_report(self, action: ReportVerification, rounds: int) -> VerificationReport:
         self.check_verifier_context()
         self.host.authorize_turn(self.assignment)
@@ -816,9 +875,10 @@ class _VerificationAssignmentSession:
         while pending:
             ref, version = pending.pop(0)
             field = "basis_refs"
-            if claim := session.epistemic.claims.get(ref):
-                if (claim.version != self.delivered_cognition_claims.get(ref)
-                        or version not in (None, claim.version)):
+            if claim := session.epistemic.claims.get(canonical_ref(ref)):
+                if version is None:
+                    ref = self.bind_cognition_version(ref, field, claim.version, "CLAIM")
+                elif version != claim.version or version not in self.delivered_cognition_versions.get(ref, ()):
                     raise ReferenceIssue("CLAIM", "NOT_DELIVERED", field, ref)
                 if ref in claims:
                     continue
@@ -836,7 +896,8 @@ class _VerificationAssignmentSession:
             current = self.cognition_material(ref, field, delivered=True)
             if version is not None and current != version:
                 raise ReferenceIssue("EVIDENCE", "STALE", field, ref)
-            material[ref] = BoundRef(ref=ref, version=current)
+            canonical = canonical_ref(ref) if topology_ref(ref) else ref
+            material[canonical] = BoundRef(ref=canonical, version=current)
         if action.status in {"SUPPORTED", "REFUTED", "PROVISIONAL"} and not any(
             not topology_ref(ref) for ref in material
         ):
@@ -895,12 +956,12 @@ class _VerificationAssignmentSession:
 
     def cognition_material(self, ref: str, field: str, *, delivered: bool = False) -> str:
         if topology_ref(ref):
-            basis = self.verifier_relations().citation_basis().get(ref)
+            basis = self.verifier_relations().citation_basis().get(canonical_ref(ref))
             if basis is None:
                 raise ReferenceIssue("STRUCTURE", "NOT_CURRENT_OR_DELIVERED", field, ref)
             stamp = topology_version(basis)
-            if delivered and self.delivered_cognition_structure.get(ref) != stamp:
-                raise ReferenceIssue("STRUCTURE", "NOT_CURRENT_OR_DELIVERED", field, ref)
+            if delivered:
+                self.bind_cognition_version(ref, field, stamp, "STRUCTURE")
             return stamp
         if ref.startswith("receipt:"):
             if self.verifier_access is None:
@@ -944,7 +1005,7 @@ class _VerificationAssignmentSession:
                 tool_call=(invocation, call_id), revision=self.goal.diagnosis_revision,
                 resolve_material=lambda ref, field: self.cognition_material(ref, field, delivered=True),
                 current_material=self.cognition_material,
-                delivered_claims=self.delivered_cognition_claims,
+                bind_version=self.bind_cognition_version,
                 assigned_hypotheses=self.cognition_hypothesis_versions,
                 validate_transaction=validate_transaction, evidence_access=self.verifier_access,
             )
@@ -1035,7 +1096,7 @@ class _VerificationAssignmentSession:
 
 
     def note_graph_delivery(self, graph: dict) -> None:
-        note_claim_delivery(self.delivered_cognition_claims, graph)
+        note_cognition_delivery(self.request_cognition_versions, graph)
         for node in graph.get("nodes", ()):
             if node.get("kind") != "claim":
                 continue
@@ -1047,13 +1108,18 @@ class _VerificationAssignmentSession:
         for row in graph.get("relations", ()):
             relation = Relation.model_validate(row)
             key = (relation.target.ref, relation.target.version)
-            if self.delivered_cognition_claims.get(relation.target.ref) == relation.target.version:
+            if relation.target.version in self.request_cognition_versions.get(relation.target.ref, ()):
                 basis = self.report_claim_basis.setdefault(key, [])
                 if (relation.source,) not in basis:
                     basis.append((relation.source,))
 
     def note_verifier_delivery(self, payload: dict, results: tuple[dict, ...], invocation: str) -> None:
         context = payload.get("context", {})
+        self.request_cognition_versions.clear()
+        note_cognition_delivery(
+            self.request_cognition_versions, context.get("cognition_graph"),
+            context.get("epistemic_state", {}).get("hypotheses", ()),
+        )
         self.note_graph_delivery(context.get("cognition_graph") or {})
         for result in (payload, *results):
             if isinstance(feedback := result.get("evidence_access_feedback"), dict):
@@ -1067,16 +1133,10 @@ class _VerificationAssignmentSession:
             if isinstance(feedback := result.get("evidence_access_feedback"), dict)
             and feedback.get("operation") == "query_topology"
         )]
-        if any(projections):
-            current = self.verifier_relations().citation_basis()
-            for projection in projections:
-                for node in (*projection.get("nodes", ()), *projection.get("edges", ()), projection.get("node")):
-                    if isinstance(node, dict) and node.get("id") in current:
-                        self.delivered_cognition_structure[node["id"]] = topology_version(current[node["id"]])
-        self.verifier_material_in_context = {
-            row["evidence_id"] for row in context.get("evidence_summary", [])
-            if row.get("fact") and row.get("active", True) and row.get("epoch_match") != "MISMATCH"
-        }
+        for projection in projections:
+            note_topology_delivery(self.request_cognition_versions, projection)
+        for ref, versions in self.request_cognition_versions.items():
+            self.delivered_cognition_versions.setdefault(ref, set()).update(versions)
         if self.verifier_access is not None:
             windows = payload.get("evidence_working_set", [])
             new_refs = list(self.verifier_access.confirm_working_set(invocation, windows))
@@ -1312,6 +1372,7 @@ class _VerificationAssignmentSession:
                         "available": True,
                         "raw_text_authorized": bool(raw_text_devices),
                         "raw_text_devices": raw_text_devices,
+                        "reference_cues": list(self.reference_cues()),
                         "goal_material_access": goal_material,
                         "omitted_goal_material": omitted_goal_material,
                         "delivered_evidence_refs": sorted(

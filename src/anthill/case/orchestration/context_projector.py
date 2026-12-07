@@ -17,8 +17,10 @@ from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.report_admission import (
     applicable_reports, delivered_report_refs, hypothesis_report_pin, proven_support, report_wire, report_is_current,
 )
-from anthill.case.references import ReferenceIssue
-from anthill.case.orchestration.cognition import cognition_view, evidence_pin, topology_ref, topology_version
+from anthill.case.references import ReferenceIssue, canonical_ref, present_topology_versions, topology_version
+from anthill.case.orchestration.cognition import (
+    cognition_view, evidence_pin, topology_ref,
+)
 from anthill.contracts.context_pack import (
     CapabilitySummary,
     ContextPack,
@@ -164,10 +166,13 @@ class DiagnosisContextProjector:
     def cognition_material(self, ref: str, field: str, *, delivered: bool = False) -> str:
         session = self.session
         if topology_ref(ref):
-            basis = self.structural_projection().citation_basis().get(ref)
-            if basis is None or delivered and session.delivered_structure.get(ref) != basis:
+            basis = self.structural_projection().citation_basis().get(canonical_ref(ref))
+            if basis is None:
                 raise ReferenceIssue("STRUCTURE", "NOT_CURRENT_OR_DELIVERED", field, ref)
-            return topology_version(basis)
+            stamp = topology_version(basis)
+            if delivered:
+                session.bind_cognition_version(ref, field, stamp, "STRUCTURE")
+            return stamp
         if ref.startswith("receipt:"):
             if session.access is None:
                 raise ReferenceIssue("EVIDENCE_RECEIPT", "OUTSIDE_SCOPE", field, ref)
@@ -218,8 +223,41 @@ class DiagnosisContextProjector:
 
     def cognition_query(self, refs: tuple[str, ...]) -> dict:
         """Restore previously delivered report content alongside the requested graph slice."""
-        graph = self.cognition_graph(refs=refs) or {"nodes": [], "relations": []}
         session = self.session
+        plain = tuple(ref for ref in refs if ref == canonical_ref(ref))
+        graph = self.cognition_graph(refs=plain) if plain else None
+        graph = graph or {"nodes": [], "relations": []}
+        for ref in refs:
+            canonical = canonical_ref(ref)
+            if canonical == ref:
+                continue
+            for version in session.delivered_cognition_versions.get(canonical, ()):
+                if not isinstance(version, int) or ref != f"{canonical}@{version}":
+                    continue
+                if row := session.epistemic.hypothesis_at(canonical, version):
+                    if not all(session.case.task.allows_fault_target(device) for device in row.fault_targets):
+                        continue
+                    current = session.epistemic.hypothesis(canonical)
+                    graph["nodes"].append({
+                        "kind": "hypothesis", "ref": canonical, "version_ref": ref,
+                        "snapshot_version": row.snapshot_version, "version": row.mechanism_version,
+                        "mechanism": row.mechanism, "rationale": row.rationale,
+                        "fault_targets": list(row.fault_targets),
+                        "historical": row != current,
+                    })
+                elif canonical in session.epistemic.claims:
+                    # Claim statements are already journaled with their exact revision.
+                    for event in reversed(session.trace.events):
+                        if event["kind"] != "cognition_committed":
+                            continue
+                        row = next((item for item in event["payload"]["claims"]
+                                    if item["ref"] == canonical and item["version"] == version), None)
+                        if row is not None:
+                            graph["nodes"].append({
+                                "kind": "claim", **row, "version_ref": ref,
+                                "historical": version != session.epistemic.claims[canonical].version,
+                            })
+                            break
         delivered = delivered_report_refs(session.trace.events)
         reports = [
             {**report_wire(report), "applicable": report_is_current(
@@ -633,7 +671,8 @@ class DiagnosisContextProjector:
             "evidence_summary": True, "omitted_evidence": True, "retained_spans": True,
             "omitted_retained_spans": True, "cognition_graph": True,
             "epistemic_state": {"hypotheses": {"__all__": {
-                "ref", "mechanism", "rationale", "fault_targets", "evidence_assessment", "mechanism_version",
+                "ref", "mechanism", "rationale", "fault_targets", "evidence_assessment",
+                "mechanism_version", "snapshot_version",
             }}},
             "available_capabilities": True, "evidence_access_options": True,
             "read_feedback": True, "evidence_access_feedback": True,
@@ -650,6 +689,7 @@ class DiagnosisContextProjector:
             row for row in view.get("evidence_summary", ())
             if row["fact"].get("kind") not in ROUTE_PROJECTION_KINDS
         ]
+        present_topology_versions(view.get("topology", {}), self.structural_projection().citation_basis())
         view["conclusion_readiness"] = {}
         delivered = delivered_report_refs(session.trace.events)
         explicit_reports = set()

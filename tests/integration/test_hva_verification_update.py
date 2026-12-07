@@ -23,7 +23,7 @@ def prepare_independent_hva(monkeypatch, reasoning, verification, *, cli_reads=(
 
     async def submit_fixed_goal(
         self, *, context_pack, model_input, review_reasoning, review_native_action,
-        read_cli, verify_hypothesis, required_stop, **kwargs,
+        evidence_delivered, read_cli, verify_hypothesis, required_stop, **kwargs,
     ):
         for revision, request in enumerate(cli_reads):
             model_input(context_pack())
@@ -36,7 +36,8 @@ def prepare_independent_hva(monkeypatch, reasoning, verification, *, cli_reads=(
         delta = bind_diagnosis_action("propose_hypotheses", reasoning)
         refs, issue = review_reasoning(delta, revision, required_stop(), ("seed", "reasoning"), False)
         assert issue is None, issue
-        model_input(context_pack())
+        wire = model_input(context_pack())
+        evidence_delivered({"context_pack": wire}, f"diagnosis:{revision + 1}")
         action = bind_diagnosis_action("verify_open", verification(refs))
         issue = review_native_action(action, revision + 1, required_stop(), ("seed", "goal"))
         assert issue is None, issue
@@ -332,7 +333,7 @@ async def test_report_and_incremental_claims_use_authoritative_material(tmp_path
                 "args": {"section": "bgp"}, "purpose": "Obtain the configured import rule.",
             })
         if general == 2:
-            raw_ref = next(row["evidence_id"] for row in payload["context_pack"]["evidence_catalog"]
+            raw_ref = next(row["capture_ref"] for row in payload["context_pack"]["evidence_catalog"]
                            if row["content_kind"] == "RAW_CAPTURE")
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:H", "mechanism": mechanism, "fault_targets": ["CE"],
@@ -344,7 +345,7 @@ async def test_report_and_incremental_claims_use_authoritative_material(tmp_path
                     "mode": "premise", "question": "Check the configured import rule.",
                     "related_hypotheses": ["H"],
                 },
-                "targets": [{"device": "CE"}], "evidence_refs": [raw_ref],
+                "targets": [{"device": "CE"}], "reference_cues": [raw_ref],
                 "cli_reads": [{"device": "CE", "command": "show interface brief"}] if mode == "batch_read" else [],
             })
         report = payload["feedback"]
@@ -508,7 +509,7 @@ async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, s
                         "question": "Do both device captures contain interface output?",
                     },
                     "targets": [{"device": "CE"}, {"device": "ISP"}],
-                    "evidence_refs": [row["evidence_id"] for row in by_device.values()],
+                    "reference_cues": [row["capture_ref"] for row in by_device.values()],
                     "object_refs": [row["subject_key"] for row in by_device.values()],
                 },
             )
@@ -575,7 +576,7 @@ async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monk
                 "args": {"section": "bgp"}, "purpose": "Obtain the configured import policy.",
             })
         if general == 2:
-            evidence = next(row["evidence_id"] for row in payload["context_pack"]["evidence_catalog"]
+            evidence = next(row["capture_ref"] for row in payload["context_pack"]["evidence_catalog"]
                             if row["content_kind"] == "RAW_CAPTURE")
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:H", "mechanism": "Sequence five applies a deny action.",
@@ -599,7 +600,7 @@ async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monk
                         "investigation_focus": "Check the import policy on CE.",
                     },
                     "targets": [{"device": "CE"}],
-                    "evidence_refs": [evidence],
+                    "reference_cues": [evidence],
                 },
             )
         return tools_reply("abstain", {"reason": "The fixture ends after two separate updates."})
@@ -705,7 +706,11 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
             return tools_reply("verify_open", {
                 "goal": {"mode": "premise", "question": statement,
                          "related_hypotheses": [refs["hypothesis"]]},
-                "targets": [{"device": "CE"}], "evidence_refs": [target_evidence],
+                "targets": [{"device": "CE"}],
+                "reference_cues": [
+                    row["capture_ref"] for row in pack["evidence_catalog"]
+                    if row["evidence_id"] == target_evidence
+                ],
             })
         if general == 6:
             assert payload["feedback"]["status"] == "REFUTED"
@@ -795,14 +800,14 @@ async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_pat
                 "args": {"section": "bgp"}, "purpose": "Collect the configured policy.",
             })
         if general == 2:
-            evidence = next(row["evidence_id"] for row in payload["context_pack"]["evidence_catalog"]
+            evidence = next(row["capture_ref"] for row in payload["context_pack"]["evidence_catalog"]
                             if row["content_kind"] == "RAW_CAPTURE")
             return tools_reply(
                 "verify_open",
                 {
                     "goal": {"mode": "premise", "question": "Does sequence five have deny action?"},
                     "targets": [{"device": "CE"}],
-                    "evidence_refs": [evidence],
+                    "reference_cues": [evidence],
                 },
             )
         return tools_reply("abstain", {"reason": "End at the independently checked condition."})
@@ -871,7 +876,7 @@ async def test_two_normalized_facts_need_no_duplicate_claims(tmp_path, monkeypat
                         {"device": name, "vrf": "default", "afi_safi": "ipv4"}
                         for name in ("CE", "ISP")
                     ],
-                    "evidence_refs": evidence_refs,
+                    "reference_cues": [row["observation_id"] for row in rows],
                     "object_refs": [row["subject_key"] for row in rows],
                 },
             )

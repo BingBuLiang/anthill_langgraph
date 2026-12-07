@@ -73,7 +73,9 @@ def test_scoping_view_retains_evidence_and_authorization_without_mutating_host_c
         if key not in {"revision", "readable_devices", "allowed_operations"}
     }
     assert view["authorized_investigation"] == original["authorized_investigation"]
-    assert view["evidence_summary"] == original["evidence_summary"]
+    assert view["evidence_summary"] == [
+        row | {"evidence_ref": row["evidence_id"]} for row in original["evidence_summary"]
+    ]
     assert "budget_stage" not in view
     assert pack.model_dump(mode="json", exclude_defaults=True) == original
 

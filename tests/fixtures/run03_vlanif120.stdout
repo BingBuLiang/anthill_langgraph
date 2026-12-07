@@ -1,0 +1,7 @@
+interface Vlanif120
+ ip address 10.1.120.253 255.255.255.0
+ vrrp vrid 6 virtual-ip 10.1.120.254
+ vrrp vrid 6 priority 120
+ vrrp vrid 6 preempt timer delay 20
+ dhcp select relay
+ dhcp relay binding server ip 10.1.50.1
