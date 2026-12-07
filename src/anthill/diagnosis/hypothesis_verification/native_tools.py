@@ -4,6 +4,7 @@ from collections.abc import Collection
 
 
 from anthill.contracts.cognition import SubmitClaims
+from anthill.contracts.diagnosis import CliReadProposal
 from anthill.contracts.goals import (
     InspectEvidenceAction,
     LoadSkillAction,
@@ -16,25 +17,28 @@ from anthill.contracts.goals import (
     VerificationAssignment,
 )
 from anthill.diagnosis.agents.native_tools import (
+    ClaimAction,
+    RelateAction,
     base_native_request,
     base_native_tool,
+    cognition_action,
     compact_schema,
     function_tool,
+    observe_request,
+    observe_tool,
     tool_failure,
     validate_arguments,
 )
 
 
 _ACTIONS = {
-    "submit_claims": (SubmitClaims, "Save shared local claims and evidence relations in one update."),
-    "read_network": (ReadNetworkAction, "Batch up to four independent reads."),
-    "read_cli": (ReadCliAction, "Read an authorized command from executable_read_targets. "
-                               "Batch up to four independent reads."),
-    "inspect_evidence": (InspectEvidenceAction, "See results for locators and evidence_working_set "
+    "claim": (ClaimAction, ClaimAction.__doc__),
+    "relate": (RelateAction, RelateAction.__doc__),
+    "look": (InspectEvidenceAction, "See results for locators and evidence_working_set "
                          "for excerpts. Batch two to four independent archive queries by themselves."),
-    "load_skill": (LoadSkillAction, "Call this tool alone."),
+    "learn": (LoadSkillAction, "Call this tool alone."),
     "request_discovery": (RequestDiscoveryAction, "Request scoped discovery of missing structure."),
-    "request_verification_read": (RequestVerificationRead, "Request one read-only CLI command. "
+    "request_scope": (RequestVerificationRead, "Request one read-only CLI command. "
                                   "Wait for a grant before reading."),
     "report": (
         ReportVerification,
@@ -42,11 +46,12 @@ _ACTIONS = {
         "judgment, and include material gaps. Use null when you have no evaluation.",
     ),
 }
-_KINDS = {"report": "REPORT_VERIFICATION"}
+_KINDS = {"report": "REPORT_VERIFICATION", "request_scope": "REQUEST_VERIFICATION_READ",
+          "look": "INSPECT_EVIDENCE", "learn": "LOAD_SKILL"}
 
 
 def _action_tool(name: str, model: type, description: str) -> dict:
-    if name in {"read_network", "load_skill", "inspect_evidence"}:
+    if name in {"learn", "look"}:
         tool = base_native_tool(name, diagnosis=True)
         tool["function"]["description"] += " " + description
         return tool
@@ -69,36 +74,42 @@ def verification_native_tools(
     request_read: bool = False,
 ) -> list[dict]:
     names = set(_ACTIONS)
+    tools = []
     if closing:
         names = {"report"}
     else:
         operations = assignment.observation_operations if read_operations is None else read_operations
-        if not network_reads or not set(operations) - {"READ_CLI"}:
-            names.discard("read_network")
-        if not network_reads or "READ_CLI" not in operations:
-            names.discard("read_cli")
+        if network_reads and operations:
+            tools.append(observe_tool(cli="READ_CLI" in operations, structured=bool(set(operations) - {"READ_CLI"})))
         if not discovery:
             names.discard("request_discovery")
         if not network_reads or not request_read:
-            names.discard("request_verification_read")
+            names.discard("request_scope")
         if not evidence:
-            names.discard("inspect_evidence")
-    tools = [
+            names.discard("look")
+    tools.extend(
         _action_tool(name, model, description)
         for name, (model, description) in _ACTIONS.items() if name in names
-    ]
+    )
     if evidence and not closing:
-        tools.append(base_native_tool("query_topology", diagnosis=True))
+        tools.append(base_native_tool("explore", diagnosis=True))
     return tools
 
 
 def verification_native_action(
     name: str, arguments: dict,
 ) -> VerificationAction:
-    if name == "query_topology":
+    if name == "observe":
+        request = observe_request(arguments)
+        if isinstance(request, CliReadProposal):
+            return ReadCliAction(kind="READ_CLI", request=request)
+        return ReadNetworkAction(kind="READ_NETWORK", request=request)
+    if name == "explore":
         return InspectEvidenceAction(kind="INSPECT_EVIDENCE", request=base_native_request(name, arguments))
-    if name in {"read_network", "load_skill", "inspect_evidence"}:
-        return _ACTIONS[name][0](kind=name.upper(), request=base_native_request(name, arguments))
+    if name in {"learn", "look"}:
+        return _ACTIONS[name][0](kind=_KINDS[name], request=base_native_request(name, arguments))
+    if name in {"claim", "relate"}:
+        return cognition_action(name, arguments)
     model, _ = _ACTIONS[name]
     return validate_arguments(model, arguments, kind=_KINDS.get(name, name.upper()))
 
@@ -119,6 +130,6 @@ def check_verification_batch(actions: tuple[VerificationAction, ...]) -> None:
     )):
         raise tool_failure(
             "INVALID_VERIFICATION_BATCH", "tool_calls",
-            "Use load_skill alone. Use up to four independent reads. Multiple archive queries "
+            "Use learn alone. Use up to four independent reads. Multiple archive queries "
             "form an archive-only batch. Submit REPORT on its own after saving any Claim changes.",
         )

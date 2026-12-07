@@ -339,7 +339,7 @@ class TurnAdmissionService:
                     focus = spec.question
                 request = VerificationGoalProposal(
                     question=focus,
-                    purpose="CONFIRM_MECHANISM" if full else spec.purpose,
+                    purpose=spec.purpose,
                     **(
                         {"expected_decision_impact": action.expected_decision_impact,
                          "cli_reads": action.cli_reads, "object_refs": action.object_refs}

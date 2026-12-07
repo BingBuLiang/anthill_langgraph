@@ -64,10 +64,10 @@ def _expose_native_actions(
 
     tools[:] = diagnosis_native_tools(current)
     if current.get("replanning_correction") and not current["final_turn"]:
-        tools[:] = [tool for tool in tools if tool["function"]["name"] in {"propose_hypotheses", "abstain"}]
+        tools[:] = [tool for tool in tools if tool["function"]["name"] in {"hypothesize", "respond"}]
         delivery.allow_pool_batch = False
     current["available_tools"] = [tool["function"]["name"] for tool in tools]
-    if "read_network" not in current["available_tools"]:
+    if "observe" not in current["available_tools"]:
         for capability in current["context_pack"].get("available_capabilities", ()):
             capability.pop("parameters", None)
     terminal = current["final_turn"]
@@ -99,11 +99,11 @@ def _expose_native_actions(
     if replanning:
         current["required_next_action"] = (
             "The previous rounds made no observable progress. Choose another "
-            "available action or finish with abstain."
+            "available action or finish with respond and choose abstain."
         )
     if current.get("replanning_correction"):
         current["required_next_action"] = (
-            "Correct the rejected propose_hypotheses call once. Omit ref so the Host generates the "
+            "Correct the rejected candidate once. The Host generates the "
             "formal ID. You can also abstain if you have no candidate to propose."
         )
     if settle_delivery:
@@ -202,6 +202,7 @@ class FullMechanism(StrictModel):
     mode: Literal["full_mechanism"]
     hypothesis: ProposalText = Field(description="One committed hyp: ID returned by the Host.")
     investigation_focus: ProposalText | None = Field(default=None, max_length=600)
+    purpose: VerificationPurpose = VerificationPurpose.CONFIRM_MECHANISM
 
 
 class _VerificationRequest(StrictModel):
@@ -516,7 +517,7 @@ class GeneralDiagnosisAgent:
                 and len(details) == 1 and prior_repeats == 0
                 and details[0].get("stage") == "HOST_ADMISSION"
                 and details[0].get("retryable") is not False
-                and details[0].get("tool") == "propose_hypotheses"
+                and details[0].get("tool") == "hypothesize"
                 and details[0].get("code") == "COGNITION_REF_WRONG_TYPE"
                 and str(details[0].get("field_path")).startswith("hypotheses[")
                 and str(details[0].get("field_path")).endswith("].ref")
@@ -806,7 +807,7 @@ class GeneralDiagnosisAgent:
                             delivery_stop := required_stop()
                         ) is not None:
                             if any(
-                                call["function"]["name"] not in {"conclude", "abstain"}
+                                call["function"]["name"] != "respond"
                                 for call in calls
                             ):
                                 raise tool_failure(
@@ -912,7 +913,7 @@ class GeneralDiagnosisAgent:
                     "call_id": call_id, "tool": calls[index]["function"]["name"],
                     "status": "ADMITTED" if reasoning_issue is None else "REJECTED",
                     "executed": False, "committed": reasoning_issue is None,
-                    **({"local_refs": local_refs, **reasoning_receipt()}
+                    **({"created_refs": list(local_refs.values()), **reasoning_receipt()}
                        if reasoning_issue is None else {
                         "issue": reasoning_issue, "code": reasoning_issue.get("code"),
                     }),

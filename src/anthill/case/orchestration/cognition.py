@@ -316,7 +316,7 @@ def stage_cognition(
     def allocate(alias: str, kind: str, field: str) -> str:
         if not fullmatch(r"local:[A-Za-z0-9_][A-Za-z0-9_.-]{0,57}", alias) or alias in aliases:
             guidance = (
-                "Omit ref and resubmit propose_hypotheses. The Host generates the formal hyp: ID. "
+                "Use the formal hyp: ID issued by the Host. "
                 "If you supply an alias, make it unique in this response and use local:<name>."
                 if kind == "hyp" else
                 "Use a unique local:<name> alias for each new Claim in this submission."
@@ -376,7 +376,7 @@ def stage_cognition(
     def add_hypothesis(ref: str, payload: dict, field: str, *, creating: bool = False) -> None:
         for index, device in enumerate(payload["fault_targets"]):
             if device not in devices:
-                omit = ("Omit fault_targets if attribution is uncertain."
+                omit = ("Select a permitted candidate attribution target."
                         if creating else "Omit fault_targets to keep the current targets.")
                 raise ReferenceIssue(
                     "UNKNOWN_FAULT", "TARGET", f"{field}[{index}]", device,

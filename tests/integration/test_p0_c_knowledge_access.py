@@ -47,13 +47,13 @@ async def test_run03_capture_cue_dispatches_independent_hva(tmp_path, monkeypatc
     ))
 
     def inspect(ref):
-        return runtime.tools_reply("inspect_evidence", {
+        return runtime.tools_reply("look", {
             "request": {"operation": "inspect", "ref": ref},
         })
 
     def claim(ref, statement):
-        return runtime.tools_reply("submit_claims", {"claims": [{
-            "ref": "local:observation", "statement": statement, "basis_refs": [ref],
+        return runtime.tools_reply("claim", {"claims": [{
+            "statement": statement, "basis_refs": [ref],
         }]})
 
     def handle(request):
@@ -87,9 +87,9 @@ async def test_run03_capture_cue_dispatches_independent_hva(tmp_path, monkeypatc
         (tmp_path / f"gda-{step}.json").write_bytes(request.content)
         pack = payload["context_pack"]
         if step == 1:
-            return runtime.tools_reply("read_cli", {"request": {
+            return runtime.tools_reply("observe", {
                 "device": DEVICE, "command": COMMAND, "purpose": "Capture local interface settings.",
-            }})
+            })
         if step == 2:
             raw_row = next(row for row in pack["evidence_catalog"] if row["content_kind"] == "RAW_CAPTURE")
             refs["capture"] = raw_row["capture_ref"]
@@ -99,7 +99,7 @@ async def test_run03_capture_cue_dispatches_independent_hva(tmp_path, monkeypatc
             ]
             assert normalized
             refs["normalized"] = normalized[0]["evidence_id"]
-            return runtime.tools_reply("inspect_evidence", {
+            return runtime.tools_reply("look", {
                 "request": {"operation": "list_observations"},
             })
         if step == 3:
@@ -117,7 +117,7 @@ async def test_run03_capture_cue_dispatches_independent_hva(tmp_path, monkeypatc
             [window] = payload["evidence_working_set"]
             assert window["evidence_ref"] == refs["gda_window"]["evidence_ref"]
         if step == (5 if read_by_gda else 3):
-            return runtime.tools_reply("propose_hypotheses", {"hypotheses": [{
+            return runtime.tools_reply("hypothesize", {"hypotheses": [{
                 "mechanism": "The local interface configuration may account for the reported behavior.",
                 "rationale": "Check the archived settings independently.", "fault_targets": [DEVICE],
             }]})
@@ -131,19 +131,20 @@ async def test_run03_capture_cue_dispatches_independent_hva(tmp_path, monkeypatc
         if step == (8 if read_by_gda else 5):
             [hypothesis] = pack["epistemic_state"]["hypotheses"]
             refs["hypothesis"] = hypothesis["ref"]
-            verify = next(row["function"] for row in wire["tools"] if row["function"]["name"] == "verify_open")
+            verify = next(row["function"] for row in wire["tools"] if row["function"]["name"] == "verify")
             assert "evidence_refs" not in verify["parameters"]["properties"]
             assert "reference_cues" in verify["parameters"]["properties"]
-            return runtime.tools_reply("verify_open", {
-                "goal": {"mode": "full_mechanism", "hypothesis": hypothesis["version_ref"]},
-                "targets": [{"device": DEVICE}],
+            return runtime.tools_reply("verify", {
+                "coverage": "full_mechanism", "target_hypotheses": [hypothesis["version_ref"]],
+                "question": "Does the local configuration explain the appearance?",
+                "rationale": "Compare the candidate with independent material.", "focus": [DEVICE],
                 "reference_cues": ["obs:unavailable", refs["capture"]],
             })
         assert payload["feedback"]["status"] == "UNDETERMINED"
         receipt = next(iter(sdk_feedback(messages).values()))
         assert [warning["field_path"] for warning in receipt["warnings"]] == ["reference_cues[0]"]
         assert "obs:unavailable" not in json.dumps(receipt)
-        return runtime.tools_reply("abstain", {"reason": "The archived capture leaves the mechanism unresolved."})
+        return runtime.tools_reply("respond", {"decision": "abstain", "reason": "The archived capture leaves the mechanism unresolved."})
 
     def provider(request):
         try:
@@ -202,23 +203,25 @@ async def test_sdk_binds_only_delivered_hypothesis_versions(tmp_path, monkeypatc
 
     def fold(instance, context):
         view = model_input(instance, context)
-        if len(gda) in ({3, 4} if folded_only else {3, 5}):
+        if len(gda) in ({3, 4, 5} if folded_only else {3, 5}):
             view.pop("epistemic_state", None)
-            view.pop("cognition_graph", None)
+            if not (folded_only and len(gda) == 4):
+                view.pop("cognition_graph", None)
         return view
 
     monkeypatch.setattr(runtime.DiagnosisContextProjector, "model_input", fold)
 
     def locate(*refs):
-        return runtime.tools_reply("inspect_evidence", {"request": (
+        return runtime.tools_reply("look", {"request": (
             {"operation": "get_cognition_graph", "refs": list(refs)}
             if refs else {"operation": "list_observations"}
         )})
 
     def verify(ref):
-        return runtime.tools_reply("verify_open", {
-            "goal": {"mode": "full_mechanism", "hypothesis": ref},
-            "targets": [{"device": "CE"}, {"device": "CE", **runtime.ROUTE_SCOPE, "prefix": runtime.PREFIX}],
+        return runtime.tools_reply("verify", {
+            "coverage": "full_mechanism", "target_hypotheses": [ref],
+            "question": "Does this route mechanism explain the symptom?",
+            "rationale": "Check independently.", "focus": ["CE", {"device": "CE", **runtime.ROUTE_SCOPE, "prefix": runtime.PREFIX}],
         })
 
     def handle(request):
@@ -237,9 +240,9 @@ async def test_sdk_binds_only_delivered_hypothesis_versions(tmp_path, monkeypatc
         (tmp_path / f"gda-{step}.json").write_bytes(request.content)
         pack = payload["context_pack"]
         if step == 1:
-            return runtime.tools_reply("read_network", runtime.READ_ROUTE)
+            return runtime.tools_reply("observe", runtime.READ_ROUTE)
         if step == 2:
-            return runtime.tools_reply("propose_hypotheses", {"hypotheses": [{
+            return runtime.tools_reply("hypothesize", {"hypotheses": [{
                 "mechanism": "The original mechanism involves an absent route.",
                 "rationale": "Evaluate route presence.", "fault_targets": ["CE"],
             }]})
@@ -248,25 +251,27 @@ async def test_sdk_binds_only_delivered_hypothesis_versions(tmp_path, monkeypatc
             refs.update(h=row["ref"], v1=row["version_ref"])
             if folded_only:
                 return locate()
-            return runtime.tools_reply("revise_hypothesis", {
+            return runtime.tools_reply("revise", {
                 "ref": row["version_ref"], "mechanism": "The revised mechanism involves route preference.",
             })
         if step == 4:
             assert "route preference" not in json.dumps(pack)
             assert "epistemic_state" not in pack
             if folded_only:
-                return runtime.tools_reply("submit_claims", {
-                    "claims": [{"ref": "local:route", "statement": "Route presence is relevant."}],
-                    "relations": [{
-                        "source_ref": "local:route", "target_ref": refs["h"], "relation": "GROUNDS",
-                    }],
+                return runtime.tools_reply("claim", {
+                    "claims": [{"statement": "Route presence is relevant."}],
                 })
             return verify(refs["h"])
         if folded_only:
             if step == 5:
                 assert "epistemic_state" not in pack
+                [claim_ref] = next(iter(sdk_feedback(messages).values()))["created_refs"]
+                return runtime.tools_reply("relate", {"relations": [{
+                    "source_ref": claim_ref, "target_ref": refs["h"], "relation": "GROUNDS",
+                }]})
+            if step == 6:
                 return verify(refs["h"])
-            assert step == 6 and payload["feedback"]["status"] == "UNDETERMINED"
+            assert step == 7 and payload["feedback"]["status"] == "UNDETERMINED"
         elif step == 5:
             assert payload["admission_feedback"]["code"] == "HYPOTHESIS_STALE"
             assert not hva
@@ -290,7 +295,7 @@ async def test_sdk_binds_only_delivered_hypothesis_versions(tmp_path, monkeypatc
             [historical] = feedback["cognition_graph"]["nodes"]
             assert historical["historical"] and historical["version_ref"] == refs["v1"]
             assert historical["mechanism"] == "The original mechanism involves an absent route."
-            return runtime.tools_reply("revise_hypothesis", {
+            return runtime.tools_reply("revise", {
                 "ref": refs["v1"], "rationale": "This update must not bind to the new mechanism.",
             })
         elif step == 9:
@@ -300,7 +305,7 @@ async def test_sdk_binds_only_delivered_hypothesis_versions(tmp_path, monkeypatc
             return verify(current["version_ref"])
         else:
             assert step == 10 and payload["feedback"]["status"] == "UNDETERMINED"
-        return runtime.tools_reply("abstain", {"reason": "The fixture has no conclusive mechanism."})
+        return runtime.tools_reply("respond", {"decision": "abstain", "reason": "The fixture has no conclusive mechanism."})
 
     def provider(request):
         try:

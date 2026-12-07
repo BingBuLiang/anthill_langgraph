@@ -164,19 +164,19 @@ def validate_scoping_goal(
 
 
 _FINAL_INTERACTION = (
-    "Investigation has ended. Call return_result once using committed, currently visible knowledge. "
+    "Investigation has ended. Call handoff once using committed, currently visible knowledge. "
     "Report gaps and limitations. No changes can be saved on this interaction."
 )
 def _write_rejected(feedback: dict, tool: str) -> None:
     next_actions = "Correct this item if useful, or continue with committed knowledge."
-    if tool == "submit_topology_update":
+    if tool == "structure_update":
         if feedback.get("code") in {"TOPOLOGY_ENDPOINT_INVALID", "TOPOLOGY_NODE_REQUIRED", "TOPOLOGY_REF_UNAVAILABLE"}:
             next_actions = ("Use topology node IDs or same-update object aliases. Match the source and "
                             "target types in the selected relation's signature. ")
         else:
             next_actions = ("For a needed graph change, cite a delivered fact ID, stdout source_ref "
                             "or retained span for the relevant device and assertion. ")
-        next_actions += ("Use return_result to hand off comparisons in summary, open questions "
+        next_actions += ("Use handoff to hand off comparisons in summary, open questions "
                          "in unresolved, and coverage limits in limitations.")
     feedback.update(status="REJECTED", knowledge_committed=False, next_actions=next_actions)
 
@@ -532,13 +532,13 @@ async def investigate_structure(
                 exposed = exposed_tools(tools)
                 try:
                     names = tuple(call["function"]["name"] for call in calls_in_response)
-                    endings = names.count("return_result")
-                    updates = sum(name == "submit_topology_update" for name in names)
+                    endings = names.count("handoff")
+                    updates = sum(name == "structure_update" for name in names)
                     actions = len(names) - updates - endings
-                    if terminal and names != ("return_result",):
+                    if terminal and names != ("handoff",):
                         raise tool_failure(
                             "SCOPING_RETURN_ONLY", "tool_calls",
-                            "Call return_result once with committed knowledge and remaining gaps.",
+                            "Call handoff once with committed knowledge and remaining gaps.",
                         )
                     if updates > 1 or endings > 1 or actions > 4:
                         raise tool_failure(
@@ -551,7 +551,7 @@ async def investigate_structure(
                         "Previous Scoping actions.", assistant, calls_in_response, exc,
                     )[1:]
                     batch_issue = error_result(exc)
-                    if any(name == "submit_topology_update" for name in names):
+                    if any(name == "structure_update" for name in names):
                         batch_issue["knowledge_committed"] = False
                     audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": batch_issue})
                     for call in calls_in_response:
@@ -591,13 +591,13 @@ async def investigate_structure(
         hard_stop = None
         update_issue = None
         correction = batch_issue
-        ending = any(call['function']['name'] == 'return_result' for call in calls_in_response)
+        ending = any(call['function']['name'] == 'handoff' for call in calls_in_response)
         # Validate each action once against current authority. Updates precede the
         # end decision, while evidence reads are bound to the pre-response snapshot.
         for tool_call in sorted(
             calls_in_response, key=lambda call: (
-                0 if call["function"]["name"] == "submit_topology_update"
-                else 2 if call["function"]["name"] == "return_result" else 1
+                0 if call["function"]["name"] == "structure_update"
+                else 2 if call["function"]["name"] == "handoff" else 1
             ),
         ):
             name = tool_call["function"]["name"]
@@ -610,7 +610,7 @@ async def investigate_structure(
                 except (ContractViolation, PermissionDenied, BudgetExceeded) as exc:
                     hard_stop = str(exc)
             if hard_stop or (
-                ending and name not in {"submit_topology_update", "return_result"}
+                ending and name not in {"structure_update", "handoff"}
             ):
                 code = hard_stop or "SCOPING_RETURN_BATCH_ACTION_REJECTED"
                 messages.append(tool_result(tool_id, {"status": "REJECTED", "code": code}))
@@ -655,7 +655,7 @@ async def investigate_structure(
                         refs += (request.ref,)
                     raw_only = request.operation in {"search", "read", "select_structure"}
                     if (
-                        name == "inspect_evidence" and reference_snapshot is not None and access is not None
+                        name == "look" and reference_snapshot is not None and access is not None
                         and (access.allow_text or not raw_only)
                         and any(ref not in reference_snapshot for ref in refs)
                     ):
@@ -678,7 +678,7 @@ async def investigate_structure(
                                       stage="HOST_ADMISSION")
                 )
                 feedback = error_result(failure, tool=name)
-                if name == "submit_topology_update":
+                if name == "structure_update":
                     _write_rejected(feedback, name)
                     update_issue = feedback
                 if failure.code == "TOOL_ARGUMENTS_TOO_LARGE":
@@ -852,7 +852,7 @@ async def investigate_structure(
                 "role": "tool", "tool_call_id": tool_id,
                 "content": dumps(agent.project_payload({"status": "rejected" if feedback else "executed",
                                   "feedback": feedback,
-                                  **({"knowledge_committed": False} if name == "submit_topology_update" and feedback else {}),
+                                  **({"knowledge_committed": False} if name == "structure_update" and feedback else {}),
                                   **({"observation_id": observation_id} if observation_id else {}),
                                   **({"committed_parser_updates": parser_updates} if parser_updates else {}),
                                   **({"evidence_access_feedback": evidence_feedback}

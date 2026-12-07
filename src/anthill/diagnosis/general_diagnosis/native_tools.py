@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
+from pydantic import Field, model_validator
+
+from anthill.contracts.base import StrictModel
 from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
+from anthill.contracts.diagnosis import CliReadProposal
 from anthill.contracts.evidence_access import QueryTopologyAction
+from anthill.contracts.goals import ProposalText, VerificationCliRead, VerificationPurpose
 from anthill.contracts.network import READ_CLI
+from anthill.contracts.scopes import InvestigationTarget
 from anthill.diagnosis.agents.native_tools import (
+    ClaimAction,
+    Hypothesize,
+    RelateAction,
     base_native_request,
     base_native_tool,
+    cognition_action,
     compact_schema,
     exposed_tools,
     function_tool,
+    observe_request,
+    observe_tool,
     referenced_definitions,
     tool_calls,
     tool_failure,
@@ -25,11 +37,13 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     ConcludeAction,
     DelegateScopingAction,
     DiagnosisAction,
+    FullMechanism,
     InspectEvidenceDiagnosisAction,
     LoadSkillDiagnosisAction,
     ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
     ReviseScopeAction,
+    VerificationPremise,
     VerifyOpenAction,
 )
 
@@ -37,10 +51,7 @@ if TYPE_CHECKING:
     from anthill.network.capabilities import CapabilityRegistry
 
 POOL_BATCH_LIMIT = 4
-PROPOSAL_CALL_ORDER = (
-    "Call propose_hypotheses first and wait for the Host-issued hyp: IDs. "
-    "Then submit_claims or verify_open in a later response."
-)
+PROPOSAL_CALL_ORDER = "Use returned hypothesis references in a later call to verify, revise or relate."
 _POOL_EVIDENCE_OPERATIONS = {"inspect", "list_observations", "search", "read", "get_cognition_graph"}
 _POOL_TOPOLOGY_MODES = {
     "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES", "GET_RELATION_DETAIL",
@@ -56,21 +67,65 @@ def independent_pool_query(action: DiagnosisAction) -> bool:
     return request.operation in _POOL_EVIDENCE_OPERATIONS
 
 
+class Verify(StrictModel):
+    """Ask an independent verifier a decision-relevant question. Archive cues can be used before reading them."""
+
+    question: ProposalText = Field(max_length=600)
+    rationale: ProposalText = Field(max_length=600)
+    coverage: Literal["premise", "full_mechanism"] = "premise"
+    purpose: Literal["confirm", "challenge", "distinguish"] = "confirm"
+    target_hypotheses: tuple[ProposalText, ...] = Field(default=(), max_length=4)
+    focus: tuple[ProposalText | InvestigationTarget, ...] = Field(
+        min_length=1, max_length=4,
+        description="Device IDs or exact structured selectors when the investigation requires them.",
+    )
+    reference_cues: tuple[ProposalText, ...] = Field(default=(), max_length=12)
+    cli_reads: tuple[VerificationCliRead, ...] = Field(default=(), max_length=4)
+
+    @model_validator(mode="after")
+    def check_coverage(self):
+        count = len(set(self.target_hypotheses))
+        if count != len(self.target_hypotheses):
+            raise ValueError("Use distinct hypothesis references.")
+        if self.coverage == "full_mechanism" and count != 1:
+            raise ValueError("Full mechanism coverage requires exactly one hypothesis reference.")
+        if self.purpose == "distinguish" and count < 2:
+            raise ValueError("Distinguishing requires at least two hypothesis references.")
+        return self
+
+    def action(self) -> VerifyOpenAction:
+        purpose = {
+            "confirm": VerificationPurpose.CONFIRM_MECHANISM,
+            "challenge": VerificationPurpose.FALSIFY_MECHANISM,
+            "distinguish": VerificationPurpose.DISTINGUISH_HYPOTHESES,
+        }[self.purpose]
+        if self.coverage == "full_mechanism":
+            goal = FullMechanism(mode="full_mechanism", hypothesis=self.target_hypotheses[0],
+                                 investigation_focus=self.question, purpose=purpose)
+        else:
+            goal = VerificationPremise(mode="premise", question=self.question,
+                                       related_hypotheses=self.target_hypotheses,
+                                       purpose=purpose if self.target_hypotheses else VerificationPurpose.DISCOVER_DEPENDENCY)
+        return VerifyOpenAction(
+            goal=goal, targets=tuple(InvestigationTarget(device=row) if isinstance(row, str) else row for row in self.focus),
+            expected_decision_impact=self.rationale, cli_reads=self.cli_reads,
+            reference_cues=self.reference_cues,
+        )
+
+
 _ACTIONS = {
-    "propose_hypotheses": ProposeHypotheses,
-    "revise_hypothesis": ReviseHypothesis,
-    "submit_claims": SubmitClaims,
-    "read_network": ReadNetworkDiagnosisAction,
-    "read_cli": ReadCliDiagnosisAction,
-    "inspect_evidence": InspectEvidenceDiagnosisAction,
-    "load_skill": LoadSkillDiagnosisAction,
-    "delegate_scoping": DelegateScopingAction,
-    "revise_scope": ReviseScopeAction,
-    "verify_open": VerifyOpenAction,
-    "conclude": ConcludeAction,
-    "abstain": AbstainAction,
+    "hypothesize": Hypothesize,
+    "revise": ReviseHypothesis,
+    "claim": ClaimAction,
+    "relate": RelateAction,
+    "look": InspectEvidenceDiagnosisAction,
+    "learn": LoadSkillDiagnosisAction,
+    "request_discovery": DelegateScopingAction,
+    "request_scope": ReviseScopeAction,
+    "verify": Verify,
 }
-_GRAPH_TOOLS = {"propose_hypotheses", "revise_hypothesis", "submit_claims"}
+_GRAPH_TOOLS = {"hypothesize", "revise", "claim", "relate"}
+_DECISIONS = {"complete": ConcludeAction, "abstain": AbstainAction}
 
 
 def diagnosis_native_tools(payload: dict) -> list[dict]:
@@ -78,52 +133,63 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
     view = payload.get("context_pack") or {}
     availability = view.get("action_availability") or {}
     names = set(_ACTIONS)
+    decisions = _DECISIONS
     if payload.get("final_turn"):
-        names &= {"conclude", "abstain"}
+        names.clear()
         readiness = view.get("conclusion_readiness")
         if readiness is not None and not any(
             row.get("e_gate") == "SATISFIED"
             for row in readiness.values()
         ):
-            names.discard("conclude")
+            decisions = {"abstain": AbstainAction}
     if availability.get("VERIFY_OPEN", {}).get("available") is False:
-        names.discard("verify_open")
+        names.discard("verify")
     operations = view.get("task_constraints", {}).get("allowed_operations", ())
     pool = view.get("evidence_access_options", {})
     pool_exhausted = (pool.get("remaining") or {}).get("EVIDENCE_ACCESS") == 0
-    if READ_CLI not in operations:
-        names.discard("read_cli")
     if pool_exhausted:
-        names.discard("inspect_evidence")
-    if availability.get("network_read_unavailable_reason"):
-        names.difference_update({"read_network", "read_cli"})
-    if (authorized := availability.get("authorized_network_operations")) is not None:
-        if READ_CLI not in authorized:
-            names.discard("read_cli")
-        if not set(authorized) - {READ_CLI}:
-            names.discard("read_network")
+        names.discard("look")
     result = []
     if not payload.get("final_turn"):
+        authorized = availability.get("authorized_network_operations", operations)
+        if not availability.get("network_read_unavailable_reason") and authorized:
+            cli = READ_CLI in operations and READ_CLI in authorized
+            structured = bool(set(authorized) - {READ_CLI})
+            if cli or structured:
+                result.append(observe_tool(cli=cli, structured=structured))
         if pool.get("available") and not pool_exhausted:
-            result.append(base_native_tool("query_topology", diagnosis=True))
+            result.append(base_native_tool("explore", diagnosis=True))
     for name, model in _ACTIONS.items():
         if name not in names:
             continue
-        if name in {"read_network", "load_skill", "inspect_evidence"}:
+        if name in {"learn", "look"}:
             result.append(base_native_tool(name, diagnosis=True))
             continue
         description = model.__doc__ or f"Submit {name.replace('_', ' ')} for Host review."
-        bound = () if model in (ProposeHypotheses, ReviseHypothesis) else ("kind",)
+        bound = ("kind",) if "kind" in model.model_fields else ()
         action_schema = function_tool(name, model, description, *bound)["function"]["parameters"]
         definitions = action_schema.pop("$defs", {})
         action_schema["$defs"] = referenced_definitions(action_schema, definitions)
         parameters = compact_schema(
             action_schema, description_limit=None
-            if name in {*_GRAPH_TOOLS, "verify_open", "conclude"} else 0,
+            if name in {*_GRAPH_TOOLS, "verify"} else 0,
         )
         result.append({"type": "function", "function": {
             "name": name, "description": description, "parameters": parameters,
         }})
+    branches, definitions = [], {}
+    for decision, model in decisions.items():
+        schema = function_tool("respond", model, "", "kind")["function"]["parameters"]
+        definitions.update(schema.pop("$defs", {}))
+        schema.pop("description", None)
+        schema["properties"]["decision"] = {"const": decision}
+        schema["required"].insert(0, "decision")
+        branches.append(schema)
+    result.append({"type": "function", "function": {
+        "name": "respond",
+        "description": "Finish with a fully supported RCA or an explicit abstention. Call alone.",
+        "parameters": compact_schema({"type": "object", "oneOf": branches, "$defs": definitions}),
+    }})
     return result
 
 
@@ -140,8 +206,6 @@ def _check_reasoning_batch(
     ]
     companions = [action for action in actions if not isinstance(action, (ProposeHypotheses, ReviseHypothesis, SubmitClaims))]
     if len(cognition) == 1:
-        if len(companions) == 1 and isinstance(companions[0], (ConcludeAction, AbstainAction)):
-            return
         if allow_pool_queries and 1 <= len(companions) <= POOL_BATCH_LIMIT and all(
             independent_pool_query(action) for action in companions
         ):
@@ -161,7 +225,7 @@ def _check_reasoning_batch(
     raise tool_failure(
         "SINGLE_ACTION_REQUIRED", "tool_calls",
         f"{', '.join(names)} cannot share this response. "
-        "Use one reasoning update with independent Pool queries or one terminal decision. " + split_hint,
+        "Use one reasoning update with independent Pool queries. Submit a terminal decision alone. " + split_hint,
     )
 
 
@@ -170,11 +234,23 @@ def diagnosis_native_actions(
     first_action: bool = False, case_id: str | None = None,
     capabilities: CapabilityRegistry | None = None, allow_pool_queries: bool = False,
 ) -> tuple[NativeDiagnosisCall, ...]:
-    special = {"conclude", "abstain", *_GRAPH_TOOLS}
+    special = {"respond", *_GRAPH_TOOLS}
     names = tuple(call["function"]["name"] for call in calls)
-    split_hint = PROPOSAL_CALL_ORDER if "propose_hypotheses" in names else ""
+    split_hint = PROPOSAL_CALL_ORDER if "hypothesize" in names else ""
+    decisions = {
+        branch["properties"]["decision"]["const"]
+        for row in tools if row["function"]["name"] == "respond"
+        for branch in row["function"]["parameters"]["oneOf"]
+    }
+
+    def bind(name: str, arguments: dict) -> NativeDiagnosisCall:
+        action = bind_diagnosis_action(name, arguments)
+        if isinstance(action, ConcludeAction) and "complete" not in decisions:
+            raise tool_failure("DECISION_NOT_EXPOSED", "decision", "Complete diagnosis is unavailable in this turn.")
+        return action
+
     return validate_native_actions(
-        calls, exposed_tools(tools), bind_diagnosis_action,
+        calls, exposed_tools(tools), bind,
         first_action=first_action, role="diagnosis", audit=audit,
         case_id=case_id, capabilities=capabilities,
         check_batch=(
@@ -194,10 +270,27 @@ def diagnosis_native_action(
 
 
 def bind_diagnosis_action(name: str, args: dict) -> NativeDiagnosisCall:
-    if name == "query_topology":
+    if name == "respond":
+        decision = args.get("decision")
+        if not isinstance(decision, str) or decision not in _DECISIONS:
+            raise tool_failure("INVALID_DECISION", "decision", "Use complete or abstain.")
+        model = _DECISIONS[decision]
+        return validate_arguments(model, {key: value for key, value in args.items() if key != "decision"},
+                                  kind=model.model_fields["kind"].default)
+    if name == "observe":
+        request = observe_request(args)
+        if isinstance(request, CliReadProposal):
+            return ReadCliDiagnosisAction(request=request)
+        return ReadNetworkDiagnosisAction(request=request)
+    if name == "explore":
         return InspectEvidenceDiagnosisAction(request=base_native_request(name, args))
-    if name in {"read_network", "load_skill", "inspect_evidence"}:
+    if name in {"learn", "look"}:
         return _ACTIONS[name](request=base_native_request(name, args))
-    if name in {"propose_hypotheses", "revise_hypothesis"}:
-        return validate_arguments(_ACTIONS[name], args)
-    return validate_arguments(_ACTIONS[name], args, kind=name.upper())
+    if name in {"claim", "relate"}:
+        return cognition_action(name, args)
+    model = _ACTIONS[name]
+    if name in {"hypothesize", "verify"}:
+        return validate_arguments(model, args).action()
+    if name == "revise":
+        return validate_arguments(model, args)
+    return validate_arguments(model, args, kind=model.model_fields["kind"].default)

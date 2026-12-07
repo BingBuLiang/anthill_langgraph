@@ -7,10 +7,15 @@ from math import isfinite
 from re import fullmatch
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from pydantic_core import to_json
 
-from anthill.contracts.diagnosis import DiagnosisReadProposal, SkillLoadProposal
+from anthill.contracts.base import StrictModel
+from anthill.contracts.cognition import (
+    DEVICE_TARGETS, NEUTRAL_BASIS, ClaimUpdate, EvidenceAssessment, ProposeHypotheses,
+    ProposeHypothesis, Ref, RelationUpdate, SubmitClaims, Text,
+)
+from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence_access import EvidenceAction, QueryTopologyAction
 from anthill.contracts.goals import InspectEvidenceAction
@@ -181,7 +186,68 @@ def exposed_tools(tools: list[dict]) -> set[str]:
     return {tool["function"]["name"] for tool in tools}
 
 
-_BATCH_READ_TOOLS = {"read_network", "read_cli", "load_skill", "inspect_evidence", "query_topology"}
+class Candidate(StrictModel):
+    mechanism: Text
+    rationale: Text
+    fault_targets: tuple[Ref, ...] = Field(min_length=1, max_length=10, description=DEVICE_TARGETS)
+    grounds: tuple[Ref, ...] = Field(default=(), max_length=8, description=NEUTRAL_BASIS)
+
+
+class Hypothesize(StrictModel):
+    """Save candidates with a mechanism, rationale and permitted fault targets. Evidence is optional."""
+
+    hypotheses: tuple[Candidate, ...] = Field(min_length=1, max_length=8)
+
+    def action(self) -> ProposeHypotheses:
+        return ProposeHypotheses(hypotheses=tuple(
+            ProposeHypothesis(mechanism=row.mechanism, rationale=row.rationale,
+                              fault_targets=row.fault_targets, basis_refs=row.grounds)
+            for row in self.hypotheses
+        ))
+
+
+class ClaimInput(StrictModel):
+    ref: Ref | None = Field(default=None, description="Delivered Claim reference. Omit to create.")
+    statement: Text | None = None
+    status: EvidenceAssessment | None = None
+    rationale: Text | None = None
+    basis_refs: tuple[Ref, ...] = Field(default=(), max_length=12, description=NEUTRAL_BASIS)
+
+
+class ClaimAction(StrictModel):
+    """Save or evaluate a diagnostically useful claim. A new claim needs a statement."""
+
+    claims: tuple[ClaimInput, ...] = Field(min_length=1, max_length=8)
+
+
+class RelateAction(StrictModel):
+    """Record how delivered material or a claim bears on an existing claim or hypothesis."""
+
+    relations: tuple[RelationUpdate, ...] = Field(min_length=1, max_length=16)
+
+
+def cognition_action(name: str, arguments: dict) -> SubmitClaims:
+    if name == "relate":
+        rows = validate_arguments(RelateAction, arguments).relations
+        if any(row.source_ref.startswith("local:") or row.target_ref.startswith("local:") for row in rows):
+            raise tool_failure("FORMAL_REF_REQUIRED", "relations", "Use delivered formal references.")
+        return SubmitClaims(relations=rows)
+    claims = validate_arguments(ClaimAction, arguments).claims
+    for index, row in enumerate(claims):
+        if row.ref is not None and not row.ref.startswith("claim:"):
+            raise tool_failure("FORMAL_REF_REQUIRED", f"claims[{index}].ref",
+                               "Use a delivered Claim reference or omit ref to create.")
+        if any(ref.startswith("local:") for ref in row.basis_refs):
+            raise tool_failure("FORMAL_REF_REQUIRED", f"claims[{index}].basis_refs",
+                               "Use delivered formal references.")
+    return SubmitClaims(claims=tuple(
+        ClaimUpdate(ref=row.ref or f"local:c{index + 1}",
+                    **row.model_dump(exclude_unset=True, exclude={"ref"}))
+        for index, row in enumerate(claims)
+    ))
+
+
+_BATCH_READ_TOOLS = {"observe", "read_network", "read_cli", "learn", "look", "explore"}
 _BATCH_EVIDENCE_QUERIES = {"inspect", "list_observations", "search", "read", "get_cognition_graph"}
 
 
@@ -221,14 +287,14 @@ def validate_native_actions[T](
         name, arguments = tool_arguments(call, exposed, audit=audit)
         action = bind(name, arguments)
         if (
-            name == "inspect_evidence"
+            name == "look"
             and arguments["request"]["operation"] not in _BATCH_EVIDENCE_QUERIES
         ):
             raise tool_failure(
                 "SINGLE_ACTION_REQUIRED", f"tool_calls[{index}].function.arguments",
                 f"Evidence operation {arguments['request']['operation']} must be submitted alone.",
             )
-        if name == "read_network":
+        if isinstance(getattr(action, "request", None), DiagnosisReadProposal):
             from anthill.case.orchestration.diagnosis_read import diagnosis_read_request
 
             if capabilities is None or case_id is None:
@@ -302,7 +368,7 @@ def referenced_definitions(schema: dict, definitions: dict) -> dict:
 
 def function_tool(name: str, model: type[BaseModel], description: str, *bound_fields: str) -> dict:
     schema = model.model_json_schema()
-    if name == "inspect_evidence":
+    if name == "look":
         definitions = schema.pop("$defs")
         request = definitions["EvidenceAction"]
         variant = request["discriminator"]["mapping"].pop("query_topology")
@@ -448,9 +514,9 @@ _BASE_TOOLS = {
     "read_network": (
         DiagnosisReadProposal, "Read an authorized device and operation. Use refresh_reason only when a fresh sample is needed.",
     ),
-    "load_skill": (SkillLoadProposal, "Discover or load a relevant skill."),
-    "inspect_evidence": (InspectEvidenceAction, "Inspect authorized evidence or query the reasoning graph."),
-    "query_topology": (QueryTopologyAction, QueryTopologyAction.__doc__ or ""),
+    "learn": (SkillLoadProposal, "Discover or load a relevant skill."),
+    "look": (InspectEvidenceAction, "Inspect authorized evidence or query the reasoning graph."),
+    "explore": (QueryTopologyAction, QueryTopologyAction.__doc__ or ""),
 }
 
 
@@ -468,17 +534,17 @@ _TOPOLOGY_SELECTORS = {
 
 def base_native_tool(name: str, *, diagnosis: bool = False) -> dict:
     model, description = _BASE_TOOLS[name]
-    bound = {"query_topology": ("operation",), "inspect_evidence": ("kind",)}.get(name, ())
+    bound = {"explore": ("operation",), "look": ("kind",)}.get(name, ())
     tool = function_tool(name, model, description, *bound)
     schema = compact_schema(tool["function"]["parameters"])
     if diagnosis:
         # The function description is the only top-level tool explanation.
         schema.pop("description", None)
-        if name == "query_topology":
+        if name == "explore":
             tool["function"]["description"] = (
                 "Query current structural knowledge in scope. A candidate path does not establish forwarding."
             )
-    if name == "query_topology":
+    if name == "explore":
         schema["$defs"]["ObjectRef"]["description"] = "Network object type and its identifying keys."
         schema["oneOf"] = [
             {
@@ -498,8 +564,8 @@ def base_native_tool(name: str, *, diagnosis: bool = False) -> dict:
 
 def base_native_request(name: str, arguments: dict):
     model, _ = _BASE_TOOLS[name]
-    if name == "query_topology":
-        query = validate_arguments(QueryTopologyAction, arguments, operation=name)
+    if name == "explore":
+        query = validate_arguments(QueryTopologyAction, arguments, operation="query_topology")
         allowed, _ = _TOPOLOGY_SELECTORS[query.mode]
         for key in arguments:
             if key != "mode" and key not in allowed:
@@ -507,12 +573,34 @@ def base_native_request(name: str, arguments: dict):
                     "TOPOLOGY_FILTER_UNAVAILABLE", key, "Omit this filter for the selected mode."
                 )
         return EvidenceAction(query)
-    if name == "inspect_evidence":
+    if name == "look":
         action = validate_arguments(InspectEvidenceAction, arguments, kind="INSPECT_EVIDENCE")
         if action.request.operation == "query_topology":
-            raise tool_failure("USE_TOPOLOGY_TOOL", "request.operation", "Call query_topology directly.")
+            raise tool_failure("USE_TOPOLOGY_TOOL", "request.operation", "Use explore for topology.")
         return action.request
     return validate_arguments(model, arguments)
+
+
+def observe_tool(*, cli: bool, structured: bool) -> dict:
+    description = "Collect a read-only observation. Supply a CLI command or a registered structured operation."
+    models = [model for available, model in (
+        (cli, CliReadProposal), (structured, DiagnosisReadProposal),
+    ) if available]
+    branches = [function_tool("observe", model, description)["function"]["parameters"] for model in models]
+    definitions = {}
+    for branch in branches:
+        definitions.update(branch.pop("$defs", {}))
+        branch.pop("description", None)
+    parameters = branches[0] if len(branches) == 1 else {"type": "object", "oneOf": branches}
+    if definitions:
+        parameters["$defs"] = definitions
+    return {"type": "function", "function": {
+        "name": "observe", "description": description, "parameters": compact_schema(parameters),
+    }}
+
+
+def observe_request(arguments: dict) -> CliReadProposal | DiagnosisReadProposal:
+    return validate_arguments(CliReadProposal if "command" in arguments else DiagnosisReadProposal, arguments)
 
 
 def tool_result(call_id: str, result: dict) -> dict:

@@ -232,9 +232,9 @@ class ModelVerificationPlanner:
                     self._context = refreshed
                 payload = self._payload(goal, progress)
                 payload["available_tools"] = sorted(exposed)
-                if "read_network" not in exposed and "read_cli" not in exposed:
+                if "observe" not in exposed:
                     payload.pop("executable_read_targets", None)
-                if "read_network" not in exposed:
+                if "observe" not in exposed:
                     for capability in payload["context"].get("available_capabilities", ()):
                         capability.pop("parameters", None)
                 if progress.closing_reason:

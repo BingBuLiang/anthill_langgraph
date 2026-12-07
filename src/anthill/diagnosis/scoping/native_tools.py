@@ -77,14 +77,13 @@ class _GraphUpdate(StrictModel):
 _TOOLS: dict[str, tuple[str, type[StrictModel], str]] = {
     "read_network": ("READ_NETWORK", ScopingReadNetwork, "Read an authorized network capability."),
     "read_cli": ("READ_CLI", ScopingReadCli, "Run an authorized read-only CLI command."),
-    "load_skill": ("LOAD_SKILL", ScopingLoadSkill, "Discover or load a relevant skill."),
-    "submit_topology_update": (
+    "learn": ("LOAD_SKILL", ScopingLoadSkill, "Discover or load a relevant skill."),
+    "structure_update": (
         "SUBMIT_TOPOLOGY_UPDATE",
         _GraphUpdate,
-        "Supplement or correct committed topology. Reuse Parser nodes in context_pack.topology or query_topology. "
-        "Optional for return_result.",
+        "Supplement or correct committed topology. Reuse known structural references from the Workbench or explore.",
     ),
-    "return_result": (
+    "handoff": (
         "RETURN_RESULT",
         ScopingReturnResult,
         "Hand off observations and investigation leads in summary, open questions in unresolved, "
@@ -95,20 +94,20 @@ _TOOLS: dict[str, tuple[str, type[StrictModel], str]] = {
 
 
 def _enabled(availability: ScopingToolAvailability) -> set[str]:
-    names = {"return_result"}
+    names = {"handoff"}
     if availability.topology_update_available:
-        names.add("submit_topology_update")
+        names.add("structure_update")
     if availability.network_reads_available and availability.device_operations:
         if any(availability.device_operations.values()):
             names.add("read_network")
         if availability.cli_available:
             names.add("read_cli")
     if availability.evidence_available:
-        names.add("inspect_evidence")
+        names.add("look")
         if availability.relations_available:
-            names.add("query_topology")
+            names.add("explore")
     if availability.skills_available:
-        names.add("load_skill")
+        names.add("learn")
     return names
 
 
@@ -138,10 +137,12 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
     """Return OpenAI-compatible function definitions for this host snapshot."""
     enabled = _enabled(availability)
     definitions = []
+    observations = []
+    read_definitions = {}
     for name, (_, model, description) in _TOOLS.items():
         if name not in enabled:
             continue
-        bound_fields = () if name == "submit_topology_update" else ("kind",)
+        bound_fields = () if name == "structure_update" else ("kind",)
         schema = function_tool(name, model, description, *bound_fields)["function"]["parameters"]
         if name == "read_cli":
             devices = availability.device_operations
@@ -154,12 +155,25 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
             schema["properties"]["operation"]["enum"] = sorted(set().union(*devices.values()))
             schema["properties"]["device"]["enum"] = sorted(devices)
         parameters = compact_schema(schema)
-        if name == "submit_topology_update":
+        if name in {"read_cli", "read_network"}:
+            read_definitions.update(parameters.pop("$defs", {}))
+            parameters.pop("description", None)
+            observations.append(parameters)
+            continue
+        if name == "structure_update":
             parameters = _describe_topology_schema(parameters)
         definitions.append({"type": "function", "function": {
             "name": name, "description": description, "parameters": parameters,
         }})
-    if "inspect_evidence" in enabled:
+    if observations:
+        parameters = observations[0] if len(observations) == 1 else {"type": "object", "oneOf": observations}
+        if read_definitions:
+            parameters["$defs"] = read_definitions
+        definitions.insert(0, {"type": "function", "function": {
+            "name": "observe", "parameters": parameters,
+            "description": "Acquire a read-only observation using an authorized CLI command or structured operation.",
+        }})
+    if "look" in enabled:
         schema = ScopingInspectEvidence.model_json_schema()
         schema_definitions = schema.pop("$defs")
         schema["properties"].pop("kind")
@@ -175,13 +189,13 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
             "Evidence, Observation or Span reference."
         )
         definitions_tool = {"type": "function", "function": {
-            "name": "inspect_evidence",
+            "name": "look",
             "description": "Inspect authorized archived network materials.",
             "parameters": compact_schema(schema),
         }}
         definitions.append(definitions_tool)
-    if "query_topology" in enabled:
-        definitions.append(base_native_tool("query_topology"))
+    if "explore" in enabled:
+        definitions.append(base_native_tool("explore"))
     return definitions
 
 
@@ -193,22 +207,26 @@ def scoping_native_action(
     Rebuild availability immediately before this call to reject stale exposure.
     The returned action is a proposal, not an authorization or execution result.
     """
+    if name == "observe":
+        name = "read_cli" if "command" in arguments else "read_network"
+    elif name in {"read_cli", "read_network"}:
+        raise ValueError("Use observe for network observations")
     if name not in _enabled(availability):
         raise ValueError(f"Scoping tool unavailable: {name}")
     if "kind" in arguments:
         raise ValueError("kind is supplied by the host")
-    if name == "query_topology":
+    if name == "explore":
         return ScopingInspectEvidence(
             kind="INSPECT_EVIDENCE",
             request=ScopingEvidenceRequest(base_native_request(name, dict(arguments)).root),
         )
-    if name == "inspect_evidence":
+    if name == "look":
         action = ScopingInspectEvidence.model_validate({**arguments, "kind": "INSPECT_EVIDENCE"})
         if action.request.operation == "query_topology":
-            raise ValueError("Call query_topology directly")
+            raise ValueError("Use explore for topology")
         return action
     kind, model, _ = _TOOLS[name]
-    if name == "submit_topology_update":
+    if name == "structure_update":
         update = _GraphUpdate.model_validate(arguments)
         return ScopingTopologyUpdate(kind="SUBMIT_TOPOLOGY_UPDATE", **update.model_dump(exclude_unset=True))
     action = model.model_validate({**arguments, "kind": kind})
