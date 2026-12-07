@@ -102,6 +102,7 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
         payload = json.loads(messages[-1]["content"])
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier_requests.append(wire)
+            assert all("fact" not in row for row in payload["context"].get("evidence_catalog", ()))
             if len(verifier_requests) == 1:
                 assert not any(
                     row["evidence_id"] == refs["e25"] and row.get("fact")
@@ -127,9 +128,13 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
         pack = payload["context_pack"]
         requests.append(wire)
         stage = len(requests)
+        if stage in {1, 3}:
+            (tmp_path / f"c1-gda-request-{stage}.json").write_bytes(request.content)
         assert not payload.get("evidence_working_set")
         projected = {row["evidence_id"] for row in pack["evidence_summary"]}
-        assert len(projected) == 24
+        assert not projected
+        assert len(pack["evidence_catalog"]) == 24
+        assert all("fact" not in row for row in pack["evidence_catalog"])
         if stage == 1:
             sources = {
                 ref
@@ -139,7 +144,9 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
                 )
                 for ref in origin["refs"]
             }
-            refs["e25"] = sorted(sources - projected)[0]
+            locators = {row["evidence_id"] for row in pack["evidence_catalog"]
+                        if row["content_kind"] == "FACT_LOCATOR"}
+            refs["e25"] = min(sources & locators)
             return submit(proposal("local:undelivered", refs["e25"]))
         evidence = refs["e25"]
         assert evidence not in projected
@@ -150,7 +157,9 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
             inspected = pack["evidence_access_feedback"]
             assert inspected["status"] == "OK" and inspected["active"]
             assert inspected["normalized_evidence"]["evidence_id"] == evidence
-            assert inspected["normalized_evidence"]["fact"]["attributes"]["reported_ip_prefix"]
+            fact = inspected["normalized_evidence"]["fact"]
+            assert fact["attributes"]["reported_ip_prefix"]
+            assert not any(row.get("fact") == fact for row in pack["evidence_summary"])
             return submit(proposal("local:grounded", evidence))
         if stage in {4, 5, 6, 7}:
             assert payload.get("admission_feedback") is None, payload["admission_feedback"]

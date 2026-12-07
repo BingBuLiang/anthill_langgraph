@@ -6,7 +6,7 @@ import pytest
 from fixtures.route_evidence import RECEIVED_RAW
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
-from gda_fixtures import verifier_evidence_feedback
+from gda_fixtures import material_index, verifier_evidence_feedback
 
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -77,7 +77,7 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
             if hva == 1:
                 return _read_peer()
             if hva == 2:
-                [source] = payload["context"]["evidence_summary"]
+                [source] = material_index(payload["context"])
                 return tools_reply("inspect_evidence", {"request": {
                     "operation": "inspect", "ref": source["evidence_id"],
                 }})
@@ -132,7 +132,7 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
         if general == 3:
             assert EXCLUDED not in json.dumps(payload["feedback"])
             assert seen["evidence"]["evidence_id"] not in {
-                row["evidence_id"] for row in payload["context_pack"]["evidence_summary"]
+                row["evidence_id"] for row in material_index(payload["context_pack"])
             }
             report = payload["feedback"]
             if closing in {"long", "local_report"}:
@@ -198,7 +198,7 @@ async def test_repeated_reference_error_reaches_wire_and_closes(tmp_path, monkey
             if hva == 1:
                 return _read_peer()
             if hva == 2:
-                [source] = payload["context"]["evidence_summary"]
+                [source] = material_index(payload["context"])
                 return tools_reply("inspect_evidence", {"request": {
                     "operation": "inspect", "ref": source["evidence_id"],
                     "stream": "stdout", "byte_range": [0, 16],

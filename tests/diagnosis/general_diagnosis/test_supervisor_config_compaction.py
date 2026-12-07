@@ -1,74 +1,33 @@
-from copy import deepcopy
-from json import dumps
-
 from pydantic import BaseModel
 
-from anthill.contracts.context_pack import (
-    EpistemicStateSummary,
-    HypothesisStateSummary,
-)
+from anthill.contracts.context_pack import EpistemicStateSummary, HypothesisStateSummary
+from anthill.diagnosis.agents.native_tools import project_workbench, suppress_delivered_fact_duplicates
 from anthill.diagnosis.general_diagnosis.supervisor import (
     AbstainAction,
     DiagnosisProposal,
     GeneralDiagnosisAgent,
-    _compact_config_evidence,
-    _compact_diagnosis_view,
 )
 
 
-def _rows():
-    return [
-        {
-            "evidence_id": f"ev:{source}:{i}", "observation_id": source,
-            "origin": "EXPLICIT_CONFIG", "subject_key": "router-1",
-            "coverage": {"scope": f"prefix-{i}"}, "version": {"epoch": 1},
-            "active": i != 2, "parser_version": "parser-v1",
-            "fact": {"device": "router-1", "protocol": "bgp", "value": i,
-                     **({"extra": None} if i == 1 else {})},
-        }
-        for source in ("source-a", "source-b") for i in range(5)
-    ]
+def test_workbench_prefers_explicit_fact_body_and_keeps_locators_separate():
+    fact = {"evidence_id": "ev:fact", "observation_id": "obs:state", "fact": {"mode": "active"}}
+    empty = {"evidence_id": "ev:empty", "observation_id": "obs:empty", "subject_key": "unknown", "origin": "OBSERVED_STATE", "fact": {}}
+    raw = {"evidence_id": "ev:raw", "observation_id": "obs:raw", "subject_key": "cli", "origin": "OBSERVED_STATE", "fact": {"kind": "raw_cli"}}
+    view = project_workbench({"evidence_summary": [fact, empty, raw]})
+
+    assert view["evidence_summary"] == [fact]
+    assert [row["content_kind"] for row in view["evidence_catalog"]] == ["FACT_LOCATOR", "RAW_CAPTURE"]
+    assert all("fact" not in row for row in view["evidence_catalog"])
+    explicit = {"active": True, "epoch_match": "MATCH", "normalized_evidence": fact}
+    assert suppress_delivered_fact_duplicates(view, explicit)["evidence_summary"] == []
+    assert suppress_delivered_fact_duplicates(view, explicit | {"active": False})["evidence_summary"] == [fact]
 
 
-def _expand(row):
-    if row.get("group_type") != "shared_config_evidence":
-        return [row]
-    common = row["common"]
-    result = []
-    for item in row["evidence"]:
-        result.append({
-            **common, **item, "fact": {**common.get("fact", {}), **item.get("fact", {})},
-        })
-    return result
-
-
-def test_compaction_preserves_all_records_and_isolates_sources():
-    rows = _rows()
-    observed = {**deepcopy(rows[0]), "evidence_id": "ev:state", "origin": "OBSERVED_STATE"}
-    rows.insert(2, observed)
-    original = {"evidence_summary": rows, "other": {"unchanged": True}}
-    before = deepcopy(original)
-    compact = _compact_config_evidence(original)
-    assert original == before
-    assert compact["other"] == before["other"]
-    groups = [row for row in compact["evidence_summary"] if row.get("group_type")]
-    assert len(groups) == 2
-    assert {group["common"]["observation_id"] for group in groups} == {"source-a", "source-b"}
-    assert observed in compact["evidence_summary"]
-    expanded = [item for row in compact["evidence_summary"] for item in _expand(row)]
-    assert {row["evidence_id"]: row for row in expanded} == {
-        row["evidence_id"]: row for row in rows
-    }
-    assert len(dumps(compact)) < len(dumps(original))
-
-
-async def test_supervisor_sends_compacted_view_without_changing_pack():
-    rows = _rows()
+async def test_supervisor_sends_one_view_without_changing_pack():
     payloads = []
 
     class Pack(BaseModel):
         case_id: str = "case:test"
-        available_capabilities: tuple = ()
         evidence_summary: list[dict]
         epistemic_state: EpistemicStateSummary
 
@@ -81,11 +40,11 @@ async def test_supervisor_sends_compacted_view_without_changing_pack():
             return DiagnosisProposal(action=AbstainAction(reason="Insufficient evidence."))
 
     pack = Pack(
-        evidence_summary=rows,
+        evidence_summary=[{"evidence_id": "ev:fact", "observation_id": "obs:state",
+                           "fact": {"mode": "active"}}],
         epistemic_state=EpistemicStateSummary(hypotheses=(HypothesisStateSummary(
             ref="H1", evidence_assessment="SUPPORTED", mechanism="route filtering",
-            rationale="A local policy may cause route filtering.",
-            revisions=(1,),
+            rationale="A local policy may cause route filtering.", revisions=(1,),
         ),)),
     )
     before = pack.model_dump(mode="json")
@@ -95,9 +54,7 @@ async def test_supervisor_sends_compacted_view_without_changing_pack():
     )
     assert result.code == "ABSTAIN"
     assert pack.model_dump(mode="json") == before
+    assert "decision_input" not in payloads[0]
     [hypothesis] = payloads[0]["context_pack"]["epistemic_state"]["hypotheses"]
     assert hypothesis["ref"] == "H1" and hypothesis["mechanism"] == "route filtering"
-    assert hypothesis["evidence_assessment"] == "SUPPORTED"
-    view = _compact_diagnosis_view(payloads[0]["context_pack"])
-    assert any(row.get("group_type") == "shared_config_evidence"
-               for row in view["evidence_summary"])
+    assert "revisions" not in hypothesis

@@ -231,7 +231,7 @@ async def run_diagnosis(
                 action_receipt=admission.action_receipt,
                 committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),
                 record_correction=admission.record_correction,
-                decision_input=projector.model_input,
+                model_input=projector.model_input,
             )
     except Exception as exc:
         if session.conclusion_result is not None:

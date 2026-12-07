@@ -362,7 +362,7 @@ class _ScopingPass:
             model_calls=used.get(BudgetResource.LLM_CALL.value, 0),
             case_revision=successor.revision,
             scope_revision=session.scope.revision,
-            topology_refs=tuple(sorted(handoff_topology)),
+            topology_refs=tuple(sorted(handoff_topology, key=session.network_context.semantic_key)),
             relevant_topology=relevant_topology,
             observation_operations={row.observation_id: row.operation for row in rows},
             new_evidence=new_evidence,

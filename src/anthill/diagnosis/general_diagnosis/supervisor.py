@@ -40,11 +40,10 @@ from anthill.contracts.scopes import (
     ScopeExpansionRequest,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.native_tools import compact_model_context
+from anthill.diagnosis.agents.native_tools import project_workbench
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import ModelDelivery, StructuredModel, invoke_with_delivery
 from anthill.network.capabilities import CapabilityRegistry
-from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 
 TERMINAL_TOOL_GUIDANCE = (
     "Call one exposed terminal tool. Use abstain when the available assessments "
@@ -76,7 +75,7 @@ def _expose_native_actions(
     if terminal:
         delivery.allow_pool_batch = False
         current.pop("call_combinations", None)
-        decision = current["decision_input"]
+        decision = current["context_pack"]
         decision.pop("action_availability", None)
         decision.pop("stalled_investigations", None)
         progress = decision.get("investigation_progress", {})
@@ -99,8 +98,8 @@ def _expose_native_actions(
     current["call_combinations"] += " " + PROPOSAL_CALL_ORDER
     if replanning:
         current["required_next_action"] = (
-            "The previous rounds made no observable progress. Choose a different "
-            "applicable path from decision_input or finish with abstain."
+            "The previous rounds made no observable progress. Choose another "
+            "available action or finish with abstain."
         )
     if current.get("replanning_correction"):
         current["required_next_action"] = (
@@ -136,20 +135,6 @@ def _compact_verification_feedback(
     return result
 
 
-def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> dict:
-    compact_model_context(pack_view)
-    # The same-source counts inform weighting. Expanding every ID from the
-    # full Case obscures the bounded facts and does not deliver those records.
-    for group in (pack_view.get("evidence_lineage") or {}).get("known_shared_sources", ()):
-        group.pop("evidence_ids", None)
-    _compact_topology_view(pack_view.get("topology", {}))
-    if isinstance(rows := pack_view.get("evidence_summary"), list):
-        pack_view["evidence_summary"] = [row for row in rows if (
-            (row.get("fact") or {}).get("kind") not in ROUTE_PROJECTION_KINDS
-        )]
-    return _compact_config_evidence(pack_view)
-
-
 def _compact_topology_view(topology: dict) -> None:
     nodes = topology.get("nodes", ())
     node_ids = {to_json(node["object"]): node["id"] for node in nodes}
@@ -175,69 +160,6 @@ def _compact_topology_view(topology: dict) -> None:
             candidate = {"attribute_sources": reduced, "same_attribute_sources_as": shared_with}
             if len(to_json(candidate)) < len(to_json({"attribute_sources": sources})):
                 row.update(candidate)
-
-
-def _compact_config_evidence(pack_view: dict) -> dict:
-    """Compact only the model view; each group can reconstruct its original rows."""
-    rows = pack_view.get("evidence_summary")
-    if not isinstance(rows, list):
-        return pack_view
-    by_source: dict[str, list[int]] = {}
-    for index, row in enumerate(rows):
-        if (isinstance(row, dict) and row.get("origin") == "EXPLICIT_CONFIG"
-                and isinstance(row.get("observation_id"), str)
-                and row["observation_id"] and isinstance(row.get("fact"), dict)):
-            by_source.setdefault(row["observation_id"], []).append(index)
-
-    replacements: dict[int, dict] = {}
-    removed: set[int] = set()
-    for indices in by_source.values():
-        if len(indices) < 2:
-            continue
-        members = [rows[index] for index in indices]
-        first = members[0]
-        common = {
-            key: value for key, value in first.items()
-            if key not in {"evidence_id", "coverage", "fact"}
-            and all(key in row and dumps(row[key], sort_keys=True) == dumps(value, sort_keys=True)
-                    for row in members[1:])
-        }
-        common_fact = {
-            key: value for key, value in first["fact"].items()
-            if all(key in row["fact"] and dumps(row["fact"][key], sort_keys=True)
-                   == dumps(value, sort_keys=True) for row in members[1:])
-        }
-        if common_fact:
-            common["fact"] = common_fact
-        entries = []
-        for row in members:
-            entry = {
-                key: value for key, value in row.items() if key not in common and key != "fact"
-            }
-            fact = {key: value for key, value in row["fact"].items() if key not in common_fact}
-            if fact or not common_fact:
-                entry["fact"] = fact
-            entries.append(entry)
-        group = {"group_type": "shared_config_evidence", "common": common, "evidence": entries}
-        if len(dumps(group, ensure_ascii=False)) >= len(dumps(members, ensure_ascii=False)):
-            continue
-        replacements[indices[0]] = group
-        removed.update(indices[1:])
-    if not replacements:
-        return pack_view
-    compacted = {**pack_view,
-        "evidence_summary_format": (
-            "For shared_config_evidence, each evidence entry is a separate citable record. "
-            "Combine common fields with the entry; merge common.fact with entry.fact. "
-            "Entries share one observation, not independent observations."
-        ),
-        "evidence_summary": [
-            replacements.get(index, row) for index, row in enumerate(rows) if index not in removed
-        ],
-    }
-    return compacted if len(dumps(compacted, ensure_ascii=False)) < len(
-        dumps(pack_view, ensure_ascii=False)
-    ) else pack_view
 
 
 class ReadNetworkDiagnosisAction(StrictModel):
@@ -520,7 +442,7 @@ class GeneralDiagnosisAgent:
         reasoning_receipt: Callable[[], dict[str, JsonValue]] = dict,
         action_receipt: Callable[[DiagnosisAction], dict[str, JsonValue]] = lambda _: {},
         committed_hypothesis_refs: Callable[[], list[str]] = list,
-        decision_input: Callable[[ContextPack], JsonValue] = lambda _: None,
+        model_input: Callable[[ContextPack], dict] | None = None,
         record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
         record_tool_arguments: Callable[[dict[str, JsonValue]], None] = lambda _: None,
         record_tool_batch: Callable[[dict[str, JsonValue]], None] = lambda _: None,
@@ -700,17 +622,14 @@ class GeneralDiagnosisAgent:
                 pack = pack.model_copy(update={"evidence_access_feedback": evidence_feedback})
             try:
                 payload = {
-                        "decision_input": decision_input(pack),
                         "remaining_llm_calls": remaining,
                         "remaining_case_seconds": seconds,
                         "remaining_supervisor_turns": self._max_turns - revision,
-                        "context_pack": pack.model_dump(
-                            mode="json", exclude_defaults=True,
-                            exclude={
-                                "epistemic_state": {
-                                    "hypotheses": {"__all__": {"revisions"}},
-                                },
-                            },
+                        "context_pack": model_input(pack) if model_input else project_workbench(
+                            pack.model_dump(
+                                mode="json", exclude_defaults=True,
+                                exclude={"epistemic_state": {"hypotheses": {"__all__": {"revisions"}}}},
+                            )
                         ),
                         "diagnosis_revision": revision,
                         "final_turn": stop_code is not None,
@@ -815,7 +734,7 @@ class GeneralDiagnosisAgent:
                     calls_left = remaining_calls()
                     current["remaining_llm_calls"] = calls_left
                     current["remaining_case_seconds"] = remaining_seconds()
-                    availability = (current.get("decision_input") or {}).get(
+                    availability = current["context_pack"].get(
                         "action_availability", {},
                     )
                     if calls_left is not None and calls_left <= 2 and "VERIFY_OPEN" in availability:
@@ -842,10 +761,14 @@ class GeneralDiagnosisAgent:
                         diagnosis_native_actions,
                         independent_pool_query,
                     )
-                    payload["context_pack"] = _compact_diagnosis_view(
-                        payload["context_pack"], payload["decision_input"],
-                    )
+                    _compact_topology_view(payload["context_pack"].get("topology", {}))
                     payload["feedback"] = _compact_verification_feedback(payload["feedback"])
+                    if isinstance(pending := payload["feedback"], dict) and pending.get("report_ref"):
+                        view = payload["context_pack"]
+                        view["verification_reports"] = [
+                            report for report in view.get("verification_reports", ())
+                            if report["report_ref"] != pending["report_ref"]
+                        ]
                     _expose_native_actions(payload, delivery, tools, replanning=replanning,
                                            settle_delivery=settle_delivery)
                     current_message = {"role": "user", "content": to_json(project(payload)).decode()}

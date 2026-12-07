@@ -32,7 +32,8 @@ from anthill.contracts.goals import (
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
-    compact_model_context,
+    project_workbench,
+    suppress_delivered_fact_duplicates,
     exposed_tools,
     rejected_exchange,
     tool_calls,
@@ -257,7 +258,11 @@ class ModelVerificationPlanner:
                 windows = self._evidence_prepare(
                     payload, results, call.call_id, lambda current: fits(encode(current)),
                 )
-                context = payload.get("context", {})
+                context = suppress_delivered_fact_duplicates(
+                    payload.get("context", {}),
+                    *(result.get("evidence_access_feedback") for result in (payload, *results.values())),
+                )
+                payload["context"] = context
                 access = context.get("evidence_access_options", {})
                 visible = {window["receipt_id"] for window in windows if window.get("receipt_id")}
                 for window in access.get("delivered_windows", []):
@@ -516,7 +521,7 @@ class ModelVerificationPlanner:
                 target.model_dump(mode="json", exclude_none=True)
                 for target in self._assignment.granted_scope.targets
             ],
-            "context": compact_model_context(context),
+            "context": project_workbench(context),
             "progress": replace(
                 progress,
                 remaining_budget=self._assignment_resources(progress),

@@ -7,7 +7,7 @@ from fixtures.route_evidence import RECEIVED_RAW
 from test_runtime_p01 import READ_ROUTE, SCOPING, completion, events, run_case, tools_reply
 from test_runtime_p05 import PEER_TARGET, _goal, _hypothesis, _read_peer
 
-from gda_fixtures import verifier_evidence_feedback
+from gda_fixtures import material_index, verifier_evidence_feedback
 
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -87,7 +87,7 @@ async def test_report_scope_delivery_and_cross_assignment_reuse(tmp_path, monkey
             case 1:
                 return _read_peer(peer_target)
             case 2:
-                [source] = pack["evidence_summary"]
+                [source] = material_index(pack)
                 return inspect(source["evidence_id"])
             case 3:
                 projection = verifier_evidence_feedback(payload, messages)["normalized_evidence"]
@@ -127,7 +127,7 @@ async def test_report_scope_delivery_and_cross_assignment_reuse(tmp_path, monkey
                         )
                     ]})
                 [source] = [
-                    row for row in pack["evidence_summary"] if row["fact"]["kind"] == "raw_cli"
+                    row for row in pack["evidence_catalog"] if row["content_kind"] == "RAW_CAPTURE"
                 ]
                 refs["config"] = source["evidence_id"]
                 assert refs["config"] not in pack["evidence_access_options"].get(

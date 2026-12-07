@@ -6,6 +6,8 @@ import pytest
 from test_runtime_p01 import CONFIG, SCOPING, completion, events, run_case, tools_reply
 from test_runtime_p2a import CLI, HYPOTHESIS, verification_report
 
+from gda_fixtures import material_index
+
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.enums import BudgetResource, CaseStatus, ObservationStatus
@@ -20,21 +22,21 @@ def prepare_independent_hva(monkeypatch, reasoning, verification, *, cli_reads=(
         return await interpret(self, *args, **{**kwargs, "model": None})
 
     async def submit_fixed_goal(
-        self, *, context_pack, decision_input, review_reasoning, review_native_action,
+        self, *, context_pack, model_input, review_reasoning, review_native_action,
         read_cli, verify_hypothesis, required_stop, **kwargs,
     ):
         for revision, request in enumerate(cli_reads):
-            decision_input(context_pack())
+            model_input(context_pack())
             action = bind_diagnosis_action("read_cli", {"request": request})
             issue = review_native_action(action, revision, required_stop(), ("seed", f"read-{revision}"))
             assert issue is None, issue
             await read_cli(action.request)
         revision = len(cli_reads)
-        decision_input(context_pack())
+        model_input(context_pack())
         delta = bind_diagnosis_action("propose_hypotheses", reasoning)
         refs, issue = review_reasoning(delta, revision, required_stop(), ("seed", "reasoning"), False)
         assert issue is None, issue
-        decision_input(context_pack())
+        model_input(context_pack())
         action = bind_diagnosis_action("verify_open", verification(refs))
         issue = review_native_action(action, revision + 1, required_stop(), ("seed", "goal"))
         assert issue is None, issue
@@ -330,8 +332,8 @@ async def test_report_and_incremental_claims_use_authoritative_material(tmp_path
                 "args": {"section": "bgp"}, "purpose": "Obtain the configured import rule.",
             })
         if general == 2:
-            raw_ref = next(row["evidence_id"] for row in payload["context_pack"]["evidence_summary"]
-                           if row.get("fact", {}).get("kind") == "raw_cli")
+            raw_ref = next(row["evidence_id"] for row in payload["context_pack"]["evidence_catalog"]
+                           if row["content_kind"] == "RAW_CAPTURE")
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:H", "mechanism": mechanism, "fault_targets": ["CE"],
                 "rationale": "Compare the rule action with the reported route symptom.",
@@ -492,7 +494,7 @@ async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, s
             return tools_reply("read_cli", {"request": {**cli, "device": ("CE", "ISP")[general-1]}})
         if general <= 4:
             device = ("CE", "ISP")[general-3]
-            row = next(item for item in payload["context_pack"]["evidence_summary"]
+            row = next(item for item in material_index(payload["context_pack"])
                        if item["subject_key"].startswith(f"cli:{device}:"))
             by_device[device] = row
             return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": row["evidence_id"]}})
@@ -573,8 +575,8 @@ async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monk
                 "args": {"section": "bgp"}, "purpose": "Obtain the configured import policy.",
             })
         if general == 2:
-            evidence = next(row["evidence_id"] for row in payload["context_pack"]["evidence_summary"]
-                            if row.get("fact", {}).get("kind") == "raw_cli")
+            evidence = next(row["evidence_id"] for row in payload["context_pack"]["evidence_catalog"]
+                            if row["content_kind"] == "RAW_CAPTURE")
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:H", "mechanism": "Sequence five applies a deny action.",
                 "rationale": "The configured import policy may deny the route.", "fault_targets": ["CE"],
@@ -629,8 +631,8 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
     corrected = "FROM-ISP sequence five has a deny action."
 
     def config_ref(pack):
-        return next(row["evidence_id"] for row in pack["evidence_summary"]
-                    if row["fact"].get("kind") == "raw_cli")
+        return next(row["evidence_id"] for row in pack["evidence_catalog"]
+                    if row["content_kind"] == "RAW_CAPTURE")
 
     def provider(request):
         nonlocal general, verifier, hva_receipt
@@ -697,8 +699,8 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
                 refs["claim"] = claim["ref"]
                 target_evidence = refs["original_evidence"]
             else:
-                target_evidence = next(row["evidence_id"] for row in pack["evidence_summary"]
-                                       if row["fact"].get("kind") == "raw_cli"
+                target_evidence = next(row["evidence_id"] for row in pack["evidence_catalog"]
+                                       if row["content_kind"] == "RAW_CAPTURE"
                                        and row["evidence_id"] != refs["original_evidence"])
             return tools_reply("verify_open", {
                 "goal": {"mode": "premise", "question": statement,
@@ -710,7 +712,7 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
             [claim] = [row for row in pack["cognition_graph"]["nodes"] if row["kind"] == "claim"]
             assert claim["statement"] == statement
             assert {row["status"] for row in claim["evaluations"]} == {"PROVISIONAL", "REFUTED"}
-            assert payload["decision_input"]["conclusion_readiness"][refs["hypothesis"]]["e_gate"] == (
+            assert payload["context_pack"]["conclusion_readiness"][refs["hypothesis"]]["e_gate"] == (
                 "REQUIRES_INDEPENDENT_HVA_REPORT"
             )
             if independent_review:
@@ -793,8 +795,8 @@ async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_pat
                 "args": {"section": "bgp"}, "purpose": "Collect the configured policy.",
             })
         if general == 2:
-            evidence = next(row["evidence_id"] for row in payload["context_pack"]["evidence_summary"]
-                            if row.get("fact", {}).get("kind") == "raw_cli")
+            evidence = next(row["evidence_id"] for row in payload["context_pack"]["evidence_catalog"]
+                            if row["content_kind"] == "RAW_CAPTURE")
             return tools_reply(
                 "verify_open",
                 {

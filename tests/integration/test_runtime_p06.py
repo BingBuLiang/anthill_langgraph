@@ -187,8 +187,8 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(tmp_pat
             if hva == 1:
                 return tools_reply("read_network", CONFIG_READ)
             if hva == 2:
-                source = next(row for row in payload["context"]["evidence_summary"]
-                              if row["fact"].get("kind") == "raw_cli")
+                source = next(row for row in payload["context"]["evidence_catalog"]
+                              if row["content_kind"] == "RAW_CAPTURE")
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(
                     source["observation_id"], "route-map FROM-ISP",
                 )["request"]})

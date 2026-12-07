@@ -88,8 +88,8 @@ async def test_unrelated_query_preserves_reference_failure_and_explicit_reread_i
                     "purpose": "Collect local configuration.",
                 })
             case 2:
-                [raw] = [row for row in payload["context_pack"]["evidence_summary"]
-                         if row["fact"]["kind"] == "raw_cli"]
+                [raw] = [row for row in payload["context_pack"]["evidence_catalog"]
+                         if row["content_kind"] == "RAW_CAPTURE"]
                 refs.update(evidence=raw["evidence_id"], observation=raw["observation_id"])
                 return claim(refs["evidence"])
             case 3:
@@ -160,7 +160,7 @@ async def test_delivered_premise_report_is_indexed_and_restorable_to_gda(tmp_pat
             assert report["rationale"] == "Premise remains open."
             return tools_reply("query_topology", {"mode": "LIST_DEVICES"})
         if general == 3:
-            [index] = payload["decision_input"]["verification_reports"]
+            [index] = payload["context_pack"]["verification_reports"]
             assert index["report_ref"] == report_ref and index["indexed"]
             assert "rationale" not in index
             return tools_reply("inspect_evidence", {

@@ -167,7 +167,9 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
         graph = pack.get("cognition_graph") or {"nodes": [], "relations": []}
         nodes = {node["ref"]: node for node in graph["nodes"]}
         projected = {row["evidence_id"] for row in pack["evidence_summary"]}
-        assert len(projected) == 24
+        assert not projected
+        assert len(pack["evidence_catalog"]) == 24
+        assert all("fact" not in row for row in pack["evidence_catalog"])
         if turn == 1:
             assert "status" not in json.dumps(menu["propose_hypotheses"]["parameters"])
             sources = {
@@ -294,7 +296,7 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
             )
             assert len(graph["relations"]) == 7
             assert (
-                payload["decision_input"]["conclusion_readiness"][refs["h1"]]["e_gate"]
+                payload["context_pack"]["conclusion_readiness"][refs["h1"]]["e_gate"]
                 != "SATISFIED"
             )
             snapshots["versions"] = graph

@@ -380,7 +380,7 @@ async def test_reordered_and_duplicated_issues_stop_as_the_same_failure():
 def test_model_context_compacts_capabilities_without_losing_data():
     from copy import deepcopy
 
-    from anthill.diagnosis.agents.native_tools import compact_model_context
+    from anthill.diagnosis.agents.native_tools import project_workbench
 
     schema = {
         "title": "Read", "description": "detail " * 100, "type": "object",
@@ -392,7 +392,7 @@ def test_model_context_compacts_capabilities_without_losing_data():
         "required": ["table"], "additionalProperties": False,
     }
     original = {"available_capabilities": [{"operation": "READ", "parameters": schema}]}
-    context = compact_model_context(deepcopy(original))
+    context = project_workbench(deepcopy(original))
     parameters = context["available_capabilities"][0]["parameters"]
     assert parameters["required"] == ["table"]
     assert parameters["properties"]["table"]["enum"] == ["loc-rib"]

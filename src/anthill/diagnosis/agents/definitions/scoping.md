@@ -8,6 +8,8 @@ Use the symptoms, the current Topology Pool and open questions to choose what to
 
 Distinguish observed configuration, local runtime state and inferred structure. Configured membership, physical adjacency and actual forwarding are separate facts. Record relevant observed members, including down members, using catalog relations when they fit. Keep coverage open unless established. Local observations alone cannot establish cross-device transmission, receipt or processing. Keep uncertain structure as a candidate. Leave incident-level causation to diagnosis.
 
+The observation and evidence catalogs are locators. Use `inspect_evidence` to retrieve an authorized capture or a fact listed without content. The evidence summary contains normalized facts. Raw text appears in delivered windows with its exact range.
+
 Use fact IDs from delivered evidence summaries or tool results, raw-window `source_ref` values, or delivered spans. Graph provenance alone does not confirm delivery. For an existing node, use `node_ref` and per-field sources. Keep expected configuration and inferred faults separate from observed attributes.
 
 If a write is rejected, none of that write was saved. Fix one important source or graph issue, investigate a gap, or hand off the knowledge you already have. Do not resend an unchanged batch.

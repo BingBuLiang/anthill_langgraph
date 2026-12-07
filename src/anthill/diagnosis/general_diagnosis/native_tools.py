@@ -75,12 +75,12 @@ _GRAPH_TOOLS = {"propose_hypotheses", "revise_hypothesis", "submit_claims"}
 
 def diagnosis_native_tools(payload: dict) -> list[dict]:
     """Build an exposure snapshot; Host admission remains authoritative."""
-    decision = payload.get("decision_input") or {}
-    availability = decision.get("action_availability") or {}
+    view = payload.get("context_pack") or {}
+    availability = view.get("action_availability") or {}
     names = set(_ACTIONS)
     if payload.get("final_turn"):
         names &= {"conclude", "abstain"}
-        readiness = decision.get("conclusion_readiness")
+        readiness = view.get("conclusion_readiness")
         if readiness is not None and not any(
             row.get("e_gate") == "SATISFIED"
             for row in readiness.values()
@@ -88,8 +88,8 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
             names.discard("conclude")
     if availability.get("VERIFY_OPEN", {}).get("available") is False:
         names.discard("verify_open")
-    operations = payload.get("context_pack", {}).get("task_constraints", {}).get("allowed_operations", ())
-    pool = payload.get("context_pack", {}).get("evidence_access_options", {})
+    operations = view.get("task_constraints", {}).get("allowed_operations", ())
+    pool = view.get("evidence_access_options", {})
     pool_exhausted = (pool.get("remaining") or {}).get("EVIDENCE_ACCESS") == 0
     if READ_CLI not in operations:
         names.discard("read_cli")

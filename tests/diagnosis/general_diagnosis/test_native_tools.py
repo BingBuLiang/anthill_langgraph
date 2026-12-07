@@ -78,7 +78,7 @@ def test_cli_is_not_exposed_to_gda_but_legacy_contract_remains_valid():
 
 
 def test_read_gate_hides_physical_read_tool_only():
-    tools = diagnosis_native_tools({"decision_input": {"action_availability": {
+    tools = diagnosis_native_tools({"context_pack": {"action_availability": {
         "network_read_unavailable_reason": "GDA_READS_AWAIT_FIRST_HANDOFF",
     }}})
     names = {item["function"]["name"] for item in tools}

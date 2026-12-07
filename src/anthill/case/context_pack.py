@@ -36,9 +36,9 @@ from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import RELATION_SPECS, RelationOrigin
+from anthill.contracts.relations import RELATION_SPECS, RelationOrigin, object_fingerprint
 from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.scoping import PremiseStatus, RelationApplicability
+from anthill.contracts.scoping import PremiseStatus, RelationApplicability, TopologySupport
 from anthill.evidence.ledger import source_observation_ids
 from anthill.network.capabilities import CapabilityRegistry, ReadCapability, capability_parameters
 from anthill.network.context import TopologyPool
@@ -131,11 +131,25 @@ def build_context_pack(
     selected_groups = _select_relation_groups(
         projection, hints, requested_relations, recent_read_refs, specific_topology_hints,
     )
+    observation_by_ref = {row.observation_id: row for row in observations}
+
+    def source_order(source: TopologySupport) -> tuple:
+        return (
+            source.origin.value,
+            tuple(sorted(_observation_key(observation_by_ref[ref])
+                         for ref in source.observation_refs if ref in observation_by_ref)),
+            source.declared_source_refs,
+            source.reasons,
+        )
+
     visible_groups = selected_groups[:limit]
     relations = tuple(
         edge_detail(
-            tuple(row for row in group.rows if row.source.applicability is RelationApplicability.CURRENT),
-            group.summary.conflicting_relation_refs,
+            sorted(
+                (row for row in group.rows if row.source.applicability is RelationApplicability.CURRENT),
+                key=lambda row: source_order(row.source),
+            ),
+            tuple(sorted(group.summary.conflicting_relation_refs, key=network_view.semantic_key)),
             group.summary.compositions,
         )
         for group in visible_groups
@@ -146,6 +160,7 @@ def build_context_pack(
             row.id not in requested_relations,
             not bool(specific_topology_hints & _selection_tokens(row.object)),
             not bool(hints & _selection_tokens(row.object)),
+            object_fingerprint(row.object),
         ),
     )
     source_refs = {ref for item in relations for source in item.sources for ref in source.evidence_refs}
@@ -164,12 +179,25 @@ def build_context_pack(
         and permitted_context_material is not None and permitted_context_material(ref)
         and _epoch_match(record.version, target) is EpochMatch.MATCH
     }
+    def evidence_key(record: EvidenceRecord) -> tuple:
+        source = observation_by_ref.get(record.observation_id)
+        # Raw fact metadata embeds capture identities. Its source gives the stable command and bytes.
+        return (
+            record.capability or "",
+            record.subject_key if record.fact.get("kind") not in {"raw_cli", VRP_TOPOLOGY_FACT} else "",
+            record.origin.value,
+            _observation_key(source) if source else (),
+            json.dumps(record.fact, sort_keys=True, ensure_ascii=False)
+            if record.fact.get("kind") != "raw_cli" else "",
+            record.version.observed_at.isoformat() if record.version.observed_at else "",
+        )
+
     def fact_rank(ref: str) -> tuple:
         row = active[ref]
         obj = ObjectRef.model_validate(row.fact["object"])
         specific = bool(specific_topology_hints & _selection_tokens(obj))
         return (not specific, obj.object_type != "INTERFACE", row.origin is not EvidenceOrigin.EXPLICIT_CONFIG,
-                -len(row.fact.get("attributes", {})), obj.identity.get("device", ""), ref)
+                -len(row.fact.get("attributes", {})), object_fingerprint(obj), evidence_key(row))
 
     priority_facts = {ref: index for index, ref in enumerate(sorted(scoped_facts, key=fact_rank)[:max(1, limit // 2)])}
     source_refs.update(scoped_facts)
@@ -179,7 +207,7 @@ def build_context_pack(
         ref for ref in read_refs if _evidence_matches(active[ref], hints, capabilities)
     }
     recent_detail = set(sorted(
-        read_refs, key=lambda ref: (ref not in relevant_read_refs, active[ref].subject_key),
+        read_refs, key=lambda ref: (ref not in relevant_read_refs, evidence_key(active[ref])),
     )[:max(1, limit // 2)])
     detail_ids.update(recent_detail)
     evidence = _select_evidence(
@@ -195,6 +223,11 @@ def build_context_pack(
             record.evidence_id not in read_refs,
             record.evidence_id not in active,
             _epoch_match(record.version, target) is not EpochMatch.MATCH,
+            not _evidence_matches(record, hints, capabilities),
+            -(observation_by_ref[record.observation_id].collected_at.timestamp()
+              if record.observation_id in observation_by_ref and observation_by_ref[record.observation_id].collected_at
+              else 0),
+            evidence_key(record),
         )
     )
     # P2-1 谱系去重：对**当前 Case 的全部活跃证据**（而非被 limit 裁切的可见子集）
@@ -254,12 +287,19 @@ def build_context_pack(
     )
     visible_observations = tuple(
         row
-        for row in reversed(observations)
+        for row in observations
         if row.case_id == case.case_id and task.can_read(row.device)
         and row.operation in task.allowed_operations - task.denied_operations
     )
     focused_observations = set(selection.observation_refs)
-    ordered_observations = sorted(visible_observations, key=lambda row: row.observation_id not in focused_observations)
+    if read_feedback is not None:
+        focused_observations.add(read_feedback.observation_id)
+    ordered_observations = sorted(visible_observations, key=lambda row: (
+        row.observation_id not in focused_observations,
+        not bool(_normalized((row.device,)) & hints),
+        -(row.collected_at.timestamp() if row.collected_at else 0),
+        _observation_key(row),
+    ))
     summaries = tuple(
         ObservationSummary(
             observation_id=row.observation_id,
@@ -267,6 +307,7 @@ def build_context_pack(
             operation=row.operation,
             status=row.status,
             collected_at=row.collected_at,
+            command=_observed_command(row),
             error_code=row.error_code,
             raw_archive_status=row.raw_archive_status,
             raw_archive_error=row.raw_archive_error,
@@ -421,7 +462,29 @@ def _select_relation_groups(
         )),
         not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows),
         not any(recent.intersection(row.source.evidence_refs) for row in group.rows),
+        group.rows[0].key,
+        tuple(sorted(map(object_fingerprint, (
+            group.rows[0].original_source, group.rows[0].original_target,
+        )))),
     ))
+
+
+def _observed_command(row: ObservationRecord) -> str | None:
+    command = row.payload.get("executed_command") or row.payload.get("command")
+    if not isinstance(command, str) and row.request is not None:
+        command = row.request.args.get("command")
+    return command if isinstance(command, str) else None
+
+
+def _observation_key(row: ObservationRecord) -> tuple:
+    request = row.request
+    return (
+        row.device.casefold(), row.operation, _observed_command(row) or "",
+        json.dumps((request.args, request.scope.model_dump(mode="json")), sort_keys=True)
+        if request else "",
+        row.status.value, row.error_code or "",
+        tuple(sorted((stream.stream, stream.digest) for stream in row.raw_output_refs)),
+    )
 
 
 def _normalized(values: Sequence[str | None]) -> set[str]:

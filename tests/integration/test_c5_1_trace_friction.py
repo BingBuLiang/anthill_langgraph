@@ -135,7 +135,7 @@ async def test_q1_replanning_allows_one_optional_ref_correction(tmp_path, monkey
         if stage == 5:
             assert payload["replanning"]
             assert (
-                payload["decision_input"]["investigation_progress"]["consecutive_no_progress"] == 3
+                payload["context_pack"]["investigation_progress"]["consecutive_no_progress"] == 3
             )
             return propose(ref=bad_ref)
         if stage == 6:
@@ -157,7 +157,7 @@ async def test_q1_replanning_allows_one_optional_ref_correction(tmp_path, monkey
         if outcome == "corrected":
             assert payload["committed_hypothesis_refs"]
             assert (
-                payload["decision_input"]["investigation_progress"]["consecutive_no_progress"] == 0
+                payload["context_pack"]["investigation_progress"]["consecutive_no_progress"] == 0
             )
         else:
             assert payload["required_stop"] == "NO_PROGRESS"

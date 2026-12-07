@@ -13,6 +13,8 @@ from test_p4_a_1_vertical_slices import (
     inspect_stdout,
 )
 
+from gda_fixtures import material_index
+
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -322,8 +324,8 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
                     "scope": option["scope"], "args": option["args"], "purpose": "Check the local route.",
                 }}}
             elif verifier == 4:
-                [evidence] = payload["context"]["evidence_summary"]
-                assert "raw_text" not in evidence["fact"]
+                [evidence] = material_index(payload["context"])
+                assert "fact" not in evidence and evidence["content_kind"] == "RAW_CAPTURE"
                 content = {"action": inspect_stdout(evidence["observation_id"], target["prefix"])}
             else:
                 window = payload["evidence_working_set"][0]
@@ -337,7 +339,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
         if system.startswith("# General Diagnosis Agent"):
             general += 1
             if general == 1:
-                assert payload["decision_input"]["action_availability"]["VERIFY_OPEN"] == {
+                assert payload["context_pack"]["action_availability"]["VERIFY_OPEN"] == {
                     "available": True, "target_devices": ["CE"],
                 }
                 return reply("propose_hypotheses", {"hypotheses": [
@@ -465,9 +467,9 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, mon
                     "device": "CE", "command": "show running-config bgpd", "purpose": "Check import rules.",
                 }})
             if phase == 2:
-                raw = next(row for row in context["evidence_summary"]
+                raw = next(row for row in context["evidence_catalog"]
                            if row["observation_id"] != refs["route_source"]
-                           and row["fact"].get("kind") == "raw_cli")
+                           and row["content_kind"] == "RAW_CAPTURE")
                 refs.update(config_source=raw["observation_id"], config=raw["evidence_id"])
                 return tools_reply("inspect_evidence", {
                     "request": inspect_stdout(raw["observation_id"], needle)["request"],
@@ -484,7 +486,7 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, mon
         if general == 1:
             return tools_reply("read_network", READ_ROUTE)
         if general == 2:
-            [row] = pack["evidence_summary"]
+            [row] = material_index(pack)
             refs.update(route_source=row["observation_id"], route_evidence=row["evidence_id"])
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "mechanism": "Complete withdrawal", "rationale": "Possible source issue.",

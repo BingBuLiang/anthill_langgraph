@@ -68,6 +68,7 @@ from anthill.contracts.goals import (
 from anthill.contracts.scoping import (
     ScopingGoal,
 )
+from anthill.diagnosis.agents.native_tools import suppress_delivered_fact_duplicates
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.general_diagnosis.supervisor import (
     AbstainAction,
@@ -958,23 +959,17 @@ class TurnAdmissionService:
                     "knowledge_refs": list(self.projector.general_knowledge),
                 },
             )
-        # Config groups share fields but include a distinct Evidence ID per entry.
-        evidence_rows = [
-            ({**row["common"], **entry, "fact": {
-                **row["common"].get("fact", {}), **entry.get("fact", {}),
-            }} if row.get("group_type") == "shared_config_evidence" else entry)
-            for row in wire.get("evidence_summary", [])
-            for entry in (row["evidence"] if row.get("group_type") == "shared_config_evidence"
-                          else [row])
-        ]
         general_basis = {
-            row["evidence_id"] for row in evidence_rows
-            if row.get("active", True) and row.get("epoch_match") != "MISMATCH"
-            and (fact := row.get("fact"))
-            and (fact.get("kind") != "raw_cli" or (
-                session.access and session.access.delivered_answer_receipts(row["observation_id"])
-            ))
+            row["evidence_id"] for row in wire.get("evidence_summary", ())
+            if row.get("active", True) and row.get("epoch_match") != "MISMATCH" and row.get("fact")
         }
+        if session.access:
+            general_basis.update(
+                row["evidence_id"] for row in wire.get("evidence_catalog", ())
+                if row["content_kind"] == "RAW_CAPTURE" and row["active"]
+                and row["epoch_match"] != "MISMATCH"
+                and session.access.delivered_answer_receipts(row["observation_id"])
+            )
         if session.access:
             general_basis.update(
                 row["span_id"] for row in wire.get("retained_spans", [])
@@ -1097,6 +1092,20 @@ class TurnAdmissionService:
                 ]}
             result["evidence_access_feedback"] = checked
             batch_feedback.append(checked)
+        wire = suppress_delivered_fact_duplicates(wire, feedback, *batch_feedback)
+        restored_reports = {
+            report["report_ref"]
+            for item in (feedback, *batch_feedback)
+            if isinstance(item, dict)
+            for report in item.get("verification_reports", ())
+            if report.get("report_ref") and report.get("rationale")
+        }
+        if restored_reports and "verification_reports" in wire:
+            wire["verification_reports"] = [
+                report for report in wire["verification_reports"]
+                if report["report_ref"] not in restored_reports
+            ]
+        payload["context_pack"] = wire
         handoffs, handoff_ranges = self._general_handoffs(invocation, scoping_preview=not terminal)
         all_feedback = [row for row in (feedback, *batch_feedback, *handoffs) if row is not None]
 
@@ -1125,13 +1134,13 @@ class TurnAdmissionService:
         if self.progress.verification_settlement is not None:
             if access.planned_new_handoff(windows):
                 self.progress.pending_evidence_progress = True
-                payload["decision_input"]["investigation_progress"][
+                payload["context_pack"]["investigation_progress"][
                     "awaiting_evidence_confirmation"
                 ] = True
             else:
                 self.settle_unconfirmed_progress()
-                progress = self.projector.investigation_progress(current)
-                payload["decision_input"]["investigation_progress"] = progress
+                progress = self.projector.investigation_progress()
+                payload["context_pack"]["investigation_progress"] = progress
         raw_cost = sum(access.projection_bytes(row) for row in all_feedback) + access.raw_bytes({"windows": windows})
         remaining.update({key: value for key, value in access.remaining().items() if isinstance(value, int)})
         remaining["MODEL_RAW_BYTES"] -= raw_cost
@@ -1234,7 +1243,7 @@ class TurnAdmissionService:
             "tools": payload.get("available_tools", []),
             "combinations": payload.get("call_combinations"),
             "required_stop": payload.get("required_stop"),
-            "action_availability": (payload.get("decision_input") or {}).get("action_availability"),
+            "action_availability": (payload.get("context_pack") or {}).get("action_availability"),
             "planned_remaining": payload.get("remaining_after_planned_dispatch"),
             "actual_remaining": {
                 resource.value: self.session.budget.available(resource)
@@ -1242,8 +1251,9 @@ class TurnAdmissionService:
             },
         })
         if payload.get("replanning"):
-            progress = payload["decision_input"]["investigation_progress"]
-            self.progress.begin_replanning(progress["conditional_paths"], invocation)
+            context = self.projector.model_context
+            assert context is not None
+            self.progress.begin_replanning(self.projector.replanning_paths(context), invocation)
 
     def record_correction(self, payload: dict[str, JsonValue]) -> None:
         session = self.session

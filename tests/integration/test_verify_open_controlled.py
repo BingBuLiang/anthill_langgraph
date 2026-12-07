@@ -5,6 +5,8 @@ import json
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import PREFIX, READ_ROUTE, ROUTE_SCOPE, SCOPING, completion, events, run_case, tools_reply
 
+from gda_fixtures import material_index
+
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
 
@@ -33,7 +35,7 @@ async def test_direct_report_supports_non_configuration_conclusion(tmp_path, mon
         if len(gda) == 1:
             return tools_reply("read_network", READ_ROUTE)
         if len(gda) == 2:
-            [item] = pack["evidence_summary"]
+            [item] = material_index(pack)
             refs.update(evidence=item["evidence_id"], observation=item["observation_id"])
             return tools_reply("inspect_evidence", {"request": inspect_stdout(
                 refs["observation"], PREFIX,

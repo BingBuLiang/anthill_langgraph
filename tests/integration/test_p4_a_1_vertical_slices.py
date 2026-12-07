@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from native_tool_fixture import native_call, native_payload, report_material
 
+from gda_fixtures import material_index
+
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.policies.resolution import HostPolicy
@@ -170,8 +172,8 @@ class DirectRouteModel:
                 "device": "CE", "operation": "READ_BGP_ROUTE", "scope": self.route_scope,
                 "args": {"prefix": self.prefix}, "purpose": "Inspect CE route",
             })
-        if self.calls == 2 and pack.get("evidence_summary"):
-            evidence = pack["evidence_summary"][0]
+        if self.calls == 2 and (materials := material_index(pack)):
+            evidence = materials[0]
             self.evidence_id = evidence["evidence_id"]
             self.observation_id = evidence["observation_id"]
             return native_call("inspect_evidence", {"request": inspect_stdout(

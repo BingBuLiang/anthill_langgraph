@@ -25,7 +25,6 @@ from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.entrypoints.cli import main
@@ -481,12 +480,13 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
 
             assert role == "diagnosis.general"
             revision = payload["diagnosis_revision"]
-            context = ContextPack.model_validate(payload["context_pack"])
-            scope = context.investigation_scope
-            assert not scope.protocol_domains
+            context = payload["context_pack"]
+            scope = context["investigation_scope"]
+            assert not scope["protocol_domains"]
             state = {}
             if revision in {1, 3, 4}:
-                evidence_refs = [summary.evidence_id for summary in context.evidence_summary]
+                evidence_refs = [row["evidence_id"] for key in ("evidence_summary", "evidence_catalog")
+                                 for row in context.get(key, ())]
                 if revision != 4:
                     assert evidence_refs
                 dependency = {1: "ISP", 3: "ORIGIN", 4: "CLIENT"}[revision]
@@ -504,11 +504,11 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
                 return validate_scripted_turn(schema, payload, {**state, "action": {"kind": "ABSTAIN", "reason": "Pivot budget is exhausted."}})
             device = "CE" if revision == 0 else "ISP"
             if device == "ISP":
-                assert set(scope.observation_targets) == {"CE", "ISP"}
+                assert set(scope["observation_targets"]) == {"CE", "ISP"}
                 data["inspect"] = {"stdout": inspect_row("isp")}
                 fake_docker.scenario_path.write_text(json.dumps(data), encoding="utf-8")
             else:
-                assert scope.observation_targets == ("CE",)
+                assert scope["observation_targets"] == ["CE"]
             return validate_scripted_turn(schema, payload, {**state, "action": {
                 "kind": "READ_NETWORK",
                 "request": {
@@ -641,13 +641,13 @@ async def test_p0a_direct_read_guards_and_feedback(
                 return validate_scripted_turn(schema, payload, {"seed_hints": ["CE"]})
             assert role == "diagnosis.general"
             rev = payload["diagnosis_revision"]
-            context = ContextPack.model_validate(payload["context_pack"])
+            context = payload["context_pack"]
             turn = {}
             if rev == 0:
                 if mode == "out-of-focus-excluded":
-                    assert device not in context.investigation_scope.observation_targets
-                    assert device in context.task_constraints.excluded_fault_targets
-                    assert device in context.task_constraints.readable_devices
+                    assert device not in context["investigation_scope"]["observation_targets"]
+                    assert device in context["task_constraints"]["excluded_fault_targets"]
+                    assert device in context["task_constraints"]["readable_devices"]
                 if mode == "stale":
                     with store.transaction() as tx:
                         current = tx.get(case_id)
@@ -685,18 +685,18 @@ async def test_p0a_direct_read_guards_and_feedback(
                 return validate_scripted_turn(schema, payload, turn | {"action": action_payload})
 
             if mode == "invalidated-resample" and rev == 1:
-                assert context.read_feedback is not None
-                for ref in context.read_feedback.evidence_refs:
+                assert context.get("read_feedback") is not None
+                for ref in context["read_feedback"].get("evidence_refs"):
                     ledger.mark_invalid(ref, "source version superseded")
                 return schema.model_validate({"action": {"kind": "READ_NETWORK", "request": {
                     **read, "refresh_reason": "The prior capture was invalidated.",
                 }}})
             if mode in {"unreachable", "timeout"}:
-                assert context.read_feedback is not None
+                assert context.get("read_feedback") is not None
                 expected_execution = "TIMED_OUT" if mode == "timeout" else "FAILED"
-                assert context.read_feedback.status == expected_execution
-                assert context.read_feedback.error_code == reason
-                assert not context.read_feedback.evidence_refs
+                assert context["read_feedback"].get("status") == expected_execution
+                assert context["read_feedback"].get("error_code") == reason
+                assert not context["read_feedback"].get("evidence_refs")
             return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "ABSTAIN", "reason": "The remaining cause is unknown."}})
 
     allowed_ops = {"READ_BGP_ROUTE"} if mode != "denied-operation" else {"READ_DEVICE_CONFIG"}
@@ -828,24 +828,25 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
                     },
                 })
 
-            context = ContextPack.model_validate(payload["context_pack"])
-            assert context.read_feedback is not None
-            assert context.read_feedback.status == "SUCCEEDED"
-            assert all(item.fact["kind"] == "raw_cli" for item in context.evidence_summary)
-            (summary,) = context.observation_summary
-            assert summary.observation_id == context.read_feedback.observation_id
-            assert summary.status == "SUCCEEDED" and summary.error_code is None
-            assert summary.normalization_status == normalization
-            assert summary.raw_archive_status == archive
+            context = payload["context_pack"]
+            assert context.get("read_feedback") is not None
+            assert context["read_feedback"].get("status") == "SUCCEEDED"
+            assert not context.get("evidence_summary")
+            assert all(item["content_kind"] == "RAW_CAPTURE" for item in context.get("evidence_catalog", ()))
+            (summary,) = context["observation_summary"]
+            assert summary.get("observation_id") == context["read_feedback"].get("observation_id")
+            assert summary.get("status") == "SUCCEEDED" and summary.get("error_code") is None
+            assert summary.get("normalization_status") == normalization
+            assert summary.get("raw_archive_status") == archive
             if mode == "archive-failure":
                 assert payload["required_stop"] == "RAW_OUTPUT_ARCHIVE_FAILED"
-                assert not summary.raw_output_refs
-                assert summary.raw_archive_error == "RAW_OUTPUT_WRITE_FAILED"
+                assert not summary.get("raw_output_refs")
+                assert summary.get("raw_archive_error") == "RAW_OUTPUT_WRITE_FAILED"
             else:
-                out, err = summary.raw_output_refs
-                assert out.digest == sha256(stdout).hexdigest()
-                assert err.digest == sha256(b"").hexdigest() and err.captured_bytes == 0
-                assert out.capture_complete and err.capture_complete
+                out, err = summary.get("raw_output_refs")
+                assert out.get("digest") == sha256(stdout).hexdigest()
+                assert err.get("digest") == sha256(b"").hexdigest() and err.get("captured_bytes") == 0
+                assert out.get("capture_complete") and err.get("capture_complete")
             assert "Vlanif" not in json.dumps(payload["context_pack"])
             return validate_scripted_turn(schema, payload, empty | {"action": {"kind": "ABSTAIN", "reason": "No applicable semantic evidence."}})
 
@@ -920,9 +921,9 @@ async def test_p0c_raw_only_evidence_is_recalled_and_inspected_by_diagnosis(
 
             assert role == "diagnosis.general"
             rev = payload["diagnosis_revision"]
-            ctx = ContextPack.model_validate(payload["context_pack"])
+            ctx = payload["context_pack"]
             turn = {}
-            reply = ctx.evidence_access_feedback
+            reply = ctx.get("evidence_access_feedback")
             windows = payload.get("evidence_working_set", [])
             def inspect(**action):
                 return validate_scripted_turn(schema, payload, turn | {
@@ -932,7 +933,7 @@ async def test_p0c_raw_only_evidence_is_recalled_and_inspected_by_diagnosis(
             if rev in {0, 1, 2}:
                 if rev == 2:
                     assert payload.get("admission_feedback") is None
-                    assert ctx.read_feedback is not None and ctx.read_feedback.reused
+                    assert ctx.get("read_feedback") is not None and ctx["read_feedback"].get("reused")
                 return validate_scripted_turn(schema, payload, turn | {
                     "action": {
                         "kind": "READ_NETWORK",
@@ -945,7 +946,7 @@ async def test_p0c_raw_only_evidence_is_recalled_and_inspected_by_diagnosis(
                     },
                 })
             if rev == 3:
-                assert ctx.remaining_budget[BudgetResource.NETWORK_READ] == 0
+                assert payload["remaining_after_planned_dispatch"]["NETWORK_READ"] == 0
                 return inspect(operation="list_observations", capability="READ_DEVICE_CONFIG")
             if rev == 4:
                 assert reply is not None and not reply["normalized_evidence_refs"]
@@ -1156,10 +1157,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                     "unresolved": goal["structural_unknowns"],
                 }})
             assert role == "diagnosis.general"
-            from anthill.contracts.scoping import ScopingResult
-
-            handoff = payload["context_pack"].get("scoping_result")
-            scoping_result = ScopingResult.model_validate(handoff) if handoff else None
+            scoping_result = payload["context_pack"].get("scoping_result")
             empty = {}
             revision = payload["diagnosis_revision"]
             if revision == 0 and mode in {"invalid-hypothesis", "foreign-span"}:
@@ -1179,7 +1177,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 return validate_scripted_turn(schema, payload, empty | {"action": {"kind": "DELEGATE_SCOPING", "goal": goal}})
             assert revision == 1
             if mode in rejections:
-                assert scoping_result.goal.mode == "INITIAL_SCOPE"
+                assert scoping_result["goal"]["mode"] == "INITIAL_SCOPE"
                 assert payload["admission_feedback"]["code"] == rejections[mode]
             else:
                 assert scoping_result is not None
@@ -1189,12 +1187,12 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                     "bad-relation": "SCOPING_NO_PROGRESS",
                 }.get(mode)
                 if stop:
-                    assert scoping_result.stop_reason == stop
-                assert scoping_result.outcome != "ANSWERED"
-                assert scoping_result.unresolved == tuple(goal["structural_unknowns"])
-                assert not scoping_result.topology_refs
+                    assert scoping_result.get("stop_reason") == stop
+                assert scoping_result["outcome"] != "ANSWERED"
+                assert scoping_result["unresolved"] == goal["structural_unknowns"]
+                assert not scoping_result.get("topology_refs")
                 if mode == "advice-only":
-                    assert scoping_result.summary.startswith("The link is reported")
+                    assert scoping_result["summary"].startswith("The link is reported")
             return validate_scripted_turn(schema, payload, empty | {"action": {"kind": "ABSTAIN", "reason": "Relevant structure remains unknown."}})
 
     result = await VerificationCaseApplication(
@@ -1330,14 +1328,13 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                     "action": {"kind": "DELEGATE_SCOPING", "goal": goal},
                 })
             if rev == 2:
-                assert ctx["scoping_result"]["physical_reads"] == 1
                 return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "READ_NETWORK", "request": read | {
                     "device": "ISP", "purpose": "Find new structural material at the peer.",
                 }}})
             if rev == 3:
                 assert ctx["read_feedback"]["request"]["device"] == "ISP"
                 return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "DELEGATE_SCOPING", "goal": goal}})
-            assert rev == 4 and ctx["scoping_result"]["physical_reads"] == 0
+            assert rev == 4
             return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "ABSTAIN", "reason": "The structural premise remains open."}})
 
     result = await VerificationCaseApplication(
@@ -1354,6 +1351,7 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
     assert sum("vtysh" in call for call in fake_docker.calls()) == 3
     with store.transaction(write=False) as tx:
         assert len(tx.observations(case_id)) == 3
+        assert [row.physical_reads for row in tx.scoping_results(case_id) if row.goal.mode != "INITIAL_SCOPE"] == [1, 0]
 
 @pytest.mark.parametrize("tool", ["read_network", "read_cli"])
 async def test_gda_cannot_combine_first_hypothesis_with_a_physical_read(tmp_path, monkeypatch, tool):

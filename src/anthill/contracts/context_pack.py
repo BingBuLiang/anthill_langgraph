@@ -332,6 +332,7 @@ class ObservationSummary(StrictModel):
     device: str
     operation: str
     status: ObservationStatus
+    command: str | None = None
     collected_at: datetime | None = None
     error_code: str | None = None
     raw_archive_status: ArchiveStatus | None = None

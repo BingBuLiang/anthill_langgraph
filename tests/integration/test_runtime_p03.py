@@ -82,8 +82,8 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
                     "args": {"section": "bgp"}, "purpose": "Review the BGP import policy",
                 })
             if hva == 2:
-                [record] = [row for row in payload["context"]["evidence_summary"]
-                            if row["fact"].get("kind") == "raw_cli"]
+                [record] = [row for row in payload["context"]["evidence_catalog"]
+                            if row["content_kind"] == "RAW_CAPTURE"]
                 material = record["evidence_id"]
                 return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": material}})
             if hva == 3:

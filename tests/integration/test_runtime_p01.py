@@ -8,15 +8,15 @@ import openai
 import pytest
 from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT, ENDPOINT, LAB, _fake_docker, inspect_stdout
 
-from gda_fixtures import verifier_evidence_feedback
+from gda_fixtures import material_index, verifier_evidence_feedback
 
 from anthill.case.application import VerificationCaseApplication
+from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import DELEGATED_SCOPING_LIMITS, ScopingLimits
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
-from anthill.diagnosis.general_diagnosis import supervisor
 from anthill.infrastructure.agent_backends import structured_openai
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.network.environment import LabEnvironment
@@ -135,14 +135,14 @@ async def test_gda_completion_acknowledges_exact_material_before_tool_parsing(
     tmp_path, monkeypatch, invalid,
 ):
     if invalid == "cropped":
-        compact = supervisor._compact_diagnosis_view
+        project = DiagnosisContextProjector.model_input
 
-        def crop(pack, decision):
-            pack = compact(pack, decision)
+        def crop(self, context):
+            pack = project(self, context)
             pack.pop("evidence_access_feedback", None)
             return pack
 
-        monkeypatch.setattr(supervisor, "_compact_diagnosis_view", crop)
+        monkeypatch.setattr(DiagnosisContextProjector, "model_input", crop)
 
     requests = []
     material = {}
@@ -159,7 +159,7 @@ async def test_gda_completion_acknowledges_exact_material_before_tool_parsing(
             case 1:
                 return tools_reply("read_network", READ_ROUTE)
             case 2:
-                [row] = pack["evidence_summary"]
+                [row] = material_index(pack)
                 material.update(row)
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(
                     row["observation_id"], PREFIX,
@@ -253,7 +253,7 @@ async def test_gda_unconfirmed_request_retries_under_budget_and_keeps_prior_deli
         turns.append(payload)
         if len(turns) == 1:
             return tools_reply("read_network", READ_ROUTE)
-        [row] = pack["evidence_summary"]
+        [row] = material_index(pack)
 
         def read(low, high):
             return tools_reply("inspect_evidence", {"request": {
@@ -338,14 +338,14 @@ async def test_native_open_to_rca_requires_independent_support(
 
 
     if relation == "report":
-        compact = supervisor._compact_diagnosis_view
+        project = DiagnosisContextProjector.model_input
 
-        def omit_graph(pack, decision):
-            pack = compact(pack, decision)
+        def omit_graph(self, context):
+            pack = project(self, context)
             pack.pop("cognition_graph", None)
             return pack
 
-        monkeypatch.setattr(supervisor, "_compact_diagnosis_view", omit_graph)
+        monkeypatch.setattr(DiagnosisContextProjector, "model_input", omit_graph)
 
     def provider(request):
         nonlocal general, verifier, gda_anchor, gda_receipt, report_ref, basis
@@ -354,6 +354,7 @@ async def test_native_open_to_rca_requires_independent_support(
         payload = json.loads(messages[-1]["content"])
         if "tools" not in wire and not general:
             return completion(content=SCOPING)
+        wire_requests.append({"request": wire, "request_bytes": len(request.content)})
         if not mixed and not wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             assert wire["parallel_tool_calls"] is False
         else:
@@ -364,10 +365,9 @@ async def test_native_open_to_rca_requires_independent_support(
                 tool["function"]["name"] for tool in wire["tools"]
             }
             verifier += 1
-            wire_requests.append({"request": wire, "request_bytes": len(request.content)})
             assert payload["goal"]["verification_scope"] in {"FULL_MECHANISM", "PREMISE_ONLY"}
-            raw = next(row for row in payload["context"]["evidence_summary"]
-                       if row["fact"].get("kind") == "raw_cli")
+            raw = next(row for row in payload["context"]["evidence_catalog"]
+                       if row["content_kind"] == "RAW_CAPTURE")
             if verifier == 1:
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(raw["observation_id"], "deny 5")["request"]})
             if verifier == 2:
@@ -406,7 +406,7 @@ async def test_native_open_to_rca_requires_independent_support(
         if relation == "stale" and general == 8:
             assert payload["admission_feedback"]["code"] == "REASONING_CONTEXT_CHANGED"
             return tools_reply("abstain", {"reason": "Reassess the invalidated configuration."})
-        raw = next(row for row in pack["evidence_summary"] if row["fact"].get("kind") == "raw_cli")
+        raw = next(row for row in pack["evidence_catalog"] if row["content_kind"] == "RAW_CAPTURE")
         if general == 2:
             return tools_reply("inspect_evidence", {
                 "request": inspect_stdout(raw["observation_id"], "deny 5")["request"],
@@ -448,6 +448,8 @@ async def test_native_open_to_rca_requires_independent_support(
         if general == 6:
             report = payload["feedback"]
             assert report["status"] == state and report["execution_outcome"] == "COMPLETED"
+            assert not any(row["report_ref"] == report["report_ref"]
+                           for row in pack.get("verification_reports", ()))
             assert report["coverage"] == ("PREMISE_ONLY" if relation == "unrelated" else "FULL_MECHANISM")
             assert report["basis_refs"] == ([basis] if relation else [])
             if relation == "report":
@@ -618,7 +620,7 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
         general += 1
         if general == 1:
             return tools_reply("read_network", READ_ROUTE)
-        rows = payload["context_pack"]["evidence_summary"]
+        rows = material_index(payload["context_pack"])
         if general == 2:
             [route] = rows
             route_ref = route["evidence_id"]
@@ -631,8 +633,8 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
                 "purpose": "Find the configuration",
             })
         if general == 4:
-            raw_ref = next(row["evidence_id"] for row in rows
-                           if row.get("fact", {}).get("kind") == "raw_cli"
+            raw_ref = next(row["evidence_id"] for row in payload["context_pack"]["evidence_catalog"]
+                           if row["content_kind"] == "RAW_CAPTURE"
                            and row["evidence_id"] != route_ref)
             if problem == "NOT_FOUND":
                 raw_ref = "ev:missing"
@@ -750,7 +752,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                 material = verifier_evidence_feedback(payload, messages)
                 assert material["operation"] == "read"
                 assert material["status"] in {"OK", "ALREADY_IN_CONTEXT", "OMITTED"}, material
-                [previous] = [row for row in payload["context"]["evidence_summary"]
+                [previous] = [row for row in material_index(payload["context"])
                               if row["evidence_id"] == basis]
                 assert previous["fact"]["peers"][0]["peer"] == "192.0.2.6"
                 return tools_reply("report", {
@@ -767,7 +769,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                 assert feedback["discovery_report"]["unresolved"] == ["No applicable neighborhood report."]
             if collect:
                 assert any(ref.startswith("topology:edge:") for ref in feedback["discovery_report"]["topology_refs"])
-                [record] = [row for row in payload["context"]["evidence_summary"]
+                [record] = [row for row in material_index(payload["context"])
                             if row["fact"].get("peers")]
                 basis = record["evidence_id"]
                 windows = [row for row in payload["evidence_working_set"]
@@ -890,8 +892,8 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
                     "args": {"section": "bgp"}, "purpose": "Inspect the applicable import rule.",
                 })
             if verifier == 2:
-                source = next(row for row in payload["context"]["evidence_summary"]
-                              if row.get("fact", {}).get("kind") == "raw_cli")
+                source = next(row for row in payload["context"]["evidence_catalog"]
+                              if row["content_kind"] == "RAW_CAPTURE")
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(
                     source["observation_id"], "route-map FROM-ISP",
                 )["request"]})
@@ -1071,8 +1073,8 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
                 return tools_reply("read_network", read)
             phase = hva if not already_collected else hva + 1
             if phase == 2:
-                [row] = [row for row in payload["context"]["evidence_summary"]
-                         if row["fact"].get("kind") == "raw_cli"]
+                [row] = [row for row in payload["context"]["evidence_catalog"]
+                         if row["content_kind"] == "RAW_CAPTURE"]
                 observed.update(row)
                 if not automatic_projection:
                     if archive_only:
@@ -1184,7 +1186,7 @@ async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
         wires.append(wire)
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
-        rows = payload["context_pack"]["evidence_summary"]
+        rows = material_index(payload["context_pack"])
         match len(wires):
             case 1:
                 return tools_reply("read_network", READ_ROUTE)
@@ -1342,7 +1344,7 @@ async def test_gda_sdk_working_set_charges_each_dispatch_and_only_confirms_envel
         if len(gda_requests) == 1:
             return tools_reply("read_network", READ_ROUTE)
         if len(gda_requests) == 2:
-            [row] = payload["context_pack"]["evidence_summary"]
+            [row] = material_index(payload["context_pack"])
             if interrupt == "input_limit":
                 monkeypatch.setattr(structured_openai, "MAX_INPUT_BYTES", 1)
             return tools_reply("inspect_evidence", {"request": {
@@ -1403,7 +1405,7 @@ async def test_gda_sdk_reprojection_and_repeat_do_not_reset_no_progress(tmp_path
         if calls == 1:
             return tools_reply("read_network", READ_ROUTE)
         if calls == 2:
-            [route] = payload["context_pack"]["evidence_summary"]
+            [route] = material_index(payload["context_pack"])
         if payload["required_stop"] == "NO_PROGRESS":
             return tools_reply("abstain", {"reason": "The same bytes were already confirmed."})
         return tools_reply("inspect_evidence", {"request": {
@@ -1483,7 +1485,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
             case 1:
                 return tools_reply("read_network", READ_ROUTE)
             case 2:
-                [row] = payload["context_pack"]["evidence_summary"]
+                [row] = material_index(payload["context_pack"])
                 source["route"] = row["observation_id"]
                 if mode == "partial":
                     database = SQLiteDomainStore(tmp_path / "p01.db")
@@ -1499,7 +1501,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
                     "args": {"section": "bgp"}, "purpose": "Collect a second fixture observation",
                 })
             case 3:
-                rows = payload["context_pack"]["evidence_summary"]
+                rows = material_index(payload["context_pack"])
                 source["config"] = next(row["observation_id"] for row in rows
                                         if row["observation_id"] not in {source["route"], bad_id})
                 tail = [("inspect_evidence", read(source["config"], 0, 24))]
@@ -1931,7 +1933,6 @@ async def test_invalid_verification_goal_identifies_public_field(
 
 
 async def test_dispatched_mechanism_revision_must_still_be_current(tmp_path, monkeypatch):
-    from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 
     project = DiagnosisContextProjector.model_input
     projector = None

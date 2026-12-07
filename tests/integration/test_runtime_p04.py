@@ -4,6 +4,7 @@ import json
 
 import pytest
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
+from gda_fixtures import material_index
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
@@ -32,8 +33,8 @@ async def test_native_evaluation_correction_after_config_delivery(tmp_path, monk
                     "args": {"section": "bgp"}, "purpose": "Inspect the configured policy.",
                 })
             if verifier == 2:
-                source = next(row for row in payload["context"]["evidence_summary"]
-                              if row["fact"].get("kind") == "raw_cli")
+                source = next(row for row in payload["context"]["evidence_catalog"]
+                              if row["content_kind"] == "RAW_CAPTURE")
                 return tools_reply("inspect_evidence", {
                     "request": {"operation": "inspect", "ref": source["evidence_id"]},
                 })
@@ -232,7 +233,7 @@ async def test_internal_projection_preserves_pending_evidence_delivery(tmp_path,
                 "args": {"section": "bgp"}, "purpose": "Check local configuration.",
             })
         if general == 2:
-            [row] = payload["context_pack"]["evidence_summary"]
+            [row] = material_index(payload["context_pack"])
             return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": row["evidence_id"]}})
         assert "deny 5" in payload["evidence_working_set"][0]["text"]
         return tools_reply("abstain", {"reason": "Operational evidence remains outstanding."})

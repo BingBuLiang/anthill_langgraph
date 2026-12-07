@@ -129,7 +129,7 @@ async def test_initial_returns_parser_knowledge_to_formal_gda_without_writes(tmp
         assert all(limit in handoff["limitations"] for limit in limitations)
         assert handoff["outcome"] == "PARTIAL"
         assert handoff["topology_refs"] and handoff["evidence_refs"] and handoff["observation_refs"]
-        assert pack["topology"]["nodes"] and pack["topology"]["edges"] and pack["evidence_summary"]
+        assert pack["topology"]["nodes"] and pack["topology"]["edges"] and pack["evidence_catalog"]
         assert {"leads", "context_needs"}.isdisjoint(pack)
     scoping_receipts, gda_receipts = (
         {row["receipt_id"] for row in events(result, "evidence_window_delivered")

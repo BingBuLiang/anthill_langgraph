@@ -84,7 +84,7 @@ def measure(calls):
                                   if row["role"] == "tool")
         payload = loads(messages[-1]["content"])
         context = payload.get("context_pack", payload.get("context", {}))
-        decision = payload.get("decision_input", {})
+        decision = payload.get("context_pack", {})
         progress = payload.get("progress", {})
         graph = context.get("cognition_graph") or {}
         windows = payload.get("evidence_working_set", [])

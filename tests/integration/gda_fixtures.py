@@ -15,3 +15,8 @@ def verifier_evidence_feedback(payload, messages):
             if feedback := loads(message["content"]).get("evidence_access_feedback"):
                 return feedback
     return {}
+
+
+def material_index(workbench):
+    """Return all evidence references available for lookup in a model request."""
+    return (*workbench.get("evidence_summary", ()), *workbench.get("evidence_catalog", ()))

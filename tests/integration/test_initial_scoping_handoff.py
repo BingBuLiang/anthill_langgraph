@@ -6,7 +6,7 @@ from inspect import isawaitable
 from json import dumps
 
 import pytest
-from gda_fixtures import validate_scripted_turn
+from gda_fixtures import material_index, validate_scripted_turn
 from pydantic import ValidationError
 from test_diagnose_entry import LAB, _peer_summary, scenario, write_dotenv
 from test_p4_a_2_vertical_slices import event_rows
@@ -313,8 +313,9 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     assert pack["task_constraints"]["excluded_fault_targets"] == ["ISP"]
     assert pack["device_platforms"] == {"CE": "frr", "ISP": "frr"}
     assert not pack.get("device_capabilities", {}).get("CE", {}).get(READ_BGP_PEER_STATUS)
-    assert pack["remaining_budget"]["NETWORK_READ"] == 7
-    assert payload["remaining_llm_calls"] == pack["remaining_budget"]["LLM_CALL"] == 14
+    assert payload["remaining_after_planned_dispatch"]["NETWORK_READ"] == 7
+    assert payload["remaining_llm_calls"] == 14
+    assert payload["remaining_after_planned_dispatch"]["LLM_CALL"] == 13
     assert pack["evidence_summary"][0]["fact"]["peers"][0]["state"] == "Established"
     assert "raw_text" not in pack["evidence_summary"][0]["fact"]
     [relation] = pack["topology"]["edges"]
@@ -417,7 +418,7 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     assert model.roles == ["diagnosis.scoping"] * 6 + ["diagnosis.general"] * 2
     pack = model.first_gda["context_pack"]
     [window] = delivered
-    assert pack["evidence_summary"]
+    assert material_index(pack)
     assert not pack.get("knowledge_slices")
     assert any(
         row["skill_id"] == "diagnostic.ospf" and not row.get("loaded_sections")
@@ -655,7 +656,7 @@ async def test_physical_budget_and_model_turn_limits(
         assert model.native_tools[0] == {"return_result"}
         assert scoping["physical_reads"] == 0
         assert model.first_gda["remaining_llm_calls"] == 14
-    assert model.first_gda["context_pack"]["remaining_budget"]["NETWORK_READ"] >= 2
+    assert model.first_gda["remaining_after_planned_dispatch"]["NETWORK_READ"] >= 2
 
 
 async def test_scoping_reserves_global_model_calls(tmp_path, monkeypatch, fake_docker):
@@ -745,7 +746,7 @@ async def test_initial_scoping_handoff_without_automatic_probe(
     assert sum("exec" in call for call in fake_docker.calls()) == 1 + 0
     pack = model.first_gda["context_pack"]
     assert set(update["topology_refs"]) <= set(pack["scoping_result"]["topology_refs"])
-    assert pack["remaining_budget"]["NETWORK_READ"] == 7 - 0
+    assert model.first_gda["remaining_after_planned_dispatch"]["NETWORK_READ"] == 7
     assert "discovery_feedback" not in pack
     reopened = SQLiteDomainStore(store.path, read_only=True)
     with reopened.transaction(write=False) as tx:
@@ -931,7 +932,7 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
         pack = payload["context_pack"]
         assert "evidence_access_feedback" not in pack
         (observation,) = pack["observation_summary"]
-        assert pack["evidence_summary"]
+        assert material_index(pack)
         return EMPTY_TURN | {"action": {"kind": "INSPECT_EVIDENCE", "request": {
             "operation": "read", "observation_ids": [observation["observation_id"]],
             "stream": "stdout", "line": 1,
@@ -960,7 +961,7 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
     )
     pack = model.first_gda["context_pack"]
     assert "evidence_access_feedback" not in pack
-    assert pack["evidence_summary"]
+    assert material_index(pack)
     assert pack["scoping_result"]["outcome"] == outcome
     if raw and raw_enabled:
         receipts = event_rows(result, "evidence_window_delivered")
@@ -1146,7 +1147,7 @@ async def test_scoping_raw_budget_keeps_gda_handoff_available(tmp_path, monkeypa
         protocol="ospf",
         limits=ScopingLimits(max_raw_bytes=len(RAW.encode())),
     )
-    assert model.first_gda["context_pack"]["evidence_summary"]
+    assert material_index(model.first_gda["context_pack"])
     assert "evidence_access_feedback" not in model.first_gda["context_pack"]
     assert event_rows(result, "scoping_result")[0]["budget_used"]["MODEL_RAW_BYTES"] == len(RAW.encode())
     deliveries = event_rows(result, "evidence_window_delivered")
@@ -1169,7 +1170,7 @@ async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_sou
 
     def submit_corrected(payload):
         assert model.tool_result["feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
-        [evidence] = payload["context_pack"]["evidence_summary"]
+        [evidence] = material_index(payload["context_pack"])
         return {
             "submit_topology_update": {"objects": [{
                 **identity, "basis_refs": [evidence["evidence_id"]],

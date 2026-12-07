@@ -6,6 +6,8 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import CONFIG, LOCALIZATION, SCOPING, completion, events, run_case, tools_reply
 
+from gda_fixtures import material_index
+
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
@@ -143,7 +145,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 "args": {"section": "bgp"}, "purpose": "Read policy configuration.",
             })
         if turn == 2:
-            raw = next(row for row in pack["evidence_summary"] if row["fact"]["kind"] == "raw_cli")
+            raw = next(row for row in pack["evidence_catalog"] if row["content_kind"] == "RAW_CAPTURE")
             refs.update(observation=raw["observation_id"], anchor=raw["evidence_id"])
             return tools_reply("inspect_evidence", {
                 "request": inspect_stdout(raw["observation_id"], "route-map FROM-ISP")["request"],
@@ -217,7 +219,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         if turn == (7 if scenario == "scope_revised" else 6):
             assert ("read_network" in tools) is (scenario != "id_only")
             if scenario == "scope_revised":
-                readiness = payload["decision_input"]["conclusion_readiness"][refs["hypothesis"]]
+                readiness = payload["context_pack"]["conclusion_readiness"][refs["hypothesis"]]
                 assert readiness["eligible_hva_report_refs"] == []
             if scenario == "stale":
                 with SQLiteDomainStore(tmp_path / "p01.db").transaction() as tx:
@@ -426,8 +428,8 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                 if len(hva) == 1:
                     return tools_reply("read_network", read_config)
                 if len(hva) == 2:
-                    raw = next(row for row in payload["context"]["evidence_summary"]
-                               if row["fact"]["kind"] == "raw_cli")
+                    raw = next(row for row in payload["context"]["evidence_catalog"]
+                               if row["content_kind"] == "RAW_CAPTURE")
                     refs.update(source=raw["observation_id"], raw=raw["evidence_id"])
                     return tools_reply("inspect_evidence", {
                         "request": inspect_stdout(refs["source"], needle)["request"],
@@ -642,7 +644,7 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
                 "purpose": "Observe the relevant configuration.",
             })
         if general == 2:
-            raw = next(row for row in pack["evidence_summary"] if row["fact"]["kind"] == "raw_cli")
+            raw = next(row for row in pack["evidence_catalog"] if row["content_kind"] == "RAW_CAPTURE")
             observations.update(source=raw["observation_id"], raw=raw["evidence_id"])
             return tools_reply("inspect_evidence", {
                 "request": inspect_stdout(raw["observation_id"], "FROM-ISP")["request"],
@@ -762,8 +764,8 @@ async def test_only_full_refutation_requires_an_independent_review(tmp_path, mon
                     "args": {"section": "bgp"}, "purpose": "Retrieve the independent policy capture.",
                 })
             if step == 2:
-                raw = next(row for row in payload["context"]["evidence_summary"]
-                           if row["fact"]["kind"] == "raw_cli"
+                raw = next(row for row in payload["context"]["evidence_catalog"]
+                           if row["content_kind"] == "RAW_CAPTURE"
                            and row["observation_id"] not in refs["used_observations"])
                 refs["used_observations"].add(raw["observation_id"])
                 refs["sources"][needle] = raw["observation_id"]
@@ -786,7 +788,7 @@ async def test_only_full_refutation_requires_an_independent_review(tmp_path, mon
         if turns == 1:
             return tools_reply("read_network", READ_ROUTE)
         if turns == 2:
-            [route] = pack["evidence_summary"]
+            [route] = material_index(pack)
             refs.update(anchor=route["evidence_id"], used_observations={route["observation_id"]}, sources={})
             return tools_reply("inspect_evidence", {
                 "request": inspect_stdout(route["observation_id"], "10.10.10.0/24")["request"],

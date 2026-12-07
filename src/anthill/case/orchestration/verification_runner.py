@@ -1093,18 +1093,25 @@ class _VerificationAssignmentSession:
         self.delivered_verifier_evidence.update(
             row["evidence_id"] for row in context.get("evidence_summary", [])
             if row.get("active", True) and row.get("epoch_match") != "MISMATCH"
-            and (fact := row.get("fact"))
-            and (fact.get("kind") != "raw_cli" or (
-                self.verifier_access
-                and self.verifier_access.delivered_answer_receipts(row["observation_id"])
-            ))
+            and row.get("fact")
         )
-        if isinstance(feedback, dict) and feedback.get("active") is True:
-            normalized = feedback.get("normalized_evidence")
-            if (isinstance(normalized, dict) and normalized.get("fact")
-                    and feedback.get("epoch_match") != "HISTORICAL"):
-                self.delivered_verifier_evidence.add(normalized["evidence_id"])
-                self.verifier_material_in_context.add(normalized["evidence_id"])
+        if self.verifier_access is not None:
+            raw_refs = {
+                row["evidence_id"] for row in context.get("evidence_catalog", ())
+                if row["content_kind"] == "RAW_CAPTURE" and row["active"]
+                and row["epoch_match"] != "MISMATCH"
+                and self.verifier_access.delivered_answer_receipts(row["observation_id"])
+            }
+            self.delivered_verifier_evidence.update(raw_refs)
+            self.verifier_material_in_context.update(raw_refs)
+        for result in (payload, *results):
+            feedback = result.get("evidence_access_feedback")
+            if isinstance(feedback, dict) and feedback.get("active") is True:
+                normalized = feedback.get("normalized_evidence")
+                if (isinstance(normalized, dict) and normalized.get("fact")
+                        and feedback.get("epoch_match") != "HISTORICAL"):
+                    self.delivered_verifier_evidence.add(normalized["evidence_id"])
+                    self.verifier_material_in_context.add(normalized["evidence_id"])
         if context.get("knowledge_slices") and self.projected_knowledge and (
             not self.knowledge_deliveries
             or self.knowledge_deliveries[-1] != self.projected_knowledge

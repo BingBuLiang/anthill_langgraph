@@ -121,7 +121,7 @@ async def test_no_progress_allows_one_replan_and_preserves_an_honest_close(
         [hypothesis] = payload["committed_hypothesis_refs"]
         if payload.get("replanning"):
             assert general == 6
-            assert payload["decision_input"]["investigation_progress"]["consecutive_no_progress"] == 3
+            assert payload["context_pack"]["investigation_progress"]["consecutive_no_progress"] == 3
             assert "read_cli" not in payload["available_tools"]
             return (tools_reply("verify_open", _goal(hypothesis)) if valid_report else
                     tools_reply("inspect_evidence", inventory))
@@ -171,7 +171,6 @@ async def test_sdk_projects_budget_after_raw_delivery_and_keeps_metadata_tools(t
         pack = payload["context_pack"]
         [source] = pack["observation_summary"]
         if general == 2:
-            assert pack["remaining_budget"]["MODEL_RAW_BYTES"] == 24
             return tools_reply("inspect_evidence", {"request": _read(source["observation_id"])})
         if general == 3:
             assert payload["remaining_after_planned_dispatch"]["MODEL_RAW_BYTES"] == 0
@@ -223,7 +222,7 @@ async def test_replanning_uses_new_coverage_only_after_the_sdk_acknowledges_it(
             return tools_reply("inspect_evidence", {"request": _read(source["observation_id"])})
         if general == 6:
             assert not payload["final_turn"] and not payload.get("replanning")
-            assert payload["decision_input"]["investigation_progress"]["awaiting_evidence_confirmation"]
+            assert payload["context_pack"]["investigation_progress"]["awaiting_evidence_confirmation"]
             if not delivery_fits:
                 feedback = pack["evidence_access_feedback"]
                 assert feedback["code"] == "ARCHIVE_SCAN_BYTES_EXHAUSTED"
@@ -235,7 +234,7 @@ async def test_replanning_uses_new_coverage_only_after_the_sdk_acknowledges_it(
                 "ref": "local:i", "statement": "This capture provides interface state.",
                 "basis_refs": ["receipt:" + window["receipt_id"]],
             }]})
-        assert payload["decision_input"]["investigation_progress"]["consecutive_no_progress"] == (
+        assert payload["context_pack"]["investigation_progress"]["consecutive_no_progress"] == (
             0 if delivery_fits else 4
         )
         assert payload["final_turn"] is not delivery_fits

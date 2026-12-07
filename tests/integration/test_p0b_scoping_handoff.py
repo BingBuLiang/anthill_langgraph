@@ -3,6 +3,8 @@
 from test_initial_scoping_handoff import BGP_READ, CLI, EMPTY_TURN, RAW, Model, run
 from test_p4_a_2_vertical_slices import event_rows
 
+from gda_fixtures import material_index
+
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 
 
@@ -41,7 +43,7 @@ async def test_origin_loc_rib_handoff_delivers_general_receipt(tmp_path, monkeyp
         return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "Further investigation needed."}}
 
     def finish(payload):
-        assert payload["context_pack"]["evidence_summary"]
+        assert material_index(payload["context_pack"])
         return {"return_result": {"summary": "Origin Loc-RIB observed.", "sufficiency": "SUFFICIENT"}}
 
     model = OriginModel([{"read_network": {"device": "ORIGIN", "operation": READ_BGP_ROUTE,
@@ -98,7 +100,7 @@ async def test_scoping_raw_automatically_delivered_before_general_citation(
     tmp_path, monkeypatch, fake_docker,
 ):
     def scoping_finish(payload):
-        assert payload["context_pack"]["evidence_summary"]
+        assert material_index(payload["context_pack"])
         return {"return_result": {
                 "summary": "Observed local adjacency.", "unresolved": ["Remote side"]}}
 
@@ -125,7 +127,7 @@ async def test_handoff_denied_raw_does_not_authorize_evidence_citation(
     tmp_path, monkeypatch, fake_docker,
 ):
     def finish_scoping(payload):
-        assert payload["context_pack"]["evidence_summary"]
+        assert material_index(payload["context_pack"])
         return {"return_result": {
             "summary": "Local adjacency observed.", "unresolved": ["Remote side"]}}
 

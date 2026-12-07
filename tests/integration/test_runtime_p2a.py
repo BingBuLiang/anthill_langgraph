@@ -8,6 +8,8 @@ import httpx
 import pytest
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+from gda_fixtures import material_index
+
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
@@ -193,7 +195,7 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
         if gda == 1:
             return tools_reply("read_cli", {"request": CLI})
         if gda == 2:
-            [origin] = payload["context_pack"]["evidence_summary"]
+            [origin] = material_index(payload["context_pack"])
             return tools_reply(
                 "inspect_evidence",
                 {
@@ -385,7 +387,7 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
             return tools_reply("propose_hypotheses", {"hypotheses": [HYPOTHESIS]})
         if gda == 2:
             assert "read_cli" not in names and "verify_open" in names
-            availability = payload["decision_input"]["action_availability"]
+            availability = payload["context_pack"]["action_availability"]
             assert (
                 availability["network_read_unavailable_reason"] == "GDA_READS_AWAIT_FIRST_HANDOFF"
             )

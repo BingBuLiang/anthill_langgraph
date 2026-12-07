@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from gda_fixtures import validate_scripted_turn
+from gda_fixtures import material_index, validate_scripted_turn
 from native_tool_fixture import native_call, native_payload
 from pydantic import BaseModel
 from test_p4_a_1_vertical_slices import inspect_stdout
@@ -192,7 +192,7 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
                     "args": {"prefix": "10.10.10.10/32", "semantics": "exact_prefix"},
                     "purpose": "Check CE Loc-RIB before forming a hypothesis.",
                 })
-            [row] = pack["evidence_summary"]
+            [row] = material_index(pack)
             if rev == 1:
                 return native_call("inspect_evidence", {"request": inspect_stdout(row["observation_id"])["request"]})
             if rev == 2:

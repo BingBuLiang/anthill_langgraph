@@ -179,6 +179,16 @@ class TopologyPool(StrictModel):
                     changes[ref] = sorted(fields)
         return changes
 
+    def semantic_key(self, ref: str) -> tuple:
+        """Order known graph objects without depending on Case-bound identities."""
+        if ref in self.nodes:
+            return "", object_fingerprint(self.nodes[ref].object)
+        edge = self.edges[ref]
+        endpoints = tuple(map(object_fingerprint, self.endpoints(edge)))
+        if not RELATION_SPECS[edge.relation_type].directed:
+            endpoints = tuple(sorted(endpoints))
+        return edge.relation_type.value, *endpoints
+
     def node_id(self, ref: ObjectRef) -> str:
         return topology_id("node", self.case_id, object_fingerprint(ref))
 

@@ -343,8 +343,35 @@ def compact_schema(
     }
 
 
-def compact_model_context(context: dict) -> dict:
-    """Remove duplicate material only when the same source is present in this projection."""
+def project_workbench(context: dict) -> dict:
+    """Separate projected facts from locators on all three model views."""
+    facts, catalog = [], []
+    for row in context.get("evidence_summary", ()):
+        fact = row.get("fact")
+        if fact and fact.get("kind") != "raw_cli":
+            facts.append(row)
+        else:
+            catalog.append({
+                "evidence_id": row["evidence_id"],
+                "observation_id": row["observation_id"],
+                "subject_key": row["subject_key"],
+                "origin": row["origin"],
+                "active": row.get("active", True),
+                "epoch_match": row.get("epoch_match"),
+                "content_kind": "RAW_CAPTURE" if fact else "FACT_LOCATOR",
+            })
+    if "evidence_summary" in context:
+        context["evidence_summary"] = facts
+    if catalog:
+        context["evidence_catalog"] = catalog
+    hypotheses = {
+        row["ref"]: row for row in context.get("epistemic_state", {}).get("hypotheses", ())
+    }
+    for node in (context.get("cognition_graph") or {}).get("nodes", ()):
+        if node.get("kind") == "hypothesis" and (summary := hypotheses.get(node["ref"])):
+            for key in ("mechanism", "rationale"):
+                if key in summary and node.get(key) == summary[key]:
+                    node.pop(key, None)
     constraints = context.get("task_constraints", {})
     if not {"READ_DEVICE_CONFIG", "READ_CLI"}.intersection(
         constraints.get("allowed_operations", ())
@@ -387,6 +414,28 @@ def compact_model_context(context: dict) -> dict:
             for item in capabilities
         ]
     return context
+
+
+def suppress_delivered_fact_duplicates(view: dict, *feedbacks: object) -> dict:
+    """Prefer explicit, active inspection content when its fact also occurs in the view."""
+    inspected = {
+        row["evidence_id"]: row["fact"]
+        for feedback in feedbacks
+        if isinstance(feedback, dict) and feedback.get("active")
+        and feedback.get("epoch_match") != "HISTORICAL"
+        and isinstance(row := feedback.get("normalized_evidence"), dict) and row.get("fact")
+    }
+    if not inspected:
+        return view
+    filtered = [
+        row for row in view.get("evidence_summary", ())
+        if not (
+            row.get("active", True) and row.get("epoch_match") != "MISMATCH"
+            and (explicit := inspected.get(row["evidence_id"]))
+            and all(explicit.get(key) == value for key, value in row["fact"].items())
+        )
+    ]
+    return {**view, "evidence_summary": filtered}
 
 
 _BASE_TOOLS = {

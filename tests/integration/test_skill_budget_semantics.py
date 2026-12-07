@@ -1,7 +1,7 @@
 """Skill requests in real diagnosis orchestration preserve network read capacity."""
 
 import pytest
-from gda_fixtures import validate_scripted_turn
+from gda_fixtures import material_index, validate_scripted_turn
 from test_p4_a_1_vertical_slices import _app
 
 from anthill.contracts.commands import StartDiagnosisCommand
@@ -48,12 +48,12 @@ async def test_t17_t18_t20_gda_skill_optional_at_different_stages(tmp_path, load
     calls = model.general
     assert len(calls) == (2 if load_stage == "never" else 3)
     packs = [call["context_pack"] for call in calls]
-    reads = [pack["remaining_budget"]["NETWORK_READ"] for pack in packs]
+    reads = [call["remaining_after_planned_dispatch"]["NETWORK_READ"] for call in calls]
     assert reads == ({"before_read": [6, 6, 5], "after_read": [6, 5, 5],
                       "never": [6, 5]}[load_stage])
     llm = [call["remaining_llm_calls"] for call in calls]
     assert all(a > b for a, b in zip(llm, llm[1:]))
-    assert packs[-1].get("evidence_summary")
+    assert material_index(packs[-1])
     assert not packs[0].get("knowledge_slices")
     if load_stage == "never":
         assert not any(row["kind"] == "skill_loaded" for row in result.diagnosis_trace)

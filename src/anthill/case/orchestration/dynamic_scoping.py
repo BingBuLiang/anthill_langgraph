@@ -30,6 +30,7 @@ from anthill.diagnosis.agents.native_tools import (
     error_result,
     exposed_tools,
     rejected_exchange,
+    suppress_delivered_fact_duplicates,
     tool_arguments,
     tool_calls,
     tool_failure,
@@ -400,6 +401,9 @@ async def investigate_structure(
                         )
                         sent["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
                     current = loads(projected[-1]["content"])
+                    current["context_pack"] = suppress_delivered_fact_duplicates(
+                        current["context_pack"], *(result for _, _, result in entries),
+                    )
 
                     def encode(windows: list[dict]) -> list[dict]:
                         if windows:

@@ -42,7 +42,7 @@ from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
-from anthill.diagnosis.agents.native_tools import compact_schema
+from anthill.diagnosis.agents.native_tools import compact_schema, project_workbench
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import (
     ScopingGoal,
@@ -268,7 +268,6 @@ class DiagnosisContextProjector:
         scoped_devices: frozenset[str] | None = None,
     ) -> ContextPack:
         session = self.session
-        active_ids = session.active_evidence_ids()
         state = self.current_epistemic() if goal is None else EpistemicStateSummary()
         scoping_evidence = (
             (*goal.evidence_refs, *evidence_refs)
@@ -289,20 +288,27 @@ class DiagnosisContextProjector:
                 )
             )
             if goal
-            else ()
+            else tuple(sorted({
+                *session.scope.observation_targets,
+                *(hint for symptom in session.case.task.goal.symptoms for hint in symptom.object_hints),
+                *(device for hypothesis in state.hypotheses
+                  if hypothesis.evidence_assessment != "REFUTED" for device in hypothesis.fault_targets),
+            }))
         )
-        observations = tuple(
-            row for row in session.committed_observations if permitted is None or permitted(row)
-        )
+        permits_source = permitted or session.permits_relation_source
+        observations = tuple(row for row in session.committed_observations if permits_source(row))
+        allowed_observations = {row.observation_id for row in observations}
+        access = role_access if goal else session.access
+        active = session.ledger.active_for_case(session.case.case_id)
+        active_ids = {row.evidence_id for row in active}
         ledger = session.ledger
-        if permitted is not None or any(
-            row.fact.get("kind") in ROUTE_PROJECTION_KINDS
-            for row in session.ledger.active_for_case(session.case.case_id)
+        if (
+            permitted is not None
+            or len(observations) != len(session.committed_observations)
+            or any(row.fact.get("kind") in ROUTE_PROJECTION_KINDS for row in active)
         ):
-            allowed_observations = {row.observation_id for row in observations}
-            access = role_access if goal else session.access
             ledger = InMemoryEvidenceLedger()
-            for row in session.ledger.active_for_case(session.case.case_id):
+            for row in active:
                 if (
                     source_observation_ids((row,)) <= allowed_observations
                     and (row.fact.get("kind") not in ROUTE_PROJECTION_KINDS
@@ -363,7 +369,7 @@ class DiagnosisContextProjector:
             evidence_detail_ids=tuple(
                 dict.fromkeys(
                     (
-                        *(ref for ref in scoping_evidence if ref in active_ids),
+                        *(ref for ref in scoping_evidence if ref in active_ids and ledger.get(ref) is not None),
                     )
                 )
             ),
@@ -570,9 +576,7 @@ class DiagnosisContextProjector:
                 operation["parameters"] = compact_schema(operation["parameters"], description_limit=120)
         for row in view.get("observation_summary", []):
             row.pop("epochs", None)
-        for row in view.get("evidence_summary", []):
-            row.pop("version", None)
-        return view
+        return project_workbench(view)
 
     def decision_input(self, context: ContextPack) -> DiagnosisDecisionInput:
         session = self.session
@@ -588,7 +592,7 @@ class DiagnosisContextProjector:
             constraints=tuple(sorted(session.case.task.excluded_fault_targets)),
         )
 
-    def model_input(self, context: ContextPack) -> JsonValue:
+    def model_input(self, context: ContextPack) -> dict:
         session = self.session
         self.model_context = context
         self.general_scoping = context.scoping_result
@@ -608,15 +612,45 @@ class DiagnosisContextProjector:
                     ],
                 },
             )
-        decision = self.decision_input(context).model_dump(mode="json")
         self.model_snapshot = (
             session.case.revision,
             context.investigation_scope.revision,
-            str(decision["evidence_version"]),
+            self.decision_input(context).evidence_version,
         )
-        for field in ("case_revision", "scope_revision", "evidence_version"):
-            decision.pop(field, None)
-        decision["conclusion_readiness"] = {}
+        view = context.model_dump(mode="json", exclude_defaults=True, include={
+            "question": True, "diagnosis_goal": True, "task_constraints": True,
+            "investigation_scope": True,
+            "inventory_devices": True, "omitted_inventory_devices": True,
+            "device_platforms": True, "device_capabilities": True,
+            "authorized_investigation": {"static_replay", "network_view_capabilities", "comparison_only_devices"},
+            "topology": True, "scoping_result": {
+                "outcome": True, "summary": True, "unresolved": True, "limitations": True,
+                "delegation_id": True, "topology_refs": True, "observation_refs": True,
+                "evidence_refs": True, "span_refs": True, "scoping_raw_coverage": True, "stop_reason": True,
+                "goal": {"mode", "objective"},
+            },
+            "observation_summary": True, "omitted_observations": True,
+            "evidence_summary": True, "omitted_evidence": True, "retained_spans": True,
+            "omitted_retained_spans": True, "cognition_graph": True,
+            "epistemic_state": {"hypotheses": {"__all__": {
+                "ref", "mechanism", "rationale", "fault_targets", "evidence_assessment", "mechanism_version",
+            }}},
+            "available_capabilities": True, "evidence_access_options": True,
+            "read_feedback": True, "evidence_access_feedback": True,
+            "skill_catalog": True, "omitted_skills": True, "knowledge_slices": True,
+            "omitted_knowledge_slices": True, "skill_feedback": True,
+        })
+        for key, fields in (
+            ("task_constraints", ("revision",)),
+            ("investigation_scope", ("scope_id", "revision")),
+        ):
+            for field in fields:
+                view.get(key, {}).pop(field, None)
+        view["evidence_summary"] = [
+            row for row in view.get("evidence_summary", ())
+            if row["fact"].get("kind") not in ROUTE_PROJECTION_KINDS
+        ]
+        view["conclusion_readiness"] = {}
         delivered = delivered_report_refs(session.trace.events)
         explicit_reports = set()
         if context.epistemic_state.hypotheses:
@@ -627,10 +661,13 @@ class DiagnosisContextProjector:
                 refs, refutations = proven_support(current)
                 refs &= delivered
                 explicit_reports.update(refutations & delivered)
+                latest = next((row.report_ref for row in reversed(current) if row.report_ref in delivered), None)
+                if latest:
+                    explicit_reports.add(latest)
                 newest_support = next((row.report_ref for row in reversed(current) if row.report_ref in refs), None)
                 if newest_support:
                     explicit_reports.add(newest_support)
-                decision["conclusion_readiness"][hypothesis_ref] = {
+                view["conclusion_readiness"][hypothesis_ref] = {
                     "eligible_hva_report_refs": sorted(refs),
                     "full_mechanism_refutation_refs": sorted(refutations),
                     "e_gate": (
@@ -640,7 +677,7 @@ class DiagnosisContextProjector:
                 }
         reports = [report for report in session.completed_reports.values() if report.report_ref in delivered]
         recent_refs = {report.report_ref for report in reports[-12:]} | explicit_reports
-        decision["verification_reports"] = [
+        view["verification_reports"] = [
             report_wire(report) if report.report_ref in explicit_reports else {
                 "report_ref": report.report_ref, "target_ref": report.target_ref,
                 "target_version": report.target_version, "coverage": report.coverage,
@@ -654,24 +691,21 @@ class DiagnosisContextProjector:
             if scope_key == self.progress.stall_scope()
         ]
         if current_stalls:
-            decision["stalled_investigations"] = {
+            view["stalled_investigations"] = {
                 "actions": list[JsonValue](current_stalls[-8:]),
                 "devices": list(self.progress.stalled_devices),
-                "alternative_targets": list[JsonValue](self.progress.stall_alternatives()),
-                "next_step": self.progress.stall_guidance(),
             }
-        decision["action_availability"] = self.action_availability(context)
-        decision["investigation_progress"] = self.investigation_progress(context)
-        return decision
+        view["action_availability"] = self.action_availability(context)
+        view["investigation_progress"] = self.investigation_progress()
+        return project_workbench(view)
 
-    def investigation_progress(self, context: ContextPack) -> dict[str, JsonValue]:
+    def investigation_progress(self) -> dict[str, JsonValue]:
         return {
             "consecutive_no_progress": self.progress.no_progress,
             "last_round": self.progress.last_round,
             "replanning_used": self.progress.replanning_used,
             "awaiting_evidence_confirmation": self.progress.pending_evidence_progress,
             **({
-                "conditional_paths": self.replanning_paths(context),
                 "guidance": (
                     "The last completed round added none of the tracked changes. "
                     "An OK archive reply may only reproduce confirmed material."
@@ -716,13 +750,9 @@ class DiagnosisContextProjector:
                 ),
                 "target_devices": list[JsonValue](verification_devices),
             },
-            "verification_request_guidance": (
-                "Use authorized material or an executable collection path. "
-            ),
             "authorized_network_operations": list[JsonValue](sorted(allowed_reads))
             if read_unavailable is None else [],
             "network_read_unavailable_reason": read_unavailable,
-            "remaining_network_reads": session.budget.available(BudgetResource.NETWORK_READ),
         }
         if read_unavailable == "GDA_READS_AWAIT_FIRST_HANDOFF":
             availability["read_gate_guidance"] = {

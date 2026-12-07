@@ -14,6 +14,8 @@ from test_runtime_p01 import (
     tools_reply,
 )
 
+from gda_fixtures import material_index
+
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.enums import CaseStatus
@@ -74,7 +76,7 @@ async def test_cognition_commit_and_independent_companions(tmp_path, monkeypatch
         if rounds == 1:
             return tools_reply("read_network", READ_ROUTE)
         if rounds == 2:
-            [evidence] = payload["context_pack"]["evidence_summary"]
+            [evidence] = material_index(payload["context_pack"])
             obs = evidence["observation_id"]
             return tools_reply("inspect_evidence", {"request": inspect_stdout(obs, PREFIX)["request"]})
         if rounds == 3:

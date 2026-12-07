@@ -17,6 +17,8 @@ from test_p4_a_1_vertical_slices import IndependentRouteModel, _app
 from test_runtime_p01 import completion, tools_reply
 from test_runtime_p2a import verification_report
 
+from gda_fixtures import material_index
+
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.commands import StartDiagnosisCommand
@@ -132,7 +134,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
         if step == 1:
             [window] = payload["evidence_working_set"]
             assert window["projection_source"] == "HANDOFF" and window["text"] == body
-            [source] = pack["evidence_summary"]
+            [source] = material_index(pack)
             refs.update(gda_receipt=window["receipt_id"], observation=source["observation_id"],
                         evidence=source["evidence_id"])
             return reply("inspect_evidence", {
@@ -153,7 +155,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
             refs["hypothesis"] = json.loads(result["content"])["local_refs"]["local:h"]
         hypothesis = refs["hypothesis"]
         pivot = 6 if mode == "recover" else 3
-        progress = payload["decision_input"]["investigation_progress"]
+        progress = payload["context_pack"]["investigation_progress"]
         if step <= pivot:
             assert "read_cli" not in tools
             assert progress["consecutive_no_progress"] == step - 3
@@ -439,7 +441,7 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
     assert any(row["kind"] == "scoping_read_admitted" for row in result["diagnosis_trace"])
     corrections = [t["admission_feedback"] for t in turns if t["admission_feedback"]]
     assert "INVESTIGATION_SWITCH_DEVICE_REQUIRED" in [row["code"] for row in corrections]
-    records = turns[-1]["decision_input"]["stalled_investigations"]["actions"]
+    records = turns[-1]["context_pack"]["stalled_investigations"]["actions"]
     assert {row["reason"] for row in records} == {
         "EMPTY_ARCHIVE_SEARCH", "PERMISSION_DENIED",
     }
@@ -744,7 +746,7 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                 if blocked:
                     assert payload["replanning"]
                     assert (
-                        payload["decision_input"]["investigation_progress"][
+                        payload["context_pack"]["investigation_progress"][
                             "consecutive_no_progress"
                         ]
                         == 3
@@ -778,7 +780,7 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                     assert "inspect_evidence" in tools and not payload["final_turn"]
                     assert payload["feedback"]["execution_outcome"] == "PARTIAL"
                     assert not payload["feedback"].get("report_ref")
-                    assert payload["decision_input"]["investigation_progress"][
+                    assert payload["context_pack"]["investigation_progress"][
                         "awaiting_evidence_confirmation"
                     ]
                     delivered = [row for row in windows if row["projection_source"] == "HANDOFF"]
@@ -794,7 +796,8 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                         return httpx.Response(503, json={"error": {"message": "fixture outage"}})
                     if scenario == "blocked_stale":
                         with SQLiteDomainStore(directory / "state.sqlite3").transaction() as tx:
-                            scope = tx.scope(payload["context_pack"]["case_id"])
+                            [case_id] = tx.case_ids()
+                            scope = tx.scope(case_id)
                             tx.replace_scope(
                                 scope.model_copy(update={"revision": scope.revision + 1}),
                                 expected_revision=scope.revision,
