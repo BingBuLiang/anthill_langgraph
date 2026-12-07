@@ -190,7 +190,7 @@ class DelegateScopingAction(StrictModel):
 
 class VerificationPremise(StrictModel):
     mode: Literal["premise"]
-    question: ProposalText
+    question: ProposalText = Field(description="One observable condition whose answer could change the diagnosis.")
     related_hypotheses: tuple[ProposalText, ...] = Field(
         default=(), max_length=4, description="Optional committed hyp: IDs from earlier submissions.",
     )
@@ -214,7 +214,7 @@ class _VerificationRequest(StrictModel):
 
 
 class VerifyOpenAction(_VerificationRequest):
-    """Call alone. Delegate a premise or a single committed mechanism for independent in-depth investigation. Use Host-issued hyp: IDs from earlier responses."""
+    """Call alone for independent in-depth investigation. Use premise to check a specific unresolved condition; related_hypotheses is optional. Use full_mechanism to evaluate one whole mechanism by its committed Host-issued hypothesis reference."""
 
     kind: Literal["VERIFY_OPEN"] = "VERIFY_OPEN"
     expected_decision_impact: ProposalText = Field(

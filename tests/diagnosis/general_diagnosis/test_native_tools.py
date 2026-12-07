@@ -27,7 +27,11 @@ def test_retired_writes_are_rejected_by_the_native_parser():
 def test_semantic_schema_appears_only_in_its_update_tool():
     tools = diagnosis_native_tools({})
     verify = next(t["function"] for t in tools if t["function"]["name"] == "verify_open")
-    assert "in-depth investigation" in verify["description"]
+    assert "related_hypotheses is optional" in verify["description"]
+    assert "committed Host-issued hypothesis reference" in verify["description"]
+    definitions = verify["parameters"]["$defs"]
+    assert set(definitions["VerificationPremise"]["required"]) == {"mode", "question"}
+    assert set(definitions["FullMechanism"]["required"]) == {"mode", "hypothesis"}
     for tool in tools:
         function = tool["function"]
         properties = function["parameters"]["properties"]
