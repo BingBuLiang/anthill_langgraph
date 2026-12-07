@@ -2,7 +2,6 @@
 
 import json
 
-import pytest
 import test_runtime_p01 as fixture
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
@@ -47,32 +46,13 @@ async def test_q1_combination_fault_target_and_minimal_proposal(tmp_path, monkey
         payload = json.loads(wire["messages"][-1]["content"])
         tools = {row["function"]["name"]: row["function"] for row in wire["tools"]}
         if stage == 1:
-            proposal = tools["propose_hypotheses"]
-            fields = proposal["parameters"]["$defs"]["ProposeHypothesis"]["properties"]
-            assert "local:<name>" in fields["ref"]["description"]
-            assert "formal hyp:" in fields["ref"]["description"]
-            assert "device IDs only" in fields["fault_targets"]["description"]
-            assert "Minimal input:" in proposal["description"]
-            assert (
-                "submit_claims or verify_open in a later response" in payload["call_combinations"]
-            )
-            return tools_reply(
-                "propose_hypotheses",
-                {"hypotheses": [CANDIDATE]},
-                ("submit_claims", {"claims": [{"ref": "local:c", "statement": "A local claim."}]}),
-            )
+            proposal = tools["hypothesize"]["parameters"]["$defs"]["Candidate"]
+            assert "ref" not in proposal["properties"]
+            assert set(proposal["required"]) == {"mechanism", "rationale", "fault_targets"}
+            return tools_reply("hypothesize", {"hypotheses": [CANDIDATE]})
         if stage == 2:
-            [issue] = payload["admission_correction"]["detail"]
-            assert issue["error_type"] == "SINGLE_ACTION_REQUIRED"
-            assert all(
-                term in issue["message"]
-                for term in (
-                    "propose_hypotheses",
-                    "submit_claims",
-                    "Host-issued hyp: IDs",
-                    "later response",
-                )
-            )
+            assert any(issue["field_path"] == "hypotheses[0].fault_targets"
+                       for issue in payload["admission_correction"]["detail"])
             return propose(fault_targets=["CE eth1"])
         if stage == 3:
             issue = payload["admission_feedback"]
@@ -80,17 +60,17 @@ async def test_q1_combination_fault_target_and_minimal_proposal(tmp_path, monkey
             assert issue["field_path"] == "hypotheses[0].fault_targets[0]"
             assert issue["value"] == "CE eth1"
             assert issue["allowed_fault_targets"] == ["CE"]
-            assert "Omit fault_targets" in issue["next_step"]
+            assert "permitted" in issue["next_step"]
             return propose(fault_targets=["ISP"])
         if stage == 4:
             assert payload["admission_feedback"]["code"] == "EXCLUDED_FAULT_TARGET"
-            return propose()
+            return propose(fault_targets=["CE"])
         assert stage == 5
         [hypothesis] = payload["context_pack"]["epistemic_state"]["hypotheses"]
         assert (
             hypothesis["ref"].startswith("hyp:") and hypothesis.get("evidence_assessment") is None
         )
-        assert hypothesis.get("fault_targets", []) == []
+        assert hypothesis["fault_targets"] == ["CE"]
         return tools_reply("abstain", {"reason": "The candidate has yet to be verified."})
 
     result, store = await run_case(
@@ -107,86 +87,6 @@ async def test_q1_combination_fault_target_and_minimal_proposal(tmp_path, monkey
         assert (
             sum(row["kind"] == "cognition_committed" for row in tx.diagnosis_events(result.case_id))
             == 1
-        )
-
-
-@pytest.mark.parametrize("outcome", ["corrected", "repeated", "paired", "call_budget"])
-async def test_q1_replanning_allows_one_optional_ref_correction(tmp_path, monkeypatch, outcome):
-    errors = []
-    stage = 0
-    bad_ref = "hyp:vrrp-dual-master-ip-conflict"
-
-    def provider(wire):
-        nonlocal stage
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        stage += 1
-        payload = json.loads(wire["messages"][-1]["content"])
-        if stage == 1:
-            return tools_reply(
-                "read_network",
-                {
-                    "device": "CE",
-                    "operation": "READ_DEVICE_CONFIG",
-                    "args": {"section": "bgp"},
-                    "purpose": "Collect local configuration.",
-                },
-            )
-        if stage in {2, 3, 4}:
-            return tools_reply("inspect_evidence", {"request": {"operation": "list_observations"}})
-        if stage == 5:
-            assert payload["replanning"]
-            assert (
-                payload["context_pack"]["investigation_progress"]["consecutive_no_progress"] == 3
-            )
-            return propose(ref=bad_ref)
-        if stage == 6:
-            issue = payload["admission_feedback"]
-            assert issue["field_path"] == "hypotheses[0].ref"
-            assert issue["invalid_refs"] == [bad_ref]
-            assert "Omit ref" in issue["next_step"]
-            if outcome != "call_budget":
-                assert payload["replanning_correction"]
-                assert payload["admission_correction"]["remaining_corrections"] == 1
-                assert set(payload["available_tools"]) == {"propose_hypotheses", "abstain"}
-                if outcome == "paired":
-                    return tools_reply(
-                        "propose_hypotheses",
-                        {"hypotheses": [CANDIDATE]},
-                        ("abstain", {"reason": "Closing the replay."}),
-                    )
-                return propose() if outcome == "corrected" else propose(ref=bad_ref)
-        if outcome == "corrected":
-            assert payload["committed_hypothesis_refs"]
-            assert (
-                payload["context_pack"]["investigation_progress"]["consecutive_no_progress"] == 0
-            )
-        else:
-            assert payload["required_stop"] == "NO_PROGRESS"
-            assert payload["available_tools"] == ["abstain"]
-            assert not payload["admission_correction"]["retryable"]
-            if outcome == "paired":
-                [issue] = payload["admission_correction"]["detail"]
-                assert issue["error_type"] == "SINGLE_ACTION_REQUIRED"
-        return tools_reply("abstain", {"reason": "Stop the controlled replay."})
-
-    result, store = await run_case(
-        tmp_path,
-        monkeypatch,
-        capture_assertions(provider, errors),
-        first_action_batch=True,
-        quotas={BudgetResource.LLM_CALL: 7 if outcome == "call_budget" else 16},
-    )
-    assert not errors, errors
-    assert result.status is CaseStatus.ABSTAINED
-    assert stage == (6 if outcome == "call_budget" else 7)
-    assert len(events(result, "diagnosis_replanning")) == 1
-    with store.transaction(write=False) as tx:
-        assert sum(
-            row["kind"] == "cognition_committed" for row in tx.diagnosis_events(result.case_id)
-        ) == (outcome == "corrected")
-        assert (
-            tx.budget(result.case_id, "VERIFICATION")[1].used[BudgetResource.LLM_CALL] == stage + 1
         )
 
 

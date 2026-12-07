@@ -2,8 +2,69 @@
 
 from json import dumps, loads
 
+named_refs: dict[str, str] | None = None
+
+
+def primitive_call(name, arguments):
+    """Encode older scripted domain actions as provider-facing P1 calls."""
+    renamed = {
+        "load_skill": "learn", "inspect_evidence": "look", "query_topology": "explore",
+        "return_result": "handoff", "submit_topology_update": "structure_update",
+        "request_verification_read": "request_scope", "revise_scope": "request_scope",
+        "delegate_scoping": "request_discovery", "revise_hypothesis": "revise",
+        "read_network": "observe", "read_cli": "observe", "submit_claims": "claim",
+        "propose_hypotheses": "hypothesize", "verify_open": "verify",
+        "conclude": "respond", "abstain": "respond",
+    }
+    if not isinstance(arguments, dict):
+        return renamed.get(name, name), arguments
+    if name in {"read_cli", "read_network"}:
+        return "observe", arguments.get("request", arguments)
+    if name in {"abstain", "conclude"}:
+        return "respond", {"decision": "abstain" if name == "abstain" else "complete", **arguments}
+    if name == "verify_open" and "goal" in arguments:
+        goal = arguments["goal"]
+        full = goal["mode"] == "full_mechanism"
+        purposes = {"FALSIFY_MECHANISM": "challenge", "DISTINGUISH_HYPOTHESES": "distinguish"}
+        return "verify", {
+            "coverage": goal["mode"],
+            "purpose": purposes.get(goal.get("purpose"), "confirm"),
+            "target_hypotheses": [goal["hypothesis"]] if full else goal.get("related_hypotheses", []),
+            "question": (goal.get("investigation_focus") or "Does the candidate mechanism explain the symptom?")
+            if full else goal["question"],
+            "rationale": arguments.get("expected_decision_impact", "Investigate the candidate independently."),
+            "focus": arguments["targets"],
+            **{key: arguments[key] for key in ("reference_cues", "cli_reads") if key in arguments},
+        }
+    if name == "propose_hypotheses":
+        if named_refs is not None:
+            named_refs.update({f"local:h{i}": row["ref"].removeprefix("local:")
+                               for i, row in enumerate(arguments["hypotheses"], start=1)
+                               if isinstance(row.get("ref"), str) and row["ref"].startswith("local:")})
+        return "hypothesize", {"hypotheses": [
+            {"fault_targets": ["CE"], **{
+                ("grounds" if key == "basis_refs" else key): value
+                for key, value in row.items() if key != "ref" or not str(value).startswith("local:")
+            }}
+            for row in arguments["hypotheses"]
+        ]}
+    if name == "submit_claims":
+        if not arguments.get("claims"):
+            return "relate", arguments
+        if named_refs is not None:
+            named_refs.update({f"local:c{i}": row["ref"].removeprefix("local:")
+                               for i, row in enumerate(arguments["claims"], start=1)
+                               if isinstance(row.get("ref"), str) and row["ref"].startswith("local:")})
+        return "claim", {**arguments, "claims": [
+            {key: value for key, value in row.items()
+             if key != "ref" or not str(value).startswith("local:")}
+            for row in arguments["claims"]
+        ]}
+    return renamed.get(name, name), arguments
+
 
 def native_call(name: str, arguments: dict | str, *, call_id: str = "fixture-call") -> dict:
+    name, arguments = primitive_call(name, arguments)
     return {
         "role": "assistant",
         "tool_calls": [{

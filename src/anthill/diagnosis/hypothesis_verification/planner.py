@@ -112,7 +112,7 @@ class ModelVerificationPlanner:
         discovery_available: bool = False,
         evidence_available: bool = True,
         request_read_available: Callable[[], bool] = lambda: False,
-        preflight_reads: Callable[[tuple[VerificationAction, ...]], None] = lambda _: None,
+        preflight_reads: Callable[[VerificationAction], None] = lambda _: None,
     ) -> None:
         if structured_retries < 0:
             raise ValueError("structured_retries must be non-negative")
@@ -360,6 +360,7 @@ class ModelVerificationPlanner:
                     )
                     self._exchange = []
                     calls = tool_calls(response)
+                    rejected = {}
                     try:
                         actions = validate_native_actions(
                             calls, exposed, verification_native_action,
@@ -370,7 +371,9 @@ class ModelVerificationPlanner:
                                     **binding, "invocation": invocation, **data,
                                 },
                             ),
-                            check_batch=self._check_batch,
+                            check_batch=check_verification_batch,
+                            rejected=rejected,
+                            preflight=self._check_batch_item,
                         )
                         if len(actions) == 1:
                             check_verification_batch(actions)
@@ -378,8 +381,10 @@ class ModelVerificationPlanner:
                         self._exchange = rejected_exchange("Previous verification action.", response, calls, failure)
                         raise
                     self._pending_message = response
+                    self._batch_results.update(rejected)
                     self._pending_actions.extend(sorted(
-                        ((tool["id"], action) for tool, action in zip(calls, actions, strict=True)),
+                        ((tool["id"], action) for tool, action in zip(calls, actions, strict=True)
+                         if action is not None),
                         key=lambda item: not isinstance(item[1], SubmitClaims),
                     ))
                     action = self.take_pending_action()
@@ -465,10 +470,9 @@ class ModelVerificationPlanner:
             return progress.remaining_budget
         return self._remaining_assignment_resources()
 
-    def _check_batch(self, actions: tuple[VerificationAction, ...]) -> None:
-        check_verification_batch(actions)
+    def _check_batch_item(self, action: VerificationAction) -> None:
         try:
-            self._preflight_reads(actions)
+            self._preflight_reads(action)
         except (ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
             raise tool_failure(
                 "VERIFICATION_BATCH_READ_NOT_AUTHORIZED", "tool_calls", str(exc),

@@ -44,17 +44,17 @@ def test_exposure_tracks_authorization_services_and_budget():
         cli_available=True, evidence_available=True, skills_available=True,
     )
     assert names(state) == {
-        "read_network", "read_cli", "inspect_evidence", "load_skill", "return_result",
-        "submit_topology_update"
+        "observe", "look", "learn", "handoff",
+        "structure_update"
     }
     tools = {
         t["function"]["name"]: t["function"]["parameters"] for t in scoping_native_tools(state)
     }
-    assert tools["read_network"]["properties"]["device"]["enum"] == ["CE"]
-    assert tools["read_network"]["properties"]["operation"]["enum"] == ["READ_IP_ROUTE"]
-    assert "kind" not in tools["return_result"]["properties"]
+    assert tools["observe"]["oneOf"][0]["properties"]["device"]["enum"] == ["CE"]
+    assert tools["observe"]["oneOf"][0]["properties"]["operation"]["enum"] == ["READ_IP_ROUTE"]
+    assert "kind" not in tools["handoff"]["properties"]
     exhausted = ScopingToolAvailability(state.device_operations, network_reads_available=False)
-    assert names(exhausted) == {"return_result", "submit_topology_update"}
+    assert names(exhausted) == {"handoff", "structure_update"}
 
 
 def test_action_rechecks_device_operation_pair_and_stale_availability():
@@ -62,32 +62,32 @@ def test_action_rechecks_device_operation_pair_and_stale_availability():
         "CE": frozenset({"READ_IP_ROUTE"}), "ISP": frozenset({"READ_LLDP"})
     })
     args = {"device": "CE", "operation": "READ_IP_ROUTE", "purpose": "inspect path"}
-    assert scoping_native_action("read_network", args, state).kind == "READ_NETWORK"
+    assert scoping_native_action("observe", args, state).kind == "READ_NETWORK"
     with pytest.raises(ValueError, match="supported"):
-        scoping_native_action("read_network", {**args, "device": "ISP"}, state)
+        scoping_native_action("observe", {**args, "device": "ISP"}, state)
     with pytest.raises(ValueError, match="authorized"):
-        scoping_native_action("read_network", {**args, "device": "OTHER"}, state)
+        scoping_native_action("observe", {**args, "device": "OTHER"}, state)
     with pytest.raises(ValueError, match="unavailable"):
-        scoping_native_action("read_network", args, ScopingToolAvailability({}))
+        scoping_native_action("observe", args, ScopingToolAvailability({}))
     with pytest.raises(ValueError, match="kind"):
-        scoping_native_action("read_network", {**args, "kind": "READ_CLI"}, state)
+        scoping_native_action("observe", {**args, "kind": "READ_CLI"}, state)
 
 
 def test_evidence_and_return_keep_existing_contract_validation():
     state = ScopingToolAvailability({}, evidence_available=True)
     action = scoping_native_action(
-        "inspect_evidence", {"request": {"operation": "list_observations"}}, state
+        "look", {"request": {"operation": "list_observations"}}, state
     )
     assert action.request.root.operation == "list_observations"
     with pytest.raises(ValidationError):
-        scoping_native_action("return_result", {"answered": True}, state)
-    result = scoping_native_action("return_result", {"unresolved": ["unknown path"]}, state)
+        scoping_native_action("handoff", {"answered": True}, state)
+    result = scoping_native_action("handoff", {"unresolved": ["unknown path"]}, state)
     assert result.kind == "RETURN_RESULT"
 
 
 def test_topology_wire_exposes_compact_proposals_and_catalog_keys():
     tool = next(item["function"] for item in scoping_native_tools(ScopingToolAvailability({}))
-                if item["function"]["name"] == "submit_topology_update")
+                if item["function"]["name"] == "structure_update")
     schema = tool["parameters"]
     definitions = schema["$defs"]
     assert "basis_refs" in schema["properties"]
@@ -118,10 +118,10 @@ def test_legacy_scoping_writes_are_unavailable(name, args):
 
 def test_topology_follows_view_and_budget_availability():
     state = ScopingToolAvailability({}, evidence_available=True, relations_available=True)
-    assert "query_topology" in names(state)
+    assert "explore" in names(state)
     assert not names(state) & {"list_relations", "get_relation", "reconstruct_path"}
     function = next(t["function"] for t in scoping_native_tools(state)
-                    if t["function"]["name"] == "query_topology")
+                    if t["function"]["name"] == "explore")
     assert "mode" in function["parameters"]["required"]
     assert "path_query" in function["parameters"]["properties"]
     assert "operation" not in function["parameters"]["properties"]
@@ -129,9 +129,9 @@ def test_topology_follows_view_and_budget_availability():
         ScopingToolAvailability({}, evidence_available=True),
         ScopingToolAvailability({}, relations_available=True),
     ):
-        assert "query_topology" not in names(unavailable)
+        assert "explore" not in names(unavailable)
         with pytest.raises(ValueError, match="unavailable"):
-            scoping_native_action("query_topology", {}, unavailable)
+            scoping_native_action("explore", {}, unavailable)
 
 
 def test_topology_query_uses_shared_evidence_access():
@@ -140,18 +140,18 @@ def test_topology_query_uses_shared_evidence_access():
         {"mode": "GET_RELATIONS", "device": "CE", "cursor": "next"},
         {"mode": "GET_RELATION_DETAIL", "relation_ref": "rel:1"},
     ):
-        action = scoping_native_action("query_topology", args, state)
+        action = scoping_native_action("explore", args, state)
         assert action.kind == "INSPECT_EVIDENCE"
         assert action.request.operation == "query_topology"
     goal = {"kind": "TOPOLOGICAL", "start": {"object_type": "DEVICE", "identity": {"device": "CE"}},
             "target": {"object_type": "DEVICE", "identity": {"device": "ISP"}}, "max_hops": 3}
-    path = scoping_native_action("query_topology", {"mode": "FIND_PATH", "path_query": goal}, state)
+    path = scoping_native_action("explore", {"mode": "FIND_PATH", "path_query": goal}, state)
     assert path.request.root.path_query.max_hops == 3
     with pytest.raises(ModelCallFailed):
-        scoping_native_action("query_topology", {"mode": "GET_RELATION_DETAIL"}, state)
+        scoping_native_action("explore", {"mode": "GET_RELATION_DETAIL"}, state)
     with pytest.raises(ModelCallFailed):
-        scoping_native_action("query_topology", {"mode": "FIND_PATH", "path_query": {"kind": "TOPOLOGICAL"}}, state)
+        scoping_native_action("explore", {"mode": "FIND_PATH", "path_query": {"kind": "TOPOLOGICAL"}}, state)
     with pytest.raises(ModelCallFailed) as failure:
-        scoping_native_action("query_topology", {"operation": "reconstruct_path"}, state)
+        scoping_native_action("explore", {"operation": "reconstruct_path"}, state)
     assert failure.value.code == "HOST_BOUND_FIELD"
     assert failure.value.detail[0]["field_path"] == "operation"

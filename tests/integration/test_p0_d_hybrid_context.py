@@ -112,7 +112,7 @@ async def test_production_window_folds_and_restores_exact_content(tmp_path, monk
                 history = payload["recent_interactions"]
                 assert [
                     unit["actions"][0]["action"] for unit in history
-                ] == ["inspect_evidence", "propose_hypotheses", "inspect_evidence"]
+                ] == ["look", "hypothesize", "look"]
             assert not windows
             return runtime.tools_reply("submit_claims", {"claims": [{
                 "ref": "local:rule", "statement": "The configuration has a local BGP process.",

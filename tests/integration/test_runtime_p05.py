@@ -256,7 +256,7 @@ async def test_gda_retry_exhaustion_uses_one_terminal_opportunity(tmp_path, monk
             return tools_reply("abstain", {"reason": "first"}, ("abstain", {"reason": "second"}))
         payload = json.loads(messages[-1]["content"])
         assert payload["required_stop"] == "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
-        assert payload["available_tools"] == ["abstain"] and payload["remaining_llm_calls"] > 1
+        assert payload["available_tools"] == ["respond"] and payload["remaining_llm_calls"] > 1
         paired = sdk_feedback(messages)
         assert set(paired) == {"call-0", "call-1"}
         assert all(row["code"] == "SINGLE_ACTION_REQUIRED" and not row["executed"]
@@ -288,7 +288,7 @@ async def test_hypothesis_rephrasing_does_not_reset_case_stall_count(tmp_path, m
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
         assert payload["required_stop"] == "NO_PROGRESS"
-        assert payload["available_tools"] == ["abstain"]
+        assert payload["available_tools"] == ["respond"]
         return tools_reply("abstain", {"reason": "Rephrasing supplied no further evidence."})
 
     result, _ = await run_case(
@@ -317,7 +317,7 @@ async def test_child_budget_preserves_parent_terminal_call(tmp_path, monkeypatch
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             hva += 1
             if hva == 1:
-                assert "read_network" in payload["available_tools"]
+                assert "observe" in payload["available_tools"]
                 assert payload["progress"]["remaining_budget"]["LLM_CALL"] == 2
                 return _read_peer()
             assert payload["available_tools"] == ["report"]
@@ -329,9 +329,9 @@ async def test_child_budget_preserves_parent_terminal_call(tmp_path, monkeypatch
             return _goal()
         if child_calls:
             assert payload["feedback"]["stop_reason"] == "BUDGET_EXCEEDED"
-            assert payload["available_tools"] == ["abstain"]
+            assert payload["available_tools"] == ["respond"]
         else:
-            assert "verify_open" not in payload["available_tools"]
+            assert "verify" not in payload["available_tools"]
         return tools_reply("abstain", {"reason": "Current material leaves the mechanism open."})
 
     result, store = await run_case(

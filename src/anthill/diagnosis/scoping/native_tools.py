@@ -9,12 +9,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from pydantic import Field
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.enums import ObjectType
+from anthill.contracts.evidence_access import QueryTopologyAction
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scoping import (
     ScopingTopologyUpdate,
@@ -121,7 +122,7 @@ def _describe_topology_schema(schema: dict[str, Any]) -> dict[str, Any]:
     )
     properties = definitions["TopologyObjectUpdate"]["properties"]
     properties["identity"]["description"] = "; ".join(
-        f"{kind.value}: {', '.join(catalog.identity_schema(kind)['required'])}"
+        f"{kind.value}: {', '.join(cast(list[str], catalog.identity_schema(kind)['required']))}"
         for kind in sorted({ObjectType.DEVICE, *(item for rule in RELATION_SPECS.values()
                                               for item in rule.source_types | rule.target_types)})
     )
@@ -216,9 +217,11 @@ def scoping_native_action(
     if "kind" in arguments:
         raise ValueError("kind is supplied by the host")
     if name == "explore":
+        query = base_native_request(name, dict(arguments)).root
+        assert isinstance(query, QueryTopologyAction)
         return ScopingInspectEvidence(
             kind="INSPECT_EVIDENCE",
-            request=ScopingEvidenceRequest(base_native_request(name, dict(arguments)).root),
+            request=ScopingEvidenceRequest(query),
         )
     if name == "look":
         action = ScopingInspectEvidence.model_validate({**arguments, "kind": "INSPECT_EVIDENCE"})
@@ -250,4 +253,4 @@ def scoping_native_action(
                 "DISCOVER_OPERATION_NOT_AUTHORIZED", "operation",
                 "Choose an authorized operation supported on this device.", stage="HOST_ADMISSION",
             )
-    return action
+    return cast(ScopingAction, action)

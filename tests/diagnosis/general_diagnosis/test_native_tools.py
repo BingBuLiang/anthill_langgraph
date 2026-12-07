@@ -25,30 +25,22 @@ def test_retired_writes_are_rejected_by_the_native_parser():
 
 
 def test_semantic_schema_appears_only_in_its_update_tool():
-    tools = diagnosis_native_tools({})
-    verify = next(t["function"] for t in tools if t["function"]["name"] == "verify_open")
-    assert "related_hypotheses is optional" in verify["description"]
-    assert "committed Host-issued hypothesis reference" in verify["description"]
-    definitions = verify["parameters"]["$defs"]
-    assert set(definitions["VerificationPremise"]["required"]) == {"mode", "question"}
-    assert set(definitions["FullMechanism"]["required"]) == {"mode", "hypothesis"}
-    for tool in tools:
-        function = tool["function"]
-        properties = function["parameters"]["properties"]
-        assert ("hypotheses" in properties) == (
-            function["name"] in {"propose_hypotheses"}
-        )
-        assert ("relations" in properties) == (function["name"] == "submit_claims")
-    propose = next(t["function"]["parameters"] for t in tools
-                   if t["function"]["name"] == "propose_hypotheses")
-    assert set(propose["$defs"]["ProposeHypothesis"]["required"]) == {"mechanism", "rationale"}
-    assert not {"status", "supports", "questions"} & propose["$defs"]["ProposeHypothesis"]["properties"].keys()
+    tools = {item["function"]["name"]: item["function"]["parameters"]
+             for item in diagnosis_native_tools({})}
+    assert set(tools["verify"]["required"]) == {"question", "rationale", "focus"}
+    assert "goal" not in tools["verify"]["properties"]
+    assert "target_hypotheses" in tools["verify"]["properties"]
+    candidate = tools["hypothesize"]["$defs"]["Candidate"]
+    assert set(candidate["required"]) == {"mechanism", "rationale", "fault_targets"}
+    assert not {"ref", "status", "supports", "questions"} & candidate["properties"].keys()
+    assert set(tools["claim"]["properties"]) == {"claims"}
+    assert set(tools["relate"]["properties"]) == {"relations"}
 
 
 def test_exposure_and_single_action_are_enforced():
     tools = diagnosis_native_tools({"final_turn": True})
     assert {item["function"]["name"] for item in tools} == {
-        "conclude", "abstain",
+        "respond",
     }
     with pytest.raises(ModelCallFailed, match="unavailable"):
         diagnosis_native_action(call("reassess", {}), tools)
@@ -56,29 +48,25 @@ def test_exposure_and_single_action_are_enforced():
         diagnosis_native_action(call("submit_reasoning_update", {
             "hypotheses": [{"ref": "h", "mechanism": "m", "rationale": "r"}],
         }), tools)
-    message = call("abstain", {"reason": "unknown"})
-    second = call("abstain", {"reason": "another decision"})["tool_calls"][0]
+    message = call("respond", {"decision": "abstain", "reason": "unknown"})
+    second = call("respond", {"decision": "abstain", "reason": "another decision"})["tool_calls"][0]
     second["id"] = "call-2"
     message["tool_calls"].append(second)
     with pytest.raises(ModelCallFailed) as exc:
         diagnosis_native_action(message, tools)
     assert exc.value.detail[0]["error_type"] == "SINGLE_ACTION_REQUIRED"
-    assert "Choose one diagnosis tool" in exc.value.detail[0]["message"]
+    assert "terminal decision alone" in exc.value.detail[0]["message"]
 
 
-def test_cli_is_not_exposed_to_gda_but_legacy_contract_remains_valid():
-    from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
-
-    tools = diagnosis_native_tools({})
-    names = {item["function"]["name"] for item in tools}
-    assert "read_network" in names
-    assert "read_cli" not in names
+def test_observe_has_only_available_read_variants():
+    tools = diagnosis_native_tools({"context_pack": {"task_constraints": {
+        "allowed_operations": ["READ_IP_ROUTE"],
+    }}})
+    observe = next(item["function"] for item in tools if item["function"]["name"] == "observe")
+    assert "operation" in observe["parameters"]["required"]
+    assert "command" not in observe["parameters"]["properties"]
     with pytest.raises(ModelCallFailed, match="unavailable"):
         diagnosis_native_action(call("read_cli", {}), tools)
-    legacy = DiagnosisProposal.model_validate({"action": {"kind": "READ_CLI", "request": {
-        "device": "CE", "command": "show version", "purpose": "inspect device",
-    }}})
-    assert legacy.action.kind == "READ_CLI"
 
 
 def test_read_gate_hides_physical_read_tool_only():
@@ -86,9 +74,9 @@ def test_read_gate_hides_physical_read_tool_only():
         "network_read_unavailable_reason": "GDA_READS_AWAIT_FIRST_HANDOFF",
     }}})
     names = {item["function"]["name"] for item in tools}
-    assert not {"read_network", "read_cli"} & names
-    assert {"inspect_evidence", "load_skill", "delegate_scoping", "verify_open",
-            "propose_hypotheses", "revise_hypothesis", "submit_claims"} <= names
+    assert "observe" not in names
+    assert {"look", "learn", "request_discovery", "verify",
+            "hypothesize", "revise", "claim", "relate"} <= names
 
 
 def test_wire_schemas_have_resolvable_references():
@@ -108,12 +96,12 @@ def test_wire_schemas_have_resolvable_references():
 
 
 @pytest.mark.parametrize(("name", "args", "path", "error_type", "constraint"), [
-    ("abstain", {}, "reason", "missing", "required"),
-    ("propose_hypotheses", {"hypotheses": [{"ref": "H", "mechanism": "x" * 1601, "rationale": "test"}]},
+    ("respond", {"decision": "abstain"}, "reason", "missing", "required"),
+    ("hypothesize", {"hypotheses": [{"ref": "H", "mechanism": "x" * 1601, "rationale": "test"}]},
      "hypotheses[0].mechanism", "string_too_long", "1600"),
-    ("revise_scope", {"base_revision": -1, "rationale": "test"},
+    ("request_scope", {"base_revision": -1, "rationale": "test"},
      "<extra>", "extra_forbidden", "Remove undeclared"),
-    ("propose_hypotheses", {"hypotheses": [{"mechanism": "m", "rationale": "r", "fault_targets": ["a"] * 11}]},
+    ("hypothesize", {"hypotheses": [{"mechanism": "m", "rationale": "r", "fault_targets": ["a"] * 11}]},
      "hypotheses[0].fault_targets", "too_long", "10"),
 ])
 def test_validation_feedback_is_specific_and_safe(name, args, path, error_type, constraint):
@@ -129,7 +117,7 @@ def test_validation_feedback_is_specific_and_safe(name, args, path, error_type, 
 def test_validation_feedback_never_includes_unknown_keys_or_input_values():
     secret = "API_KEY_PRIVATE_123"
     with pytest.raises(ModelCallFailed) as exc:
-        diagnosis_native_action(call("abstain", {"reason": secret, secret: secret}), diagnosis_native_tools({}))
+        diagnosis_native_action(call("respond", {"decision": "abstain", "reason": secret, secret: secret}), diagnosis_native_tools({}))
     assert exc.value.detail[0]["field_path"] == "<extra>"
     assert secret not in str(exc.value)
     assert secret not in json.dumps(exc.value.detail)
@@ -152,11 +140,11 @@ async def test_validation_failure_reaches_retry_without_input_values():
         async def propose_tools(self, role, instructions, messages, tools):
             conversations.append(messages)
             if len(conversations) == 1:
-                return call("propose_hypotheses", {
+                return call("hypothesize", {
                     "hypotheses": [{"ref": "H", "mechanism": secret * 200, "rationale": "Test"}],
                     secret: secret,
                 })
-            return call("abstain", {"reason": "Blocked"})
+            return call("respond", {"decision": "abstain", "reason": "Blocked"})
 
     async def dispatch(action):
         raise AssertionError("unexpected dispatch")
@@ -168,7 +156,7 @@ async def test_validation_failure_reaches_retry_without_input_values():
     assert result.code == "ABSTAIN"
     correction = json.loads(conversations[1][-1]["content"])["admission_correction"]
     assert {item["error_type"] for item in correction["detail"]} == {
-        "extra_forbidden", "string_too_long", "too_short",
+        "extra_forbidden", "string_too_long", "missing", "too_short",
     }
     receipt = json.loads(conversations[1][2]["content"])
     assert receipt["detail"] == correction["detail"]
@@ -192,12 +180,12 @@ async def test_multiple_actions_send_safe_correction_to_next_turn():
         async def propose_tools(self, role, instructions, messages, tools):
             conversations.append(messages)
             if len(conversations) == 1:
-                message = call("abstain", {"reason": "private input"})
-                second = call("abstain", {"reason": "another decision"})["tool_calls"][0]
+                message = call("respond", {"decision": "abstain", "reason": "private input"})
+                second = call("respond", {"decision": "abstain", "reason": "another decision"})["tool_calls"][0]
                 second["id"] = "call-2"
                 message["tool_calls"].append(second)
                 return message
-            return call("abstain", {"reason": "Blocked"})
+            return call("respond", {"decision": "abstain", "reason": "Blocked"})
 
     async def dispatch(action):
         raise AssertionError("unexpected dispatch")
@@ -210,7 +198,7 @@ async def test_multiple_actions_send_safe_correction_to_next_turn():
     payload = json.loads(conversations[1][-1]["content"])
     detail = payload["admission_correction"]["detail"][0]
     assert detail["error_type"] == "SINGLE_ACTION_REQUIRED"
-    assert "one terminal decision" in detail["message"]
+    assert "terminal decision alone" in detail["message"]
     assert "private input" not in json.dumps(detail)
     for receipt in conversations[1][2:4]:
         assert json.loads(receipt["content"])["detail"][0] == detail
@@ -237,13 +225,13 @@ async def test_native_turn_uses_host_admission_before_dispatch():
             payloads.append(json.loads(messages[-1]["content"]))
             if len(payloads) == 1:
                 return call(
-                    "verify_open",
+                    "verify",
                     {
-                        "goal": {"mode": "premise", "question": "Is it reachable?"},
-                        "targets": [{"device": "CE"}],
+                        "question": "Is it reachable?", "rationale": "Check the open condition.",
+                        "focus": ["CE"],
                     },
                 )
-            return call("abstain", {"reason": "Blocked"})
+            return call("respond", {"decision": "abstain", "reason": "Blocked"})
 
     def review(turn, revision, stop_code):
         reviewed.append(turn.kind)

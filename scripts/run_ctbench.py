@@ -5,7 +5,7 @@ import json
 import re
 import sys
 from datetime import datetime
-from contextlib import nullcontext
+from contextlib import ExitStack
 from ipaddress import ip_address
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
@@ -46,11 +46,11 @@ REPLAY_GUIDANCE = (
     "These are static CTBench captures. For device acquisition, use authorized READ_CLI requests "
     "from "
     "the public replay command catalog. A capture missing for a device leaves a knowledge gap. "
-    "Revisit archived stdout through EvidenceAccess. Keep causal claims within what the "
+    "Revisit archived stdout with look. Keep causal claims within what the "
     "captured configuration and runtime output directly support."
 )
 CONCLUDE_GUIDANCE = (
-    " On CONCLUDE, fill each anchor with the fields required by the public question."
+    " For respond with complete, fill each anchor with the fields required by the public question."
 )
 
 
@@ -323,11 +323,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--archive-sdk", action="store_true",
                         help="Keep private, redacted SDK HTTP samples in the fresh run directory")
     parser.add_argument("--model")
+    parser.add_argument("--p1-stage", choices=("hypothesize", "verify", "hva", "joint"))
+    parser.add_argument("--p1-max-paid-requests", type=int, default=0)
+    parser.add_argument("--p1-run03-sdk", type=Path)
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--probe", nargs=2, metavar=("DEVICE", "COMMAND"))
     parser.add_argument("--search", help="Search the archived stdout in probe mode")
     args = parser.parse_args(argv)
     try:
+        if args.p1_max_paid_requests < 0 or args.p1_max_paid_requests and not args.p1_stage:
+            raise ValueError("A nonnegative paid request limit is only available in a controlled P1 stage.")
         config = load_pipeline_config(args.dotenv)
         if not args.probe and not diagnosis_enabled(config):
             print("CTBench diagnosis is disabled.")
@@ -363,13 +368,25 @@ def _run_in_directory(
             prefix=f"{run_id}-", suffix=f"-Q{case.question_number}", dir=directory.parent,
         ))
     print(f"ctbench_run_dir={directory.resolve()}", flush=True)
-    audit = (
-        archive_sdk_http(directory, config.get("OPENAI_API_KEY"))
-        if args.archive_sdk and not args.probe else nullcontext()
-    )
-    with audit:
-        return asyncio.run(run(args, case, directory, config))
+    with ExitStack() as stack:
+        if args.p1_stage:
+            from ctbench_p1 import HISTORICAL_RUN, StageTransport, frozen_observations
 
+            if args.probe or case.question_number != 1:
+                raise ValueError("Controlled P1 stages require Q1 diagnosis mode.")
+            stage = StageTransport(
+                args.p1_stage, frozen_observations(args.p1_run03_sdk or root / HISTORICAL_RUN),
+                args.p1_max_paid_requests,
+            )
+            stack.enter_context(stage.sdk())
+            if not args.p1_max_paid_requests:
+                config = {**config, "OPENAI_API_KEY": "ctbench-p1-offline"}
+        if (args.archive_sdk or args.p1_stage) and not args.probe:
+            stack.enter_context(archive_sdk_http(directory, config.get("OPENAI_API_KEY")))
+        result = asyncio.run(run(args, case, directory, config))
+        if args.p1_stage:
+            print(f"p1_stage={args.p1_stage} paid_requests={stage.paid_requests}", flush=True)
+        return result
 
 if __name__ == "__main__":
     raise SystemExit(main())

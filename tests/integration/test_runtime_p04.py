@@ -136,7 +136,7 @@ async def test_terminal_choice_preserves_budget_and_missing_e_gate(tmp_path, mon
     assert result.status == CaseStatus.ABSTAINED
     [wire] = sent
     assert wire["tool_choice"] == "required" and wire["parallel_tool_calls"] is False
-    assert [row["function"]["name"] for row in wire["tools"]] == ["abstain"]
+    assert [row["function"]["name"] for row in wire["tools"]] == ["respond"]
     [stop] = events(result, "diagnosis_stopped")
     if plain_text:
         assert stop["interaction_error"] == "TOOL_CALL_REQUIRED"

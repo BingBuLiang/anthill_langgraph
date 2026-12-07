@@ -257,14 +257,14 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
         DiagnosisTrace("case:wire-schema", None), api_key="test", base_url=None, model="fixture",
     )
     tools = [
-        _action_tool(name, *_ACTIONS[name]) for name in ("submit_claims", "report")
+        _action_tool(name, *_ACTIONS[name]) for name in ("claim", "report")
     ]
     response = await model.propose_tools(
         "diagnosis.verifier", role.instructions,
         [{"role": "user", "content": "A scoped proposition."}], tools,
     )
     call, = tool_calls(response)
-    parsed = verification_native_action(*tool_arguments(call, {"submit_claims", "report"}))
+    parsed = verification_native_action(*tool_arguments(call, {"claim", "report"}))
     assert parsed.status == status
     [request] = requests
     assert "response_format" not in request

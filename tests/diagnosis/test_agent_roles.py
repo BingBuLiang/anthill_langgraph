@@ -74,8 +74,8 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
 def test_diagnosis_prompt_allows_scoped_config_fallback_with_real_anchor() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.general").instructions
 
-    assert "currently authorized reads" in instructions
-    assert "specific configuration entry and its evidence" in instructions
+    assert "`observe`" in instructions
+    assert "configuration anchors" in instructions
     assert "independent, applicable full-mechanism support" in instructions
     assert "READ_DEVICE_CONFIG" not in instructions
 
@@ -83,7 +83,7 @@ def test_diagnosis_prompt_allows_scoped_config_fallback_with_real_anchor() -> No
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 
-    assert "submit_topology_update" in instructions
+    assert "structure_update" in instructions
     assert "Leave incident-level causation to diagnosis" in instructions
     assert "Configured membership, physical adjacency and actual forwarding" in instructions
     assert all(field in instructions for field in ("summary", "unresolved", "limitations"))

@@ -5,7 +5,7 @@ from hashlib import sha256
 from json import JSONDecodeError, loads
 from math import isfinite
 from re import fullmatch
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, ValidationError
 from pydantic_core import to_json
@@ -13,12 +13,13 @@ from pydantic_core import to_json
 from anthill.contracts.base import StrictModel
 from anthill.contracts.cognition import (
     DEVICE_TARGETS, NEUTRAL_BASIS, ClaimUpdate, EvidenceAssessment, ProposeHypotheses,
-    ProposeHypothesis, Ref, RelationUpdate, SubmitClaims, Text,
+    ProposeHypothesis, Ref, RelationKind, RelationUpdate, SubmitClaims, Text,
 )
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence_access import EvidenceAction, QueryTopologyAction
 from anthill.contracts.goals import InspectEvidenceAction
+from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.validation import schema_issue, validation_detail
 
@@ -51,8 +52,9 @@ def tool_calls(message: dict) -> list[dict]:
             raise tool_failure("INVALID_TOOL_CALL_ID", path + ".id", "Calls require unique provider IDs.")
         seen.add(call_id)
         function = call.get("function")
-        name = function.get("name") if isinstance(function, dict) else None
-        if not isinstance(name, str) or not fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+        if not isinstance(function, dict) or not isinstance(name := function.get("name"), str) or not fullmatch(
+            r"[A-Za-z0-9_-]{1,64}", name,
+        ):
             raise tool_failure("INVALID_TOOL_NAME", path + ".function.name", "Choose an exposed function name.")
         if not isinstance(function.get("arguments"), str):
             raise tool_failure("INVALID_TOOL_CALL", path + ".function.arguments", "Supply arguments as JSON.")
@@ -220,10 +222,17 @@ class ClaimAction(StrictModel):
     claims: tuple[ClaimInput, ...] = Field(min_length=1, max_length=8)
 
 
+class RelationInput(StrictModel):
+    source_ref: Ref = Field(description="Delivered Evidence or Claim. Topology is valid only for GROUNDS.")
+    target_ref: Ref = Field(description="Delivered Claim or committed Hypothesis in scope.")
+    relation: RelationKind
+    reason: Text | None = None
+
+
 class RelateAction(StrictModel):
     """Record how delivered material or a claim bears on an existing claim or hypothesis."""
 
-    relations: tuple[RelationUpdate, ...] = Field(min_length=1, max_length=16)
+    relations: tuple[RelationInput, ...] = Field(min_length=1, max_length=16)
 
 
 def cognition_action(name: str, arguments: dict) -> SubmitClaims:
@@ -231,7 +240,7 @@ def cognition_action(name: str, arguments: dict) -> SubmitClaims:
         rows = validate_arguments(RelateAction, arguments).relations
         if any(row.source_ref.startswith("local:") or row.target_ref.startswith("local:") for row in rows):
             raise tool_failure("FORMAL_REF_REQUIRED", "relations", "Use delivered formal references.")
-        return SubmitClaims(relations=rows)
+        return SubmitClaims(relations=tuple(RelationUpdate(**row.model_dump()) for row in rows))
     claims = validate_arguments(ClaimAction, arguments).claims
     for index, row in enumerate(claims):
         if row.ref is not None and not row.ref.startswith("claim:"):
@@ -247,20 +256,8 @@ def cognition_action(name: str, arguments: dict) -> SubmitClaims:
     ))
 
 
-_BATCH_READ_TOOLS = {"observe", "read_network", "read_cli", "learn", "look", "explore"}
+_BATCH_READ_TOOLS = {"observe", "learn", "look", "explore"}
 _BATCH_EVIDENCE_QUERIES = {"inspect", "list_observations", "search", "read", "get_cognition_graph"}
-
-
-def select_native_action[T](
-    calls: list[dict], exposed: set[str], bind: Callable[[str, dict], T], *,
-    first_action: bool, role: str, audit: Callable[[dict], None] | None = None,
-    case_id: str | None = None, capabilities: "CapabilityRegistry | None" = None,
-) -> T:
-    """Validate all calls before returning the first action to normal Host admission."""
-    return validate_native_actions(
-        calls, exposed, bind, first_action=first_action, role=role, audit=audit,
-        case_id=case_id, capabilities=capabilities,
-    )[0]
 
 
 def validate_native_actions[T](
@@ -269,22 +266,33 @@ def validate_native_actions[T](
     case_id: str | None = None, capabilities: "CapabilityRegistry | None" = None,
     check_batch: Callable[[tuple[T, ...]], None] | None = None,
     split_hint: str = "",
-) -> tuple[T, ...]:
+    rejected: dict[str, dict] | None = None,
+    preflight: Callable[[T], None] | None = None,
+) -> tuple[T | None, ...]:
     """Bind the complete, protocol-valid response before any Host admission."""
     if len(calls) == 1:
         return (bind(*tool_arguments(calls[0], exposed, audit=audit)),)
 
     names = tuple(call["function"]["name"] for call in calls)
-    require_exposed(names, exposed)
+    terminal = bool({"respond", "report"}.intersection(names))
+    if terminal and not {"look", "explore"}.intersection(names):
+        raise tool_failure(
+            "INVALID_VERIFICATION_BATCH" if role == "verification" else "SINGLE_ACTION_REQUIRED",
+            "tool_calls", "Submit a terminal decision alone.",
+        )
     rejection = f"Received {', '.join(names)}. Choose one {role} tool and wait for its result."
     if split_hint:
         rejection += " " + split_hint
-    if not first_action or (check_batch is None and not all(name in _BATCH_READ_TOOLS for name in names)):
+    if not first_action or (check_batch is None and not all(
+        name in _BATCH_READ_TOOLS or name not in exposed for name in names
+    )):
         raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", rejection)
 
-    actions = []
-    for index, call in enumerate(calls):
+    def bind_item(index: int, call: dict) -> T:
         name, arguments = tool_arguments(call, exposed, audit=audit)
+        if terminal and name not in {"look", "explore"}:
+            raise tool_failure("TERMINAL_CALL_MUST_BE_ALONE", "tool_calls",
+                               "Submit the terminal decision in a separate response.")
         action = bind(name, arguments)
         if (
             name == "look"
@@ -308,11 +316,31 @@ def validate_native_actions[T](
                     "Use a registered structured read with valid operation parameters.",
                     stage="TOOL_ARGUMENT_VALIDATION",
                 ) from None
-        actions.append(action)
-    result = tuple(actions)
+        if preflight is not None:
+            preflight(action)
+        return action
+
+    actions = []
+    errors = []
+    for index, call in enumerate(calls):
+        try:
+            actions.append(bind_item(index, call))
+        except ModelCallFailed as exc:
+            if rejected is None:
+                raise
+            issue = error_result(exc, tool=call["function"]["name"])
+            issue["call_id"] = call["id"]
+            rejected[call["id"]] = issue
+            errors.extend({**detail, "call_id": call["id"], "call_index": index} for detail in exc.detail)
+            actions.append(None)
+    valid = tuple(action for action in actions if action is not None)
+    if not valid:
+        raise ModelCallFailed("INVALID_MODEL_OUTPUT: Correct the rejected calls.",
+                              code="BATCH_REJECTED", stage="TOOL_ARGUMENT_VALIDATION",
+                              retryable=True, detail=tuple(errors))
     if check_batch is not None:
-        check_batch(result)
-    return result
+        check_batch(valid)
+    return tuple(actions)
 
 
 def skipped_native_calls(calls: list[dict]) -> list[dict]:
@@ -384,7 +412,7 @@ def function_tool(name: str, model: type[BaseModel], description: str, *bound_fi
 
 def compact_schema(
     value: object, *, named_members: bool = False, description_limit: int | None = None,
-):
+) -> Any:
     """Trim presentation text while preserving schema constraints and field names."""
     if isinstance(value, list):
         return [compact_schema(item, description_limit=description_limit) for item in value]
@@ -511,9 +539,6 @@ def suppress_delivered_fact_duplicates(view: dict, *feedbacks: object) -> dict:
 
 
 _BASE_TOOLS = {
-    "read_network": (
-        DiagnosisReadProposal, "Read an authorized device and operation. Use refresh_reason only when a fresh sample is needed.",
-    ),
     "learn": (SkillLoadProposal, "Discover or load a relevant skill."),
     "look": (InspectEvidenceAction, "Inspect authorized evidence or query the reasoning graph."),
     "explore": (QueryTopologyAction, QueryTopologyAction.__doc__ or ""),
@@ -556,8 +581,6 @@ def base_native_tool(name: str, *, diagnosis: bool = False) -> dict:
             }
             for mode, (allowed, required) in _TOPOLOGY_SELECTORS.items()
         ]
-    if name == "read_network":
-        schema["$defs"]["ReadScope"]["description"] = "Optional VRF, address family and table or view."
     tool["function"]["parameters"] = schema
     return tool
 
@@ -600,7 +623,12 @@ def observe_tool(*, cli: bool, structured: bool) -> dict:
 
 
 def observe_request(arguments: dict) -> CliReadProposal | DiagnosisReadProposal:
-    return validate_arguments(CliReadProposal if "command" in arguments else DiagnosisReadProposal, arguments)
+    if "command" in arguments:
+        return validate_arguments(CliReadProposal, arguments)
+    proposal = validate_arguments(DiagnosisReadProposal, arguments)
+    if proposal.operation == READ_CLI:
+        raise tool_failure("USE_CLI_VARIANT", "operation", "Supply command directly for a CLI observation.")
+    return proposal
 
 
 def tool_result(call_id: str, result: dict) -> dict:

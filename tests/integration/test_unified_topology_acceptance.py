@@ -6,6 +6,7 @@ import pytest
 import test_runtime_p01 as runtime
 
 from gda_fixtures import sdk_feedback
+from native_tool_fixture import primitive_call
 
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -80,7 +81,7 @@ async def diagnose(tmp_path, monkeypatch, provide, *, max_turns=12, max_reads=6)
             prior = list(sdk_feedback(messages).values())
             role = "scoping" if messages[0]["content"].startswith("# Scoping Agent") else "diagnosis"
             name, args, *extra = provide(role, payload, prior)
-            assert name in {row["function"]["name"] for row in wire["tools"]}
+            assert primitive_call(name, args)[0] in {row["function"]["name"] for row in wire["tools"]}
             replies.append({"role": role, "tool": name, "arguments": args, "prior": prior})
             return runtime.tools_reply(name, args, *extra)
         except Exception as exc:

@@ -1035,43 +1035,41 @@ class _VerificationAssignmentSession:
         ))
         return changed, request.args["command"]
 
-    def preflight_reads(self, actions: tuple) -> None:
+    def preflight_reads(self, action) -> None:
+        """Prevent same-response dependencies before any verifier action is executed."""
         session = self.runner.session
-        archive_only = all(isinstance(action, InspectEvidenceAction) for action in actions)
-        observations = {row.observation_id for row in self.visible_rows()}
-        for action in actions:
-            if isinstance(action, InspectEvidenceAction):
-                query = action.request.root
-                if getattr(query, "ref", "").startswith("local:") or (
-                    self.verifier_access is not None and not self.verifier_access.knows_cursor(action.request)
-                ):
-                    raise ContractViolation("VERIFICATION_BATCH_REQUIRES_INDEPENDENT_ARCHIVE_QUERIES")
-                if not archive_only:
-                    if isinstance(query, (ReadEvidenceAction, SearchEvidenceAction, SelectStructureAction)):
-                        if not set(query.observation_ids) <= observations:
-                            raise PermissionDenied("VERIFICATION_BATCH_OBSERVATION_NOT_VISIBLE")
-                    elif isinstance(query, InspectMaterialAction):
-                        visible = observations | {row.evidence_id for row in self.visible_evidence()}
-                        if self.verifier_access is not None:
-                            visible.update(row.span_id for row in self.verifier_access.spans(limit=None))
-                        if query.ref not in visible:
-                            raise PermissionDenied("VERIFICATION_BATCH_REFERENCE_NOT_VISIBLE")
-                continue
-            if isinstance(action, ReadCliAction):
-                proposal = action.request
-                request, _ = self.runner.probe_gw.admit_cli_request(ReadRequest(
-                    case_id=session.case.case_id, request_id="verification-batch-preflight",
-                    device=proposal.device, operation=READ_CLI, args={"command": proposal.command},
-                ))
-            elif isinstance(action, ReadNetworkAction):
-                request = diagnosis_read_request(
-                    session.case.case_id, "verification-batch-preflight", action.request,
-                )
-                session.require_available_network_view(request)
-            else:
-                continue
-            if not self.host.permits_acquisition(self.assignment, request):
-                raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
+        if isinstance(action, InspectEvidenceAction):
+            query = action.request.root
+            if getattr(query, "ref", "").startswith("local:") or (
+                self.verifier_access is not None and not self.verifier_access.knows_cursor(action.request)
+            ):
+                raise ContractViolation("VERIFICATION_BATCH_REQUIRES_INDEPENDENT_ARCHIVE_QUERIES")
+            observations = {row.observation_id for row in self.visible_rows()}
+            if isinstance(query, (ReadEvidenceAction, SearchEvidenceAction, SelectStructureAction)):
+                if not set(query.observation_ids) <= observations:
+                    raise PermissionDenied("VERIFICATION_BATCH_OBSERVATION_NOT_VISIBLE")
+            elif isinstance(query, InspectMaterialAction):
+                visible = observations | {row.evidence_id for row in self.visible_evidence()}
+                if self.verifier_access is not None:
+                    visible.update(row.span_id for row in self.verifier_access.spans(limit=None))
+                if query.ref not in visible:
+                    raise PermissionDenied("VERIFICATION_BATCH_REFERENCE_NOT_VISIBLE")
+            return
+        if isinstance(action, ReadCliAction):
+            proposal = action.request
+            request, _ = self.runner.probe_gw.admit_cli_request(ReadRequest(
+                case_id=session.case.case_id, request_id="verification-batch-preflight",
+                device=proposal.device, operation=READ_CLI, args={"command": proposal.command},
+            ))
+        elif isinstance(action, ReadNetworkAction):
+            request = diagnosis_read_request(
+                session.case.case_id, "verification-batch-preflight", action.request,
+            )
+            session.require_available_network_view(request)
+        else:
+            return
+        if not self.host.permits_acquisition(self.assignment, request):
+            raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
 
     def visible_evidence(self) -> tuple[EvidenceRecord, ...]:
         session = self.runner.session

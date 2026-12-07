@@ -100,7 +100,11 @@ def fake_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
 @pytest.fixture
 def named_reasoning_refs(monkeypatch):
     """Keep named entities in older scripted scenarios that assert those identities."""
+    import native_tool_fixture
+
     from anthill.case.orchestration import cognition
 
+    refs = {}
+    monkeypatch.setattr(native_tool_fixture, "named_refs", refs)
     monkeypatch.setattr(cognition, "_allocate_ref",
-                        lambda case, call, kind, alias: alias.removeprefix("local:"))
+                        lambda case, call, kind, alias: refs.pop(alias, alias.removeprefix("local:")))

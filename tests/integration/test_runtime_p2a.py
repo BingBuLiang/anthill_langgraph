@@ -148,9 +148,13 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             hva += 1
             if hva == 1:
-                assert ("read_cli" in {tool["function"]["name"] for tool in wire["tools"]}) == (
-                    mode == "other_device"
-                )
+                observations = [tool["function"]["parameters"] for tool in wire["tools"]
+                                if tool["function"]["name"] == "observe"]
+                assert any(
+                    "command" in branch.get("required", ())
+                    for parameters in observations
+                    for branch in parameters.get("oneOf", (parameters,))
+                ) == (mode == "other_device")
                 return tools_reply(
                     "inspect_evidence",
                     {
@@ -357,7 +361,7 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
             assert mode != "blocked"
             hva += 1
             if hva == 1:
-                assert "read_cli" in names and "read_network" not in names
+                assert "observe" in names
                 assert payload["executable_read_targets"]["READ_CLI"] == [
                     {
                         "device": "CE",
@@ -394,10 +398,10 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
 
         gda += 1
         if gda == 1:
-            assert "read_cli" in names
+            assert "observe" in names
             return tools_reply("propose_hypotheses", {"hypotheses": [HYPOTHESIS]})
         if gda == 2:
-            assert "read_cli" not in names and "verify_open" in names
+            assert "observe" not in names and "verify" in names
             availability = payload["context_pack"]["action_availability"]
             assert (
                 availability["network_read_unavailable_reason"] == "GDA_READS_AWAIT_FIRST_HANDOFF"
@@ -422,7 +426,7 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
             )
         if gda == 3:
             feedback = payload["feedback"]
-            assert "read_cli" not in names
+            assert "observe" not in names
             if mode == "blocked":
                 assert feedback["stop_reason"] == "NO_AUTHORIZED_VERIFICATION_PATH"
             else:
@@ -432,7 +436,7 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
                     "rationale": "Record the result of the scoped investigation.",
                 })
         else:
-            assert "read_cli" in names
+            assert "observe" in names
         return tools_reply("abstain", {"reason": "Formal RCA requirements remain open."})
 
     result, store = await run_case(tmp_path, monkeypatch, provider, operations={"READ_CLI"})

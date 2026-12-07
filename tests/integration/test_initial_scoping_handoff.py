@@ -3,6 +3,7 @@
 from asyncio import CancelledError, sleep, to_thread
 from collections import Counter
 from inspect import isawaitable
+from native_tool_fixture import primitive_call
 from json import dumps
 
 import pytest
@@ -89,6 +90,7 @@ class Model:
             name, args = self.pending_general.pop(0)
             if name in {"read_network", "load_skill"}:
                 args = args["request"]
+            name, args = primitive_call(name, args)
             return {"role": "assistant", "content": None, "tool_calls": [{
                 "id": "turn", "type": "function", "function": {
                     "name": name, "arguments": dumps(args)},
@@ -112,7 +114,7 @@ class Model:
         return {"role": "assistant", "content": None, "tool_calls": [{
             "id": f"call-{len(self.structured_turns)}" if len(actions) == 1 else f"batch-{index}",
             "type": "function", "function": {"name": name, "arguments": dumps(args)},
-        } for index, (name, args) in enumerate(actions)]}
+        } for index, (name, args) in enumerate(primitive_call(*action) for action in actions)]}
 
     async def propose(self, role, instructions, payload, schema):
         self.roles.append(role)
@@ -256,12 +258,12 @@ async def test_native_scoping_handoff_replays_tool_results(tmp_path, monkeypatch
                 return await super().propose_tools(role, instructions, messages, tools)
             self.messages.append((list(messages), tools))
             if len(self.messages) == 1:
-                assert "read_network" in {item["function"]["name"] for item in tools}
-                name, args = "read_network", BGP_READ
+                assert "observe" in {item["function"]["name"] for item in tools}
+                name, args = "observe", BGP_READ
             else:
                 assert messages[-2]["role"] == "tool"
                 assert messages[-2]["tool_call_id"] == "call-1"
-                name, args = "return_result", {
+                name, args = "handoff", {
                     "summary": "A peer was observed.",
                     "unresolved": ["Peer path remains unknown."],
                 }
@@ -653,7 +655,7 @@ async def test_physical_budget_and_model_turn_limits(
     else:
         scoping = event_rows(result, "scoping_result")[0]
         assert scoping["stop_reason"] == expected
-        assert model.native_tools[0] == {"return_result"}
+        assert model.native_tools[0] == {"handoff"}
         assert scoping["physical_reads"] == 0
         assert model.first_gda["remaining_llm_calls"] == 14
     assert model.first_gda["remaining_after_planned_dispatch"]["NETWORK_READ"] >= 2

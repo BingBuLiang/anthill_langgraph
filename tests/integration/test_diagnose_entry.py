@@ -17,6 +17,7 @@ from pathlib import Path
 
 
 import pytest
+from native_tool_fixture import primitive_call
 from gda_fixtures import validate_scripted_turn
 from pydantic import BaseModel
 
@@ -1085,6 +1086,7 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
                 name, data = next(iter(result.items()))
             if name == "inspect_evidence":
                 data = {"request": data}
+            name, data = primitive_call(name, data)
             return {"role": "assistant", "content": None, "tool_calls": [{
                 "id": f"call-{child_rounds}", "type": "function",
                 "function": {"name": name, "arguments": dumps(data)},
@@ -1271,6 +1273,7 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                 name, data = next(iter(result.items()))
             if name == "inspect_evidence":
                 data = {"request": data}
+            name, data = primitive_call(name, data)
             return {"role": "assistant", "content": None, "tool_calls": [{
                 "id": f"call-{sum(invocations.values())}", "type": "function",
                 "function": {"name": name, "arguments": dumps(data)},

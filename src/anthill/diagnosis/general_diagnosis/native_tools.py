@@ -200,16 +200,21 @@ def _check_reasoning_batch(
     actions: tuple[NativeDiagnosisCall, ...], *, allow_pool_queries: bool,
     names: tuple[str, ...], split_hint: str,
 ) -> None:
+    if len(actions) == 1:
+        return
     cognition = [
         action for action in actions
         if isinstance(action, (ProposeHypotheses, ReviseHypothesis, SubmitClaims))
     ]
     companions = [action for action in actions if not isinstance(action, (ProposeHypotheses, ReviseHypothesis, SubmitClaims))]
+    if not cognition and allow_pool_queries and all(independent_pool_query(action) for action in companions):
+        return
     if len(cognition) == 1:
         if allow_pool_queries and 1 <= len(companions) <= POOL_BATCH_LIMIT and all(
             independent_pool_query(action) for action in companions
         ):
             for action in companions:
+                assert isinstance(action, InspectEvidenceDiagnosisAction)
                 request = action.request.root
                 selectors = (
                     *getattr(request, "observation_ids", ()), *getattr(request, "refs", ()),
@@ -233,7 +238,8 @@ def diagnosis_native_actions(
     calls: list[dict], tools: list[dict], *, audit: Callable[[dict], None] | None = None,
     first_action: bool = False, case_id: str | None = None,
     capabilities: CapabilityRegistry | None = None, allow_pool_queries: bool = False,
-) -> tuple[NativeDiagnosisCall, ...]:
+    rejected: dict[str, dict] | None = None,
+) -> tuple[NativeDiagnosisCall | None, ...]:
     special = {"respond", *_GRAPH_TOOLS}
     names = tuple(call["function"]["name"] for call in calls)
     split_hint = PROPOSAL_CALL_ORDER if "hypothesize" in names else ""
@@ -259,6 +265,7 @@ def diagnosis_native_actions(
             )
         ) if first_action and special.intersection(names) else None,
         split_hint=split_hint,
+        rejected=rejected,
     )
 
 
@@ -266,7 +273,9 @@ def diagnosis_native_action(
     message: dict, tools: list[dict], *, audit: Callable[[dict], None] | None = None,
 ) -> NativeDiagnosisCall:
     """Bind a single GDA function."""
-    return diagnosis_native_actions(tool_calls(message), tools, audit=audit)[0]
+    action = diagnosis_native_actions(tool_calls(message), tools, audit=audit)[0]
+    assert action is not None
+    return action
 
 
 def bind_diagnosis_action(name: str, args: dict) -> NativeDiagnosisCall:

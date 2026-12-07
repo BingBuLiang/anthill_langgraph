@@ -82,7 +82,10 @@ class ReadEvidenceAction(StrictModel):
     operation: Literal["read"] = "read"
     observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=1)
     stream: OutputStream | None = None
-    byte_range: tuple[Offset, Offset] | None = Field(default=None, description="Nonempty half-open byte interval. Omit when using line.")
+    byte_range: tuple[Offset, Offset] | None = Field(
+        default=None,
+        description="Nonempty half-open byte interval within the displayed max_window_bytes. Omit when using line.",
+    )
     line: int | None = Field(default=None, ge=1, description="One-based location. Omit when using byte_range.")
     before: int = Field(default=0, ge=0, le=100)
     after: int = Field(default=0, ge=0, le=100)

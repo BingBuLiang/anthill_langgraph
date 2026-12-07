@@ -111,9 +111,6 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                         "ref": "local:policy", "statement": "The matching policy entry rejects the prefix.",
                         "status": "SUPPORTED", "rationale": rationale,
                         "basis_refs": [refs["hva_receipt"]],
-                    }], "relations": [{
-                        "source_ref": refs["hva_receipt"], "target_ref": "local:policy",
-                        "relation": "SUPPORTS", "reason": "The matching policy entry is a deny.",
                     }]})
                 if scenario == "forged":
                     return tools_reply("report", {
@@ -125,10 +122,15 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 assert len(verifier) == 3
                 assert "TOOL_ARGUMENT_VALIDATION" in json.dumps(wire)
             if use_claim:
-                assert len(verifier) == 3
+                assert len(verifier) in ({3, 4} if scenario == "scoping_history" else {3})
                 [claim] = [row for row in payload["context"]["cognition_graph"]["nodes"]
                            if row["kind"] == "claim"]
                 refs["claim"] = claim["ref"]
+                if scenario == "scoping_history" and len(verifier) == 3:
+                    return tools_reply("relate", {"relations": [{
+                        "source_ref": refs["hva_receipt"], "target_ref": claim["version_ref"],
+                        "relation": "SUPPORTS", "reason": "The matching policy entry is a deny.",
+                    }]})
             if scenario == "relation_only":
                 assert len(verifier) == 3
                 return tools_reply("report", {
@@ -187,7 +189,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                         "The actual communication path is not fully known.",
                     ]
             refs["hypothesis"] = node["ref"]
-            assert "read_network" not in tools
+            assert "observe" not in tools
             goal = (
                 {"mode": "premise", "question": "Check the policy action.",
                  "related_hypotheses": [node["ref"]]}
@@ -199,7 +201,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         if turn == 5:
             report = payload["feedback"]
             if scenario == "id_only":
-                assert "read_network" not in tools and set(report) == {"goal_id", "report_ref"}
+                assert "observe" not in tools and set(report) == {"goal_id", "report_ref"}
                 refs["report"] = report["report_ref"]
                 return tools_reply("revise_hypothesis", {
                     "ref": refs["hypothesis"], "rationale": "The report contents have yet to arrive.",
@@ -226,7 +228,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 "rationale": "Inspect the upstream comparison device.",
             })
         if turn == (7 if scenario == "scope_revised" else 6):
-            assert ("read_network" in tools) is (scenario != "id_only")
+            assert ("observe" in tools) is (scenario != "id_only")
             if scenario == "scope_revised":
                 readiness = payload["context_pack"]["conclusion_readiness"][refs["hypothesis"]]
                 assert readiness["eligible_hva_report_refs"] == []
@@ -386,7 +388,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                    for row in result.context_pack.epistemic_state.hypotheses)
         assert export["partial_diagnosis"] is None
         [hva_commit] = [row for row in events(result, "cognition_committed")
-                        if row["producer"]["role"] == "diagnosis.verifier"]
+                        if row["producer"]["role"] == "diagnosis.verifier" and row["relations"]]
         [relation] = hva_commit["relations"]
         assert relation["relation"] == "SUPPORTS"
         assert relation["target"]["ref"] == refs["claim"]
@@ -916,7 +918,7 @@ async def test_retired_tools_are_unavailable_even_when_named_in_a_native_reply(
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
             menus["hva"] = menu
-            assert "submit_claims" in menu and "report" in menu
+            assert {"claim", "relate", "report"} <= menu
             if verifier == 1:
                 return tools_reply(retired_hva, {})
             assert "TOOL_NOT_EXPOSED" in json.dumps(wire)
@@ -924,7 +926,7 @@ async def test_retired_tools_are_unavailable_even_when_named_in_a_native_reply(
         general += 1
         menus["gda"] = menu
         if general == 1:
-            assert {"propose_hypotheses", "submit_claims"} <= menu
+            assert {"hypothesize", "claim", "relate"} <= menu
             return tools_reply(retired_gda, {"hypotheses": [{
                 "mechanism": "Retired tool must not write this candidate.",
                 "rationale": "This argument belongs to an exited interface.",

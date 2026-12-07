@@ -7,6 +7,7 @@ from sqlite3 import OperationalError
 
 import httpx
 import openai
+from native_tool_fixture import primitive_call
 import pytest
 from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT, ENDPOINT, LAB, _fake_docker, inspect_stdout
 
@@ -68,7 +69,7 @@ def tools_reply(name, arguments, *extra):
     return completion(calls=[
         {"id": f"call-{index}", "type": "function",
          "function": {"name": tool, "arguments": json.dumps(args)}}
-        for index, (tool, args) in enumerate(((name, arguments), *extra))
+        for index, (tool, args) in enumerate(primitive_call(tool, args) for tool, args in ((name, arguments), *extra))
     ])
 
 
@@ -386,7 +387,7 @@ async def test_native_open_to_rca_requires_independent_support(
             assert "parallel_tool_calls" not in wire
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             assert "response_format" not in wire
-            assert {"submit_claims", "report"} <= {
+            assert {"claim", "relate", "report"} <= {
                 tool["function"]["name"] for tool in wire["tools"]
             }
             verifier += 1
@@ -590,7 +591,7 @@ async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp
             receipt = window["receipt_id"]
             calls = [
                 {"id": "duplicate", "type": "function",
-                 "function": {"name": "return_result", "arguments": "{}"}}
+                 "function": {"name": "handoff", "arguments": "{}"}}
                 for _ in range(2)
             ]
             return completion(calls=calls)
@@ -629,7 +630,7 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
             return completion(content=SCOPING)
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             assert "response_format" not in wire
-            assert {"inspect_evidence", "submit_claims", "report"} <= {
+            assert {"look", "claim", "relate", "report"} <= {
                 tool["function"]["name"] for tool in wire["tools"]
             }
             verifier += 1
@@ -1105,7 +1106,7 @@ async def test_narrow_assignment_reads_committed_bgp_material_before_report(
                     if archive_only:
                         access = payload["context"]["evidence_access_options"]
                         assert not access["raw_text_authorized"]
-                        assert "read_network" not in payload["available_tools"]
+                        assert "observe" not in payload["available_tools"]
                     return tools_reply("inspect_evidence", {"request": {
                         "operation": "inspect", "ref": row["evidence_id"],
                     }})
@@ -1922,7 +1923,7 @@ async def test_scope_revision_uses_dispatched_scope_and_rejects_concurrent_chang
         calls += 1
         if calls == 1:
             tool = next(
-                t["function"] for t in wire["tools"] if t["function"]["name"] == "revise_scope"
+                t["function"] for t in wire["tools"] if t["function"]["name"] == "request_scope"
             )
             assert "base_revision" not in tool["parameters"]["properties"]
             with store.transaction() as tx:
@@ -1947,12 +1948,10 @@ async def test_scope_revision_uses_dispatched_scope_and_rejects_concurrent_chang
     assert any("SCOPE_CHANGED" in json.dumps(row) for row in result.diagnosis_trace)
 
 @pytest.mark.parametrize(("arguments", "path"), [
-    ({"goal": {"mode": "full_mechanism", "related_hypotheses": ["A", "B"]}}, "goal.hypothesis"),
-    ({"question": "Are both explanations sufficient?", "hypothesis_refs": ["A", "B"],
-      "verification_scope": "FULL_MECHANISM"}, "goal"),
-    ({"goal": {"mode": "full_mechanism", "hypothesis": "hyp:other-case"}}, "goal.hypothesis"),
-    ({"goal": {"mode": "premise", "question": "Check adjacency.",
-               "related_hypotheses": ["hyp:other-case"]}}, "goal.related_hypotheses[0]"),
+    ({"coverage": "full_mechanism", "target_hypotheses": ["A", "B"]}, "$"),
+    ({"coverage": "premise", "purpose": "distinguish"}, "$"),
+    ({"coverage": "full_mechanism", "target_hypotheses": ["hyp:other-case"]}, "target_hypotheses[0]"),
+    ({"target_hypotheses": ["hyp:other-case"]}, "target_hypotheses[0]"),
 ])
 async def test_invalid_verification_goal_identifies_public_field(
     tmp_path, monkeypatch, arguments, path
@@ -1966,7 +1965,11 @@ async def test_invalid_verification_goal_identifies_public_field(
         messages = wire["messages"]
         prior = sdk_feedback(messages)
         if not prior:
-            return tools_reply("verify_open", {**arguments, "targets": [{"device": "CE"}]})
+            return tools_reply("verify", {
+                "question": "Check the local routing condition.",
+                "rationale": "The hypothesis is relevant to the symptom.",
+                "focus": ["CE"], **arguments,
+            })
         feedback.extend(prior.values())
         return tools_reply(
             "abstain", {"reason": "The proposed verification has no current subject."}

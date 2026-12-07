@@ -1,6 +1,6 @@
 """Case-side authority and persistence for the diagnosis supervisor's tools."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -34,7 +34,6 @@ from anthill.case.orchestration.read_coordinator import (
 from anthill.case.orchestration.read_coordinator import (
     _cli_admission_issue as _cli_admission_issue,
 )
-from anthill.case.orchestration.reasoning_update import bind_decision_refs
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.report_admission import report_matches_delivery, report_wire, require_independent_reports
 from anthill.case.references import ReferenceIssue, canonical_ref, note_topology_delivery
@@ -211,12 +210,11 @@ class TurnAdmissionService:
 
     def review_native_decision(
         self, action: ConcludeAction | AbstainAction, revision: int, required_stop: str | None,
-        tool_call: tuple[str, str], local_refs: Mapping[str, str],
+        tool_call: tuple[str, str],
     ) -> JsonValue | None:
         try:
             self.session.refresh_projection_evidence()
             self._require_response_snapshot()
-            action = bind_decision_refs(action, local_refs)
         except ContractViolation as exc:
             return self._reasoning_rejection(exc, revision, tool_call)
         return self.review_turn(action, revision, required_stop, tool_call=tool_call)
@@ -256,7 +254,7 @@ class TurnAdmissionService:
         if row is None:
             raise ReferenceIssue(
                 "UNKNOWN_SELECTED" if field.startswith("selected_hypotheses")
-                else "UNKNOWN_VERIFICATION" if field.startswith("goal.") else "UNKNOWN",
+                else "UNKNOWN_VERIFICATION" if field.startswith("target_hypotheses") else "UNKNOWN",
                 "HYPOTHESIS", field, ref,
                 guidance="Use a committed hypothesis from the current Workbench.",
             )
@@ -320,8 +318,7 @@ class TurnAdmissionService:
                 full = isinstance(spec, FullMechanism)
                 refs = (spec.hypothesis,) if full else spec.related_hypotheses
                 bindings = tuple(
-                    self.bind_hypothesis(ref, "goal.hypothesis" if full else
-                                         f"goal.related_hypotheses[{index}]")
+                    self.bind_hypothesis(ref, f"target_hypotheses[{index}]")
                     for index, ref in enumerate(refs)
                 )
                 if full:
@@ -410,10 +407,10 @@ class TurnAdmissionService:
                         iter(issue["loc"]), "goal"
                     )
                     feedback["field_path"] = {
-                        "hypothesis_refs": "goal.related_hypotheses", "purpose": "goal.purpose",
+                        "hypothesis_refs": "target_hypotheses", "purpose": "purpose",
                     }.get(field, field)
                 elif feedback["code"] == "VERIFICATION_FAULT_TARGET_EXCLUDED":
-                    feedback["field_path"] = "goal.hypothesis"
+                    feedback["field_path"] = "target_hypotheses[0]"
             session.trace.append(
                 "diagnosis_turn_rejected",
                 {
@@ -770,6 +767,7 @@ class TurnAdmissionService:
         calls: tuple[tuple[str, str, InspectEvidenceDiagnosisAction], ...],
         revision: int,
         invocation: str,
+        had_rejection: bool = False,
     ) -> list[dict]:
         from anthill.diagnosis.general_diagnosis.native_tools import independent_pool_query
 
@@ -786,7 +784,7 @@ class TurnAdmissionService:
         known_cursors = [access is None or access.knows_cursor(action.request) for _, _, action in calls]
         new_refs = {
             ref
-            for event in session.trace.events if event["kind"] == "diagnosis_turn"
+            for event in session.trace.events if event["kind"] == "cognition_committed"
             and event["payload"].get("invocation") == invocation
             for ref in (event["payload"].get("local_refs") or {}).values()
         }
@@ -820,7 +818,7 @@ class TurnAdmissionService:
                 results.append({**item, "status": "SKIPPED", "code": hard_stop})
                 continue
             selectors = getattr(action.request.root, "refs", ())
-            if new_refs.intersection(selectors):
+            if new_refs.intersection(canonical_ref(ref) for ref in selectors):
                 results.append({**item, "status": "REJECTED", "code": "POOL_BATCH_FUTURE_REFERENCE"})
                 continue
             if not known_cursor:
@@ -864,6 +862,7 @@ class TurnAdmissionService:
             self.progress.record_progress(
                 outcome="EVIDENCE_ACCESS" if ran_query else "COGNITION_COMMITTED",
                 committed_knowledge=knowledge,
+                had_error=had_rejection or any(row["status"] in {"SKIPPED", "REJECTED"} for row in results),
             )
         return results
 

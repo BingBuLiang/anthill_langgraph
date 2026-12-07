@@ -145,17 +145,17 @@ async def exercise(pack, model, read, *, max_no_progress=3, read_budget=8,
     return result, events
 
 
-@pytest.mark.parametrize("sibling", ["read_network", "return_result"])
+@pytest.mark.parametrize("sibling", ["observe", "handoff"])
 async def test_malformed_update_isolates_reads_and_blocks_dependent_end(sibling):
     seen = []
 
     class Model:
         async def propose_tools(self, role, instructions, messages, tools):
             if len(messages) == 1:
-                arguments = json.dumps(READ) if sibling == "read_network" else "{}"
+                arguments = json.dumps(READ) if sibling == "observe" else "{}"
                 return {"role": "assistant", "tool_calls": [
                     {"type": "function", "id": "bad", "function": {
-                        "name": "submit_topology_update", "arguments": '{"objects": [],}'}},
+                        "name": "structure_update", "arguments": '{"objects": [],}'}},
                     {"type": "function", "id": "sibling", "function": {
                         "name": sibling, "arguments": arguments}},
                 ]}
@@ -165,7 +165,7 @@ async def test_malformed_update_isolates_reads_and_blocks_dependent_end(sibling)
             assert json.loads(bad["content"])["code"] == "json_invalid"
             return {"role": "assistant", "tool_calls": [
                 {"type": "function", "id": "done", "function": {
-                    "name": "return_result", "arguments": "{}"}},
+                    "name": "handoff", "arguments": "{}"}},
             ]}
 
     async def read(proposal):
@@ -181,7 +181,7 @@ async def test_malformed_update_isolates_reads_and_blocks_dependent_end(sibling)
     assert result is not None and stop == "RETURN_RESULT" and calls == 2
     results = {data["tool_call_id"]: data for kind, data in events if kind == "scoping_tool_result"}
     assert results["bad"]["code"] == "json_invalid"
-    if sibling == "read_network":
+    if sibling == "observe":
         assert seen == ["CE"] and results["sibling"]["status"] == "EXECUTED"
     else:
         assert not seen and results["sibling"]["code"] == "TOPOLOGY_CORRECTION_REQUIRED"
@@ -190,7 +190,7 @@ async def test_malformed_update_isolates_reads_and_blocks_dependent_end(sibling)
 async def test_invalid_result_does_not_start_closing_after_context_expires():
     from anthill.contracts.errors import ContractViolation
 
-    model = ScriptedNativeModel([invoke("return_result", {"observation_refs": ["obs:fake"]})])
+    model = ScriptedNativeModel([invoke("handoff", {"observation_refs": ["obs:fake"]})])
     checks = 0
 
     def check_context():
@@ -215,15 +215,15 @@ async def test_parallel_tool_calls_execute_and_preserve_complete_history():
             assert role == "diagnosis.scoping"
             if self.calls == 1:
                 return {"role": "assistant", "content": None, "tool_calls": [
-                    {"id": "first", "type": "function", "function": {"name": "read_network", "arguments": json.dumps(READ)}},
-                    {"id": "second", "type": "function", "function": {"name": "read_network", "arguments": json.dumps(READ)}},
+                    {"id": "first", "type": "function", "function": {"name": "observe", "arguments": json.dumps(READ)}},
+                    {"id": "second", "type": "function", "function": {"name": "observe", "arguments": json.dumps(READ)}},
                 ]}
             assert [row["role"] for row in messages] == ["assistant", "tool", "tool", "user"]
             assert [call["id"] for call in messages[0]["tool_calls"]] == ["first", "second"]
             assert [row["tool_call_id"] for row in messages[1:3]] == ["first", "second"]
             assert all(json.loads(row["content"])["status"] == "executed" for row in messages[1:3])
             assert "admission_feedback" not in json.loads(messages[-1]["content"])
-            return {"role": "assistant", "content": None, "tool_calls": [{"id": "final", "type": "function", "function": {"name": "return_result", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
+            return {"role": "assistant", "content": None, "tool_calls": [{"id": "final", "type": "function", "function": {"name": "handoff", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
 
     seen = []
     async def read(proposal):
@@ -286,7 +286,7 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
             if self.calls == 1:
                 return {"role": "assistant", "tool_calls": [
                     {"id": str(i), "type": "function", "function": {
-                        "name": "read_network", "arguments": json.dumps(READ)}} for i in range(3)]}
+                        "name": "observe", "arguments": json.dumps(READ)}} for i in range(3)]}
             assert [json.loads(m["content"])["projection_count"] for m in messages[1:4]] == [1, 1, 1]
             assert not access.receipts
             results = [json.loads(m["content"])["evidence_access_feedback"] for m in messages[1:4]]
@@ -296,7 +296,7 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
             assert results[2]["code"] == "WORKING_SET_CAPACITY"
             assert results[2]["undelivered_ranges"] == [[0, 4096]]
             return {"role": "assistant", "tool_calls": [{"id": "done", "type": "function",
-                "function": {"name": "return_result", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
+                "function": {"name": "handoff", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
     goal = ScopingGoal(objective="Identify CE peer", known_objects=(ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"}),), structural_unknowns=("Which peer?",),
         expected_result="Peer evidence", boundary_devices=("CE",))
     read_count = 0
@@ -326,7 +326,7 @@ async def test_batch_revalidates_calls_and_read_budget():
             if self.calls == 1:
                 def call(id, args):
                     return {"id": id, "type": "function", "function": {
-                        "name": "read_network", "arguments": json.dumps(args)}}
+                        "name": "observe", "arguments": json.dumps(args)}}
                 return {"role": "assistant", "tool_calls": [
                     call("unauthorized", {**READ, "device": "ISP"}),
                     call("first", READ), call("second", READ),
@@ -337,7 +337,7 @@ async def test_batch_revalidates_calls_and_read_budget():
             assert json.loads(responses[1]["content"])["status"] == "executed"
             assert json.loads(responses[2]["content"])["feedback"]["code"] == "NO_BUDGET"
             return {"role": "assistant", "tool_calls": [{"id": "done", "type": "function",
-                "function": {"name": "return_result", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
+                "function": {"name": "handoff", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
 
     async def read(proposal, allow_new):
         seen.append(allow_new)
@@ -360,14 +360,14 @@ async def test_terminal_action_rejects_reads_individually():
             def call(call_id, name, args):
                 return {"id": call_id, "type": "function",
                         "function": {"name": name, "arguments": json.dumps(args)}}
-            report = call("done", "return_result", {"unresolved": ["Peer"]})
+            report = call("done", "handoff", {"unresolved": ["Peer"]})
             results = [row for row in messages if row["role"] == "tool"]
             if results:
                 assert [row["tool_call_id"] for row in results] == ["first", "done", "after"]
                 assert all(json.loads(row["content"])["code"] == "SCOPING_BATCH_CONFLICT" for row in results)
                 return {"role": "assistant", "tool_calls": [report]}
             return {"role": "assistant", "tool_calls": [
-                call("first", "read_network", READ), report, call("after", "read_network", READ),
+                call("first", "observe", READ), report, call("after", "observe", READ),
             ]}
 
     seen = []
@@ -391,7 +391,7 @@ async def test_batch_actions_without_new_material_do_not_avoid_stall():
             self.calls += 1
             return {"role": "assistant", "tool_calls": [
                 {"id": f"{self.calls}-{i}", "type": "function", "function": {
-                    "name": "read_network", "arguments": json.dumps(READ)}} for i in range(2)]}
+                    "name": "observe", "arguments": json.dumps(READ)}} for i in range(2)]}
     model = Model()
     seen = []
     async def read(proposal):
@@ -460,13 +460,13 @@ async def test_evidence_batch_delivers_every_result():
             self.calls += 1
             if self.calls == 1:
                 return {"role": "assistant", "tool_calls": [
-                    call("one", "inspect_evidence", {"request": {"operation": "inspect", "ref": "ev:1"}}),
-                    call("two", "inspect_evidence", {"request": {"operation": "inspect", "ref": "ev:2"}}),
+                    call("one", "look", {"request": {"operation": "inspect", "ref": "ev:1"}}),
+                    call("two", "look", {"request": {"operation": "inspect", "ref": "ev:2"}}),
                 ]}
             assert access.deliveries == []
             assert [json.loads(row["content"])["evidence_access_feedback"]["normalized_evidence"]["evidence_id"]
                     for row in messages[1:3]] == ["ev:1", "ev:2"]
-            return {"role": "assistant", "tool_calls": [call("done", "return_result", {"sufficiency": "PARTIAL"})]}
+            return {"role": "assistant", "tool_calls": [call("done", "handoff", {"sufficiency": "PARTIAL"})]}
 
     goal = ScopingGoal(objective="Peer", known_objects=(ObjectRef(object_type=ObjectType.DEVICE,
         identity={"device": "CE"}),), structural_unknowns=("Peer?",), expected_result="Peer", boundary_devices=("CE",))
@@ -486,7 +486,7 @@ async def test_zero_read_budget_still_returns_existing_evidence():
         payload = json.loads(messages[-1]["content"])
         assert payload["remaining_resources"]["NETWORK_READ"] == 0
         assert payload["context_pack"]["evidence_summary"][0]["evidence_id"] == "ev:existing"
-        return "return_result", {"summary": "Peer state was present in the context."}
+        return "handoff", {"summary": "Peer state was present in the context."}
 
     model = ScriptedNativeModel([finish])
     (returned, stop, calls), _ = await exercise(context(evidence=True), model, no_read, read_budget=0)
@@ -496,8 +496,8 @@ async def test_zero_read_budget_still_returns_existing_evidence():
 async def test_zero_read_budget_preserves_cache_lookup_and_finish():
     def finish(messages, tools):
         assert json.loads(messages[-1]["content"])["remaining_resources"]["NETWORK_READ"] == 0
-        assert "read_network" in tool_names(tools)
-        return "return_result", {"unresolved": ["Peer state"]}
+        assert "observe" in tool_names(tools)
+        return "handoff", {"unresolved": ["Peer state"]}
 
     (returned, stop, calls), _ = await exercise(
         context(evidence=True), ScriptedNativeModel([finish]), no_read, read_budget=0,
@@ -524,10 +524,10 @@ async def test_native_messages_keep_one_projected_snapshot():
         assert sum(message["role"] == "user" for message in messages) == 1
         assert "clab:secret" not in json.dumps(messages)
         assert len(json.dumps(messages).encode()) < 100_000
-        return "load_skill", {"query": "bgp"}
+        return "learn", {"query": "bgp"}
     def finish(messages, tools):
         step(messages, tools)
-        return "return_result", {"unresolved": ["Peer"]}
+        return "handoff", {"unresolved": ["Peer"]}
     scripted = ScriptedNativeModel([step, step, step, finish])
     budget = BudgetLedger({BudgetResource.NETWORK_READ: 8, BudgetResource.LLM_CALL: 10})
     model = MeteredStructuredModel(scripted, budget, monotonic() + 60, "secret")
@@ -544,20 +544,20 @@ async def test_native_messages_keep_one_projected_snapshot():
 
 
 async def test_long_summary_is_preserved():
-    model = ScriptedNativeModel([invoke("return_result", {"summary": "证" * 2001, "unresolved": ["Peer"]})])
+    model = ScriptedNativeModel([invoke("handoff", {"summary": "证" * 2001, "unresolved": ["Peer"]})])
     (returned, stop, _), events = await exercise(context(), model, no_read)
     assert stop == "RETURN_RESULT" and returned.summary == "证" * 2001
     assert events[-1][1]["status"] == "ACCEPTED"
     schema = model.rounds[0][1]
-    result_tool = next(tool for tool in schema if tool["function"]["name"] == "return_result")
+    result_tool = next(tool for tool in schema if tool["function"]["name"] == "handoff")
     summary_schema = result_tool["function"]["parameters"]["properties"]["summary"]
     assert all("maxLength" not in branch for branch in summary_schema["anyOf"])
 
 
 async def test_long_summary_does_not_bypass_other_field_validation():
     model = ScriptedNativeModel([
-        invoke("return_result", {"summary": "证" * 2001, "unresolved": ["Peer"], "unexpected": True}),
-        invoke("return_result", {"unresolved": ["Peer"]}),
+        invoke("handoff", {"summary": "证" * 2001, "unresolved": ["Peer"], "unexpected": True}),
+        invoke("handoff", {"unresolved": ["Peer"]}),
     ])
     (returned, stop, calls), events = await exercise(context(), model, no_read)
     assert stop == "RETURN_RESULT" and calls == 2 and returned.summary is None
@@ -569,7 +569,7 @@ async def test_existing_evidence_is_cited_without_new_reads():
         payload = json.loads(messages[-1]["content"])
         [row] = payload["context_pack"]["evidence_summary"]
         assert row["evidence_id"] == "ev:existing" and row["fact"]["peers"][0]["state"] == "Established"
-        return "return_result", {"summary": "CE reports an established peer."}
+        return "handoff", {"summary": "CE reports an established peer."}
     model = ScriptedNativeModel([finish])
     (returned, stop, calls), events = await exercise(context(evidence=True), model, no_read)
     assert stop == "RETURN_RESULT" and calls == 1 and returned.summary
@@ -585,8 +585,8 @@ async def test_failed_read_feedback_is_returned_to_native_model():
         reply = json.loads(messages[-2]["content"])
         assert messages[-2]["tool_call_id"] == "call-1"
         assert reply["status"] == "rejected" and reply["feedback"]["code"] == "READ_FAILED"
-        return "return_result", {"unresolved": ["Peer state"], "limitations": ["READ_FAILED"]}
-    model = ScriptedNativeModel([invoke("read_network", READ), finish])
+        return "handoff", {"unresolved": ["Peer state"], "limitations": ["READ_FAILED"]}
+    model = ScriptedNativeModel([invoke("observe", READ), finish])
     (returned, stop, calls), _ = await exercise(context(), model, read)
     assert len(observed) == 1 and stop == "RETURN_RESULT" and calls == 2
     assert returned.unresolved == ("Peer state",) and returned.limitations == ("READ_FAILED",)
@@ -594,11 +594,11 @@ async def test_failed_read_feedback_is_returned_to_native_model():
 
 async def test_unavailable_view_is_not_exposed_or_dispatched():
     def attempt(messages, tools):
-        assert "read_network" not in tool_names(tools)
-        return "read_network", READ
+        assert "observe" not in tool_names(tools)
+        return "observe", READ
     def finish(messages, tools):
         assert json.loads(messages[-2]["content"])["code"] == "TOOL_NOT_EXPOSED"
-        return "return_result", {"unresolved": ["Peer state"], "limitations": ["View unavailable"]}
+        return "handoff", {"unresolved": ["Peer state"], "limitations": ["View unavailable"]}
     model = ScriptedNativeModel([attempt, finish])
     (returned, stop, calls), events = await exercise(context(operations={}), model, no_read)
     assert stop == "RETURN_RESULT" and calls == 2 and returned.limitations == ("View unavailable",)
@@ -607,12 +607,12 @@ async def test_unavailable_view_is_not_exposed_or_dispatched():
 
 async def test_unauthorized_device_is_rejected_even_if_model_calls_it():
     def attempt(messages, tools):
-        schema = next(t for t in tools if t["function"]["name"] == "read_network")["function"]["parameters"]
+        schema = next(t for t in tools if t["function"]["name"] == "observe")["function"]["parameters"]
         assert schema["properties"]["device"]["enum"] == ["CE"]
-        return "read_network", {**READ, "device": "ISP"}
+        return "observe", {**READ, "device": "ISP"}
     def finish(messages, tools):
         assert json.loads(messages[-2]["content"])["code"] == "DISCOVER_DEVICE_NOT_AUTHORIZED"
-        return "return_result", {"unresolved": ["ISP peer state"], "limitations": ["ISP access denied"]}
+        return "handoff", {"unresolved": ["ISP peer state"], "limitations": ["ISP access denied"]}
     model = ScriptedNativeModel([attempt, finish])
     (returned, stop, calls), _ = await exercise(context(), model, no_read)
     assert stop == "RETURN_RESULT" and calls == 2 and returned.limitations == ("ISP access denied",)

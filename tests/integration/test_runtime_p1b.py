@@ -93,7 +93,7 @@ async def test_cognition_commit_and_independent_companions(tmp_path, monkeypatch
                                write, ("inspect_evidence", LIST))
         if rounds == 4 and mode in {"pool", "partial_pool", "replay"}:
             assert receipts["call-1"]["committed"]
-            claim_ref = receipts["call-1"]["local_refs"]["local:c"]
+            claim_ref = receipts["call-1"]["created_refs"][0]
             assert receipts["call-2"]["status"] == "OK"
             assert receipts["call-0"]["status"] == ("REJECTED" if mode == "partial_pool" else "OK")
             return tools_reply("inspect_evidence", {"request": {"operation": "get_cognition_graph",
@@ -127,7 +127,7 @@ async def test_cognition_commit_and_independent_companions(tmp_path, monkeypatch
     if mode in {"pool", "partial_pool", "terminal", "replay"}:
         [commit] = commits
         assert commit["tool_call_id"] == "call-1"
-        assert commit["local_refs"]["local:c"].startswith("claim:")
+        assert commit["local_refs"]["local:c1"].startswith("claim:")
     else:
         assert not commits
         assert not result.context_pack.cognition_graph["nodes"]

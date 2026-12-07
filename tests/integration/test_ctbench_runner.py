@@ -123,7 +123,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
             assert window["observation_id"] == refs["observation"]
             assert "parallel_tool_calls" not in wire
             refs["hva_receipt"] = window["receipt_id"]
-            assert {"submit_claims", "report"} <= tools.keys()
+            assert {"claim", "relate", "report"} <= tools.keys()
             return verification_report(
                 payload, window, "REFUTED" if " no shutdown" in window["text"] else "SUPPORTED",
                 f"The applicable config contains {disposition}.",
@@ -133,7 +133,8 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
         step = turns["gda"]
         pack = payload["context_pack"]
         assert payload["available_tools"] == list(tools)
-        assert "read_network" not in tools
+        if "observe" in tools:
+            assert "command" in tools["observe"]["parameters"]["properties"]
         if step == 1:
             [window] = payload["evidence_working_set"]
             assert window["projection_source"] == "HANDOFF" and window["text"] == body
@@ -155,12 +156,12 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
         if step == 3:
             [(call_id, result)] = sdk_feedback(messages).items()
             assert call_id == "call-0"
-            refs["hypothesis"] = result["local_refs"]["local:h"]
+            refs["hypothesis"] = result["created_refs"][0]
         hypothesis = refs["hypothesis"]
         pivot = 6 if mode == "recover" else 3
         progress = payload["context_pack"]["investigation_progress"]
         if step <= pivot:
-            assert "read_cli" not in tools
+            assert "observe" not in tools
             assert progress["consecutive_no_progress"] == step - 3
             if step > 3:
                 paired = sdk_feedback(messages)
@@ -201,7 +202,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
                 },
             )
         if step == pivot + 1:
-            assert "read_cli" not in tools
+            assert "observe" not in tools
             report = payload["feedback"]
             status = report["status"]
             refs["report"] = report["report_ref"]
@@ -416,7 +417,7 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
         pack = payload["context_pack"]
         assert "capability_transparency" not in pack
         assert pack["authorized_investigation"]["network_read_operations_by_device"][client] == ["READ_CLI"]
-        cli = next(t for t in tools if t["function"]["name"] == "read_cli")
+        cli = next(t for t in tools if t["function"]["name"] == "observe")
         assert "hypothesis_refs" not in cli["function"]["parameters"]["properties"]
         replay_view = pack["authorized_investigation"]["static_replay"]
         assert "ip addr" in replay_view["commands_by_device"][client]
@@ -425,14 +426,14 @@ async def test_q37_without_preloaded_reachability_blocks_stalled_investigation(t
         if len(scoping_turns) == 1:
             return {"role": "assistant", "content": None, "tool_calls": [{
                 "id": f"scoping-read-{len(scoping_turns)}", "type": "function", "function": {
-                    "name": "read_cli", "arguments": json.dumps({
+                    "name": "observe", "arguments": json.dumps({
                         "device": client, "command": "ip addr", "purpose": "Inspect client",
                     }),
                 },
             }]}
         return {"role": "assistant", "content": None, "tool_calls": [{
             "id": "scoping-result", "type": "function", "function": {
-                "name": "return_result", "arguments": json.dumps({
+                "name": "handoff", "arguments": json.dumps({
                     "summary": "Path needs investigation.",
                     "unresolved": ["Next-hop forwarding"],
                 }),
@@ -781,15 +782,15 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                 )
             if blocked:
                 tools = payload["available_tools"]
-                assert "read_cli" not in tools
+                assert "observe" not in tools
                 if step == 6:
                     if scenario == "blocked_budget":
-                        assert tools == ["abstain"] and payload["required_stop"] == "NO_PROGRESS"
+                        assert tools == ["respond"] and payload["required_stop"] == "NO_PROGRESS"
                         assert not windows
                         return tools_reply(
                             "abstain", {"reason": "No new material fits the remaining quota."}
                         )
-                    assert "inspect_evidence" in tools and not payload["final_turn"]
+                    assert "look" in tools and not payload["final_turn"]
                     assert payload["feedback"]["execution_outcome"] == "PARTIAL"
                     assert not payload["feedback"].get("report_ref")
                     assert payload["context_pack"]["investigation_progress"][

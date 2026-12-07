@@ -16,6 +16,8 @@ from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisStop, Genera
 
 
 def prepare_independent_hva(monkeypatch, reasoning, verification, *, cli_reads=()):
+    from native_tool_fixture import primitive_call
+
     interpret = VerificationCaseApplication._interpret
 
     async def interpret_without_model(self, *args, **kwargs):
@@ -27,18 +29,22 @@ def prepare_independent_hva(monkeypatch, reasoning, verification, *, cli_reads=(
     ):
         for revision, request in enumerate(cli_reads):
             model_input(context_pack())
-            action = bind_diagnosis_action("read_cli", {"request": request})
+            action = bind_diagnosis_action("observe", request)
             issue = review_native_action(action, revision, required_stop(), ("seed", f"read-{revision}"))
             assert issue is None, issue
             await read_cli(action.request)
         revision = len(cli_reads)
         model_input(context_pack())
-        delta = bind_diagnosis_action("propose_hypotheses", reasoning)
+        delta = bind_diagnosis_action(*primitive_call("propose_hypotheses", reasoning))
         refs, issue = review_reasoning(delta, revision, required_stop(), ("seed", "reasoning"), False)
         assert issue is None, issue
         wire = model_input(context_pack())
         evidence_delivered({"context_pack": wire}, f"diagnosis:{revision + 1}")
-        action = bind_diagnosis_action("verify_open", verification(refs))
+        fixture_refs = {
+            row.get("ref", f"local:h{index}"): refs[f"local:h{index}"]
+            for index, row in enumerate(reasoning["hypotheses"], start=1)
+        }
+        action = bind_diagnosis_action(*primitive_call("verify_open", verification(fixture_refs)))
         issue = review_native_action(action, revision + 1, required_stop(), ("seed", "goal"))
         assert issue is None, issue
         await verify_hypothesis(action)
@@ -784,7 +790,7 @@ async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_pat
                 assert not payload.get("evidence_working_set")
                 assert not (payload.get("evidence_access_feedback") or {}).get("windows")
             elif resource == "NETWORK_READ":
-                assert {"read_cli", "read_network"}.isdisjoint(payload["available_tools"])
+                assert {"observe", "observe"}.isdisjoint(payload["available_tools"])
             return tools_reply("report", {
                 "status": "SUPPORTED", "basis_refs": [receipt],
                 "rationale": "The previously delivered configuration includes the deny rule.",
@@ -891,3 +897,27 @@ async def test_two_normalized_facts_need_no_duplicate_claims(tmp_path, monkeypat
     assert len(report["observation_refs"]) == 2
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 2
+
+
+async def test_verifier_keeps_valid_observation_with_invalid_archive_sibling(tmp_path, monkeypatch):
+    requests = []
+
+    def provider(request):
+        wire = json.loads(request.content)
+        requests.append(wire)
+        if len(requests) == 1:
+            return tools_reply("look", {"request": {"operation": "read"}}, ("observe", CLI))
+        return tools_reply("report", {
+            "status": "UNDETERMINED",
+            "rationale": "The local observation leaves the proposition unresolved.",
+        })
+
+    result, store = await run_independent_hva(tmp_path, monkeypatch, provider)
+    assert result.status is CaseStatus.ABSTAINED
+    receipts = sdk_feedback(requests[1]["messages"])
+    assert receipts["call-0"]["code"] == "INVALID_TOOL_ARGUMENTS"
+    assert receipts["call-1"]["status"] != "REJECTED"
+    with store.transaction(write=False) as tx:
+        assert len(tx.observations(result.case_id)) == 1
+        assert any(row["kind"] == "verification_report" and row["payload"]["agent_reported"]
+                   for row in tx.diagnosis_events(result.case_id))

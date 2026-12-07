@@ -86,7 +86,7 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
             return tools_reply("abstain", {"reason": "The upstream dependency remains unresolved."})
 
         scoping += 1
-        schema_bytes = len(json.dumps(tools["submit_topology_update"], separators=(",", ":")).encode())
+        schema_bytes = len(json.dumps(tools["structure_update"], separators=(",", ":")).encode())
         assert 0 < schema_bytes <= 5000
         if scoping == 1:
             assert not physical
@@ -154,7 +154,7 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
             return tools_reply("return_result", {"unresolved": ["What is the physical uplink?"]})
         assert scoping == 3 and payload["remaining_resources"]["MODEL_RAW_BYTES"] == 0
         assert payload["remaining_resources"]["EVIDENCE_ACCESS"] == 0
-        assert {"submit_topology_update", "return_result"} <= tools.keys()
+        assert {"structure_update", "handoff"} <= tools.keys()
         receipt = tool_results["call-0"]
         assert receipt["status"].lower() == "rejected"
         assert "family" in str(receipt["feedback"])
@@ -333,7 +333,7 @@ async def test_scoping_retry_consumes_the_last_model_call(tmp_path, monkeypatch)
         resources = payload["remaining_resources"]
         assert resources["LLM_CALL"] == 3 - scoping
         if scoping == 2:
-            assert {row["function"]["name"] for row in wire["tools"]} == {"return_result"}
+            assert {row["function"]["name"] for row in wire["tools"]} == {"handoff"}
             assert "Call return_result once" in payload["final_instruction"]
         assert scoping <= 2
         if scoping == 1:
@@ -421,7 +421,7 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
         scoping_requests.append(wire)
         scoping_request_bytes.append(len(request.content))
         tools = {row["function"]["name"]: row["function"]["parameters"] for row in wire["tools"]}
-        assert not {"get_reasoning_graph", "verify_open", "conclude"} & tools.keys()
+        assert not {"get_reasoning_graph", "verify", "respond"} & tools.keys()
         assert "get_reasoning_graph" not in json.dumps(tools)
         assert "hypothesis_refs" not in json.dumps(tools)
         assert "epistemic_state" not in payload["context_pack"]

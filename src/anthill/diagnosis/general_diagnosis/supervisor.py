@@ -1,7 +1,7 @@
 """Bounded diagnosis supervisor. Its tools return Host-reviewed data."""
 
 from collections import Counter
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from json import dumps, loads
 from typing import Annotated, Literal, Self
@@ -46,7 +46,7 @@ from anthill.diagnosis.agents.structured import ModelDelivery, StructuredModel, 
 from anthill.network.capabilities import CapabilityRegistry
 
 TERMINAL_TOOL_GUIDANCE = (
-    "Call one exposed terminal tool. Use abstain when the available assessments "
+    "Call respond with decision=abstain when the available assessments "
     "and configuration grounding cannot support a conclusion."
 )
 
@@ -63,9 +63,6 @@ def _expose_native_actions(
     from anthill.diagnosis.general_diagnosis.native_tools import PROPOSAL_CALL_ORDER, diagnosis_native_tools
 
     tools[:] = diagnosis_native_tools(current)
-    if current.get("replanning_correction") and not current["final_turn"]:
-        tools[:] = [tool for tool in tools if tool["function"]["name"] in {"hypothesize", "respond"}]
-        delivery.allow_pool_batch = False
     current["available_tools"] = [tool["function"]["name"] for tool in tools]
     if "observe" not in current["available_tools"]:
         for capability in current["context_pack"].get("available_capabilities", ()):
@@ -89,10 +86,8 @@ def _expose_native_actions(
         current["required_next_action"] = TERMINAL_TOOL_GUIDANCE
         return
     current["call_combinations"] = (
-        "Use one action. Up to four independent Pool queries may share a "
-        "response, optionally with one reasoning update. A reasoning update "
-        "may instead accompany one terminal decision. Physical reads, skills, "
-        "verification and delegation must each be proposed alone."
+        "Up to four independent look or explore calls may accompany one cognition update. "
+        "Send respond separately and wait for new references before using them."
         if delivery.allow_pool_batch else "Use one tool call per response."
     )
     current["call_combinations"] += " " + PROPOSAL_CALL_ORDER
@@ -100,11 +95,6 @@ def _expose_native_actions(
         current["required_next_action"] = (
             "The previous rounds made no observable progress. Choose another "
             "available action or finish with respond and choose abstain."
-        )
-    if current.get("replanning_correction"):
-        current["required_next_action"] = (
-            "Correct the rejected candidate once. The Host generates the "
-            "formal ID. You can also abstain if you have no candidate to propose."
         )
     if settle_delivery:
         current["required_next_action"] = (
@@ -275,7 +265,7 @@ class ConcludeAction(StrictModel):
     kind: Literal["CONCLUDE"] = "CONCLUDE"
     selected_hypotheses: tuple[ProposalText, ...] = Field(
         min_length=1,
-        description="Committed hyp: IDs. In a permitted paired reasoning response, a known same-response alias can be bound.",
+        description="Delivered hypothesis references for the selected mechanisms.",
     )
     anchors: tuple[FaultAnchor, ...] = Field(min_length=1)
     report_refs: tuple[ProposalText, ...] = Field(
@@ -426,7 +416,7 @@ class GeneralDiagnosisAgent:
         evidence_prepare: Callable[[dict, str, Callable[[dict], bool], list[dict]], dict] | None = None,
         evidence_dispatch: Callable[[dict, str, tuple[dict, ...]], None] = lambda *_: None,
         execute_pool_batch: Callable[
-            [tuple[tuple[str, str, InspectEvidenceDiagnosisAction], ...], int, str], list[dict]
+            [tuple[tuple[str, str, InspectEvidenceDiagnosisAction], ...], int, str, bool], list[dict]
         ] | None = None,
         review_reasoning: Callable[
             [ProposeHypotheses | ReviseHypothesis | SubmitClaims,
@@ -434,7 +424,7 @@ class GeneralDiagnosisAgent:
             tuple[dict[str, str], JsonValue | None],
         ] | None = None,
         review_native_decision: Callable[
-            [ConcludeAction | AbstainAction, int, str | None, tuple[str, str], Mapping[str, str]],
+            [ConcludeAction | AbstainAction, int, str | None, tuple[str, str]],
             JsonValue | None,
         ] | None = None,
         review_native_action: Callable[
@@ -468,8 +458,6 @@ class GeneralDiagnosisAgent:
         remaining_seconds = getattr(self._model, "remaining_seconds", lambda: None)
         replanning = False
         settle_delivery = False
-        pending_replanning_correction = False
-        replanning_correction = False
 
         def reject(
             revision: int, details: tuple[dict[str, JsonValue], ...], reason: str,
@@ -477,7 +465,6 @@ class GeneralDiagnosisAgent:
             candidate_key: str | None = None,
         ) -> DiagnosisStop | None:
             nonlocal consecutive_rejections, correction, admission_feedback, closing_after_rejection
-            nonlocal pending_replanning_correction
             consecutive_rejections += 1
             signature = frozenset(
                 dumps([action_kind, candidate_key, *(item.get(key) for key in (
@@ -508,26 +495,13 @@ class GeneralDiagnosisAgent:
             )
             exhausted = (repeated and not reference_retry
                          or consecutive_rejections >= MAX_CONSECUTIVE_REJECTIONS)
-            recovery_call = replanning or settle_delivery or replanning_correction
-            # Preserve a terminal call and use the ordinary admission path for
-            # one correction of the first optional-ID error in replanning.
-            pending_replanning_correction = (
-                native and replanning and stop_code is None and not exhausted
-                and remaining is not None and remaining >= 2 and revision + 2 < self._max_turns
-                and len(details) == 1 and prior_repeats == 0
-                and details[0].get("stage") == "HOST_ADMISSION"
-                and details[0].get("retryable") is not False
-                and details[0].get("tool") == "hypothesize"
-                and details[0].get("code") == "COGNITION_REF_WRONG_TYPE"
-                and str(details[0].get("field_path")).startswith("hypotheses[")
-                and str(details[0].get("field_path")).endswith("].ref")
-            )
+            recovery_call = replanning or settle_delivery
             closing = (
-                native and (exhausted or recovery_call) and stop_code is None and not pending_replanning_correction
+                native and (exhausted or recovery_call) and stop_code is None
                 and remaining is not None
                 and remaining > 0 and revision + 1 < self._max_turns
             )
-            retryable = pending_replanning_correction or (
+            retryable = (
                 not recovery_call and (not repeated or reference_retry)
                 and consecutive_rejections < MAX_CONSECUTIVE_REJECTIONS
                 and stop_code is None and remaining != 0
@@ -540,7 +514,7 @@ class GeneralDiagnosisAgent:
                 "repeated": repeated,
                 **({"same_reference_attempts": prior_repeats + 1} if reference_retry else {}),
                 "retryable": retryable,
-                "remaining_corrections": 1 if pending_replanning_correction else max(
+                "remaining_corrections": max(
                     0, MAX_CONSECUTIVE_REJECTIONS - consecutive_rejections,
                 ) if retryable else 0,
                 "remaining_llm_calls": remaining,
@@ -604,24 +578,19 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
             if remaining == 1 and stop_code is None:
                 stop_code = "LLM_LAST_CALL"
-            replanning_correction = (
-                pending_replanning_correction and stop_code == "NO_PROGRESS"
-                and remaining is not None and remaining >= 2
-            )
-            pending_replanning_correction = False
             awaiting_material = awaiting_progress_delivery()
             settle_delivery = (
-                not replanning_correction and closing_after_rejection is None and stop_code == "NO_PROGRESS"
+                closing_after_rejection is None and stop_code == "NO_PROGRESS"
                 and remaining is not None and remaining >= 2 and revision + 1 < self._max_turns
                 and awaiting_material
             )
             replanning = (
-                not replanning_correction and not settle_delivery and closing_after_rejection is None
+                not settle_delivery and closing_after_rejection is None
                 and stop_code == "NO_PROGRESS"
                 and remaining is not None and remaining >= 2 and revision + 1 < self._max_turns
                 and try_replan(pack)
             )
-            if replanning or settle_delivery or replanning_correction:
+            if replanning or settle_delivery:
                 stop_code = None
             invocation = f"diagnosis:{revision}"
             evidence_feedback = evidence_input()
@@ -641,7 +610,6 @@ class GeneralDiagnosisAgent:
                         "diagnosis_revision": revision,
                         "final_turn": stop_code is not None,
                         **({"replanning": True} if replanning else {}),
-                        **({"replanning_correction": True} if replanning_correction else {}),
                         "required_stop": stop_code,
                         "feedback": feedback,
                         "admission_feedback": admission_feedback,
@@ -676,7 +644,7 @@ class GeneralDiagnosisAgent:
                             loads(wire[-1]["content"]), delivery.invocation,
                             lambda candidate: fits(encode(candidate)), list(tool_payloads.values()),
                         )
-                        if awaiting and not awaiting_progress_delivery() and not stop_code and not replanning_correction:
+                        if awaiting and not awaiting_progress_delivery() and not stop_code:
                             # The real selection found no deliverable Assignment material.
                             # Apply the original stop/recovery rule before sending any request.
                             settle_delivery = False
@@ -724,7 +692,7 @@ class GeneralDiagnosisAgent:
                     allow_pool_batch=(
                         self._first_action_batch and execute_pool_batch is not None and stop_code is None
                     ),
-                    max_retries=0 if replanning or settle_delivery or replanning_correction else None,
+                    max_retries=0 if replanning or settle_delivery else None,
                     prepare=prepare if evidence_prepare is not None else None,
                     on_dispatch=lambda current, results, call_id: evidence_dispatch(current, call_id, results),
                     recent=recent, known_tools=known_tools, authorize_wire=authorize_wire,
@@ -803,7 +771,7 @@ class GeneralDiagnosisAgent:
                     )
                     calls = tool_calls(message)
                     try:
-                        if awaiting_material and not (replanning or replanning_correction) and (
+                        if awaiting_material and not replanning and (
                             delivery_stop := required_stop()
                         ) is not None:
                             if any(
@@ -819,23 +787,27 @@ class GeneralDiagnosisAgent:
                             calls, tools,
                             audit=lambda data, dispatch=delivery: record_tool_arguments({
                                 "invocation": dispatch.invocation, **data,
-                            }), first_action=self._first_action_batch and not replanning_correction,
+                            }), first_action=self._first_action_batch,
                             case_id=pack.case_id, capabilities=self._capabilities,
                             allow_pool_queries=delivery.allow_pool_batch,
+                            rejected=receipts,
                         )
                     except ModelCallFailed as exc:
                         native_exchange = rejected_exchange("Previous diagnosis action.", message, calls, exc)
                         raise
                     pool = []
+                    valid_indices = [index for index, action in enumerate(actions) if action is not None]
                     for index, (call, action) in enumerate(zip(calls, actions, strict=True)):
+                        if action is None:
+                            continue
                         call_id, name = call["id"], call["function"]["name"]
                         if isinstance(action, (ProposeHypotheses, ReviseHypothesis, SubmitClaims)):
                             reasoning_call = index, call_id, action
                         elif independent_pool_query(action):
                             pool.append((call_id, name, action))
                     if pool and delivery.allow_pool_batch and (
-                        len(pool) == len(actions) > 1
-                        or reasoning_call is not None and len(pool) + 1 == len(actions)
+                        len(pool) == len(valid_indices) and len(actions) > 1
+                        or reasoning_call is not None and len(pool) + 1 == len(valid_indices)
                     ):
                         pool_calls = tuple(pool[:POOL_BATCH_LIMIT])
                         receipts.update({
@@ -846,16 +818,17 @@ class GeneralDiagnosisAgent:
                             for call_id, name, _ in pool[POOL_BATCH_LIMIT:]
                         })
                     elif reasoning_call is not None:
-                        selected_index = 1 - reasoning_call[0] if len(actions) == 2 else reasoning_call[0]
+                        selected_index = reasoning_call[0]
                         turn = actions[selected_index]
                     else:
-                        turn = actions[0]
-                        skipped = skipped_native_calls(calls)
+                        selected_index = valid_indices[0]
+                        turn = actions[selected_index]
+                        skipped = skipped_native_calls([calls[index] for index in valid_indices])
                         receipts.update({row["call_id"]: row for row in skipped})
                         if skipped:
                             record_tool_batch({
                                 "role": "diagnosis.general", "invocation": delivery.invocation,
-                                "selected_call_id": calls[0]["id"], "skipped": skipped,
+                                "selected_call_id": calls[selected_index]["id"], "skipped": skipped,
                             })
                     native_exchange = [
                         {"role": "user", "content": "Previous diagnosis action."}, message,
@@ -898,7 +871,6 @@ class GeneralDiagnosisAgent:
                 if str(exc) == "LLM_CASE_DEADLINE":
                     return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
                 return DiagnosisStop(exc.code, str(exc), failure_stage=exc.stage)
-            local_refs = {}
             reasoning_issue = None
             if reasoning_call is not None:
                 index, call_id, delta = reasoning_call
@@ -924,14 +896,17 @@ class GeneralDiagnosisAgent:
                             "call_id": call["id"], "tool": call["function"]["name"],
                             "status": "SKIPPED", "executed": False, "code": "REASONING_REJECTED",
                         }
-                        for call in calls if call["id"] != call_id and not pool_calls
+                        for call in calls if call["id"] != call_id and not pool_calls and call["id"] not in receipts
                     })
                     turn = CognitionRecorded()
                     selected_index = index
 
             if pool_calls:
                 assert execute_pool_batch is not None
-                results = execute_pool_batch(pool_calls, revision, delivery.invocation)
+                results = execute_pool_batch(
+                    pool_calls, revision, delivery.invocation,
+                    any(row["status"] == "REJECTED" for row in receipts.values()),
+                )
                 receipts.update({row["call_id"]: row for row in results})
 
             if pool_calls or reasoning_call is not None:
@@ -970,7 +945,7 @@ class GeneralDiagnosisAgent:
                 admission_feedback = reasoning_issue
             elif native and isinstance(action, (ConcludeAction, AbstainAction)) and review_native_decision is not None:
                 admission_feedback = review_native_decision(
-                    action, revision, stop_code, (delivery.invocation, calls[selected_index]["id"]), local_refs,
+                    action, revision, stop_code, (delivery.invocation, calls[selected_index]["id"]),
                 )
             elif native and review_native_action is not None:
                 admission_feedback = review_native_action(

@@ -71,16 +71,16 @@ async def test_hypothesis_reference_survives_new_assignment_and_authorized_read_
             return tools_reply("propose_hypotheses", {"hypotheses": [HYPOTHESIS]})
         if general == 4:
             [receipt] = receipts
-            refs.update(receipt["local_refs"])
+            refs["local:h"], = receipt["created_refs"]
             assert receipt["changed"] and refs["local:h"].startswith("hyp:")
-            assert "read_cli" not in payload["available_tools"]
+            assert "observe" not in payload["available_tools"]
             return tools_reply("verify_open", _goal(refs["local:h"]))
         assert payload["feedback"]["status"] == "PROVISIONAL"
         if general == 5:
-            assert "read_cli" not in payload["available_tools"]
+            assert "observe" not in payload["available_tools"]
             refs["first_report"] = payload["feedback"]["report_ref"]
             return tools_reply("verify_open", _goal(refs["local:h"]))
-        assert "read_cli" in payload["available_tools"]
+        assert "observe" in payload["available_tools"]
         assert payload["feedback"]["report_ref"] != refs["first_report"]
         return tools_reply("abstain", {"reason": "The full mechanism remains unresolved."})
 
@@ -124,7 +124,7 @@ async def test_no_progress_allows_one_replan_and_preserves_an_honest_close(
         if payload.get("replanning"):
             assert general == 6
             assert payload["context_pack"]["investigation_progress"]["consecutive_no_progress"] == 3
-            assert "read_cli" not in payload["available_tools"]
+            assert "observe" not in payload["available_tools"]
             return (tools_reply("verify_open", _goal(hypothesis)) if valid_report else
                     tools_reply("inspect_evidence", inventory))
         if payload["final_turn"]:
@@ -136,7 +136,7 @@ async def test_no_progress_allows_one_replan_and_preserves_an_honest_close(
                                            "unresolved": ["The interface role is unverified."]})
         if valid_report and general == 7:
             assert payload["feedback"]["report_ref"]
-            assert "read_cli" not in payload["available_tools"]
+            assert "observe" not in payload["available_tools"]
         return tools_reply("inspect_evidence", inventory)
 
     result, _ = await run_case(
@@ -278,7 +278,7 @@ async def test_terminal_sends_pending_coverage_without_replaying_history(tmp_pat
             origin = source["observation_id"]
             return tools_reply("inspect_evidence", {"request": _read(origin)})
         if len(requests) == 3:
-            assert "inspect_evidence" in payload["available_tools"]
+            assert "look" in payload["available_tools"]
             if path == "pool":
                 return tools_reply(
                     "inspect_evidence", {"request": _read(origin)},
@@ -287,7 +287,7 @@ async def test_terminal_sends_pending_coverage_without_replaying_history(tmp_pat
             return httpx.Response(503, json={"error": {"message": "fixture retry"}})
         assert payload["required_stop"] == "LLM_LAST_CALL"
         assert payload["available_tools"] == [item["function"]["name"] for item in wire["tools"]]
-        assert payload["available_tools"] == ["abstain"]
+        assert payload["available_tools"] == ["respond"]
         assert wire["tool_choice"] == "required" and wire["parallel_tool_calls"] is False
         [window] = payload["evidence_working_set"]
         assert [window["start_byte"], window["end_byte"]] == ([24, 48] if path == "pool" else [0, 24])

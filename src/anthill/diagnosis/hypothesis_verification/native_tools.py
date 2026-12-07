@@ -34,9 +34,8 @@ from anthill.diagnosis.agents.native_tools import (
 _ACTIONS = {
     "claim": (ClaimAction, ClaimAction.__doc__),
     "relate": (RelateAction, RelateAction.__doc__),
-    "look": (InspectEvidenceAction, "See results for locators and evidence_working_set "
-                         "for excerpts. Batch two to four independent archive queries by themselves."),
-    "learn": (LoadSkillAction, "Call this tool alone."),
+    "look": (InspectEvidenceAction, "Use returned locators to find relevant excerpts."),
+    "learn": (LoadSkillAction, "Use newly loaded guidance in a later response."),
     "request_discovery": (RequestDiscoveryAction, "Request scoped discovery of missing structure."),
     "request_scope": (RequestVerificationRead, "Request one read-only CLI command. "
                                   "Wait for a grant before reading."),
@@ -117,19 +116,16 @@ def verification_native_action(
 def check_verification_batch(actions: tuple[VerificationAction, ...]) -> None:
     updates = [action for action in actions if isinstance(action, SubmitClaims)]
     reports = [action for action in actions if isinstance(action, ReportVerification)]
-    reads = [action for action in actions if isinstance(action, (ReadCliAction, ReadNetworkAction))
-             or isinstance(action, InspectEvidenceAction) and action.request.operation in {
-                 "search", "list_observations", "inspect", "read", "get_cognition_graph",
-             }]
-    archive_queries = sum(isinstance(action, InspectEvidenceAction) for action in reads)
+    reads = [action for action in actions if isinstance(
+        action, (ReadCliAction, ReadNetworkAction, InspectEvidenceAction, LoadSkillAction),
+    )]
     if len(updates) > 1 or len(reports) > 1 or (
         reports and len(actions) != 1
     ) or (len(actions) > 1 and not reports and (
         len(reads) > 4 or len(updates) + len(reads) != len(actions)
-        or (archive_queries > 1 and archive_queries != len(actions))
     )):
         raise tool_failure(
             "INVALID_VERIFICATION_BATCH", "tool_calls",
-            "Use learn alone. Use up to four independent reads. Multiple archive queries "
-            "form an archive-only batch. Submit REPORT on its own after saving any Claim changes.",
+            "Use up to four independent investigations and at most one cognition update. "
+            "Submit REPORT and authorization requests separately.",
         )
