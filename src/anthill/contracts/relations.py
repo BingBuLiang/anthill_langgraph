@@ -75,8 +75,7 @@ class RelationOrigin(StrEnum):
     | `USER_REPORTED` | 用户 / 工单描述“A 与 B 相连” | 不证明链路当前 UP |
     | `LAB_DECLARED` | 实验拓扑声明存在这条连接 | 不证明链路当前 UP，也不证明配置一致 |
     | `OBSERVATION_DERIVED` | 由设备观测解析得到 | 受时间、解析器与覆盖范围限制 |
-    | `CHECKER_DERIVED` | 某个已注册 Checker 在特定模型与证据下判定 | 不证明该判定在此后仍成立 |
-    | `AGENT_PROPOSED` | Agent 依据上下文推测 | 不是可供 Checker 使用的网络事实 |
+    | `AGENT_PROPOSED` | Agent 依据上下文推测 | 需要材料支撑才能作为确定结构 |
 
     **为什么不用 `VERIFIED / UNVERIFIED`**
 
@@ -94,7 +93,6 @@ class RelationOrigin(StrEnum):
     USER_REPORTED = "USER_REPORTED"
     LAB_DECLARED = "LAB_DECLARED"
     OBSERVATION_DERIVED = "OBSERVATION_DERIVED"
-    CHECKER_DERIVED = "CHECKER_DERIVED"
     AGENT_PROPOSED = "AGENT_PROPOSED"
 
     @property
@@ -381,4 +379,3 @@ class RelationPremise(StrictModel):
     observation_refs: tuple[str, ...] = ()
     relation_refs: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
-    finding_refs: tuple[str, ...] = ()

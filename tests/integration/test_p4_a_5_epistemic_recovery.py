@@ -48,8 +48,9 @@ async def test_direct_evidence_decision_survives_restart(tmp_path):
     )
     snapshot = await restarted.recover_diagnosis(CASE, current_epochs=epochs)
     assert snapshot["events"] == list(events)
-    assert not snapshot["current_epistemic"]["verified_claims"]
-    assert snapshot["current_epistemic"]["verification_reports"][0]["status"] == "SUPPORTED"
+    [saved_report] = snapshot["current_epistemic"]["verification_reports"]
+    assert saved_report["status"] == "SUPPORTED"
+    assert saved_report["delivered"] and saved_report["eligible_for_rca"]
     process = subprocess.run(
         [sys.executable, "-c", """
 import asyncio, json, sys
@@ -201,7 +202,6 @@ async def test_four_states_flow_to_gda_without_auto_stop_and_survive_sqlite_reco
     assert "The original control-plane condition remains uncertain." in report.unresolved_conditions
     assert report.coverage == "PREMISE_ONLY"
     assert report.stop_reason == "AGENT_STOPPED"
-    assert report.finding_refs == ()
     [claim] = report.claims
     assert report.basis_refs == (claim.ref,)
     assert [row.ref for row in report.material] == [model.receipt]
@@ -242,7 +242,13 @@ async def test_four_states_flow_to_gda_without_auto_stop_and_survive_sqlite_reco
 
 
 @pytest.mark.asyncio
-async def test_previous_verification_checkpoint_is_rejected_without_rewriting_database(tmp_path):
+@pytest.mark.parametrize(("event_kind", "schema_version"), [
+    ("verification_assessment_committed", 1),
+    ("verification_finding_committed", 4),
+])
+async def test_previous_verification_checkpoint_is_rejected_without_rewriting_database(
+    tmp_path, event_kind, schema_version,
+):
     from anthill.contracts.errors import ContractViolation
 
     app, store = _app(tmp_path, IndependentRouteModel())
@@ -253,8 +259,8 @@ async def test_previous_verification_checkpoint_is_rejected_without_rewriting_da
     assert result.status is CaseStatus.COMPLETED
     with store.transaction() as tx:
         old_checkpoint = {
-            "kind": "verification_assessment_committed", "payload": {},
-            "epistemic_commit": {"schema_version": 1},
+            "kind": event_kind, "payload": {},
+            "epistemic_commit": {"schema_version": schema_version},
         }
         tx.append_diagnosis_event(CASE, len(tx.diagnosis_events(CASE)) + 1, old_checkpoint)
         before = tx.diagnosis_events(CASE)
@@ -294,7 +300,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
         rows.append((system, payload))
         if "Hypothesis Verification Agent" in system and system.startswith("# Hypothesis"):
             verifier += 1
-            assert payload["investigation_mode"] == "OPEN"
+            assert payload["goal"]["verification_scope"] in {"FULL_MECHANISM", "PREMISE_ONLY"}
             [option] = payload["executable_read_targets"]["READ_BGP_ROUTE"]
             assert option["scope"] == {key: target[key] for key in ("vrf", "afi_safi", "table")}
             assert option["args"] == {"prefix": target["prefix"]}

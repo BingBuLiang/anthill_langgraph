@@ -52,7 +52,7 @@ def can_prove_absence(coverage: Coverage, requested_domain: str) -> bool:
 
     Returns:
         如果满足闭域完全覆盖条件返回 `True`；
-        否则返回 `False`（此时未观察到对象只能得出 `TruthValue.UNKNOWN`）。
+        否则返回 `False`（缺少观测不足以支持缺席推断）。
     """
     return coverage.can_prove_absence(requested_domain)
 

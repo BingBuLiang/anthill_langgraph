@@ -58,7 +58,7 @@ def context(*, evidence=False, operations=None):
             frontier_targets=(), protocol_domains=(), candidate_domains=()),
         target_epochs=ContextEpochs(config_epoch="config:1", state_epoch="state:1"),
         topology=PackTopology(),
-        context_needs=PackContextNeeds(revision=0), evidence_summary=summary, finding_summary=(),
+        context_needs=PackContextNeeds(revision=0), evidence_summary=summary,
         available_capabilities=(), budget_stage="VERIFICATION", remaining_budget={},
         authorized_investigation={"network_read_operations_by_device": operations if operations is not None else {"CE": [OP]}},
     )

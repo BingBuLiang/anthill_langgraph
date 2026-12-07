@@ -23,7 +23,6 @@ from anthill.contracts.enums import (
     NegativeProofStatus,
     ObservationStatus,
 )
-from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.network.adapters.containerlab import ContainerlabReadGateway
@@ -194,16 +193,6 @@ async def test_truncated_read_without_the_target_stays_a_failure(
     assert observation.status is ObservationStatus.FAILED
     assert observation.error_code == "OUTPUT_TRUNCATED"
     assert ObservationInterpreter(capabilities()).interpret(route_request(), observation) == ()
-
-
-def _evaluation(session) -> EvaluationContext:
-    """评价上下文必须钉住本次接入的快照 epoch，否则证据不适用。"""
-    assert session.snapshot is not None
-    return EvaluationContext(
-        config_epoch=session.snapshot.config_epoch,
-        state_epoch=session.snapshot.state_epoch,
-        checker_model_version="bgp-route-v1",
-    )
 
 
 # ---------------------------------------------------------------------------

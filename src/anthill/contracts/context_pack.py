@@ -9,7 +9,6 @@ from pydantic import Field, JsonValue, StringConstraints
 from anthill.contracts.cognition import Hypothesis
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import DiagnosisGoal
-from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context import CaseLead, ContextNeed
 from anthill.contracts.enums import (
     BudgetResource,
@@ -19,7 +18,6 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.evidence import Coverage, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.intent import NetworkIntent
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ArchiveStatus, NormalizationStatus, RawOutputRef
@@ -183,13 +181,6 @@ class EvidenceLineage(StrictModel):
     deduplication_note: str = ""
 
 
-class FindingSummary(StrictModel):
-    claim: AtomicClaim
-    finding: VerificationFinding
-    epoch_match: EpochMatch
-    unavailable_evidence_refs: tuple[str, ...] = ()
-
-
 class CapabilitySummary(StrictModel):
     """任务允许提议的已注册能力，具体读取仍由 Host 准入。"""
 
@@ -258,7 +249,7 @@ class SkillCatalogEntry(StrictModel):
 class KnowledgeSlice(StrictModel):
     """Stage K2/K3 bounded Skill instruction or reference slice.
 
-    Strictly isolated from ObservationRecord, EvidenceSpan, EvidenceRecord, and Finding.
+    Strictly isolated from ObservationRecord, EvidenceSpan, or EvidenceRecord.
     """
 
     skill_id: str
@@ -403,13 +394,6 @@ class ContextPack(StrictModel):
     不断言跨源独立，也不删除任何语义不同的事实。归入 `evidence_summary` 一起
     交给 L4，使“多次独立交叉验证”的表述落到真实采样次数。
     """
-    r"""**假设级**谱系去重投影（Phase 2，经 E-C-H 引用聚合）。
-
-    L4 提出 Hypothesis 后，按 `finding_refs → findings → evidence_refs →
-    observation_id` 聚合每一条假设所依托的源观测；只描述“该假设的支撑来自
-    多少次独立物理采样”，不删除同源语义不同的事实，不因重放新增物理采集，
-    也不据此强制再采集。默认空元组（尚未提出假设或未投影）。
-    """
     epistemic_state: EpistemicStateSummary = EpistemicStateSummary()
     r"""L4-P1 Case 级持久认识状态（宿主侧确定性累加投影）。
 
@@ -419,7 +403,6 @@ class ContextPack(StrictModel):
     """
     cognition_graph: dict[str, JsonValue] | None = None
     prior_verification_reports: list[dict[str, JsonValue]] = Field(default_factory=list)
-    finding_summary: tuple[FindingSummary, ...]
     available_capabilities: tuple[CapabilitySummary, ...]
     capability_transparency: PackCapabilityTransparency = PackCapabilityTransparency()
     """L1 能力透明投影：区分模型可表达 / 适配器可读 / 策略允许 / 案例已观察到。"""
@@ -442,4 +425,3 @@ class ContextPack(StrictModel):
     omitted_knowledge_slices: int = 0
     skill_feedback: SkillLoadFeedback | None = None
     omitted_evidence: int = 0
-    omitted_findings: int = 0

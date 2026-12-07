@@ -265,7 +265,6 @@ class DiagnosisContextProjector:
         scoped_devices: frozenset[str] | None = None,
     ) -> ContextPack:
         session = self.session
-        pairs = session.current_pairs() if goal is None else ()
         active_ids = session.active_evidence_ids()
         state = self.current_epistemic() if goal is None else EpistemicStateSummary()
         scoping_evidence = (
@@ -307,10 +306,6 @@ class DiagnosisContextProjector:
                          or access is not None and access.projection_is_current(row))
                 ):
                     ledger.append_once(row)
-            pairs = tuple(
-                (claim, finding) for claim, finding in pairs
-                if finding.evidence_refs and all(ledger.get(ref) is not None for ref in finding.evidence_refs)
-            )
         topology_sources = self.topology_sources(permitted, role_access)
         projection = self.structural_projection(
             permitted=permitted, role_access=role_access,
@@ -412,7 +407,6 @@ class DiagnosisContextProjector:
                 if goal is not None else None
             ),
             epochs=session.epochs,
-            findings=pairs,
             read_feedback=feedback,
             observations=observations,
             relation_projection=projection,
@@ -517,11 +511,6 @@ class DiagnosisContextProjector:
                     for name, ops in session.inventory.device_capabilities.items()
                     if name in visible_devices and session.case.task.can_read(name)
                 },
-                "finding_summary": tuple(
-                    item
-                    for item in result.finding_summary
-                    if item.epoch_match is EpochMatch.MATCH and not item.unavailable_evidence_refs
-                ),
                 "epistemic_state": state,
                 "authorized_investigation": {
                     **({"static_replay": replay} if replay is not None else {}),
@@ -805,9 +794,6 @@ class DiagnosisContextProjector:
             if read_unavailable is None else [],
             "network_read_unavailable_reason": read_unavailable,
             "remaining_network_reads": session.budget.available(BudgetResource.NETWORK_READ),
-            "remaining_formal_verification_steps": session.budget.available(
-                BudgetResource.VERIFY_STEP
-            ),
         }
         if read_unavailable == "GDA_READS_AWAIT_FIRST_HANDOFF":
             availability["read_gate_guidance"] = {
@@ -834,9 +820,6 @@ class DiagnosisContextProjector:
             row.active and row.epoch_match is EpochMatch.MATCH
             and row.fact.get("kind") not in {"raw_cli", *ROUTE_PROJECTION_KINDS}
             for row in context.evidence_summary
-        ) or any(
-            row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
-            for row in context.finding_summary
         )
         delivered = bool(session.current_general_evidence(strict_epochs=True))
         access = session.access

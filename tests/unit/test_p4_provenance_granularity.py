@@ -37,18 +37,14 @@ from anthill.contracts.enums import (
     NegativeProofStatus,
     ObservationStatus,
 )
-from anthill.contracts.evidence import EvaluationContext
-from anthill.contracts.goals import VerificationGoal, VerificationTurnProposal
+from anthill.contracts.goals import VerificationGoal
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
 from anthill.network.adapters.fake import FakeReadGateway
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
 from anthill.network.gateway import GatekeepingReadGateway
-from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
-from anthill.verification.requirements import EvidenceRequirementResolver
 
 TIME = datetime(2026, 11, 25, tzinfo=UTC)
 SCOPE_D = ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib")
@@ -294,6 +290,9 @@ async def test_task_ref_flows_observation_to_evidence() -> None:
 # --------------------------------------------------------------------------- #
 def _host_harness() -> tuple:
     case = _case()
+    case = case.model_copy(update={"task": case.task.model_copy(update={
+        "allowed_operations": frozenset({READ_BGP_ROUTE}),
+    })})
     scope = InvestigationScope(
         scope_id="scope",
         case_id=case.case_id,
@@ -310,12 +309,11 @@ def _host_harness() -> tuple:
             "question": case.task.question,
             "purpose": "DISCOVER_DEPENDENCY",
             "requested_scope_ref": "scope",
-            "evaluation_context_ref": "context",
             "expected_decision_impact": "Resolve the exact target route.",
         }
     )
     registry = _registry()
-    limits = {BudgetResource.VERIFY_STEP: 5, BudgetResource.NETWORK_READ: 5}
+    limits = {BudgetResource.NETWORK_READ: 5}
     budget = BudgetLedger(limits)
     assignment = issue_verification_assignment(
         goal=goal,
@@ -323,7 +321,7 @@ def _host_harness() -> tuple:
         requested_scope=scope,
         active_scope=scope,
         granted_scope=scope,
-        requested_operations=registry.operations,
+        observation_operations=registry.operations,
         host_authorized_operations=registry.operations,
         installed_operations=registry.operations,
         case_budget=budget,
@@ -335,13 +333,6 @@ def _host_harness() -> tuple:
         deadline=TIME + timedelta(minutes=1),
         wall_time_seconds=60,
     )
-    ledger = InMemoryEvidenceLedger()
-    runtime = VerificationRuntime(
-        resolver=EvidenceRequirementResolver(registry),
-        ledger=ledger,
-        store=MemoryFindingStore(),
-        parser_versions=frozenset({"fake-1"}),
-    )
     permissions = ReadPermissionPolicy(set(registry.operations))
     host = VerificationHost(
         case=case,
@@ -350,66 +341,30 @@ def _host_harness() -> tuple:
         assignments={"assignment": assignment},
         budget=budget,
         permissions=permissions,
-        runtime=runtime,
-        evaluation_for=lambda _: EvaluationContext(
-            config_epoch="C1", state_epoch="S1", checker_model_version="bgp-1"
-        ),
-        discovery_reads={},
+        capabilities=registry,
         now=lambda: TIME,
     )
     return case, host, assignment, registry
 
 
-async def test_host_issued_reads_stamp_task_ref_and_gateway_forward() -> None:
-    """生产链路：`next_authorized_read` 签发的读取自带任务引用，观测侧同任务可见。"""
-    _, host, assignment, registry = _host_harness()
-
-    plan = VerificationTurnProposal.model_validate(
-        {"action": {
-            "kind": "EVALUATE",
-            "claims": [
-                {
-                    "role": "DECISIVE",
-                    "relevance": "Resolve the route's presence.",
-                    "claim": {
-                        "predicate": "EXISTS",
-                        "subject": {
-                            "object_type": "BGP_ROUTE",
-                            "identity": {
-                                "device": "CE",
-                                "vrf": "default",
-                                "afi_safi": "ipv4",
-                                "table": "loc_rib",
-                                "prefix": "192.0.2.0/24",
-                            },
-                        },
-                        "scope": {"device": "CE"},
-                    },
-                }
-            ],
-        }}
+async def test_authorized_assignment_read_keeps_task_ref_through_gateway():
+    case, host, assignment, registry = _host_harness()
+    request = route_request(case_id=case.case_id, task_ref=assignment.assignment_ref)
+    gateway = GatekeepingReadGateway(
+        case=case, capabilities=registry,
+        adapter=_ForgingAdapter(), observations=InMemoryObservationStore(),
+        permissions=ReadPermissionPolicy.for_task(case.task), initiator="diagnosis.verifier",
     )
     host.begin(assignment)
-    admission = host.admit(assignment, plan.action)
-    assert admission.accepted
-
-    request, reason = host.next_authorized_read(
-        assignment, admission.accepted
-    )
-    assert request is not None, reason
-    # 宿主把请求绑定到它服务的验证任务（Goal 身份 = 任务引用）。
-    assert request.task_ref == "goal-1"
-    assert request.scope.afi_safi == "ipv4"
-
-    # 穿过网关后任务维度进入观测。
-    gateway = _gateway(
-        FakeReadGateway({("CE", READ_BGP_ROUTE): route_payload(present=True)}),
-        initiator="host:verification",
-        permissions=ReadPermissionPolicy(set(registry.operations)),
-    )
-    observation = await gateway.read(request)
-    assert observation.task_ref == "goal-1"
-    assert observation.initiator == "host:verification"
+    try:
+        host.charge_read(assignment, request)
+        observation = await gateway.read(request)
+    finally:
+        host.close(assignment)
+    assert observation.status is ObservationStatus.SUCCEEDED
+    assert observation.task_ref == assignment.assignment_ref
+    [evidence] = ObservationInterpreter(registry).interpret(request, observation)
+    assert evidence.task_ref == assignment.assignment_ref
 
 
 # --------------------------------------------------------------------------- #

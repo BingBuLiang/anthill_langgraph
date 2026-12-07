@@ -1,7 +1,7 @@
 # anthill（证据驱动的网络 RCA 原型）
 
-anthill 从故障症状出发，确定调查范围，通过只读查询收集证据，用 Checker 核验原子命题，
-再根据 Finding 修订诊断假设。网络采集支持接入已部署的 Containerlab/FRR 实验。
+anthill 从故障症状出发，确定调查范围，通过只读查询收集证据，委派 HVA 独立调查，
+再根据 REPORT 修订诊断假设。网络采集支持接入已部署的 Containerlab/FRR 实验。
 
 ## 目录和职责
 
@@ -11,28 +11,28 @@ anthill 从故障症状出发，确定调查范围，通过只读查询收集证
 ├── .env.example                          # 模型与本地 Docker、Colima、远程 Docker 的配置
 ├── configs/
 │   ├── containerlab/                     # 实验拓扑和 FRR 配置
-│   └── scenarios/                        # F1 任务输入和开发用验证计划
+│   └── scenarios/                        # F1 任务输入
 ├── examples/                             # 自然语言诊断任务示例
 ├── tests/                                # 单元、集成与真实 Containerlab 测试
 └── src/anthill/
     ├── __main__.py                       # python -m anthill 的转发入口
     ├── entrypoints/
     │   ├── cli.py                        # doctor、diagnose、resume 命令与 JSON 输出
-    │   ├── input.py                      # 读取和校验任务 JSON 与验证计划
+    │   ├── input.py                      # 读取和校验任务 JSON
     │   └── bootstrap.py                  # 装配实验环境、Case Application、模型和 SQLite
     ├── case/
     │   ├── application.py                # Case 初始化、范围核定及诊断路径装配
     │   ├── orchestration/                # Host 准入、验证委派授权、预算和状态提交
     │   ├── policies/                     # 读权限及故障归因范围策略
-    │   ├── context_pack.py               # 将可信上下文、Finding 和预算汇总给 Agent
+    │   ├── context_pack.py               # 将可信上下文、认识和预算汇总给 Agent
     │   ├── sqlite_store.py               # SQLite 领域状态和事务
     │   └── diagnosis_trace.py            # 诊断轮次、验证报告和停止原因的记录与导出
-    ├── contracts/                        # Case、Scope、Claim、Evidence、Finding 等共享契约
+    ├── contracts/                        # Case、Scope、Claim、Evidence、REPORT 等共享契约
     ├── diagnosis/
     │   ├── agents/                       # Agent 角色定义、提示词、注册表及模型接口
     │   ├── scoping/                      # 解释症状并提出范围与上下文需求
     │   ├── general_diagnosis/            # Supervisor 提出、修订假设并直接委派验证
-    │   └── hypothesis_verification/      # 将验证目标转成原子命题并返回验证报告
+    │   └── hypothesis_verification/      # 独立调查目标并返回验证报告
     ├── evidence/                         # 解释观测，管理证据账本、覆盖范围及版本适用性
     ├── infrastructure/agent_backends/    # 线上结构化模型适配器与独立 Agents SDK 工厂
     ├── network/
@@ -40,15 +40,10 @@ anthill 从故障症状出发，确定调查范围，通过只读查询收集证
     │   ├── containerlab.py               # Docker 传输和实验节点发现
     │   ├── adapters/                     # Containerlab 和测试用假采集实现
     │   ├── gateway.py                    # 只读请求准入与网关
+    │   ├── objects.py                    # 网络对象的类型及规范身份
     │   ├── capabilities.py               # 查询能力、参数及回显解释
     │   ├── frr.py                        # FRR 命令模板和回显解析
     │   └── lab_smoke.py                  # 实验连接和只读查询冒烟入口
-    ├── verification/
-    │   ├── objects.py                    # 可核验对象的类型及规范身份
-    │   ├── predicates.py                 # 谓词与 Checker 的注册关系
-    │   ├── requirements.py               # 从原子命题推导证据需求
-    │   ├── checkers/                     # 确定性命题裁决、Verification Runtime 和 Finding Store
-    │   └── semantics/                    # 检查器使用的语义配置
     └── ctbench/                          # CTBench 任务、HTTP 客户端与静态回放会话
 ```
 
@@ -67,10 +62,10 @@ uv run anthill resume --help
 `uv run python -m anthill` 和 `uv run python -m anthill.entrypoints.cli` 调用同一个入口。
 `input.py` 先校验外部 JSON，执行模式再由 `bootstrap.py` 装配 Case Application。
 
-### 预览、初始化与 L3 验证
+### 预览与初始化
 
 预览只处理任务输入。加 `--execute` 后连接 [.env 配置指向的实验](#接入已部署的-containerlab-实验)。
-以下命令分别运行预览、Case 初始化和仓库自带的 L3 验证计划。
+以下命令分别运行预览和 Case 初始化。
 
 ```bash
 uv run anthill diagnose \
@@ -78,11 +73,6 @@ uv run anthill diagnose \
 
 uv run anthill diagnose \
   --input configs/scenarios/ebgp_evidence_p0_f1.json --request-device CE --execute
-
-uv run anthill diagnose \
-  --input configs/scenarios/ebgp_evidence_p0_f1.json \
-  --plan configs/scenarios/ebgp_evidence_p0_f1.plan.json \
-  --request-device CE --execute
 ```
 
 ### 启动 L4 模型诊断
@@ -103,14 +93,14 @@ uv run anthill resume --diagnosis \
   --case-id case:f1-live --state-db .anthill/f1-live.sqlite3 > .anthill/f1-live-trace.json
 ```
 
-`--live-agents` 需要 `--state-db`，与 `--plan` 互斥。重复运行时使用新的 `--case-id`。
+`--live-agents` 需要 `--state-db`。重复运行时使用新的 `--case-id`。
 可通过 `--dotenv` 换用其他配置文件。每个 `--request-device` 都是一次设备读取范围请求，
-由 Host 核定。导出命令离线读取假设状态、验证报告、证据、Finding、预算和停止原因。
+由 Host 核定。导出命令离线读取假设状态、验证报告、证据、预算和停止原因。
 `resume` 需要显式指定 `--diagnosis`、`--project-diagnosis` 或 `--export-graphs`。
 
-Supervisor 直接调用 Verifier。Host 审查目标、约束读取并提交结果，Checker 裁决原子命题。
-当前 L4 实时验证覆盖精确 BGP Loc-RIB 前缀和已知邻居会话状态。遇到通告、策略绑定或
-策略求值等能力缺口时，诊断可能返回 `ABSTAINED`，并记录已验证的信息和剩余问题。
+GDA 通过 `verify_open` 委派 HVA。Host 审查目标并签发精确读取权限。HVA 直接
+使用授权并实际交付的材料调查、按需更新 Claim 和 Relation，并返回独立 REPORT。
+GDA 结合报告与配置锚点决定完整 RCA 或部分诊断。
 
 ## 模型后端
 
@@ -299,7 +289,7 @@ Case 授权决定可读取设备，实际读取形成调查足迹。
 
 **上下文包与持久化。** `context_pack` 提供目标、授权、调查范围、关系、需求状态、
 证据摘要、可用能力与剩余预算。初始化模式保留开放需求并返回 `CREATED`。
-`--plan` 运行显式开发验证，并投影其已提交的 Finding。模型诊断使用 `--live-agents`。
+模型诊断使用 `--live-agents`。
 任务解释有缺口时，Application 使用独立的结构化模型调用补充任务候选。
 `--live-agents --scoping-only` 通过相同的生产管线运行初始 Scoping，持久化交接后结束 Case。
 
@@ -326,29 +316,9 @@ uv run anthill resume --export-graphs --case-id case:example --state-db .anthill
 它与禁止读取是两个维度：`excluded_fault_targets` 只影响故障归因，
 `denied_read_devices` 才影响读取。
 
-`--plan` 是验证提案文件（单个提案对象或提案数组），形状等于 `VerificationTurnProposal`：
-
-```json
-{"action": {"kind": "EVALUATE",
- "claims": [{"role": "DECISIVE", "relevance": "…",
-   "claim": {"predicate": "EXISTS",
-     "subject": {"object_type": "BGP_ROUTE",
-       "identity": {"device": "CE", "vrf": "default", "afi_safi": "ipv4",
-                    "table": "loc_rib", "prefix": "10.10.10.0/24"}},
-     "scope": {"device": "CE"}}}]}}
-```
-
-提案里的设备与目标只是**请求**：Host 先把它和运行时发现的节点清单求交，
-再冻结 `TaskContract` 与 `InvestigationScope`，随后才签发 `VerificationAssignment`。
-设备不在已部署实验中会直接报错，不会探测任何容器。
-
-计划里的精确目标只能落在已初始化的活动范围 $\rho_t$ 内：如果计划的设备不在症状指向的
-范围内，或者检查器不可用，Host 会拒绝签发委派，而不是悄悄扩大范围。
-
 `--execute` 输出 `CaseRunResult`，包括 Case ID、状态、诊断引用和 ContextPack。
-常规初始化返回 `CREATED`，并给出任务契约与初始范围摘要。L3 验证计划返回
-`ABSTAINED`，保留 Finding 和未决条件。L4 模型诊断还在 `diagnosis_trace` 中记录
-假设修订、委派反馈、预算与停止原因。
+初始化返回 `CREATED`，并给出任务契约与初始范围摘要。模型诊断在
+`diagnosis_trace` 中记录假设修订、委派反馈、证据交付、预算与停止原因。
 
 #### 观测快照（config / state epoch）
 
@@ -402,13 +372,13 @@ uv sync --extra dev
 # 单元测试：endpoint 校验、argv 组装、inspect 身份核对、FRR 回显解析
 uv run pytest tests/unit/test_containerlab_transport.py
 
-# 入口层：doctor / 预览 / 输入校验 / 提案解析（不需要 Docker 与模型）
+# 入口层：doctor / 预览 / 输入校验（不需要 Docker 与模型）
 uv run pytest tests/unit/test_entrypoints.py
 
 # 集成测试：假 Docker CLI 驱动完整链路（.env -> 发现 -> inspect -> exec -> 证据）
 uv run pytest tests/integration/test_containerlab_gateway.py
 
-# 诊断入口端到端：CLI -> Case Application -> Verification Agent -> 证据 -> Finding
+# 诊断入口端到端：CLI -> Case Application -> GDA → HVA → E–C–H / REPORT → 诊断
 uv run pytest tests/integration/test_diagnose_entry.py
 
 # 真实环境：默认跳过，需先部署实验并配置 .env

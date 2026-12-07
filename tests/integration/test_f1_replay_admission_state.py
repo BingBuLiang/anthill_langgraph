@@ -12,7 +12,7 @@ async def test_rejected_span_does_not_commit_domain_delta(tmp_path, monkeypatch)
     snapshots = []
     payloads = []
     tables = ("cases", "scopes", "case_contexts", "observations",
-              "evidence", "findings", "topology_nodes", "topology_edges", "evidence_spans")
+              "evidence", "topology_nodes", "topology_edges", "evidence_spans")
 
     def snapshot():
         with sqlite3.connect(tmp_path / "p01.db") as connection:

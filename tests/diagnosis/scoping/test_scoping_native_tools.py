@@ -10,7 +10,7 @@ from anthill.diagnosis.scoping.native_tools import (
     scoping_native_action,
     scoping_native_tools,
 )
-from anthill.verification.objects import ObjectSchemaRegistry
+from anthill.network.objects import ObjectSchemaRegistry
 
 
 def names(state):

@@ -177,7 +177,6 @@ async def test_p2_t01_path_and_neighbor_use_same_persisted_edge(tmp_path, monkey
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         graph = tx.topology(result.case_id)
         assert set(graph.edges) == {refs["link"]} and len(graph.nodes) == 2
-        assert not tx.findings(result.case_id)
     deliveries = runtime.events(result, "evidence_window_delivered")
     assert set(material["material_refs"]) <= {
         f"receipt:{row['receipt_id']}" for row in deliveries if row["actor"].startswith("diagnosis.scoping:")

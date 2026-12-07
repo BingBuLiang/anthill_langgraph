@@ -40,10 +40,9 @@ from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.report_admission import report_matches_delivery, report_wire, require_independent_reports
 from anthill.case.references import ReferenceIssue
 from anthill.case.sqlite_store import DomainTransaction
-from anthill.contracts.case import CaseRecord, SymptomType
+from anthill.contracts.case import SymptomType
 from anthill.contracts.cognition import Producer, ReviseHypothesis
 from anthill.contracts.context_pack import (
-    ContextEpochs,
     EpochMatch,
 )
 from anthill.contracts.diagnosis import (
@@ -68,7 +67,6 @@ from anthill.contracts.goals import (
     VerificationGoalProposal,
 )
 from anthill.contracts.paths import PathGoal, PathResult
-from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import (
     ScopingGoal,
 )
@@ -86,10 +84,8 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     ReadNetworkDiagnosisAction,
     ReviseScopeAction,
     FullMechanism,
-    VerifyFormalAction,
     VerifyOpenAction,
 )
-from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 
@@ -129,18 +125,6 @@ class TurnAdmissionService:
     model_calls_remaining: Callable[[], int | None]
     symptom_types: set[SymptomType]
     validate_conclusion: Callable[[DiagnosisResult], None] | None
-    bind_delivered_route_input: Callable[
-        [
-            VerificationGoalProposal,
-            tuple[str, ...],
-            set[str],
-            CaseRecord,
-            InvestigationScope,
-            InMemoryEvidenceLedger,
-            ContextEpochs,
-        ],
-        VerificationGoalProposal,
-    ]
     admission_state: dict[str, JsonValue] = dataclass_field(
         default_factory=lambda: {"consecutive_rejections": 0},
         init=False,
@@ -269,7 +253,6 @@ class TurnAdmissionService:
                 self.session.access.discard_staged_spans()
 
 
-
     def _admit_action(
         self,
         incoming: DiagnosisAction | DiagnosisProposal,
@@ -282,13 +265,12 @@ class TurnAdmissionService:
         turn = DiagnosisTurn(action=action)
         session = self.session
         session.refresh_projection_evidence()
-        session.refresh_obligations()
         current_version = evidence_version(
             session.epochs, session.ledger.active_for_case(session.case.case_id),
         )
         if isinstance(
             turn.action,
-            (ConcludeAction, VerifyOpenAction, VerifyFormalAction, DelegateScopingAction),
+            (ConcludeAction, VerifyOpenAction, DelegateScopingAction),
         ):
             if self.projector.model_snapshot is None:
                 raise RuntimeError("Missing model input snapshot")
@@ -320,15 +302,9 @@ class TurnAdmissionService:
         ):
             context = self.projector.pack()
         else:
-            current_ids = {finding.finding_id for _, finding in session.current_pairs()}
-            context = context.model_copy(update={
-                "epistemic_state": self.projector.current_epistemic(),
-                "finding_summary": tuple(
-                    row for row in context.finding_summary if row.finding.finding_id in current_ids
-                ),
-            })
+            context = context.model_copy(update={"epistemic_state": self.projector.current_epistemic()})
         try:
-            if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction)):
+            if isinstance(turn.action, VerifyOpenAction):
                 action = turn.action
                 assert self.projector.model_context is not None
                 proposal_context = self.projector.model_context
@@ -388,21 +364,7 @@ class TurnAdmissionService:
                     evidence_handoff_requested=isinstance(action, VerifyOpenAction)
                     and action.evidence_refs is not None,
                     span_refs=tuple(row.span_id for row in proposal_context.retained_spans[:8]),
-                    requested_operation=(
-                        action.requested_operation
-                        if isinstance(action, VerifyFormalAction)
-                        else None
-                    ),
                     targets=action.targets,
-                )
-                request = self.bind_delivered_route_input(
-                    request,
-                    selected_evidence,
-                    session.delivered_material_refs,
-                    session.case,
-                    session.scope,
-                    session.ledger,
-                    session.epochs,
                 )
                 turn = turn.model_copy(update={"verification_goal": request})
             if isinstance(turn.action, ConcludeAction):
@@ -422,7 +384,7 @@ class TurnAdmissionService:
                 if isinstance(exc, ContractViolation)
                 else (
                     f"INVALID_VERIFICATION_REQUEST: {exc.errors(include_input=False)[0]['msg']}"
-                    if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction))
+                    if isinstance(turn.action, VerifyOpenAction)
                     else "INVALID_HYPOTHESIS_UPDATE: use compatible fields and evidence references"
                 )
             )
@@ -433,7 +395,7 @@ class TurnAdmissionService:
                 "committed": False,
                 **(exc.feedback() if isinstance(exc, ReferenceIssue) else {}),
             }
-            if isinstance(turn.action, (VerifyOpenAction, VerifyFormalAction)):
+            if isinstance(turn.action, VerifyOpenAction):
                 if isinstance(exc, ValidationError):
                     issue = exc.errors(include_input=False)[0]
                     field = (issue.get("ctx") or {}).get("field") or next(
@@ -632,7 +594,7 @@ class TurnAdmissionService:
                     )
                     if session.access is not None:
                         session.access.staged_spans_committed(anchor_spans)
-                    session.case, session.formal_result = completed, candidate_result
+                    session.case, session.conclusion_result = completed, candidate_result
                 elif turn.decision is DiagnosisDecision.CONTINUE:
                     successor = session.case.advance(CaseStatus.RUNNING)
 
@@ -1025,9 +987,6 @@ class TurnAdmissionService:
                 session.access and session.access.delivered_answer_receipts(row["observation_id"])
             ))
         }
-        general_basis.update(
-            row["finding"]["finding_id"] for row in wire.get("finding_summary", [])
-        )
         if session.access:
             general_basis.update(
                 row["span_id"] for row in wire.get("retained_spans", [])

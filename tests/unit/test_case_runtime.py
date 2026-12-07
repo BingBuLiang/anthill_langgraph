@@ -114,15 +114,15 @@ def test_budget_commit_cannot_exceed_reservation() -> None:
 
 
 def test_budget_release_is_idempotent_and_unknown_key_is_rejected() -> None:
-    ledger = BudgetLedger(limits={BudgetResource.VERIFY_STEP: 1})
-    ledger.reserve("step-1", {BudgetResource.VERIFY_STEP: 1})
+    ledger = BudgetLedger(limits={BudgetResource.LLM_CALL: 1})
+    ledger.reserve("step-1", {BudgetResource.LLM_CALL: 1})
     ledger.release("step-1")
     ledger.release("step-1")
 
     with pytest.raises(ContractViolation):
         ledger.release("unknown")
     with pytest.raises(ContractViolation):
-        ledger.reserve("step-1", {BudgetResource.VERIFY_STEP: 1})
+        ledger.reserve("step-1", {BudgetResource.LLM_CALL: 1})
 
 
 def test_read_permission_policy_checks_device_and_operation() -> None:

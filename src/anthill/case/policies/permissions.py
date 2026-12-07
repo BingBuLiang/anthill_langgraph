@@ -78,7 +78,7 @@ class ReadPermissionPolicy:
 
     - `readable_devices` 不是“所有设备可读”，也不是工具能力集合。
     - `denied_read_devices` 不是 `excluded_fault_targets`。
-    - `supported_operations` 不是 Predicate Registry 的谓词集合。
+    - `supported_operations` 限定已安装的只读操作。
     - 授权通过不表示查询结果完整，也不表示任何 Claim 为 `TRUE`。
     - 授权失败不能伪装成“对象不存在”或“没有路由”。
 

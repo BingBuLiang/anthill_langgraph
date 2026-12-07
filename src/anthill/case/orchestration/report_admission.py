@@ -32,7 +32,6 @@ def report_wire(report: VerificationReport) -> dict:
         "claim_versions": [pin.model_dump(mode="json") for pin in report.claims],
         "material_refs": [pin.ref for pin in report.material],
         "observation_refs": list(report.observation_refs),
-        **({"finding_refs": list(report.current_finding_refs)} if report.current_finding_refs else {}),
         "unresolved": list(report.unresolved_conditions),
         "reviewed_report_refs": list(report.reviewed_report_refs),
     }
@@ -86,10 +85,9 @@ def report_assignment_started(
 
 
 def report_fingerprint(report: VerificationReport) -> str:
-    # The action is recorded before the terminal transaction. The public ID
-    # and optional formal artifacts belong to the committed verdict.
+    # The action precedes the terminal transaction that publishes the report ID.
     return sha256(report.model_dump_json(exclude={
-        "report_ref", "finding_refs", "current_finding_refs", "investigation",
+        "report_ref", "investigation",
     }).encode()).hexdigest()
 
 

@@ -30,7 +30,6 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
     ReviseScopeAction,
-    VerifyFormalAction,
     VerifyOpenAction,
 )
 
@@ -64,7 +63,6 @@ _ACTIONS = {
     "delegate_scoping": DelegateScopingAction,
     "revise_scope": ReviseScopeAction,
     "verify_open": VerifyOpenAction,
-    "verify_formal": VerifyFormalAction,
     "conclude": ConcludeAction,
     "abstain": AbstainAction,
 }
@@ -84,10 +82,8 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
             for row in readiness.values()
         ):
             names.discard("conclude")
-    if not payload.get("formal_verification_operations"):
-        names.discard("verify_formal")
     if availability.get("VERIFY_OPEN", {}).get("available") is False:
-        names.difference_update({"verify_open", "verify_formal"})
+        names.discard("verify_open")
     operations = payload.get("context_pack", {}).get("task_constraints", {}).get("allowed_operations", ())
     pool = payload.get("context_pack", {}).get("evidence_access_options", {})
     pool_exhausted = (pool.get("remaining") or {}).get("EVIDENCE_ACCESS") == 0

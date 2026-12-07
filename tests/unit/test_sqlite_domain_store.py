@@ -117,7 +117,7 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10])
+@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11])
 @pytest.mark.parametrize("journal_mode", ["DELETE", "WAL"])
 def test_refuses_legacy_schema_without_touching_database_or_archive(
     tmp_path, legacy_version, journal_mode,
@@ -129,6 +129,9 @@ def test_refuses_legacy_schema_without_touching_database_or_archive(
     with sqlite3.connect(path) as db:
         db.execute("CREATE TABLE discovery_executions (result TEXT)")
         db.execute("INSERT INTO discovery_executions VALUES ('historical')")
+        if legacy_version == 11:
+            db.execute("CREATE TABLE findings (payload TEXT)")
+            db.execute("INSERT INTO findings VALUES ('archived verification result')")
         db.execute(f"PRAGMA user_version = {legacy_version}")
     db.execute(f"PRAGMA journal_mode = {journal_mode}")
     db.close()
@@ -145,7 +148,7 @@ def test_new_schema_only_creates_current_tables(store):
     forbidden = {
         "discovery_executions", "discovery_rounds", "discovery_progress_events",
         "discovery_actions", "discovery_attempts", "discovery_bindings",
-        "discovery_event_receipts", "discovery_one_in_flight", "repair_runs", "repair_events",
+        "discovery_event_receipts", "discovery_one_in_flight", "repair_runs", "repair_events", "findings",
     }
     with sqlite3.connect(store.path) as db:
         objects = {name for (name,) in db.execute("SELECT name FROM sqlite_master")}
@@ -154,14 +157,14 @@ def test_new_schema_only_creates_current_tables(store):
     assert forbidden.isdisjoint(objects)
     assert tables == {
         "cases", "scopes", "case_contexts", "context_needs", "observations", "evidence",
-        "evidence_invalidations", "findings", "topology_nodes", "topology_edges",
+        "evidence_invalidations", "topology_nodes", "topology_edges",
         "budget_ledgers", "case_inventories", "diagnosis_events", "evidence_spans",
     }
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         assert tx.get(CASE_ID).status is CaseStatus.CREATED
 
 
-@pytest.mark.parametrize("version", [8, 9, 10, SCHEMA_VERSION + 1])
+@pytest.mark.parametrize("version", [8, 9, 10, 11, SCHEMA_VERSION + 1])
 def test_refuses_legacy_schema_still_in_wal_without_opening_for_write(tmp_path, monkeypatch, version):
     path = tmp_path / "legacy.db"
 

@@ -143,7 +143,7 @@ def assess_applicability_detail(
         # With no explicit target, a config snapshot still needs its own anchored version.
         pairs = ((record.version.config_epoch, record.version.config_epoch),)
     version = _compare_versions(*pairs)
-    model = _compare_versions((record.semantic_model_version, evaluation.evidence_model_version))
+    model = _compare_versions((record.semantic_model_version, evaluation.semantic_model_version))
     if version is no:
         return no, "APPLICABILITY.VERSION_CONFLICT"
     if model is no:
@@ -225,7 +225,7 @@ def assess_joint_applicability(
     \]
 
     本函数是 $\operatorname{Compatible}$ 的实现载体，按 `kind` 分派到各场景的规则。
-    默认 `kind=SAME_SUBJECT_SLICE` 保持历史用途（Checkers 的冲突消解），但把
+    默认 `kind=SAME_SUBJECT_SLICE` 保持历史用途，但把
     “不同 `observed_at` 的同一主体观测”从 `NOT_APPLICABLE` 修正为 `UNKNOWN`：
     两次不同瞬间的观测不是同一个时片的证据，不能证明它们互相矛盾，也不能挑一条
     当“更新的真相”。
@@ -592,7 +592,7 @@ def _historical_alignment(
     return _compare_versions(
         (record.version.config_epoch, evaluation.config_epoch),
         (record.version.state_epoch, evaluation.state_epoch),
-        (record.semantic_model_version, evaluation.evidence_model_version),
+        (record.semantic_model_version, evaluation.semantic_model_version),
     )
 
 

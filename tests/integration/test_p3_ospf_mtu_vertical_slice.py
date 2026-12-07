@@ -139,7 +139,7 @@ async def test_shared_ospf_claims_preserve_explicit_relations_and_partial(tmp_pa
         raise errors[0]
     assert result.status is CaseStatus.ABSTAINED
     assert len(result.partial_diagnosis["candidate_hypotheses"]) == 2
-    assert result.partial_diagnosis["verified_claims"] == []
+    assert result.diagnosis_result is None
     assert result.partial_diagnosis["unresolved"] == ["Compare the peer interface with the local interface."]
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 1

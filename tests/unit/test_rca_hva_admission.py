@@ -9,7 +9,7 @@ from anthill.case.orchestration.report_admission import (
 )
 from anthill.contracts.cognition import BoundRef
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.goals import GoalResolutionStatus, VerificationReport
+from anthill.contracts.goals import VerificationReport
 
 
 def sample():
@@ -30,7 +30,6 @@ def add(session, identity, *, target="h", verdict="SUPPORTED", grounded=True, de
         mechanism="fault", fault_targets=("r1",), scope_revision=1, task_revision=1,
         rationale="Observed policy", agent_reported=True, execution_outcome="COMPLETED",
         rounds=1, answer="Observed", decision_impact="Resolve", stop_reason="AGENT_REPORTED",
-        status=GoalResolutionStatus.UNRESOLVED,
         material=(BoundRef(ref="ev:1", version="one"),) if grounded else (),
     ).model_copy(update=changes)
     session.completed_reports[identity] = report

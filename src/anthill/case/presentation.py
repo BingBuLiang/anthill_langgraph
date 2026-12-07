@@ -29,8 +29,6 @@ from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext, ContextNeedStatus
 from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import CaseStatus
-from anthill.contracts.findings import VerificationFinding
-from anthill.contracts.goals import VerificationReport
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scopes import InvestigationScope
 from anthill.network.capabilities import CapabilityRegistry
@@ -159,81 +157,6 @@ def render_task_initialization(
     for note in notes:
         lines.append(f"note: {note}")
     lines.append(_INIT_NOTE)
-    return "\n".join(lines)
-
-
-def render_verification_report(
-    report: VerificationReport,
-    *,
-    findings: Mapping[str, VerificationFinding],
-    context: Mapping[str, str] | None = None,
-    output_spec: OutputSpec | None = None,
-) -> str:
-    r"""渲染一次验证报告。
-
-    Args:
-        report: 已由 Host 接收的验证报告。
-        findings: `finding_ref` 到官方 Finding 记录的映射；缺失的引用按未知处理。
-        context: 附加的接入上下文（实验名、设备、快照标签等），仅用于展示。
-        output_spec: 用户要求的输出规格；只影响展示，不改变内部结论粒度。
-
-    Returns:
-        多行纯文本摘要；内容只包含报告与 Finding 中已有的字段。
-    """
-    lines = [
-        f"verification report: {report.case_id} / {report.goal_id}",
-        f"assignment: {report.assignment_ref}",
-        f"status: {report.status.value} | stop: {report.stop_reason} | rounds: {report.rounds}",
-        f"decision impact: {report.decision_impact}",
-    ]
-    if context:
-        lines.append("context: " + ", ".join(f"{key}={value}" for key, value in context.items()))
-    if report.read_statuses:
-        lines.append("read statuses: " + ", ".join(report.read_statuses))
-
-    if report.evidence_reason_codes:
-        lines.append("evidence selection: " + ", ".join(report.evidence_reason_codes))
-
-    if report.obligations:
-        lines.append("verification obligations:")
-        lines.extend(
-            f"- {item.obligation_id}: {item.role} {item.status.value} ({item.reason_code})"
-            + (f" / finding={item.finding_ref}" if item.finding_ref else "")
-            for item in report.obligations
-        )
-
-    lines.append("findings:")
-    if not report.finding_refs:
-        lines.append("- (none)")
-    for ref in report.finding_refs:
-        finding = findings.get(ref)
-        if finding is None:
-            lines.append(f"- {ref}: UNRESOLVED (not committed)")
-            continue
-        lines.append(
-            f"- {finding.finding_id}: claim={finding.claim_id} "
-            f"predicate={finding.predicate_truth.value} assertion={finding.assertion_truth.value}"
-        )
-        if finding.evidence_refs:
-            lines.append("  evidence: " + ", ".join(finding.evidence_refs))
-        for gap in (*finding.missing_requirements, *finding.missing_facts):
-            lines.append(f"  missing: {gap}")
-        if finding.unresolved_reason is not None:
-            lines.append(f"  reason: {finding.unresolved_reason}")
-
-    if report.unresolved_conditions:
-        lines.append("gaps:")
-        lines.extend(f"- {condition}" for condition in report.unresolved_conditions)
-    if report.contradiction_refs:
-        lines.append("contradictions: " + ", ".join(report.contradiction_refs))
-
-    if output_spec is not None:
-        lines.append("answer format: " + _output_spec_line(output_spec))
-        lines.append(
-            "answer format note: 未按该格式渲染最终答案：当前没有 Host 接受的 "
-            "DiagnosisResult（L5 未装配），不臆造 fault-node / fault-reason 取值。"
-        )
-    lines.append(_REPORT_NOTE)
     return "\n".join(lines)
 
 

@@ -2,11 +2,11 @@
 
 import json
 
-from anthill.contracts.goals import VerificationTurnProposal
+from anthill.contracts.goals import ReportVerification
 from anthill.infrastructure.agent_backends import model_debug
 from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
 
-SCHEMA = json.dumps(VerificationTurnProposal.model_json_schema())
+SCHEMA = json.dumps(ReportVerification.model_json_schema())
 RAW = '{"action":{"kind":"STOP"}}'
 
 

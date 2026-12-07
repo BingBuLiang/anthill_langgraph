@@ -531,7 +531,6 @@ async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, s
         }, indent=2))
 
 
-
 @pytest.mark.usefixtures("named_reasoning_refs")
 async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monkeypatch):
     general = verifier = 0
@@ -749,14 +748,14 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
     assert len(set(captures)) == len(reports)
 
 
-@pytest.mark.parametrize("resource", ["MODEL_RAW_BYTES", "NETWORK_READ", "VERIFY_STEP"])
+@pytest.mark.parametrize("resource", ["MODEL_RAW_BYTES", "NETWORK_READ"])
 @pytest.mark.usefixtures("named_reasoning_refs")
 async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_path, monkeypatch, resource):
     from anthill.contracts.enums import BudgetResource
 
     general = verifier = 0
     evidence = receipt = None
-    limit = {"MODEL_RAW_BYTES": 184, "NETWORK_READ": 1, "VERIFY_STEP": 0}[resource]
+    limit = {"MODEL_RAW_BYTES": 184, "NETWORK_READ": 1}[resource]
 
     def provider(request):
         nonlocal general, verifier, evidence, receipt
@@ -778,8 +777,6 @@ async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_pat
                 assert not (payload.get("evidence_access_feedback") or {}).get("windows")
             elif resource == "NETWORK_READ":
                 assert {"read_cli", "read_network"}.isdisjoint(payload["available_tools"])
-            else:
-                assert {"check_claims", "retry_obligation"}.isdisjoint(payload["available_tools"])
             return tools_reply("report", {
                 "status": "SUPPORTED", "basis_refs": [receipt],
                 "rationale": "The previously delivered configuration includes the deny rule.",

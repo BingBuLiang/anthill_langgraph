@@ -1,7 +1,7 @@
 """Verification planning interface and deterministic fake."""
 
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from json import loads
@@ -9,9 +9,8 @@ from typing import Protocol
 from uuid import uuid4
 
 from pydantic import JsonValue
-from pydantic_core import to_json, to_jsonable_python
+from pydantic_core import to_json
 
-from anthill.case.orchestration.verification_admission import policy_binding_discovery
 from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.case import ReportedSymptom
 from anthill.contracts.context_pack import ContextPack
@@ -21,20 +20,15 @@ from anthill.contracts.errors import (
     PermissionDenied,
     UnsupportedCapability,
 )
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
-    EvaluateAction,
     InspectEvidenceAction,
     InvestigationProgress,
     ReadNetworkAction,
     ReportVerification,
-    RetryObligationAction,
     VerificationAction,
     VerificationAssignment,
     VerificationGoal,
-    VerificationObligation,
     VerificationReferenceIssue,
-    VerificationTurnProposal,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
@@ -55,26 +49,22 @@ from anthill.diagnosis.agents.structured import (
     verification_model_call,
 )
 from anthill.diagnosis.agents.validation import bounded_issues
+from anthill.network.capabilities import CapabilityRegistry
 from anthill.diagnosis.hypothesis_verification.native_tools import (
     check_verification_batch,
     verification_native_action,
     verification_native_tools,
 )
-from anthill.verification.checkers.runtime import VerificationRuntime
 
 
 @dataclass(frozen=True, slots=True)
 class VerificationProgress:
     rounds: int
-    findings: tuple[VerificationFinding, ...]
     gaps: tuple[str, ...]
     read_statuses: tuple[str, ...] = ()
     reference_issues: tuple[VerificationReferenceIssue, ...] = ()
-    obligations: tuple[VerificationObligation, ...] = ()
     remaining_budget: dict[str, int] = field(default_factory=dict)
-    requirements: tuple[dict[str, object], ...] = ()
     investigation: InvestigationProgress | None = None
-    formal_answered: bool = False
     remaining_seconds: float | None = None
     closing_reason: str | None = None
 
@@ -86,20 +76,7 @@ class PlannerExhausted(Exception):
 class VerificationPlanner(Protocol):
     async def propose_next(
         self, goal: VerificationGoal, progress: VerificationProgress
-    ) -> VerificationAction | VerificationTurnProposal: ...
-
-
-class FakeVerificationPlanner:
-    def __init__(self, plans: Iterable[VerificationTurnProposal]) -> None:
-        self._plans = iter(plan.model_copy(deep=True) for plan in plans)
-
-    async def propose_next(
-        self, goal: VerificationGoal, progress: VerificationProgress
-    ) -> VerificationTurnProposal:
-        plan = next(self._plans, None)
-        if plan is None:
-            raise PlannerExhausted
-        return plan
+    ) -> VerificationAction: ...
 
 
 class ModelVerificationPlanner:
@@ -109,10 +86,10 @@ class ModelVerificationPlanner:
         self,
         model: StructuredModel,
         assignment: VerificationAssignment,
-        runtime: VerificationRuntime,
         context: ContextPack,
         *,
         record: Callable[[str, dict[str, JsonValue]], None],
+        capabilities: CapabilityRegistry | None = None,
         evidence_delivered: Callable[[dict, tuple[dict, ...], str], None] = lambda *_: None,
         evidence_prepare: Callable[
             [dict, dict[str, dict], str, Callable[[dict], bool]], list[dict]
@@ -129,7 +106,6 @@ class ModelVerificationPlanner:
         remaining_case_resources: Callable[[], dict[str, int]] = dict,
         read_targets: Callable[[], dict[str, list[dict]]] | None = None,
         reported_symptoms: tuple[ReportedSymptom, ...] = (),
-        formal_requested: bool = True,
         discovery_available: bool = False,
         evidence_available: bool = True,
         request_read_available: Callable[[], bool] = lambda: False,
@@ -139,7 +115,7 @@ class ModelVerificationPlanner:
             raise ValueError("structured_retries must be non-negative")
         self._model = model
         self._assignment = assignment
-        self._runtime = runtime
+        self._read_capabilities = capabilities
         role = AgentRoleRegistry.from_package().get("diagnosis.verifier")
         self._instructions = role.instructions.rstrip()
         self._context = context
@@ -153,7 +129,6 @@ class ModelVerificationPlanner:
         self._read_targets = read_targets or dict
         self._constrain_reads = read_targets is not None
         self._reported_symptoms = reported_symptoms
-        self._formal_requested = formal_requested
         self._discovery_available = discovery_available
         self._evidence_available = evidence_available
         self._request_read_available = request_read_available
@@ -252,9 +227,6 @@ class ModelVerificationPlanner:
                 payload["available_tools"] = sorted(exposed)
                 if "read_network" not in exposed and "read_cli" not in exposed:
                     payload.pop("executable_read_targets", None)
-                if "check_claims" in exposed or "retry_obligation" in exposed:
-                    payload["verification_capabilities"] = self._capabilities()
-                    payload["allowed_addresses_refs"] = sorted(goal.plan_addressable_refs)
                 if progress.closing_reason:
                     payload.pop("binding_discovery", None)
                     payload.pop("allowed_operations", None)
@@ -311,7 +283,6 @@ class ModelVerificationPlanner:
                 self.closing_reason = progress.closing_reason
                 tools = verification_native_tools(
                     self._assignment,
-                    formal=self._formal_requested and resources.get("VERIFY_STEP") != 0,
                     discovery=self._discovery_available,
                     evidence=self._evidence_available
                     and resources.get(
@@ -323,7 +294,6 @@ class ModelVerificationPlanner:
                     network_reads=resources.get("NETWORK_READ") != 0,
                     read_operations=self._read_targets().keys() if self._constrain_reads else None,
                     request_read=self._request_read_available(),
-                    symptom_count=len(self._reported_symptoms),
                 )
                 exposed = exposed_tools(tools)
                 correction = self._correction_text(corrections)
@@ -373,11 +343,9 @@ class ModelVerificationPlanner:
                     calls = tool_calls(response)
                     try:
                         actions = validate_native_actions(
-                            calls, exposed, lambda name, args: verification_native_action(
-                                name, args, symptom_count=len(self._reported_symptoms),
-                            ),
+                            calls, exposed, verification_native_action,
                             first_action=True, role="verification",
-                            case_id=goal.case_id, capabilities=self._runtime.resolver.capabilities,
+                            case_id=goal.case_id, capabilities=self._read_capabilities,
                             audit=lambda data, invocation=call.call_id: self._record(
                                 "native_tool_arguments", {
                                     **binding, "invocation": invocation, **data,
@@ -462,7 +430,7 @@ class ModelVerificationPlanner:
                     raise
                 finally:
                     verification_model_call.reset(token)
-                self._record("verification_plan", {
+                self._record("verification_action_proposed", {
                     **binding, "call_id": call.call_id, "attempt": attempt,
                     "action": self._trace_action(action),
                 })
@@ -490,7 +458,7 @@ class ModelVerificationPlanner:
 
     def _payload(self, goal: VerificationGoal, progress: VerificationProgress) -> dict[str, object]:
         cli_only = (
-            not self._formal_requested and self._assignment.observation_operations == {"READ_CLI"}
+            self._assignment.observation_operations == {"READ_CLI"}
         )
         context = self._context.model_dump(
             mode="json",
@@ -515,26 +483,13 @@ class ModelVerificationPlanner:
                 constraints.pop("allowed_config_sections", None)
                 constraints.pop("denied_config_sections", None)
             context.get("evidence_access_options", {}).pop("remaining", None)
-        own_findings = {row.finding_id for row in progress.findings}
-        if own_findings and (summaries := context.get("finding_summary")):
-            context["finding_summary"] = [
-                row for row in summaries if row["finding"]["finding_id"] not in own_findings
-            ]
-            payload_claims = {
-                row["finding"]["finding_id"]: row["claim"]
-                for row in summaries if row["finding"]["finding_id"] in own_findings
-            }
-        else:
-            payload_claims = {}
         goal_view = goal.model_dump(mode="json", exclude={
             "case_id", "goal_id", "diagnosis_revision", "scope_revision",
             "mechanism_subject", "mechanism_revision", "mechanism_statement",
-            "requested_scope_ref", "evaluation_context_ref", "question",
+            "requested_scope_ref", "question",
         })
         if goal.question != goal.proposition:
             goal_view["investigation_focus"] = goal.question
-        if cli_only and goal.route_input_evidence_ref is None:
-            goal_view.pop("route_input_evidence_ref", None)
         context.pop("diagnosis_goal", None)
         goal_material = context.get("evidence_access_options", {}).get("goal_material_access", {})
         visible_evidence = {row["evidence_id"] for row in context.get("evidence_summary", ())}
@@ -551,11 +506,9 @@ class ModelVerificationPlanner:
                 }
                 for i, row in enumerate(self._reported_symptoms)
             ],
-            "allowed_operations": sorted(self._assignment.allowed_operations),
+            "allowed_operations": sorted(self._assignment.observation_operations),
             "executable_read_targets": self._read_targets(),
-            "investigation_mode": "FORMAL" if self._formal_requested else "OPEN",
             "execution_phase": "CLOSING" if progress.closing_reason else "INVESTIGATION",
-            "allow_decisive_claims": self._assignment.allow_decisive_claims,
             "exact_targets": [
                 target.model_dump(mode="json", exclude_none=True)
                 for target in self._assignment.granted_scope.targets
@@ -571,29 +524,13 @@ class ModelVerificationPlanner:
                 ),
             ),
         }
-        if self._formal_requested:
-            payload["action_contract"] = (
-                "Formal completion requires discharged obligations. Report outstanding work."
-            )
         if not cli_only:
             payload["remaining_case_resources"] = self._remaining_case_resources()
-        progress_view = to_jsonable_python(payload["progress"])
-        if cli_only:
-            for field in ("obligations", "requirements", "formal_answered"):
-                if not progress_view.get(field):
-                    progress_view.pop(field, None)
-        payload["progress"] = progress_view
         if progress.closing_reason:
             payload["closing_reason"] = progress.closing_reason
             payload["action_contract"] = (
                 "Conclude with the available tools in this response and use delivered evidence."
             )
-        if payload_claims:
-            payload["progress_finding_claims"] = payload_claims
-        if discovery := policy_binding_discovery(self._assignment):
-            payload["binding_discovery"] = {
-                token: option.claim_target for token, option in discovery.items()
-            }
         return payload
 
     def _trace_action(self, action: VerificationAction) -> dict[str, JsonValue]:
@@ -604,13 +541,9 @@ class ModelVerificationPlanner:
             return projection
         # Model-supplied text can quote delivered material. Keep a bounded fingerprint.
         projection["parameters_sha256"] = sha256(action.model_dump_json().encode()).hexdigest()
-        if isinstance(action, EvaluateAction):
-            projection.update(claims=len(action.claims))
-        elif isinstance(action, ReadNetworkAction):
+        if isinstance(action, ReadNetworkAction):
             if action.request.operation in self._assignment.observation_operations:
                 projection["operation"] = action.request.operation
-        elif isinstance(action, RetryObligationAction):
-            projection["obligations"] = len(action.obligation_refs)
         return projection
 
     @staticmethod
@@ -618,47 +551,6 @@ class ModelVerificationPlanner:
         if not corrections:
             return ""
         return "\n".join(filter(None, corrections.values()))
-
-    def _capabilities(self) -> list[dict[str, object]]:
-        installed = self._runtime.checker_ids
-        available = self._runtime.resolver.capabilities.operations
-        approved = self._assignment.allowed_operations
-        capabilities = []
-        for spec in self._runtime.resolver.predicates.specifications:
-            operations = set(spec.acquisition_operations) & available
-            if spec.checker_id not in installed or not operations.intersection(approved):
-                continue
-            model = spec.semantic_model
-            profiles = [
-                profile for profile in self._runtime.profiles.all_profiles()
-                if model is not None and model.accepts(profile) and profile.platform_versions
-            ]
-            capabilities.append({
-                "predicate": spec.name.value,
-                "object_type": spec.subject_type.value,
-                "args": spec.args_model.model_json_schema(),
-                "identity": self._runtime.resolver.predicates.identity_schema(spec.subject_type),
-                "checker_id": spec.checker_id,
-                "proof_scope": spec.proof_scope,
-                "authorized_operations": sorted(operations & approved),
-                "semantic_scope": None if model is None else {
-                    "model_version": model.model_version,
-                    "afi_safi": sorted(model.afi_safi),
-                    "stages": sorted(model.stages),
-                    "features": sorted(model.supported_features),
-                    "approved_profiles": [
-                        {
-                            "profile_id": item.profile_id,
-                            "platform": item.platform,
-                            "platform_versions": item.platform_versions,
-                            "config_views": sorted(item.parser.config_views),
-                        }
-                        for item in profiles
-                    ],
-                    "confirmation": "AWAITING_ATTESTATION" if profiles else "NO_APPROVED_PROFILE",
-                },
-            })
-        return capabilities
 
 
 def _issue_signature(issues: tuple[dict[str, JsonValue], ...]) -> str:

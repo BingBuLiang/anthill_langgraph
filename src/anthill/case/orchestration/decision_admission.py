@@ -11,7 +11,6 @@ from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
-    EpochMatch,
 )
 from anthill.contracts.diagnosis import (
     DiagnosisDecisionProposal,
@@ -171,33 +170,21 @@ def admit_conclusion(
         return row, source
 
     validate_conclusion_selection(proposal)
-    findings = {
-        row.finding.finding_id: row.finding
-        for row in context.finding_summary
-        if row.epoch_match is EpochMatch.MATCH and not row.unavailable_evidence_refs
-        and row.finding.assertion_truth.value in {"TRUE", "FALSE"}
-    }
     judgments = [
         ("causal_adequacy", proposal.causal_adequacy),
         *((f"alternatives[{i}]", row) for i, row in enumerate(proposal.alternatives)),
         *((f"contradictions[{i}]", row) for i, row in enumerate(proposal.contradictions)),
     ]
     cited_evidence = set()
-    cited_findings = set()
     for field, judgment in judgments:
         if judgment is not None:
             for ref in judgment.evidence_refs:
                 resolve(ref, f"action.{field}.evidence_refs")
                 cited_evidence.add(ref)
-    cited_findings.update(ref for row in proposal.contradictions for ref in row.finding_refs)
     for index, alternative in enumerate(proposal.alternatives):
         if alternative.anchor_evidence_ref:
             resolve(alternative.anchor_evidence_ref, f"action.alternatives[{index}].anchor_evidence_ref")
             cited_evidence.add(alternative.anchor_evidence_ref)
-    _require(
-        cited_findings <= findings.keys(), "INVALID_DECISION_FINDING",
-        str(sorted(cited_findings - findings.keys())),
-    )
     anchors = {anchor.hypothesis_ref: anchor for anchor in proposal.anchors}
     anchor_counts: dict[str, int] = {}
     for anchor in proposal.anchors:
@@ -240,13 +227,7 @@ def admit_conclusion(
             anchor.device.upper() in {device.upper() for device in subject.fault_targets},
             "RCA_ANCHOR_OUTSIDE_MECHANISM_FAULT_TARGETS", f"action.anchors[{index}].device",
         )
-    for ref in cited_findings:
-        for basis in findings[ref].evidence_refs:
-            resolve(basis, "action.contradictions.finding_refs")
-    used_evidence = (
-        cited_evidence | anchor_evidence
-        | {ref for finding in cited_findings for ref in findings[finding].evidence_refs}
-    )
+    used_evidence = cited_evidence | anchor_evidence
     return DiagnosisResult(
         case_id=case.case_id,
         case_revision=case.revision + 1,

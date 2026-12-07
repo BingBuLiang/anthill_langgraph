@@ -26,42 +26,14 @@ from anthill.diagnosis.hypothesis_verification.planner import (
     ModelVerificationPlanner,
     VerificationProgress,
 )
-from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
-from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
-from anthill.verification.requirements import EvidenceRequirementResolver
 
 NOW = datetime(2026, 11, 21, tzinfo=UTC)
 PREFIX = "10.10.10.0/24"
 READ_SCOPE = ReadScope(vrf="default", afi_safi="ipv4", table="loc_rib")
 
 
-def proposal_dict() -> dict:
-    return {
-        "claims": [
-            {
-                "role": "DECISIVE",
-                "relevance": "Resolve the route's presence.",
-                "claim": {
-                    "predicate": "EXISTS",
-                    "subject": {
-                        "object_type": "BGP_ROUTE",
-                        "identity": {
-                            "device": "CE",
-                            "vrf": "default",
-                            "afi_safi": "ipv4",
-                            "table": "loc_rib",
-                            "prefix": PREFIX,
-                        },
-                    },
-                    "scope": {"device": "CE"},
-                },
-            }
-        ],
-    }
-
-
-def harness() -> tuple[VerificationAssignment, VerificationRuntime, ContextPack]:
+def harness() -> tuple[VerificationAssignment, ContextPack]:
     """构造 `ModelVerificationPlanner` 所需的 assignment 与 runtime（最小自立环境）。"""
     case = CaseRecord(
         case_id="case",
@@ -86,7 +58,6 @@ def harness() -> tuple[VerificationAssignment, VerificationRuntime, ContextPack]
             "question": case.task.question,
             "purpose": "DISCOVER_DEPENDENCY",
             "requested_scope_ref": "scope",
-            "evaluation_context_ref": "context",
             "expected_decision_impact": "Resolve the exact target route.",
         }
     )
@@ -96,7 +67,7 @@ def harness() -> tuple[VerificationAssignment, VerificationRuntime, ContextPack]
         negative_proof=NegativeProofStatus.CLOSED_WORLD,
     )
     registry = CapabilityRegistry([route_capability])
-    limits = {BudgetResource.VERIFY_STEP: 5, BudgetResource.NETWORK_READ: 5}
+    limits = {BudgetResource.NETWORK_READ: 5}
     budget = BudgetLedger(limits)
     assignment = issue_verification_assignment(
         goal=goal,
@@ -104,7 +75,6 @@ def harness() -> tuple[VerificationAssignment, VerificationRuntime, ContextPack]
         requested_scope=scope,
         active_scope=scope,
         granted_scope=scope,
-        requested_operations=registry.operations,
         host_authorized_operations=registry.operations,
         observation_operations=registry.operations,
         installed_operations=registry.operations,
@@ -117,15 +87,9 @@ def harness() -> tuple[VerificationAssignment, VerificationRuntime, ContextPack]
         deadline=NOW + timedelta(minutes=1),
         wall_time_seconds=60,
     )
-    runtime = VerificationRuntime(
-        resolver=EvidenceRequirementResolver(registry),
-        ledger=InMemoryEvidenceLedger(),
-        store=MemoryFindingStore(),
-        parser_versions=frozenset({"parser"}),
-    )
     context = Mock(spec=ContextPack)
     context.model_dump.return_value = {}
-    return assignment, runtime, context
+    return assignment, context
 
 
 class RecordingPlanner(ModelVerificationPlanner):
@@ -133,11 +97,11 @@ class RecordingPlanner(ModelVerificationPlanner):
 
 
 def build_planner(
-    model, assignment, runtime, context, *, structured_retries=1, **kwargs,
+    model, assignment, context, *, structured_retries=1, **kwargs,
 ) -> RecordingPlanner:
     recorded: list[tuple[str, dict[str, JsonValue]]] = []
     planner = RecordingPlanner(
-        model, assignment, runtime, context,
+        model, assignment, context,
         record=lambda event, value: recorded.append((event, value)),
         structured_retries=structured_retries, **kwargs,
     )
@@ -154,11 +118,10 @@ async def _propose_once(planner: ModelVerificationPlanner) -> VerificationAction
             "question": "question",
             "purpose": "DISCOVER_DEPENDENCY",
             "requested_scope_ref": "scope",
-            "evaluation_context_ref": "context",
             "expected_decision_impact": "Resolve the exact target route.",
         }
     )
-    progress = VerificationProgress(rounds=0, findings=(), gaps=())
+    progress = VerificationProgress(rounds=0, gaps=())
     return await planner.propose_next(goal, progress)
 
 
@@ -171,20 +134,20 @@ class SuccessOnSecondAttempt:
 
     async def propose_tools(self, role, instructions, messages, tools):
         self.calls.append((instructions, messages))
-        arguments = proposal_dict()
+        arguments = {"status": None, "rationale": "The route remains unverified."}
         if len(self.calls) == 1:
-            arguments["claims"][0].pop("claim")
-        return native_call("check_claims", arguments)
+            arguments.pop("rationale")
+        return native_call("report", arguments)
 
 
 async def test_first_attempt_schema_failure_then_correction_succeeds() -> None:
-    assignment, runtime, context = harness()
+    assignment, context = harness()
     model = SuccessOnSecondAttempt()
-    planner = build_planner(model, assignment, runtime, context)
+    planner = build_planner(model, assignment, context)
 
     proposal = await _propose_once(planner)
 
-    assert proposal.kind == "EVALUATE"
+    assert proposal.kind == "REPORT_VERIFICATION"
     # Packaged system prompt stays stable; schema repair belongs in the payload.
     assert len(model.calls) == 2
     first_instructions, first_payload = model.calls[0]
@@ -193,19 +156,19 @@ async def test_first_attempt_schema_failure_then_correction_succeeds() -> None:
     assert not native_feedback(first_payload)
     issue = native_feedback(second_payload)
     assert issue["code"] == "INVALID_TOOL_ARGUMENTS"
-    assert issue["detail"][0]["field_path"] == "claims[0].claim"
+    assert issue["detail"][0]["field_path"] == "rationale"
     assert second_payload[-2]["tool_call_id"] == "fixture-call"
     (failure_event, failure), (plan_event, plan) = [row for row in planner.events if row[0] != "native_tool_arguments"]
     assert failure_event == "verification_model_failure"
     assert failure["decision"] == "CORRECT_SCHEMA"
-    assert plan_event == "verification_plan"
+    assert plan_event == "verification_action_proposed"
     assert plan["attempt"] == 2 and plan["call_id"] != failure["call_id"]
 
 
 async def test_retry_rebuilds_payload_without_widening_permissions() -> None:
-    assignment, runtime, context = harness()
+    assignment, context = harness()
     model = SuccessOnSecondAttempt()
-    planner = build_planner(model, assignment, runtime, context)
+    planner = build_planner(model, assignment, context)
 
     await _propose_once(planner)
 
@@ -230,9 +193,9 @@ async def test_persistent_failure_aborts_after_bounded_corrections() -> None:
             self.calls += 1
             return native_call("report", "[]")
 
-    assignment, runtime, context = harness()
+    assignment, context = harness()
     model = AlwaysFails()
-    planner = build_planner(model, assignment, runtime, context)
+    planner = build_planner(model, assignment, context)
 
     with pytest.raises(ModelCallFailed, match="INVALID_MODEL_OUTPUT"):
         await _propose_once(planner)
@@ -253,9 +216,9 @@ async def test_disabled_retries_fail_immmediately() -> None:
             self.calls += 1
             raise ModelCallFailed("INCOMPLETE_MODEL_RESPONSE")
 
-    assignment, runtime, context = harness()
+    assignment, context = harness()
     model = FailOnce()
-    planner = build_planner(model, assignment, runtime, context, structured_retries=0)
+    planner = build_planner(model, assignment, context, structured_retries=0)
 
     with pytest.raises(ModelCallFailed, match="INCOMPLETE_MODEL_RESPONSE"):
         await _propose_once(planner)
@@ -271,9 +234,9 @@ async def test_terminal_failure_is_not_retried() -> None:
             self.calls += 1
             raise ModelCallFailed("LLM_CASE_DEADLINE")
 
-    assignment, runtime, context = harness()
+    assignment, context = harness()
     model = Terminal()
-    planner = build_planner(model, assignment, runtime, context)
+    planner = build_planner(model, assignment, context)
 
     with pytest.raises(ModelCallFailed, match="LLM_CASE_DEADLINE"):
         await _propose_once(planner)
@@ -289,12 +252,12 @@ async def test_invalid_function_arguments_are_retried() -> None:
             self.calls += 1
             return (
                 native_call("report", '{"reason":"a","reason":"b"}') if self.calls == 1
-                else native_call("check_claims", proposal_dict())
+                else native_call("report", {"status": None, "rationale": "Finished."})
             )
 
     model = InvalidArguments()
     planner = build_planner(model, *harness())
-    assert (await _propose_once(planner)).kind == "EVALUATE"
+    assert (await _propose_once(planner)).kind == "REPORT_VERIFICATION"
     assert model.calls == 2
     assert next(row for kind, row in planner.events if kind == "verification_model_failure")["detail"][0]["error_type"] == "duplicate_json_key"
 
@@ -302,7 +265,7 @@ async def test_invalid_function_arguments_are_retried() -> None:
 async def test_identical_failure_event_is_not_deduplicated_forever() -> None:
     """同一失败事件不重复纠正：即使配置了多次纠正，遇到同一错误码就停。"""
 
-    assignment, runtime, context = harness()
+    assignment, context = harness()
 
     class StableFailure:
         def __init__(self) -> None:
@@ -313,7 +276,7 @@ async def test_identical_failure_event_is_not_deduplicated_forever() -> None:
             return native_call("report", "{")
 
     model = StableFailure()
-    planner = build_planner(model, assignment, runtime, context, structured_retries=3)
+    planner = build_planner(model, assignment, context, structured_retries=3)
 
     with pytest.raises(ModelCallFailed, match="INVALID_MODEL_OUTPUT"):
         await _propose_once(planner)
@@ -323,16 +286,16 @@ async def test_identical_failure_event_is_not_deduplicated_forever() -> None:
 
 
 def test_negative_retries_are_rejected() -> None:
-    assignment, runtime, context = harness()
+    assignment, context = harness()
     with pytest.raises(ValueError, match="structured_retries"):
-        build_planner(Mock(), assignment, runtime, context, structured_retries=-1)
+        build_planner(Mock(), assignment, context, structured_retries=-1)
 
 
 @pytest.mark.parametrize(("responses", "decisions"), [
     (
         [
-            {"action": {"kind": "EVALUATE", "unknown_field": "invalid"}},
-            {"action": {"kind": "EVALUATE", "claims": "invalid"}},
+            {"action": {"kind": "REPORT", "unknown_field": "invalid"}},
+            {"action": {"kind": "REPORT", "status": "invalid", "rationale": "Check the route."}},
             {"action": {"kind": "STOP", "reason": "Legal stop."}},
         ],
         ["CORRECT_SCHEMA", "CORRECT_SCHEMA"],
@@ -376,7 +339,7 @@ async def test_validator_identity_drives_real_planner_stop(responses, decisions)
             name = args.pop("kind").lower()
             if name == "stop":
                 return native_call("report", {"status": None, "rationale": args["reason"]})
-            return native_call("check_claims" if name == "evaluate" else name, args)
+            return native_call(name, args)
 
     planner = build_planner(Model(), *harness(), structured_retries=2)
     if decisions[-1] == "CORRECT_SCHEMA":
@@ -440,9 +403,8 @@ def test_model_context_compacts_capabilities_without_losing_data():
     assert original["available_capabilities"][0]["parameters"] == schema
 
 
-
 async def test_verifier_wire_receives_compacted_progress_and_context():
-    assignment, runtime, context = harness()
+    assignment, context = harness()
     context.model_dump.return_value = {"available_capabilities": [{
         "operation": READ_BGP_ROUTE, "parameters": {
             "title": "Route", "description": "x" * 300,
@@ -457,8 +419,8 @@ async def test_verifier_wire_receives_compacted_progress_and_context():
             payloads.append(native_payload(messages))
             return native_call("report", {"status": None, "rationale": "Finished."})
 
-    planner = build_planner(Model(), assignment, runtime, context)
-    progress = VerificationProgress(rounds=1, findings=(), gaps=("A related route needs investigation.",))
+    planner = build_planner(Model(), assignment, context)
+    progress = VerificationProgress(rounds=1, gaps=("A related route needs investigation.",))
     await planner.propose_next(assignment.goal, progress)
     payload = payloads[0]
     parameters = payload["context"]["available_capabilities"][0]["parameters"]
@@ -466,4 +428,4 @@ async def test_verifier_wire_receives_compacted_progress_and_context():
     assert parameters["properties"]["prefix"]["minLength"] == 1
     assert payload["progress"]["rounds"] == 1
     assert payload["progress"]["gaps"] == ["A related route needs investigation."]
-    assert payload["allowed_operations"] == sorted(assignment.allowed_operations)
+    assert payload["allowed_operations"] == sorted(assignment.observation_operations)

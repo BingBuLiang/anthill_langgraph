@@ -1,6 +1,5 @@
 """Read-only applicability and projection of a committed diagnosis."""
 
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from time import perf_counter
@@ -21,21 +20,19 @@ from anthill.case.orchestration.report_admission import (
     proven_support, report_is_current, report_wire,
 )
 from anthill.case.orchestration.verification_admission import read_option_key
-from anthill.case.orchestration.verification_host import VerificationHost
+from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.cognition import CognitionCommit
 from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import TruthValue
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
-from anthill.contracts.findings import VerificationFinding
-from anthill.contracts.goals import ObligationStatus, VerificationReport
+from anthill.contracts.goals import VerificationReport
+from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.evidence.interpreter import RAW_CLI_PARSER_VERSION
 from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.network.capabilities import containerlab_capabilities
+from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.topology_query import select_topology
 from anthill.network.raw_outputs import RawOutputError
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT, vrp_evidence_fact, vrp_facts
@@ -61,7 +58,8 @@ def recover_epistemic_projection(
     host_policy: HostPolicy | None,
     allow_raw: bool,
     freshness_seconds: int,
-    make_host: Callable[[DomainTransaction, CaseRecord, InMemoryEvidenceLedger], VerificationHost],
+    capabilities: CapabilityRegistry,
+    parser_versions: frozenset[str],
 ) -> dict[str, Any]:
     started = perf_counter()
     now = datetime.now(UTC)
@@ -69,7 +67,7 @@ def recover_epistemic_projection(
     epochs_known = bool(epochs and epochs.config_epoch and epochs.state_epoch)
     scope = tx.scope(case_id)
     state = EpistemicState(case_id=case_id)
-    history: dict[str, tuple[EpistemicCommit, VerificationReport | None]] = {}
+    committed_assignments: set[str] = set()
     delivered_reports: set[str] = set()
     independent_reports: dict[str, VerificationReport] = {}
     limitations: list[str] = []
@@ -104,8 +102,7 @@ def recover_epistemic_projection(
                 "EPISTEMIC_SCHEMA_UNSUPPORTED: start a new Case or rerun the experiment"
             )
         if kind == "verification_report" and raw_commit is None and not (
-            payload.get("reused_goal_ref")
-            or (str(payload.get("assignment_ref", "")).startswith("unissued:")
+            (str(payload.get("assignment_ref", "")).startswith("unissued:")
                 and payload.get("rounds") == 0 and payload.get("execution_outcome") == "BLOCKED")
         ):
             raise ContractViolation(
@@ -140,13 +137,9 @@ def recover_epistemic_projection(
                     or report.report_ref in independent_reports
                 ):
                     raise ContractViolation("EPISTEMIC_REPORT_IDENTITY_MISMATCH")
-            if (prior := history.get(assignment.assignment_ref)) is not None and (
-                prior[0].termination != "CHECKPOINT" or prior[0].assignment != assignment
-                or prior[0].task != checkpoint.task
-                or not prior[0].finding_claims.keys() <= checkpoint.finding_claims.keys()
-            ):
+            if assignment.assignment_ref in committed_assignments:
                 raise ContractViolation("EPISTEMIC_ASSIGNMENT_COLLISION")
-            history[assignment.assignment_ref] = (checkpoint, report)
+            committed_assignments.add(assignment.assignment_ref)
             if report is not None and report.report_ref:
                 independent_reports[report.report_ref] = report
         except (ValidationError, ContractViolation, KeyError, TypeError, ValueError) as exc:
@@ -156,14 +149,15 @@ def recover_epistemic_projection(
     historical = tx.evidence(case_id, include_invalid=True)
     active = {row.evidence_id for row in tx.evidence(case_id)}
     observations = {row.observation_id: row for row in tx.observations(case_id)}
-    findings = {row.finding_id: row for row in tx.findings(case_id)}
     archive = store.raw_outputs(case_id)
+    permissions = ReadPermissionPolicy.for_task(
+        case.task, operations=case.task.allowed_operations & (capabilities.operations | {READ_CLI}),
+    )
     ledger = InMemoryEvidenceLedger()
     for row in historical:
         ledger.append_once(row)
     for invalidation in tx.case_invalidations(case_id):
         ledger.record_invalidation(invalidation)
-    host = make_host(tx, case, ledger)
     authority_seconds = perf_counter() - started
     material_started = perf_counter()
     archive_issues: dict[str, str | None] = {}
@@ -184,7 +178,7 @@ def recover_epistemic_projection(
         ):
             return "OBSERVATION_PERMISSION_REVOKED"
         try:
-            host.permissions.check(case.task, source.request)
+            permissions.check(case.task, source.request)
         except (ContractViolation, PermissionDenied, UnsupportedCapability):
             return "OBSERVATION_PERMISSION_REVOKED"
         if epochs is None or not epochs_known:
@@ -221,7 +215,7 @@ def recover_epistemic_projection(
             and row.fact.get("kind") == "raw_cli"
         )
         if (
-            row.parser_version not in host.runtime.parser_versions and not raw_evidence
+            row.parser_version not in parser_versions and not raw_evidence
             and not (cognition_source and row.fact.get("kind") == VRP_TOPOLOGY_FACT)
         ):
             return "EVIDENCE_PARSER_VERSION_NOT_CURRENT"
@@ -231,60 +225,6 @@ def recover_epistemic_projection(
             or (row.version.config_epoch, row.version.state_epoch)
             != (epochs.config_epoch, epochs.state_epoch) else None
         )
-
-    current_findings: dict[str, tuple[AtomicClaim, VerificationFinding]] = {}
-    for checkpoint, report in history.values():
-        assignment = checkpoint.assignment
-        if (
-            not history_valid or epochs is None or checkpoint.task != case.task
-            or assignment.granted_scope.revision != scope.revision
-        ):
-            continue
-        horizon = min(freshness_seconds, checkpoint.freshness_seconds)
-        rows = report.obligations if report is not None else checkpoint.obligations
-        obligations = {
-            row.claim_id: row for row in rows
-            if row.assignment_ref == assignment.assignment_ref
-            and row.goal_id == assignment.goal.goal_id
-        }
-        refs = report.current_finding_refs if report is not None else tuple(
-            row.finding_ref for row in obligations.values()
-            if row.status == ObligationStatus.DISCHARGED and row.finding_ref is not None
-        )
-        candidates = {}
-        for ref in refs:
-            claim, finding = checkpoint.finding_claims.get(ref), findings.get(ref)
-            if claim is None or finding is None or not finding.evidence_refs or any(
-                evidence_issue(item, horizon) for item in finding.evidence_refs
-            ):
-                continue
-            if report is None and (
-                (obligation := obligations.get(finding.claim_id)) is None
-                or obligation.finding_ref != ref or obligation.evaluation != finding.evaluation
-                or finding.assertion_truth not in {TruthValue.TRUE, TruthValue.FALSE}
-            ):
-                continue
-            try:
-                if host.current_findings(assignment, ((claim, finding),)):
-                    candidates[finding.claim_id] = (claim, finding)
-            except (ContractViolation, PermissionDenied, UnsupportedCapability, ValueError):
-                continue
-        claim_by_obligation = {row.obligation_id: row.claim_id for row in obligations.values()}
-        while True:
-            unresolved = {
-                claim_id for claim_id in candidates
-                if claim_id in obligations and any(
-                    (dependency := claim_by_obligation.get(ref)) not in candidates
-                    or candidates[dependency][1].assertion_truth != TruthValue.TRUE
-                    for ref in obligations[claim_id].requires_true
-                )
-            }
-            if not unresolved:
-                break
-            for ref in unresolved:
-                del candidates[ref]
-        current_findings.update((finding.finding_id, (claim, finding))
-                                for claim, finding in candidates.values())
 
     summary = state.summary()
     all_spans = {span.span_id: span for span in tx.spans(case_id, limit=-1)}
@@ -325,7 +265,7 @@ def recover_epistemic_projection(
 
         current_structure = select_topology(
             topology=tx.topology(case_id), observations=tuple(observations.values()),
-            ledger=ledger, capabilities=containerlab_capabilities(), epochs=epochs,
+            ledger=ledger, capabilities=capabilities, epochs=epochs,
             inventories=tx.inventories(case_id), devices=scope.observation_targets,
             permits=lambda row: observation_issue(row.observation_id, freshness_seconds) is None,
             invalidations=ledger.invalidations, raw_material=raw_material,
@@ -388,15 +328,6 @@ def recover_epistemic_projection(
             }
             for report in independent_reports.values()
         ],
-        "verified_claims": {
-            ref: {"claim": claim.model_dump(mode="json"), **finding.model_dump(mode="json"),
-                  "applicability": "CURRENT"}
-            for ref, (claim, finding) in current_findings.items()
-            if finding.assertion_truth in {TruthValue.TRUE, TruthValue.FALSE}
-        },
-        "finding_applicability": {
-            ref: "CURRENT" if ref in current_findings else "HISTORICAL" for ref in findings
-        },
         "history_limitations": limitations,
         "cognition_graph": graph,
         "metrics": {

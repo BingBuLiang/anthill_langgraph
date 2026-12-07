@@ -12,25 +12,21 @@ from anthill.case.orchestration.decision_admission import admit_conclusion
 from anthill.case.presentation import render_diagnosis_result
 from anthill.case.scoping import initialize_scope
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, OutputSpec, TaskContract
-from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context_pack import (
     ContextEpochs,
     EpistemicStateSummary,
     EpochMatch,
     EvidenceSummary,
-    FindingSummary,
     HypothesisStateSummary,
 )
-from anthill.contracts.enums import EvidenceOrigin, ObservationStatus, TruthValue
+from anthill.contracts.enums import EvidenceOrigin, ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.observations import ObservationRecord
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.network.capabilities import containerlab_capabilities
+from anthill.network.capabilities import BgpRouteScope, containerlab_capabilities
 from anthill.network.context import TopologyPool
-from anthill.verification.objects import BgpRouteIdentity, default_route_query_semantics
 
 DEVICE = "edge-a"
 PREFIX = "198.51.100.0/24"
@@ -48,20 +44,19 @@ VERSION = VersionAnchor(**EPOCHS.model_dump(), observed_at=datetime(2026, 11, 26
 
 
 @pytest.mark.parametrize(
-    ("view", "peer", "truth", "history"),
+    ("view", "peer" , "history"),
     [
-        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, None),
-        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "split-binding"),
-        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "stale-binding"),
-        ("loc_rib", None, TruthValue.TRUE, None),
-        ("adj_rib_in_pre_policy", "192.0.2.19", TruthValue.TRUE, None),
-        ("adj_rib_in_post_policy", PEER, TruthValue.TRUE, None),
-        ("adj_rib_in_pre_policy", PEER, TruthValue.UNKNOWN, None),
-        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "processed"),
-        ("adj_rib_in_pre_policy", PEER, TruthValue.TRUE, "omitted"),
+        ("adj_rib_in_pre_policy", PEER, None),
+        ("adj_rib_in_pre_policy", PEER, "split-binding"),
+        ("adj_rib_in_pre_policy", PEER, "stale-binding"),
+        ("loc_rib", None, None),
+        ("adj_rib_in_pre_policy", "192.0.2.19", None),
+        ("adj_rib_in_post_policy", PEER, None),
+        ("adj_rib_in_pre_policy", PEER, "processed"),
+        ("adj_rib_in_pre_policy", PEER, "omitted"),
     ],
 )
-def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, history):
+def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history):
     case = CaseRecord(
         case_id="case:synthetic-policy",
         task=TaskContract(
@@ -102,27 +97,6 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
             source_config_digest="sha256:" + "1" * 64 if config else None,
         )
 
-    def summary(claim, ref, verdict, evidence_refs, **kwargs):
-        return FindingSummary(
-            claim=AtomicClaim.model_validate(claim),
-            epoch_match=EpochMatch.MATCH,
-            finding=VerificationFinding(
-                finding_id=ref,
-                claim_id=f"claim:{ref}",
-                evaluation=VERSION.model_dump(include={"config_epoch", "state_epoch"})
-                | {
-                    "checker_model_version": "fixture",
-                    "semantics_profile_id": "fixture-profile",
-                    "semantics_profile_digest": "sha256:" + "2" * 64,
-                },
-                assertion_truth=verdict,
-                predicate_truth=verdict,
-                evidence_refs=evidence_refs,
-                checker_version="test",
-                **kwargs,
-            ),
-        )
-
     entry = evidence(
         "ev:seq5",
         "routing-policy:edge-a/import",
@@ -146,84 +120,13 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
         },
         config=True,
     )
-    evaluation = summary(
-        {
-            "predicate": "POLICY_EVALUATES_TO",
-            "subject": {"object_type": "ROUTING_POLICY", "identity": POLICY},
-            "args": {
-                "policy_name": POLICY["policy_name"],
-                "expected_action": "DENY",
-                "input_prefix": PREFIX,
-            },
-            "scope": {"device": DEVICE},
-        },
-        "f:policy",
-        TruthValue.TRUE,
-        [entry.evidence_id, binding.evidence_id],
-        policy_action="DENY",
-        policy_sequence=5,
-    )
-    route = BgpRouteIdentity(
-        device=DEVICE,
-        vrf="default",
-        afi_safi="ipv4",
-        prefix=PREFIX,
-        table=view,
-        peer=peer,
+    route = BgpRouteScope(
+        device=DEVICE, vrf="default", afi_safi="ipv4", table=view, prefix=PREFIX, peer=peer,
     )
     observed = evidence(
-        "ev:route",
-        route.proof_domain(default_route_query_semantics(route.prefix)),
+        "ev:route", route.domain,
         {"present": True, "prefix": PREFIX, "observed_prefixes": [PREFIX]},
     )
-    runtime = summary(
-        {
-            "predicate": "EXISTS",
-            "subject": {
-                "object_type": "BGP_ROUTE",
-                "identity": route.model_dump(mode="json", exclude_none=True),
-            },
-            "scope": {"device": DEVICE},
-            "args": {"selection": "selected"},
-        },
-        "f:route",
-        truth,
-        [observed.evidence_id],
-    )
-    relation_rows = ()
-    if history in {"split-binding", "stale-binding"}:
-        evaluation = evaluation.model_copy(
-            update={
-                "finding": evaluation.finding.model_copy(
-                    update={"evidence_refs": [entry.evidence_id]}
-                ),
-            }
-        )
-        relation = summary(
-            {
-                "predicate": "RELATION_EXISTS",
-                "subject": {
-                    "object_type": "BGP_PEER",
-                    "identity": {
-                        "device": DEVICE,
-                        "vrf": "default",
-                        "afi_safi": "ipv4",
-                        "peer": PEER,
-                    },
-                },
-                "scope": {"device": DEVICE},
-                "args": {
-                    "relation_type": "ROUTE_MAP_BOUND_TO_PEER",
-                    "policy": {"object_type": "ROUTING_POLICY", "identity": POLICY},
-                },
-            },
-            "f:binding",
-            TruthValue.TRUE,
-            [binding.evidence_id],
-        )
-        if history == "stale-binding":
-            relation = relation.model_copy(update={"epoch_match": EpochMatch.MISMATCH})
-        relation_rows = (relation,)
     records = {row.evidence_id: row for row in (entry, binding, observed)}
     ledger = InMemoryEvidenceLedger()
     for row in records.values():
@@ -241,7 +144,6 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
         epochs=EPOCHS,
     ).model_copy(
         update={
-            "finding_summary": (evaluation, runtime, *relation_rows),
             "evidence_summary": tuple(
                 EvidenceSummary(
                     **row.model_dump(
@@ -303,28 +205,8 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, truth, hi
             },
         )
         records[peer_record.evidence_id] = peer_record
-        historical = summary(
-            {
-                "predicate": "EQUALS",
-                "subject": {
-                    "object_type": "BGP_PEER",
-                    "identity": {
-                        "device": DEVICE,
-                        "vrf": "default",
-                        "afi_safi": "ipv4",
-                        "peer": PEER,
-                    },
-                },
-                "scope": {"device": DEVICE},
-                "args": {"attribute": "session_state", "expected": "Established"},
-            },
-            "f:earlier",
-            TruthValue.TRUE,
-            [peer_record.evidence_id],
-        )
         pack = pack.model_copy(
             update={
-                "finding_summary": (*pack.finding_summary, historical),
                 "evidence_summary": (*pack.evidence_summary, EvidenceSummary(
                     **peer_record.model_dump(include={
                         "evidence_id", "observation_id", "subject_key", "origin", "coverage",

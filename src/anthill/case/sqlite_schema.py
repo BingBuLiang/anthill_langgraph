@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 """Current Case topology. Previous Case schemas require their original Anthill version."""
 
 SCHEMA = """
@@ -48,12 +48,6 @@ SCHEMA = """
         FOREIGN KEY (case_id, evidence_id) REFERENCES evidence(case_id, evidence_id)
     );
     CREATE INDEX invalidations_by_evidence ON evidence_invalidations(case_id, evidence_id);
-    CREATE TABLE findings (
-        case_id TEXT NOT NULL REFERENCES cases(case_id),
-        finding_id TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        PRIMARY KEY (case_id, finding_id)
-    );
     CREATE TABLE budget_ledgers (
         case_id TEXT NOT NULL REFERENCES cases(case_id),
         stage TEXT NOT NULL CHECK (stage <> ''),

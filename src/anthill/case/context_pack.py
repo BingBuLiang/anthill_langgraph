@@ -10,9 +10,8 @@ from pydantic import JsonValue
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.intent import derive_network_intents
-from anthill.case.orchestration.verification_admission import stable_claim_id
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.claims import AtomicClaim, ObjectRef
+from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context import CaseContext, ContextNeed, ContextNeedStatus
 from anthill.contracts.context_pack import (
     CapabilitySummary,
@@ -23,7 +22,6 @@ from anthill.contracts.context_pack import (
     EvidenceLineage,
     EvidenceSourceGroup,
     EvidenceSummary,
-    FindingSummary,
     KnowledgeSlice,
     ObservationSummary,
     PackCapabilityTransparency,
@@ -35,11 +33,10 @@ from anthill.contracts.context_pack import (
     SkillCatalogEntry,
     SkillLoadFeedback,
 )
-from anthill.contracts.enums import EvidenceOrigin, TruthValue
+from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import RELATION_SPECS, RelationOrigin
 from anthill.contracts.scopes import InvestigationScope
@@ -78,7 +75,6 @@ def build_context_pack(
     budget_stage: Literal["INITIALIZATION", "VERIFICATION"],
     epochs: ContextEpochs | None = None,
     focus: ContextPackFocus | None = None,
-    findings: Sequence[tuple[AtomicClaim, VerificationFinding]] = (),
     read_feedback: ReadFeedback | None = None,
     observations: Sequence[ObservationRecord] = (),
     relation_projection: TopologySelection | None = None,
@@ -95,7 +91,7 @@ def build_context_pack(
 
     默认沿用活动范围和报告对象线索。调用方可指定需求身份或确切对象线索来提取
     更窄的视图。已有版本、来源和覆盖声明原样保留；Epoch 匹配只用于提示时效。
-    可见 Finding 携带裁决时的逐证据原因，投影不会为历史记录重新生成原因。
+
 
     **协议无关**：证据事实里哪些字段可见、列表怎么裁剪、哪些标识可用于相关性
     匹配，全部由产出该事实的能力（`ReadCapability.summarize_fact`）决定。
@@ -190,43 +186,9 @@ def build_context_pack(
         )
     )[:limit]
 
-    finding_summaries: list[FindingSummary] = []
-    for claim, finding in findings:
-        if stable_claim_id(case.case_id, claim) != finding.claim_id:
-            raise ContractViolation(
-                "FINDING_CLAIM_MISMATCH: finding is unrelated to this Case claim"
-            )
-        if hints & _normalized((*claim.subject.identity.values(), claim.scope.device)):
-            finding_summaries.append(
-                FindingSummary(
-                    claim=claim,
-                    finding=finding,
-                    epoch_match=_epoch_match(finding.evaluation, target),
-                    unavailable_evidence_refs=tuple(
-                        ref for ref in finding.evidence_refs if ref not in active
-                    ),
-                )
-            )
-    finding_summaries.sort(
-        key=lambda item: (
-            item.epoch_match is not EpochMatch.MATCH,
-            bool(item.unavailable_evidence_refs),
-            item.finding.assertion_truth is TruthValue.UNKNOWN,
-        )
-    )
-    visible_findings = finding_summaries[:limit]
-
     source_refs = (
         {ref for item in relations for source in item.sources for ref in source.evidence_refs}
         | {ref for need in needs for ref in (*need.source_refs, *need.resolution_refs)}
-        | {
-            ref
-            for item in visible_findings
-            for ref in (
-                *item.finding.evidence_refs,
-                *item.finding.excluded_evidence_refs,
-            )
-        }
     )
     read_refs = set(read_feedback.evidence_refs) & active.keys() if read_feedback else set()
     # A graph citation is metadata. Deliver bounded, complete fact rows separately
@@ -407,8 +369,6 @@ def build_context_pack(
         evidence_summary=visible_evidence,
         evidence_lineage=lineage,
         omitted_evidence=len(evidence) - len(visible_evidence),
-        finding_summary=tuple(visible_findings),
-        omitted_findings=len(finding_summaries) - len(visible_findings),
         available_capabilities=tuple(
             CapabilitySummary(
                 operation=capability.operation,

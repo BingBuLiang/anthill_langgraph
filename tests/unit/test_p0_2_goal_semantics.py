@@ -7,7 +7,7 @@ def test_goal_retains_scope_without_requiring_a_classification():
         conclusion_scope="CE interface", parent_goal_ref="goal:old",
     )
     goal = proposal.bind(goal_id="goal:new", case_id="case:1", diagnosis_revision=1,
-                         requested_scope_ref="scope:1", evaluation_context_ref="context:1")
+                         requested_scope_ref="scope:1")
     assert goal.question == proposal.question
     assert goal.conclusion_scope == "CE interface"
     assert goal.parent_goal_ref == "goal:old"

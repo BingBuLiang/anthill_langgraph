@@ -2,17 +2,16 @@ from ipaddress import IPv4Address, IPv4Network
 
 import pytest
 
-from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
-from anthill.contracts.enums import ObjectType, PredicateName, PrefixQuerySemantics
+from anthill.contracts.claims import ObjectRef
+from anthill.contracts.enums import ObjectType
 from anthill.contracts.errors import ContractViolation
 from anthill.network.capabilities import BgpRouteScope
-from anthill.verification.objects import (
+from anthill.network.objects import (
     BgpPeerIdentity,
     BgpRouteIdentity,
     DeviceIdentity,
     IncompleteObjectIdentity,
     InterfaceIdentity,
-    ObjectSchemaRegistry,
     RouteMapEntryIdentity,
     VrrpInstanceIdentity,
     validate_object,
@@ -35,13 +34,7 @@ def test_route_identity_normalizes_to_the_l2_scope() -> None:
         object_type=ObjectType.BGP_ROUTE,
         identity=ROUTE | {"table": "loc-rib", "afi_safi": "ipv4_unicast"},
     )
-    claim = AtomicClaim(
-        predicate=PredicateName.EXISTS,
-        subject=ref,
-        scope=ClaimScope(device="CE", vrf="default", afi_safi="ipv4", table="loc_rib"),
-    )
-
-    identity = ObjectSchemaRegistry().validate_claim(claim)
+    identity = validate_object(ref)
 
     assert isinstance(identity, BgpRouteIdentity)
     assert identity.prefix == IPv4Network("192.0.2.0/24")
@@ -50,10 +43,6 @@ def test_route_identity_normalizes_to_the_l2_scope() -> None:
     assert identity.model_dump(mode="json", exclude_none=True) == ROUTE
     # 身份域（6 段）不含查询语义；证明/覆盖域（7 段）把语义作为判别维度。
     assert identity.domain != BgpRouteScope.model_validate(ROUTE).domain
-    # /24 是真实网络前缀：EXACT_PREFIX 证明域必须与覆盖域逐字节一致。
-    assert BgpRouteScope.model_validate(ROUTE).domain == identity.proof_domain(
-        PrefixQuerySemantics.EXACT_PREFIX
-    )
     dumped = identity.model_dump(mode="json", exclude_none=True)
     assert BgpRouteScope.model_validate(dumped).domain == (
         BgpRouteScope.model_validate(ROUTE).domain
@@ -82,7 +71,7 @@ def test_identity_accepts_pre_instantiated_network_and_address_objects() -> None
 def test_bgp_peer_transport_and_route_family_can_differ() -> None:
     ref = ObjectRef(object_type=ObjectType.BGP_PEER, identity=PEER)
 
-    identity = validate_object(ref, ClaimScope(device="CE", afi_safi="ipv6_unicast"))
+    identity = validate_object(ref)
 
     assert isinstance(identity, BgpPeerIdentity)
     assert identity.peer == IPv4Address("192.0.2.1")
@@ -176,26 +165,6 @@ def test_identity_rejects_state_fields_and_incomplete_objects() -> None:
     ) == InterfaceIdentity(device="CE", name="eth1")
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [("device", "PE"), ("vrf", "blue"), ("afi_safi", "ipv6"), ("table", "adj_rib_in")],
-)
-def test_claim_scope_cannot_disagree_with_identity(field, value) -> None:
-    ref = ObjectRef(object_type=ObjectType.BGP_ROUTE, identity=ROUTE)
-    scope = ClaimScope.model_validate({"device": "CE"} | {field: value})
-
-    with pytest.raises(ContractViolation, match=f"claim scope {field} conflicts"):
-        validate_object(ref, scope)
-
-
-def test_claim_scope_can_omit_dimensions_and_cannot_change_vrrp_family() -> None:
-    ref = ObjectRef(object_type=ObjectType.VRRP_INSTANCE, identity=VRRP)
-
-    assert validate_object(ref, ClaimScope(device="CE")) == validate_object(ref)
-    with pytest.raises(ContractViolation, match="claim scope afi_safi conflicts"):
-        validate_object(ref, ClaimScope(device="CE", afi_safi="ipv6"))
-
-
 # ------------------------------------------------ 路由视图：条件必填的 Peer
 
 
@@ -287,18 +256,3 @@ def test_route_view_domains_are_isolated_from_each_other() -> None:
         == '["BGP_ROUTE","CE","default","ipv4","adj_rib_in_pre_policy",'
         '"192.0.2.1","192.0.2.0/24"]'
     )
-
-
-def test_claim_scope_table_must_match_the_identity_view() -> None:
-    r"""I-2：scope 与身份对视图给出不同值时，命题非法。"""
-    claim = AtomicClaim(
-        predicate=PredicateName.EXISTS,
-        subject=ObjectRef(
-            object_type=ObjectType.BGP_ROUTE,
-            identity=ROUTE | {"table": "adj_rib_in_post_policy", "peer": "192.0.2.1"},
-        ),
-        scope=ClaimScope(device="CE", table="loc_rib"),
-    )
-
-    with pytest.raises(ContractViolation, match="scope table conflicts with object identity"):
-        ObjectSchemaRegistry().validate_claim(claim)

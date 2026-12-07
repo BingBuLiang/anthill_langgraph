@@ -221,7 +221,6 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
         assert not tx.context(result.case_id).open_needs
         assert tx.scoping_results(result.case_id)[0].unresolved == ("What is the physical uplink?",)
         assert not tx.spans(result.case_id)
-        assert not tx.findings(result.case_id)
 
 
 async def test_scoping_inspection_uses_confirmed_coverage_without_redispatch(tmp_path, monkeypatch):
@@ -576,7 +575,6 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
             for base in node.attribute_sources.values()
         )
         assert not tx.context(result.case_id).open_needs
-        assert not tx.findings(result.case_id)
         assert tx.budget(result.case_id, "VERIFICATION")[1].used[BudgetResource.NETWORK_READ] == 2
     deliveries = events(result, "evidence_window_delivered")
     child = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]

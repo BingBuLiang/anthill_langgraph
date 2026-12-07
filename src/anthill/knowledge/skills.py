@@ -3,7 +3,7 @@ r"""Declarative Skill Registry, secure loader, and bounded session knowledge man
 Design invariants:
 - Knowledge Extension is orthogonal to Semantic Extension (`CapabilityRegistry`).
 - Skills are declarative data only: they never grant CLI permissions, execute scripts,
-  register Capabilities/Predicates/Parsers, or alter Evidence/Finding/Claim truth.
+  register capabilities or parsers, or alter Evidence or Claim evaluations.
 - Progressive disclosure:
   - Stage K0: Global `SkillRegistry` metadata index (no body in model context).
   - Stage K1: Bounded `SkillCatalogEntry` list + `search()` catalog browse.

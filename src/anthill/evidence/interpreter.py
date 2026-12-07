@@ -120,8 +120,7 @@ class ObservationInterpreter:
     **职责边界**
 
     - 能力回答“这次回显意味着什么事实”；
-    - 解释器回答“这条事实来自哪次观测、属于哪个 Case、绑定哪个版本”；
-    - Checker 回答“这条事实是否足以裁决 Claim”。
+    - 解释器回答“这条事实来自哪次观测、属于哪个 Case、绑定哪个版本”。
     """
 
     def __init__(self, capabilities: CapabilityRegistry) -> None:

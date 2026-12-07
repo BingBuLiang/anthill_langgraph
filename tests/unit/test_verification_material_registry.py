@@ -108,7 +108,7 @@ def test_host_access_reuses_current_exact_capture_without_broadening_scope(tmp_p
         update={"args": {"prefix": "10.10.10.2/32"}})}))
 
 
-@pytest.mark.parametrize("kind", ["evidence", "span", "finding"])
+@pytest.mark.parametrize("kind", ["evidence", "span"])
 def test_explicit_goal_handoff_resolves_observation_and_keeps_guards(tmp_path, kind):
     from datetime import timedelta
     from anthill.case.orchestration.verification_runner import _VerificationAssignmentSession
@@ -140,18 +140,15 @@ def test_explicit_goal_handoff_resolves_observation_and_keeps_guards(tmp_path, k
         tx.append_observation(row)
         tx.retain_span(case.case_id, span)
     evidence = SimpleNamespace(evidence_id="evidence:1", observation_id=row.observation_id)
-    finding = SimpleNamespace(finding_id="finding:1", evidence_refs=("evidence:1",))
     session = SimpleNamespace(case=case, store=store, epochs=ContextEpochs(config_epoch="v1"),
-        ledger=SimpleNamespace(active_for_case=lambda case_id: (evidence,) if case_id == case.case_id else ()),
-        current_pairs=lambda: ((None, finding),))
+        ledger=SimpleNamespace(active_for_case=lambda case_id: (evidence,) if case_id == case.case_id else ()))
     work = object.__new__(_VerificationAssignmentSession)
     work.runner = SimpleNamespace(session=session, read_coordinator=SimpleNamespace(read_wall_time_seconds=60))
     work.host = SimpleNamespace(now=lambda: datetime.now(UTC),
         permits_observation=lambda assignment, candidate: candidate == request)
     work.assignment = SimpleNamespace(granted_scope=SimpleNamespace(contains_exact_target=lambda _: False))
     work.goal = SimpleNamespace(evidence_refs=("evidence:1",) if kind == "evidence" else (),
-        span_refs=("span:1",) if kind == "span" else (),
-        finding_refs=("finding:1",) if kind == "finding" else ())
+        span_refs=("span:1",) if kind == "span" else ())
     access = EvidenceAccess(store=store, case=lambda: case, actor="assignment:new", allow_text=True,
         budget=BudgetLedger(dict(ACCESS_LIMITS)), trace=DiagnosisTrace(case.case_id, store),
         epochs=session.epochs, remaining_seconds=lambda: 60, persist_budget=lambda _: None,
@@ -168,5 +165,5 @@ def test_explicit_goal_handoff_resolves_observation_and_keeps_guards(tmp_path, k
     work.host.permits_observation = lambda *_: False
     assert not work.permits_raw(row)
     work.host.permits_observation = lambda *_: True
-    work.goal = SimpleNamespace(evidence_refs=(), span_refs=(), finding_refs=())
+    work.goal = SimpleNamespace(evidence_refs=(), span_refs=())
     assert not work.permits_raw(row)

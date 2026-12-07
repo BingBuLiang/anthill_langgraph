@@ -12,14 +12,6 @@ from anthill.contracts.errors import BudgetExceeded
 from anthill.contracts.network import READ_CLI, ReadRequest
 
 
-
-
-
-
-
-
-
-
 def test_host_reports_local_read_quota_while_case_can_still_fund_other_assignments():
     case, scope = _case_and_scope()
     goal = _open_goal(case.case_id, scope.scope_id)
@@ -27,17 +19,17 @@ def test_host_reports_local_read_quota_while_case_can_still_fund_other_assignmen
     budget.release("lease:1")
     grant = issue_verification_assignment(
         goal=goal, case=case, requested_scope=scope, active_scope=scope, granted_scope=scope,
-        requested_operations=(), host_authorized_operations={READ_CLI},
+        host_authorized_operations={READ_CLI},
         installed_operations={READ_CLI}, case_budget=budget,
         quotas={BudgetResource.NETWORK_READ: 1},
         assignment_ref="assignment:a4", authorization_ref="authority:a4",
         budget_lease_ref="lease:a4", now=NOW, deadline=NOW + timedelta(minutes=1),
-        wall_time_seconds=60, observation_operations={READ_CLI}, allow_decisive_claims=False,
+        wall_time_seconds=60, observation_operations={READ_CLI},
     )
     host = VerificationHost(
         case=case, active_scope=scope, diagnosis_revision=goal.diagnosis_revision,
         assignments={grant.assignment_ref: grant}, budget=budget, permissions=permission,
-        runtime=setup.runtime, evaluation_for=setup.evaluation_for, now=setup.now,
+        capabilities=setup.capabilities, now=setup.now,
     )
     host.begin(grant)
     request = ReadRequest(

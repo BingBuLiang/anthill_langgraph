@@ -54,11 +54,6 @@ class InvestigationProgressTracker:
     def note_cognition_commit(self) -> None:
         self._complete({"COGNITION_COMMITTED"})
 
-    def reopen_for_material(self) -> None:
-        """Allow a new checkpoint after independent formal acquisition."""
-        if self.stop:
-            self.stop = None
-            self._steps = 0
 
     def consume_material(self) -> None:
         """Grant investigation room after actual new delivery, without crediting an assessment."""

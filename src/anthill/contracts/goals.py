@@ -5,18 +5,18 @@ Case budget ledger, and Gateway. A deserialized assignment is never proof of aut
 """
 
 from enum import StrEnum
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, Field, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.claims import AtomicClaim, ObjectRef
+from anthill.contracts.claims import ObjectRef
 from anthill.contracts.cognition import EvidenceAssessment as EvidenceAssessment
 from anthill.contracts.cognition import BoundRef, SubmitClaims
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.contracts.enums import BudgetResource
-from anthill.contracts.evidence import Coverage, EvaluationContext
+from anthill.contracts.evidence import Coverage
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 
@@ -44,7 +44,6 @@ def _validate_goal_fields(
     object_refs: tuple[str, ...],
     evidence_refs: tuple[str, ...],
     span_refs: tuple[str, ...],
-    finding_refs: tuple[str, ...],
     parent_goal_ref: str | None,
     goal_id: str | None = None,
 ) -> None:
@@ -53,7 +52,6 @@ def _validate_goal_fields(
         ("object_refs", object_refs),
         ("evidence_refs", evidence_refs),
         ("span_refs", span_refs),
-        ("finding_refs", finding_refs),
     ):
         if len(set(refs)) != len(refs):
             raise PydanticCustomError(
@@ -104,7 +102,6 @@ class VerificationCliRead(StrictModel):
 class VerificationGoalProposal(_VerificationCoverage):
     """Verification intent and selected targets. The Host binds IDs and authority."""
 
-    requested_operation: Ref | None = Field(default=None, max_length=80)
     cli_reads: tuple[VerificationCliRead, ...] = Field(default=(), max_length=4)
     targets: tuple[InvestigationTarget, ...] = Field(default=(), max_length=4)
     question: str = Field(min_length=1)
@@ -114,14 +111,11 @@ class VerificationGoalProposal(_VerificationCoverage):
     span_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[Ref, ...] = ()
     evidence_handoff_requested: bool = False
-    finding_refs: tuple[Ref, ...] = ()
     expected_decision_impact: str = Field(
         default="Determine whether the targeted hypothesis mechanism holds.",
         min_length=1,
     )
     parent_goal_ref: Ref | None = None
-    # A missing route source retains the legacy modeled (what-if) evaluation.
-    route_input_evidence_ref: Ref | None = None
 
     @model_validator(mode="after")
     def validate_purpose_and_refs(self) -> "VerificationGoalProposal":
@@ -131,7 +125,6 @@ class VerificationGoalProposal(_VerificationCoverage):
             object_refs=self.object_refs,
             evidence_refs=self.evidence_refs,
             span_refs=self.span_refs,
-            finding_refs=self.finding_refs,
             parent_goal_ref=self.parent_goal_ref,
         )
         return self
@@ -143,7 +136,6 @@ class VerificationGoalProposal(_VerificationCoverage):
         case_id: str,
         diagnosis_revision: int,
         requested_scope_ref: str,
-        evaluation_context_ref: str,
     ) -> "VerificationGoal":
         """Bind Host-owned identity, case, scope, and revision into a full VerificationGoal."""
         return VerificationGoal(
@@ -153,15 +145,12 @@ class VerificationGoalProposal(_VerificationCoverage):
             question=self.question,
             purpose=self.purpose,
             requested_scope_ref=requested_scope_ref,
-            evaluation_context_ref=evaluation_context_ref,
             hypothesis_refs=self.hypothesis_refs,
             object_refs=self.object_refs,
             span_refs=self.span_refs,
             evidence_refs=self.evidence_refs,
-            finding_refs=self.finding_refs,
             expected_decision_impact=self.expected_decision_impact,
             parent_goal_ref=self.parent_goal_ref,
-            route_input_evidence_ref=self.route_input_evidence_ref,
             conclusion_scope=self.conclusion_scope,
             causal_scope=self.causal_scope,
             verification_scope=self.verification_scope,
@@ -179,16 +168,12 @@ class VerificationGoal(_VerificationCoverage):
 
     # Proposed references resolved by the Host. A reference is NOT authority.
     requested_scope_ref: Ref
-    evaluation_context_ref: Ref
     hypothesis_refs: tuple[Ref, ...] = ()
     object_refs: tuple[Ref, ...] = ()
     span_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[Ref, ...] = ()
-    finding_refs: tuple[Ref, ...] = ()
     expected_decision_impact: str = Field(min_length=1)
     parent_goal_ref: Ref | None = None
-    # A missing route source retains the legacy modeled (what-if) evaluation.
-    route_input_evidence_ref: Ref | None = None
     mechanism_subject: Ref | None = None
     mechanism_statement: Ref | None = None
     mechanism_version: int | None = Field(default=None, ge=1)
@@ -202,10 +187,6 @@ class VerificationGoal(_VerificationCoverage):
     def proposition(self) -> str:
         return self.mechanism_statement or self.question
 
-    @property
-    def plan_addressable_refs(self) -> frozenset[str]:
-        """Hypotheses within reach of this formal check."""
-        return frozenset(self.hypothesis_refs)
 
     @model_validator(mode="after")
     def validate_purpose_and_refs(self) -> "VerificationGoal":
@@ -215,7 +196,6 @@ class VerificationGoal(_VerificationCoverage):
             object_refs=self.object_refs,
             evidence_refs=self.evidence_refs,
             span_refs=self.span_refs,
-            finding_refs=self.finding_refs,
             parent_goal_ref=self.parent_goal_ref,
             goal_id=self.goal_id,
         )
@@ -261,13 +241,11 @@ class VerificationAssignment(StrictModel):
     # Host 批准的实际调查范围
     granted_scope: InvestigationScope
 
-    # Host 批准的正式需求取证操作、独立观测操作及决定性 Claim 权限
-    allowed_operations: frozenset[Ref]
+    # Host 批准的只读调查操作
     observation_operations: frozenset[Ref] = frozenset()
     # Whole device capture authority for the exact command, separate from goal selectors.
     cli_capture_commands: dict[Ref, dict[Ref, CliCaptureAccess]] = Field(default_factory=dict)
     normalized_config_devices: frozenset[Ref] = frozenset()
-    allow_decisive_claims: bool = True
 
     # Host 授权记录
     authorization_ref: Ref
@@ -307,51 +285,7 @@ class VerificationAssignment(StrictModel):
         return self
 
 
-class GoalResolutionStatus(StrEnum):
-    ANSWERED = "ANSWERED"
-    PARTIALLY_ANSWERED = "PARTIALLY_ANSWERED"
-    UNRESOLVED = "UNRESOLVED"
-    BLOCKED = "BLOCKED"
-    CONTRADICTORY = "CONTRADICTORY"
-
-
 ProposalText = Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
-
-
-ClaimRole = Literal["DECISIVE", "DEPENDENCY", "AUXILIARY"]
-
-
-class ObligationStatus(StrEnum):
-    OPEN = "OPEN"
-    RUNNING = "RUNNING"
-    DISCHARGED = "DISCHARGED"
-    BLOCKED = "BLOCKED"
-    INVALIDATED = "INVALIDATED"
-    WAIVED = "WAIVED"
-
-
-class ObligationTransition(StrictModel):
-    previous: ObligationStatus | None
-    status: ObligationStatus
-    reason_code: Ref
-    basis_ref: Ref | None = None
-    recorded_at: AwareDatetime
-
-
-class VerificationObligation(StrictModel):
-    """Host-owned responsibility with an audit projection; findings stay in their store."""
-
-    obligation_id: Ref
-    goal_id: Ref
-    assignment_ref: Ref
-    claim_id: Ref
-    role: ClaimRole
-    evaluation: EvaluationContext
-    requires_true: tuple[Ref, ...] = ()
-    status: ObligationStatus = ObligationStatus.OPEN
-    finding_ref: Ref | None = None
-    reason_code: Ref
-    transitions: tuple[ObligationTransition, ...]
 
 
 PremiseRole = Literal[
@@ -365,16 +299,6 @@ RivalRelation = Literal["DEFEATER", "ALTERNATIVE", "CO_CONTRIBUTOR"]
 RivalDisposition = Literal[
     "REFUTED", "WEAKENED", "UNRESOLVED", "UNOBSERVABLE", "MAY_COEXIST", "SCOPE_NARROWED",
 ]
-
-
-class ClaimProposal(StrictModel):
-    """Agent's assessment of a claim's relevance to its assigned goal."""
-
-    claim: AtomicClaim
-    role: ClaimRole
-    relevance: ProposalText
-    addresses_refs: tuple[ProposalText, ...] = ()
-    requires_true: tuple[ProposalText, ...] = ()
 
 
 class VerificationReferenceIssue(StrictModel):
@@ -405,19 +329,6 @@ class InspectEvidenceAction(StrictModel):
 class LoadSkillAction(StrictModel):
     kind: Literal["LOAD_SKILL"]
     request: SkillLoadProposal
-
-
-class EvaluateAction(StrictModel):
-    kind: Literal["EVALUATE"]
-    claims: list[ClaimProposal] = Field(min_length=1, max_length=16)
-class DiscoverBindingAction(StrictModel):
-    kind: Literal["DISCOVER_BINDING"]
-    token: ProposalText
-
-
-class RetryObligationAction(StrictModel):
-    kind: Literal["RETRY_OBLIGATION"]
-    obligation_refs: tuple[ProposalText, ...] = Field(min_length=1)
 
 
 VerificationStatement = Annotated[str, StringConstraints(min_length=1, max_length=1200, pattern=r"\S")]
@@ -453,17 +364,12 @@ class RequestDiscoveryAction(ScopingProposal):
 
 VerificationAction = Annotated[
     ReadNetworkAction | ReadCliAction | InspectEvidenceAction | LoadSkillAction
-    | EvaluateAction | DiscoverBindingAction | RetryObligationAction
     | RequestDiscoveryAction | ReportVerification
     | RequestVerificationRead | SubmitClaims,
     Field(discriminator="kind"),
 ]
 
 
-class VerificationTurnProposal(StrictModel):
-    """Scripted verification input for the deterministic plan entry point."""
-
-    action: VerificationAction
 class InvestigationFeedback(StrictModel):
     action: Ref
     reason: Ref
@@ -510,9 +416,7 @@ class VerificationReport(StrictModel):
     material: tuple[BoundRef, ...] = ()
     claims: tuple[BoundRef, ...] = ()
     reviewed_report_refs: tuple[Ref, ...] = ()
-    status: GoalResolutionStatus | None = None
     answer: str = Field(min_length=1)
-    finding_refs: tuple[Ref, ...] = ()
     evidence_refs: tuple[Ref, ...] = ()
     discovered_object_refs: tuple[Ref, ...] = ()
     reason_codes: tuple[Ref, ...] = ()
@@ -528,20 +432,9 @@ class VerificationReport(StrictModel):
     unresolved_conditions: tuple[Ref, ...] = ()
     limitations: tuple[Ref, ...] = ()
     evidence_reason_codes: tuple[Ref, ...] = ()
-    current_finding_refs: tuple[Ref, ...] = ()
-    obligations: tuple[VerificationObligation, ...] = ()
-    reused_goal_ref: Ref | None = None
-    contradiction_refs: tuple[Ref, ...] = ()
     observation_refs: tuple[Ref, ...] = ()
     span_refs: tuple[Ref, ...] = ()
     read_statuses: tuple[Ref, ...] = ()
     read_coverages: tuple[Coverage | None, ...] = ()
     reference_issues: tuple[VerificationReferenceIssue, ...] = ()
-    formal_stop_reason: Ref | None = None
     investigation: InvestigationProgress | None = None
-
-    @model_validator(mode="after")
-    def answered_must_be_grounded(self) -> Self:
-        if self.status is GoalResolutionStatus.ANSWERED and not (self.finding_refs or self.evidence_refs):
-            raise ValueError("ANSWERED requires finding or evidence references")
-        return self

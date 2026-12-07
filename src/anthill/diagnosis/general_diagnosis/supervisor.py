@@ -71,7 +71,6 @@ def _expose_native_actions(
     if terminal:
         delivery.allow_pool_batch = False
         current.pop("call_combinations", None)
-        current.pop("formal_verification_operations", None)
         decision = current["decision_input"]
         decision.pop("action_availability", None)
         decision.pop("stalled_investigations", None)
@@ -114,9 +113,9 @@ def _compact_verification_feedback(
     result = feedback.model_dump(mode="json", exclude_defaults=True, include={
         "goal_id", "assignment_ref", "goal_question", "status", "stop_reason",
         "closing_reason", "interaction_error",
-        "unresolved_conditions", "limitations", "current_finding_refs", "evidence_reason_codes",
+        "unresolved_conditions", "limitations",
         "decision_impact", "agent_reported",
-        "reused_goal_ref", "reason_codes",
+        "reason_codes",
     })
     result["execution_outcome"] = feedback.execution_outcome
     for issue in feedback.reference_issues:
@@ -133,8 +132,6 @@ def _compact_diagnosis_view(pack_view: dict, decision_view: object = None) -> di
             (row.get("fact") or {}).get("kind") not in ROUTE_PROJECTION_KINDS
         )]
     return _compact_config_evidence(pack_view)
-
-
 
 
 def _compact_config_evidence(pack_view: dict) -> dict:
@@ -259,13 +256,6 @@ class VerifyOpenAction(_VerificationRequest):
     object_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
 
-class VerifyFormalAction(_VerificationRequest):
-    """Delegate a premise or mechanism requiring an authorized deterministic operation."""
-
-    kind: Literal["VERIFY_FORMAL"] = "VERIFY_FORMAL"
-    requested_operation: ProposalText = Field(max_length=80)
-
-
 class ReviseScopeAction(StrictModel):
     kind: Literal["REVISE_SCOPE"] = "REVISE_SCOPE"
     proposed_targets: tuple[InvestigationTarget, ...] = ()
@@ -361,7 +351,6 @@ DiagnosisAction = Annotated[
     | DelegateScopingAction
     | ReviseScopeAction
     | VerifyOpenAction
-    | VerifyFormalAction
     | ConcludeAction
     | AbstainAction,
     Field(discriminator="kind"),
@@ -369,7 +358,6 @@ DiagnosisAction = Annotated[
 
 _NEXT_ACTION_BY_KIND = {
     "VERIFY_OPEN": NextAction.VERIFY,
-    "VERIFY_FORMAL": NextAction.VERIFY,
     "REVISE_SCOPE": NextAction.REVISE_SCOPE,
     "READ_NETWORK": NextAction.READ_NETWORK,
     "READ_CLI": NextAction.READ_CLI,
@@ -401,7 +389,6 @@ class _DiagnosisTurnBase(StrictModel):
         return self.action.reason if isinstance(self.action, AbstainAction) else None
 
 
-
 class DiagnosisTurn(_DiagnosisTurnBase):
     """Host-resolved diagnosis turn after binding hypothesis updates."""
 
@@ -413,8 +400,7 @@ class DiagnosisProposal(_DiagnosisTurnBase):
     """Structured proposals used by the Host and deterministic model fixtures."""
 
 
-
-VerifyHypothesis = Callable[[VerifyOpenAction | VerifyFormalAction], Awaitable[VerificationReport]]
+VerifyHypothesis = Callable[[VerifyOpenAction], Awaitable[VerificationReport]]
 ReviewScope = Callable[[ScopeExpansionRequest], Awaitable[str]]
 ReviewTurn = Callable[[DiagnosisAction | DiagnosisProposal, int, str | None], JsonValue | None]
 
@@ -426,12 +412,6 @@ class DiagnosisStop:
     decision: DiagnosisDecision = DiagnosisDecision.ABSTAIN
     failure_stage: str | None = None
     interaction_error: str | None = None
-
-
-
-
-
-
 
 
 MAX_CONSECUTIVE_REJECTIONS = 6
@@ -455,7 +435,6 @@ class GeneralDiagnosisAgent:
         *,
         context_pack: Callable[[], ContextPack],
         verify_hypothesis: Callable[[object], Awaitable[object]] | None = None,
-        verification_operations: frozenset[str] = frozenset(),
         revise_scope: ReviewScope,
         review_turn: ReviewTurn,
         required_stop: Callable[[], str | None],
@@ -665,7 +644,6 @@ class GeneralDiagnosisAgent:
                         "admission_correction": correction,
                         "admission_correction_history": list(correction_history),
                         "committed_hypothesis_refs": committed_hypothesis_refs(),
-                        "formal_verification_operations": sorted(verification_operations),
                     }
                 project = getattr(self._model, "project_payload", lambda value: value)
                 managed = getattr(self._model, "manages_model_delivery", False)
@@ -1036,7 +1014,7 @@ class GeneralDiagnosisAgent:
                     candidate_key = dumps(action.request.model_dump(
                         mode="json", include={"device", "operation", "scope", "args", "command"},
                     ), sort_keys=True)
-                if isinstance(action, (VerifyOpenAction, VerifyFormalAction, DelegateScopingAction)):
+                if isinstance(action, (VerifyOpenAction, DelegateScopingAction)):
                     candidate_key = dumps(action.model_dump(
                         mode="json", include={"hypothesis_refs", "targets"},
                     ), sort_keys=True)
@@ -1057,7 +1035,7 @@ class GeneralDiagnosisAgent:
                             for row in candidate.alternatives
                         ),
                         "contradictions": sorted(
-                            (row.disposition, sorted(row.finding_refs),
+                            (row.disposition,
                              sorted(row.evidence_refs))
                             for row in candidate.contradictions
                         ),
@@ -1080,7 +1058,7 @@ class GeneralDiagnosisAgent:
             if isinstance(action, ConcludeAction):
                 return DiagnosisStop("CONCLUDE", "Host accepted the diagnosis.",
                                      DiagnosisDecision.CONCLUDE)
-            if isinstance(action, (VerifyOpenAction, VerifyFormalAction)):
+            if isinstance(action, VerifyOpenAction):
                 if verify_hypothesis is None:
                     raise RuntimeError("Verification dispatcher is unavailable")
                 feedback = await verify_hypothesis(action)
@@ -1126,11 +1104,8 @@ class GeneralDiagnosisAgent:
                     **action_receipt(action),
                     **({
                         "goal_id": feedback.goal_id, "assignment_ref": feedback.assignment_ref,
-                        "status": (
-                            "REUSED" if feedback.reused_goal_ref else feedback.execution_outcome
-                        ),
-                        "executed": not feedback.reused_goal_ref
-                        and not feedback.assignment_ref.startswith("unissued:"),
+                        "status": feedback.execution_outcome,
+                        "executed": not feedback.assignment_ref.startswith("unissued:"),
                         "code": feedback.stop_reason,
                     } if isinstance(feedback, VerificationReport) else {}),
                 }).decode()

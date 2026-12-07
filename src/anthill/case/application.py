@@ -62,7 +62,6 @@ from anthill.case.diagnosis_trace import (
     recover_diagnosis_trace,
     runtime_source_identity,
 )
-from anthill.case.epistemic_history import EpistemicCommit
 from anthill.case.epistemic_recovery import recover_epistemic_projection
 from anthill.case.evidence_access import ACCESS_LIMITS
 from anthill.case.interpretation import (
@@ -73,12 +72,11 @@ from anthill.case.interpretation import (
     extract_seeds,
 )
 from anthill.case.inventory import attested_inventory
-from anthill.case.orchestration.diagnosis import VERIFICATION_OPERATIONS, run_diagnosis
+from anthill.case.orchestration.diagnosis import run_diagnosis
 from anthill.case.orchestration.dynamic_scoping import (
     DELEGATED_SCOPING_LIMITS, ScopingLimits,
 )
 from anthill.case.orchestration.verification_admission import (
-    _investigation_target,
     issue_verification_assignment,
 )
 from anthill.case.orchestration.verification_host import VerificationHost
@@ -89,27 +87,20 @@ from anthill.case.policies.resolution import (
     default_lab_host_policy,
     resolve_policy,
 )
-from anthill.case.presentation import render_task_initialization, render_verification_report
+from anthill.case.presentation import render_task_initialization
 from anthill.case.scoping import grant_exact_targets, initialize_scope
 from anthill.case.scoping_seed import operator_scope_prior
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, TaskContract
-from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
-from anthill.contracts.evidence import EvaluationContext
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     CliCaptureAccess,
-    EvaluateAction,
     VerificationGoal,
-    VerificationPurpose,
-    VerificationReport,
-    VerificationTurnProposal,
 )
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget, ScopePrior
@@ -120,13 +111,8 @@ from anthill.diagnosis.agents.structured import (
     MeteredStructuredModel,
     StructuredModel,
 )
-from anthill.diagnosis.hypothesis_verification import (
-    FakeVerificationPlanner,
-    HypothesisVerificationAgent,
-)
 from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.diagnosis.scoping.merge import merge_interpretation, propose_task_interpretation
-from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import (
@@ -147,49 +133,14 @@ from anthill.network.frr import (
     CONFIG_PARSER_VERSION,
     PARSER_VERSION,
     READ_DEVICE_CONFIG,
-    SEMANTIC_MODEL_VERSION,
     VRRP_PARSER_VERSION,
 )
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import RawOutputStore
-from anthill.verification.checkers.runtime import MemoryFindingStore, VerificationRuntime
-from anthill.verification.predicates import PredicateRegistry, build_first_registry
-from anthill.verification.requirements import EvidenceRequirementResolver
-from anthill.verification.semantics import SemanticsProfileRegistry
 
 DEFAULT_QUOTAS: Mapping[BudgetResource, int] = {
-    BudgetResource.VERIFY_STEP: 32,
     BudgetResource.NETWORK_READ: 24,
 }
-
-_TargetKey = InvestigationTarget
-"""计划内精确目标的去重键。
-
-用目标自身做键，而不是手写字段元组：目标一加维度（`interface` / `vrid` /
-`sequence` / `peer` …），手写元组就会把不同目标折叠成同一个键，
-后出现的目标被静默丢弃，最终表现为“计划只验证了其中一台/一个实例”。
-"""
-
-def _evaluation_for(
-    base: EvaluationContext, predicates: PredicateRegistry,
-) -> Callable[[AtomicClaim], EvaluationContext]:
-    """Select models by the registered predicate and object pair."""
-
-    def build(claim: AtomicClaim) -> EvaluationContext:
-        spec = predicates.require(claim.predicate, claim.subject.object_type)
-        evidence_model = spec.evidence_model_version
-        version = (
-            spec.semantic_model.model_version if spec.semantic_model is not None
-            else spec.checker_model_version or evidence_model
-        )
-        if version is None or evidence_model is None:
-            raise ContractViolation(f"No verification model registered for {spec.key}")
-        return base.model_copy(update={
-            "checker_model_version": version, "semantic_model_version": evidence_model,
-        })
-
-    return build
-
 
 class DiagnosisTopology(Protocol):
     @property
@@ -253,7 +204,6 @@ class VerificationCaseApplication:
         self,
         *,
         environment: DiagnosisEnvironment,
-        plans: Sequence[VerificationTurnProposal] = (),
         host_policy: HostPolicy | None = None,
         quotas: Mapping[BudgetResource, int] = DEFAULT_QUOTAS,
         wall_time_seconds: int = 600,
@@ -262,7 +212,6 @@ class VerificationCaseApplication:
         domain_store: SQLiteDomainStore | None = None,
         allow_model_raw_output: bool = False,
         model_factory: Callable[[DiagnosisTrace], StructuredModel] | None = None,
-        semantics_directory: Path | None = None,
         scoping_only: bool = False,
         scoping_limits: ScopingLimits = ScopingLimits(),
         delegated_scoping_limits: ScopingLimits = DELEGATED_SCOPING_LIMITS,
@@ -275,13 +224,10 @@ class VerificationCaseApplication:
             raise ContractViolation("wall_time_seconds must be positive")
         self._environment = environment
         self._capabilities = containerlab_capabilities() if capabilities is None else capabilities
-        self._plans = [plan.model_copy(deep=True) for plan in plans]
         self._host_policy = host_policy
         self._quotas = dict(quotas)
         self._wall_time_seconds = wall_time_seconds
         self._max_rounds = max_rounds
-        if model_factory is not None and plans:
-            raise ContractViolation("live diagnosis and explicit verification plans are exclusive")
         if scoping_only and (model_factory is None or domain_store is None):
             raise ContractViolation("Scoping-only requires a model and a SQLite store")
         self._domain_store = domain_store
@@ -294,14 +240,6 @@ class VerificationCaseApplication:
         self._trace_action_tags = trace_action_tags
         self._first_action_batch = first_action_batch
         self._validate_conclusion = validate_conclusion
-        directory = (
-            semantics_directory if semantics_directory is not None
-            else Path(__file__).resolve().parents[3] / "config/semantics"
-        )
-        try:
-            self._semantics_profiles = SemanticsProfileRegistry.load_directory(directory)
-        except (OSError, ValueError):
-            self._semantics_profiles = SemanticsProfileRegistry()
 
     async def start(self, command: StartDiagnosisCommand) -> CaseRunResult:
         if self._domain_store is not None:
@@ -362,10 +300,6 @@ class VerificationCaseApplication:
                 "runtime": runtime_source_identity(),
                 "llm_call_limit": case_budget.limits[BudgetResource.LLM_CALL],
                 "first_action_batch": self._first_action_batch,
-                "semantics_profiles": {
-                    profile.profile_id: profile.digest
-                    for profile in self._semantics_profiles.all_profiles()
-                },
             })
 
         # 4-5. 核定用户约束，只有解释缺口需要模型参与。
@@ -394,35 +328,7 @@ class VerificationCaseApplication:
         )
 
         # 8. 交付初始 Case，配置模型时启动诊断。
-        if not self._plans:
-            return await self._initial_result(
-                case=case,
-                scope=scope,
-                case_context=case_context,
-                network_context=network_context,
-                session=session,
-                capabilities=capabilities,
-                task=task,
-                notes=notes,
-                context=context,
-                epochs=epochs,
-                network_gaps=relation_derivation.gaps,
-                model=model,
-                trace=trace,
-                case_budget=case_budget,
-                deadline=deadline,
-            )
-
-        # 9. 非就绪范围（DISCOVERY_REQUIRED / BLOCKED）不得执行设备级验证：没有可定位
-        #    对象时，任何 Claim 都只能靠“反正都能读”去猜，而这正是退化路径要避免的事。
-        if not scope.ready:
-            raise ContractViolation(
-                f"SCOPE_NOT_READY: {scope.readiness.value}; device-level verification "
-                f"needs a resolved target ({scope.readiness_detail})"
-            )
-
-        # 10. 有开发用计划：Host 在活动范围内收窄出精确目标并签发委派。
-        return await self._verification_result(
+        return await self._initial_result(
             case=case,
             scope=scope,
             case_context=case_context,
@@ -430,8 +336,14 @@ class VerificationCaseApplication:
             session=session,
             capabilities=capabilities,
             task=task,
+            notes=notes,
             context=context,
             epochs=epochs,
+            network_gaps=relation_derivation.gaps,
+            model=model,
+            trace=trace,
+            case_budget=case_budget,
+            deadline=deadline,
         )
 
     async def recover_diagnosis(
@@ -442,41 +354,14 @@ class VerificationCaseApplication:
         if store is None:
             raise ContractViolation("diagnosis recovery requires a SQLite domain store")
 
-        def make_host(
-            tx: DomainTransaction, case: CaseRecord, ledger: InMemoryEvidenceLedger,
-        ) -> VerificationHost:
-            capabilities = self._capabilities
-            predicates = build_first_registry()
-            findings = MemoryFindingStore()
-            for finding in tx.findings(case_id):
-                findings.put_if_absent(finding)
-            runtime = VerificationRuntime(
-                resolver=EvidenceRequirementResolver(capabilities, predicates=predicates),
-                ledger=ledger, store=findings, profiles=self._semantics_profiles,
-                parser_versions=frozenset({
-                    PARSER_VERSION, CONFIG_PARSER_VERSION, VRRP_PARSER_VERSION,
-                }),
-            )
-            base = EvaluationContext(
-                **(current_epochs or ContextEpochs()).model_dump(),
-                checker_model_version=SEMANTIC_MODEL_VERSION,
-            )
-            return VerificationHost(
-                case=case, active_scope=tx.scope(case_id), diagnosis_revision=0,
-                assignments={}, budget=BudgetLedger({}),
-                permissions=ReadPermissionPolicy.for_task(
-                    case.task, operations=case.task.allowed_operations & (capabilities.operations | {READ_CLI}),
-                ),
-                runtime=runtime, evaluation_for=_evaluation_for(base, predicates),
-            )
-
         def project(
             tx: DomainTransaction, case: CaseRecord, events: tuple[dict[str, JsonValue], ...],
         ) -> dict[str, JsonValue]:
             return recover_epistemic_projection(
                 tx, store, case, events, epochs=current_epochs, host_policy=self._host_policy,
                 allow_raw=self._allow_model_raw_output, freshness_seconds=self._wall_time_seconds,
-                make_host=make_host,
+                capabilities=self._capabilities,
+                parser_versions=frozenset({PARSER_VERSION, CONFIG_PARSER_VERSION, VRRP_PARSER_VERSION}),
             )
 
         return await to_thread(recover_diagnosis_trace, store, case_id, project=project)
@@ -768,10 +653,10 @@ class VerificationCaseApplication:
                     permissions=ReadPermissionPolicy.for_task(active_case.task),
                     initiator=initiator,
                 ),
-                assemble=lambda active, goal, targets, budget, operation, cli: self._assemble(
+                assemble=lambda active, goal, targets, budget, cli: self._assemble(
                     case=case, scope=active, session=session, capabilities=capabilities,
-                    goal=goal, targets=targets, budget=budget, ledger=ledger,
-                    requested_operation=operation, cli_capture_commands=cli,
+                    goal=goal, targets=targets, budget=budget,
+                    cli_capture_commands=cli,
                 ),
                 persist_material=self._persist_material,
                 validate_conclusion=self._validate_conclusion,
@@ -803,104 +688,6 @@ class VerificationCaseApplication:
             ),
         )
 
-    async def _verification_result(
-        self,
-        *,
-        case: CaseRecord,
-        scope: InvestigationScope,
-        case_context: CaseContext,
-        network_context: TopologyPool,
-        session: DiagnosisSession,
-        capabilities: CapabilityRegistry,
-        task: TaskContract,
-        context: Mapping[str, str],
-        epochs: ContextEpochs,
-    ) -> CaseRunResult:
-        r"""有开发用 Claim Plan 时的结果：装配一次委派，跑 Agent，再提交材料。
-
-        持久化分两次：委派前写入初始领域状态与 `VERIFICATION` 预算，委派后写入
-        观测、证据、失效事件与 Finding。这样崩溃恢复能看到“已开始但未完成”的
-        真实状态，而不是要么什么都没有、要么全部齐全。
-
-        状态固定为 `ABSTAINED`：即使 Goal 已回答，也没有 L5 决策提案。
-        """
-        assembly = self._assemble(
-            case=case,
-            scope=scope,
-            session=session,
-            capabilities=capabilities,
-        )
-        if self._domain_store is not None:
-            await to_thread(
-                self._persist_initial,
-                self._domain_store,
-                case,
-                scope,
-                case_context,
-                network_context,
-                assembly.host.budget,
-                "VERIFICATION",
-            )
-            running = case.advance(CaseStatus.RUNNING)
-            with self._domain_store.transaction() as tx:
-                tx.replace(running, case.revision)
-            case = running
-        trace = DiagnosisTrace(case.case_id, self._domain_store)
-        trace.append("verification_assignment", assembly.assignment.model_dump(mode="json"))
-        agent = HypothesisVerificationAgent(
-            planner=FakeVerificationPlanner(self._plans),
-            host=assembly.host,
-            gateway=assembly.gateway,
-            interpreter=ObservationInterpreter(assembly.capabilities),
-            max_rounds=self._max_rounds,
-            started=lambda: trace.append("verification_started", {
-                "case_id": case.case_id, "goal_id": assembly.assignment.goal.goal_id,
-                "assignment_ref": assembly.assignment.assignment_ref,
-            }),
-        )
-
-        report = await assembly.host.delegate(assembly.assignment.assignment_ref, agent)
-        network_context = network_context.ingest(assembly.host.relations)
-        committed: dict[str, VerificationFinding] = {}
-        finding_claims: list[tuple[AtomicClaim, VerificationFinding]] = []
-        for ref in report.finding_refs:
-            finding = assembly.findings.get(ref)
-            if finding is not None:
-                committed[ref] = finding
-                claim = assembly.host.claim_for_finding(ref)
-                if claim is not None:
-                    finding_claims.append((claim, finding))
-
-        if self._domain_store is not None:
-            await to_thread(
-                self._persist_verification, self._domain_store, case, assembly, committed, report,
-                epochs, self._wall_time_seconds,
-            )
-
-        return CaseRunResult(
-            case_id=case.case_id,
-            status=CaseStatus.ABSTAINED,
-            diagnosis_ref=f"verification-report:{report.assignment_ref}",
-            rendered_answer=render_verification_report(
-                report,
-                findings=committed,
-                context=context,
-                output_spec=task.output_spec,
-            ),
-            context_pack=build_context_pack(
-                case=case,
-                scope=scope,
-                context=case_context,
-                network_view=network_context,
-                ledger=assembly.host.runtime.ledger,
-                capabilities=capabilities,
-                budget=assembly.host.budget,
-                budget_stage="VERIFICATION",
-                epochs=epochs,
-                observations=assembly.observations.all_for_case(case.case_id),
-                findings=finding_claims,
-            ),
-        )
 
     @staticmethod
     def _persist_initial(
@@ -919,52 +706,6 @@ class VerificationCaseApplication:
             tx.replace_topology(TopologyPool(case_id=case.case_id), view)
             tx.create_budget(case.case_id, stage, budget)
 
-    @staticmethod
-    def _persist_verification(
-        store: SQLiteDomainStore,
-        case: CaseRecord,
-        assembly: Assembly[VerificationHost],
-        findings: Mapping[str, VerificationFinding],
-        report: VerificationReport,
-        epochs: ContextEpochs,
-        freshness_seconds: int,
-    ) -> None:
-        with store.transaction() as tx:
-            VerificationCaseApplication._persist_material(
-                tx, case.case_id, assembly.observations, assembly.host.runtime.ledger
-            )
-            tx.replace_budget(
-                case.case_id, "VERIFICATION", assembly.host.budget, expected_revision=0
-            )
-            topology = tx.topology(case.case_id)
-            tx.replace_topology(topology, topology.ingest(assembly.host.relations))
-            for finding in findings.values():
-                tx.append_finding(case.case_id, finding)
-            now = datetime.now(UTC)
-            checkpoint = EpistemicCommit(
-                assignment=assembly.assignment, task=case.task,
-                epochs=epochs, freshness_seconds=freshness_seconds,
-                obligations=report.obligations, finding_claims={
-                    ref: claim for ref in findings
-                    if (claim := assembly.host.claim_for_finding(ref)) is not None
-                },
-                available_resources={
-                    key.value: assembly.host.budget.available(key)
-                    for key in assembly.host.budget.limits
-                },
-                committed_at=now, termination="REPORTED",
-            )
-            checkpoint.validate_commit(tx, report)
-            tx.append_diagnosis_event(case.case_id, len(tx.diagnosis_events(case.case_id)) + 1, {
-                "kind": "verification_report",
-                "recorded_at": now.isoformat(),
-                "payload": report.model_dump(mode="json"),
-                "epistemic_commit": checkpoint.model_dump(mode="json"),
-            })
-            tx.replace(
-                case.advance(CaseStatus.ABSTAINED),
-                expected_revision=case.revision,
-            )
 
     @staticmethod
     def _persist_material(
@@ -1008,34 +749,6 @@ class VerificationCaseApplication:
             registered_operations=capabilities.operations,
         )
 
-    def _exact_targets(
-        self, *, scope: InvestigationScope, task: TaskContract
-    ) -> tuple[InvestigationTarget, ...]:
-        r"""从开发用 Claim Plan 提取精确目标，并限制在已授权活动范围内。
-
-        这一步不是 Scoping：它只把“要看哪里”细化成“这一次查哪些精确目标”。
-        超出活动范围或不可读的候选会被丢弃；全部被丢弃则视为计划与范围不一致。
-
-        Raises:
-            ContractViolation: 计划中没有任何可映射且在范围内的目标。
-        """
-        targets: dict[_TargetKey, InvestigationTarget] = {}
-        for plan in self._plans:
-            if not isinstance(plan.action, EvaluateAction):
-                continue
-            for item in plan.action.claims:
-                target = _investigation_target(item.claim)
-                if target is None:
-                    continue
-                if not task.can_read(target.device) or not scope.admits(target):
-                    continue
-                targets[target] = target
-        if not targets:
-            raise ContractViolation(
-                "no verification target inside the authorized scope; "
-                "the development plan does not match the initialized scope"
-            )
-        return tuple(targets.values())
 
     def _assemble(
         self,
@@ -1044,89 +757,45 @@ class VerificationCaseApplication:
         scope: InvestigationScope,
         session: DiagnosisSession,
         capabilities: CapabilityRegistry,
-        goal: VerificationGoal | None = None,
-        targets: Sequence[InvestigationTarget] = (),
-        budget: BudgetLedger | None = None,
-        ledger: InMemoryEvidenceLedger | None = None,
-        requested_operation: str | None = None,
+        goal: VerificationGoal,
+        targets: Sequence[InvestigationTarget],
+        budget: BudgetLedger,
         cli_capture_commands: dict[str, dict[str, CliCaptureAccess]] | None = None,
     ) -> Assembly[VerificationHost]:
         r"""装配运行时、网关与 Host，并签发一次委派。"""
         now = datetime.now(UTC)
-        live = goal is not None
-        assignment_ref = f"assignment:{uuid4()}" if live else f"assignment:{case.case_id}"
+        assignment_ref = f"assignment:{uuid4()}"
         granted_scope = grant_exact_targets(
             scope,
-            targets if live else self._exact_targets(scope=scope, task=case.task),
+            targets,
             scope_id=f"{assignment_ref}:grant",
             rationale="exact verification selectors reviewed against the active scope",
         )
         permissions = ReadPermissionPolicy.for_task(case.task)
-        ledger = ledger if ledger is not None else InMemoryEvidenceLedger()
-        findings = MemoryFindingStore()
-        predicates = build_first_registry()
-        resolver = EvidenceRequirementResolver(capabilities, predicates=predicates)
-        parser_versions = frozenset({PARSER_VERSION, CONFIG_PARSER_VERSION, VRRP_PARSER_VERSION})
-        runtime = VerificationRuntime(
-            resolver=resolver,
-            ledger=ledger,
-            store=findings,
-            parser_versions=parser_versions,
-            profiles=self._semantics_profiles,
-        )
-        snapshot = session.snapshot
-        evaluation = EvaluationContext(
-            config_epoch=snapshot.config_epoch if snapshot is not None else None,
-            state_epoch=snapshot.state_epoch if snapshot is not None else None,
-            checker_model_version=SEMANTIC_MODEL_VERSION,
-        )
-        budget = budget if budget is not None else BudgetLedger(dict(self._quotas))
-        resources = set(self._quotas)
-        if live:
-            resources.update(ACCESS_LIMITS, (BudgetResource.LLM_CALL,))
+        resources = {*self._quotas, *ACCESS_LIMITS, BudgetResource.LLM_CALL}
         local_quotas = {
             resource: amount for resource in sorted(resources)
             if (amount := budget.available(resource)) > 0
         }
-        if live:
-            calls = local_quotas.get(BudgetResource.LLM_CALL, 0)
-            if calls < 2:
-                raise BudgetExceeded("VERIFICATION_REQUIRES_REPORT_AND_PARENT_FOLLOW_UP")
-            # Two calls can fund a report using existing material and a parent decision.
-            # A third call adds one investigation or independent evaluation opportunity.
-            parent_calls = 2 if calls >= 4 else 1
-            local_quotas[BudgetResource.LLM_CALL] = min(calls - parent_calls, 2 * calls // 3)
+        calls = local_quotas.get(BudgetResource.LLM_CALL, 0)
+        if calls < 2:
+            raise BudgetExceeded("VERIFICATION_REQUIRES_REPORT_AND_PARENT_FOLLOW_UP")
+        # Two calls can fund a report using existing material and a parent decision.
+        # A third call adds one investigation or independent evaluation opportunity.
+        parent_calls = 2 if calls >= 4 else 1
+        local_quotas[BudgetResource.LLM_CALL] = min(calls - parent_calls, 2 * calls // 3)
         if not local_quotas:
             raise BudgetExceeded("VERIFICATION_BUDGET_EXHAUSTED")
-        goal = goal if goal is not None else VerificationGoal(
-            goal_id=f"goal:{case.case_id}",
-            case_id=case.case_id,
-            diagnosis_revision=0,
-            question=case.task.question,
-            purpose=VerificationPurpose.RESOLVE_CAUSAL_LINK,
-            requested_scope_ref=scope.scope_id,
-            evaluation_context_ref=f"eval:{case.case_id}",
-            expected_decision_impact=(
-                "决定目标对象在观测范围内是否存在；不直接构成配置级根因结论。"
-            ),
-        )
-        formal_operations = (
-            (requested_operation,) if requested_operation is not None else
-            (VERIFICATION_OPERATIONS & capabilities.operations & case.task.allowed_operations)
-            - case.task.denied_operations if live else case.task.allowed_operations
-        )
         assignment = issue_verification_assignment(
             goal=goal,
             case=case,
             requested_scope=scope,
             active_scope=scope,
             granted_scope=granted_scope,
-            requested_operations=formal_operations,
             host_authorized_operations=case.task.allowed_operations,
             installed_operations=capabilities.operations | {READ_CLI},
-            observation_operations=capabilities.operations | {READ_CLI} if live else (),
-            allow_decisive_claims=not live or requested_operation is not None,
-            allow_normalized_config=live,
+            observation_operations=capabilities.operations | {READ_CLI},
+            allow_normalized_config=True,
             cli_capture_commands=cli_capture_commands,
             case_budget=budget,
             quotas=local_quotas,
@@ -1144,32 +813,10 @@ class VerificationCaseApplication:
             assignments={assignment.assignment_ref: assignment},
             budget=budget,
             permissions=permissions,
-            runtime=runtime,
-            evaluation_for=_evaluation_for(evaluation, predicates),
-            # Goal 完成判据由 Host 维护：所有被标为 DECISIVE 的 Claim 都有终局裁决
-            # 才算回答。这里不再注入 `lambda _goal, items: bool(items)` —— 它会让
-            # 多 Claim Goal 在第一条命题出结果时就结束。见 T04。
-            # parser_version 保持 None：策略闭包由配置解析器（CONFIG_PARSER_VERSION）
-            # 供给侧证据驱动，若收窄到 {PARSER_VERSION} 会把配置片段全部滤掉。
-            parser_version=None,
+            capabilities=capabilities,
             now=lambda: datetime.now(UTC),
         )
-        observations = InMemoryObservationStore()
-        gateway = session.gateway(
-            case=case,
-            capabilities=capabilities,
-            observations=observations,
-            permissions=permissions,
-        )
-        return Assembly(
-            goal=goal,
-            assignment=assignment,
-            host=host,
-            gateway=gateway,
-            capabilities=capabilities,
-            findings=findings,
-            observations=observations,
-        )
+        return Assembly(assignment=assignment, host=host)
 
     @staticmethod
     def _context(session: DiagnosisSession, devices: list[str]) -> dict[str, str]:

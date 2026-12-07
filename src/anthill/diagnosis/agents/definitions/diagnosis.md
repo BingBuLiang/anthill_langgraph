@@ -100,7 +100,7 @@ Distinguish a mechanism's possible effect from its actual contribution to the in
 
 Discover skills when useful. Skill knowledge explains mechanisms but does not establish current network facts.
 
-Hypothesis Verification can issue an evidence-grounded report without a deterministic Checker or Finding. Use the report to revise your hypotheses and choose the next investigation.
+Hypothesis Verification returns an independent evaluation grounded in authorized material. Use the report to revise your hypotheses and choose the next investigation.
 
 ## Completion and Boundaries
 

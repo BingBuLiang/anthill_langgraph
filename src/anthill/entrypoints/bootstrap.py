@@ -1,6 +1,5 @@
 """Composition root for initialization, scripted verification and live diagnosis."""
 
-from collections.abc import Sequence
 from os import environ
 from pathlib import Path
 
@@ -11,7 +10,6 @@ from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.orchestration.dynamic_scoping import DELEGATED_SCOPING_LIMITS, ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
-from anthill.contracts.goals import VerificationTurnProposal
 from anthill.entrypoints.pipeline import deepseek_thinking_enabled, trace_action_tags_enabled
 from anthill.infrastructure.agent_backends.structured_openai import (
     OpenAIStructuredModel,
@@ -21,7 +19,6 @@ from anthill.network.environment import DEFAULT_DOTENV_PATH, LabEnvironment
 
 def build_application(
     *,
-    plans: Sequence[VerificationTurnProposal] = (),
     dotenv_path: str | Path = DEFAULT_DOTENV_PATH,
     state_db: str | Path | None = None,
     live_agents: bool = False,
@@ -37,7 +34,6 @@ def build_application(
     r"""装配可运行的 Case Application。
 
     Args:
-        plans: 可选的开发用验证提案序列（来自 ``--plan`` 文件）；为空时只做 L1 初始化。
         dotenv_path: ``.env`` 路径；进程环境变量始终优先于文件值。
         state_db: 可选的 SQLite 文件路径，用于保存 Case 的领域状态。
 
@@ -73,7 +69,6 @@ def build_application(
 
     return VerificationCaseApplication(
         environment=environment,
-        plans=plans,
         quotas=DEFAULT_QUOTAS if llm_call_limit is None else {
             **DEFAULT_QUOTAS, BudgetResource.LLM_CALL: llm_call_limit,
         },

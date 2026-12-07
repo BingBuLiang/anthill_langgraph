@@ -44,7 +44,7 @@ from anthill.diagnosis.agents.native_tools import (
     tool_failure,
     referenced_definitions,
 )
-from anthill.verification.objects import ObjectSchemaRegistry
+from anthill.network.objects import ObjectSchemaRegistry
 
 
 @dataclass(frozen=True)

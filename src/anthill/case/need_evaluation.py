@@ -140,7 +140,7 @@ from anthill.contracts.scopes import NeedAnswerTarget
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.context import TopologyPool
 from anthill.network.frr import READ_LLDP_NEIGHBORS
-from anthill.verification.objects import validate_object
+from anthill.network.objects import validate_object
 
 
 class NeedCoverage(StrEnum):
@@ -192,7 +192,7 @@ class AssessmentReason(StrEnum):
 class NeedEvaluationContext:
     r"""评估时固定的目标版本。
 
-    只保留版本维度：时间窗口与 Checker 版本属于 Claim 验证，不参与“上下文够不够”
+    此处只检查所需上下文材料的版本条件
     的判断。两个 Epoch 为 `None` 表示**未指定版本约束**，此时本模块只从单条关系
     取证，不组合跨关系结论；它不是“与所有版本兼容”。
 
@@ -268,7 +268,7 @@ _TYPE_RELEVANCE: dict[ContextNeedKind, frozenset[NetworkRelationType]] = {
 r"""每类需求可以看哪些关系类型；空集合表示关系视图无法提供相关材料。"""
 
 _STATE_BEARING = frozenset(
-    {RelationOrigin.OBSERVATION_DERIVED, RelationOrigin.CHECKER_DERIVED}
+    {RelationOrigin.OBSERVATION_DERIVED}
 )
 r"""可以支撑“网络现在是什么状态”的来源。
 

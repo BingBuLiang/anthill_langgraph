@@ -396,7 +396,6 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         assert not withdrawn["applicable"] and not withdrawn["eligible_for_rca"]
 
 
-
 async def test_distinct_hva_material_changes_decision_after_same_prefeedback_state(tmp_path, monkeypatch):
     read_config = {
         "device": "CE", "operation": "READ_DEVICE_CONFIG",
@@ -534,86 +533,45 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
     assert support[3]["status"] != refute[3]["status"] and support[3]["rationale"] != refute[3]["rationale"]
 
 
-async def test_accepted_formal_goal_with_no_budget_is_blocked_without_handoff(tmp_path, monkeypatch):
-    general = []
-    errors = []
-    refs = {}
-    quote = "route-map FROM-ISP deny 5"
+async def test_accepted_open_goal_with_no_read_budget_is_blocked_without_handoff(tmp_path, monkeypatch):
+    general = 0
 
-    def handle(request):
+    def provider(request):
+        nonlocal general
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
         messages = wire["messages"]
         assert not messages[0]["content"].startswith("# Hypothesis Verification Agent")
         payload = json.loads(messages[-1]["content"])
-        general.append(payload)
-        tools = {row["function"]["name"] for row in wire["tools"]}
-        if len(general) == 1:
-            return tools_reply("read_network", {
-                "device": "CE", "operation": "READ_DEVICE_CONFIG",
-                "args": {"section": "bgp"}, "purpose": "Read the local policy configuration.",
-            })
-        if len(general) == 2:
-            [source] = payload["context_pack"]["evidence_summary"]
-            refs.update(evidence=source["evidence_id"], observation=source["observation_id"])
-            return tools_reply("inspect_evidence", {
-                "request": inspect_stdout(refs["observation"], quote)["request"],
-            })
-        if len(general) == 3:
-            assert any(quote in row["text"] for row in payload["evidence_working_set"])
+        general += 1
+        if general == 1:
             return tools_reply("propose_hypotheses", {"hypotheses": [{
-                "mechanism": "The selected route is absent.", "rationale": "Check the local routing state.",
-                "fault_targets": ["CE"],
+                "mechanism": "The selected route is absent.",
+                "rationale": "Check the local routing state.", "fault_targets": ["CE"],
             }]})
-        if len(general) == 4:
-            assert "verify_formal" in tools
+        if general == 2:
             [hypothesis] = payload["context_pack"]["epistemic_state"]["hypotheses"]
-            refs["hypothesis"] = hypothesis["ref"]
-            return tools_reply("verify_formal", {
+            return tools_reply("verify_open", {
                 "goal": {"mode": "premise", "question": "Check the selected route.",
                          "related_hypotheses": [hypothesis["ref"]]},
                 "targets": [{"device": "CE", "prefix": "10.10.10.0/24",
                              "vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"}],
-                "requested_operation": "READ_BGP_ROUTE",
             })
-        if len(general) == 5:
-            assert payload["feedback"]["execution_outcome"] == "BLOCKED"
-            assert "read_network" not in tools
-            return tools_reply("conclude", {
-                "selected_hypotheses": [refs["hypothesis"]],
-                "anchors": [{
-                    "hypothesis_ref": refs["hypothesis"], "kind": "CONFIGURATION", "device": "CE",
-                    "localization": LOCALIZATION, "evidence_ref": refs["evidence"],
-                    "span_ref": {"source": refs["observation"], "quote": quote},
-                    "contribution": "The policy filters the selected prefix.",
-                }],
-                "causal_adequacy": {"rationale": "The current CE configuration contains the policy.",
-                                    "evidence_refs": [refs["evidence"]]},
-                "explained_symptoms": ["symptom-1"],
-            })
-        assert len(general) == 6
-        assert payload["admission_feedback"]["code"] == "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"
-        return tools_reply("abstain", {"reason": "No formal verification budget remains."})
-
-    def provider(request):
-        try:
-            return handle(request)
-        except Exception as exc:
-            errors.append(exc)
-            raise
+        assert general == 3
+        assert payload["feedback"]["execution_outcome"] == "BLOCKED"
+        return tools_reply("abstain", {"reason": "No authorized investigation path remains."})
 
     result, store = await run_case(
-        tmp_path, monkeypatch, provider, quotas={BudgetResource.VERIFY_STEP: 0},
+        tmp_path, monkeypatch, provider, quotas={BudgetResource.NETWORK_READ: 0},
     )
-    if errors:
-        raise errors[0]
     assert result.status == CaseStatus.ABSTAINED and result.diagnosis_result is None
     [requested] = events(result, "verification_requested")
     assert not events(result, "verification_started")
     [report] = events(result, "verification_report")
     assert report["goal_id"] == requested["goal_id"]
     assert report["execution_outcome"] == "BLOCKED" and report["report_ref"] is None
+    assert report["stop_reason"] == "NO_AUTHORIZED_VERIFICATION_PATH"
     assert not any(row.get("report_ref") for row in events(result, "verification_report_delivered"))
     with store.transaction(write=False) as tx:
         assert any(event["kind"] == "verification_report"
@@ -886,7 +844,14 @@ async def test_only_full_refutation_requires_an_independent_review(tmp_path, mon
         assert result.diagnosis_result.proposal.report_refs == (reports[-1]["report_ref"],)
 
 
-async def test_retired_tools_are_unavailable_even_when_named_in_a_native_reply(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("retired_gda", "retired_hva"), [
+    ("submit_reasoning_update", "submit_verification_update"),
+    ("verify_formal", "check_claims"),
+    ("external_analysis", "batfish_analysis"),
+])
+async def test_retired_tools_are_unavailable_even_when_named_in_a_native_reply(
+    tmp_path, monkeypatch, retired_gda, retired_hva,
+):
     menus = {}
     general = 0
     verifier = 0
@@ -900,21 +865,22 @@ async def test_retired_tools_are_unavailable_even_when_named_in_a_native_reply(t
         payload = json.loads(messages[-1]["content"])
         menu = {item["function"]["name"] for item in wire["tools"]}
         retired = {"submit_reasoning_update", "submit_verification_update", "resolve_unknown",
-                   "record_assessment", "apply_config"}
+                   "record_assessment", "apply_config", "verify_formal", "check_claims", "retry_obligation"}
         assert not retired & menu
+        assert not {name for name in menu if "batfish" in name or "external_analysis" in name}
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
             menus["hva"] = menu
             assert "submit_claims" in menu and "report" in menu
             if verifier == 1:
-                return tools_reply("submit_verification_update", {})
+                return tools_reply(retired_hva, {})
             assert "TOOL_NOT_EXPOSED" in json.dumps(wire)
             return tools_reply("report", {"status": None, "rationale": "No evidence was gathered."})
         general += 1
         menus["gda"] = menu
         if general == 1:
             assert {"propose_hypotheses", "submit_claims"} <= menu
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
+            return tools_reply(retired_gda, {"hypotheses": [{
                 "mechanism": "Retired tool must not write this candidate.",
                 "rationale": "This argument belongs to an exited interface.",
                 "fault_targets": ["CE"],

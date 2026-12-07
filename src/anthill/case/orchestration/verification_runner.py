@@ -2,17 +2,15 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
 from functools import partial
 from ipaddress import ip_address
-from json import dumps, loads
+from json import dumps
 from sqlite3 import Error as SQLiteError
 from time import monotonic
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import TypeAdapter, ValidationError
 
 from anthill.case.assembly import AssembleDelegation, Assembly
 from anthill.case.context_pack import build_context_pack
@@ -32,7 +30,6 @@ from anthill.case.orchestration.read_coordinator import (
 from anthill.case.orchestration.scoping_runner import ScopingRunner
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.verification_host import (
-    CAPABILITY_GAP_CODES,
     VerificationHost,
 )
 from anthill.case.orchestration.verification_material import capture_is_exact
@@ -47,9 +44,6 @@ from anthill.case.orchestration.report_admission import (
 from anthill.contracts.cognition import BoundRef, ClaimEvaluation, Producer, Relation, SubmitClaims
 from anthill.case.references import ReferenceIssue, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction
-from anthill.contracts.addressing import RoutePrefix
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
@@ -60,8 +54,6 @@ from anthill.contracts.context_pack import (
 from anthill.contracts.enums import (
     BudgetResource,
     CaseStatus,
-    CoverageCompleteness,
-    EvidenceOrigin,
     ObservationStatus,
 )
 from anthill.contracts.errors import (
@@ -78,10 +70,8 @@ from anthill.contracts.evidence_access import (
     SearchEvidenceAction,
     SelectStructureAction,
 )
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     CliCaptureAccess,
-    GoalResolutionStatus,
     ReportVerification,
     InspectEvidenceAction,
     LoadSkillAction,
@@ -96,7 +86,7 @@ from anthill.contracts.goals import (
 from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.contracts.paths import PathGoal, PathResult
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.contracts.scopes import InvestigationTarget
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
     DiagnosisTurn,
@@ -110,30 +100,13 @@ from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.capabilities import (
-    READ_BGP_PEER,
     READ_BGP_ROUTE,
-    READ_DEVICE_CONFIG,
-    READ_IP_ROUTE,
 )
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 from anthill.network.topology_query import TopologySelection
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
-from anthill.verification.predicates import build_first_registry
-
-_ROUTE_PREFIX = TypeAdapter(RoutePrefix)
-_BGP_VERIFICATION_SELECTORS = {
-    READ_BGP_ROUTE: ("vrf", "afi_safi", "table", "prefix"),
-    READ_IP_ROUTE: ("vrf", "afi_safi", "table", "prefix"),
-    READ_BGP_PEER: ("vrf", "afi_safi", "peer"),
-}
-VERIFICATION_OPERATIONS = frozenset(
-    operation
-    for spec in build_first_registry().specifications
-    for operation in spec.acquisition_operations
-)
-
 
 def _goal_reference_issue(
     goal: VerificationGoal,
@@ -156,22 +129,10 @@ def _goal_reference_issue(
             "context_pack.investigation_scope.scope_id",
         ),
         (
-            "evaluation_context_ref",
-            (goal.evaluation_context_ref,),
-            {f"eval:{context.case_id}"},
-            "evaluation_context_ref in the runtime input",
-        ),
-        (
             "hypothesis_refs",
             goal.hypothesis_refs,
             {item.ref for item in context.epistemic_state.hypotheses},
             "new or committed hypotheses",
-        ),
-        (
-            "finding_refs",
-            goal.finding_refs,
-            {item.finding.finding_id for item in context.finding_summary},
-            "current context_pack.finding_summary",
         ),
         (
             "evidence_refs",
@@ -202,193 +163,6 @@ def _goal_reference_issue(
     return None
 
 
-def _route_input_issue(
-    call: VerificationGoalProposal,
-    case: CaseRecord,
-    scope: InvestigationScope,
-    ledger: InMemoryEvidenceLedger,
-    epochs: ContextEpochs,
-) -> VerificationReferenceIssue | None:
-    ref = call.route_input_evidence_ref
-    if ref is None:
-        return None
-
-    def rejected(code: str, source: str) -> VerificationReferenceIssue:
-        return VerificationReferenceIssue(
-            field="goal.route_input_evidence_ref",
-            code=code,
-            invalid_refs=(ref,),
-            reference_source=source,
-        )
-
-    record = next(
-        (item for item in ledger.active_for_case(case.case_id) if item.evidence_id == ref), None
-    )
-
-    # 输入证据的“读哪个视图”由策略阶段决定（Pilot-B 起逐 Peer 视图可验证）：
-    # - `bgp_import` 的输入是“从某个 Peer 收到、还没过入向策略”的实际 NLRI，
-    #   必须来自 `adj_rib_in_pre_policy`（8 段域，Peer 在 index 5）；
-    # - `bgp_export` 的输入是“本机已选定的在 Loc-RIB 里的路由”（7 段域）。
-    # 一个验证调用里所有策略目标阶段必须一致，混合方向的目标拒绝。
-    targets = tuple(target for target in call.targets if target.prefix is not None)
-    if not targets:
-        return rejected(
-            "ROUTE_INPUT_TARGET_MISMATCH",
-            "Provide a policy target with a concrete NLRI prefix for the observed route.",
-        )
-    stages = {target.stage for target in targets}
-    if stages - {"bgp_import", "bgp_export"}:
-        return rejected(
-            "ROUTE_INPUT_TARGET_MISMATCH",
-            "Policy route input is only defined for bgp_import / bgp_export targets.",
-        )
-    if len(stages) != 1:
-        return rejected(
-            "ROUTE_INPUT_TARGET_MISMATCH",
-            "Route input evidence cannot bind both an import and an export policy stage.",
-        )
-    stage = next(iter(stages))
-    if stage == "bgp_import":
-        expected_table = "adj_rib_in_pre_policy"
-        expected_len = 8
-        semantics_index = 7
-    else:
-        expected_table = "loc_rib"
-        expected_len = 7
-        semantics_index = 6
-
-    if (
-        call.requested_operation != READ_DEVICE_CONFIG
-        or record is None
-        or record.capability != READ_BGP_ROUTE
-        or record.origin is not EvidenceOrigin.OBSERVED_STATE
-        or record.coverage.completeness is not CoverageCompleteness.COMPLETE
-        or record.fact.get("present") is not True
-        or epochs.config_epoch is None
-        or epochs.config_epoch != record.version.config_epoch
-        or epochs.state_epoch is None
-        or epochs.state_epoch != record.version.state_epoch
-    ):
-        return rejected(
-            "ROUTE_INPUT_EVIDENCE_UNAVAILABLE",
-            "Use active same-epoch selected-route evidence with a complete observation.",
-        )
-
-    try:
-        domain = loads(record.coverage.domain)
-    except ValueError:
-        domain = None
-    if not (
-        isinstance(domain, list)
-        and len(domain) == expected_len
-        and domain[0] == "BGP_ROUTE"
-        and all(isinstance(value, str) for value in domain)
-        and domain[4] == expected_table
-        and domain[semantics_index] in {"exact_prefix", "covering_prefixes", "longest_prefix_match"}
-        and record.subject_key == record.coverage.domain
-        and case.task.can_read(domain[1])
-        and scope.observes(domain[1])
-    ):
-        return rejected(
-            "ROUTE_INPUT_SCOPE_MISMATCH",
-            f"Use an authorized {expected_table} evidence scope for the {stage} policy stage.",
-        )
-    prefixes = record.fact.get("observed_prefixes")
-    if not isinstance(prefixes, list) or len(prefixes) != 1 or not isinstance(prefixes[0], str):
-        return rejected(
-            "ROUTE_INPUT_UNRESOLVED",
-            "Select evidence for one actual NLRI. If multiple routes cover the address, "
-            "observe the relevant route separately before evaluating its policy.",
-        )
-    if any(
-        (target.device, target.vrf, target.afi_safi, target.prefix)
-        != (domain[1], domain[2], domain[3], prefixes[0])
-        or target.stage != stage
-        for target in targets
-    ):
-        return rejected(
-            "ROUTE_INPUT_TARGET_MISMATCH",
-            "Use the observed NLRI verbatim as the policy target prefix, in the same VRF and AFI.",
-        )
-    if stage == "bgp_import":
-        # 8 段域里 Peer 在 index 5：被评估的入向策略必须绑定到“观察到收到的那个 Peer”，
-        # 不能把 A 收到的路由硬套在 B 的入向策略上。
-        peer = domain[5]
-        if any(target.peer is None or target.peer != peer for target in targets):
-            return rejected(
-                "ROUTE_INPUT_TARGET_MISMATCH",
-                "Use the observed peer verbatim as the policy input peer for the import stage.",
-            )
-    return None
-
-
-def _bind_delivered_route_input(
-    call: VerificationGoalProposal,
-    candidate_refs: tuple[str, ...],
-    delivered_refs: set[str],
-    case: CaseRecord,
-    scope: InvestigationScope,
-    ledger: InMemoryEvidenceLedger,
-    epochs: ContextEpochs,
-) -> VerificationGoalProposal:
-    """Bind only a uniquely applicable route already delivered to the proposer."""
-    if (
-        call.requested_operation != READ_DEVICE_CONFIG
-        or not call.targets
-        or any(
-            target.prefix is None or target.stage not in {"bgp_import", "bgp_export"}
-            for target in call.targets
-        )
-        or call.route_input_evidence_ref is not None
-    ):
-        return call
-    matches = []
-    for ref in dict.fromkeys(candidate_refs):
-        if ref not in delivered_refs:
-            continue
-        candidate = call.model_copy(update={"route_input_evidence_ref": ref})
-        if _route_input_issue(candidate, case, scope, ledger, epochs) is None:
-            matches.append(ref)
-    if len(matches) != 1:
-        return call
-    return call.model_copy(update={"route_input_evidence_ref": matches[0]})
-
-
-def _goal_key(
-    call: VerificationGoalProposal, context: ContextPack, goal: VerificationGoal,
-    cli_capture_commands: Mapping[str, Mapping[str, CliCaptureAccess]],
-) -> tuple[object, ...]:
-    return (
-        context.investigation_scope.revision,
-        context.task_constraints.revision,
-        context.target_epochs.config_epoch,
-        context.target_epochs.state_epoch,
-        call.requested_operation,
-        goal.route_input_evidence_ref,
-        tuple(
-            sorted(dumps(target.model_dump(mode="json"), sort_keys=True) for target in call.targets)
-        ),
-        goal.purpose,
-        tuple(sorted(goal.hypothesis_refs)),
-        tuple(sorted(goal.object_refs)),
-        tuple(sorted(goal.finding_refs)),
-        tuple(sorted(call.evidence_refs)),
-        call.evidence_handoff_requested,
-        tuple(sorted((read.device, read.command) for read in call.cli_reads)),
-        tuple(sorted(goal.span_refs)),
-        goal.parent_goal_ref,
-        goal.conclusion_scope,
-        goal.causal_scope,
-        goal.verification_scope,
-        goal.mechanism_subject,
-        goal.mechanism_statement,
-        # A peer selector alone does not express which property the verifier should check.
-        goal.question,
-        tuple((device, tuple(sorted(commands.items())))
-              for device, commands in sorted(cli_capture_commands.items())),
-    )
-
-
 @dataclass
 class VerificationRunner:
     session: DiagnosisSession
@@ -398,16 +172,8 @@ class VerificationRunner:
     assemble: AssembleDelegation[VerificationHost]
     probe_gw: GatekeepingReadGateway
     max_rounds: int
-    installed_operations: frozenset[str]
-    operations: frozenset[str]
     projector: DiagnosisContextProjector
     scoping_runner: ScopingRunner | None = None
-    answered_goals: dict[tuple[object, ...], tuple[VerificationReport, frozenset[str]]] = (
-        dataclass_field(
-            default_factory=dict,
-            init=False,
-        )
-    )
     def cli_capture_grants(
         self, call: VerificationGoalProposal,
     ) -> dict[str, dict[str, CliCaptureAccess]]:
@@ -468,7 +234,6 @@ class VerificationRunner:
                 case_id=session.case.case_id,
                 goal_id=goal.goal_id,
                 assignment_ref=f"unissued:{goal.goal_id}",
-                status=GoalResolutionStatus.BLOCKED,
                 execution_outcome="BLOCKED",
                 answer=stop,
                 goal_question=goal.question,
@@ -480,14 +245,7 @@ class VerificationRunner:
                 reference_issues=(issue,) if issue else (),
             )
             session.trace.record("verification_report", report)
-            self.progress.record_progress(
-                capability_gaps=(
-                    (call.requested_operation,)
-                    if stop == "UNSUPPORTED" and call.requested_operation is not None
-                    else ()
-                ),
-                outcome=stop,
-            )
+            self.progress.record_progress(outcome=stop)
             return report
 
         if goal.verification_scope == "FULL_MECHANISM":
@@ -544,32 +302,6 @@ class VerificationRunner:
                 ),
             )
         try:
-            if (
-                goal.route_input_evidence_ref is not None
-                and goal.route_input_evidence_ref not in session.delivered_material_refs
-            ):
-                return blocked(
-                    "INVALID_REFERENCE",
-                    "Use an actually delivered route input.",
-                    VerificationReferenceIssue(
-                        field="goal.route_input_evidence_ref",
-                        code="ROUTE_INPUT_EVIDENCE_NOT_DELIVERED",
-                        invalid_refs=(goal.route_input_evidence_ref,),
-                        reference_source="delivered route evidence or a current route Finding",
-                    ),
-                )
-            route_issue = _route_input_issue(
-                call, session.case, session.scope, session.ledger, session.epochs
-            )
-            if route_issue is not None:
-                return blocked("INVALID_REFERENCE", route_issue.reference_source, route_issue)
-            if call.requested_operation is not None:
-                if call.requested_operation not in self.installed_operations:
-                    raise UnsupportedCapability(
-                        f"No end-to-end checker and read path for {call.requested_operation}"
-                    )
-                if call.requested_operation not in self.operations:
-                    raise PermissionDenied(f"READ_NOT_AUTHORIZED: {call.requested_operation}")
             for target in call.targets:
                 if not session.case.task.can_read(target.device):
                     raise PermissionDenied(f"READ_NOT_AUTHORIZED: {target.device}")
@@ -578,23 +310,6 @@ class VerificationRunner:
                         f"OUTSIDE_INVESTIGATION_SCOPE: {target.device}; use revise_scope "
                         "with a task-related rationale and the current scope revision"
                     )
-                if call.requested_operation is not None:
-                    required = _BGP_VERIFICATION_SELECTORS.get(call.requested_operation, ())
-                    if missing := [field for field in required if not getattr(target, field)]:
-                        raise ContractViolation(
-                            f"INCOMPLETE_VERIFICATION_TARGET: {target.device} needs "
-                            f"{', '.join(missing)} for {call.requested_operation}"
-                        )
-                    if call.requested_operation in (READ_BGP_ROUTE, READ_IP_ROUTE):
-                        try:
-                            _ROUTE_PREFIX.validate_python(target.prefix)
-                        except ValidationError as exc:
-                            raise ContractViolation(
-                                f"INVALID_VERIFICATION_TARGET: {target.device} prefix "
-                                f"{target.prefix!r} must be a CIDR with zero host bits. "
-                                "For a destination address use /32 (IPv4) or /128 (IPv6); "
-                                "for an exact route use the canonical network prefix."
-                            ) from exc
                 if target.peer is not None:
                     try:
                         ip_address(target.peer)
@@ -603,41 +318,8 @@ class VerificationRunner:
                             "UNKNOWN_PEER_IP: use a concrete peer IP from approved context"
                         ) from exc
             cli_capture_commands = self.cli_capture_grants(call)
-            key = _goal_key(call, context, goal, cli_capture_commands)
-            if previous := self.answered_goals.get(key):
-                report, evidence_ids = previous
-                visible = {item.finding.finding_id for item in context.finding_summary}
-                if evidence_ids == session.active_evidence_ids() and visible.issuperset(
-                    report.finding_refs
-                ):
-                    reused = report.model_copy(
-                        update={
-                            "goal_id": goal.goal_id,
-                            "obligations": (),
-                            "reused_goal_ref": report.goal_id,
-                            "stop_reason": "REUSED_RESULT",
-                            "reason_codes": ("REUSED_RESULT",),
-                            "rounds": 0,
-                            "observation_refs": (),
-                            "span_refs": (),
-                            "investigation": None,
-                            "read_statuses": (),
-                            "read_coverages": (),
-                            "reference_issues": (),
-                            "decision_impact": goal.expected_decision_impact,
-                        }
-                    )
-                    session.goal_ids.add(goal.goal_id)
-                    session.trace.record("verification_report", reused)
-                    self.progress.record_progress(outcome="REUSED_RESULT")
-                    return reused
-            if (
-                call.requested_operation is not None
-                and session.budget.available(BudgetResource.VERIFY_STEP) == 0
-            ):
-                return blocked("VERIFICATION_BUDGET_EXHAUSTED", "No verification steps remain")
             assembly = self.assemble(
-                session.scope, goal, call.targets, session.budget, call.requested_operation,
+                session.scope, goal, call.targets, session.budget,
                 cli_capture_commands,
             )
         except UnsupportedCapability as exc:
@@ -647,7 +329,7 @@ class VerificationRunner:
         except (ContractViolation, PermissionDenied) as exc:
             return blocked("ASSIGNMENT_REJECTED", str(exc))
         assignment_session = _VerificationAssignmentSession(
-            self, assembly, call, goal, context, key,
+            self, assembly, call, goal, context,
         )
         try:
             work = assignment_session.create_work()
@@ -709,18 +391,11 @@ class VerificationRunner:
             event["payload"]["goal_id"]: event["payload"]
             for event in events if event["kind"] == "verification_report"
         }
-        result_ref = next((
-            event["payload"]["goal_id"] for event in reversed(events)
-            if event["kind"] == "verification_report_available"
-            and event["payload"].get("requested_goal_id") == goal_id
-        ), goal_id)
-        if result_ref in related_reports:
-            report = VerificationReport.model_validate(related_reports[result_ref])
+        if goal_id in related_reports:
+            report = VerificationReport.model_validate(related_reports[goal_id])
             if not set(report.evidence_refs) <= session.active_evidence_ids():
                 raise ContractViolation("VERIFICATION_REPORT_STALE")
-            return report if result_ref == goal_id else report.model_copy(
-                update={"reused_goal_ref": result_ref},
-            )
+            return report
         if any(
             event["kind"] == "verification_requested" and event["payload"].get("goal_id") == goal_id
             for event in events
@@ -733,7 +408,6 @@ class VerificationRunner:
             case_id=session.case.case_id,
             diagnosis_revision=revision,
             requested_scope_ref=session.scope.scope_id,
-            evaluation_context_ref=f"eval:{session.case.case_id}",
         )
         session.trace.append("verification_requested", {
             "primitive": "REQUEST", "task_type": "VERIFY", "diagnosis_revision": revision,
@@ -743,13 +417,12 @@ class VerificationRunner:
         work = self.authorize(turn, goal, turn.verification_goal)
         report = work if isinstance(work, VerificationReport) else await work.run()
         session.trace.append("verification_report_available", {
-            "primitive": "REPORT" if report.agent_reported and not report.reused_goal_ref else "STATUS",
+            "primitive": "REPORT" if report.agent_reported else "STATUS",
             "task_type": "VERIFY", "diagnosis_revision": revision,
             "requested_goal_id": goal_id,
             "goal_id": report.goal_id, "assignment_ref": report.assignment_ref,
-            "status": report.conclusion if report.report_ref else report.status.value if report.status else None,
+            "status": report.conclusion,
             "report_ref": report.report_ref, "stop_reason": report.stop_reason,
-            "reused_goal_ref": report.reused_goal_ref,
         })
         return report
 
@@ -762,7 +435,6 @@ class _VerificationAssignmentSession:
         call: VerificationGoalProposal,
         goal: VerificationGoal,
         context: ContextPack,
-        key: tuple[object, ...],
     ) -> None:
         self.runner = runner
         self.assembly = assembly
@@ -771,25 +443,11 @@ class _VerificationAssignmentSession:
         self.call = call
         self.goal = goal
         self.context = context
-        self.key = key
 
     def create_work(self) -> VerificationWork:
         session = self.runner.session
         self.verifier_role = "diagnosis.verifier"
         self.verifier_actor = self.assignment.assignment_ref
-        self.input_ref = self.goal.route_input_evidence_ref
-        bound_input = session.ledger.get(self.input_ref) if self.input_ref else None
-        self.input_source = next(
-            (
-                row
-                for row in session.committed_observations
-                if bound_input is not None
-                and row.observation_id == bound_input.observation_id
-                and row.status is ObservationStatus.SUCCEEDED
-            ),
-            None,
-        )
-
         self.verifier_access = session.local_access(
             self.verifier_actor,
             self.verifier_seconds,
@@ -831,10 +489,8 @@ class _VerificationAssignmentSession:
         }
         self.verifier_material_in_context: set[str] = set()
         self.consumed_material: set[str] = set()
-        self.delivered_verifier_findings: dict[str, AtomicClaim] = {}
         self.handoff_states: list[tuple] = []
         self.verifier_pool_feedback: dict[str, tuple] = {}
-        self.projected_verifier_findings: dict[str, AtomicClaim] = {}
 
         self.projected_knowledge: tuple[str, ...] = ()
         self.knowledge_deliveries: list[tuple[str, ...]] = []
@@ -852,8 +508,8 @@ class _VerificationAssignmentSession:
         planner = ModelVerificationPlanner(
             self.runner.model,
             self.assignment,
-            self.host.runtime,
             self.context,
+            capabilities=session.capabilities,
             record=session.trace.append,
             evidence_delivered=self.note_verifier_delivery,
             evidence_prepare=self.prepare_verifier_evidence if self.verifier_access else None,
@@ -872,7 +528,6 @@ class _VerificationAssignmentSession:
             remaining_case_resources=self.remaining_case_resources,
             read_targets=self.executable_read_targets,
             reported_symptoms=self.context.diagnosis_goal.symptoms,
-            formal_requested=self.call.requested_operation is not None,
             discovery_available=(
                 self.runner.scoping_runner is not None
                 and bool(self.executable_read_targets() or self.verifier_relations().edges)
@@ -884,23 +539,16 @@ class _VerificationAssignmentSession:
         self.material_keys: dict[tuple[str, str], str] = {}
 
 
-        self.last_findings: tuple[VerificationFinding, ...] = ()
-
         self.planner = planner
         worker = HypothesisVerificationAgent(
             planner=planner,
             host=self.host,
-            gateway=self.assembly.gateway,
-            interpreter=session.interpreter,
+            ledger=session.ledger,
             max_rounds=self.runner.max_rounds,
-            retry_rejected_claims=True,
             inspect_evidence=self.inspect_verifier if self.verifier_access else None,
             confirmed_material_deliveries=lambda: len(self.consumed_material),
             investigate=self.investigate,
-            publish_observation=self.publish_formal_observations,
-            formal_requested=self.call.requested_operation is not None,
             material_identity=self.material_identity,
-            commit_verification_progress=self.checkpoint_verification_progress,
             prepare_report=self.prepare_report,
             submit_claims=self.submit_claims,
             request_read=self.request_verification_read,
@@ -1047,12 +695,8 @@ class _VerificationAssignmentSession:
         resources = self.host.remaining_budget(self.assignment)
         if resources.get("NETWORK_READ", 0) and self.executable_read_targets():
             return True
-        if self.call.requested_operation is not None and resources.get("VERIFY_STEP", 0):
-            return True
         records = self.visible_evidence()
         if any(row.fact.get("kind") not in {"raw_cli", *ROUTE_PROJECTION_KINDS} for row in records):
-            return True
-        if self.verifier_findings():
             return True
         if not self.verifier_access or not resources.get("EVIDENCE_ACCESS", 0):
             return False
@@ -1136,9 +780,6 @@ class _VerificationAssignmentSession:
         record = session.ledger.get(ref)
         source = next((row for row in session.committed_observations if record is not None
                        and row.observation_id == record.observation_id), None)
-        special_input = ref == self.input_ref and self.input_source is not None
-        if special_input:
-            source = self.input_source
         return resolve_evidence(
             session.case.case_id, field, ref, record, source, epochs=session.epochs,
             active=(not session.ledger.invalidations(ref) and source is not None
@@ -1146,7 +787,7 @@ class _VerificationAssignmentSession:
                     and (record is None or record.fact.get("kind") not in ROUTE_PROJECTION_KINDS
                          or self.verifier_access is not None
                          and self.verifier_access.projection_is_current(record))),
-            permitted=lambda row: special_input or self.permits_observation(row),
+            permitted=self.permits_observation,
             delivered=not delivered or ref in self.delivered_verifier_evidence,
         )[0]
 
@@ -1373,14 +1014,7 @@ class _VerificationAssignmentSession:
         return tuple(
             row
             for row in session.ledger.active_for_case(session.case.case_id)
-            if (
-                row.observation_id in observations
-                or (
-                    row.evidence_id == self.input_ref
-                    and self.input_source is not None
-                    and self.observation_is_fresh(self.input_source)
-                )
-            )
+            if row.observation_id in observations
             and (
                 row.version.config_epoch is None
                 or session.epochs.config_epoch is None
@@ -1395,22 +1029,6 @@ class _VerificationAssignmentSession:
                  or self.verifier_access is not None and self.verifier_access.projection_is_current(row))
         )
 
-    def verifier_findings(self) -> tuple[tuple[AtomicClaim, VerificationFinding], ...]:
-        session = self.runner.session
-        own = tuple(
-            (claim, finding)
-            for finding in self.assembly.findings.all()
-            if (claim := self.host.claim_for_finding(finding.finding_id)) is not None
-        )
-        scoped = self.host.scoped_findings(self.assignment, session.current_pairs())
-        return (
-            *scoped,
-            *(
-                (claim, finding)
-                for claim, finding in own
-                if self.host.current_findings(self.assignment, ((claim, finding),))
-            ),
-        )
 
     def note_graph_delivery(self, graph: dict) -> None:
         note_claim_delivery(self.delivered_cognition_claims, graph)
@@ -1476,16 +1094,6 @@ class _VerificationAssignmentSession:
                 self.verifier_access
                 and self.verifier_access.delivered_answer_receipts(row["observation_id"])
             ))
-        )
-        sent_findings = {
-            row["finding"]["finding_id"] for row in context.get("finding_summary", [])
-        } | {
-            row["finding_id"] for row in payload.get("progress", {}).get("findings", [])
-            if row["finding_id"] in payload.get("progress_finding_claims", {})
-        }
-        self.delivered_verifier_findings.update(
-            (ref, claim) for ref, claim in self.projected_verifier_findings.items()
-            if ref in sent_findings
         )
         if isinstance(feedback, dict) and feedback.get("active") is True:
             normalized = feedback.get("normalized_evidence")
@@ -1583,7 +1191,6 @@ class _VerificationAssignmentSession:
             self.verifier_skills.canonical_ref(item) for item in slices
         )
         feedback = self.verifier_feedback
-        applicable_pairs = self.verifier_findings()
         if feedback is not None and self.verifier_access is not None:
             feedback = feedback.model_copy(
                 update={
@@ -1612,7 +1219,6 @@ class _VerificationAssignmentSession:
             budget=session.budget,
             budget_stage="VERIFICATION",
             epochs=session.epochs,
-            findings=applicable_pairs,
             observations=self.visible_rows(),
             relation_projection=self.verifier_relations(raw_material=topology_sources),
             permitted_context_material=permitted_context_material,
@@ -1631,7 +1237,6 @@ class _VerificationAssignmentSession:
                     for ref in (
                         *self.goal.evidence_refs,
                         *(self.verifier_feedback.evidence_refs if self.verifier_feedback else ()),
-                        self.goal.route_input_evidence_ref,
                     )
                     if ref and material.get(ref) is not None
                 ),
@@ -1668,9 +1273,6 @@ class _VerificationAssignmentSession:
                     goal_material[ref] = reason
                 else:
                     omitted_goal_material[reason] = omitted_goal_material.get(reason, 0) + 1
-        self.projected_verifier_findings = {
-            row.finding.finding_id: row.claim for row in result.finding_summary
-        }
         delegated = self.runner.projector.current_epistemic()
         assigned_refs = set(self.goal.hypothesis_refs)
         result = result.model_copy(update={
@@ -1947,30 +1549,6 @@ class _VerificationAssignmentSession:
             return True
         return rejection or (progress or self.verifier_access.used_spans != prior_spans)
 
-    def persist_formal_material(self, tx: DomainTransaction) -> None:
-        session = self.runner.session
-        self.runner.read_coordinator.persist_material(
-            tx, session.case.case_id, self.assembly.observations, session.ledger
-        )
-
-    def publish_formal_observations(self) -> None:
-        session = self.runner.session
-        known = {row.observation_id for row in session.committed_observations}
-        rows = tuple(
-            row
-            for row in self.assembly.observations.all_for_case(session.case.case_id)
-            if row.observation_id not in known
-        )
-        if rows:
-            session.trace.append(
-                "verification_formal_observation",
-                {
-                    "assignment_ref": self.assignment.assignment_ref,
-                    "observation_refs": [row.observation_id for row in rows],
-                },
-                commit=self.persist_formal_material,
-            )
-            session.committed_observations.extend(rows)
 
     def remaining_case_resources(self) -> dict[str, int]:
         session = self.runner.session
@@ -2056,45 +1634,6 @@ class _VerificationAssignmentSession:
         )
         return repr((request, span.stream, span.start_byte, span.end_byte, span.slice_digest))
 
-    def checkpoint_verification_progress(self) -> None:
-        session = self.runner.session
-        findings = self.assembly.findings.all()
-        if findings == self.last_findings:
-            return
-        checkpoint = self.capture_checkpoint("CHECKPOINT")
-        event = "verification_finding_committed"
-        binding = {"assignment_ref": self.assignment.assignment_ref, "goal_id": self.goal.goal_id}
-        budget_revision = session.budget_revision
-        try:
-            session.trace.append(
-                event,
-                {
-                    **binding,
-                    "finding_refs": list(checkpoint.finding_claims),
-                    "storage": "SQLITE" if session.store is not None else "IN_MEMORY",
-                    "obligations": [
-                        row.model_dump(mode="json")
-                        for row in self.host.obligations(self.assignment)
-                    ],
-                },
-                commit=lambda tx: self.persist_verification(tx, checkpoint, None),
-                authority=checkpoint.model_dump(mode="json"),
-            )
-        except Exception as error:
-            session.budget_revision = budget_revision
-            try:
-                session.trace.append(
-                    "verification_persistence_error",
-                    {
-                        **binding,
-                        "operation": event,
-                        "error_type": type(error).__name__,
-                    },
-                )
-            except Exception as audit_error:
-                error.add_note(f"Could not record persistence error: {type(audit_error).__name__}")
-            raise RuntimeError("VERIFICATION_PERSISTENCE_ERROR") from error
-        self.last_findings = findings
 
     def persist_verification(
         self,
@@ -2109,11 +1648,6 @@ class _VerificationAssignmentSession:
                 self.verifier_access.commit_staged_spans(
                     tx, {pin.ref for pin in report.material if pin.ref.startswith("span:")},
                 )
-        self.persist_formal_material(tx)
-        topology = tx.topology(session.case.case_id)
-        tx.replace_topology(topology, topology.ingest(self.assembly.host.relations))
-        for finding in self.assembly.findings.all():
-            tx.append_finding(session.case.case_id, finding)
         checkpoint.validate_commit(tx, report)
         session.persist_budget(tx)
 
@@ -2122,7 +1656,6 @@ class _VerificationAssignmentSession:
         termination: Literal[
             "REPORTED",
             "INTERRUPTED",
-            "CHECKPOINT",
         ],
     ) -> EpistemicCommit:
         session = self.runner.session
@@ -2132,12 +1665,6 @@ class _VerificationAssignmentSession:
             task=session.case.task,
             epochs=session.epochs,
             freshness_seconds=self.runner.read_coordinator.read_wall_time_seconds,
-            finding_claims={
-                finding.finding_id: claim
-                for finding in self.assembly.findings.all()
-                if (claim := self.host.claim_for_finding(finding.finding_id)) is not None
-            },
-            obligations=self.host.obligations(self.assignment),
             knowledge=tuple(
                 KnowledgeProjection.capture(item)
                 for item in self.verifier_skills.historical_slices()
@@ -2171,10 +1698,7 @@ class _VerificationAssignmentSession:
                 session.trace.append(
                     "verification_interrupted",
                     {"assignment_ref": self.assignment.assignment_ref, "goal_id": self.goal.goal_id,
-                     "reason_code": interruption, "obligations": [
-                         item.model_dump(mode="json")
-                         for item in self.host.obligations(self.assignment)
-                     ]},
+                     "reason_code": interruption},
                     commit=persist_checkpoint,
                     authority=authority,
                 )
@@ -2187,9 +1711,8 @@ class _VerificationAssignmentSession:
         except Exception:
             session.budget_revision = budget_revision
             raise
-        rows = self.assembly.observations.all_for_case(session.case.case_id)
         has_handoff = False
-        for row in (*session.committed_observations, *rows):
+        for row in session.committed_observations:
             if row.request is None or row.request.task_ref != self.assignment.assignment_ref:
                 continue
             if self.permits_observation(row) and self.permits_raw(row, "stdout"):
@@ -2204,75 +1727,14 @@ class _VerificationAssignmentSession:
         if report is None:
             return
         session.completed_reports[self.goal.goal_id] = report
-        session.historical_findings.update(
-            (finding.finding_id, finding) for finding in self.assembly.findings.all()
-        )
-        committed_ids = {row.observation_id for row in session.committed_observations}
-        session.committed_observations.extend(
-            row for row in rows if row.observation_id not in committed_ids
-        )
-        session.archive_failed |= any(row.raw_archive_status == "FAILED" for row in rows)
-        session.network_context = session.network_context.ingest(self.assembly.host.relations)
-        pairs: dict[str, tuple[AtomicClaim, VerificationFinding]] = {}
-        for ref in report.current_finding_refs:
-            claim = self.assembly.host.claim_for_finding(ref)
-            finding = self.assembly.findings.get(ref)
-            if claim is not None and finding is not None:
-                pairs[finding.claim_id] = (claim, finding)
-        for claim, finding in pairs.values():
-
-            def applies(claim=claim, finding=finding) -> bool:
-                return bool(
-                    self.assembly.host.current_findings(
-                        self.assembly.assignment, ((claim, finding),)
-                    )
-                )
-
-            if applies():
-                session.current[finding.claim_id] = (claim, finding, applies)
-        answered = report.status is GoalResolutionStatus.ANSWERED
-        formal_result_key = None
-        if answered:
-            findings = [
-                finding
-                for _, finding in session.current_pairs()
-                if finding.finding_id in report.finding_refs
-            ]
-            required = self.assembly.host.required_claim_ids(self.assembly.assignment)
-            if (
-                required
-                and not report.unresolved_conditions
-                and required <= {finding.claim_id for finding in findings}
-            ):
-                reusable = report.model_copy(
-                    update={
-                        "finding_refs": tuple(finding.finding_id for finding in findings),
-                        "current_finding_refs": tuple(finding.finding_id for finding in findings),
-                        "evidence_refs": tuple(
-                            sorted({ref for finding in findings for ref in finding.evidence_refs})
-                        ),
-                    }
-                )
-                self.runner.answered_goals[self.key] = (reusable, session.active_evidence_ids())
-        capability_reasons = tuple(
-            sorted({code for code in report.reason_codes if code in CAPABILITY_GAP_CODES})
-        )
-        committed_knowledge = {("formal_finding", ref) for ref in report.current_finding_refs}
-        if report.report_ref is not None:
-            committed_knowledge.add(("report", report.target_ref, report.conclusion, report.material))
+        committed_knowledge = {
+            ("report", report.target_ref, report.conclusion, report.material)
+        } if report.report_ref else set()
         settle = partial(
-            self.runner.progress.record_progress, formal_result_key=formal_result_key,
+            self.runner.progress.record_progress,
             committed_knowledge=committed_knowledge,
             verification_handoff=first_handoff,
-            capability_gaps=tuple(
-                f"{self.call.requested_operation or 'OPEN_REPORT'}:{code}"
-                for code in capability_reasons
-            ),
-            outcome=(
-                "INVALID_REFERENCE"
-                if report.stop_reason == "CLAIMS_REJECTED" and report.reference_issues
-                else report.stop_reason
-            ),
+            outcome=report.stop_reason,
         )
         if session.access is not None and has_handoff:
             self.runner.progress.verification_settlement = settle

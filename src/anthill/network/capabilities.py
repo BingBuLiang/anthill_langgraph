@@ -1,19 +1,5 @@
-r"""只读网络能力契约与能力注册表（L2 Gateway Capability Registry）。
+"""Read-only network operation schemas, normalization and evidence projections."""
 
-本模块回答的是“系统当前有哪些受支持的只读网络读操作”，而不是
-“哪些命题可以被可靠检查”。后者属于 L3 的 Predicate Registry 与
-Evidence Requirement Contract。两者的职责边界是：
-
-- **Capability Registry**：声明操作的参数/作用域 Schema、解析器与语义模型版本，
-  以及适配器承诺的结果语义（例如是否具备闭域负向证明能力）；
-- **Predicate Registry / $\Gamma$**：声明某类命题需要哪些证据条件、正反证明
-  条件是否可满足，以及当前缺口；
-- **Gateway**：执行授权后的只读 I/O，并把执行结果记录为 `ObservationRecord`。
-
-因此，注册了某个能力不等于该能力当前已被授权，也不等于查询已经执行或
-结果覆盖完整。能力声明只是“可以怎样读”的契约，不是观测事实，更不是
-Claim 的真值。
-"""
 
 import json
 from collections.abc import Collection, Iterable, Mapping
@@ -1409,7 +1395,6 @@ class BgpPeerDetailResponse(StrictModel):
         return _PEER_AFI_SAFI[self.afi_safi]
 
 
-
 class BgpPeerStatusCapability(StrictModel):
     r"""BGP 邻居枚举能力（`READ_BGP_PEER_STATUS`）。
 
@@ -1622,7 +1607,6 @@ class BgpPeerStatusCapability(StrictModel):
 #: `Deleted` 不在其中：它是观测域里“邻居正在消失”的短暂标记，不是 FSM 状态。
 #: 断言“状态等于 Deleted”没有意义；把一次删除过程写成状态事实，会让后续
 #: 判定建立在一个本就不属于状态机的取值上。该集合与 L3 的
-#: `anthill.verification.objects.BgpSessionState` 等值（有测试守护）。
 _ASSERTABLE_PEER_STATES: frozenset[str] = frozenset(
     state.value for state in BgpPeerState if state is not BgpPeerState.DELETED
 )

@@ -22,7 +22,7 @@ from anthill.contracts.relations import (
     object_fingerprint,
     require_relation_endpoints,
 )
-from anthill.verification.objects import validate_object
+from anthill.network.objects import validate_object
 
 type MaterialAnchor = Callable[[str], VersionAnchor | None]
 type ObservedAttributes = tuple[ObjectRef | RelationInput, dict[str, JsonValue], TopologySource]

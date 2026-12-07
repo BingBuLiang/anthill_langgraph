@@ -41,7 +41,6 @@ def runtime_source_identity() -> dict[str, JsonValue]:
     digests = {}
     for name, directory, extensions in (
         ("package", package, {".py", ".md", ".yaml", ".json"}),
-        ("checkers", package / "verification" / "checkers", {".py"}),
     ):
         digest = sha256()
         try:
@@ -193,19 +192,11 @@ def recover_verification_tasks(
             request = payload.get("request")
             if isinstance(request, dict):
                 reads.pop(request.get("request_id"), None)
-        elif kind == "verification_report_available" and isinstance(alias := payload.get("requested_goal_id"), str):
-            if isinstance(goal_id, str) and alias != goal_id and goal_id in tasks:
-                tasks[alias].update(
-                    state="REPORTED", assignment_ref=ref,
-                    reused_goal_id=goal_id, report=tasks[goal_id].get("report"),
-                )
         elif isinstance(goal_id, str):
             task = tasks.setdefault(goal_id, {"goal_id": goal_id})
             if kind == "verification_started":
                 task["state"] = "INTERRUPTED"
                 task["started"] = True
-            elif kind == "verification_finding_committed":
-                task["finding_refs"] = payload.get("finding_refs", [])
             elif kind == "verification_interrupted":
                 task.update(state="INTERRUPTED", interruption=payload.get("reason_code"))
             elif kind == "verification_report":
@@ -228,7 +219,7 @@ def recover_verification_tasks(
     for goal_id, task in tasks.items():
         if task.get("report") is not None:
             task["report_applicability"] = (
-                "CURRENT" if task.get("reused_goal_id", goal_id) in current_reports
+                "CURRENT" if goal_id in current_reports
                 else "HISTORICAL_OR_UNCHECKED"
             )
         if budget is None or (lease := leases.get(goal_id)) is None:
@@ -263,23 +254,12 @@ def recover_diagnosis_trace(
             case = tx.get(case_id)
         except KeyError:
             case = None
-        obligations = {}
-        for event in events:
-            payload = event.get("payload")
-            if not isinstance(payload, dict):
-                continue
-            rows = payload.get("obligations", [])
-            if isinstance(rows, list):
-                for row in rows:
-                    if isinstance(row, dict) and isinstance(ref := row.get("obligation_id"), str):
-                        obligations[ref] = row
         evidence = tx.evidence(case_id, include_invalid=True)
         result = case.diagnosis_result if case else None
         active = {row.evidence_id: row.version for row in tx.evidence(case_id)}
         invalid_result_refs: list[JsonValue] = [
             ref for ref, version in result.evidence_versions.items() if active.get(ref) != version
         ] if result else []
-        findings = tx.findings(case_id)
         budgets: dict[str, JsonValue] = {}
         verification_budget = None
         for stage in ("INITIALIZATION", "VERIFICATION"):
@@ -318,10 +298,8 @@ def recover_diagnosis_trace(
         projection = project(tx, case, events) if case is not None and project else None
         current_partial = None
         if case is not None and case.status is CaseStatus.ABSTAINED and projection is not None:
-            verified = projection["verified_claims"]
             current_partial = dict(partial or {})
             current_partial.update(
-                verified_claims=list(verified), verified_claim_details=list(verified.values()),
                 supporting_spans=projection["supporting_spans"],
             )
             if isinstance(reason, str):
@@ -340,12 +318,6 @@ def recover_diagnosis_trace(
                     if row["eligible_for_rca"]
                 }
                 invalid_result_refs.extend(sorted(set(result.proposal.report_refs) - current_refs))
-                verified = projection["verified_claims"]
-                if isinstance(verified, dict):
-                    invalid_result_refs.extend(sorted({
-                        ref for row in result.proposal.contradictions for ref in row.finding_refs
-                        if ref not in verified
-                    }))
         return {
             **current_fields,
             "case_id": case_id,
@@ -377,7 +349,6 @@ def recover_diagnosis_trace(
                 None,
             ),
             "events": list(events),
-            "verification_obligations": list(obligations.values()),
             "verification_tasks": recover_verification_tasks(events, verification_budget, projection),
             "observations": [obs.model_dump(mode="json") for obs in tx.observations(case_id)],
             "evidence": [record.model_dump(mode="json") for record in evidence],
@@ -386,5 +357,4 @@ def recover_diagnosis_trace(
                 for record in evidence
                 for event in tx.invalidations(case_id, record.evidence_id)
             ],
-            "findings": [item.model_dump(mode="json") for item in findings],
         }

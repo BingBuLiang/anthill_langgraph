@@ -60,15 +60,8 @@ def _build_certainty_disclaimer(
 
     all_codes = reason_codes
     limitations: list[str] = []
-    if all_codes & {
-        "UNSUPPORTED",
-        "UNSUPPORTED_SEMANTICS",
-        "PREDICATE_UNREGISTERED",
-        "CAPABILITY_UNAVAILABLE",
-    }:
-        limitations.append("predicate or verification capability unsupported")
-    if all_codes & {"CHECKER_UNAVAILABLE", "REQUIREMENT_RULE_UNAVAILABLE"}:
-        limitations.append("deterministic Checker unavailable")
+    if all_codes & {"UNSUPPORTED", "CAPABILITY_UNAVAILABLE"}:
+        limitations.append("investigation capability unavailable")
     if (
         obs_permission
         or bool(all_codes & {"PERMISSION_DENIED", "READ_NOT_AUTHORIZED", "ASSIGNMENT_REJECTED"})
@@ -95,7 +88,6 @@ def _build_certainty_disclaimer(
             "RAW_OUTPUT_ARCHIVE_FAILED",
             "SUPERVISOR_MODEL_FAILED",
             "PLANNER_MODEL_FAILED",
-            "CHECKER_EXECUTION_FAILED",
         }
     ):
         limitations.append("read or verification execution failed")
@@ -130,7 +122,7 @@ def finalize_diagnosis(
 ) -> CaseRunResult:
     status = (
         CaseStatus.COMPLETED
-        if session.formal_result is not None
+        if session.conclusion_result is not None
         else CaseStatus.FAILED
         if stop.failure_stage is not None
         else CaseStatus.ABSTAINED
@@ -145,10 +137,6 @@ def finalize_diagnosis(
     cognition = projector.cognition_graph(bounded=False) or {"nodes": [], "relations": []}
     final_pack = final_pack.model_copy(update={"cognition_graph": cognition})
     action = session.approved_turn.action if session.approved_turn else None
-    terminal_refs = {
-        row.finding.finding_id for row in final_pack.finding_summary
-        if row.finding.assertion_truth.value in {"TRUE", "FALSE"}
-    }
     terminal_action = (
         session.approved_turn.action.kind
         if session.approved_turn
@@ -177,12 +165,6 @@ def finalize_diagnosis(
         "supporting_spans": [
             span.model_dump(mode="json")
             for span in (session.access.spans(limit=None) if session.access else ())
-        ],
-        "verified_claims": sorted(terminal_refs),
-        "verified_claim_details": [
-            {"claim": claim.model_dump(mode="json"), **finding.model_dump(mode="json"),
-             "applicability": "CURRENT"}
-            for claim, finding in session.current_pairs() if finding.finding_id in terminal_refs
         ],
         "certainty_disclaimer": _build_certainty_disclaimer(
             stop_code=stop.code, stop_reason=stop.reason,
@@ -221,7 +203,7 @@ def finalize_diagnosis(
         },
         commit=(
             None if failure_already_persisted else
-            persist_stop if session.formal_result is None else session.persist_budget
+            persist_stop if session.conclusion_result is None else session.persist_budget
         ),
     )
     return CaseRunResult(
@@ -229,16 +211,16 @@ def finalize_diagnosis(
         status=status,
         diagnosis_ref=(
             f"diagnosis-result:{session.case.case_id}"
-            if session.formal_result
+            if session.conclusion_result
             else f"diagnosis-trace:{session.case.case_id}"
         ),
-        diagnosis_result=session.formal_result,
+        diagnosis_result=session.conclusion_result,
         partial_diagnosis=partial if status is not CaseStatus.COMPLETED else None,
         rendered_answer=(
             render_diagnosis_result(
-                session.formal_result, session.case.task.output_spec, session.case.task
+                session.conclusion_result, session.case.task.output_spec, session.case.task
             )
-            if session.formal_result
+            if session.conclusion_result
             else render_diagnosis_stop(status, stop.reason, partial)
         ),
         context_pack=final_pack,

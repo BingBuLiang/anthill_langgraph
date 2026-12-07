@@ -32,7 +32,6 @@ from anthill.contracts.enums import BudgetResource, CaseStatus, DiagnosisDecisio
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.contracts.relations import TopologyEdge, TopologyNode
 from anthill.contracts.scopes import InvestigationScope
@@ -279,9 +278,6 @@ class DomainTransaction:
         versions = {item.evidence_id: item.version for item in self.evidence(case.case_id)}
         if any(versions.get(ref) != version for ref, version in result.evidence_versions.items()):
             raise ContractViolation("DECISION_EVIDENCE_CHANGED")
-        findings = {item.finding_id for item in self.findings(case.case_id)}
-        if {ref for row in result.proposal.contradictions for ref in row.finding_refs} - findings:
-            raise ContractViolation("DECISION_FINDINGS_CHANGED")
         self._replace_case(case, expected_revision, current)
         self.append_diagnosis_event(case.case_id, sequence, audit)
 
@@ -628,32 +624,6 @@ class DomainTransaction:
         )
         return tuple(EvidenceInvalidation.model_validate_json(row["payload"]) for row in rows)
 
-    def append_finding(self, case_id: str, finding: VerificationFinding) -> None:
-        self._db.execute(
-            "INSERT INTO findings VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (case_id, finding.finding_id, finding.model_dump_json()),
-        )
-        row = self._one(
-            "SELECT payload FROM findings WHERE case_id = ? AND finding_id = ?",
-            case_id,
-            finding.finding_id,
-        )
-        saved = VerificationFinding.model_validate_json(row["payload"])
-        if saved == finding:
-            return
-        reason = finding.unresolved_reason or ""
-        previous_reason = saved.unresolved_reason
-        if (
-            saved.assertion_truth.value != "UNKNOWN"
-            or saved.model_copy(update={"unresolved_reason": finding.unresolved_reason}) != finding
-            or not reason.startswith(f"{previous_reason}; ACQUISITION_FAILED[" if previous_reason
-                                     else "ACQUISITION_FAILED[")
-        ):
-            raise ContractViolation(f"conflicting finding ID: {finding.finding_id}")
-        self._db.execute(
-            "UPDATE findings SET payload = ? WHERE case_id = ? AND finding_id = ?",
-            (finding.model_dump_json(), case_id, finding.finding_id),
-        )
 
     def append_diagnosis_event(
         self, case_id: str, sequence: int, event: dict[str, JsonValue]
@@ -701,11 +671,6 @@ class DomainTransaction:
             }))
         return tuple(results)
 
-    def findings(self, case_id: str) -> tuple[VerificationFinding, ...]:
-        rows = self._db.execute(
-            "SELECT payload FROM findings WHERE case_id = ? ORDER BY rowid", (case_id,)
-        )
-        return tuple(VerificationFinding.model_validate_json(row["payload"]) for row in rows)
 
     def topology(self, case_id: str) -> TopologyPool:
         self._one("SELECT case_id FROM cases WHERE case_id = ?", case_id)

@@ -382,7 +382,7 @@ def source_observation_ids(records: Iterable[EvidenceRecord]) -> frozenset[str]:
     r"""提取一组证据记录所关联的原始物理观测标识集合（谱系去重）。
 
     **核心设计目标（Section 3.5, INV-10）**：
-    同一 ObservationRecord 可能提取出多个 EvidenceRecord，甚至支撑多个 Finding。
+    同一 ObservationRecord 可能提取出多个 EvidenceRecord。
     诊断引擎在进行交叉验证评估时，必须通过源观测 ID 判断事实是否来自同一物理采样，
     防止将来自同一底层回显的多条派生记录误判为多次独立的物理印证。
 

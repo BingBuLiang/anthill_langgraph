@@ -42,7 +42,7 @@ from anthill.network.derivation import (
     _explicit_vlan_bindings,
     relations_from_observation_evidence,
 )
-from anthill.verification.objects import ObjectSchemaRegistry
+from anthill.network.objects import ObjectSchemaRegistry
 
 _CASE = "case:vlan-vrrp-derivation"
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)

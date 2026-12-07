@@ -64,7 +64,7 @@ async def test_verifier_discovers_loads_and_recovers_skill_feedback(
                 if len(general) == 1:
                     assert not payload["context_pack"].get("knowledge_slices")
                     return schema.model_validate({"action": {
-                        "kind": "VERIFY_FORMAL", "requested_operation": "READ_BGP_ROUTE",
+                        "kind": "VERIFY_OPEN",
                         "goal": {"mode": "premise", "question": "Is the route present?"},
                         "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4",
                                      "table": "loc_rib", "prefix": "10.10.10.0/24"}],

@@ -37,7 +37,6 @@ class ProgressAndStallTracker:
     verification_settlement: Callable[..., None] | None = None
     pending_metadata_delivery: bool = False
     known_gaps: set[tuple[int, str]] = field(default_factory=set)
-    known_formal_results: set[tuple[object, ...]] = field(default_factory=set)
     known_context: set[tuple[str, str]] = field(default_factory=set)
     known_knowledge: set[tuple[object, ...]] = field(default_factory=set)
     replanning_used: bool = False
@@ -181,7 +180,6 @@ class ProgressAndStallTracker:
         scope_changed: bool = False,
         new_material: bool = False,
         capability_gaps: tuple[str, ...] = (),
-        formal_result_key: tuple[object, ...] | None = None,
         committed_knowledge: set[tuple[object, ...]] | None = None,
         confirmed_coverage_bytes: int = 0,
         verification_handoff: bool = False,
@@ -204,11 +202,6 @@ class ProgressAndStallTracker:
                 ("NEW_TRUSTED_CONTEXT", bool(new_context)),
                 ("NEW_STRUCTURE", any(kind == "relation" for kind, _ in new_context)),
                 ("NEW_COMMITTED_KNOWLEDGE", bool(knowledge - self.known_knowledge)),
-                (
-                    "FORMAL_RESULT_AVAILABLE",
-                    formal_result_key is not None
-                    and formal_result_key not in self.known_formal_results,
-                ),
                 ("NEW_CAPABILITY_GAP", bool(gaps - self.known_gaps)),
             )
             if changed
@@ -217,8 +210,6 @@ class ProgressAndStallTracker:
             self.no_progress = 0 if changes or scope_changed else self.no_progress + 1
         self.known_context.update(trusted)
         self.known_knowledge.update(knowledge)
-        if formal_result_key is not None:
-            self.known_formal_results.add(formal_result_key)
         self.known_gaps.update(gaps)
         self.last_round = {
             "invocation": self.round_invocation,
@@ -236,7 +227,6 @@ class ProgressAndStallTracker:
         if all(
             session.budget.available(resource) == 0
             for resource in (
-                BudgetResource.VERIFY_STEP,
                 BudgetResource.NETWORK_READ,
                 BudgetResource.SCOPE_PIVOT,
                 BudgetResource.EVIDENCE_ACCESS,

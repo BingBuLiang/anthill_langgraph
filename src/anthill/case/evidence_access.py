@@ -1852,7 +1852,6 @@ class EvidenceAccess:
             evidence = tuple(
                 row for row in tx.evidence(case.case_id) if row.fact.get("kind") != "raw_cli"
             )[:12]
-            findings = tx.findings(case.case_id)[-12:]
         policy = ReadPermissionPolicy.for_task(case.task)
         rows: list[JsonValue] = []
         for _, item in page[:12]:
@@ -1872,13 +1871,10 @@ class EvidenceAccess:
                     if (origin := tx.observation(case.case_id, item.observation_id)) is not None
                     and self._admits(origin)
                 )
-            # The assignment planner projects current applicable Findings separately.
-            findings = ()
         return {
             "observations": rows,
             "span_refs": [span.span_id for span in self.spans()],
             "normalized_evidence_refs": [row.evidence_id for row in evidence],
-            "finding_refs": [row.finding_id for row in findings],
             "next_cursor": self._cursor(key, 0, page[11][0]) if len(page) > 12 else None,
         }
 

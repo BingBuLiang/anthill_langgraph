@@ -2,7 +2,7 @@ r"""``anthill.knowledge``：L1 结构化领域知识。
 
 当前最外层只暴露协议知识模型（P1）：一份带版本、可校验、可被 L1 各层消费的
 协议域知识。它是“事实”的编排层，不是新的规则引擎——真值判定、证据覆盖与授权
-决策仍全部由既有的 Predicate / Checker / Capability / Policy 组件负责。
+决策仍全部由既有 Capability 和 Policy 组件负责。
 
 协议知识的消费者：
 

@@ -43,7 +43,7 @@ CONFIG = (
 LOCALIZATION = "CE BGP neighbor 192.0.2.6 inbound FROM-ISP, deny sequence 5 matching P"
 FIXTURE_QUOTAS = {
     BudgetResource.LLM_CALL: 16, BudgetResource.NETWORK_READ: 6,
-    BudgetResource.VERIFY_STEP: 4, BudgetResource.EVIDENCE_ACCESS: 12,
+    BudgetResource.EVIDENCE_ACCESS: 12,
     BudgetResource.ARCHIVE_SCAN_BYTES: 50_000, BudgetResource.MODEL_RAW_BYTES: 50_000,
 }
 
@@ -365,7 +365,7 @@ async def test_native_open_to_rca_requires_independent_support(
             }
             verifier += 1
             wire_requests.append({"request": wire, "request_bytes": len(request.content)})
-            assert payload["investigation_mode"] == "OPEN"
+            assert payload["goal"]["verification_scope"] in {"FULL_MECHANISM", "PREMISE_ONLY"}
             raw = next(row for row in payload["context"]["evidence_summary"]
                        if row["fact"].get("kind") == "raw_cli")
             if verifier == 1:
@@ -450,7 +450,6 @@ async def test_native_open_to_rca_requires_independent_support(
             assert report["status"] == state and report["execution_outcome"] == "COMPLETED"
             assert report["coverage"] == ("PREMISE_ONLY" if relation == "unrelated" else "FULL_MECHANISM")
             assert report["basis_refs"] == ([basis] if relation else [])
-            assert not report.get("finding_refs")
             if relation == "report":
                 assert "cognition_graph" not in pack
             report_ref = report["report_ref"]
@@ -1537,8 +1536,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
         "capacity": {BudgetResource.MODEL_RAW_BYTES: 24},
         "archive": {BudgetResource.ARCHIVE_SCAN_BYTES: 200},
         "access": {BudgetResource.EVIDENCE_ACCESS: 1},
-        "hard": {BudgetResource.EVIDENCE_ACCESS: 1, BudgetResource.NETWORK_READ: 2,
-                 BudgetResource.VERIFY_STEP: 0},
+        "hard": {BudgetResource.EVIDENCE_ACCESS: 1, BudgetResource.NETWORK_READ: 2},
     }.get(mode)
     result, store = await run_case(
         tmp_path, monkeypatch, provider, first_action_batch=True, quotas=quotas,
@@ -1612,7 +1610,6 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
     assert budget.used[BudgetResource.EVIDENCE_ACCESS] == visits
     assert budget.used[BudgetResource.MODEL_RAW_BYTES] == len(expected) * 24 * len(observed)
     assert budget.used[BudgetResource.NETWORK_READ] == 2
-    assert budget.used.get(BudgetResource.VERIFY_STEP, 0) == 0
     delivered = events(result, "evidence_window_delivered")
     assert len(delivered) == len(expected)
     assert all(row["invocation"] == (

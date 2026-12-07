@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import TypeVar
 
@@ -24,7 +23,6 @@ from anthill.contracts.enums import (
     CaseStatus,
 )
 from anthill.contracts.errors import PermissionDenied
-from anthill.contracts.evidence import EvaluationContext
 from anthill.contracts.goals import (
     VerificationGoal,
     VerificationGoalProposal,
@@ -36,9 +34,6 @@ from anthill.diagnosis.hypothesis_verification.planner import (
 )
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import containerlab_capabilities
-from anthill.verification.checkers.runtime import VerificationRuntime
-from anthill.verification.predicates import build_first_registry
-from anthill.verification.requirements import EvidenceRequirementResolver
 
 TModel = TypeVar("TModel", bound=BaseModel)
 NOW = datetime(2026, 11, 27, tzinfo=UTC)
@@ -85,7 +80,6 @@ def _open_goal(case_id: str = "case:p4a1", scope_id: str = "scope:case:p4a1") ->
         question="Whether CE and ISP interface MTU mismatch causes OSPF ExStart?",
         purpose=VerificationPurpose.CONFIRM_MECHANISM,
         requested_scope_ref=scope_id,
-        evaluation_context_ref=f"eval:{case_id}",
         hypothesis_refs=("h-mtu",),
         expected_decision_impact="Determine whether MTU mismatch holds on CE-ISP link.",
     )
@@ -96,8 +90,6 @@ def _host_env(
     case: CaseRecord,
     scope: InvestigationScope,
     goal: VerificationGoal,
-    requested_operations: tuple[str, ...] = (),
-    checker_ids: Collection[str] | None = None,
     has_span=None,
     available_knowledge_refs=None,
     available_interpretation_refs=None,
@@ -106,22 +98,8 @@ def _host_env(
     active_scope=None,
 ) -> tuple[VerificationHost, object, BudgetLedger, ReadPermissionPolicy]:
     caps = containerlab_capabilities()
-    predicates = build_first_registry()
-    resolver = EvidenceRequirementResolver(caps, predicates=predicates)
-    ledger = InMemoryEvidenceLedger()
-    from anthill.verification.checkers.runtime import MemoryFindingStore
-
-    store = MemoryFindingStore()
-    runtime = VerificationRuntime(
-        resolver=resolver,
-        ledger=ledger,
-        store=store,
-        parser_versions=frozenset({"containerlab-frr-v1"}),
-        **({"checkers": checker_ids} if checker_ids is not None else {}),
-    )
     budget = BudgetLedger(
         {
-            BudgetResource.VERIFY_STEP: 5,
             BudgetResource.NETWORK_READ: 5,
             BudgetResource.LLM_CALL: 5,
             BudgetResource.EVIDENCE_ACCESS: 5,
@@ -134,14 +112,11 @@ def _host_env(
         requested_scope=scope,
         active_scope=active_scope or scope,
         granted_scope=scope,
-        requested_operations=requested_operations,
         host_authorized_operations=case.task.allowed_operations,
         installed_operations=caps.operations,
         observation_operations=case.task.allowed_operations if collaborative else (),
-        allow_decisive_claims=not collaborative,
-        allow_normalized_config=collaborative,
         case_budget=budget,
-        quotas={BudgetResource.VERIFY_STEP: 3, BudgetResource.NETWORK_READ: 3},
+        quotas={BudgetResource.NETWORK_READ: 3},
         assignment_ref="assign:1",
         authorization_ref="auth:1",
         budget_lease_ref="lease:1",
@@ -156,10 +131,7 @@ def _host_env(
         assignments={assignment.assignment_ref: assignment},
         budget=budget,
         permissions=perms,
-        runtime=runtime,
-        evaluation_for=lambda _: EvaluationContext(
-            config_epoch="cfg:1", state_epoch="st:1", checker_model_version="bgp-route-v1"
-        ),
+        capabilities=caps,
         now=lambda: NOW + timedelta(seconds=1),
     )
     return host, assignment, budget, perms
@@ -170,7 +142,7 @@ def _host_env(
 # --------------------------------------------------------------------------- #
 
 
-def test_open_goal_without_cu_and_without_requested_operation() -> None:
+def test_open_goal_has_no_implicit_read_grant() -> None:
     case, scope = _case_and_scope()
     goal = _open_goal(case.case_id, scope.scope_id)
     assert goal.hypothesis_refs == ("h-mtu",)
@@ -179,15 +151,13 @@ def test_open_goal_without_cu_and_without_requested_operation() -> None:
         question=goal.question,
         purpose="CONFIRM_MECHANISM",
         hypothesis_refs=["h-mtu"],
-        requested_operation=None,
         targets=[{"device": "CE"}],
     )
-    assert call.requested_operation is None
 
     host, assignment, _, _ = _host_env(
-        case=case, scope=scope, goal=goal, requested_operations=()
+        case=case, scope=scope, goal=goal
     )
-    assert assignment.allowed_operations == frozenset()
+    assert assignment.observation_operations == frozenset()
     assert assignment.granted_scope.devices == frozenset({"CE", "ISP"})
     assert assignment.budget.quotas
 
@@ -197,36 +167,14 @@ def test_open_goal_without_cu_and_without_requested_operation() -> None:
 # --------------------------------------------------------------------------- #
 
 
-
-
 # --------------------------------------------------------------------------- #
 # C. Assessment References & Field Evidence Grounding
 # --------------------------------------------------------------------------- #
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # --------------------------------------------------------------------------- #
 # D & E. Two Gaps Decoupling, Agent Loop, and Report Isolation
 # --------------------------------------------------------------------------- #
-
-
-
-
 
 
 # --------------------------------------------------------------------------- #
@@ -265,24 +213,22 @@ async def test_model_verification_planner_receives_direct_report_prompt_and_sche
         context=initial_case_context(case_id=case.case_id, scope=scope),
         network_view=TopologyPool(case_id=case.case_id),
         epochs=ContextEpochs(),
-        ledger=host.runtime.ledger,
-        findings=(),
+        ledger=InMemoryEvidenceLedger(),
         capabilities=containerlab_capabilities(),
-        budget=BudgetLedger({BudgetResource.VERIFY_STEP: 3}),
+        budget=BudgetLedger({BudgetResource.NETWORK_READ: 3}),
         budget_stage="VERIFICATION",
     )
     recorded = []
     planner = ModelVerificationPlanner(
         _CapturingModel(),
         assignment,
-        host.runtime,
         context,
-        record=lambda kind, prop: recorded.append((kind, prop)), formal_requested=False,
+        record=lambda kind, prop: recorded.append((kind, prop)),
     )
     from anthill.diagnosis.hypothesis_verification.planner import VerificationProgress
 
     action = await planner.propose_next(
-        assignment.goal, VerificationProgress(rounds=1, findings=(), gaps=()),
+        assignment.goal, VerificationProgress(rounds=1, gaps=()),
     )
     assert action.kind == "REPORT_VERIFICATION"
     assert action.status == "SUPPORTED" and action.basis_refs == ("span:ce-mtu",)
@@ -326,8 +272,6 @@ def test_observation_read_requires_a_live_grant(mode: str, denial: str) -> None:
         host.close(assignment)
     assert not budget.used.get(BudgetResource.NETWORK_READ, 0)
     assert assignment.budget.lease_ref not in budget.reservations
-
-
 
 
 @pytest.mark.parametrize(("operation", "grant", "scope_fields", "args", "forbidden"), [

@@ -269,14 +269,14 @@ async def test_epoch_scope_and_time_control_evidence_reuse() -> None:
     )
     request = route_request()
     (record,) = interpreter.interpret(request, await gateway.read(request))
-    context = EvaluationContext(config_epoch="C1", state_epoch="S1", checker_model_version="bgp-1")
+    context = EvaluationContext(config_epoch="C1", state_epoch="S1", semantic_model_version="bgp-1")
     target = {"case_id": record.case_id, "subject_key": record.subject_key}
 
     assert assess_applicability(record, context, **target) is EvidenceApplicability.APPLICABLE
     for field, wrong_version in (
         ("config_epoch", "C2"),
         ("state_epoch", "S2"),
-        ("checker_model_version", "bgp-2"),
+        ("semantic_model_version", "bgp-2"),
     ):
         other = context.model_copy(update={field: wrong_version})
         assert assess_applicability(record, other, **target) is EvidenceApplicability.NOT_APPLICABLE

@@ -9,9 +9,7 @@ r"""CLI：解析参数、校验输入、调用应用、展示结果。
  ``diagnose`` 默认只预览：把将要提交的 `StartDiagnosisCommand` 与任务解释结果
 打印成 JSON，不连接任何 Engine。加 ``--execute`` 才真正调用 `DiagnosisApplication.start()`。
 
- ``--plan`` 是可选的 **L3 开发测试入口**：给了它会额外跑一次 Verification Agent，
-不给也能启动——那种情况下只完成“解释 → 核定 → 建范围”，这是 Symptom-Driven RCA
-的正常起点。
+ 执行模式默认初始化 Case。使用 ``--live-agents`` 启动开放式诊断与验证委派。
 
  启用模型时，Application 用独立的结构化调用补充确定性解释仍缺少的任务信息。
 模型返回候选，Host 核定任务与授权。
@@ -42,7 +40,6 @@ from anthill.entrypoints.input import (
     ScenarioInput,
     interpret_scenario,
     read_scenario,
-    read_verification_plans,
     scenario_gaps,
 )
 from anthill.entrypoints.pipeline import (
@@ -64,17 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     diagnose = commands.add_parser("diagnose", help="Start or preview an RCA Case")
     diagnose.add_argument("--input", type=Path, required=True, help="Scenario JSON path")
-    agents = diagnose.add_mutually_exclusive_group()
-    agents.add_argument(
-        "--plan",
-        type=Path,
-        default=None,
-        help=(
-            "Optional development-only verification plan JSON. "
-            "Use --live-agents for model-backed diagnosis or omit both to initialize only"
-        ),
-    )
-    agents.add_argument(
+    diagnose.add_argument(
         "--live-agents", action="store_true",
         help="Run the model-backed supervisor, scoping and verifier (requires --state-db)",
     )
@@ -184,7 +171,7 @@ def _command_from_args(args: argparse.Namespace, scenario: ScenarioInput) -> Sta
     )
 
 
-def _preview(command: StartDiagnosisCommand, plans, draft, gaps) -> str:
+def _preview(command: StartDiagnosisCommand, draft, gaps) -> str:
     r"""预览输出：命令 + 确定性解释 + 缺口，不连接任何 Engine。
 
     预览里没有生效策略 $\pi$，因为它只能在连接实验、取得可信节点清单后核定。
@@ -192,7 +179,6 @@ def _preview(command: StartDiagnosisCommand, plans, draft, gaps) -> str:
 
     Args:
         command: 将要提交的启动请求。
-        plans: 可选的开发用验证提案。
         draft: 确定性解释结果（可能留下缺口）。
         gaps: 预览阶段能判定的缺口；执行时会连同节点清单一起重新判定。
     """
@@ -209,8 +195,6 @@ def _preview(command: StartDiagnosisCommand, plans, draft, gaps) -> str:
             "on --execute these gaps are handed to the configured scoping agent; "
             "without one, only a missing symptom blocks the task"
         )
-    if plans:
-        payload["verification_plan"] = [plan.model_dump(mode="json") for plan in plans]
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
@@ -219,9 +203,8 @@ async def _diagnose(args: argparse.Namespace) -> int:
     scenario = read_scenario(args.input)
     if not args.execute:
         command = _command_from_args(args, scenario)
-        plans = read_verification_plans(args.plan) if args.plan is not None else ()
         draft = interpret_scenario(scenario)
-        print(_preview(command, plans, draft, scenario_gaps(scenario, draft)))
+        print(_preview(command, draft, scenario_gaps(scenario, draft)))
         return 0
 
     if not diagnosis_enabled(load_pipeline_config(args.dotenv)):
@@ -229,9 +212,8 @@ async def _diagnose(args: argparse.Namespace) -> int:
         return 0
 
     command = _command_from_args(args, scenario)
-    plans = read_verification_plans(args.plan) if args.plan is not None else ()
     app = build_application(
-        plans=plans, dotenv_path=args.dotenv, state_db=args.state_db,
+        dotenv_path=args.dotenv, state_db=args.state_db,
         live_agents=args.live_agents, model=args.model, scoping_only=args.scoping_only,
         llm_call_limit=args.llm_call_limit, first_action_batch=not args.strict_single_action,
     )

@@ -111,7 +111,7 @@ def _app(tmp_path: Path, model, *, quota_overrides=None, host_policy=None, valid
         allow_model_raw_output=True, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _trace: model,
         validate_conclusion=validate_conclusion,
         quotas={
-            BudgetResource.VERIFY_STEP: 4, BudgetResource.NETWORK_READ: 6,
+            BudgetResource.NETWORK_READ: 6,
             BudgetResource.LLM_CALL: 16, BudgetResource.EVIDENCE_ACCESS: 8,
             BudgetResource.ARCHIVE_SCAN_BYTES: 50_000, BudgetResource.MODEL_RAW_BYTES: 50_000,
             **(quota_overrides or {}),

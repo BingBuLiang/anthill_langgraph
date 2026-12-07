@@ -37,7 +37,7 @@ A failed read, unavailable command, or incomplete capture leaves uncertainty.
 When competing explanations remain viable, explain what the available evidence
 can establish and what would distinguish them.
 
-Assess a simple proposition directly. Preserve intermediate findings,
+Assess a simple proposition directly. Preserve useful intermediate claims,
 contradictions, and unresolved conditions when they help evaluate the mechanism
 or inform subsequent diagnosis. Revise your assessment when its evidential
 basis changes.

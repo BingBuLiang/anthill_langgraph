@@ -25,7 +25,6 @@ from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.references import ReferenceIssue, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import (
     ContextEpochs,
@@ -51,7 +50,6 @@ from anthill.contracts.evidence_access import (
     EvidenceAction,
 )
 from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.goals import (
     VerificationReport,
 )
@@ -114,16 +112,13 @@ class DiagnosisSession:
     budget_revision: int = 0
     case_skill_loads: int = 0
     access: EvidenceAccess | None = None
-    current: dict[str, tuple[AtomicClaim, VerificationFinding, Callable[[], bool]]] = field(
-        default_factory=dict
-    )
     known_hypotheses: set[str] = field(default_factory=set)
     goal_ids: set[str] = field(default_factory=set)
     assignment_hosts: list[VerificationHost] = field(default_factory=list)
     committed_observations: list[ObservationRecord] = field(default_factory=list)
     archive_failed: bool = False
     approved_turn: DiagnosisTurn | None = None
-    formal_result: DiagnosisResult | None = None
+    conclusion_result: DiagnosisResult | None = None
     decision_conflict: bool = False
     read_feedback: ReadFeedback | None = None
     uncommitted_read: ReadFeedback | None = None
@@ -139,7 +134,6 @@ class DiagnosisSession:
         default_factory=dict
     )
     completed_reports: dict[str, VerificationReport] = field(default_factory=dict)
-    historical_findings: dict[str, VerificationFinding] = field(default_factory=dict)
     def read_seconds(self) -> float:
         remaining = self.read_deadline - monotonic()
         seconds = self.model_seconds()
@@ -216,19 +210,6 @@ class DiagnosisSession:
             ),
         )
 
-    def current_pairs(self) -> tuple[tuple[AtomicClaim, VerificationFinding], ...]:
-        return tuple(
-            (claim, finding) for claim, finding, applies in self.current.values() if applies()
-        )
-
-    def refresh_obligations(self) -> None:
-        revised: list[JsonValue] = [
-            item.model_dump(mode="json")
-            for host in self.assignment_hosts
-            for item in host.refresh_obligations()
-        ]
-        if revised:
-            self.trace.append("verification_obligations_revised", {"obligations": revised})
 
     def active_evidence_ids(self) -> frozenset[str]:
         return frozenset(

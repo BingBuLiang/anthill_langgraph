@@ -139,62 +139,6 @@ class HypothesisStatus(StrEnum):
     """候选假设已退役不再跟进（如诊断域迁移或前提条件不再成立）。"""
 
 
-class TruthValue(StrEnum):
-    """单个断言或主张的真值判定。
-
-    负责表示针对单个 Predicate/Claim 进行确定性检查的真值结果。
-
-    状态所属实体:
-        单个 Predicate/Claim 的确定性检查。
-
-    特别不能混同的事:
-        `UNKNOWN` 不等于 `FALSE`（证据不足不代表事实不存在）；
-        `INCONSISTENT` 不等于低概率（表示多源冲突或时序矛盾，不是概率高低）。
-
-    Attributes:
-        TRUE: 确定为真（已有明确充分的肯定证据支持）。
-        FALSE: 确定为假（已有明确充分的否定证据证伪）。
-        UNKNOWN: 证据不足，无法确定真假（注意：UNKNOWN 绝不等于 FALSE）。
-        INCONSISTENT: 证据矛盾/冲突（多源冲突或时序不一致；注意：INCONSISTENT 绝不等于低概率）。
-    """
-
-    TRUE = "TRUE"
-    """确定为真（已有明确充分的肯定证据支持）。"""
-
-    FALSE = "FALSE"
-    """确定为假（已有明确充分的否定证据证伪）。"""
-
-    UNKNOWN = "UNKNOWN"
-    """证据不足，无法确定真假（注意：UNKNOWN 绝不等于 FALSE）。"""
-
-    INCONSISTENT = "INCONSISTENT"
-    """证据冲突或时序不一致（表示存在矛盾，绝不等于低概率）。"""
-
-
-class AssertionPolarity(StrEnum):
-    """原子断言的极性语义。
-
-    表示一个声明断言是正向事实主张还是负向否定主张。
-
-    状态所属实体:
-        原子断言的否定语义。
-
-    特别不能混同的事:
-        否定语义应通过 `NEGATIVE` 极性结合基础谓词来表达，
-        不要额外造一个诸如 `NOT_EXISTS` 之类的谓词。
-
-    Attributes:
-        POSITIVE: 正向肯定断言（主张某事实或关系存在/成立）。
-        NEGATIVE: 负向否定断言（主张某事实或关系不存在/不成立；不要额外造 NOT_EXISTS 谓词）。
-    """
-
-    POSITIVE = "POSITIVE"
-    """正向肯定断言（主张某事实或关系存在/成立）。"""
-
-    NEGATIVE = "NEGATIVE"
-    """负向否定断言（主张某事实不存在/不成立；不要额外造 NOT_EXISTS 谓词）。"""
-
-
 class ObservationStatus(StrEnum):
     """工具实际执行状态。
 
@@ -413,7 +357,7 @@ class EvidenceOrigin(StrEnum):
     2. **配置模式/视图已知**：缺省值的应用位置依赖配置模式（bgpd 视图、
        integrated-vtysh 视图、所属 section/VRF），模式未知则无默认可言；
     3. **可信默认行为模型前提成立**：必须登记一个受信的“协议规范/厂商语义”推导
-       前提（如 `SemanticsProfile`），默认推导不能靠设想；
+       前提，默认推导不能靠设想；
     4. **有确定性推导规则**：默认值必须来自可复用的缺省规则（协议规范或厂商语义），
        不能因为“没看到某行”就顺手编一个默认状态；
     5. **负向前提已闭合**：`OPEN_WORLD` 的配置读取看到“没有某条语句”**不能**证明
@@ -439,42 +383,6 @@ class EvidenceOrigin(StrEnum):
 
     DEFAULT_DERIVED = "DEFAULT_DERIVED"
     """基于协议规范推导的默认值（默认推导绝不能当成显式配置）"""
-
-
-class GoalStatus(StrEnum):
-    """单个验证目标的执行状态。
-
-    负责追踪一个具体验证目标（Verification Goal）的执行进度与收敛结果。
-
-    状态所属实体:
-        一个 Verification Goal 的结果。
-
-    特别不能混同的事:
-        单个验证目标的 `PARTIAL`（部分回答）仅代表该子目标未彻底收敛，
-        绝不是整个 Case 级别的 `ABSTAIN`（弃权）。
-
-    Attributes:
-        PLANNED: 目标已规划，尚未开始执行。
-        IN_PROGRESS: 目标正在执行取证与检查中。
-        ANSWERED: 目标已获得充分证据并给出了明确回答。
-        PARTIAL: 目标仅获得部分答案，未能彻底收敛（注意：PARTIAL 不是 Case 级 ABSTAIN）。
-        BLOCKED: 目标因前置依赖未满足或权限限制而被阻断。
-    """
-
-    PLANNED = "PLANNED"
-    """目标已规划，尚未开始执行。"""
-
-    IN_PROGRESS = "IN_PROGRESS"
-    """目标正在执行取证与检查中。"""
-
-    ANSWERED = "ANSWERED"
-    """目标已获得充分证据并给出了明确回答。"""
-
-    PARTIAL = "PARTIAL"
-    """目标仅获得部分答案（注意：PARTIAL 不是 Case 级 ABSTAIN）。"""
-
-    BLOCKED = "BLOCKED"
-    """目标因前置依赖未满足或权限限制而被阻断。"""
 
 
 class ObjectType(StrEnum):
@@ -546,22 +454,6 @@ class BgpPeerState(StrEnum):
         一次邻居枚举观测中某个邻居的会话状态。
 
     特别不能混同的事:
-        本枚举是**观测域**，不是断言属性域。L3 的 `BgpSessionState` 只列 RFC 4271
-        有限状态机里的状态，用于 Claim 的属性取值；本枚举多一个 `DELETED`——它是
-        设备在邻居被删除后短暂报告的标记，不是 FSM 状态。把 `DELETED` 塞进 FSM
-        会污染断言取值域；把观测硬映射回 FSM 又会丢掉“这个邻居正在消失”这一事实。
-
-        状态值只说明“设备现在这样报告”，不证明邻居曾经建立过会话，也不证明对端
-        可达：`ESTABLISHED` 是会话层面的观测，不是转发平面的连通性结论。
-
-    Attributes:
-        IDLE: 初始状态，拒绝所有入向连接。
-        CONNECT: 等待 TCP 连接建立。
-        ACTIVE: TCP 连接未能建立，正在重试。
-        OPEN_SENT: TCP 已建立，已发送 OPEN 报文。
-        OPEN_CONFIRM: 已收到对端 OPEN 并发送 KEEPALIVE。
-        ESTABLISHED: 会话已建立，可交换 UPDATE。
-        DELETED: 设备报告该邻居刚被删除（短暂标记，不是 FSM 状态）。
     """
 
     IDLE = "Idle"
@@ -586,75 +478,6 @@ class BgpPeerState(StrEnum):
     """设备报告该邻居刚被删除（短暂标记，不是 FSM 状态）。"""
 
 
-class PredicateName(StrEnum):
-    """声明 Checker 要检查的语义谓词类型。
-
-    用于声明断言检查器（Checker）在验证时所要判定的语义关系。
-
-    状态所属实体:
-        声明 Checker 要检查什么。
-
-    特别不能混同的事:
-        在 Registry 中声明某个谓词，仅代表知识模型契约层支持该谓词，
-        并不等于底层已经实现了对应的 Checker 或具备相应的采集 Capability。
-
-    Attributes:
-        EXISTS: 存在性谓词（检查指定实体对象是否存在）。
-        EQUALS: 相等性谓词（检查对象属性是否等于预期值）。
-        IN_SET: 集合归属谓词（检查属性值是否属于指定枚举或集合）。
-            **枚举预留，未注册 Checker**，不得显示为可用（T01 标注）。
-        COMPARE: 数值或关系比较谓词（如大于、小于、范围等关系比较）。
-            **枚举预留，未注册 Checker**，不得显示为可用（T01 标注）。
-        RELATION_EXISTS: 关系存在性谓词（检查两实体间是否存在指定拓扑或依赖关系）。
-            **枚举预留，未注册 Checker**，不得显示为可用（T01 标注）。
-        SET_CONTAINS: 集合包含谓词（检查集合型属性是否包含特定元素）。
-            **枚举预留，未注册 Checker**，不得显示为可用（T01 标注）。
-        POLICY_EVALUATES_TO: 策略求值谓词（检查策略对特定输入的判定结果；
-            Registry 声明 ≠ 已实现 Checker/Capability）。
-    """
-
-    EXISTS = "EXISTS"
-    """存在性谓词（检查指定实体对象是否存在）。"""
-
-    EQUALS = "EQUALS"
-    """相等性谓词（检查对象属性是否等于预期值）。"""
-
-    IN_SET = "IN_SET"
-    """集合归属谓词（检查属性值是否属于指定枚举或集合）。
-
-    **状态：枚举预留。** `build_first_registry()` 未注册本谓词，也没有对应
-    Checker；使用它只会得到 `InvalidClaim`。见 `verification/predicates.py`
-    顶部的能力状态表。
-    """
-
-    COMPARE = "COMPARE"
-    """数值或关系比较谓词（如大于、小于、范围比较等）。
-
-    **状态：枚举预留。** 同 `IN_SET`，未注册、无 Checker。
-    """
-
-    RELATION_EXISTS = "RELATION_EXISTS"
-    """关系存在性谓词（检查两实体间是否存在指定拓扑或依赖关系）。
-
-    **状态：枚举预留。** 未注册、无 Checker。它的落地依赖“配置依赖关系”
-    的真实生产者（`ROUTE_MAP_BOUND_TO_PEER` 等，见 T14）。
-    """
-
-    SET_CONTAINS = "SET_CONTAINS"
-    """集合包含谓词（检查集合型属性是否包含特定元素）。
-
-    **状态：枚举预留。** 同 `IN_SET`，未注册、无 Checker。
-    """
-
-    POLICY_EVALUATES_TO = "POLICY_EVALUATES_TO"
-    """策略求值谓词（Registry 声明 ≠ 已实现 Checker / Capability）。
-
-    **状态：已注册且有 Checker，但运行时缺注入。** Checker 需要
-    `SemanticsProfile`；当前 Host 以空 profile 表构造，实际返回
-    `SEMANTIC_PROFILE_UNCONFIRMED`（见 T01/T11）。
-    """
-
-
 class BudgetResource(StrEnum):
     """资源预算维度。
 
@@ -671,7 +494,6 @@ class BudgetResource(StrEnum):
         NETWORK_READ: 对网络设备的采集或读取操作次数（网络 I/O 成本）。
         LLM_CALL: 对大型语言模型（LLM）的单次请求调用次数。
         LLM_TOKEN: 语言模型调用的 Token 消耗量。
-        VERIFY_STEP: 执行假设验证的独立步骤数。
         SCOPE_PIVOT: 诊断调查范围发生轴转/扩域的次数（各维度不可加成一个整数）。
     """
 
@@ -688,7 +510,6 @@ class BudgetResource(StrEnum):
     LLM_TOKEN = "LLM_TOKEN"
     """语言模型调用的 Token 消耗量。"""
 
-    VERIFY_STEP = "VERIFY_STEP"
     """执行假设验证的独立步骤数。"""
 
     SCOPE_PIVOT = "SCOPE_PIVOT"
@@ -711,13 +532,12 @@ class ConfigSection(StrEnum):
     """BGP daemon 专属配置。"""
 
 
-
 class TargetTimeSemantics(StrEnum):
     r"""`EvaluationContext` 的目标时间语义（$\mu^{time}$）。
 
     该枚举是**验证方声明**，不是证据字段：调用方按 Claim 语义选择如何把
     `target_time` / `target_time_end` 解释成一个目标时间条件。`assess_applicability`
-    只据此做时间**对齐**；“在一段窗口内持续成立”的充分性属于 Checker/需求，
+    时间窗口用于核查已有观测的适用范围，
     不能靠这里的选择凭空获得。
 
     Attributes:

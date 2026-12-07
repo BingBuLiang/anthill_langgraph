@@ -46,7 +46,6 @@ import pytest
 from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
 from anthill.contracts.context import CaseContext
 from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus
 from anthill.contracts.enums import (
@@ -54,13 +53,9 @@ from anthill.contracts.enums import (
     CoverageCompleteness,
     EvidenceOrigin,
     NegativeProofStatus,
-    ObjectType,
-    PredicateName,
-    TruthValue,
 )
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import Coverage, EvaluationContext, EvidenceRecord, VersionAnchor
-from anthill.contracts.findings import VerificationFinding
+from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.scopes import InvestigationScope
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import (
@@ -534,32 +529,3 @@ def test_evidence_detail_only_reads_committed_ledger() -> None:
 # --------------------------------------------------------------------------- #
 # F. 宿主侧按需明细来源：_approved_turn_detail_evidence_ids
 # --------------------------------------------------------------------------- #
-
-
-def _claim() -> AtomicClaim:
-    return AtomicClaim(
-        predicate=PredicateName.EXISTS,
-        subject=ObjectRef(
-            object_type=ObjectType.BGP_PEER,
-            identity={"device": _RTR, "peer": _PEER, "vrf": "default"},
-        ),
-        scope=ClaimScope(device=_RTR),
-    )
-
-
-def _finding(finding_id: str, evidence_refs: list[str]) -> VerificationFinding:
-    return VerificationFinding(
-        finding_id=finding_id,
-        claim_id=f"claim:{finding_id}",
-        evaluation=EvaluationContext(
-            config_epoch="config:2", state_epoch="state:2", checker_model_version="ctx-1"
-        ),
-        predicate_truth=TruthValue.TRUE,
-        assertion_truth=TruthValue.TRUE,
-        evidence_refs=evidence_refs,
-        checker_version="ctx-1",
-    )
-
-
-def _pairs(*findings: VerificationFinding) -> tuple[tuple[AtomicClaim, VerificationFinding], ...]:
-    return tuple((_claim(), finding) for finding in findings)

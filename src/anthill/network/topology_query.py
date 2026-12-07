@@ -274,7 +274,6 @@ def select_topology(
         evaluation = EvaluationContext(
             config_epoch=epochs.config_epoch,
             state_epoch=epochs.state_epoch,
-            checker_model_version="structural-projection",
             semantic_model_version=capability.semantic_model_version,
         )
         status, reason = assess_applicability_detail(

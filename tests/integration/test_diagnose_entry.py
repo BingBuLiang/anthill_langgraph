@@ -5,7 +5,7 @@ r"""诊断入口（CLI -> Case Application -> Verification Agent）的端到端�
 ``.env`` -> `LabEnvironment` -> 运行时节点发现 -> Host 授权
 -> `TaskContract` / `InvestigationScope` -> `VerificationAssignment`
 -> `HypothesisVerificationAgent` -> `GatekeepingReadGateway` -> 假 Docker CLI
--> `ObservationRecord` -> `EvidenceRecord` -> `VerificationFinding` -> `CaseRunResult`
+-> `ObservationRecord` -> `EvidenceRecord` -> `CaseRunResult`
 
 假 CLI 只替换 Docker 进程；argv 组装、超时、解析、授权、预算与判定都是真实代码。
 """
@@ -18,21 +18,18 @@ from pathlib import Path
 
 import pytest
 from gda_fixtures import validate_scripted_turn
-from native_tool_fixture import ScriptedVerificationFixture
 from pydantic import BaseModel
 
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
+from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextPack
-from anthill.contracts.enums import BudgetResource, CaseStatus, TruthValue
+from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.entrypoints.cli import main
 from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.network.adapters.containerlab import ContainerlabReadGateway
-from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteResponse
 from anthill.network.environment import LabEnvironment
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
@@ -96,38 +93,6 @@ def scenario(*, present: bool) -> dict[str, object]:
     }
 
 
-@pytest.fixture
-def route_checker_input(monkeypatch):
-    """Supply typed exact-prefix evidence at the adapter boundary for Checker tests.
-
-    The production Containerlab adapter archives stdout. This fixture provides the
-    separate typed input that formal route verification requires.
-    """
-    original = ContainerlabReadGateway.read
-
-    async def read(adapter, request):
-        observation = await original(adapter, request)
-        if request.operation != READ_BGP_ROUTE or observation.status.value != "SUCCEEDED":
-            return observation
-        assert not observation.truncated
-        assert request.scope.table == "loc_rib"
-        assert request.args["prefix"] == PREFIX
-        assert request.device == "CE"
-        payload = BgpRouteResponse.model_validate({
-            "scope": {"device": request.device, **request.scope.model_dump(exclude_none=True),
-                      **request.args},
-            "routes": [], "completeness": "COMPLETE",
-            "config_epoch": observation.payload["config_epoch"],
-            "state_epoch": observation.payload["state_epoch"],
-        })
-        return observation.model_copy(update={
-            "normalization_status": "READY",
-            "payload": payload.model_dump(mode="json"),
-        })
-
-    monkeypatch.setattr(ContainerlabReadGateway, "read", read)
-
-
 def write_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_cli: Path) -> Path:
     for key in (
         "ANTHILL_NETWORK_MODE",
@@ -162,46 +127,10 @@ def write_scenario(tmp_path: Path, question: str = _DEFAULT_QUESTION) -> Path:
     return path
 
 
-def write_plan(tmp_path: Path, *, device: str = "CE", prefix: str = PREFIX) -> Path:
-    path = tmp_path / "plan.json"
-    path.write_text(
-        json.dumps(
-            [
-                {"action": {
-                    "kind": "EVALUATE",
-                    "claims": [
-                        {
-                            "role": "DECISIVE",
-                            "relevance": "Decide whether the destination is in the Loc-RIB.",
-                            "claim": {
-                                "predicate": "EXISTS",
-                                "subject": {
-                                    "object_type": "BGP_ROUTE",
-                                    "identity": {
-                                        "device": device,
-                                        "vrf": "default",
-                                        "afi_safi": "ipv4",
-                                        "table": "loc_rib",
-                                        "prefix": prefix,
-                                    },
-                                },
-                                "scope": {"device": device},
-                            },
-                        }
-                    ],
-                }}
-            ]
-        ),
-        encoding="utf-8",
-    )
-    return path
-
-
 def diagnose_args(
     tmp_path: Path,
     dotenv: Path,
     *,
-    plan: Path | None = None,
     devices=("CE",),
     question: str = _DEFAULT_QUESTION,
 ):
@@ -215,8 +144,6 @@ def diagnose_args(
         "--case-id",
         "case:entry-test",
     ]
-    if plan is not None:
-        args += ["--plan", str(plan)]
     for device in devices:
         args += ["--request-device", device]
     return args
@@ -247,7 +174,7 @@ def test_preview_needs_no_lab_or_plan(tmp_path, capsys, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("devices", [(), ("CE",)])
-def test_execute_without_a_plan_only_initializes_the_case(
+def test_execute_without_model_only_initializes_the_case(
     tmp_path, capsys, fake_docker, monkeypatch, devices,
 ) -> None:
     fake_docker.configure(scenario(present=False))
@@ -327,28 +254,6 @@ def test_empty_scope_is_reported_instead_of_reading_every_device(
     assert verbs == ["info", "ps"]
 
 
-def test_empty_scope_refuses_device_level_verification(
-    tmp_path, capsys, fake_docker, monkeypatch
-) -> None:
-    fake_docker.configure(scenario(present=False))
-    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-
-    code = main(
-        diagnose_args(
-            tmp_path,
-            dotenv,
-            plan=write_plan(tmp_path),
-            question="Destination is unreachable.",
-        )
-    )
-
-    assert code == 2
-    assert "SCOPE_NOT_READY" in capsys.readouterr().err
-    # 计划不能替范围补出目标：仍然只做了 Engine 核对与节点发现。
-    verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
-    assert verbs == ["info", "ps"]
-
-
 def test_cli_exclusion_reaches_the_contract_without_blocking_reads(
     tmp_path, capsys, fake_docker, monkeypatch
 ) -> None:
@@ -376,15 +281,16 @@ def test_output_spec_shapes_the_presentation_without_inventing_a_conclusion(
         "Choose fault-reason from these categories: route-advertisement, forwarding."
     )
 
-    code = main(diagnose_args(tmp_path, dotenv, plan=write_plan(tmp_path), question=question))
+    code = main(diagnose_args(tmp_path, dotenv, question=question))
 
     assert code == 0, capsys.readouterr().err
-    answer = json.loads(capsys.readouterr().out)["rendered_answer"]
-    assert "answer format: format=LINE_RECORDS" in answer
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "CREATED" and payload["diagnosis_result"] is None
+    answer = payload["rendered_answer"]
+    assert "output spec: format=LINE_RECORDS" in answer
     assert "fields=fault-node;destination-IP;fault-reason" in answer
     assert "reasons=route-advertisement,forwarding" in answer
     # 没有 L5 结论时不得为了凑格式编造 fault-node / fault-reason。
-    assert "不臆造 fault-node / fault-reason 取值" in answer
 
 
 def test_device_outside_the_deployed_lab_is_refused_before_exec(
@@ -392,9 +298,8 @@ def test_device_outside_the_deployed_lab_is_refused_before_exec(
 ) -> None:
     fake_docker.configure(scenario(present=False))
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-    plan = write_plan(tmp_path, device="RR1")
 
-    code = main(diagnose_args(tmp_path, dotenv, plan=plan, devices=("RR1",)))
+    code = main(diagnose_args(tmp_path, dotenv, devices=("RR1",)))
 
     assert code == 2
     assert "not deployed in this lab: RR1" in capsys.readouterr().err
@@ -499,7 +404,6 @@ def test_initialization_without_open_needs_reads_nothing(
     assert not pack["context_needs"]["open"]
 
 
-
 def test_initialization_does_not_fabricate_an_answerable_need(
     tmp_path, capsys, fake_docker, monkeypatch,
 ) -> None:
@@ -555,66 +459,6 @@ def test_resume_rejects_invalid_mode_before_opening_database(
     assert "usage: anthill resume" in error
     for mode in ("--diagnosis", "--project-diagnosis", "--export-graphs"):
         assert mode in error
-
-
-@pytest.mark.parametrize("force_no_progress", [False, True])
-async def test_supervisor_tool_keeps_scope_and_returns_committed_findings(
-    tmp_path, fake_docker, route_checker_input, monkeypatch, force_no_progress,
-):
-    fake_docker.configure(scenario(present=False))
-    environment = LabEnvironment.from_env(
-        dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
-    )
-    store = SQLiteDomainStore(tmp_path / "diagnosis.sqlite")
-    case_id = "case:supervisor"
-    selector = {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib", "prefix": PREFIX}
-
-    class Model(ScriptedVerificationFixture):
-        async def propose(self, role, instructions, payload, schema):
-            if role == "diagnosis.scoping":
-                return schema.model_validate({"seed_hints": ["ISP"]})
-            if role == "diagnosis.verifier":
-                return schema.model_validate({"action": {"kind": "EVALUATE", "claims": [{
-                    "claim": {"subject": {"object_type": "BGP_ROUTE", "identity": {"device": "CE", **selector}},
-                              "predicate": "EXISTS", "scope": {"device": "CE"}},
-                    "role": "DECISIVE", "relevance": "Tests the CE selected route.",
-                }]}})
-            step = payload["diagnosis_revision"]
-            if step in {1, 2} and not force_no_progress:
-                assert payload["feedback"].stop_reason == ("ASSIGNMENT_REJECTED" if step == 1 else "UNSUPPORTED")
-                assert not payload["feedback"].observation_refs
-            if step == 3 and not force_no_progress:
-                context = ContextPack.model_validate(payload["context_pack"])
-                finding = context.finding_summary[0].finding
-                assert finding.assertion_truth is TruthValue.FALSE
-                assert finding.finding_id in payload["feedback"].finding_refs
-                with store.transaction(write=False) as tx:
-                    assert finding.finding_id in {row.finding_id for row in tx.findings(case_id)}
-            if (step == 3 and not force_no_progress) or payload["final_turn"]:
-                return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "The causal mechanism remains open."}})
-            operation = "READ_BGP_PRE_POLICY" if step == 1 or force_no_progress else "READ_BGP_ROUTE"
-            return schema.model_validate({"action": {
-                "kind": "VERIFY_FORMAL", "requested_operation": operation,
-                "goal": {"mode": "premise", "question": "Does the selected route exist?"},
-                "targets": [{"device": "ISP" if step == 0 else "CE", **selector}],
-            }})
-
-    app = VerificationCaseApplication(
-        environment=environment, domain_store=store,
-        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
-        quotas={**DEFAULT_QUOTAS, BudgetResource.NETWORK_READ: 0} if force_no_progress else DEFAULT_QUOTAS,
-    )
-    outcome = await app.start(StartDiagnosisCommand(
-        case_id=case_id, scenario_id="scenario:supervisor",
-        question=f"Destination {PREFIX} is unreachable from CE.", requested_read_devices={"CE"},
-    ))
-    assert outcome.status is CaseStatus.ABSTAINED, outcome.rendered_answer
-    assert len([argv for argv in fake_docker.calls() if argv[2] == "exec"]) == int(not force_no_progress)
-    recovered = recover_diagnosis_trace(store, case_id)
-    assert recovered["checkpoint_status"] == "COMPLETE"
-    assert recovered["events"] == list(outcome.diagnosis_trace)
-    if force_no_progress:
-        assert outcome.diagnosis_trace[-1]["payload"]["stop_code"] == "NO_PROGRESS"
 
 
 @pytest.mark.parametrize("restrict", [False, True])
@@ -857,7 +701,7 @@ async def test_p0a_direct_read_guards_and_feedback(
                 expected_execution = "TIMED_OUT" if mode == "timeout" else "FAILED"
                 assert context.read_feedback.status == expected_execution
                 assert context.read_feedback.error_code == reason
-                assert not context.read_feedback.evidence_refs and not context.finding_summary
+                assert not context.read_feedback.evidence_refs
             return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "ABSTAIN", "reason": "The remaining cause is unknown."}})
 
     allowed_ops = {"READ_BGP_ROUTE"} if mode != "denied-operation" else {"READ_DEVICE_CONFIG"}
@@ -883,7 +727,6 @@ async def test_p0a_direct_read_guards_and_feedback(
     with store.transaction(write=False) as tx:
         observations = tx.observations(case_id)
         evidence = tx.evidence(case_id)
-        assert not tx.findings(case_id)
         _, budget = tx.budget(case_id, "VERIFICATION")
         if mode == "stale":
             assert len(concurrent_revisions) == 1
@@ -993,7 +836,6 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
             context = ContextPack.model_validate(payload["context_pack"])
             assert context.read_feedback is not None
             assert context.read_feedback.status == "SUCCEEDED"
-            assert not context.finding_summary
             assert all(item.fact["kind"] == "raw_cli" for item in context.evidence_summary)
             (summary,) = context.observation_summary
             assert summary.observation_id == context.read_feedback.observation_id
@@ -1032,7 +874,6 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
         (observation,) = tx.observations(case_id)
         _, budget = tx.budget(case_id, "VERIFICATION")
         assert budget.used[BudgetResource.NETWORK_READ] == 1
-        assert not tx.findings(case_id)
         assert all(row.fact["kind"] == "raw_cli" for row in tx.evidence(case_id))
     assert observation.exit_code == 0 and observation.normalization_status == normalization
     if mode == "archive-failure":
@@ -1136,7 +977,6 @@ async def test_p0c_raw_only_evidence_is_recalled_and_inspected_by_diagnosis(
                                line=2, after=2)
             if rev == 8:
                 ranges.append(tuple(reply["requested_range"]))
-                assert not ctx.finding_summary
                 return inspect(operation="read", observation_ids=[obs[0]], stream="stdout", byte_range=ranges[0])
             if rev == 9:
                 assert reply["status"] == "ALREADY_IN_CONTEXT"
@@ -1165,7 +1005,6 @@ async def test_p0c_raw_only_evidence_is_recalled_and_inspected_by_diagnosis(
     assert len([call for call in fake_docker.calls() if "vtysh" in call]) == 2
     reopened = SQLiteDomainStore(store.path)
     with reopened.transaction(write=False) as tx:
-        assert not tx.findings(case_id)
         assert len(tx.evidence(case_id)) == 2
         assert all(row.fact["kind"] == "raw_cli" for row in tx.evidence(case_id))
         assert not tx.spans(case_id)
@@ -1175,13 +1014,11 @@ async def test_p0c_raw_only_evidence_is_recalled_and_inspected_by_diagnosis(
         _, budget = tx.budget(case_id, "VERIFICATION")
         assert budget.used[BudgetResource.NETWORK_READ] == 2
         assert budget.used[BudgetResource.ARCHIVE_SCAN_BYTES] > len(raw) * 4
-        assert budget.used.get(BudgetResource.VERIFY_STEP, 0) == 0
     events = [e for e in result.diagnosis_trace if e["kind"].startswith("evidence_")]
     assert any(e["kind"] == "evidence_window_delivered" for e in events)
     assert "10.1.120.2" not in json.dumps(events)
-    assert not [e for e in result.diagnosis_trace if e["kind"] == "verification_plan"]
+    assert not [e for e in result.diagnosis_trace if e["kind"] == "verification_action_proposed"]
     assert "10.1.120.2" not in json.dumps(result.diagnosis_trace)
-
 
 
 @pytest.mark.parametrize("mode", [
@@ -1385,7 +1222,6 @@ async def test_p1a_scoping_host_admission_and_partial_stops(
     )
     with store.transaction(write=False) as tx:
         assert len(tx.observations(case_id)) == physical
-        assert not tx.findings(case_id)
         assert not tx.topology(case_id).edges
 
 
@@ -1522,8 +1358,7 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
     assert list(invocations.values()) == [3, 1]
     assert sum("vtysh" in call for call in fake_docker.calls()) == 3
     with store.transaction(write=False) as tx:
-        assert len(tx.observations(case_id)) == 3 and not tx.findings(case_id)
-
+        assert len(tx.observations(case_id)) == 3
 
 @pytest.mark.parametrize("tool", ["read_network", "read_cli"])
 async def test_gda_cannot_combine_first_hypothesis_with_a_physical_read(tmp_path, monkeypatch, tool):

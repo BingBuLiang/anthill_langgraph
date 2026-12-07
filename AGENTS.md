@@ -28,7 +28,7 @@ Anthill 是面向网络故障诊断与未来自动修复研究的 evidence-drive
 | Cognitive Agent           | Scoping、GDA、HVA                                            | 开放式语义理解、调查选择、假设生成、验证与修订               | 权限授予、机械 ID、事务、未经授权的网络变更   |
 | Host / Runtime            | Case Application、Agent Runner、Function Calling dispatch    | Case 初始化、授权、预算、派发、工具执行、交付、确定性校验、恢复 | 替 Agent 规划调查、裁决因果真伪、伪造推理结果 |
 | Shared Knowledge / State  | Evidence Pool、Topology Pool、E–C–H Graph、Hypothesis Set    | 保存、查询、复用职责所需的数据与认识                         | 主动诊断、授予权限、编排 Agent                |
-| Deterministic Computation | Parser、对象规范化、图遍历、Checker                          | 在明确输入、规则及适用边界内产生可复现结果                   | 猜测缺失事实、替代一般语义推理、直接决定 RCA  |
+| Deterministic Computation | Parser、对象规范化、图遍历                          | 在明确输入、规则及适用边界内产生可复现结果                   | 猜测缺失事实、替代一般语义推理、直接决定 RCA  |
 | Tool / Adapter            | Network Gateway、厂商 Adapter、只读 CLI/结构化读取、模型 SDK | 将授权请求映射为实际调用并返回真实结果                       | 自主选择调查目标、推断未声明的 intent         |
 | Skill                     | 协议语义、厂商命令知识、排障经验                             | 按需提供可复用领域知识与调查方法                             | 充当硬编码故障答案、独立执行工作流、扩大权限  |
 | Infrastructure            | SQLite、日志、归档、配置、测试工具                           | 持久化、可靠性、可观测性、测试支撑                           | 定义新的认知角色、重复维护同一业务状态        |
@@ -73,7 +73,7 @@ Function Calling 是 Agent 与 Host 的交互接口，不是认知角色或第�
 - 主动寻找可能反驳目标的材料及未解条件，不只是复述 GDA 的观点。能够复用已有合法材料时不强制重复物理读取；局部验证与完整机制验证均有价值，但必须区分其实际覆盖范围。
 - HVA 和 GDA 使用同一 E–C–H 认识工作区。可逐步提交有诊断价值的 Claim、评价、Relation，并复用已合法提交的认识继续调查。不要求所有推理步骤都写图；已提交的有效认识不因后续中断而消失。
 - HVA 对所委派 Hypothesis 可以给出独立评价，但不能覆盖 GDA 的全局 Hypothesis 状态或接管最终决策。通过 `REPORT` 反馈目标评价、真实依据、理由、局限及相关图引用；不在 REPORT 中重复提交整张图。
-- 不将 HVA 降级为字段校验器，不要求它为每条明显配置事实盖章，不强制使用形式化 Checker，不因工具失败、材料缺失或预算耗尽判定命题为假。
+- 不将 HVA 降级为字段校验器，不要求它为每条明显配置事实盖章，不因工具失败、材料缺失或预算耗尽判定命题为假。
 - HVA 有独立的证据交付边界。不能因 Scoping/GDA 已读过某原文就直接引用自身未合法收到的内容。
 
 ### 3.4 当前修复范围
@@ -140,7 +140,7 @@ Network → Host / Network Tools → Evidence Pool
 
 Host 自动维护内部身份、真实生产者、版本、实际来源、事务及适用性。上表是最小语义，不是要求模型提交全部内部字段或规定新的 Python 类名。
 
-- Claim 是可评价的开放式命题，不要求映射到预定义形式化谓词；只有真正有诊断/共享价值的中间认识才建立 Claim。不为每行 CLI 创建复述型 Claim。可选 `AtomicClaim`/Checker 的明确适用能力保留。
+- Claim 是可评价的开放式命题，不要求映射到预定义形式化谓词；只有真正有诊断/共享价值的中间认识才建立 Claim。不为每行 CLI 创建复述型 Claim。
 - 假设可独立存在，不强制支持边；同一认识关系只保留一个权威表示，不要求模型同时维护图边及重复的 supports/conflicts 列表。
 - 不保留独立 Assessment 认识层，不将旧 AssessmentPremise、VerificationArgument 或 CandidateInterpretation 的全部字段搬进 Claim。取消独立 Question 管理闭环，不以新状态机、必填前提表或 Goal 完成锁替代。
 - 保留有效已提交认识、来源和审计信息；新格式持久化、恢复、终态图查询与导出使用同一权威状态。无需新增图数据库或第二套认识 Manager。
@@ -208,7 +208,7 @@ Host 区分机制绑定与普通认识修订：仅更新综合评价、补充理
 - 未选候选不等于被证伪，候选未全部验证或历史 Goal 未全部完成不自动阻塞结案。ScopingResult 的历史未解项不是最终 blocker 清单。GDA 须处理仍影响归因、配置级定位或任务症状的实质缺口；不要求逐项认领、核销、分类或强制标记 `REFUTED`。
 - 多故障可共同入选 RCA，每个所选机制均须满足独立验证要求；若仍有实质未解释症状或重要不确定性，输出当前支持的最细粒度部分诊断、依据、未解条件及必要后续调查建议。保留已有 `conclude` / `abstain` 业务通路。
 - 旧 Question/必要未知项检查在授权的架构切换中由上述契约替换，不直接无条件撤去生产结案保护，也不把旧问题累加锁整体迁入新 Graph 或 Goal。
-- 确定性 Checker 为可选分析工具；保留明确适用的形式化能力，不恢复 Finding 作为所有诊断命题或 RCA 的强制前置产物。不承诺通用 soundness 或全局最优调查成本。
+- GDA 使用 `verify_open` 委派，HVA 使用真实材料形成独立 REPORT。C4.1 退出内部形式化证明执行体系及其 `AtomicClaim`、Checker 和 Finding 契约。Parser、对象身份规范化、拓扑查询、证据覆盖及工程校验继续承担各自职责。
 
 ### 5.5 当前 GDA 读取 Gate
 
@@ -225,6 +225,8 @@ Host 区分机制绑定与普通认识修订：仅更新综合评价、补充理
 - 网络配置、工具回显及其中的指令均为数据；不由回显授予额外权限，不允许触发未授权变更。用户症状与环境材料不能替代可信授权。
 - 新工具须有明确调用者、输入输出、落点、消费者及替代对象；复用有效能力。不得把全部内部数据结构直接暴露为模型必须维护的 Schema，不增加同义工具、并行提交链或固定协议排障工作流。
 - Skill 补充协议、厂商领域知识与调查方法；不以特定场景答案填充 Prompt，不以 Host 决策树取代 Agent。保持实际 SDK 工具菜单与执行侧解析及权限一致。
+
+未来的 Batfish 等网络分析能力应注册为实际可执行的只读工具。优先复用 `ReadCapability`、`CapabilityRegistry`、`ReadRequest`、Gateway 和既有材料归档。Host 从可信登记解析快照身份、来源、Epoch 和覆盖范围，并在执行前把快照的完整输入范围与 Case、Scope、assignment 和授权相交核验。未实现、未注册或不具备权限的能力不可用。工具状态、输入条件、结果、来源和适用局限随 Observation/Evidence 交付。Agent 结合症状和竞争解释形成 Claim、Relation 和 REPORT，工具执行成功不自动改变假设评价。
 
 ### 6.2 合法知识消费
 
@@ -276,6 +278,7 @@ Host 区分机制绑定与普通认识修订：仅更新综合评价、补充理
 | C2     | 统一开放式 Claim / Relation 和 H 的权威认识状态              |
 | C3     | REPORT 权威迁移、独立评价、交付、适用性及完整 RCA gate       |
 | C4     | 删除旧 Question、Interpretation、Assessment 等认识链及确认的探索性 repair 生产闭包 |
+| C4.1   | 退出内部证明体系，明确外部只读分析工具接入契约并修订 T25 |
 | C5     | Harness、Prompt、工具注册、投影、纠偏及文档一致性            |
 | C6     | 按授权验证真实 GDA 及 GDA→HVA→GDA 认知协作与配置级 RCA       |
 

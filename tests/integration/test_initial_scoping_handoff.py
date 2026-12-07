@@ -422,7 +422,6 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     pack = model.first_gda["context_pack"]
     [window] = delivered
     assert pack["evidence_summary"]
-    assert not pack["finding_summary"]
     assert not pack.get("knowledge_slices")
     assert any(
         row["skill_id"] == "diagnostic.ospf" and not row.get("loaded_sections")
@@ -454,7 +453,7 @@ async def test_ospf_initial_handoff_with_distinct_actor_receipts(
     assert event_rows(result, "scoping_knowledge_delivered")
     assert Counter(call[-1] for call in fake_docker.calls() if "exec" in call) == {CLI: 1}
     with store.transaction(write=False) as tx:
-        assert tx.evidence(result.case_id) and not tx.findings(result.case_id)
+        assert tx.evidence(result.case_id)
         assert not tx.spans(result.case_id)
         assert source == f"receipt:{child_delivery['receipt_id']}"
         assert (child_delivery["start_byte"], child_delivery["end_byte"]) == (0, len(RAW.encode()))
@@ -625,7 +624,7 @@ async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_d
     )
     assert not model.first_gda["context_pack"].get("observation_summary")
     with store.transaction(write=False) as tx:
-        assert not tx.observations(result.case_id) and not tx.findings(result.case_id)
+        assert not tx.observations(result.case_id)
 
 
 @pytest.mark.parametrize(
@@ -984,7 +983,7 @@ async def test_raw_only_fallback_respects_output_and_access_policy(
     )
     pack = model.first_gda["context_pack"]
     assert "evidence_access_feedback" not in pack
-    assert pack["evidence_summary"] and not pack["finding_summary"]
+    assert pack["evidence_summary"]
     assert pack["scoping_result"]["outcome"] == outcome
     if raw and raw_enabled:
         receipts = event_rows(result, "evidence_window_delivered")

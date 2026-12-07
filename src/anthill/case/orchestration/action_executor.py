@@ -93,17 +93,7 @@ class DiagnosisActionExecutor:
         )
         session.scope = candidate
         for host in session.assignment_hosts:
-            revised = host.revise_scope(session.scope)
-            if revised:
-                session.trace.append(
-                    "verification_obligations_revised",
-                    {
-                        "scope_ref": session.scope.scope_id,
-                        "scope_revision": session.scope.revision,
-                        "obligations": [item.model_dump(mode="json") for item in revised],
-                    },
-                )
+            host.revise_scope(session.scope)
         session.assignment_hosts.clear()
-        session.current.clear()
         self.progress.record_progress(scope_changed=True)
         return f"SCOPE_REVISED: {session.scope.scope_id} revision {session.scope.revision}"

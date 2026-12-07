@@ -18,21 +18,15 @@ from anthill.case.orchestration.diagnosis import (
     _cli_admission_issue,
 )
 from anthill.contracts.case import DiagnosisGoal, TaskContract
-from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
-    EpochMatch,
-    FindingSummary,
     PackContextNeeds,
     PackTopology,
     PackScope,
     PackTaskConstraints,
 )
-from anthill.contracts.enums import ObjectType, PredicateName, TruthValue
 from anthill.contracts.errors import CliCommandDenied
-from anthill.contracts.evidence import EvaluationContext
-from anthill.contracts.findings import VerificationFinding
 from anthill.contracts.scopes import ScopeReadiness
 
 
@@ -51,29 +45,7 @@ def _task(
     )
 
 
-def _finding_summary(finding_id: str, device: str) -> FindingSummary:
-    claim = AtomicClaim(
-        predicate=PredicateName.EXISTS,
-        subject=ObjectRef(
-            object_type=ObjectType.BGP_ROUTE,
-            identity={"device": device, "prefix": "10.10.10.0/24", "vrf": "default"},
-        ),
-        scope=ClaimScope(device=device),
-    )
-    finding = VerificationFinding(
-        finding_id=finding_id,
-        claim_id=f"claim:{finding_id}",
-        evaluation=EvaluationContext(
-            config_epoch="C1", state_epoch="S1", checker_model_version="bgp-1"
-        ),
-        predicate_truth=TruthValue.TRUE,
-        assertion_truth=TruthValue.TRUE,
-        checker_version="bgp-1",
-    )
-    return FindingSummary(claim=claim, finding=finding, epoch_match=EpochMatch.MATCH)
-
-
-def _pack(*, finding_summaries: tuple[FindingSummary, ...] = ()) -> ContextPack:
+def _pack() -> ContextPack:
     return ContextPack(
         case_id="case:t",
         diagnosis_goal=DiagnosisGoal.single_symptom("destination unreachable"),
@@ -100,7 +72,6 @@ def _pack(*, finding_summaries: tuple[FindingSummary, ...] = ()) -> ContextPack:
         topology=PackTopology(),
         context_needs=PackContextNeeds(revision=0),
         evidence_summary=(),
-        finding_summary=finding_summaries,
         available_capabilities=(),
         budget_stage="VERIFICATION",
         remaining_budget={},

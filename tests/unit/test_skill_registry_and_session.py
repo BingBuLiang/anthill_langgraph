@@ -379,7 +379,6 @@ async def test_reused_feedback_reaches_actual_diagnosis_model_input() -> None:
     class ProjectedPack:
         investigation_scope = SimpleNamespace(scope_id="scope:fixture", revision=0)
         case_id = "case:test"
-        finding_summary = ()
         available_capabilities = ()
 
         def __init__(self) -> None:

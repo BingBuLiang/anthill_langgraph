@@ -100,44 +100,9 @@ class ScopeReadiness(StrEnum):
 class InvestigationTarget(StrictModel):
     r"""一个具体的“打算查看哪里”的精确目标；`None` 表示**未指定**，不是“任意”。
 
-    **为什么要覆盖全部已注册对象的身份键**
+    精确授权使用 `matches_exactly()` 比较设备与各维度。读取时由 Host
+    按受支持的操作校验参数，比较实际读取范围及委派范围。
 
-    目标授权是**精确匹配**（`matches_exactly()` 逐字段比较，未指定只匹配未指定）。
-    因此目标模型必须能表达对象身份里的每一个身份键；否则一个**完整合法**的对象
-    身份会因为“目标里没有这个字段”而无法构造目标，调用方只能得到一个 `None`，
-    最终被误判成 `OUT_OF_GRANTED_SCOPE` —— 看起来像越权，实际是模型表达力不足。
-
-    身份键到目标字段的映射是**按对象类型显式定义**的，见
-    `verification/objects.py::investigation_selectors()`：
-
-    | `ObjectType` | 身份键 → 目标字段 |
-    | --- | --- |
-    | `DEVICE` | `device` |
-    | `INTERFACE` | `name` → `interface` |
-    | `BGP_ROUTE` | `vrf` / `afi_safi` / `table` / `prefix` |
-    | `BGP_PEER` | `vrf` / `afi_safi` / `peer` |
-    | `ROUTING_POLICY` | `vrf` / `afi_safi` / `stage` / `policy_name` |
-    | `ROUTE_MAP_ENTRY` | `policy_name` / `sequence` |
-    | `VRRP_INSTANCE` | `interface` / `vrid` / `family` |
-
-    **`INTERFACE.name → interface` 是唯一映射，不额外引入 `name` 字段**
-
-    `INTERFACE` 的身份键叫 `name`，但目标里表示“同一件事”的字段叫 `interface`。
-    如果为了省事在目标里再加一个 `name`，同一个概念就会有两个字段，且
-    `name` 在别的对象类型里没有意义（`BGP_ROUTE` 没有 `name`）。所以映射只做
-    一次改名，并限定在 `INTERFACE` 上。
-
-    **类型不做“随手转换”**
-
-    `vrid`、`sequence` 是整数身份键，这里保持整数并沿用与身份一致的取值约束
-    （`vrid ∈ [1, 255]`、`sequence > 0`）；不自动补默认值，也不把它们静默降级成
-    字符串。缺身份键时应在对象 schema 层报 `IncompleteObjectIdentity`，由调用方
-    走对象发现，而不是在这里猜一个接口名或 VRID。
-
-    **表达成功不等于授权**
-
-    Schema 能表达某个目标，**不代表** Host 自动授予读取资格：授权仍由
-    `VerificationAssignment.granted_scope` 与 `InvestigationScope.admits()` 决定。
     """
 
     device: str = Field(min_length=1)
@@ -243,7 +208,7 @@ class ContextNeedKind(StrEnum):
     上下文需求描述“还缺哪类上下文”，不是一条可执行查询，也不是一个待验证断言：
 
     \[
-    \text{ContextNeed}\neq\text{AtomicClaim},
+    \text{ContextNeed}\neq\text{Claim},
     \qquad
     \text{ContextNeed}\neq\text{Gateway request}.
     \]
@@ -435,7 +400,7 @@ class ScopePrior(StrictModel):
     - 设备名仍要与可信节点清单绑定，并与 `CanRead` 求交；未授权设备只能进入
       `frontier_targets`，不能因此获得读取权限；
     - `fault_search_targets` 仍要扣除 `excluded_fault_targets`；
-    - 协议域只是“先看哪里”的提示，不证明存在对应 Checker 或 Capability；
+    - 协议域只是“先看哪里”的提示，不声明可执行的只读能力；
     - 候选机制领域与上下文需求都只是调查方向，不构成假设，也不构成 Evidence。
 
     **三类建议回答不同的问题**
@@ -605,7 +570,7 @@ class InvestigationScope(StrictModel):
     - `observation_targets` 不是读取白名单：设备可观测不等于 `CanRead`。
     - 空 `observation_targets` 不是“全部可读设备”：它是“还不知道查哪里”。
     - `fault_search_targets` 不是“疑似故障设备”：它只表示“允许把故障归因到这里”。
-    - `protocol_domains` 不是能力声明：它不证明存在对应 Checker 或 Capability。
+    - `protocol_domains` 不是能力声明：它不声明可执行的只读能力。
     - 空 `protocol_domains` 不是缺口：协议未知是合法的认知状态，它不阻止范围 `READY`。
     - `candidate_domains` 不是疑似故障：它只说明“这类机制值得看”，不是假设。
     - `context_need_seeds` 不是待验证断言：它描述“还缺什么上下文”，不是 Claim；

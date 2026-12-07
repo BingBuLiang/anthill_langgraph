@@ -207,7 +207,6 @@ def test_context_pack_carries_intents_and_round_trips() -> None:
             _task(reported_context=(_assumption("no NAT."),))
         ),
         evidence_summary=(),
-        finding_summary=(),
         available_capabilities=(),
         budget_stage="INITIALIZATION",
         remaining_budget={},

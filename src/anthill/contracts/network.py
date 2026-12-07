@@ -146,7 +146,7 @@ class ReadRequest(StrictModel):
 
     **特别不能混同的事**
 
-    - `request_id` 不是 `finding_id`、`evidence_id` 或 `observation_id`。
+    - `request_id` 与 `evidence_id`、`observation_id` 分属不同命名空间。
     - `case_id` 不是设备标识，也不是 Claim 身份。
     - 请求合法不等于执行成功；执行状态属于 Gateway/Observation 层。
     - 请求合法不等于结果覆盖完整；Coverage 由 L2 证据处理组件声明。

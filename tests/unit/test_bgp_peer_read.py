@@ -18,7 +18,6 @@ import json
 import pytest
 
 from anthill.contracts.enums import (
-    BgpPeerState,
     CoverageCompleteness,
     EvidenceOrigin,
     EvidenceReadStatus,
@@ -41,8 +40,6 @@ from anthill.network.capabilities import (
 from anthill.network.frr import (
     compile_read,
 )
-from anthill.verification.facts import PEER_EQUALS_ATTRIBUTES, BgpPeerFact, peer_attribute_snapshot
-from anthill.verification.objects import BgpSessionState
 
 PEER = "192.0.2.2"
 CASE = "case-peer"
@@ -235,14 +232,6 @@ def test_established_peer_becomes_one_observed_session_fact() -> None:
         "last_reset_reason": "Cease/Administrative Shutdown",
     }
     # 事实必须能被 L3 的事实模型解释，否则 Checker 只能猜键。
-    assert peer_attribute_snapshot(draft.fact) == BgpPeerFact(
-        peer=PEER,
-        session_state=BgpSessionState.ESTABLISHED,
-        remote_as=65001,
-        local_as=65000,
-        last_reset_reason="Cease/Administrative Shutdown",
-    )
-
 
 def test_partial_detail_is_a_witness_but_not_a_complete_observation() -> None:
     result = capability().interpret_payload(
@@ -291,28 +280,6 @@ def test_request_without_a_peer_is_rejected_before_execution() -> None:
 
 
 # ------------------------------------------------------------------ fact schema
-
-
-def test_every_fsm_state_is_assertable_and_deleted_is_not() -> None:
-    assert {state.value for state in BgpSessionState} == {
-        state.value for state in BgpPeerState if state is not BgpPeerState.DELETED
-    }
-
-
-def test_fact_model_is_closed_and_rejects_deleted() -> None:
-    assert peer_attribute_snapshot({"peer": PEER, "session_state": "Established"}) is not None
-    # 多出的键说明产出方与本模型对不上：不静默忽略。
-    assert peer_attribute_snapshot(
-        {"peer": PEER, "session_state": "Established", "uptime": "1d"}
-    ) is None
-    # Deleted 不属于断言属性域。
-    assert peer_attribute_snapshot({"peer": PEER, "session_state": "Deleted"}) is None
-
-
-def test_only_session_state_is_checkable_by_equals_this_round() -> None:
-    assert PEER_EQUALS_ATTRIBUTES == frozenset({"session_state"})
-    # 能保存不等于能裁决：其余字段仍在事实模型里，但不在白名单。
-    assert {"remote_as", "local_as", "last_reset_reason"} <= set(BgpPeerFact.model_fields)
 
 
 # ------------------------------------------------------- observation → evidence

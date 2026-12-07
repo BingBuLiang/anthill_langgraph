@@ -13,7 +13,6 @@ import pytest
 
 from anthill.entrypoints.bootstrap import build_application
 from anthill.entrypoints.cli import main
-from anthill.entrypoints.input import read_verification_plans
 from anthill.network.containerlab import LabConfigurationError
 
 _ENV_KEYS = (
@@ -29,39 +28,6 @@ def scenario_file(tmp_path: Path, **task) -> Path:
     path = tmp_path / "case.json"
     path.write_text(
         json.dumps({"scenario_id": "scenario:f1", "task": {"id": 1, **task}}),
-        encoding="utf-8",
-    )
-    return path
-
-
-def plan_file(tmp_path: Path, *, prefix: str = "10.10.10.0/24"):
-    path = tmp_path / "plan.json"
-    path.write_text(
-        json.dumps(
-            {"action": {
-                "kind": "EVALUATE",
-                "claims": [
-                    {
-                        "role": "DECISIVE",
-                        "relevance": "Decide whether the prefix is in the Loc-RIB.",
-                        "claim": {
-                            "predicate": "EXISTS",
-                            "subject": {
-                                "object_type": "BGP_ROUTE",
-                                "identity": {
-                                    "device": "CE",
-                                    "vrf": "default",
-                                    "afi_safi": "ipv4",
-                                    "table": "loc_rib",
-                                    "prefix": prefix,
-                                },
-                            },
-                            "scope": {"device": "CE"},
-                        },
-                    }
-                ],
-            }}
-        ),
         encoding="utf-8",
     )
     return path
@@ -135,39 +101,17 @@ def test_missing_input_file_is_reported(tmp_path, capsys) -> None:
     assert "anthill:" in capsys.readouterr().err
 
 
-def test_invalid_plan_file_is_rejected(tmp_path, capsys) -> None:
-    path = tmp_path / "bad-plan.json"
-    path.write_text(
-        '[{"action": {"kind": "STOP", "reason": "done"}, "unexpected": true}]', encoding="utf-8"
-    )
+def test_retired_plan_flag_is_rejected_before_database_open(tmp_path):
+    from anthill.entrypoints.cli import build_parser
 
-    code = main(
-        [
-            "diagnose",
-            "--input",
-            str(scenario_file(tmp_path)),
-            "--plan",
-            str(path),
-            "--request-device",
-            "CE",
-        ]
-    )
-
-    assert code == 2
-    assert "anthill:" in capsys.readouterr().err
-
-
-def test_read_verification_plans_accepts_single_object_and_rejects_empty(tmp_path) -> None:
-    single = plan_file(tmp_path)
-    plans = read_verification_plans(single)
-    assert len(plans) == 1
-    assert plans[0].action.kind == "EVALUATE"
-    assert plans[0].action.claims[0].role == "DECISIVE"
-
-    empty = tmp_path / "empty.json"
-    empty.write_text("[]", encoding="utf-8")
-    with pytest.raises(ValueError, match="no proposals"):
-        read_verification_plans(empty)
+    state_db = tmp_path / "case.db"
+    with pytest.raises(SystemExit) as rejected:
+        build_parser().parse_args([
+            "diagnose", "--input", "scenario.json", "--execute",
+            "--state-db", str(state_db), "--plan", "archived-plan.json",
+        ])
+    assert rejected.value.code == 2
+    assert not state_db.exists()
 
 
 def test_bootstrap_requires_deployed_lab_configuration(tmp_path, monkeypatch) -> None:
@@ -176,7 +120,7 @@ def test_bootstrap_requires_deployed_lab_configuration(tmp_path, monkeypatch) ->
     missing = tmp_path / "missing.env"
 
     with pytest.raises(LabConfigurationError, match="missing"):
-        build_application(plans=read_verification_plans(plan_file(tmp_path)), dotenv_path=missing)
+        build_application(dotenv_path=missing)
 
 
 def test_bootstrap_builds_application_from_dotenv(tmp_path, monkeypatch) -> None:
@@ -190,6 +134,6 @@ def test_bootstrap_builds_application_from_dotenv(tmp_path, monkeypatch) -> None
         encoding="utf-8",
     )
 
-    app = build_application(plans=read_verification_plans(plan_file(tmp_path)), dotenv_path=path)
+    app = build_application(dotenv_path=path)
 
     assert hasattr(app, "start")

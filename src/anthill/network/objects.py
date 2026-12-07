@@ -1,13 +1,7 @@
-r"""网络对象身份架构与作用域一致性校验（L3 Object Schema Registry）。
-
-本模块实现了设计文档 4.3 节所述的 Object Schema Catalog（$\mathcal S_O$），
-负责将未校验的原始字典对象引用（`ObjectRef`）转换为强类型的确定性网络对象身份（`ObjectIdentity`），
-并严格校验 `ObjectRef` 与断言作用域 `ClaimScope` 之间的语义一致性与细化约束。
-"""
+"""Canonical identity schemas for network objects used by Topology and Scoping."""
 
 import json
 from collections.abc import Mapping
-from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address
 from typing import Annotated, Literal
 
@@ -15,8 +9,8 @@ from pydantic import BeforeValidator, Field, IPvAnyAddress, ValidationError, mod
 
 from anthill.contracts.addressing import RoutePrefix
 from anthill.contracts.base import StrictModel
-from anthill.contracts.claims import AtomicClaim, ClaimScope, ObjectRef
-from anthill.contracts.enums import ObjectType, PrefixQuerySemantics
+from anthill.contracts.claims import ObjectRef
+from anthill.contracts.enums import ObjectType
 from anthill.contracts.errors import ContractViolation
 
 type IPFamily = Literal["ipv4", "ipv6"]
@@ -186,7 +180,7 @@ class DeviceIdentity(ObjectIdentity):
     \]
 
     否则同一个 `ObjectType` 会同时承担两种身份语义：在 L1 里是“某台设备”，
-    在 L3 Checker 里又变成“需要接口名的具体端口”。用户报告“CE 与 ISP 相连”时
+    可在更精细的拓扑中标识具体接口。用户报告“CE 与 ISP 相连”时
     确实没有接口信息，正确的表达是设备级连接（`REPORTED_CONNECTIVITY`），
     而不是一个缺接口名的 `INTERFACE`。
 
@@ -341,34 +335,6 @@ class BgpRouteIdentity(ObjectIdentity):
         parts.append(str(self.prefix))
         return json.dumps(parts, separators=(",", ":"))
 
-    def proof_domain(self, semantics: PrefixQuerySemantics) -> str:
-        r"""生成带前缀查询语义的**证明域**（Coverage Domain）。
-
-        与 `domain`（对象身份域，6/7 段）不同，证明域把查询语义作为
-        判别维度追加到末尾：
-
-        ```text
-        ["BGP_ROUTE", device, vrf, afi_safi, table, prefix, semantics]
-        ```
-
-        （带 Peer 的逐 Peer 视图在 `prefix` 前含 `peer` 段。）
-
-        同一前缀在不同语义下的证据落在不同证明域：`EXACT_PREFIX` 的“空结果”
-        与 `COVERING_PREFIXES` 的“空结果”含义不同，永远不能互相顶替。
-        需求层、Support 判定与能力层都必须用同一个证明域对齐。
-
-        Args:
-            semantics: 本次验证采用的查询语义。
-
-        Returns:
-            规范化后的证明域字符串。
-        """
-        parts = ["BGP_ROUTE", self.device, self.vrf, self.afi_safi, self.table]
-        if self.peer is not None:
-            parts.append(str(self.peer))
-        parts.append(str(self.prefix))
-        parts.append(semantics.value)
-        return json.dumps(parts, separators=(",", ":"))
 
 
 class IpRouteIdentity(ObjectIdentity):
@@ -416,51 +382,8 @@ class IpRouteIdentity(ObjectIdentity):
             separators=(",", ":"),
         )
 
-    def proof_domain(self, semantics: PrefixQuerySemantics) -> str:
-        r"""生成带查询语义的证明域（Coverage Domain）。
-
-        查询语义决定"空结果意味着什么"：`EXACT_PREFIX` 的"FIB 里没有这条前缀"
-        与 `FULL_TABLE` 的"表里没有这条前缀"是有区别的，因此语义进入证明域，
-        不同语义的空结果永远不能互相顶替。
-        """
-        return json.dumps(
-            [
-                "IP_ROUTE",
-                self.device,
-                self.vrf,
-                self.afi_safi,
-                self.table,
-                str(self.prefix),
-                semantics.value,
-            ],
-            separators=(",", ":"),
-        )
 
 
-def default_route_query_semantics(prefix: RoutePrefix) -> PrefixQuerySemantics:
-    r"""按前缀性质确定 `EXISTS(BGP_ROUTE, ...)` 的概率语义（确定性规则）。
-
-    - **宿主前缀**（IPv4 `/32`、IPv6 `/128`）：断言的是“目标（主机/地址）是否
-      被 Loc-RIB 覆盖/可达”，不是“存在一条 `/32` 的精确路由”。因此采用
-      `COVERING_PREFIXES` 语义：只要存在任意覆盖该地址的前缀（含 `/32` 本身）
-      即成立。这**既不是**把主机推断成某个具体 `/24`（不做任意前缀推断），
-      **也不是**把主机查询降级成一次只能证明 `/32` 缺席的精确查询。
-    - **真实网络前缀**（如 `/24`、`/30`）：断言的是“该网络自身作为一条路由
-      存在”，采用 `EXACT_PREFIX` 语义。
-
-    该规则对前缀本身确定性判定（`prefixlen == max_prefixlen` 即宿主前缀），
-    不依赖 LLM、不读取 Ground Truth，前景规划层与 Checker 据此推导出**相同**
-    的证明域。
-
-    Args:
-        prefix: 已规范化的路由网络前缀。
-
-    Returns:
-        该前缀在 `EXISTS(BGP_ROUTE)` 下应采用的查询语义。
-    """
-    if prefix.prefixlen == prefix.max_prefixlen:
-        return PrefixQuerySemantics.COVERING_PREFIXES
-    return PrefixQuerySemantics.EXACT_PREFIX
 
 
 class BgpPeerIdentity(ObjectIdentity):
@@ -562,8 +485,6 @@ class RouteMapEntryIdentity(ObjectIdentity):
     sequence: IdentityNumber = Field(gt=0)
 
 
-VRRP_PRIORITY_MIN = 0
-VRRP_PRIORITY_MAX = 255
 
 
 class VrrpInstanceIdentity(ObjectIdentity):
@@ -610,35 +531,6 @@ class VlanIdentity(ObjectIdentity):
     vlan_id: IdentityNumber = Field(ge=1, le=4094)
 
 
-class BgpSessionState(StrEnum):
-    r"""BGP 对等体会话状态枚举（RFC 4271 BGP Finite State Machine）。
-
-    定义 BGP 邻居连接生命周期中的规范化会话状态：
-    - `Idle`：初始状态，拒绝所有入向连接；
-    - `Connect`：等待 TCP 连接建立；
-    - `Active`：TCP 连接未能建立，尝试重试；
-    - `OpenSent`：TCP 连接已建立，已发送 OPEN 报文；
-    - `OpenConfirm`：已收到对端 OPEN 报文并发送 KEEPALIVE；
-    - `Established`：BGP 会话正式建立，可正常交换 UPDATE 报文。
-
-    **这是断言属性域，不是观测域**：设备还可能报告 `Deleted` 这类非 FSM 的短暂
-    标记，它属于观测（`anthill.contracts.enums.BgpPeerState`），不进本枚举。
-    把观测状态直接当属性取值，会让“邻居正在消失”变成一个合法断言值。
-    """
-
-    IDLE = "Idle"
-    CONNECT = "Connect"
-    ACTIVE = "Active"
-    OPEN_SENT = "OpenSent"
-    OPEN_CONFIRM = "OpenConfirm"
-    ESTABLISHED = "Established"
-
-
-_ATTRIBUTE_TYPES: Mapping[ObjectType, Mapping[str, type[StrEnum]]] = {
-    ObjectType.BGP_PEER: {"session_state": BgpSessionState},
-}
-
-
 _DEFAULT_SCHEMAS: Mapping[ObjectType, type[ObjectIdentity]] = {
     ObjectType.DEVICE: DeviceIdentity,
     ObjectType.INTERFACE: InterfaceIdentity,
@@ -650,89 +542,6 @@ _DEFAULT_SCHEMAS: Mapping[ObjectType, type[ObjectIdentity]] = {
     ObjectType.VRRP_INSTANCE: VrrpInstanceIdentity,
     ObjectType.VLAN: VlanIdentity,
 }
-_SCOPE_FIELDS = ("device", "vrf", "afi_safi", "table")
-
-#: 对象身份键 → `InvestigationTarget` 字段名的**显式**映射。
-#:
-#: 只有这里列出的键会被投影到目标上，键名不会跨对象类型复用：`INTERFACE.name`
-#: 在这里改名为 `interface`，而 `ROUTE_MAP_ENTRY` 的 `name`（如果有）不会被
-#: 误当成接口名，因为映射是按 `ObjectType` 查表的。
-_TARGET_SELECTOR_FIELDS: Mapping[ObjectType, Mapping[str, str]] = {
-    ObjectType.DEVICE: {},
-    ObjectType.INTERFACE: {"name": "interface"},
-    ObjectType.BGP_ROUTE: {
-        "vrf": "vrf",
-        "afi_safi": "afi_safi",
-        "table": "table",
-        # 只有逐 Peer 视图才有这个键；`loc_rib` 的身份里没有它，投影时跳过。
-        "peer": "peer",
-        "prefix": "prefix",
-    },
-    ObjectType.IP_ROUTE: {
-        "vrf": "vrf",
-        "afi_safi": "afi_safi",
-        "table": "table",
-        "prefix": "prefix",
-    },
-    ObjectType.BGP_PEER: {"vrf": "vrf", "afi_safi": "afi_safi", "peer": "peer"},
-    ObjectType.ROUTING_POLICY: {
-        "vrf": "vrf",
-        "afi_safi": "afi_safi",
-        "stage": "stage",
-        "policy_name": "policy_name",
-    },
-    ObjectType.ROUTE_MAP_ENTRY: {"policy_name": "policy_name", "sequence": "sequence"},
-    ObjectType.VRRP_INSTANCE: {"interface": "interface", "vrid": "vrid", "family": "family"},
-}
-
-
-def investigation_selectors(
-    object_type: ObjectType, identity: ObjectIdentity | Mapping[str, object]
-) -> dict[str, object] | None:
-    r"""把对象身份投影成 `InvestigationTarget` 的字段映射。
-
-    投影只改字段名、不改语义：`vrid` / `sequence` 的取值交给
-    `InvestigationTarget` 按与身份一致的约束（`vrid ∈ [1,255]`、`sequence > 0`）
-    校验，不补默认值也不猜。
-
-    Args:
-        object_type: 对象所属类型。
-        identity: 类型化身份，或已规范化的身份映射（`Claim.subject.identity`）。
-
-    Returns:
-        `{"device": ..., <目标字段>: <值>, ...}`；对象类型未登记投影规则时返回
-        `None`，由调用方拒绝该目标，而不是猜一套默认映射。
-    """
-    fields = _TARGET_SELECTOR_FIELDS.get(object_type)
-    if fields is None:
-        return None
-    is_model = isinstance(identity, ObjectIdentity)
-    dumped = (
-        dict(identity.model_dump(mode="json")) if is_model else dict(identity)
-    )
-    if not isinstance(dumped.get("device"), str) or not dumped["device"]:
-        # 没有宿主设备就构造不出精确目标；不猜设备，交由调用方走对象发现。
-        return None
-    selectors: dict[str, object] = {"device": dumped["device"]}
-    for source, target_field in fields.items():
-        if source not in dumped:
-            if is_model:
-                # 身份模型必然带全部字段：键缺失是开发期契约错误，不是“缺字段”。
-                raise ContractViolation(
-                    f"{object_type.value}: identity has no selector key {source!r}"
-                )
-            # 规范化后的身份映射允许省略可选选择子（如 `loc_rib` 的 `peer`）：
-            # 缺键与 null 同义，都表示“这个维度没有约束”。
-            continue
-        value = dumped[source]
-        if value is None:
-            # 不把 None 写进目标：`InvestigationTarget` 的默认值就是“未约束”，
-            # 显式塞 None 只会让目标比较多一条无意义的字段。
-            continue
-        selectors[target_field] = value
-    return selectors
-
-
 class IncompleteObjectIdentity(ContractViolation):
     r"""对象身份缺失关键必需键异常（触发对象发现流程）。
 
@@ -798,19 +607,18 @@ class ObjectSchemaRegistry:
             raise ContractViolation(f"duplicate object schema: {object_type.value}")
         self._schemas[object_type] = schema
 
-    def validate_object(self, ref: ObjectRef, scope: ClaimScope | None = None) -> ObjectIdentity:
-        r"""校验未结构化的对象引用 `ObjectRef`，并可选校验断言作用域的一致性。
+    def validate_object(self, ref: ObjectRef) -> ObjectIdentity:
+        r"""校验并规范化网络对象引用。
 
         Args:
             ref: 待验证的对象引用实例。
-            scope: 可选关联的断言作用域 `ClaimScope`。
 
         Returns:
             类型化、已完成规范化与值域检验的 `ObjectIdentity` 实例。
 
         Raises:
             IncompleteObjectIdentity: 当缺少必需身份键时。
-            ContractViolation: 当存在未定义额外键、字段取值非法、或作用域发生冲突时。
+            ContractViolation: 当存在未定义额外键、或字段取值非法时。
         """
         schema = self._schemas.get(ref.object_type)
         if schema is None:
@@ -838,102 +646,23 @@ class ObjectSchemaRegistry:
                 for error in exc.errors()
             )
             raise ContractViolation(f"{ref.object_type.value}: {details}") from exc
-        if scope is not None:
-            self._validate_scope(identity, scope)
         return identity
 
-    def validate_claim(self, claim: AtomicClaim) -> ObjectIdentity:
-        r"""在谓词校验前，对 AtomicClaim 的主题（subject）与作用域（scope）执行一致性校验。
 
-        Args:
-            claim: 待校验的原子断言对象。
 
-        Returns:
-            校验通过的类型化对象身份。
-        """
-        return self.validate_object(claim.subject, claim.scope)
 
-    def validate_attribute_value(self, object_type: ObjectType, attribute: str, value: str) -> str:
-        r"""根据 Object Schema 校验目标对象的属性名及其预期取值合法性，并返回规范化字符串。
-
-        **契约设计（Section 4.3 & 练习要求）**
-        等值断言谓词（`EQUALS`）不能直接把用户/Agent 提供的任意属性和字符串盲目传给 Checker。
-        必须经由本方法验证：
-        1. 该对象类型是否确实拥有该属性
-           （如 `BGP_PEER` 拥有 `session_state`，而 `BGP_ROUTE` 无此属性）；
-        2. 传入的预期值是否属于该属性严格限定的值域（如 `BgpSessionState`）。
-        3. 对合法输入执行大小写不敏感归一化（如 `"ESTABLISHED"` 归一化为 `"Established"`）。
-
-        Args:
-            object_type: 对象类型枚举。
-            attribute: 待检查的属性名。
-            value: 待检验的目标属性值字符串。
-
-        Returns:
-            归一化后的规范化属性值。
-
-        Raises:
-            ContractViolation: 当属性未知或属性值超出合法值域时。
-        """
-        value_type = _ATTRIBUTE_TYPES.get(object_type, {}).get(attribute)
-        if value_type is None:
-            raise ContractViolation(f"unknown attribute {attribute!r} for {object_type.value}")
-
-        token = value.casefold()
-        for member in value_type:
-            if token in (member.name.casefold(), member.value.casefold()):
-                return member.value
-        raise ContractViolation(f"invalid value for {object_type.value}.{attribute}")
-
-    @staticmethod
-    def normalized_scope(identity: ObjectIdentity, scope: ClaimScope) -> ClaimScope:
-        """Canonicalize a validated scope using only dimensions proven by the identity."""
-        fields = identity.model_dump()
-        values = scope.model_dump()
-        for name in ("vrf", "afi_safi", "table"):
-            if values[name] is None:
-                values[name] = fields.get(name)
-        if values["afi_safi"] is None and isinstance(identity, VrrpInstanceIdentity):
-            values["afi_safi"] = identity.family
-        values["afi_safi"] = _normalize_family(values["afi_safi"])
-        values["table"] = _normalize_table(values["table"])
-        return ClaimScope.model_validate(values)
-
-    @staticmethod
-    def _validate_scope(identity: ObjectIdentity, scope: ClaimScope) -> None:
-        fields = identity.model_dump()
-        for name in _SCOPE_FIELDS:
-            supplied = getattr(scope, name)
-            if supplied is None:
-                continue
-            try:
-                _require_name(supplied)
-            except ValueError as exc:
-                raise ContractViolation(f"invalid claim scope {name}: {exc}") from exc
-
-            expected = fields.get(name)
-            if name == "afi_safi":
-                supplied = _normalize_family(supplied)
-                if isinstance(identity, VrrpInstanceIdentity):
-                    expected = identity.family
-            elif name == "table":
-                supplied = _normalize_table(supplied)
-
-            if expected is not None and supplied != expected:
-                raise ContractViolation(f"claim scope {name} conflicts with object identity")
 
 
 _DEFAULT_REGISTRY = ObjectSchemaRegistry()
 
 
-def validate_object(ref: ObjectRef, scope: ClaimScope | None = None) -> ObjectIdentity:
-    r"""使用内置全局注册表校验对象引用及作用域兼容性的快捷函数。
+def validate_object(ref: ObjectRef) -> ObjectIdentity:
+    r"""通过内置对象身份 Schema 校验网络对象引用。
 
     Args:
         ref: 待验证的对象引用实例。
-        scope: 可选关联的断言作用域。
 
     Returns:
         转换后的强类型 `ObjectIdentity` 实例。
     """
-    return _DEFAULT_REGISTRY.validate_object(ref, scope)
+    return _DEFAULT_REGISTRY.validate_object(ref)

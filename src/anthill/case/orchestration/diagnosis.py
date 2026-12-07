@@ -41,11 +41,7 @@ from anthill.case.orchestration.turn_admission import (
 )
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.case.orchestration.verification_runner import (
-    VERIFICATION_OPERATIONS as VERIFICATION_OPERATIONS,
-)
-from anthill.case.orchestration.verification_runner import (
     VerificationRunner,
-    _bind_delivered_route_input,
 )
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import CaseRecord
@@ -190,21 +186,15 @@ async def run_diagnosis(
             admission = TurnAdmissionService(
                 session, projector, progress, read_coordinator, scoping_runner, model_calls_remaining,
                 {symptom.symptom_type for symptom in case.task.goal.symptoms},
-                validate_conclusion, _bind_delivered_route_input,
+                validate_conclusion,
             )
-            installed_verification_operations = VERIFICATION_OPERATIONS & session.capabilities.operations
-            verification_operations = (
-                installed_verification_operations & session.case.task.allowed_operations
-            ) - session.case.task.denied_operations
             verification = VerificationRunner(
                 session, progress, read_coordinator, model, assemble, probe_gw, max_rounds,
-                installed_verification_operations, verification_operations,
                 projector, scoping_runner,
             )
 
             def prepare_diagnosis_input() -> ContextPack:
                 session.refresh_projection_evidence()
-                session.refresh_obligations()
                 return projector.supervisor_pack()
 
             stop = await GeneralDiagnosisAgent(
@@ -212,7 +202,6 @@ async def run_diagnosis(
             ).run(
                 context_pack=prepare_diagnosis_input,
                 verify_hypothesis=verification.execute_verification,
-                verification_operations=verification_operations,
                 revise_scope=actions.review_scope,
                 read_network=read_coordinator.execute_read,
                 read_cli=read_coordinator.execute_cli_read,
@@ -247,7 +236,7 @@ async def run_diagnosis(
                 decision_input=projector.model_input,
             )
     except Exception as exc:
-        if session.formal_result is not None:
+        if session.conclusion_result is not None:
             raise
         # Keep the first engineering failure if SQLite also cannot record it.
         try:

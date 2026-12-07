@@ -28,19 +28,9 @@ import pytest
 from anthill.contracts.enums import (
     CoverageCompleteness,
     EvidenceOrigin,
-    TruthValue,
 )
-from anthill.contracts.evidence import EvaluationContext
 from anthill.network.config_slicer import ConfigSliceKind
 from anthill.network.frr import CONFIG_PARSER_VERSION
-from anthill.verification.args import PolicyEvaluatesToArgs
-from anthill.verification.checkers.core import EvidenceBundle
-from anthill.verification.checkers.policy import (
-    POLICY_MODEL_VERSION,
-    PolicyScope,
-    check_policy_evaluates_to,
-)
-from anthill.verification.semantics import SemanticsProfile
 
 # 共享生产链路原料（tests/fixtures 为命名空间包，无 __init__）。
 sys.path.append(str(Path(__file__).resolve().parents[1]))
@@ -52,15 +42,6 @@ from fixtures.config_evidence import (  # noqa: E402
 
 CASE = "case-cfg"
 OBS = "obs:cfg:bgp:1"
-PROFILE = SemanticsProfile.from_yaml(
-    Path(__file__).resolve().parents[2] / "config/semantics/frr_bgp_import_prefix_exact_v1.yaml"
-)
-EVALUATION = EvaluationContext(
-    config_epoch="C1", state_epoch="S1", checker_model_version=POLICY_MODEL_VERSION
-)
-SCOPE = PolicyScope(device="CE", vrf="default", afi_safi="ipv4", stage="bgp_import")
-
-
 @pytest.fixture
 def records():
     return produce_sample_records(case_id=CASE, observation_id=OBS)
@@ -73,25 +54,6 @@ def expected_kinds() -> dict[str, int]:
         ConfigSliceKind.ROUTE_MAP_SEQUENCE.value: 4,
         ConfigSliceKind.PREFIX_LIST.value: 3,
     }
-
-
-def check(records, prefix, expected):
-    """真实 Checker 装配：把切片记录拼成策略闭包并求值。"""
-    return check_policy_evaluates_to(
-        SCOPE,
-        PolicyEvaluatesToArgs.model_validate(
-            {
-                "policy_name": "FROM-ISP",
-                "input_prefix": prefix,
-                "expected_action": expected,
-            }
-        ),
-        EvidenceBundle(CASE, records),
-        EVALUATION.model_copy(update={
-            "semantics_profile_id": PROFILE.profile_id, "semantics_profile_digest": PROFILE.digest
-        }),
-        profile=PROFILE,
-    )
 
 
 # --------------------------------------------------------------------------- #
@@ -242,40 +204,6 @@ def test_p6_facts_are_structured_and_never_copy_config_body(records) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_p7_real_chain_assembles_policy_closure_and_evaluates(records) -> None:
-    deny = check(records, "10.10.10.0/24", expected="DENY")
-    assert deny.predicate_truth.value == "TRUE"
-    assert deny.actual_action == "DENY"
-    assert deny.matched_sequence == 5
-    # 证据引用必须覆盖整个闭包：3 条 FROM-ISP 序列 + 引用的 P/Q 前缀表。
-    seq_ids = {
-        r.evidence_id
-        for r in records
-        if r.fact["kind"] == "route_map_sequence"
-        and r.fact["route_map"] == "FROM-ISP"
-    }
-    assert len(seq_ids) == 3
-    assert set(deny.evidence_refs) >= seq_ids
-    # 引用的 P / Q 前缀表（其 evidence_id 是哈希形状，非可读名）必须进入闭包引用；
-    # CLIENT 属于 TO-ISP 导出闭包，不该渗进 FROM-ISP 导入裁决的引用集。
-    pl_ids = {
-        r.evidence_id
-        for r in records
-        if r.fact["kind"] == "prefix_list" and r.fact["name"] in {"P", "Q"}
-    }
-    assert pl_ids <= set(deny.evidence_refs)
-    client_id = next(
-        r.evidence_id
-        for r in records
-        if r.fact["kind"] == "prefix_list" and r.fact["name"] == "CLIENT"
-    )
-    assert client_id not in set(deny.evidence_refs)
-
-    permit = check(records, "10.20.20.0/24", expected="DENY")
-    assert permit.actual_action == "PERMIT"
-    assert permit.matched_sequence == 20
-
-
 def test_binding_relations_are_scoped_and_new_complete_config_supersedes_old_sources() -> None:
     from datetime import UTC, datetime, timedelta
 
@@ -353,13 +281,3 @@ exit
         view.edge_id(item.relation_type, view.node_id(item.source_object), view.node_id(item.target_object))
         in view.edges for item in bindings
     )
-
-
-def test_missing_route_map_sequence_cannot_change_a_complete_policy_result(records) -> None:
-    without_first_rule = tuple(
-        item for item in records
-        if not (item.fact["kind"] == "route_map_sequence" and item.fact["sequence"] == 5)
-    )
-    result = check(without_first_rule, "10.10.10.0/24", "PERMIT")
-    assert result.predicate_truth is TruthValue.UNKNOWN
-    assert result.reason_code == "INCOMPLETE_POLICY_SNAPSHOT"

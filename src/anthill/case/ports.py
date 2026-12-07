@@ -91,7 +91,7 @@ class CaseRepository(Protocol):
       后者应为前者加一。
     - 仓储只负责持久化与并发控制，不判断 `CaseStatus` 转移是否合法；
       生命周期校验属于 Host/Case Runtime。
-    - 仓储不是 Evidence Ledger，不保存 Claim、Finding、Evidence 或推理图。
+    - 仓储不是 Evidence Ledger，不保存 Claim、Evidence 或推理图。
     - `CaseRecord` 的 `frozen=True` 是浅冻结；实现应返回防御性拷贝，
       不能把内部可变容器直接暴露给调用方。
 

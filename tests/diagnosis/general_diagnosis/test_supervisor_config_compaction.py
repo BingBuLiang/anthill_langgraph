@@ -62,14 +62,11 @@ def test_compaction_preserves_all_records_and_isolates_sources():
     assert len(dumps(compact)) < len(dumps(original))
 
 
-
-
 async def test_supervisor_sends_compacted_view_without_changing_pack():
     rows = _rows()
     payloads = []
 
     class Pack(BaseModel):
-        finding_summary: tuple = ()
         case_id: str = "case:test"
         available_capabilities: tuple = ()
         evidence_summary: list[dict]
@@ -95,9 +92,7 @@ async def test_supervisor_sends_compacted_view_without_changing_pack():
     result = await GeneralDiagnosisAgent(Model(), max_turns=2).run(
         context_pack=lambda: pack, verify_hypothesis=unused, revise_scope=unused,
         review_turn=lambda *args: None, required_stop=lambda: None,
-        verification_operations=frozenset({"READ_BGP_ROUTE", "READ_DEVICE_CONFIG"}),
     )
-    assert payloads[0]["formal_verification_operations"] == ["READ_BGP_ROUTE", "READ_DEVICE_CONFIG"]
     assert result.code == "ABSTAIN"
     assert pack.model_dump(mode="json") == before
     [hypothesis] = payloads[0]["context_pack"]["epistemic_state"]["hypotheses"]

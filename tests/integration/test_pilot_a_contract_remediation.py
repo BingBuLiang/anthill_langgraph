@@ -22,7 +22,6 @@ from anthill.contracts.context_pack import (
     ContextPack,
     EpistemicStateSummary,
     EvidenceSummary,
-    FindingSummary,
     HypothesisStateSummary,
     PackContextNeeds,
     PackTopology,
@@ -130,7 +129,6 @@ def _context_pack(
     *,
     case_id: str = "case:pilot-a",
     evidence_summary: tuple[EvidenceSummary, ...] = (),
-    finding_summary: tuple[FindingSummary, ...] = (),
     hypotheses: tuple[HypothesisStateSummary, ...] = (),
 ) -> ContextPack:
     return ContextPack(
@@ -159,7 +157,6 @@ def _context_pack(
         topology=PackTopology(),
         context_needs=PackContextNeeds(revision=0),
         evidence_summary=evidence_summary,
-        finding_summary=finding_summary,
         available_capabilities=(),
         budget_stage="VERIFICATION",
         remaining_budget={},
@@ -229,7 +226,6 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
     assert roles == ["diagnosis.general"] * 5
     assert result.context_pack is not None
     assert result.context_pack.evidence_summary
-    assert not result.context_pack.finding_summary
     hypothesis = result.context_pack.epistemic_state.hypotheses[0]
     assert hypothesis.rationale == "The upstream cause needs investigation."
     assert hypothesis.mechanism_version == 1

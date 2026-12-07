@@ -2,15 +2,9 @@
 
 from collections.abc import Collection
 
-from pydantic import Field
 
-from anthill.case.orchestration.verification_admission import policy_binding_discovery
-from anthill.contracts.base import StrictModel
 from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.goals import (
-    ClaimProposal,
-    DiscoverBindingAction,
-    EvaluateAction,
     InspectEvidenceAction,
     LoadSkillAction,
     ReadCliAction,
@@ -18,7 +12,6 @@ from anthill.contracts.goals import (
     ReportVerification,
     RequestDiscoveryAction,
     RequestVerificationRead,
-    RetryObligationAction,
     VerificationAction,
     VerificationAssignment,
 )
@@ -32,10 +25,6 @@ from anthill.diagnosis.agents.native_tools import (
 )
 
 
-class FormalChecks(StrictModel):
-    claims: list[ClaimProposal] = Field(min_length=1, max_length=16)
-
-
 _ACTIONS = {
     "submit_claims": (SubmitClaims, "Save shared local claims and evidence relations in one update."),
     "read_network": (ReadNetworkAction, "Batch up to four independent reads."),
@@ -44,9 +33,6 @@ _ACTIONS = {
     "inspect_evidence": (InspectEvidenceAction, "See results for locators and evidence_working_set "
                          "for excerpts. Batch two to four independent archive queries by themselves."),
     "load_skill": (LoadSkillAction, "Call this tool alone."),
-    "check_claims": (FormalChecks, "Run optional deterministic checks for authorized typed claims."),
-    "discover_binding": (DiscoverBindingAction, "Resolve an authorized policy binding."),
-    "retry_obligation": (RetryObligationAction, "Retry an eligible formal obligation."),
     "request_discovery": (RequestDiscoveryAction, "Request scoped discovery of missing structure."),
     "request_verification_read": (RequestVerificationRead, "Request one read-only CLI command. "
                                   "Wait for a grant before reading."),
@@ -67,7 +53,7 @@ def _action_tool(name: str, model: type, description: str) -> dict:
     tool = function_tool(name, model, description, "kind")
     tool["function"]["parameters"] = compact_schema(
         tool["function"]["parameters"],
-        description_limit=0 if name in {"request_discovery", "check_claims"} else None,
+        description_limit=0 if name == "request_discovery" else None,
     )
     return tool
 
@@ -75,14 +61,12 @@ def _action_tool(name: str, model: type, description: str) -> dict:
 def verification_native_tools(
     assignment: VerificationAssignment,
     *,
-    formal: bool,
     discovery: bool,
     evidence: bool,
     closing: bool = False,
     network_reads: bool = True,
     read_operations: Collection[str] | None = None,
     request_read: bool = False,
-    symptom_count: int = 0,
 ) -> list[dict]:
     names = set(_ACTIONS)
     if closing:
@@ -97,10 +81,6 @@ def verification_native_tools(
             names.discard("request_discovery")
         if not network_reads or not request_read:
             names.discard("request_verification_read")
-        if not formal:
-            names.difference_update({"check_claims", "retry_obligation"})
-        if not policy_binding_discovery(assignment):
-            names.discard("discover_binding")
         if not evidence:
             names.discard("inspect_evidence")
     tools = [
@@ -113,14 +93,12 @@ def verification_native_tools(
 
 
 def verification_native_action(
-    name: str, arguments: dict, *, symptom_count: int = 0,
+    name: str, arguments: dict,
 ) -> VerificationAction:
     if name == "query_topology":
         return InspectEvidenceAction(kind="INSPECT_EVIDENCE", request=base_native_request(name, arguments))
     if name in {"read_network", "load_skill", "inspect_evidence"}:
         return _ACTIONS[name][0](kind=name.upper(), request=base_native_request(name, arguments))
-    if name == "check_claims":
-        return EvaluateAction(kind="EVALUATE", claims=validate_arguments(FormalChecks, arguments).claims)
     model, _ = _ACTIONS[name]
     return validate_arguments(model, arguments, kind=_KINDS.get(name, name.upper()))
 

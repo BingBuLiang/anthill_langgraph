@@ -27,8 +27,6 @@ def native_action(action: dict) -> dict:
         return native_call(name, action["request"])
     if name == "report_verification":
         return native_call("report", {key: value for key, value in action.items() if key != "kind"})
-    if name == "evaluate" and action.get("claims") and not action.get("assessments"):
-        return native_call("check_claims", {"claims": action["claims"]})
     if name == "stop":
         return native_call("report", {
             "status": None, "rationale": action.get("reason") or action.get("decision_impact"),

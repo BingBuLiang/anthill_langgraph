@@ -71,7 +71,6 @@ class PathGap(StrictModel):
     detail: str
     relation_refs: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
-    finding_refs: tuple[str, ...] = ()
     observation_refs: tuple[str, ...] = ()
 
 

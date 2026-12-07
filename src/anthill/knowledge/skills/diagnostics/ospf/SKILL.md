@@ -35,6 +35,6 @@ particular prefix is installed in the RIB. Route installation still depends on
 LSA type, area type, filtering, and administrative distance.
 
 Raw observations support candidate interpretations. Without a matching
-deterministic checker, retain uncertainty rather than treating modeled OSPF
+registered analysis tool, retain uncertainty rather than treating modeled OSPF
 behavior as proven operation. Load section `adjacency` for neighbor-state
 meanings.

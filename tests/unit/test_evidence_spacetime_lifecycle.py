@@ -126,7 +126,7 @@ def _context(
     *,
     config_epoch: str | None = "C1",
     state_epoch: str | None = "S1",
-    checker_model_version: str = "m1",
+    semantic_model_version: str = "m1",
     target_time: datetime | None = None,
     target_time_end: datetime | None = None,
     target_time_semantics: TargetTimeSemantics = TargetTimeSemantics.CURRENT,
@@ -134,7 +134,7 @@ def _context(
     return EvaluationContext(
         config_epoch=config_epoch,
         state_epoch=state_epoch,
-        checker_model_version=checker_model_version,
+        semantic_model_version=semantic_model_version,
         target_time=target_time,
         target_time_end=target_time_end,
         target_time_semantics=target_time_semantics,

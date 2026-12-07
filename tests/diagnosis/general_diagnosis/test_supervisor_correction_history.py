@@ -37,7 +37,6 @@ async def test_correction_history_is_bounded_and_reset_after_acceptance():
 
     class Pack:
         investigation_scope = SimpleNamespace(scope_id="scope:fixture", revision=1)
-        finding_summary = ()
         case_id = "case:test"
         available_capabilities = ()
 
@@ -52,7 +51,7 @@ async def test_correction_history_is_bounded_and_reset_after_acceptance():
 
     result = await GeneralDiagnosisAgent(Model(), max_turns=8).run(
         context_pack=Pack, verify_hypothesis=verify, revise_scope=revise_scope,
-        review_turn=review, required_stop=lambda: None, verification_operations=frozenset(),
+        review_turn=review, required_stop=lambda: None,
         record_correction=recorded.append,
     )
 
@@ -90,7 +89,6 @@ async def test_reference_details_survive_correction_and_distinct_ids_do_not_repe
 
     class Pack:
         investigation_scope = SimpleNamespace(scope_id="scope:fixture", revision=1)
-        finding_summary = ()
         case_id = "case:test"
         available_capabilities = ()
 
@@ -116,7 +114,7 @@ async def test_reference_details_survive_correction_and_distinct_ids_do_not_repe
 
     result = await GeneralDiagnosisAgent(Model(), max_turns=4).run(
         context_pack=Pack, verify_hypothesis=unused, revise_scope=unused,
-        review_turn=review, required_stop=lambda: None, verification_operations=frozenset(),
+        review_turn=review, required_stop=lambda: None,
         record_correction=recorded.append,
     )
     assert result.code == "ABSTAIN"
@@ -142,7 +140,6 @@ async def test_missing_access_is_host_failure_without_retry():
 
     class Pack:
         investigation_scope = SimpleNamespace(scope_id="scope:fixture", revision=1)
-        finding_summary = ()
         case_id = "case:test"
         available_capabilities = ()
 
@@ -159,7 +156,7 @@ async def test_missing_access_is_host_failure_without_retry():
             "responsibility": "HOST", "reference_status": "ACCESS_UNAVAILABLE",
             "retryable": False, "invalid_refs": ["span-1"], "committed": False,
         },
-        required_stop=lambda: None, verification_operations=frozenset(),
+        required_stop=lambda: None,
         record_correction=recorded.append,
     )
     assert result.code == "DIAGNOSIS_HOST_ADMISSION_FAILED"

@@ -9,20 +9,17 @@ from pydantic import Field
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import TaskContract
-from anthill.contracts.claims import AtomicClaim
 from anthill.contracts.context_pack import ContextEpochs, KnowledgeSlice
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.goals import (
     VerificationAssignment,
-    VerificationObligation,
     VerificationReport,
 )
 from anthill.knowledge.skills import SkillSessionState
 
-EPISTEMIC_SCHEMA_VERSION = 4
+EPISTEMIC_SCHEMA_VERSION = 5
 
 _EPISTEMIC_EVENT_KINDS = {
-    "verification_finding_committed",
     "verification_report", "verification_interrupted",
 }
 
@@ -48,19 +45,17 @@ class KnowledgeProjection(StrictModel):
 
 
 class EpistemicCommit(StrictModel):
-    schema_version: Literal[4] = EPISTEMIC_SCHEMA_VERSION
+    schema_version: Literal[5] = EPISTEMIC_SCHEMA_VERSION
     assignment: VerificationAssignment
     task: TaskContract
     epochs: ContextEpochs
     freshness_seconds: int = Field(gt=0)
-    finding_claims: dict[str, AtomicClaim]
-    obligations: tuple[VerificationObligation, ...] = ()
     knowledge: tuple[KnowledgeProjection, ...] = ()
     knowledge_deliveries: tuple[tuple[str, ...], ...] = ()
     visible_observation_refs: tuple[str, ...] = ()
     available_resources: dict[str, int]
     committed_at: datetime
-    termination: Literal["REPORTED", "INTERRUPTED", "CHECKPOINT"]
+    termination: Literal["REPORTED", "INTERRUPTED"]
 
     def validate_commit(
         self, tx: DomainTransaction, report: VerificationReport | None,
@@ -97,12 +92,6 @@ class EpistemicCommit(StrictModel):
             case_id, assignment.goal.goal_id, assignment.assignment_ref,
         ):
             raise ContractViolation("EPISTEMIC_REPORT_IDENTITY_MISMATCH")
-        finding_ids = {row.finding_id for row in tx.findings(case_id)}
-        if not self.finding_claims.keys() <= finding_ids or (
-            report is not None and not set(report.finding_refs) <= finding_ids
-        ):
-            raise ContractViolation("EPISTEMIC_FINDING_NOT_COMMITTED")
-
     def validate_report_material(
         self, tx: DomainTransaction, report: VerificationReport, events: tuple[dict, ...],
     ) -> None:

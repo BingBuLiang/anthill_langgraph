@@ -138,7 +138,6 @@ async def test_validation_failure_reaches_retry_without_input_values():
     secret = "PRIVATE_SECRET_123"
 
     class Pack:
-        finding_summary = ()
         case_id = "case:test"
         available_capabilities = ()
 
@@ -179,7 +178,6 @@ async def test_multiple_actions_send_safe_correction_to_next_turn():
     conversations = []
 
     class Pack:
-        finding_summary = ()
         case_id = "case:test"
         available_capabilities = ()
 
@@ -223,7 +221,6 @@ async def test_native_turn_uses_host_admission_before_dispatch():
     conversations = []
 
     class Pack:
-        finding_summary = ()
         case_id = "case:test"
         available_capabilities = ()
 

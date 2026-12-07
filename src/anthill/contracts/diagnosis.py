@@ -76,16 +76,15 @@ class AlternativeJudgment(DecisionBasis):
 
 class ContradictionJudgment(StrictModel):
     rationale: Text
-    finding_refs: tuple[Text, ...] = ()
     evidence_refs: tuple[Text, ...] = ()
     disposition: Literal["SUPERSEDED_BY_REVISION", "NON_DECISIVE", "DECISIVE"]
 
     @model_validator(mode="after")
     def require_basis(self) -> "ContradictionJudgment":
-        if not self.finding_refs and not self.evidence_refs:
+        if not self.evidence_refs:
             raise PydanticCustomError(
                 "diagnosis_contradiction_basis_required",
-                "Supply a current Evidence ID in evidence_refs or a current Finding ID in finding_refs.",
+                "Supply a current Evidence ID in evidence_refs.",
                 {"field": "evidence_refs"},
             )
         return self
