@@ -35,7 +35,7 @@ async def test_reasoning_then_delegation_requires_separate_responses(tmp_path, m
         payload = json.loads(messages[-1]["content"])
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             hva += 1
-            return tools_reply("report", {"summary": "No tested policy evidence."})
+            return tools_reply("report", {"status": None, "rationale": "No tested policy evidence."})
         gda += 1
         if gda == 1:
             assert "parallel_tool_calls" not in wire
@@ -84,20 +84,18 @@ async def test_report_rejects_inline_judgments_and_preserves_committed_work(
                 return _hypothesis()
             if gda == 2:
                 return _goal()
-            assert payload["feedback"]["execution_outcome"] == ("PARTIAL" if with_prior else "BLOCKED")
+            assert payload["feedback"]["execution_outcome"] == "PARTIAL"
             return tools_reply("abstain", {"reason": "The full explanation remains open."})
 
         hva += 1
         if hva == 1 and with_prior:
-            return tools_reply("submit_verification_update", {
-                "conditions": [{"ref": "local:condition", "statement": "An earlier local proposition.",
-                                "role": "NECESSARY"}],
-                "assessments": [{"ref": "local:a", "subject": "local:condition",
-                                 "judgment": "UNDETERMINED", "rationale": "No complete view."}],
-            })
+            return tools_reply("submit_claims", {"claims": [{
+                "ref": "local:condition", "statement": "An earlier local proposition.",
+                "status": "UNDETERMINED", "rationale": "No complete view.",
+            }]})
         if hva == 1 + with_prior:
             return tools_reply("report", {
-                "summary": 3, "assessments": [{"assessment": "SUPPORTED"}],
+                "status": None, "rationale": 3, "claims": [{"statement": "Uncommitted."}],
             })
         [receipt] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
         assert receipt["code"] == "INVALID_TOOL_ARGUMENTS"
@@ -105,17 +103,16 @@ async def test_report_rejects_inline_judgments_and_preserves_committed_work(
             "extra_forbidden", "string_type",
         }
         return tools_reply("report", {
-            "summary": "No complete pre-policy view.",
-            "assessment_refs": [row["assessment_id"] for row in payload["progress"]["admitted_assessments"]],
+            "status": "UNDETERMINED", "rationale": "No complete pre-policy view.",
+            "incomplete": True,
         })
 
     result, _ = await run_case(tmp_path, monkeypatch, provider)
     assert result.status is CaseStatus.ABSTAINED
     [report] = events(result, "verification_report")
     assert report["agent_reported"]
-    assert report["agent_assessment"]["status"] is None
-    assert len(report["accepted_assessments"]) == int(with_prior)
-    assert len(events(result, "verification_assessment_committed")) == int(with_prior)
+    assert report["conclusion"] == "UNDETERMINED" and "accepted_assessments" not in report
+    assert len(events(result, "cognition_committed")) == int(with_prior)
 
 
 async def test_precise_correction_reaches_provider_as_paired_result(tmp_path, monkeypatch):
@@ -140,22 +137,19 @@ async def test_precise_correction_reaches_provider_as_paired_result(tmp_path, mo
 
         hva += 1
         if hva == 1:
-            return tools_reply("submit_verification_update", {"assessments": [{
-                "ref": "local:a",
-                "judgment": "GUESSED", "rationale": "No observations.",
-            }]})
+            return tools_reply("report", {"status": "GUESSED", "rationale": "No observations."})
         [correction] = [row for row in messages if row["role"] == "tool"]
         [issue] = json.loads(correction["content"])["detail"]
         assert correction["tool_call_id"] == "call-0"
         assert issue["error_type"] == "literal_error"
-        assert issue["field_path"] == "assessments[0].judgment"
+        assert issue["field_path"] == "status"
         assert "UNDETERMINED" in issue["message"]
         assert payload["execution_phase"] == "CLOSING"
-        assert payload["available_tools"] == ["report", "submit_verification_update"]
+        assert payload["available_tools"] == ["report"]
         assert "executable_read_targets" not in payload
         assert "allowed_operations" not in payload
         assert "verification_capabilities" not in payload
-        return tools_reply("report", {})
+        return tools_reply("report", {"status": None, "rationale": "No investigation call remains."})
 
     result, _ = await run_case(
         tmp_path, monkeypatch, provider, quotas={BudgetResource.LLM_CALL: 7},
@@ -163,13 +157,13 @@ async def test_precise_correction_reaches_provider_as_paired_result(tmp_path, mo
     assert result.status is CaseStatus.ABSTAINED
     assert hva == 2
     [report] = events(result, "verification_report")
-    assert report["execution_outcome"] == "BLOCKED"
-    assert report["stop_reason"] == "BUDGET_EXCEEDED"
+    assert report["execution_outcome"] == "PARTIAL" and report.get("conclusion") is None
+    assert report["closing_reason"] == "BUDGET_EXCEEDED"
     assert not events(result, "verification_read")
 
 
 @pytest.mark.parametrize("explicit_link", [True, False])
-async def test_causal_edge_uses_admitted_explicit_mechanism(tmp_path, monkeypatch, explicit_link):
+async def test_report_preserves_explicit_relation_without_inferred_edges(tmp_path, monkeypatch, explicit_link):
     from test_p4_a_1_vertical_slices import ENDPOINT, LAB, inspect_stdout
     from test_runtime_p05 import _hypothesis
     from test_runtime_p05_1 import CONFIG_READ
@@ -178,10 +172,10 @@ async def test_causal_edge_uses_admitted_explicit_mechanism(tmp_path, monkeypatc
     from anthill.network.environment import LabEnvironment
 
     gda = hva = 0
-    graph_seen = {}
+    basis = None
 
     def provider(request):
-        nonlocal gda, hva
+        nonlocal gda, hva, basis
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
@@ -197,66 +191,46 @@ async def test_causal_edge_uses_admitted_explicit_mechanism(tmp_path, monkeypatc
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(
                     source["observation_id"], "route-map FROM-ISP",
                 )["request"]})
-            window = next(row for row in payload["evidence_working_set"] if "deny 5" in row["text"])
-            span = {"source": window["observation_id"], "quote": window["text"]}
-            assessment = {
-                "ref": "local:a",
-                "judgment": "SUPPORTED", "basis_refs": [span],
-                "rationale": "The inbound filter prevents acceptance of the reported prefix.",
-            }
-            if explicit_link:
-                assessment["claims_causal_effect"] = True
-            return tools_reply("submit_verification_update", {"assessments": [assessment]},
-                               ("report", {"assessment_refs": ["local:a"]}))
-
+            if hva == 3:
+                window = next(row for row in payload["evidence_working_set"] if "deny 5" in row["text"])
+                basis = "receipt:" + window["receipt_id"]
+                if explicit_link:
+                    return tools_reply("submit_claims", {"relations": [{
+                        "source_ref": basis, "target_ref": "H", "relation": "SUPPORTS",
+                        "reason": "The inbound filter prevents acceptance of the selected prefix.",
+                    }]})
+            return tools_reply("report", {
+                "status": "SUPPORTED", "basis_refs": [basis],
+                "rationale": "The inbound filter prevents acceptance of the selected prefix.",
+            })
 
         gda += 1
         if gda == 1:
             return _hypothesis()
         if gda == 2:
-            return tools_reply(
-                "verify_open",
-                {
-                    "goal": {
-                        "mode": "full_mechanism",
-                        "hypothesis": "H",
-                        "investigation_focus": (
-                            "Does the configured CE policy filter the reported route?"
-                        ),
-                    },
-                    "targets": [{"device": "CE"}],
-                },
-            )
-        if gda == 3:
-            assert payload["feedback"]["accepted_assessments"]
-            return tools_reply("inspect_evidence", {
-                "request": {"operation": "get_reasoning_graph", "refs": ["H"]},
+            return tools_reply("verify_open", {
+                "goal": {"mode": "full_mechanism", "hypothesis": "H"},
+                "targets": [{"device": "CE"}],
             })
-        feedback = payload["context_pack"]["evidence_access_feedback"]
-        graph_seen.update(feedback["reasoning_graph"])
+        assert payload["feedback"]["basis_refs"] == [basis]
         return tools_reply("abstain", {"reason": "The complete network explanation remains open."})
 
     result, store = await run_case(tmp_path, monkeypatch, provider)
     assert result.status is CaseStatus.ABSTAINED
-    assert any(row["kind"] == "SUPPORTS" for row in graph_seen["edges"])
-    causes = [row for row in graph_seen["edges"] if row["kind"] == "CAUSES"]
-    assert len(causes) == int(explicit_link)
-    terminal = events(result, "diagnosis_stopped")[-1]["explanation_graph"]
-    assert sum(row["kind"] == "CAUSES" for row in terminal["edges"]) == int(explicit_link)
+    graph = result.context_pack.cognition_graph
+    if explicit_link:
+        [relation] = graph["relations"]
+        assert relation["source"]["ref"] == basis and relation["target"]["ref"] == "H"
+        assert relation["relation"] == "SUPPORTS"
+        [report] = events(result, "verification_report")
+        assert relation["producer"]["assignment_ref"] == report["assignment_ref"]
+    else:
+        assert not graph or not graph["relations"]
     app = VerificationCaseApplication(
         environment=LabEnvironment(lab_name=LAB, docker_endpoint=ENDPOINT),
         domain_store=store, allow_model_raw_output=True,
     )
-    snapshot = await app.recover_diagnosis(
+    recovered = await app.recover_diagnosis(
         result.case_id, current_epochs=result.context_pack.target_epochs,
     )
-    graph = snapshot["current_epistemic"]["explanation_graph"]
-    assert sum(row["kind"] == "CAUSES" for row in graph["edges"]) == int(explicit_link)
-    if explicit_link:
-        [cause] = causes
-        assert (cause["source"], cause["target"], cause["applicability"]) == (
-            "H", "symptom-1", "CURRENT",
-        )
-        assert cause["basis_refs"][0].startswith("assess:")
-        [argument] = [row for row in graph_seen["nodes"] if row["id"] == cause["basis_refs"][0]]
-        assert argument["payload"]["argument"]["basis_refs"][0].startswith("span:")
+    assert recovered["current_epistemic"].get("cognition_graph") == graph

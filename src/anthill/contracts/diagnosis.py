@@ -165,6 +165,7 @@ class DiagnosisDecisionProposal(StrictModel):
     scope_revision: int = Field(ge=0)
     evidence_version: Text
     selected_hypotheses: tuple[Text, ...] = ()
+    report_refs: tuple[Text, ...] = ()
     anchors: tuple[FaultAnchor, ...] = ()
     causal_adequacy: DecisionBasis | None = None
     explained_symptoms: tuple[Text, ...] = ()

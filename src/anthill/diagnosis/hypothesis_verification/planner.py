@@ -12,6 +12,7 @@ from pydantic import JsonValue
 from pydantic_core import to_json, to_jsonable_python
 
 from anthill.case.orchestration.verification_admission import policy_binding_discovery
+from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.case import ReportedSymptom
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.errors import (
@@ -31,7 +32,6 @@ from anthill.contracts.goals import (
     ReadNetworkAction,
     ReportVerification,
     RetryObligationAction,
-    SubmitVerificationUpdate,
     VerificationAction,
     VerificationAssignment,
     VerificationCognitionRecord,
@@ -414,7 +414,7 @@ class ModelVerificationPlanner:
                     self._pending_message = response
                     self._pending_actions.extend(sorted(
                         ((tool["id"], action) for tool, action in zip(calls, actions, strict=True)),
-                        key=lambda item: not isinstance(item[1], SubmitVerificationUpdate),
+                        key=lambda item: not isinstance(item[1], SubmitClaims),
                     ))
                     action = self.take_pending_action()
                     assert action is not None
@@ -654,7 +654,7 @@ class ModelVerificationPlanner:
             return projection
         # Model-supplied text can quote delivered material. Keep a bounded fingerprint.
         projection["parameters_sha256"] = sha256(action.model_dump_json().encode()).hexdigest()
-        if isinstance(action, (EvaluateAction, SubmitVerificationUpdate)):
+        if isinstance(action, EvaluateAction):
             projection.update(claims=len(action.claims), assessments=len(action.assessments))
         elif isinstance(action, ReadNetworkAction):
             if action.request.operation in self._assignment.observation_operations:

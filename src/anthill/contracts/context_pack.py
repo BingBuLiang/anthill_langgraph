@@ -519,6 +519,7 @@ class ContextPack(StrictModel):
     默认空——尚未提出假设或构造方未注入时为零投影。
     """
     cognition_graph: dict[str, JsonValue] | None = None
+    prior_verification_reports: list[dict[str, JsonValue]] = Field(default_factory=list)
     finding_summary: tuple[FindingSummary, ...]
     available_capabilities: tuple[CapabilitySummary, ...]
     capability_transparency: PackCapabilityTransparency = PackCapabilityTransparency()

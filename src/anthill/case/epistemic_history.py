@@ -80,7 +80,28 @@ class EpistemicCommit(StrictModel):
         case_id = assignment.goal.case_id
         if tx.get(case_id).task != self.task:
             raise ContractViolation("EPISTEMIC_TASK_CHANGED")
-        if report is not None and (
+        if report is not None and report.report_ref:
+            from anthill.case.orchestration.report_admission import (
+                matches_assignment, native_report_action, report_assignment_started,
+            )
+
+            events = tx.diagnosis_events(case_id)
+            if any(
+                event["kind"] == "verification_report"
+                and event["payload"].get("report_ref") == report.report_ref
+                for event in events
+            ):
+                raise ContractViolation("EPISTEMIC_REPORT_ALREADY_COMMITTED")
+            if (
+                not matches_assignment(report, assignment)
+                or not any(native_report_action(event, report) for event in events)
+                or report.scope_revision != assignment.granted_scope.revision
+                or report.task_revision != self.task.revision
+                or not report_assignment_started(events, assignment)
+            ):
+                raise ContractViolation("EPISTEMIC_REPORT_IDENTITY_MISMATCH")
+            self.validate_report_material(tx, report, events)
+        if report is not None and not report.report_ref and (
             (report.case_id, report.goal_id, report.assignment_ref, report.accepted_assessments)
             != (case_id, assignment.goal.goal_id, assignment.assignment_ref, self.records)
             or report.goal_analysis != self.goal_analysis
@@ -165,3 +186,38 @@ class EpistemicCommit(StrictModel):
                 + result.plan_assessment_refs) - record_ids
         ):
             raise ContractViolation("EPISTEMIC_AGGREGATION_BASIS_NOT_COMMITTED")
+
+
+    def validate_report_material(
+        self, tx: DomainTransaction, report: VerificationReport, events: tuple[dict, ...],
+    ) -> None:
+        from anthill.case.orchestration.cognition import evidence_pin, topology_ref
+
+        case_id = report.case_id
+        receipts = {
+            f"receipt:{event['payload']['receipt_id']}": event["payload"]
+            for event in events if event["kind"] == "evidence_window_delivered"
+            and event["payload"].get("actor") == report.assignment_ref
+            and event["payload"].get("substantive") is True
+        }
+        evidence = {row.evidence_id: row for row in tx.evidence(case_id)}
+        for material in report.material:
+            ref = material.ref
+            if topology_ref(ref):
+                continue
+            if ref.startswith(("receipt:", "span:")):
+                if ref.startswith("receipt:"):
+                    receipt = receipts.get(ref)
+                    origin = receipt["observation_id"] if receipt is not None else None
+                else:
+                    span = tx.span(case_id, ref)
+                    origin = span.observation_id if span is not None else None
+                if (
+                    origin is None or tx.observation(case_id, origin) is None
+                    or tx.invalidations(case_id, f"ev:{origin}:raw-cli")
+                ):
+                    raise ContractViolation(f"EPISTEMIC_REPORT_MATERIAL_UNAVAILABLE: {ref}")
+                continue
+            row = evidence.get(ref)
+            if row is None or evidence_pin(row) != material.version:
+                raise ContractViolation(f"EPISTEMIC_REPORT_MATERIAL_UNAVAILABLE: {ref}")

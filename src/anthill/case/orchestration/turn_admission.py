@@ -20,7 +20,6 @@ from anthill.case.orchestration.context_projector import (
 from anthill.case.orchestration.decision_admission import (
     admit_conclusion,
     evidence_version,
-    require_independent_assessments,
 )
 from anthill.case.orchestration.diagnosis_read import (
     DiagnosisReadAlreadyObserved,
@@ -47,6 +46,7 @@ from anthill.case.policies.fault_targets import (
     ensure_hypothesis_fault_targets,
     excluded_fault_targets_named,
 )
+from anthill.case.orchestration.report_admission import report_matches_delivery, report_wire, require_independent_reports
 from anthill.case.references import ReferenceIssue, resolve_assessment
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import CaseRecord, SymptomType, TaskContract
@@ -81,7 +81,6 @@ from anthill.contracts.evidence_access import (
 from anthill.contracts.goals import (
     VerificationGoalProposal,
 )
-from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathGoal, PathResult
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import (
@@ -1059,6 +1058,7 @@ class TurnAdmissionService:
                     tool_call=tool_call, revision=revision,
                     resolve_material=partial(self.projector.cognition_material, delivered=True),
                     current_material=self.projector.cognition_material,
+                    resolve_report=self.projector.hypothesis_report,
                     delivered_claims=session.delivered_cognition_claims,
                     validate_transaction=self._require_response_snapshot,
                 )
@@ -1839,20 +1839,12 @@ class TurnAdmissionService:
                         permitted=session.permits_general_source,
                         delivered=session.delivered_question_basis.__contains__,
                         claim_evidence=frozenset(claim_evidence),
+                        require_hypothesis_evidence=False,
                         resolve_span=session.access.resolve_anchor_span if session.access else None,
                     )
-                    records, _ = self.projector.assessment_records(
-                        session.completed_assessments.values()
-                    )
-                    require_independent_assessments(
-                        (row for row in state.hypotheses if row.ref in selected),
-                        records,
-                        session.delivered_claims,
-                        claim_material,
-                        session.assessment_hypothesis_meanings,
-                        {key: dict(value) for key, value in session.hypothesis_bindings.items()},
-                        state,
-                        {row["ref"]: row["revision"] for row in session.epistemic.interpretations()},
+                    require_independent_reports(
+                        session, proposal.selected_hypotheses, proposal.report_refs,
+                        self.projector.cognition_material, state=projected,
                     )
                     if self.validate_conclusion is not None:
                         self.validate_conclusion(candidate_result)
@@ -2467,12 +2459,22 @@ class TurnAdmissionService:
             )
         if isinstance(report := payload.get("feedback"), dict):
             goal_id = report.get("goal_id")
+            persisted = session.completed_reports.get(goal_id) if isinstance(goal_id, str) else None
+            if persisted and persisted.report_ref:
+                wire_report = report_wire(persisted)
+                if report_matches_delivery(persisted, report):
+                    session.trace.append("verification_report_delivered", {
+                        **wire_report, "invocation": invocation,
+                    })
             assessment_refs = [
                 row["assessment_id"] for row in report.get("accepted_assessments", [])
                 if row.get("proposal") and "assessment_id" in row
             ]
-            if isinstance(goal_id, str) and "assignment_ref" in report and "stop_reason" in report:
-                session.trace.append("verification_report_delivered", {
+            if (
+                not report.get("report_ref") and isinstance(goal_id, str)
+                and "assignment_ref" in report and "stop_reason" in report
+            ):
+                session.trace.append("verification_status_delivered", {
                     "goal_id": goal_id, "assignment_ref": report.get("assignment_ref"),
                     "status": report.get("status"), "invocation": invocation,
                     "assessment_refs": assessment_refs,

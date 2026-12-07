@@ -62,7 +62,7 @@ the relevant delivered evidence refs or an exact read-only command in `cli_reads
 The Assignment can only use commands within the current observation scope.
 Register a question when answering it could change the investigation or the conclusion. Link a
 related open question through its persistent `ref` when useful. A local goal may omit that link.
-Examine a returned assessment before answering or revising the question.
+Examine the verification report before answering or revising the question.
 
 If you name a blocker in `blocking_unknown_refs`, use a currently open question's persistent
 `ref`. Omit the field when no open question is applicable.
@@ -106,7 +106,7 @@ Distinguish a mechanism's possible effect from its actual contribution to the in
 
 Discover skills when useful. Skill knowledge explains mechanisms but does not establish current network facts.
 
-Hypothesis Verification may return open evidence-grounded assessments without a deterministic checker or Finding; integrate those assessments directly rather than bypassing `VERIFY_OPEN`.
+Hypothesis Verification can issue an evidence-grounded report without a deterministic Checker or Finding. Use the report to revise your hypotheses and choose the next investigation.
 
 ## Completion and Boundaries
 
@@ -120,10 +120,12 @@ When a configuration mechanism is suspected, delegate verification of both the c
 
 Use `goal.mode: full_mechanism` with one hypothesis ref to verify that
 hypothesis's complete mechanism. The assigned proposition is the committed
-mechanism statement. Use `goal.mode: premise` for narrower checks. Cite the current
-independent full-mechanism assessment of each selected hypothesis in its supports.
-Use local assessments and conflicts to revise the candidate, request more
-verification, or preserve uncertainty in a partial diagnosis.
+mechanism statement. Use `goal.mode: premise` for narrower checks. In `conclude.report_refs`,
+cite an applicable complete `SUPPORTED` report for each selected hypothesis. Use local
+reports or full-mechanism counterevidence to revise the candidate, request verification,
+or preserve uncertainty in a partial diagnosis. To ground a hypothesis status revision
+in its independent full-mechanism feedback, cite that report in `revise_hypothesis.report_refs`.
+Retrieve the underlying material yourself if you need to cite the original content directly.
 
 Report the fault location, responsible configuration object or entry when applicable, mechanism, causal explanation, supporting references, and material uncertainty.
 

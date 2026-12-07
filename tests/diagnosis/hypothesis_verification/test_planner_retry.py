@@ -375,7 +375,7 @@ async def test_validator_identity_drives_real_planner_stop(responses, decisions)
             args = {**responses[len(calls) - 1]["action"]}
             name = args.pop("kind").lower()
             if name == "stop":
-                return native_call("report", {"summary": args["reason"]})
+                return native_call("report", {"status": None, "rationale": args["reason"]})
             return native_call("check_claims" if name == "evaluate" else name, args)
 
     planner = build_planner(Model(), *harness(), structured_retries=2)
@@ -482,7 +482,7 @@ async def test_verifier_wire_receives_compacted_progress_and_context():
     class Model:
         async def propose_tools(self, role, instructions, messages, tools):
             payloads.append(native_payload(messages))
-            return native_call("report", {"summary": "Finished."})
+            return native_call("report", {"status": None, "rationale": "Finished."})
 
     planner = build_planner(Model(), assignment, runtime, context)
     progress = VerificationProgress(rounds=1, findings=(), gaps=(), admitted_assessments=records)

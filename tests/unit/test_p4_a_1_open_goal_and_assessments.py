@@ -667,7 +667,7 @@ async def test_receive_report_rejects_spoofed_assessments() -> None:
 
 
 @pytest.mark.asyncio
-async def test_model_verification_planner_receives_open_assessment_prompt_and_schema() -> None:
+async def test_model_verification_planner_receives_direct_report_prompt_and_schema() -> None:
     case, scope = _case_and_scope()
     goal = _open_goal(case.case_id, scope.scope_id)
     host, assignment, _, _ = _host_env(
@@ -682,11 +682,10 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
         async def propose_tools(self, role, instructions, messages, tools):
             seen_instructions.append(instructions)
             seen_schemas.extend(tool["function"] for tool in tools)
-            return native_call("submit_verification_update", {"assessments": [{
-                "ref": "local:a",
-                "judgment": "SUPPORTED", "basis_refs": ["span:ce-mtu"],
+            return native_call("report", {
+                "status": "SUPPORTED", "basis_refs": ["span:ce-mtu"],
                 "rationale": "Grounded in the delivered span.",
-            }]})
+            })
 
     from anthill.case.context import initial_case_context
     from anthill.case.context_pack import build_context_pack
@@ -717,24 +716,17 @@ async def test_model_verification_planner_receives_open_assessment_prompt_and_sc
     action = await planner.propose_next(
         assignment.goal, VerificationProgress(rounds=1, findings=(), gaps=()),
     )
-    assert action.kind == "SUBMIT_VERIFICATION_UPDATE"
-    assert action.assessments[0].subject is None
+    assert action.kind == "REPORT_VERIFICATION"
+    assert action.status == "SUPPORTED" and action.basis_refs == ("span:ce-mtu",)
     prompt_text = seen_instructions[0]
     assert "hidden assumptions" in prompt_text and "counterexample" in prompt_text
-    assert all(field not in prompt_text for field in (
-        "basis_refs", "assessment_refs", "claims_causal_effect", "supersedes",
-    ))
+    assert all(field not in prompt_text for field in ("assessment_refs", "claims_causal_effect"))
     assert all(status in prompt_text for status in ("SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"))
     schemas = {row["name"]: row["parameters"] for row in seen_schemas}
-    assert "evaluate" not in schemas
-    update = schemas["submit_verification_update"]["$defs"]
-    assert "2048 UTF-8 bytes" in update["EvidenceQuote"]["description"]
-    assert set(update["CurrentGoalJudgment"]["properties"]) == {"judgment", "rationale", "basis_refs"}
-    effect = update["VerificationJudgment"]["properties"]["claims_causal_effect"]["description"]
-    assert "SUPPORTED full mechanism" in effect
-    assert set(schemas["report"]["properties"]) == {"summary", "assessment_refs", "stop_intent"}
-    report = next(row for row in seen_schemas if row["name"] == "report")
-    assert "An explicit [] selects none" in report["description"]
+    assert "evaluate" not in schemas and "submit_verification_update" not in schemas
+    assert set(schemas["report"]["properties"]) == {
+        "status", "basis_refs", "rationale", "unresolved", "incomplete", "reviewed_report_refs",
+    }
 
 
 @pytest.mark.parametrize(

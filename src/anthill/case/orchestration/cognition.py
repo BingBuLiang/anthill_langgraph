@@ -33,6 +33,8 @@ from anthill.diagnosis.general_diagnosis.supervisor import Hypothesis
 GRAPH_UPDATE_TYPES = (ProposeHypotheses, ReviseHypothesis, SubmitClaims)
 type CognitionUpdate = ProposeHypotheses | ReviseHypothesis | SubmitClaims
 type Material = Callable[[str, str], str]
+type HypothesisReport = Callable[[str, BoundRef, bool], str]
+
 DIRECTIONAL = frozenset({"SUPPORTED", "REFUTED", "PROVISIONAL"})
 
 
@@ -116,6 +118,7 @@ def cognition_view(
     hypothesis_refs: Collection[str] | None = None,
     assignment_ref: str | None = None,
     bounded: bool = True,
+    resolve_report: HypothesisReport | None = None,
 ) -> dict:
     hypotheses = tuple(
         ref for ref in state.hypothesis_refs if hypothesis_refs is None or ref in hypothesis_refs
@@ -200,20 +203,28 @@ def cognition_view(
         assert hyp is not None
         evaluation = hyp.evidence_assessment
         binding = state.hypothesis_evaluation_basis.get(ref)
-        if (
-            binding
-            and binding[0] == hyp.mechanism_version
-            and (
-                any(not _current(state, basis, material) for basis in binding[1])
-                or evaluation in DIRECTIONAL
-                and not any(
-                    basis.ref in grounded
-                    or (basis.ref not in state.claims and not topology_ref(basis.ref))
-                    for basis in binding[1]
-                )
-            )
-        ):
-            evaluation = None
+        if binding and binding[0] == hyp.mechanism_version:
+            directional = evaluation in DIRECTIONAL
+            subject = BoundRef(ref=ref, version=hyp.mechanism_version)
+
+            for basis in binding[1]:
+                if basis.ref.startswith("REPORT:"):
+                    try:
+                        report_version = resolve_report(basis.ref, subject, directional) if resolve_report else None
+                    except DomainError:
+                        report_version = None
+                    if report_version != basis.version:
+                        evaluation = None
+                        break
+                elif not _current(state, basis, material):
+                    evaluation = None
+                    break
+            if directional and not any(
+                basis.ref in grounded
+                or (basis.ref not in state.claims and not topology_ref(basis.ref))
+                for basis in binding[1]
+            ):
+                evaluation = None
         nodes.append(
             {
                 "kind": "hypothesis",
@@ -241,6 +252,7 @@ def stage_cognition(
     current_material: Material,
     delivered_claims: Mapping[str, int],
     assigned_hypotheses: Mapping[str, int] | None = None,
+    resolve_report: HypothesisReport | None = None,
 ) -> tuple[CognitionCommit, EpistemicState]:
     if producer.assignment_ref and not isinstance(action, SubmitClaims):
         raise ContractViolation("HYPOTHESIS_WRITE_FORBIDDEN")
@@ -369,9 +381,16 @@ def stage_cognition(
             payload["evidence_assessment"] = action.status
         add_hypothesis(action.ref, payload)
         basis = tuple(source(ref, f"basis_refs[{i}]") for i, ref in enumerate(action.basis_refs))
+        subject = target(action.ref, "ref")
         if "status" in action.model_fields_set:
-            hypothesis_basis[action.ref] = basis
-        grounds(basis, target(action.ref, "ref"))
+            if action.report_refs and resolve_report is None:
+                raise ContractViolation("HYPOTHESIS_REPORT_UNAVAILABLE")
+            reports = () if resolve_report is None else tuple(
+                BoundRef(ref=ref, version=resolve_report(ref, subject, action.status in DIRECTIONAL))
+                for ref in action.report_refs
+            )
+            hypothesis_basis[action.ref] = basis + reports
+        grounds(basis, subject)
     else:
         for i, item in enumerate(action.claims):
             field = f"claims[{i}].ref"
@@ -479,6 +498,7 @@ def commit_cognition(
     delivered_claims: Mapping[str, int],
     validate_transaction: Callable[[DomainTransaction], None],
     assigned_hypotheses: Mapping[str, int] | None = None,
+    resolve_report: HypothesisReport | None = None,
 ) -> tuple[bool, dict[str, str]]:
     for event in reversed(session.trace.events):
         if event["kind"] != "cognition_committed":
@@ -502,6 +522,7 @@ def commit_cognition(
         current_material=current_material,
         delivered_claims=delivered_claims,
         assigned_hypotheses=assigned_hypotheses,
+        resolve_report=resolve_report,
     )
     if (
         all(

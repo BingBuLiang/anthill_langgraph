@@ -13,6 +13,7 @@ from anthill.case.orchestration.explanation_graph import (
     decisive_finding_ids,
     reasoning_state_projection,
 )
+from anthill.case.orchestration.report_admission import delivered_report_refs, report_wire
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.presentation import render_diagnosis_result, render_diagnosis_stop
 from anthill.case.sqlite_store import DomainTransaction
@@ -409,6 +410,11 @@ def finalize_diagnosis(
         partial["follow_up"] = (
             "Resolve the remaining decision-relevant conditions before repair analysis."
         )
+    delivered = delivered_report_refs(session.trace.events)
+    reports = [
+        report_wire(report) for report in session.completed_reports.values()
+        if report.report_ref in delivered
+    ]
     session.trace.append(
         "diagnosis_stopped",
         {
@@ -430,6 +436,7 @@ def finalize_diagnosis(
             },
             # L4-P1：收口时把持久认识状态落到审计（假设生命周期 + CU 决议）。
             "epistemic_state": _final_epistemic.model_dump(mode="json"),
+            "verification_reports": reports,
             # L4-P3：E–C–H 投影、解释审计容器、L5 输入准备。
             "reasoning_state": reasoning_state_projection(_reasoning),
             "explanation_graph": _explanation_graph.model_dump(mode="json"),

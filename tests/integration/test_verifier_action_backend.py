@@ -225,7 +225,8 @@ def test_json_repair_rejects_incomplete_or_ambiguous_values(raw, code):
         _parse_model_json(raw)
 
 
-async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(monkeypatch):
+@pytest.mark.parametrize("status", [None, "SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"])
+async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(monkeypatch, status):
     import httpx
     from native_tool_fixture import native_call
 
@@ -241,19 +242,15 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     sdk_client = openai.AsyncOpenAI
     requests = []
     states = ["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
-    assessments = [
-        {"ref": f"local:a{index}", "subject": "goal:fixture",
-         "judgment": state, "rationale": "Scoped proposition."}
-        for index, state in enumerate(states)
-    ]
-
     def respond(request):
         requests.append(json.loads(request.content))
         return httpx.Response(200, json={
             "id": "completion", "object": "chat.completion", "created": 1,
             "model": "fixture", "choices": [{
                 "index": 0, "finish_reason": "tool_calls",
-                "message": native_call("submit_verification_update", {"assessments": assessments}),
+                "message": native_call("report", {
+                    "status": status, "rationale": "Scoped proposition.",
+                }),
             }],
         })
 
@@ -269,24 +266,22 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
         DiagnosisTrace("case:wire-schema", None), api_key="test", base_url=None, model="fixture",
     )
     tools = [
-        _action_tool(name, *_ACTIONS[name]) for name in ("submit_verification_update", "report")
+        _action_tool(name, *_ACTIONS[name]) for name in ("submit_claims", "report")
     ]
     response = await model.propose_tools(
         "diagnosis.verifier", role.instructions,
         [{"role": "user", "content": "A scoped proposition."}], tools,
     )
     call, = tool_calls(response)
-    parsed = verification_native_action(*tool_arguments(call, {"submit_verification_update", "report"}))
-    assert [item.judgment for item in parsed.assessments] == states
+    parsed = verification_native_action(*tool_arguments(call, {"submit_claims", "report"}))
+    assert parsed.status == status
     [request] = requests
     assert "response_format" not in request
     schemas = {item["function"]["name"]: item["function"]["parameters"] for item in request["tools"]}
-    update = schemas["submit_verification_update"]["$defs"]
-    assert update["VerificationJudgment"]["properties"]["judgment"]["enum"] == states
-    prompt = request["messages"][0]["content"]
-    assert all(state in prompt for state in states)
-    assert set(schemas["report"]["properties"]) == {
-        "assessment_refs", "summary", "stop_intent",
+    properties = schemas["report"]["properties"]
+    assert properties["status"]["anyOf"] == [{"enum": states, "type": "string"}, {"type": "null"}]
+    assert schemas["report"]["required"] == ["status", "rationale"]
+    assert all(state in request["messages"][0]["content"] for state in states)
+    assert set(properties) == {
+        "status", "basis_refs", "rationale", "unresolved", "incomplete", "reviewed_report_refs",
     }
-    for old_field in ("necessity", "alternative_group", "coverage_explanation"):
-        assert old_field not in update["VerificationJudgment"]["properties"]

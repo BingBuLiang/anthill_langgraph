@@ -13,7 +13,7 @@ from anthill.contracts.enums import BudgetResource, CaseStatus
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
 @pytest.mark.parametrize("window", [
-    "accepted", "issued", "physical", "observation", "assessment",
+    "accepted", "issued", "physical", "observation", "claim",
     "report", "delivered", "settlement", "replay", "last_call", "report_only",
 ])
 async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
@@ -57,10 +57,12 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
 
     gda = hva = 0
     material = None
+    receipt = None
+    claim = None
     limits = {"last_call": 8, "report_only": 5}
 
     def provider(request):
-        nonlocal gda, hva, material
+        nonlocal gda, hva, material, receipt, claim
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
@@ -72,8 +74,8 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
                     "request": wire, "request_bytes": len(request.content),
                 }, indent=2))
             if window == "report_only":
-                assert payload["available_tools"] == ["report", "submit_verification_update"]
-                return tools_reply("report", {"summary": "No investigation call remains."})
+                assert payload["available_tools"] == ["report"]
+                return tools_reply("report", {"status": None, "rationale": "No investigation call remains."})
             if hva == 1:
                 return tools_reply("read_network", {
                     "device": "CE", "operation": "READ_DEVICE_CONFIG",
@@ -86,25 +88,29 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
                 return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": material}})
             if hva == 3:
                 assert "deny 5" in payload["evidence_working_set"][0]["text"]
-                evaluation = {
-                    "ref": "local:result",
-                    "judgment": "PROVISIONAL",
-                    "basis_refs": [{"source": material, "quote": "deny 5"}],
-                    "rationale": "The import policy has a deny entry. Traffic contribution remains open.",
-                }
+                receipt = "receipt:" + payload["evidence_working_set"][0]["receipt_id"]
                 if window == "last_call":
-                    assert {tool["function"]["name"] for tool in wire["tools"]} == {
-                        "report", "submit_verification_update",
-                    }
+                    assert {tool["function"]["name"] for tool in wire["tools"]} == {"report"}
                     assert payload["closing_reason"] == "BUDGET_EXCEEDED"
-                    return tools_reply("submit_verification_update", {"assessments": [evaluation]},
-                                       ("report", {"assessment_refs": ["local:result"]}))
-                return tools_reply("submit_verification_update", {"assessments": [evaluation]})
-            if window == "assessment":
+                    return tools_reply("report", {
+                        "status": "PROVISIONAL", "basis_refs": [receipt],
+                        "rationale": "The import policy has a deny entry.",
+                        "unresolved": ["Its effect on traffic remains open."], "incomplete": True,
+                    })
+                return tools_reply("submit_claims", {"claims": [{
+                    "ref": "local:result",
+                    "statement": "The relevant import policy has a deny entry.",
+                    "status": "PROVISIONAL", "basis_refs": [receipt],
+                    "rationale": "The policy entry is present; traffic contribution remains open.",
+                }]})
+            if window == "claim":
                 return httpx.Response(401, json={"error": {"message": "injected report generation failure"}})
+            [node] = [row for row in payload["context"]["cognition_graph"]["nodes"]
+                      if row["kind"] == "claim"]
+            claim = node["ref"]
             return tools_reply("report", {
-                "summary": "The local proposition has been evaluated.",
-                "assessment_refs": [row["assessment_id"] for row in payload["progress"]["admitted_assessments"]],
+                "status": "PROVISIONAL", "basis_refs": [claim],
+                "rationale": "The policy entry is present; traffic contribution remains open.",
             })
 
         gda += 1
@@ -129,7 +135,7 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
             )
         if window == "delivered":
             if gda == 3:
-                assert payload["feedback"]["accepted_assessments"]
+                assert payload["feedback"]["status"] == "PROVISIONAL"
                 return tools_reply("invalid_tool", {})
             return httpx.Response(401, json={"error": {"message": "injected after report delivery"}})
         return tools_reply("abstain", {"reason": "The underlying contribution requires more evidence."})
@@ -161,22 +167,27 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
         assert not events(result, "evidence_window_delivered")
     elif window == "settlement":
         assert task["state"] == "INTERRUPTED"
-        assert task["assessment_refs"] and "report" not in task
+        assert events(result, "cognition_committed") and "report" not in task
         assert task["resource_usage"]["NETWORK_READ"] == 1
         assert task["resource_usage"]["LLM_CALL"] == 4
     else:
         assert task["state"] == "REPORTED", recovered["hypothesis_state"]
         if window == "report_only":
-            assert task["report"]["stop_reason"] == "BUDGET_EXCEEDED"
+            assert task["report"]["execution_outcome"] == "PARTIAL"
+            assert task["report"].get("conclusion") is None
             assert task.get("started") and hva == 1
             assert task["resource_usage"] == {"LLM_CALL": 1}
-            assert task["report"]["accepted_assessments"] == []
+            assert "accepted_assessments" not in task["report"]
         else:
-            [assessment] = task["report"]["accepted_assessments"]
-            assert assessment["proposal"]["assessment"] == "PROVISIONAL"
-            if window == "assessment":
+            if window == "claim":
                 assert task["report"]["stop_reason"] == "MODEL_AUTHENTICATION_FAILED"
-            if window == "report":
+                assert not task["report"]["report_ref"]
+                assert events(result, "cognition_committed")
+            else:
+                assert task["report"]["conclusion"] == "PROVISIONAL"
+                assert task["report"]["material"][0]["ref"] == receipt
+                assert task["report"]["basis_refs"] == [claim or receipt]
+            if window in {"report", "claim"}:
                 assert not task.get("delivery_invocations")
             elif window == "delivered":
                 assert task["delivery_invocations"] and not task.get("parent_resumed")

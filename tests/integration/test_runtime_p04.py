@@ -39,27 +39,21 @@ async def test_native_evaluation_correction_after_config_delivery(tmp_path, monk
                 })
             if verifier == 3:
                 assert "deny 5" in payload["evidence_working_set"][0]["text"]
-                return raw_call("submit_verification_update", '{"assessments":[')
+                return raw_call("report", '{"unresolved":[')
             if verifier == 4:
                 [reply] = [row for row in messages if row["role"] == "tool"]
                 assert reply["tool_call_id"] == "p04-call"
                 error = json.loads(reply["content"])
                 assert error["code"] == "json_invalid"
-                assert error["tool"] == "submit_verification_update"
+                assert error["tool"] == "report"
                 assert error["detail"][0]["field_path"] == "$"
                 assert "line 1" in error["detail"][0]["message"]
                 assert "not executed" in error["detail"][0]["message"]
                 assert not any(tool["function"]["name"] == "interpret_goal" for tool in wire["tools"])
-                return raw_call("submit_verification_update", (
-                    '{"conditions":[{"ref":"local:gap","role":"NECESSARY",'
-                    '"statement":"Actual route receipt remains unknown",},],'
-                    '"assessments":[{"ref":"local:a","judgment":"UNDETERMINED",'
-                    '"rationale":"Operational contribution remains open",},],}'
+                return raw_call("report", (
+                    '{"status":"UNDETERMINED","unresolved":["Actual route receipt remains unknown",],'
+                    '"rationale":"Operational contribution remains open",}'
                 ))
-            return tools_reply("report", {
-                "summary": "Operational contribution remains open.",
-                "assessment_refs": [row["assessment_id"] for row in payload["progress"]["admitted_assessments"]],
-            })
 
         general += 1
         if general == 1:
@@ -83,11 +77,10 @@ async def test_native_evaluation_correction_after_config_delivery(tmp_path, monk
         return tools_reply("abstain", {"reason": "Retain the unresolved assessment."})
 
     result, _ = await run_case(tmp_path, monkeypatch, provider)
-    assert (general, verifier) == (3, 5)
+    assert (general, verifier) == (3, 4)
     assert events(result, "evidence_window_delivered")
     [report] = events(result, "verification_report")
-    [assessment] = report["accepted_assessments"]
-    assert assessment["proposal"]["assessment"] == "UNDETERMINED"
+    assert report["conclusion"] == "UNDETERMINED"
     assert "Actual route receipt remains unknown" in report["unresolved_conditions"]
     parsed = events(result, "native_tool_arguments")
     repair = next(row for row in parsed if row["repair_kind"] == "TRAILING_COMMA")

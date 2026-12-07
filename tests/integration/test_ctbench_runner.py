@@ -120,7 +120,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
             assert window["observation_id"] == refs["observation"]
             assert "parallel_tool_calls" not in wire
             refs["hva_receipt"] = window["receipt_id"]
-            assert {"submit_verification_update", "report"} <= tools.keys()
+            assert {"submit_claims", "report"} <= tools.keys()
             return verification_report(
                 payload, window, "REFUTED" if " no shutdown" in window["text"] else "SUPPORTED",
                 f"The applicable config contains {disposition}.",
@@ -199,22 +199,23 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
                 },
             )
         if step == pivot + 1:
-            assert "read_cli" in tools
+            assert "read_cli" not in tools
             report = payload["feedback"]
-            [assessment] = report["accepted_assessments"]
-            status = assessment["proposal"]["assessment"]
-            refs["assessment"] = assessment["assessment_id"]
+            status = report["status"]
+            refs["report"] = report["report_ref"]
             assert status == ("REFUTED" if mode == "recover" else "SUPPORTED")
-            return reply("submit_reasoning_update", {"hypotheses": [{
-                "ref": hypothesis, "evidence_assessment": status,
-                "conflicts" if status == "REFUTED" else "supports": [{
-                    "meaning": "Independent evaluation of the configured interface state.",
-                    "basis_ids": [refs["assessment"]],
-                }],
-            }]})
+            if mode == "premise":
+                return reply("revise_hypothesis", {
+                    "ref": hypothesis, "rationale": "The local interface property was independently checked.",
+                })
+            return reply("revise_hypothesis", {
+                "ref": hypothesis, "status": status, "report_refs": [refs["report"]],
+                "rationale": "Integrate the independent report on the selected mechanism.",
+            })
         if step == pivot + 2 and mode != "recover":
             return reply("conclude", {
-                "selected_hypotheses": [hypothesis], "explained_symptoms": ["s1"],
+                "selected_hypotheses": [hypothesis], "report_refs": [refs["report"]],
+                "explained_symptoms": ["s1"],
                 "anchors": [{
                     "hypothesis_ref": hypothesis, "kind": "CONFIGURATION", "device": "CE",
                     "fault_port": "eth1", "fault_reason": "Administrative shutdown",
@@ -226,7 +227,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
             })
         if mode == "premise":
             assert (
-                payload["admission_feedback"]["code"] == "RCA_INDEPENDENT_HVA_ASSESSMENT_REQUIRED"
+                payload["admission_feedback"]["code"] == "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"
             )
         if mode == "runtime_source":
             assert payload["admission_feedback"]["code"] == "CONFIGURATION_ANCHOR_WRONG_SOURCE"
@@ -259,8 +260,9 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
     assert observation.observation_id == refs["observation"]
     assert budget.used[BudgetResource.LLM_CALL] == len(wire_requests)
     [assignment] = [row["payload"] for row in trace if row["kind"] == "verification_assignment"]
-    [record] = [row for row in trace if row["kind"] == "verification_assessment_committed"]
-    assert record["epistemic_commit"]["records"][0]["assessment_id"] == refs["assessment"]
+    [record] = [row for row in trace if row["kind"] == "verification_report"]
+    assert record["payload"]["report_ref"] == refs["report"]
+    assert record["payload"]["basis_refs"] == ["receipt:" + refs["hva_receipt"]]
     assert any(row["kind"] == "verification_report_delivered" for row in trace)
     receipts = {row["payload"]["receipt_id"]: row["payload"] for row in trace
                 if row["kind"] == "evidence_window_delivered"}
@@ -831,8 +833,8 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                             "abstain", {"reason": "No new material fits the remaining quota."}
                         )
                     assert "inspect_evidence" in tools and not payload["final_turn"]
-                    assert payload["feedback"]["execution_outcome"] == "BLOCKED"
-                    assert not payload["feedback"].get("accepted_assessments")
+                    assert payload["feedback"]["execution_outcome"] in {"BLOCKED", "FAILED"}
+                    assert not payload["feedback"].get("report_ref")
                     assert payload["decision_input"]["investigation_progress"][
                         "awaiting_evidence_confirmation"
                     ]
@@ -861,16 +863,13 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                 return tools_reply(
                     "abstain", {"reason": "The observations lack an independent assessment."}
                 )
-            [assessment] = payload["feedback"]["accepted_assessments"]
-            assert assessment["proposal"]["assessment"] in {"SUPPORTED", "PROVISIONAL"}
-            assert assessment["assessment_id"] in payload["feedback"]["current_assessment_refs"]
-            assert len(assessment["provenance_only"]["grounding_span_refs"]) == 2
+            report = payload["feedback"]
+            assert report["status"] == "PROVISIONAL"
+            assert len(report["material_refs"]) == 2
             first_payload = json.loads(observed["general"][0]["messages"][-1]["content"])
             assert windows[0]["receipt_id"] == first_payload["evidence_working_set"][0]["receipt_id"]
             assert windows[0]["text"] == parent_body and windows[0]["projection_source"] == "REPROJECT"
             expected_ranges = [(0, 1353), (0, 4096)]
-            if scenario == "long_closing":
-                expected_ranges.append((4200, 4320))
             assert sorted((row["start_byte"], row["end_byte"])
                           for row in windows[1:]) == expected_ranges
             assert all(row["projection_source"] == "HANDOFF" for row in windows[1:])
@@ -886,20 +885,13 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                     queries = [("inspect_evidence", {"request": {"operation": "inspect",
                                "ref": row["observation_id"]}}) for row in rows]
                     return tools_reply(*queries[0], *queries[1:])
-                return tools_reply(
-                    "submit_verification_update",
-                    {
-                        "assessments": [
-                            {
-                                "ref": "local:unbound",
-                                "subject": "local:undeclared",
-                                "judgment": "PROVISIONAL",
-                                "basis_refs": ["local:undeclared"],
-                                "rationale": "An unresolved comparison.",
-                            }
-                        ]
-                    },
-                )
+                return tools_reply("submit_claims", {
+                    "claims": [{
+                        "ref": "local:unbound", "statement": "The comparison is established.",
+                        "status": "PROVISIONAL", "basis_refs": ["ev:unavailable"],
+                        "rationale": "An unresolved comparison.",
+                    }],
+                })
             if step == 2:
                 rows = [row for row in payload["context"]["observation_summary"]
                         if row["raw_output_refs"][0]["captured_bytes"] in source_lengths]
@@ -931,31 +923,31 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                     }})
             if step == (5 if scenario == "long_closing" else 4):
                 long = next(row for row in windows if row["end_byte"] == 4096)
-                def cite(window, prefix):
-                    line = next(
-                        line for line in window["text"].splitlines() if line.startswith(prefix)
-                    )
-                    return {"source": window["observation_id"], "quote": line}
-
-                basis = [cite(long, "first record")]
+                other = next(row for row in windows if (
+                    row["start_byte"] == 4096 if scenario == "long_closing"
+                    else row["observation_id"] != long["observation_id"]
+                ))
+                receipts = ["receipt:" + row["receipt_id"] for row in (long, other)]
                 if scenario == "long_closing":
-                    tail = next(row for row in windows if row["start_byte"] == 4096)
-                    basis.append(cite(tail, "tail record"))
-                    followup = ()
-                else:
-                    basis.append(cite(long, "second record"))
-                    followup = (("report", {"assessment_refs": ["local:joint"]}),)
-                return tools_reply("submit_verification_update", {"assessments": [{
-                    "ref": "local:joint", "judgment": "PROVISIONAL",
-                    "basis_refs": basis, "rationale": "Two precise citation ranges from verified reading windows.",
-                }]}, *followup)
-            [assessment] = payload["progress"]["admitted_assessments"]
+                    return tools_reply("submit_claims", {"claims": [{
+                        "ref": "local:joint", "statement": "Both portions describe the local view.",
+                        "status": "PROVISIONAL", "basis_refs": receipts,
+                        "rationale": "The two authorized archive windows bear on the proposition.",
+                    }]})
+                return tools_reply("report", {
+                    "status": "PROVISIONAL", "basis_refs": receipts,
+                    "rationale": "Two authorized reading windows bear on the scoped proposition.",
+                })
+            [claim] = [row for row in payload["context"]["cognition_graph"]["nodes"]
+                       if row["kind"] == "claim"]
             if payload["execution_phase"] == "CLOSING":
                 assert not windows
-                assert {"report", "submit_verification_update"} == {
-                    tool["function"]["name"] for tool in wire["tools"]
-                }
-                return tools_reply("report", {"assessment_refs": [assessment["assessment_id"]]})
+                assert {"report"} == {tool["function"]["name"] for tool in wire["tools"]}
+                return tools_reply("report", {
+                    "status": "PROVISIONAL", "basis_refs": [claim["ref"]],
+                    "rationale": "The committed local claim retains two previously delivered windows.",
+                    "incomplete": True,
+                })
             assert step < 9
             return tools_reply("inspect_evidence", {"request": {
                 "operation": "inspect", "ref": windows[0]["observation_id"],
@@ -1009,8 +1001,8 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
     if blocked:
         assert not spans
         [report] = [row["payload"] for row in trace if row["kind"] == "verification_report"]
-        assert report["execution_outcome"] == "BLOCKED" and not report["agent_reported"]
-        assert not report["accepted_assessments"]
+        assert report["execution_outcome"] in {"BLOCKED", "FAILED"} and not report["agent_reported"]
+        assert not report.get("report_ref")
         deliveries = [row["payload"] for row in trace if row["kind"] == "evidence_window_delivered"]
         child = {row["observation_id"]: row["receipt_id"] for row in deliveries
                  if row["actor"] == report["assignment_ref"]}
@@ -1030,6 +1022,16 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
             ] == [(0, 6498 if scenario == "blocked_partial" else 10594), (1, 0)]
         assert len([row for row in trace if row["kind"] == "diagnosis_replanning"]) == 1
     elif long_case:
-        second = (4200, 4320) if scenario == "long_closing" else (3000, 3120)
-        assert {(span.start_byte, span.end_byte) for span in spans} == {(640, 980), second}
+        assert not spans
+        [report] = [row["payload"] for row in trace if row["kind"] == "verification_report"]
+        assert report["conclusion"] == "PROVISIONAL"
+        window_receipts = {
+            "receipt:" + row["payload"]["receipt_id"]: row["payload"]
+            for row in trace if row["kind"] == "evidence_window_delivered"
+            and row["payload"]["actor"] == report["assignment_ref"]
+        }
+        ranges = {(window_receipts[pin["ref"]]["start_byte"], window_receipts[pin["ref"]]["end_byte"])
+                  for pin in report["material"]}
+        assert ranges == ({(0, 4096), (4096, 4785)} if scenario == "long_closing"
+                          else {(0, 4096), (0, 1353)})
         assert any(row["kind"] == "verification_report_delivered" for row in trace)

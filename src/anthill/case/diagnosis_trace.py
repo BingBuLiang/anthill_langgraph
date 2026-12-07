@@ -209,18 +209,27 @@ def recover_verification_tasks(
             elif kind == "verification_interrupted":
                 task.update(state="INTERRUPTED", interruption=payload.get("reason_code"))
             elif kind == "verification_report":
-                task.update(state="REPORTED", assignment_ref=ref, report=payload)
+                task.update(
+                    state="BLOCKED" if payload.get("execution_outcome") == "BLOCKED" else "REPORTED",
+                    assignment_ref=ref, report=payload,
+                )
                 task["assessment_refs"] = [
                     record["assessment_id"] for record in payload.get("accepted_assessments", ())
                 ]
             elif kind == "verification_report_delivered":
                 task.setdefault("delivery_invocations", []).append(payload.get("invocation"))
                 delivered.add(goal_id)
+            elif kind == "verification_status_delivered":
+                task.setdefault("status_delivery_invocations", []).append(payload.get("invocation"))
 
     current_reports = {
         row["assessment"]["goal_id"] for row in (projection or {}).get("open_assessments", ())
         if row["feedback_reusable"]
     }
+    current_reports.update(
+        row["goal_id"] for row in (projection or {}).get("verification_reports", ())
+        if row["applicable"]
+    )
     for goal_id, operation in reads.values():
         tasks[goal_id].setdefault("uncommitted_reads", []).append(operation)
     for goal_id, task in tasks.items():

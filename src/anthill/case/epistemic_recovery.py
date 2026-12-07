@@ -27,6 +27,10 @@ from anthill.case.orchestration.epistemic_state import (
     project_hypothesis_basis,
 )
 from anthill.case.orchestration.explanation_graph import build_explanation_graph
+from anthill.case.orchestration.report_admission import (
+    hypothesis_report_pin, matches_assignment, native_report_action, report_assignment_started,
+    report_is_current, report_wire,
+)
 from anthill.case.orchestration.verification_admission import read_option_key
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.case.policies.resolution import HostPolicy
@@ -81,6 +85,8 @@ def recover_epistemic_projection(
     history: dict[str, tuple[EpistemicCommit, VerificationReport | None]] = {}
     knowledge: dict[tuple[str, str], KnowledgeProjection] = {}
     general_delivered: set[str] = set()
+    delivered_reports: set[str] = set()
+    independent_reports: dict[str, VerificationReport] = {}
     general_receipts: dict[str, dict[str, JsonValue]] = {}
     limitations: list[str] = []
     history_valid = True
@@ -92,6 +98,10 @@ def recover_epistemic_projection(
             continue
         if kind == "verification_started" and isinstance(ref := payload.get("assignment_ref"), str):
             started_assignments.add(ref)
+        if kind == "verification_report_delivered":
+            delivered = independent_reports.get(payload.get("report_ref"))
+            if delivered and {key: value for key, value in payload.items() if key != "invocation"} == report_wire(delivered):
+                delivered_reports.add(delivered.report_ref)
         if kind == "cognition_committed":
             try:
                 cognition = CognitionCommit.model_validate(payload)
@@ -177,12 +187,12 @@ def recover_epistemic_projection(
                     raw_commit = {**raw_commit, "assignment": assignment_data}
             checkpoint = EpistemicCommit.model_validate(
                 {**raw_commit, "records": report.accepted_assessments}
-                if report is not None else raw_commit
+                if report is not None and not report.report_ref else raw_commit
             )
             assignment = checkpoint.assignment
             if assignment.goal.case_id != case_id:
                 raise ContractViolation("EPISTEMIC_CROSS_CASE_REFERENCE")
-            if report is not None and (
+            if report is not None and not report.report_ref and (
                 (report.case_id, report.goal_id, report.assignment_ref, report.accepted_assessments)
                 != (case_id, assignment.goal.goal_id, assignment.assignment_ref, checkpoint.records)
                 or report.goal_question not in {None, assignment.goal.question}
@@ -190,6 +200,16 @@ def recover_epistemic_projection(
                 or report.goal_analysis_history != checkpoint.goal_analysis_history
             ):
                 raise ContractViolation("EPISTEMIC_REPORT_IDENTITY_MISMATCH")
+            if report is not None and report.report_ref:
+                if (
+                    not matches_assignment(report, assignment)
+                    or report.scope_revision != assignment.granted_scope.revision
+                    or report.task_revision != checkpoint.task.revision
+                    or not report_assignment_started(events[:index - 1], assignment)
+                    or not any(native_report_action(event, report) for event in events[:index - 1])
+                    or report.report_ref in independent_reports
+                ):
+                    raise ContractViolation("EPISTEMIC_REPORT_IDENTITY_MISMATCH")
             analyses = checkpoint.goal_analysis_history
             if analyses and (
                 analyses[-1] != checkpoint.goal_analysis
@@ -216,6 +236,8 @@ def recover_epistemic_projection(
                         f"EPISTEMIC_ASSIGNMENT_COLLISION:{assignment.assignment_ref}"
                     )
             history[assignment.assignment_ref] = (checkpoint, report)
+            if report is not None and report.report_ref:
+                independent_reports[report.report_ref] = report
             for row in checkpoint.records:
                 if (row.case_id, row.goal_id, row.assignment_ref, row.producer_ref) != (
                     case_id, assignment.goal.goal_id, assignment.assignment_ref,
@@ -586,7 +608,7 @@ def recover_epistemic_projection(
     summary = state.summary()
     pins_by_hypothesis = topology_citation_pins(events)
     current_structure = {}
-    if (pins_by_hypothesis or state.has_cognition) and epochs is not None and epochs_known:
+    if (pins_by_hypothesis or state.has_cognition or independent_reports) and epochs is not None and epochs_known:
         delivered_windows = {
             f"receipt:{payload['receipt_id']}": payload
             for event in events if event.get("kind") == "evidence_window_delivered"
@@ -638,6 +660,15 @@ def recover_epistemic_projection(
         ) is None:
             return evidence_pin(row)
         raise ContractViolation(f"COGNITION_MATERIAL_UNAVAILABLE: {field}")
+
+    def hypothesis_report(ref, subject, directional):
+        return hypothesis_report_pin(
+            independent_reports.get(ref), ref, subject, case_id=case_id, state=state,
+            scope_revision=scope.revision, task_revision=case.task.revision,
+            material=cognition_material, delivered=history_valid and ref in delivered_reports,
+            directional=directional,
+        )
+
     hypothesis_rows = []
     for row in summary.hypotheses:
         pins = dict(state._hypotheses[row.ref].current.interpretation_revisions)
@@ -726,6 +757,16 @@ def recover_epistemic_projection(
             row for row in interpretation_rows
             if (row["ref"], row["revision"]) in current_interpretations
         ],
+        "verification_reports": [
+            {
+                **report_wire(report),
+                "delivered": report.report_ref in delivered_reports,
+                "applicable": history_valid and report_is_current(
+                    report, state, scope.revision, case.task.revision, cognition_material,
+                ),
+            }
+            for report in independent_reports.values()
+        ],
         "open_assessments": projected,
         "verified_claims": verified,
         "finding_applicability": {
@@ -733,7 +774,7 @@ def recover_epistemic_projection(
         },
         "history_limitations": limitations,
         "explanation_graph": graph.model_dump(mode="json"),
-        **({"cognition_graph": cognition_view(state, cognition_material, bounded=False)}
+        **({"cognition_graph": cognition_view(state, cognition_material, bounded=False, resolve_report=hypothesis_report)}
            if state.has_cognition else {}),
         "metrics": {
             "history_seconds": authority_seconds, "material_recheck_seconds": material_seconds,

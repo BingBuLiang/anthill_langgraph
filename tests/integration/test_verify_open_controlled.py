@@ -10,7 +10,7 @@ from anthill.contracts.enums import BudgetResource, CaseStatus
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
-async def test_open_assessment_supports_non_configuration_conclusion(tmp_path):
+async def test_direct_report_supports_non_configuration_conclusion(tmp_path):
     model = IndependentRouteModel()
     app, store = _app(tmp_path, model)
     result = await app.start(StartDiagnosisCommand(
@@ -21,7 +21,7 @@ async def test_open_assessment_supports_non_configuration_conclusion(tmp_path):
     assert result.diagnosis_result.proposal.anchors[0].kind == "NON_CONFIGURATION"
     [hypothesis] = result.context_pack.epistemic_state.hypotheses
     assert hypothesis.evidence_assessment == "SUPPORTED"
-    assert model.claim in str(hypothesis.supports)
+    assert result.diagnosis_result.proposal.report_refs == (model.report_ref,)
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 1
         assert tx.get(result.case_id).diagnosis_result == result.diagnosis_result
@@ -155,7 +155,7 @@ async def exercise_formal_assignment(tmp_path, monkeypatch, *, check):
         menu = {row["function"]["name"] for row in wire["tools"]}
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             if "formal" in seen:
-                return tools_reply("report", {"summary": "The route check has returned."})
+                return tools_reply("report", {"status": None, "rationale": "The route check has returned."})
             assert "check_claims" in menu
             payload = json.loads(wire["messages"][-1]["content"])
             catalog = payload["verification_capabilities"]
@@ -187,7 +187,7 @@ async def exercise_formal_assignment(tmp_path, monkeypatch, *, check):
                         ]
                     },
                 )
-            return tools_reply("report", {"summary": "No outstanding proof was discharged."})
+            return tools_reply("report", {"status": None, "rationale": "No outstanding proof was discharged."})
         if not seen:
             seen.append("general")
             assert "verify_formal" in menu

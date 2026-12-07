@@ -268,15 +268,10 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                 projection = feedback["normalized_evidence"]
                 assert projection["fact"]["requested_prefix"] == "10.10.10.10/32"
                 assert projection["fact"]["presence"] == "ABSENT"
-                update = native_call("submit_verification_update", {"assessments": [{
-                    "ref": "local:route",
-                    "judgment": "SUPPORTED", "basis_refs": [projection["evidence_id"]],
+                return native_call("report", {
+                    "status": "SUPPORTED", "basis_refs": [projection["evidence_id"]],
                     "rationale": "The exact host lookup returns an empty route collection.",
-                }]})
-                update["tool_calls"].extend(native_call(
-                    "report", {"assessment_refs": ["local:route"]}, call_id="fixture-report",
-                )["tool_calls"])
-                return update
+                })
             rev = payload["diagnosis_revision"]
             pack = payload["context_pack"]
             target = {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"}
@@ -314,16 +309,11 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
                         "targets": [{**target, "prefix": "10.10.10.10/32"}],
                     },
                 )
-            if rev == 4:
-                [claim] = payload["feedback"]["current_assessment_refs"]
-                return native_call("submit_reasoning_update", {"hypotheses": [{
-                    "ref": "H1", "supports": [{
-                        "meaning": "The independent lookup assessment supports the local mechanism.",
-                        "basis_ids": [claim],
-                    }],
-                }]})
+            report = payload["feedback"]
+            assert report["status"] == "SUPPORTED"
             return native_call("conclude", {
                 "selected_hypotheses": ["H1"],
+                "report_refs": [report["report_ref"]],
                 "anchors": [{"hypothesis_ref": "H1", "kind": "NON_CONFIGURATION",
                              "device": "CE", "localization": "CE Loc-RIB lookup for 10.10.10.10",
                              "evidence_ref": ref, "contribution": "No exact route is present."}],
@@ -347,7 +337,7 @@ async def test_af2_vertical_omitted_assessment_with_direct_evidence_conclusion(
     assert result.diagnosis_result.evidence_ids
     assert result.context_pack is not None
     hypothesis = result.context_pack.epistemic_state.hypotheses[0]
-    assert hypothesis.assessment == "RETAINED"
+    assert hypothesis.evidence_assessment is None
     refs = {ref for binding in hypothesis.supports for ref in binding.basis_ids}
     assert any(ref.startswith("ev:") for ref in refs)
-    assert any(ref.startswith("assess:") for ref in refs)
+    assert result.diagnosis_result.proposal.report_refs[0].startswith("REPORT:")

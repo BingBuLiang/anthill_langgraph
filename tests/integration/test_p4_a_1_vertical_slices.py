@@ -175,7 +175,8 @@ class DirectRouteModel:
 
 
 class IndependentRouteModel(ScriptedVerificationFixture, DirectRouteModel):
-    claim = None
+    report_ref = None
+    checked = False
 
     async def propose(self, role, instructions, payload, schema):
         if role == "diagnosis.scoping" or (role == "diagnosis.general" and not self.calls):
@@ -183,36 +184,18 @@ class IndependentRouteModel(ScriptedVerificationFixture, DirectRouteModel):
         if role == "diagnosis.verifier":
             self.roles.append(role)
             evidence = payload["context"]["evidence_summary"][0]
-            if not self.claim:
-                self.claim = "inspected"
-                return schema.model_validate({"action": inspect_stdout(evidence["observation_id"], "10.10.10.0/24")})
-            return schema.model_validate(
-                {
-                    "action": {
-                        "kind": "STOP",
-                        "reason": "The route was observed.",
-                        "assessments": [
-                            {
-                                "assessment": "SUPPORTED",
-                                "basis_refs": [
-                                    {
-                                        "source": evidence["evidence_id"],
-                                        "quote": payload["evidence_working_set"][0]["text"],
-                                    }
-                                ],
-                                "hypothesis_relations": [
-                                    {
-                                        "hypothesis_ref": "H",
-                                        "relation": "SUPPORTS",
-                                        "explanation": "Supports the assigned route hypothesis.",
-                                    }
-                                ],
-                                "explanation": "The route is present in the delivered output.",
-                            }
-                        ],
-                    }
-                }
-            )
+            if not self.checked:
+                self.checked = True
+                return schema.model_validate({"action": inspect_stdout(
+                    evidence["observation_id"], "10.10.10.0/24",
+                )})
+            from native_tool_fixture import report_material
+
+            return schema.model_validate({"action": {
+                "kind": "REPORT_VERIFICATION", "status": "SUPPORTED",
+                "basis_refs": [report_material(payload, "10.10.10.0/24")],
+                "rationale": "The assigned route is present in the delivered output.",
+            }})
         self.calls += 1
         pack = payload["context_pack"]
         if self.calls == 2:
@@ -250,16 +233,17 @@ class IndependentRouteModel(ScriptedVerificationFixture, DirectRouteModel):
         self.evidence_id = evidence["evidence_id"]
         if self.calls == 3:
             report = payload["feedback"]
-            self.claim = report.agent_assessment.basis_assessment_refs[0]
-            assert any(node["id"] == self.claim for node in pack["reasoning_graph"]["nodes"])
+            assert report.conclusion == "SUPPORTED"
+            self.report_ref = report.report_ref
             return schema.model_validate({"action": inspect_stdout(
                 evidence["observation_id"], "10.10.10.0/24",
             )})
         return schema.model_validate({
             "hypotheses": [{"ref": "H", "rationale": "The scoped observation supports this hypothesis.",
                             "evidence_assessment": "SUPPORTED", "supports": [
-                                {"meaning": "Route observed", "basis_ids": [self.claim]}]}],
+                                {"meaning": "Route observed", "basis_ids": [self.evidence_id]}]}],
             "action": {"kind": "CONCLUDE", "selected_hypotheses": ["H"],
+                       "report_refs": [self.report_ref],
                        "anchors": [{"hypothesis_ref": "H", "kind": "NON_CONFIGURATION", "device": "CE",
                                     "localization": "CE route or policy entry", "evidence_ref": evidence["evidence_id"],
                                     "contribution": "Route observed"}],

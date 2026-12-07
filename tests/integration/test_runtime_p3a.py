@@ -38,7 +38,7 @@ def _read(observation_id):
             "stream": "stdout", "byte_range": [0, 24]}
 
 
-async def test_reasoning_receipt_and_question_link_survive_dispatch_and_reuse(tmp_path, monkeypatch):
+async def test_reasoning_receipt_and_question_link_survive_new_assignment_and_read_reuse(tmp_path, monkeypatch):
     general = verifier = 0
     refs = {}
 
@@ -49,9 +49,9 @@ async def test_reasoning_receipt_and_question_link_survive_dispatch_and_reuse(tm
             return completion(content=SCOPING)
         if is_verifier:
             verifier += 1
-            if verifier == 1:
+            if verifier in {1, 4}:
                 return tools_reply("read_cli", {"request": CLI})
-            if verifier == 2:
+            if verifier in {2, 5}:
                 [source] = payload["context"]["observation_summary"]
                 return tools_reply("inspect_evidence", {"request": _read(source["observation_id"])})
             [window] = payload["evidence_working_set"]
@@ -86,13 +86,14 @@ async def test_reasoning_receipt_and_question_link_survive_dispatch_and_reuse(tm
         if general == 5:
             assert receipts[0]["code"] == "UNKNOWN_VERIFICATION_QUESTION"
             return tools_reply("verify_open", _goal(refs["local:h"], refs["local:q"]))
-        assert "read_cli" in payload["available_tools"]
         assert payload["decision_input"]["investigation_focus"]["open_question_refs"] == [refs["local:q"]]
+        assert payload["feedback"]["status"] == "PROVISIONAL"
         if general == 6:
-            assert payload["feedback"]["agent_assessment"]["status"] == "PROVISIONAL"
+            assert "read_cli" not in payload["available_tools"]
+            refs["first_report"] = payload["feedback"]["report_ref"]
             return tools_reply("verify_open", _goal(refs["local:h"], refs["local:q"]))
-        assert payload["feedback"]["reused_goal_ref"] == payload["feedback"]["goal_id"]
-        assert receipts[0]["status"] == "REUSED" and not receipts[0]["executed"]
+        assert "read_cli" in payload["available_tools"]
+        assert payload["feedback"]["report_ref"] != refs["first_report"]
         return tools_reply("abstain", {"reason": "The full mechanism remains unresolved."})
 
     result, store = await run_case(
@@ -100,15 +101,15 @@ async def test_reasoning_receipt_and_question_link_survive_dispatch_and_reuse(tm
         quotas={BudgetResource.LLM_CALL: 16}, first_action_batch=True,
     )
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
-    assert (general, verifier) == (7, 3)
-    [assignment] = events(result, "verification_assignment")
-    assert assignment["goal"]["critical_unknown_refs"] == [refs["local:q"]]
-    assert len(events(result, "verification_assessment_feedback_reused")) == 1
+    assert (general, verifier) == (7, 6)
+    assignments = events(result, "verification_assignment")
+    assert len(assignments) == 2
+    assert all(row["goal"]["critical_unknown_refs"] == [refs["local:q"]] for row in assignments)
+    reads = events(result, "verification_read")
+    assert not reads, reads
     with store.transaction(write=False) as tx:
         observations = tx.observations(result.case_id)
     assert len([row for row in observations if row.request and row.request.task_ref is None]) == 1
-    assert not any(row["outcome"] == "REUSED_ASSESSMENT_FEEDBACK" and row["changes"]
-                   for row in events(result, "diagnosis_progress"))
 
 
 @pytest.mark.parametrize("valid_report", [True, False])
@@ -125,7 +126,7 @@ async def test_no_progress_allows_one_replan_and_preserves_an_honest_close(
             return completion(content=SCOPING)
         if is_verifier:
             verifier += 1
-            return tools_reply("report", {"summary": "The proposed local property remains unknown."})
+            return tools_reply("report", {"status": None, "rationale": "The proposed local property remains unknown."})
         general += 1
         if general == 1:
             return tools_reply("read_cli", {"request": CLI})
@@ -148,8 +149,8 @@ async def test_no_progress_allows_one_replan_and_preserves_an_honest_close(
             return tools_reply("abstain", {"reason": "The full mechanism is still tentative.",
                                            "blocking_unknown_refs": [hypothesis]})
         if valid_report and general == 7:
-            assert payload["feedback"]["agent_reported"]
-            assert "read_cli" in payload["available_tools"]
+            assert payload["feedback"]["report_ref"]
+            assert "read_cli" not in payload["available_tools"]
         return tools_reply("inspect_evidence", inventory)
 
     result, _ = await run_case(

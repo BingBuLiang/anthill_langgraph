@@ -13,11 +13,11 @@ from pydantic_core import PydanticCustomError
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import AtomicClaim, ObjectRef
 from anthill.contracts.cognition import EvidenceAssessment as EvidenceAssessment
-from anthill.contracts.cognition import SubmitClaims
+from anthill.contracts.cognition import BoundRef, SubmitClaims
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.evidence import Coverage, EvaluationContext
-from anthill.contracts.evidence_access import EvidenceAction, EvidenceQuote
+from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 
 Ref = Annotated[str, StringConstraints(min_length=1)]
@@ -199,6 +199,8 @@ class VerificationGoal(_AssessmentGoal):
     mechanism_subject: Ref | None = None
     mechanism_revision: int | None = Field(default=None, ge=0)
     mechanism_statement: Ref | None = None
+    mechanism_version: int | None = Field(default=None, ge=1)
+    mechanism_fault_targets: tuple[Ref, ...] = ()
 
     @property
     def subject_ref(self) -> str:
@@ -616,81 +618,8 @@ class StopAction(ReportAction[DirectAssessment | AssessmentPremise | Verificatio
     report_issues: tuple[VerificationReferenceIssue, ...] = ()
 
 
-LocalVerificationRef = Annotated[str, StringConstraints(pattern=r"^local:[A-Za-z0-9_-]{1,48}$")]
 VerificationStatement = Annotated[str, StringConstraints(min_length=1, max_length=1200, pattern=r"\S")]
 ConditionRole = Literal["NECESSARY", "SUPPORTING", "DISCRIMINATING", "COUNTEREXAMPLE"]
-
-
-class VerificationCondition(StrictModel):
-    ref: LocalVerificationRef
-    statement: VerificationStatement
-    role: ConditionRole
-    target_objects: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    supersedes: ProposalText | None = None
-
-
-class VerificationClaim(StrictModel):
-    ref: LocalVerificationRef
-    statement: VerificationStatement
-    basis_refs: tuple[ProposalText | EvidenceQuote, ...] = Field(min_length=1, max_length=8)
-    target_objects: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    supersedes: ProposalText | None = None
-
-
-class VerificationLead(VerificationClaim):
-    goal_critique: Literal["UNCLEAR_GOAL", "GOAL_PREMISE_INVALID"] | None = None
-
-
-class VerificationConflict(StrictModel):
-    invalidated_ref: ProposalText
-    conflict_evidence_refs: tuple[ProposalText | EvidenceQuote, ...] = Field(
-        min_length=1, max_length=8
-    )
-
-
-class VerificationJudgment(StrictModel):
-    judgment: EvidenceAssessment
-    rationale: VerificationStatement
-    basis_refs: tuple[ProposalText | EvidenceQuote, ...] = Field(
-        default=(), max_length=8,
-        description="Cite delivered facts, substantive spans or exact quotes. "
-                    "Field evidence is required except for UNDETERMINED.",
-    )
-    ref: LocalVerificationRef | None = Field(
-        default=None, description="Optional local: alias for use in this response.",
-    )
-    subject: ProposalText | None = Field(
-        default=None, description="Omit for the assigned goal. Otherwise cite a current Condition, "
-                                  "Claim or delivered candidate interpretation.",
-    )
-    absence_domain: ProposalText | None = None
-    premise_conflict: VerificationConflict | None = None
-    reviewed_conflict_refs: tuple[ProposalText, ...] = Field(default=(), max_length=4)
-    claims_causal_effect: bool = Field(
-        default=False, strict=True, description="Only a SUPPORTED full mechanism of actual fault "
-                                                "contribution to a reported symptom.",
-    )
-    target_symptom_indices: tuple[Annotated[int, Field(strict=True, ge=0)], ...] = Field(
-        default=(), max_length=1, description="Select one reported symptom for claims_causal_effect.",
-    )
-    supersedes: ProposalText | None = None
-
-
-class SubmitVerificationUpdate(StrictModel):
-    kind: Literal["SUBMIT_VERIFICATION_UPDATE"]
-    conditions: tuple[VerificationCondition, ...] = Field(default=(), max_length=12)
-    claims: tuple[VerificationClaim, ...] = Field(default=(), max_length=12)
-    assessments: tuple[VerificationJudgment, ...] = Field(default=(), max_length=16)
-    leads: tuple[VerificationLead, ...] = Field(default=(), max_length=8)
-    retract_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-
-    @model_validator(mode="after")
-    def has_changes(self) -> Self:
-        if not (
-            self.claims or self.conditions or self.assessments or self.leads or self.retract_refs
-        ):
-            raise ValueError("Supply at least one verification change.")
-        return self
 
 
 class VerificationCognitionRecord(StrictModel):
@@ -710,9 +639,12 @@ class VerificationCognitionRecord(StrictModel):
 
 class ReportVerification(StrictModel):
     kind: Literal["REPORT_VERIFICATION"]
-    assessment_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-    summary: VerificationStatement | None = None
-    stop_intent: Literal["COMPLETE", "PARTIAL", "BLOCKED", "GOAL_PREMISE_INVALID"] = "COMPLETE"
+    status: EvidenceAssessment | None
+    rationale: VerificationStatement
+    basis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=12)
+    unresolved: tuple[VerificationStatement, ...] = Field(default=(), max_length=8)
+    incomplete: bool = False
+    reviewed_report_refs: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
 
 class RequestVerificationRead(StrictModel):
@@ -744,7 +676,7 @@ class RequestDiscoveryAction(ScopingProposal):
 VerificationAction = Annotated[
     ReadNetworkAction | ReadCliAction | InspectEvidenceAction | LoadSkillAction
     | EvaluateAction | DiscoverBindingAction | RetryObligationAction | StopAction
-    | RequestDiscoveryAction | SubmitVerificationUpdate | ReportVerification
+    | RequestDiscoveryAction | ReportVerification
     | RequestVerificationRead | SubmitClaims,
     Field(discriminator="kind"),
 ]
@@ -824,6 +756,22 @@ class VerificationReport(StrictModel):
     goal_id: Ref
     case_id: Ref
     assignment_ref: Ref
+    report_ref: Ref | None = None
+    native_invocation: Ref | None = None
+    native_call_id: Ref | None = None
+    conclusion: EvidenceAssessment | None = None
+    rationale: VerificationStatement | None = None
+    coverage: VerificationScope | None = None
+    target_ref: Ref | None = None
+    target_version: int | None = None
+    scope_revision: int | None = None
+    task_revision: int | None = None
+    mechanism: Ref | None = None
+    fault_targets: tuple[Ref, ...] = ()
+    basis_refs: tuple[Ref, ...] = ()
+    material: tuple[BoundRef, ...] = ()
+    claims: tuple[BoundRef, ...] = ()
+    reviewed_report_refs: tuple[Ref, ...] = ()
     status: GoalResolutionStatus
     answer: str = Field(min_length=1)
     finding_refs: tuple[Ref, ...] = ()

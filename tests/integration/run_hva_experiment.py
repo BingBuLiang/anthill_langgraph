@@ -71,7 +71,7 @@ def experiment_plan(run_dir, definition, inputs, server):
 
 
 def offline_verifier(request):
-    """Prove that the scoped Q1 stdout reaches the native Assessment and REPORT path."""
+    """Check that scoped Q1 stdout reaches the native REPORT path."""
     wire = json.loads(request.content)
     payload = json.loads(wire["messages"][-1]["content"])
     assert "CONCLUDE" not in wire["messages"][0]["content"]
@@ -84,15 +84,15 @@ def offline_verifier(request):
     assert "remaining" not in payload["context"]["evidence_access_options"]
     [hypothesis] = payload["context"]["epistemic_state"]["hypotheses"]
     assert "mechanism" not in hypothesis and hypothesis["unresolved_preconditions"]
-    update = next(tool["function"] for tool in wire["tools"]
-                  if tool["function"]["name"] == "submit_verification_update")
-    assert set(update["parameters"]["$defs"]["CurrentGoalJudgment"]["properties"]) == {
-        "judgment", "rationale", "basis_refs",
+    tools = {row["function"]["name"]: row["function"] for row in wire["tools"]}
+    assert "submit_verification_update" not in tools
+    assert set(tools["report"]["parameters"]["properties"]) == {
+        "status", "basis_refs", "rationale", "unresolved", "incomplete", "reviewed_report_refs",
     }
     quote = "interface Vlanif120"
     window = next(row for row in payload["evidence_working_set"] if quote in row["text"])
     return verification_report(
-        payload, {**window, "text": quote}, "PROVISIONAL",
+        payload, window, "PROVISIONAL",
         "The scoped interface capture exists; it does not independently resolve path forwarding.",
     )
 

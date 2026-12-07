@@ -55,7 +55,11 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
     options = {
         "devices": ("CE", "ISP"), "operations": {READ_CLI},
         "scoping_limits": ScopingLimits(max_calls=3, case_reserve=()),
-        "quotas": {BudgetResource.MODEL_RAW_BYTES: len(stdout.encode())},
+        "quotas": {
+            BudgetResource.MODEL_RAW_BYTES: len(stdout.encode()),
+            # This script adds an explicit HVA inspect round to the C1 replay.
+            BudgetResource.LLM_CALL: 18,
+        },
     }
     foreign_dir = tmp_path / "foreign"
     foreign_dir.mkdir()
@@ -103,15 +107,22 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
                     row["evidence_id"] == refs["e25"] and row.get("fact")
                     for row in payload["context"].get("evidence_summary", [])
                 )
-                return tools_reply("submit_verification_update", {"assessments": [{
-                    "ref": "local:unreceived", "judgment": "SUPPORTED",
+                return tools_reply("report", {
+                    "status": "SUPPORTED",
                     "rationale": "Try to cite a fact already seen by the parent.",
                     "basis_refs": [refs["e25"]],
-                }]})
-            assert len(verifier_requests) == 2 and "EVIDENCE_NOT_DELIVERED" in json.dumps(wire)
+                })
+            if len(verifier_requests) == 2:
+                assert "EVIDENCE_NOT_DELIVERED" in json.dumps(wire)
+                return tools_reply("inspect_evidence", {
+                    "request": {"operation": "inspect", "ref": refs["e25"]},
+                })
+            assert len(verifier_requests) == 3
+            assert refs["e25"] in json.dumps(wire)
             return tools_reply("report", {
-                "summary": "The cited fact has not reached this assignment.",
-                "assessment_refs": [], "stop_intent": "PARTIAL",
+                "status": "SUPPORTED",
+                "rationale": "The newly delivered normalized table entry reports the local interface.",
+                "basis_refs": [refs["e25"]],
             })
         pack = payload["context_pack"]
         requests.append(wire)
@@ -213,9 +224,11 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
         raise errors[0]
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     assert len(captures) == 2
-    assert len(verifier_requests) == 2
+    assert len(verifier_requests) == 3
     [report] = events(result, "verification_report")
-    assert not report["accepted_assessments"]
+    assert "accepted_assessments" not in report
+    assert report["coverage"] == "PREMISE_ONLY" and report["conclusion"] == "SUPPORTED"
+    assert report["material"][0]["ref"] == refs["e25"]
     [handoff] = events(result, "scoping_result")
     assert handoff["outcome"] == "PARTIAL"
     assert handoff["lead_refs"] == handoff["unresolved_need_refs"] == []

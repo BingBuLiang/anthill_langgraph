@@ -373,7 +373,7 @@ class OpenAIStructuredModel:
                 )
                 terminal_tools = bool(single_action and tools) and all(
                     tool["function"]["name"] in (
-                        {"submit_verification_update", "report"} if allow_verification_batch
+                        {"report"} if allow_verification_batch
                         else {"conclude", "abstain", "report"}
                     ) for tool in tools
                 )

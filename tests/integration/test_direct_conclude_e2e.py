@@ -2,7 +2,7 @@
 
 import pytest
 from gda_fixtures import validate_scripted_turn
-from native_tool_fixture import ScriptedVerificationFixture
+from native_tool_fixture import ScriptedVerificationFixture, report_material
 from test_p4_a_1_vertical_slices import _app, inspect_stdout
 from test_p4_a_2_vertical_slices import event_rows
 
@@ -85,7 +85,7 @@ class DirectConclusionModel:
 
 class IndependentlyVerifiedConclusionModel(ScriptedVerificationFixture, DirectConclusionModel):
     requested = False
-    assessment_ref = None
+    report_ref = None
     checked = False
 
     @property
@@ -103,36 +103,11 @@ class IndependentlyVerifiedConclusionModel(ScriptedVerificationFixture, DirectCo
             if not self.checked:
                 self.checked = True
                 return schema.model_validate({"action": inspect_stdout(source["observation_id"], query)})
-            assert any(query in row["text"] for row in payload["evidence_working_set"])
-            return schema.model_validate(
-                {
-                    "action": {
-                        "kind": "STOP",
-                        "reason": "The supplied observation answers the scoped question.",
-                        "assessments": [
-                            {
-                                "assessment": "SUPPORTED",
-                                "basis_refs": [
-                                    {
-                                        "source": source["evidence_id"],
-                                        "quote": payload["evidence_working_set"][0]["text"],
-                                    }
-                                ],
-                                "hypothesis_relations": [
-                                    {
-                                        "hypothesis_ref": "H",
-                                        "relation": "SUPPORTS",
-                                        "explanation": self.proposition,
-                                    }
-                                ],
-                                "explanation": (
-                                    "The delivered source directly shows the stated observation."
-                                ),
-                            }
-                        ],
-                    }
-                }
-            )
+            return schema.model_validate({"action": {
+                "kind": "REPORT_VERIFICATION", "status": "SUPPORTED",
+                "basis_refs": [report_material(payload, query)],
+                "rationale": "The delivered source directly shows the assigned observation.",
+            }})
         if role == "diagnosis.general" and self.calls == (3 if self.prior else 2) and not self.requested:
             self.requested = True
             targets = [{"device": "CE"}]
@@ -169,12 +144,13 @@ class IndependentlyVerifiedConclusionModel(ScriptedVerificationFixture, DirectCo
         turn = await super().propose(role, instructions, payload, schema)
         if role != "diagnosis.general" or turn.action.kind != "CONCLUDE":
             return turn
-        if self.assessment_ref is None:
-            self.assessment_ref = payload["feedback"].agent_assessment.basis_assessment_refs[0]
+        if self.report_ref is None:
+            self.report_ref = payload["feedback"].report_ref
         data = turn.model_dump(mode="json", exclude_unset=True)
+        data["action"]["report_refs"] = [self.report_ref]
         data["hypotheses"] = [{
             "ref": "H", "evidence_assessment": "SUPPORTED",
-            "supports": [{"meaning": self.proposition, "basis_ids": [self.assessment_ref]}],
+            "supports": [{"meaning": self.proposition, "basis_ids": [self.evidence_id]}],
         }]
         return schema.model_validate(data)
 

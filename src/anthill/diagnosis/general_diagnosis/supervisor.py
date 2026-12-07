@@ -9,6 +9,7 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, JsonValue, model_validator
 from pydantic_core import PydanticCustomError, to_json
 
+from anthill.case.orchestration.report_admission import report_matches_delivery, report_wire
 from anthill.case.orchestration.explanation_graph import decisive_finding_ids
 from anthill.contracts.base import StrictModel
 from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
@@ -115,6 +116,8 @@ def _compact_verification_feedback(
 ) -> object:
     if not isinstance(feedback, VerificationReport):
         return feedback
+    if feedback.report_ref is not None:
+        return report_wire(feedback)
     result = feedback.model_dump(mode="json", exclude_defaults=True, include={
         "goal_id", "assignment_ref", "goal_question", "status", "stop_reason",
         "closing_reason", "interaction_error",
@@ -648,6 +651,7 @@ class ConcludeAction(StrictModel):
         description="Refs of selected hypotheses, including existing hypotheses from prior turns; do not resubmit unchanged hypotheses solely to conclude.",
     )
     anchors: tuple[FaultAnchor, ...] = Field(min_length=1)
+    report_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
     causal_adequacy: DecisionBasis
     explained_symptoms: tuple[ProposalText, ...] = Field(min_length=1)
     alternatives: tuple[AlternativeJudgment, ...] = ()
@@ -662,6 +666,7 @@ class ConcludeAction(StrictModel):
             scope_revision=scope_revision,
             evidence_version=evidence_version,
             selected_hypotheses=self.selected_hypotheses,
+            report_refs=self.report_refs,
             anchors=self.anchors,
             causal_adequacy=self.causal_adequacy,
             explained_symptoms=self.explained_symptoms,
@@ -1126,7 +1131,10 @@ class GeneralDiagnosisAgent:
                     evidence_delivered(current, call_id, results)
                     sent = current.get("feedback")
                     if isinstance(feedback, VerificationReport) and isinstance(sent, dict):
-                        if sent.get("goal_id") == feedback.goal_id:
+                        if (
+                            report_matches_delivery(feedback, sent) if feedback.report_ref
+                            else sent.get("goal_id") == feedback.goal_id
+                        ):
                             feedback = None
 
                 pool_calls = ()

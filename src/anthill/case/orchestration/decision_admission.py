@@ -26,7 +26,6 @@ from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceQuote, EvidenceSpan
 from anthill.contracts.explanation import DiagnosisDecisionInput
-from anthill.contracts.goals import AssessmentRecord
 from anthill.contracts.network import READ_CLI, STATIC_REPLAY_CONFIGURATION
 from anthill.contracts.observations import ObservationRecord
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn, Hypothesis
@@ -63,116 +62,12 @@ def validate_conclusion_selection(proposal: DiagnosisDecisionProposal) -> None:
     )
 
 
-def require_independent_assessments(
-    selected: Iterable[Hypothesis],
-    records: Mapping[str, AssessmentRecord],
-    delivered: Iterable[str],
-    material: Mapping[str, tuple[str, ...]],
-    bindings: Mapping[str, Mapping[str, tuple[str, frozenset[str]]]],
-    binding_revisions: Mapping[str, Mapping[str, int]],
-    projected: EpistemicStateSummary,
-    interpretation_revisions: Mapping[str, int] | None = None,
-) -> None:
-    """Require a delivered, applicable positive HVA record explicitly supporting each candidate."""
-    for hypothesis in selected:
-        cited = {ref for link in hypothesis.supports for ref in link.basis_ids}
-        eligible = independent_assessment_refs(
-            hypothesis, records, delivered, material, bindings, binding_revisions, projected,
-        )
-        contested = contested_premises(
-            hypothesis, records, projected, interpretation_revisions,
-        )
-        _require(not contested, "RCA_CONTESTED_PREMISE", ", ".join(sorted(contested)))
-        _require(cited.intersection(eligible), "RCA_INDEPENDENT_HVA_ASSESSMENT_REQUIRED", hypothesis.ref)
-
-
-def contested_premises(
-    hypothesis: Hypothesis | HypothesisStateSummary,
-    records: Mapping[str, AssessmentRecord],
-    projected: EpistemicStateSummary,
-    interpretation_revisions: Mapping[str, int] | None = None,
-) -> set[str]:
-    live_claims = {row.ref: row for row in projected.interpretations}
-    dependencies = {
-        hypothesis.ref, *hypothesis.interpretation_refs, *hypothesis.basis_refs,
-        *(ref for link in hypothesis.supports for ref in link.basis_ids),
-    } & (live_claims.keys() | records.keys() | {hypothesis.ref})
-    pending = list(dependencies)
-    while pending:
-        ref = pending.pop()
-        if claim := live_claims.get(ref):
-            basis = claim.basis_refs
-        elif (record := records.get(ref)) and record.argument:
-            basis = record.argument.basis_refs
-        else:
-            continue
-        new_refs = set(basis) - dependencies
-        dependencies.update(new_refs)
-        pending.extend(new_refs)
-    binding = next((row for row in projected.hypotheses if row.ref == hypothesis.ref), None)
-    reviewed = {
-        ref for row in records.values() if row.argument and row.argument.observation_refs
-        and not row.withdrawn and row.proposal.assessment == "SUPPORTED"
-        for ref in row.argument.reviewed_conflict_refs
-    }
-    return {
-        conflict.invalidated_ref
-        for row in records.values()
-        if row.argument and row.argument.observation_refs and not row.withdrawn
-        and row.assessment_id not in reviewed
-        and row.proposal.assessment == "REFUTED"
-        and (conflict := row.argument.premise_conflict) is not None
-        and conflict.invalidated_ref in dependencies
-        and (
-            interpretation_revisions is None or conflict.invalidated_ref not in live_claims
-            or interpretation_revisions.get(conflict.invalidated_ref) == row.argument.conflict_revision
-        )
-        and (
-            conflict.invalidated_ref != hypothesis.ref
-            or binding is not None and mechanism_binding_current(
-                binding, row.argument.conflict_revision
-                if row.argument.conflict_revision is not None else row.case_revision,
-            )
-        )
-    }
-
-
 def mechanism_binding_current(hypothesis: HypothesisStateSummary, bound_revision: int) -> bool:
     """Citations may change while the assigned mechanism and attribution are still current."""
     return not any(
         audit.revision > bound_revision and (audit.mechanism_changed or audit.fault_targets_changed)
         for audit in hypothesis.audits
     )
-
-
-def independent_assessment_refs(
-    hypothesis: Hypothesis | HypothesisStateSummary,
-    records: Mapping[str, AssessmentRecord],
-    delivered: Iterable[str],
-    material: Mapping[str, tuple[str, ...]],
-    bindings: Mapping[str, Mapping[str, tuple[str, frozenset[str]]]],
-    binding_revisions: Mapping[str, Mapping[str, int]],
-    projected: EpistemicStateSummary,
-) -> set[str]:
-    history = next((row for row in projected.hypotheses if row.ref == hypothesis.ref), None)
-    if history is None:
-        return set()
-    return {
-        ref for ref in set(delivered) & records.keys() & material.keys()
-        if material[ref]
-        and (record := records[ref]).proposal.assessment == "SUPPORTED"
-        and record.producer_ref == record.assignment_ref
-        and record.direct_goal_answer
-        and record.argument is not None
-        and record.argument.coverage == "FULL_MECHANISM"
-        and record.argument.subject_ref == hypothesis.ref
-        and bindings.get(record.assignment_ref, {}).get(hypothesis.ref)
-        == (" ".join(hypothesis.mechanism.split()), frozenset(hypothesis.fault_targets))
-        and (bound_revision := binding_revisions.get(record.assignment_ref, {}).get(hypothesis.ref))
-        is not None
-        and record.argument.mechanism_revision == bound_revision
-        and mechanism_binding_current(history, bound_revision)
-    }
 
 
 def bind_fault_anchor(
@@ -253,6 +148,7 @@ def admit_conclusion(
     permitted: Callable[[ObservationRecord], bool] = lambda _: True,
     delivered: Callable[[str], bool] = lambda _: True,
     claim_evidence: frozenset[str] = frozenset(),
+    require_hypothesis_evidence: bool = True,
     resolve_span: Callable[[str | EvidenceQuote, str], tuple[EvidenceSpan, ObservationRecord]]
     | None = None,
 ) -> DiagnosisResult:
@@ -292,7 +188,8 @@ def admit_conclusion(
         return row, source
 
     for index, row in enumerate(chosen):
-        _require(bool(row.evidence_refs), "HYPOTHESIS_EVIDENCE_REQUIRED", row.ref)
+        if require_hypothesis_evidence:
+            _require(bool(row.evidence_refs), "HYPOTHESIS_EVIDENCE_REQUIRED", row.ref)
         for ref in row.evidence_refs:
             resolve(ref, f"selected_hypotheses[{index}].evidence_refs", from_claim=True)
     validate_conclusion_selection(proposal)

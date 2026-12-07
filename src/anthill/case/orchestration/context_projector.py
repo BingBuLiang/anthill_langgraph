@@ -11,9 +11,7 @@ from anthill.case.context_pack import _epoch_match, build_context_pack
 from anthill.case.evidence_access import EvidenceAccess, topology_source_lookup
 from anthill.case.interpretation import scoping_task_limits
 from anthill.case.orchestration.decision_admission import (
-    contested_premises,
     evidence_version,
-    independent_assessment_refs,
     mechanism_binding_current,
 )
 from anthill.case.orchestration.epistemic_state import (
@@ -28,6 +26,9 @@ from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.verification_host import (
     VerificationHost,
+)
+from anthill.case.orchestration.report_admission import (
+    applicable_reports, delivered_report_refs, hypothesis_report_pin, proven_support, report_wire,
 )
 from anthill.case.references import ReferenceIssue, resolve_assessment
 from anthill.case.orchestration.cognition import cognition_view, evidence_pin, topology_ref, topology_version
@@ -856,10 +857,23 @@ class DiagnosisContextProjector:
             raise ReferenceIssue("EVIDENCE", "QUOTE_REQUIRED", field, ref)
         return evidence_pin(row)
 
+    def hypothesis_report(self, ref, subject, directional):
+        session = self.session
+        report = next((row for row in session.completed_reports.values() if row.report_ref == ref), None)
+        return hypothesis_report_pin(
+            report, ref, subject, case_id=session.case.case_id, state=session.epistemic,
+            scope_revision=session.scope.revision, task_revision=session.case.task.revision,
+            material=self.cognition_material,
+            delivered=ref in delivered_report_refs(session.trace.events), directional=directional,
+        )
+
     def cognition_graph(self, *, bounded: bool = True) -> dict | None:
         if not self.session.epistemic.has_cognition:
             return None
-        return cognition_view(self.session.epistemic, self.cognition_material, bounded=bounded)
+        return cognition_view(
+            self.session.epistemic, self.cognition_material, bounded=bounded,
+            resolve_report=self.hypothesis_report,
+        )
 
     def replay_commands(self, devices: Collection[str], *, cli_allowed: bool) -> dict[str, JsonValue] | None:
         adapter = getattr(self.probe_gw, "_adapter", None)
@@ -1433,25 +1447,20 @@ class DiagnosisContextProjector:
         material = self.shared_claim_material(context) if records else {}
         decision["directional_hva_assessment_ids"] = sorted(material)
         decision["conclusion_readiness"] = {}
+        delivered = delivered_report_refs(session.trace.events)
         if context.epistemic_state.hypotheses:
-            revisions = {key: dict(value) for key, value in session.hypothesis_bindings.items()}
             for hypothesis in context.epistemic_state.hypotheses:
-                refs = independent_assessment_refs(
-                    hypothesis, records, session.delivered_claims, material,
-                    session.assessment_hypothesis_meanings, revisions, context.epistemic_state,
+                current = applicable_reports(
+                    session, hypothesis.ref, self.cognition_material, delivered=False,
                 )
-                cited = {ref for basis in hypothesis.supports for ref in basis.basis_ids}
-                contested = contested_premises(
-                    hypothesis, records, context.epistemic_state,
-                    {row["ref"]: row["revision"] for row in session.epistemic.interpretations()},
-                )
+                refs, refutations = proven_support(current)
+                refs &= delivered
                 decision["conclusion_readiness"][hypothesis.ref] = {
-                    "eligible_hva_support_refs": sorted(refs),
-                    "cited_hva_support_refs": sorted(refs & cited),
-                    "contested_premise_refs": sorted(contested),
+                    "eligible_hva_report_refs": sorted(refs),
+                    "full_mechanism_refutation_refs": sorted(refutations),
                     "e_gate": (
-                        "CONTESTED" if contested else
-                        "SATISFIED" if refs & cited else "REQUIRES_CITED_HVA_SUPPORT"
+                        "SATISFIED" if refs else "CONTESTED" if refutations
+                        else "REQUIRES_INDEPENDENT_HVA_REPORT"
                     ),
                     "unresolved_necessary_conditions": sorted(
                         set(hypothesis.necessary_unknown_refs) - {
@@ -1460,6 +1469,10 @@ class DiagnosisContextProjector:
                         }
                     ),
                 }
+        decision["verification_reports"] = [
+            report_wire(report) for report in session.completed_reports.values()
+            if report.report_ref in delivered
+        ][-12:]
         questions = context.epistemic_state.critical_unknowns
         latest = context.question_result
         decision["investigation_focus"] = {

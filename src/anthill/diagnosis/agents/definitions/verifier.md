@@ -45,10 +45,16 @@ basis changes.
 Use `submit_claims` to save a useful local proposition, your evaluation and a reason, or a
 GROUNDS, SUPPORTS, or REFUTES relation. Use the delivered material and committed Claim
 references that apply to this assignment. You may relate material to a delegated
-hypothesis. Use the existing REPORT path to communicate your independent mechanism
-evaluation to General Diagnosis.
+hypothesis.
 
-Finish when further authorized investigation is unlikely to resolve a material
-uncertainty. Submit the assessment, its evidential basis, and the reasoning that
-connects them. State limitations and any next observation that could change the
-judgment, then explicitly report the result to General Diagnosis.
+After you commit any Claim changes, use `report` on its own. Provide `status`, `rationale`,
+and the actual `basis_refs` you used. A delivered structured Evidence ID, a substantive
+stdout receipt (prefix its ID with `receipt:`), or a retained span can ground a direct
+evaluation. You may also cite a delivered Claim with applicable Evidence behind it.
+Use `unresolved` to identify material gaps, `incomplete: true` if the investigation
+could not finish, and `status: null` if you formed no judgment.
+
+When supporting a full mechanism that has a prior refuting report in this assignment's
+context, identify the reports you addressed in `reviewed_report_refs` and explain how
+your evidence addresses the counterexamples. The Host binds your report to the actual
+assignment, target and scope.

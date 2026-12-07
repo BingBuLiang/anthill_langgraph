@@ -1,6 +1,6 @@
 """Mutable state and persistence shared by the diagnosis collaborators."""
 
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Protocol
@@ -84,66 +84,6 @@ def _active_hypothesis_refs(hypotheses: Sequence[HypothesisStateSummary]) -> set
     return {row.ref for row in hypotheses if row.assessment not in {"REFUTED", "RETIRED"}}
 
 
-def _has_relevant_assessment(
-    hypotheses: Sequence[HypothesisStateSummary],
-    sources: Iterable[tuple[VerificationHost, VerificationAssignment]],
-    bindings: Mapping[str, tuple[tuple[str, int], ...]],
-) -> bool:
-    active = {
-        row.ref: row.last_revision
-        for row in hypotheses
-        if row.ref in _active_hypothesis_refs(hypotheses)
-    }
-    for host, assignment in sources:
-        report = host.reports.get(assignment.assignment_ref)
-        if report is None or not report.agent_reported:
-            continue
-        bound = dict(bindings.get(assignment.assignment_ref, ()))
-        if not any(
-            ref in assignment.goal.hypothesis_refs and bound.get(ref) == revision
-            for ref, revision in active.items()
-        ):
-            continue
-        outcome = host.assessment_projection(assignment)
-        if outcome is not None and any(
-            row.assessment_id in outcome.applicable_assessment_refs
-            and row.assessment_id in report.reported_assessment_refs
-            for row in host.current_assessments(assignment)
-        ):
-            return True
-    return False
-
-
-def _has_completed_verification_handoff(events: Sequence[Mapping[str, object]]) -> bool:
-    """Use durable assignment, start, and authoritative result records as proof."""
-    issued: set[str] = set()
-    started: set[str] = set()
-    for event in events:
-        payload = event.get("payload")
-        if not isinstance(payload, Mapping):
-            continue
-        ref = payload.get("assignment_ref")
-        if not isinstance(ref, str) or not ref or ref.startswith("unissued:"):
-            continue
-        kind = event.get("kind")
-        if kind == "verification_assignment":
-            issued.add(ref)
-        elif kind == "verification_started" and ref in issued:
-            started.add(ref)
-        elif (
-            kind == "verification_report" and ref in started
-            and payload.get("rounds", 0) and not payload.get("interaction_error")
-            and payload.get("agent_reported", True) is True
-            and payload.get("execution_outcome") != "FAILED"
-        ):
-            authority = event.get("epistemic_commit")
-            if isinstance(authority, Mapping):
-                assignment = authority.get("assignment")
-                if isinstance(assignment, Mapping) and assignment.get("assignment_ref") == ref:
-                    return True
-    return False
-
-
 class _QueryPath(Protocol):
     def __call__(
         self,
@@ -216,10 +156,6 @@ class DiagnosisSession:
         default_factory=dict
     )
     hypothesis_bindings: dict[str, tuple[tuple[str, int], ...]] = field(default_factory=dict)
-    assessment_hypothesis_meanings: dict[str, dict[str, tuple[str, frozenset[str]]]] = field(
-        default_factory=dict
-    )
-
     def read_seconds(self) -> float:
         remaining = self.read_deadline - monotonic()
         seconds = self.model_seconds()
@@ -523,12 +459,13 @@ class DiagnosisSession:
         active_refs = _active_hypothesis_refs(hypotheses)
         if not self.gate_gda_reads_until_first_handoff or not active_refs:
             return False
-        if _has_completed_verification_handoff(self.trace.events):
-            return False
-        return not _has_relevant_assessment(
-            hypotheses,
-            self.completed_assessments.values(),
-            self.hypothesis_bindings,
+        from anthill.case.orchestration.report_admission import delivered_report_refs
+
+        delivered = delivered_report_refs(self.trace.events)
+        return not any(
+            report.report_ref in delivered and report.agent_reported
+            and report.rounds > 0 and report.execution_outcome in {"COMPLETED", "PARTIAL"}
+            for report in self.completed_reports.values()
         )
 
     def start(self) -> None:

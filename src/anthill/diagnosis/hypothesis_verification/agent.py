@@ -9,6 +9,7 @@ from time import perf_counter
 from pydantic import JsonValue
 
 from anthill.case.orchestration.assessment_stop import finish_assessment
+from anthill.case.orchestration.report_admission import report_fingerprint
 from anthill.case.orchestration.verification_admission import PlanAdmissionResult
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.contracts.claims import AtomicClaim
@@ -41,7 +42,6 @@ from anthill.contracts.goals import (
     RequestVerificationRead,
     RetryObligationAction,
     StopAction,
-    SubmitVerificationUpdate,
     VerificationAssignment,
     VerificationObligation,
     VerificationReferenceIssue,
@@ -86,7 +86,7 @@ class HypothesisVerificationAgent:
         investigation_chain_limit: int = 8,
         material_identity: Callable[[str, str], str] = lambda ref, origin: origin,
         commit_verification_progress: Callable[[], None] = lambda: None,
-        submit_update: Callable[[SubmitVerificationUpdate], tuple[bool, dict[str, str]]] | None = None,
+        prepare_report: Callable[[ReportVerification, int], VerificationReport] | None = None,
         submit_claims: Callable[[SubmitClaims], tuple[bool, dict[str, str]]] | None = None,
         request_read: Callable[[RequestVerificationRead], tuple[bool, str]] | None = None,
         record_action: Callable[[str, dict[str, JsonValue]], None] | None = None,
@@ -104,7 +104,7 @@ class HypothesisVerificationAgent:
         self._chain_limit = investigation_chain_limit
         self._material_identity = material_identity
         self._commit_verification_progress = commit_verification_progress
-        self._submit_update = submit_update
+        self._prepare_report = prepare_report
         self._submit_claims = submit_claims
         self._request_read = request_read
         self._record_action = record_action
@@ -297,9 +297,7 @@ class HypothesisVerificationAgent:
         report_limitations: tuple[str, ...] = ()
         report_issues: tuple[VerificationReferenceIssue, ...] = ()
         report_correction_used = False
-        report_selection: tuple[str, ...] = ()
-        report_summary: str | None = None
-        verified_report: ReportVerification | None = None
+        verified_report: VerificationReport | None = None
         local_refs: dict[str, str] = {}
         take_pending = getattr(self._planner, "take_pending_action", lambda: None)
         finish_batch = getattr(self._planner, "finish_batch", lambda *_: None)
@@ -721,16 +719,11 @@ class HypothesisVerificationAgent:
                             )
                             self._commit_verification_progress()
                             checkpoint()
-                    if isinstance(action, (SubmitVerificationUpdate, SubmitClaims)):
+                    if isinstance(action, SubmitClaims):
                         try:
-                            if isinstance(action, SubmitClaims):
-                                if self._submit_claims is None:
-                                    raise ContractViolation("VERIFICATION_UPDATE_UNAVAILABLE")
-                                changed, local_refs = self._submit_claims(action)
-                            else:
-                                if self._submit_update is None:
-                                    raise ContractViolation("VERIFICATION_UPDATE_UNAVAILABLE")
-                                changed, local_refs = self._submit_update(action)
+                            if self._submit_claims is None:
+                                raise ContractViolation("VERIFICATION_UPDATE_UNAVAILABLE")
+                            changed, local_refs = self._submit_claims(action)
                         except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
                             code, _, detail = str(exc).partition(":")
                             outcome = "REJECTED"
@@ -759,11 +752,13 @@ class HypothesisVerificationAgent:
                         else:
                             rejected_evaluations = 0
                             latest_reference_issues = ()
-                            if not changed:
+                            if changed:
+                                tracker.note_cognition_commit()
+                            else:
                                 tracker.action(action, action.kind, repeated=True)
                             result_payload.update(committed=changed, refs=local_refs)
                             outcome = "COMMITTED" if changed else "NO_CHANGE"
-                            checkpoint(adjudicated=changed)
+                            checkpoint()
                         continue
 
                     if isinstance(action, RequestVerificationRead):
@@ -780,44 +775,29 @@ class HypothesisVerificationAgent:
                         continue
 
                     if isinstance(action, ReportVerification):
-                        current = self._host.assessment_projection(assignment)
-                        applicable = set(current.applicable_assessment_refs) if current else set()
-                        selected = tuple(local_refs.get(ref, ref) for ref in action.assessment_refs)
-                        if (current and "assessment_refs" not in action.model_fields_set
-                                and len(applicable) == 1):
-                            selected = current.basis_assessment_refs
-                        if len(set(selected)) != len(selected) or not set(selected) <= applicable:
+                        try:
+                            if self._prepare_report is None:
+                                raise ContractViolation("VERIFICATION_REPORT_UNAVAILABLE")
+                            verified_report = self._prepare_report(action, rounds)
+                        except (ContractViolation, PermissionDenied) as exc:
                             outcome = "REJECTED"
-                            interaction_error = "REPORT_ASSESSMENT_NOT_CURRENT"
+                            interaction_error = str(exc).split(":", 1)[0]
                             action_codes.add(interaction_error)
-                            result_payload["field_path"] = "assessment_refs"
+                            result_payload["detail"] = str(exc)
+                            result_payload["field_path"] = getattr(exc, "field", "report")
                             report_issues = (VerificationReferenceIssue(
-                                field="assessment_refs", code=interaction_error,
-                                invalid_refs=tuple(ref for ref in selected if ref not in applicable),
-                                reference_source="Use distinct current assessments from this assignment.",
+                                field=getattr(exc, "field", "report"),
+                                code=interaction_error,
+                                invalid_refs=(exc.ref,) if hasattr(exc, "ref") else (),
+                                reference_source=getattr(exc, "guidance", str(exc)),
                             ),)
-                            continue
-                        cognition = self._host.current_cognition(assignment)
-                        if action.stop_intent == "GOAL_PREMISE_INVALID" and not any(
-                            row.goal_critique == "GOAL_PREMISE_INVALID"
-                            and set(row.basis_refs) <= set(selected)
-                            for row in cognition
-                        ):
-                            outcome = "REJECTED"
-                            action_codes.add("REPORT_GOAL_CRITIQUE_NOT_GROUNDED")
+                            rejected_evaluations += 1
+                            if closing_reason:
+                                stop = closing_reason
+                                break
                             continue
                         outcome = "STOPPED"
                         interaction_error = None
-                        verified_report = action
-                        report_selection = selected
-                        report_summary = action.summary
-                        stop = (
-                            "GOAL_PREMISE_INVALID" if action.stop_intent == "GOAL_PREMISE_INVALID"
-                            else "GOAL_ANSWERED" if formal_answered
-                            else closing_reason or "AGENT_STOPPED"
-                        )
-                        if action.summary:
-                            decision_impact = action.summary
                         break
 
                     if isinstance(action, (
@@ -1131,9 +1111,6 @@ class HypothesisVerificationAgent:
                                 if fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code := value.split(":")[0])
                             }),
                         })
-                    if isinstance(action, SubmitVerificationUpdate) and outcome == "REJECTED":
-                        if reject_report := getattr(self._planner, "reject_dependent_report", None):
-                            reject_report()
                     if self._record_action is not None:
                         codes = {
                             code for issue in action_codes
@@ -1151,6 +1128,11 @@ class HypothesisVerificationAgent:
                             "round": rounds,
                             "call_id": invocation,
                             "action_kind": action.kind,
+                            **({"report_digest": report_fingerprint(verified_report),
+                                "native_invocation": verified_report.native_invocation,
+                                "native_call_id": verified_report.native_call_id}
+                               if isinstance(action, ReportVerification)
+                               and verified_report is not None else {}),
                             "outcome": outcome,
                             "acquisition_status": acquisition_status,
                             "goal_analysis_outcome": analysis_outcome,
@@ -1221,6 +1203,12 @@ class HypothesisVerificationAgent:
         finish_batch(stop)
         checkpoint()
         current = current_findings()
+        if verified_report is not None:
+            return verified_report.model_copy(update={
+                "finding_refs": tuple(findings),
+                "current_finding_refs": tuple(item.finding_id for item in current_findings()),
+            })
+
         if stop != "GOAL_ANSWERED" or assessment is not None:
             self._host.stop_unfinished(assignment, formal_boundary or stop)
         # Preserve a real simultaneous budget/deadline stop and an already answered
@@ -1263,17 +1251,7 @@ class HypothesisVerificationAgent:
         else:
             status = GoalResolutionStatus.UNRESOLVED
         finding_codes = {item.reason_code for item in current if item.reason_code is not None}
-        relevant_direct = applicable_assessments.intersection(
-            row.assessment_id for row in current_assessments if row.direct_goal_answer
-        )
-        if verified_report is not None:
-            relevant_direct.intersection_update(report_selection)
-        if verified_report and (
-            stop == "GOAL_PREMISE_INVALID"
-            or verified_report.stop_intent == "COMPLETE" and (relevant_direct or answered)
-        ):
-            execution = "COMPLETED"
-        elif admitted_assessments or findings or self._host.cognition(assignment):
+        if admitted_assessments or findings or self._host.cognition(assignment):
             execution = "PARTIAL"
         elif interaction_error:
             execution = "FAILED"
@@ -1284,10 +1262,9 @@ class HypothesisVerificationAgent:
             case_id=goal.case_id,
             assignment_ref=assignment.assignment_ref,
             status=status,
-            answer=report_summary or stop,
-            agent_reported=verified_report is not None,
-            execution_outcome=execution if self._submit_update is not None else "TERMINATED",
-            reported_assessment_refs=report_selection,
+            answer=stop,
+            agent_reported=False,
+            execution_outcome=execution if self._prepare_report is not None else "TERMINATED",
             cognition_refs=tuple(row.ref for row in cognition),
             decision_impact=decision_impact,
             reason_codes=(stop, *sorted((admission_codes | finding_codes) - {stop})),

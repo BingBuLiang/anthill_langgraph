@@ -64,6 +64,9 @@ class InvestigationProgressTracker:
             if self._stalled >= self._limit and self.stop is None:
                 self.stop = self.boundary_stop("INVESTIGATION_NO_PROGRESS")
 
+    def note_cognition_commit(self) -> None:
+        self._complete({"COGNITION_COMMITTED"})
+
     def reopen_for_material(self) -> None:
         """Allow a new checkpoint after independent formal acquisition."""
         if self.stop:

@@ -7,7 +7,7 @@ from collections import deque
 from types import SimpleNamespace
 
 import pytest
-from native_tool_fixture import ScriptedVerificationFixture
+from native_tool_fixture import ScriptedVerificationFixture, report_material
 from test_direct_conclude_e2e import DirectConclusionModel
 from test_p4_a_1_vertical_slices import ENDPOINT, LAB, _app, inspect_stdout
 
@@ -50,38 +50,11 @@ class ConfigDiagnosis(ScriptedVerificationFixture, DirectConclusionModel):
                 return schema.model_validate({
                     "action": inspect_stdout(evidence["observation_id"], "route-map"),
                 })
-            return schema.model_validate(
-                {
-                    "action": {
-                        "kind": "STOP",
-                        "reason": "Checked the CE import policy.",
-                        "assessments": [
-                            {
-                                "assessment": "SUPPORTED",
-                                "basis_refs": [
-                                    {
-                                        "source": self.config_ref,
-                                        "quote": payload["evidence_working_set"][0]["text"],
-                                    }
-                                ],
-                                "explanation": (
-                                    "The configuration contains the matching deny entry."
-                                ),
-                                "hypothesis_relations": [
-                                    {
-                                        "hypothesis_ref": "H",
-                                        "relation": "SUPPORTS",
-                                        "explanation": (
-                                            "The applied import policy accounts for the missing "
-                                            "route."
-                                        ),
-                                    }
-                                ],
-                            }
-                        ],
-                    }
-                }
-            )
+            return schema.model_validate({"action": {
+                "kind": "REPORT_VERIFICATION", "status": "SUPPORTED",
+                "basis_refs": [report_material(payload, "route-map")],
+                "rationale": "The configuration contains the matching deny entry.",
+            }})
         if role == "diagnosis.general" and self.calls < 2:
             self.calls += 1
             if self.calls == 1:
@@ -132,10 +105,11 @@ class ConfigDiagnosis(ScriptedVerificationFixture, DirectConclusionModel):
             evidence = payload["context_pack"]["evidence_summary"][0]
             return schema.model_validate({"action": inspect_stdout(evidence["observation_id"], "route-map")})
         body = proposal.model_dump(mode="json")
-        [claim] = payload["feedback"].agent_assessment.basis_assessment_refs
+        report = payload["feedback"]
+        body["action"]["report_refs"] = [report.report_ref]
         body["hypotheses"] = [{
-            "ref": "H", "rationale": "The independent CE assessment supports this mechanism",
-            "supports": [{"meaning": "The CE import policy denies the route", "basis_ids": [claim]}],
+            "ref": "H", "rationale": "The independent CE report supports this mechanism",
+            "supports": [{"meaning": "The CE import policy denies the route", "basis_ids": [self.config_ref]}],
         }]
         body["action"]["anchors"][0].update({
             "kind": "CONFIGURATION", "localization": "CE route-map IMPORT deny 10",

@@ -93,34 +93,37 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
                 assert view["coverage"]["negative_proof"] == "OPEN_WORLD"
                 seen["evidence"] = view
                 ref = view["evidence_id"]
-                conditions = [{"ref": "local:gap", "role": "DISCRIMINATING",
-                               "statement": "Downstream acceptance is unknown."}]
-                subject = None
                 if closing == "local_report":
-                    subject = "local:peer"
-                    conditions.append({"ref": subject, "role": "NECESSARY",
-                                       "statement": "The prefix is advertised to this peer."})
-                proposal = {"conditions": conditions, "assessments": [{
-                    "ref": "local:a", "subject": subject, "judgment": "PROVISIONAL",
-                    "rationale": "The target is advertised on this peer view.", "basis_refs": [ref],
-                }]}
-                if closing == "local_report":
-                    return tools_reply("submit_verification_update", proposal,
-                                       ("report", {"assessment_refs": ["local:a"]}))
-                return tools_reply("submit_verification_update", proposal)
-            assert payload["available_tools"] == ["report", "submit_verification_update"]
+                    return tools_reply("report", {
+                        "status": "PROVISIONAL", "basis_refs": [ref],
+                        "rationale": "The target is advertised on this peer view.",
+                        "unresolved": ["Downstream acceptance is unknown."],
+                    })
+                return tools_reply("submit_claims", {"claims": [{
+                    "ref": "local:peer", "statement": "The selected prefix is advertised.",
+                    "status": "PROVISIONAL", "basis_refs": [ref],
+                    "rationale": "The target is advertised on this peer view.",
+                }]})
+            assert payload["available_tools"] == ["report"]
             assert payload["closing_reason"] == "BUDGET_EXCEEDED"
             assert "parallel_tool_calls" not in wire
             assert wire["tool_choice"] == "required"
-            [existing] = payload["progress"]["admitted_assessments"]
+            [claim] = [node for node in payload["context"]["cognition_graph"]["nodes"]
+                       if node["kind"] == "claim"]
+            seen["claim"] = claim["ref"]
             if closing == "old_tool":
                 return _read_peer()
             if closing == "oversized":
-                return tools_reply("report", {"summary": "x" * 70_000})
+                return tools_reply("report", {"status": None, "rationale": "x" * 70_000})
             if closing == "bad_ref":
-                return tools_reply("report", {"assessment_refs": ["assess:unknown"]})
-            return tools_reply("report", {"summary": LONG_IMPACT,
-                                          "assessment_refs": [existing["assessment_id"]]})
+                return tools_reply("report", {
+                    "status": "PROVISIONAL", "rationale": LONG_IMPACT,
+                    "basis_refs": ["ev:unknown"],
+                })
+            return tools_reply("report", {
+                "status": "PROVISIONAL", "rationale": LONG_IMPACT,
+                "basis_refs": [claim["ref"]], "unresolved": ["Downstream acceptance is unknown."],
+            })
         general += 1
         if general == 1:
             return _hypothesis()
@@ -131,15 +134,12 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
             assert seen["evidence"]["evidence_id"] not in {
                 row["evidence_id"] for row in payload["context_pack"]["evidence_summary"]
             }
-            [assessment] = payload["feedback"]["accepted_assessments"]
-            seen["assessment_id"] = assessment["assessment_id"]
-            assert assessment["proposal"]["assessment"] == "PROVISIONAL"
-            return tools_reply("submit_reasoning_update", {"hypotheses": [{
-                "ref": "H", "evidence_assessment": "PROVISIONAL",
-                "conflicts": [{"meaning": "The assigned peer view had the target route.",
-                               "basis_ids": [seen["assessment_id"]]}],
-            }]})
-        assert payload.get("admission_feedback") is None
+            report = payload["feedback"]
+            if closing in {"long", "local_report"}:
+                assert report["status"] == "PROVISIONAL"
+                assert report["basis_refs"] == [seen.get("claim", seen["evidence"]["evidence_id"])]
+            else:
+                assert not report.get("report_ref")
         return tools_reply("abstain", {"reason": "Downstream acceptance remains unknown."})
 
     result, store = await run_case(
@@ -147,28 +147,29 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
         peer_view=body, peer_stderr=STDERR, base_url="https://api.openai.com/v1",
     )
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-10:]
-    assert (general, hva) == (4, 3 if closing == "local_report" else 4)
+    assert (general, hva) == (3, 3 if closing == "local_report" else 4)
     [report] = events(result, "verification_report")
-    [accepted] = report["accepted_assessments"]
-    assert accepted["assessment_id"] == seen["assessment_id"]
-    [hypothesis] = result.context_pack.epistemic_state.hypotheses
-    assert hypothesis.conflicts[0].basis_ids == (seen["assessment_id"],)
     [delivery] = events(result, "evidence_projection_delivered")
     assert delivery["evidence_id"] == seen["evidence"]["evidence_id"]
     assert not events(result, "evidence_window_delivered")
-    [report_delivery] = events(result, "verification_report_delivered")
-    assert report_delivery["assessment_refs"] == [seen["assessment_id"]]
-    assert any("NEW_COMMITTED_KNOWLEDGE" in row["changes"]
-               for row in events(result, "diagnosis_progress"))
+    if closing in {"long", "local_report"}:
+        [report_delivery] = events(result, "verification_report_delivered")
+        assert report_delivery["report_ref"] == report["report_ref"]
+        assert report_delivery["material_refs"] == [seen["evidence"]["evidence_id"]]
+    else:
+        assert not report.get("report_ref") and not events(result, "verification_report_delivered")
+    if closing != "local_report":
+        [claim] = [row for row in events(result, "cognition_committed") if row["claims"]]
+        assert claim["claims"][0]["ref"] == seen["claim"]
     if closing == "long":
-        assert report["decision_impact"] == LONG_IMPACT
+        assert report["rationale"] == LONG_IMPACT
     if closing in {"old_tool", "oversized"}:
         assert report["stop_reason"] == "BUDGET_EXCEEDED"
         assert report["interaction_error"] == (
             "TOOL_NOT_EXPOSED" if closing == "old_tool" else "TOOL_ARGUMENTS_TOO_LARGE"
         )
     if closing == "bad_ref":
-        assert report["report_issues"]
+        assert report["report_issues"][0]["code"] == "EVIDENCE_NOT_FOUND"
     with store.transaction(write=False) as tx:
         [source] = tx.observations(result.case_id)
         projection = next(row for row in tx.evidence(result.case_id)
@@ -178,7 +179,7 @@ async def test_exact_peer_projection_and_report(tmp_path, monkeypatch, closing):
     assert len(events(result, "verification_read_admitted")) == 1
     recovered = recover_diagnosis_trace(store, result.case_id)
     [work] = recovered["verification_tasks"]
-    assert work["report"]["accepted_assessments"][0]["assessment_id"] == seen["assessment_id"]
+    assert work["report"] == report
     assert not recovered["budgets"]["VERIFICATION"]["pending_leases"]
 
 

@@ -19,8 +19,8 @@ async def test_independent_review_reuses_direct_evidence(tmp_path):
     assert model.calls == 4
     assert result.diagnosis_result.evidence_ids == (model.evidence_id,)
     [report] = [row["payload"] for row in result.diagnosis_trace if row["kind"] == "verification_report"]
-    assert report["agent_assessment"]["status"] == "SUPPORTED"
-    assert report["investigation"]["physical_reads"] == 0
+    assert report["conclusion"] == "SUPPORTED" and report["report_ref"]
+    assert not any(row["kind"] == "verification_read" for row in result.diagnosis_trace)
 
 
 @pytest.mark.asyncio

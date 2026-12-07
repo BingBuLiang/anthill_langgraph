@@ -36,12 +36,6 @@ from anthill.case.orchestration.session import (
 from anthill.case.orchestration.session import (
     _active_hypothesis_refs as _active_hypothesis_refs,
 )
-from anthill.case.orchestration.session import (
-    _has_completed_verification_handoff as _has_completed_verification_handoff,
-)
-from anthill.case.orchestration.session import (
-    _has_relevant_assessment as _has_relevant_assessment,
-)
 from anthill.case.orchestration.turn_admission import (
     TurnAdmissionService,
 )

@@ -21,14 +21,13 @@ HYPOTHESIS = {
 
 
 def verification_report(payload, window, judgment, rationale, gap=None):
-    return tools_reply("submit_verification_update", {
-        "conditions": [{"ref": "local:gap", "statement": gap, "role": "DISCRIMINATING"}]
-        if gap else [],
-        "assessments": [{
-            "judgment": judgment, "rationale": rationale,
-            "basis_refs": [{"source": window["observation_id"], "quote": window["text"]}],
-        }],
-    }, ("report", {}))
+    assert window in payload["evidence_working_set"]
+    return tools_reply("report", {
+        "status": judgment, "rationale": rationale,
+        "basis_refs": ["receipt:" + window["receipt_id"]],
+        "unresolved": [gap] if gap else [],
+    })
+
 
 
 async def test_comparison_device_can_supply_hva_evidence_but_cannot_be_attributed(
@@ -87,10 +86,10 @@ async def test_comparison_device_can_supply_hva_evidence_but_cannot_be_attribute
                 },
             )
         if gda == 3:
-            assert payload["feedback"]["agent_assessment"]["status"] == "PROVISIONAL"
+            assert payload["feedback"]["status"] == "PROVISIONAL"
             assert (
                 "The local mechanism remains untested."
-                in payload["feedback"]["unresolved_conditions"]
+                in payload["feedback"]["unresolved"]
             )
             return tools_reply(
                 "submit_reasoning_update",
@@ -172,7 +171,7 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
                     assert access["status"] == "REJECTED" and not access.get("windows")
                     assert "DIGEST" in access["code"]
                     return tools_reply(
-                        "report", {"summary": "The archive changed before the retry."}
+                        "report", {"status": None, "rationale": "The archive changed before the retry."}
                     )
                 assert access["status"] == "OK", access
                 [window] = payload["evidence_working_set"]
@@ -200,7 +199,7 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
                     payload, window, "SUPPORTED", "The local archive shows the interface.",
                 )
             assert access["status"] == "REJECTED" and not access.get("windows")
-            return tools_reply("report", {"summary": "The target has no authorized observation."})
+            return tools_reply("report", {"status": None, "rationale": "The target has no authorized observation."})
 
         gda += 1
         if gda == 1:
@@ -294,7 +293,7 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
             if row["actor"].startswith("assignment:")
         ]
         [report] = events(result, "verification_report")
-        assert not report["accepted_assessments"]
+        assert "accepted_assessments" not in report
     elif mode != "other_device":
         assert hva == (3 if mode == "retry" else 2)
         window = sdk_windows[-1]
@@ -302,7 +301,7 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
         assert (window["start_byte"], window["end_byte"]) == (0, 24)
         assert sha256(window["text"].encode()).hexdigest() == window["slice_digest"]
         reports = events(result, "verification_report")
-        assert reports[-1]["accepted_assessments"]
+        assert reports[-1]["material"][0]["ref"] == "receipt:" + window["receipt_id"]
         deliveries = [
             row
             for row in events(result, "evidence_window_delivered")
@@ -368,32 +367,12 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
                 ]
                 if mode == "outside_command":
                     return tools_reply("read_cli", {"request": forbidden})
-                [goal_node] = [
-                    row
-                    for row in payload["context"]["reasoning_graph"]["nodes"]
-                    if row["kind"] == "goal_assessment"
-                ]
-                proof["goal_ref"] = goal_node["id"]
-                return tools_reply(
-                    "inspect_evidence",
-                    {
-                        "request": {
-                            "operation": "get_reasoning_graph",
-                            "refs": [proof["goal_ref"]],
-                        }
-                    },
-                )
-            if mode == "outside_command":
-                return tools_reply("report", {"summary": "Requested command is outside the grant."})
-            if hva == 2:
-                graph = next(
-                    value["evidence_access_feedback"]["reasoning_graph"]
-                    for message in messages if message["role"] == "tool"
-                    if "evidence_access_feedback" in (value := json.loads(message["content"]))
-                )
-                assert any(row["id"] == proof["goal_ref"] for row in graph["nodes"])
                 return tools_reply("read_cli", {"request": CLI})
-            if hva == 3:
+            if mode == "outside_command":
+                return tools_reply("report", {
+                    "status": None, "rationale": "Requested command is outside the grant.",
+                })
+            if hva == 2:
                 [row] = payload["context"]["observation_summary"]
                 return tools_reply(
                     "inspect_evidence",
@@ -440,17 +419,24 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
                     ],
                 },
             )
-        feedback = payload["feedback"]
-        if mode == "blocked":
-            assert feedback["stop_reason"] == "NO_AUTHORIZED_VERIFICATION_PATH"
+        if gda == 3:
+            feedback = payload["feedback"]
             assert "read_cli" not in names
+            if mode == "blocked":
+                assert feedback["stop_reason"] == "NO_AUTHORIZED_VERIFICATION_PATH"
+            else:
+                assert feedback["report_ref"]
+                return tools_reply("revise_hypothesis", {
+                    "ref": payload["committed_hypothesis_refs"][0],
+                    "rationale": "Record the result of the scoped investigation.",
+                })
         else:
             assert "read_cli" in names
         return tools_reply("abstain", {"reason": "Formal RCA requirements remain open."})
 
     result, store = await run_case(tmp_path, monkeypatch, provider, operations={"READ_CLI"})
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-10:]
-    assert gda == 3
+    assert gda == (3 if mode == "blocked" else 4)
     assert len(events(result, "verification_requested")) == 1
     assert len(events(result, "verification_assignment")) == int(mode != "blocked")
     with store.transaction(write=False) as tx:
@@ -462,7 +448,7 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
         assert observation.request.args == {"command": CLI["command"]}
         assert not observation.request.scope.model_dump(exclude_none=True)
         [report] = events(result, "verification_report")
-        assert report["agent_assessment"]["status"] == "REFUTED"
+        assert report["conclusion"] == "REFUTED" and report["report_ref"]
         assert budget.used[BudgetResource.NETWORK_READ] == 1
         assert proof["start_byte"] == 0 and proof["end_byte"] == 24 and proof["slice_digest"]
     else:

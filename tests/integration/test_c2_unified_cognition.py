@@ -157,9 +157,8 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
             return tools_reply(
                 "report",
                 {
-                    "summary": "The complete mechanism remains open.",
-                    "assessment_refs": [],
-                    "stop_intent": "PARTIAL",
+                    "status": "UNDETERMINED",
+                    "rationale": "The complete mechanism remains open.",
                 },
             )
         turns.append(wire)
@@ -420,7 +419,7 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
         == events(result, "verification_started")[0]["assignment_ref"]
     )
     assert len(cognition[1]["relations"]) == 5
-    assert not events(result, "verification_report")[0]["accepted_assessments"]
+    assert "accepted_assessments" not in events(result, "verification_report")[0]
     restarted = VerificationCaseApplication(
         environment=LabEnvironment(
             lab_name="offline",

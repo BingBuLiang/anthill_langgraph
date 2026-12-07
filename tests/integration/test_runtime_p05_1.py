@@ -26,22 +26,8 @@ def inspect(ref):
     return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": ref}})
 
 
-def assessment(ref, statement, label="a"):
-    return (
-        {"ref": f"local:condition-{label}", "statement": statement, "role": "SUPPORTING"},
-        {"ref": f"local:{label}", "subject": f"local:condition-{label}",
-         "basis_refs": [ref], "judgment": "PROVISIONAL",
-         "rationale": "The delivered source supports this local observation."},
-    )
-
-
-def assessment_actions(*items):
-    conditions, assessments = zip(*items, strict=True)
-    return {"conditions": conditions, "assessments": assessments}
-
-
 @pytest.mark.parametrize("second", ["config", "outside", "outside_device", "undelivered", "reuse"])
-async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, monkeypatch, second):
+async def test_report_scope_delivery_and_cross_assignment_reuse(tmp_path, monkeypatch, second):
     gda = hva = 0
     refs = {}
     different_device = second == "outside_device"
@@ -68,9 +54,9 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
             if gda == 2:
                 return _goal(peer_target)
             if gda == 3:
-                [report_item] = payload["feedback"]["accepted_assessments"]
-                refs["prior_assessment"] = report_item["assessment_id"]
-                assert refs["projection"] in report_item["provenance_only"]["evidence_refs"]
+                report = payload["feedback"]
+                refs["prior_report"] = report["report_ref"]
+                assert report["material_refs"] == [refs["projection"]]
                 return tools_reply(
                     "verify_open",
                     {
@@ -106,12 +92,17 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
             case 3:
                 projection = verifier_evidence_feedback(payload, messages)["normalized_evidence"]
                 refs["projection"] = projection["evidence_id"]
-                return tools_reply("submit_verification_update", assessment_actions(
-                    assessment(refs["projection"], "The prefix is advertised on this peer view."),
-                ))
+                return tools_reply("submit_claims", {"claims": [{
+                    "ref": "local:peer", "statement": "The prefix is advertised on this peer view.",
+                    "status": "PROVISIONAL", "basis_refs": [refs["projection"]],
+                    "rationale": "The delivered projection shows the selected prefix.",
+                }]})
             case 4:
-                [existing] = payload["progress"]["admitted_assessments"]
-                return tools_reply("report", {"assessment_refs": [existing["assessment_id"]]})
+                [claim] = [row for row in pack["cognition_graph"]["nodes"] if row["kind"] == "claim"]
+                return tools_reply("report", {
+                    "status": "PROVISIONAL", "basis_refs": [claim["ref"]],
+                    "rationale": "The peer view establishes advertisement of the prefix.",
+                })
             case 5:
                 options = pack["evidence_access_options"]
                 assert refs["projection"] not in options.get("delivered_evidence_refs", [])
@@ -119,7 +110,7 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
                     return inspect(refs["projection"])
                 context = json.dumps(pack)
                 refs["foreign_graph_refs"] = [
-                    ref for ref in (refs["projection"], refs["prior_assessment"]) if ref in context
+                    ref for ref in (refs["projection"], refs["prior_report"]) if ref in context
                 ]
                 assert not refs["foreign_graph_refs"]
                 return tools_reply("read_network", CONFIG_READ)
@@ -127,10 +118,14 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
                 if second == "reuse":
                     projection = verifier_evidence_feedback(payload, messages)["normalized_evidence"]
                     assert projection["evidence_id"] == refs["projection"]
-                    return tools_reply("submit_verification_update", assessment_actions(
-                        assessment(refs["projection"], "The peer view contains the route.", "route"),
-                        assessment(refs["projection"], "The peer view shows an advertised path.", "path"),
-                    ))
+                    return tools_reply("submit_claims", {"claims": [
+                        {"ref": f"local:{kind}", "statement": statement, "status": "PROVISIONAL",
+                         "basis_refs": [refs["projection"]], "rationale": "The delivered peer view supplies the property."}
+                        for kind, statement in (
+                            ("route", "The peer view contains the route."),
+                            ("path", "The peer view shows an advertised path."),
+                        )
+                    ]})
                 [source] = [
                     row for row in pack["evidence_summary"] if row["fact"]["kind"] == "raw_cli"
                 ]
@@ -146,27 +141,29 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
                     )
                 return inspect(refs["config"])
             case 7:
-                assert payload["available_tools"] == ["report", "submit_verification_update"]
+                assert payload["available_tools"] == ["report"]
                 if second == "reuse":
                     delivered = pack["evidence_access_options"]["delivered_evidence_refs"]
                     assert refs["projection"] in delivered
-                    assert len(payload["progress"]["admitted_assessments"]) == 2
+                    claims = [row["ref"] for row in pack["cognition_graph"]["nodes"] if row["kind"] == "claim"]
+                    assert len(claims) == 2
                     return tools_reply("report", {
-                        "assessment_refs": [row["assessment_id"] for row in payload["progress"]["admitted_assessments"]],
+                        "status": "PROVISIONAL", "basis_refs": claims,
+                        "rationale": "Both local properties are grounded in the peer view.",
                     })
                 feedback = verifier_evidence_feedback(payload, messages)
                 if second == "undelivered":
                     assert not feedback.get("windows")
-                else:
-                    assert any("deny 5" in row["text"] for row in payload["evidence_working_set"])
+                window = next((row for row in payload.get("evidence_working_set", ()) if "deny 5" in row["text"]), None)
+                if second != "undelivered":
+                    assert window is not None
                 ref = refs["projection"] if outside else refs["config"]
                 if second == "config":
-                    ref = {"source": ref, "quote": "deny 5"}
-                return tools_reply(
-                    "submit_verification_update",
-                    assessment_actions(assessment(ref, "The local policy contains a deny entry.")),
-                    ("report", {"assessment_refs": ["local:a"]}),
-                )
+                    ref = "receipt:" + window["receipt_id"]
+                return tools_reply("report", {
+                    "status": "PROVISIONAL", "basis_refs": [ref],
+                    "rationale": "The local policy contains a deny entry.",
+                })
         pytest.fail(f"Unexpected verifier call {hva}")
 
     raw = RECEIVED_RAW.replace(b"receivedRoutes", b"advertisedRoutes")
@@ -185,7 +182,7 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
     first_id = first["assignment_ref"]
     final_id = final["assignment_ref"]
     assert first_id != final_id
-    assert len(first["accepted_assessments"]) == 1
+    assert len(first["claims"]) == 1
     recovered = recover_diagnosis_trace(store, result.case_id)
     reports = [row["report"] for row in recovered["verification_tasks"]]
     assert not recovered["budgets"]["VERIFICATION"]["pending_leases"]
@@ -193,16 +190,17 @@ async def test_assessment_scope_delivery_and_cross_assignment_reuse(tmp_path, mo
     if outside or second == "undelivered":
         assert final["stop_reason"] == "BUDGET_EXCEEDED"
         assert not final["agent_reported"]
-        [issue] = final["rejected_assessments"]
+        [issue] = final["report_issues"]
         assert issue["code"] == ("EVIDENCE_OUTSIDE_SCOPE" if outside else "EVIDENCE_NOT_DELIVERED")
         assert issue["invalid_refs"] == [refs["projection"] if outside else refs["config"]]
-        assert issue["field"] == "assessments[0].basis_refs[0]"
-        assert reports[-1]["rejected_assessments"] == [issue]
+        assert issue["field"] == "basis_refs"
+        assert reports[-1]["report_issues"] == [issue]
         assert issue["code"] in events(result, "verification_action_result")[-1]["reason_codes"]
-        assert not final["accepted_assessments"]
+        assert not final.get("report_ref")
     else:
-        assert len(final["accepted_assessments"]) == (2 if second == "reuse" else 1)
-        assert final["accepted_assessments"] == reports[-1]["accepted_assessments"]
+        assert final["conclusion"] == "PROVISIONAL"
+        assert len(final.get("claims", ())) == (2 if second == "reuse" else 0)
+        assert final["material"] == reports[-1]["material"]
     deliveries = events(result, "evidence_projection_delivered")
     expected_actors = [first_id, final_id] if second == "reuse" else [first_id]
     assert [(row["actor"], row["evidence_id"]) for row in deliveries] == [
@@ -260,7 +258,7 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
                 "ref": "local:h", "mechanism": "An unverified cause", "rationale": "Fixture",
             }]}),
             "delegate": ("request_discovery" if role == "verifier" else "verify_open", {}),
-            "terminal": (("report", {"summary": "Stop."}) if role == "verifier"
+            "terminal": (("report", {"status": None, "rationale": "Stop."}) if role == "verifier"
                          else ("abstain", {"reason": "Stop."})),
             "retain": (
                 "inspect_evidence",
@@ -334,7 +332,7 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
             if hva == 1:
                 return batch()
             assert_exchange(messages)
-            return tools_reply("report", {"summary": "Return the bounded result."})
+            return tools_reply("report", {"status": None, "rationale": "Return the bounded result."})
         if variant == "strict":
             assert wire["parallel_tool_calls"] is False
         else:
@@ -420,7 +418,7 @@ async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, varia
             results = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
             exchange.extend(results)
             if verifier:
-                return tools_reply("report", {"summary": "Stop."})
+                return tools_reply("report", {"status": None, "rationale": "Stop."})
             return tools_reply("abstain", {"reason": "Stop."})
         if gda == 1:
             return _hypothesis()

@@ -1,7 +1,6 @@
 """Exercise the P2-C function contract through the SDK, Case, and SQLite."""
 
 import json
-from pathlib import Path
 
 import pytest
 from test_runtime_p01 import CONFIG, SCOPING, completion, events, run_case, tools_reply
@@ -9,7 +8,6 @@ from test_runtime_p2a import CLI, HYPOTHESIS, verification_report
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.orchestration.verification_runner import _VerificationAssignmentSession
 from anthill.contracts.enums import BudgetResource, CaseStatus, ObservationStatus
 from anthill.diagnosis.general_diagnosis.native_tools import bind_diagnosis_action
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisStop, GeneralDiagnosisAgent
@@ -114,14 +112,12 @@ async def test_hva_runs_independently_from_admitted_goal(tmp_path, monkeypatch):
     [delivery] = events(result, "evidence_window_delivered")
     assert delivery["actor"] == ref and delivery["observation_id"] == observation.observation_id
     assert delivery["substantive"]
-    [committed] = [row for row in persisted if row["kind"] == "verification_assessment_committed"]
-    [record] = committed["epistemic_commit"]["records"]
     [report] = [row["payload"] for row in persisted if row["kind"] == "verification_report"]
     assert report["agent_reported"] and report["execution_outcome"] == "COMPLETED"
-    assert report["accepted_assessments"] == [record]
-    assert record["proposal"]["assessment"] == "SUPPORTED"
-    assert report["reported_assessment_refs"] == [record["assessment_id"]]
-    assert record["assignment_ref"] == report["assignment_ref"] == ref
+    assert report["conclusion"] == "SUPPORTED" and report["coverage"] == "PREMISE_ONLY"
+    assert report["basis_refs"] == ["receipt:" + delivery["receipt_id"]]
+    assert report["material"] == [{"ref": report["basis_refs"][0], "version": report["basis_refs"][0]}]
+    assert report["assignment_ref"] == ref and "accepted_assessments" not in report
     [available] = events(result, "verification_report_available")
     assert available["primitive"] == "REPORT" and available["assignment_ref"] == ref
     assert available["goal_id"] == report["goal_id"] == goal["verification_goal_id"]
@@ -132,8 +128,8 @@ async def test_hva_runs_independently_from_admitted_goal(tmp_path, monkeypatch):
 @pytest.mark.parametrize("mode", ["closing", "closing_rejected", "budget", "no_change"])
 async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mode):
     requests = []
-    assessment = {"judgment": "UNDETERMINED", "rationale": "No field evidence yet."}
-    unsupported = {**assessment, "judgment": "SUPPORTED"}
+    unknown = {"status": "UNDETERMINED", "rationale": "No field evidence yet."}
+    unsupported = {**unknown, "status": "SUPPORTED"}
 
     def provider(request):
         wire = json.loads(request.content)
@@ -144,22 +140,26 @@ async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mod
             [feedback] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
             if mode == "no_change":
                 assert feedback["status"] == "NO_CHANGE"
-                return tools_reply("report", {})
-            assert payload["available_tools"] == ["report", "submit_verification_update"]
+                return tools_reply("report", unknown)
+            assert payload["available_tools"] == ["report"]
             assert payload["closing_reason"] == "EVALUATE_REJECTIONS_NO_PROGRESS"
             assert feedback["status"] == "REJECTED"
-            assert feedback["field_path"] == "assessments[0].basis_refs"
-            proposed = unsupported if mode == "closing_rejected" else assessment
-            return tools_reply("report", {}, ("submit_verification_update", {"assessments": [proposed]}))
+            assert "REPORT_EVIDENCE_BASIS_REQUIRED" in feedback["codes"]
+            return tools_reply("report", unsupported if mode == "closing_rejected" else unknown)
         assert len(requests) < 4
-        proposed = assessment if mode == "no_change" else unsupported
-        return tools_reply("submit_verification_update", {"assessments": [proposed]})
+        if mode == "no_change":
+            graph = payload["context"].get("cognition_graph") or {}
+            ref = next((node["ref"] for node in graph.get("nodes", ()) if node["kind"] == "claim"), "local:c")
+            return tools_reply("submit_claims", {"claims": [{
+                "ref": ref, "statement": "The interface has a relevant operational state.", **unknown,
+            }]})
+        return tools_reply("report", unsupported)
 
     quota = {BudgetResource.LLM_CALL: 5} if mode == "budget" else None
     result, _ = await run_independent_hva(tmp_path, monkeypatch, provider, quotas=quota)
     [report] = events(result, "verification_report")
     updates = [row for row in events(result, "verification_action_result")
-               if row["action_kind"] == "SUBMIT_VERIFICATION_UPDATE"]
+               if row["action_kind"] == "SUBMIT_CLAIMS"]
     if mode == "budget":
         assert len(requests) == 3 and not report["agent_reported"]
         assert report["stop_reason"] == "BUDGET_EXCEEDED"
@@ -167,8 +167,9 @@ async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mod
         assert len(requests) == 4 and not report["agent_reported"]
         assert report["stop_reason"] == "EVALUATE_REJECTIONS_NO_PROGRESS"
     else:
-        assert len(requests) == 4 and report["execution_outcome"] == "COMPLETED"
-        assert len(report["reported_assessment_refs"]) == 1
+        assert len(requests) == 4
+        assert report["execution_outcome"] == ("PARTIAL" if mode == "closing" else "COMPLETED")
+        assert report["conclusion"] == "UNDETERMINED"
     assert events(result, "verification_report_available")
     if mode == "closing":
         assert requests == ["INVESTIGATION"] * 3 + ["CLOSING"]
@@ -177,66 +178,15 @@ async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mod
         assert all(row["rejections_after"] == 0 for row in updates)
 
 
-@pytest.mark.parametrize("mode", ["empty", "multiple", "withdrawn", "stale"])
-async def test_report_omission_never_selects_an_ambiguous_assessment(tmp_path, monkeypatch, mode):
-    assessment = {"judgment": "UNDETERMINED", "rationale": "The relevant state is unknown."}
-    stale = False
-    if mode == "stale":
-        original = _VerificationAssignmentSession.observation_is_fresh
-        monkeypatch.setattr(_VerificationAssignmentSession, "observation_is_fresh",
-                            lambda self, row, now=None: not stale and original(self, row, now))
-
-    def provider(request):
-        nonlocal stale
-        payload = json.loads(json.loads(request.content)["messages"][-1]["content"])
-        records = payload["progress"]["admitted_assessments"]
-        if mode == "stale":
-            if records:
-                stale = True
-                return tools_reply("report", {})
-            if windows := payload.get("evidence_working_set"):
-                [window] = windows
-                return tools_reply("submit_verification_update", {"assessments": [{
-                    "judgment": "SUPPORTED", "rationale": "The capture lists eth0.",
-                    "basis_refs": [{"source": window["observation_id"], "quote": "eth0"}],
-                }]})
-            if observations := payload["context"].get("observation_summary"):
-                return tools_reply("inspect_evidence", {"request": {
-                    "operation": "read", "observation_ids": [observations[0]["observation_id"]],
-                    "stream": "stdout", "byte_range": [0, 24],
-                }})
-            return tools_reply("read_cli", {"request": CLI})
-        update = {"assessments": [assessment]}
-        if mode == "multiple":
-            update["conditions"] = [{
-                "ref": "local:state", "statement": "The interface is operational.", "role": "NECESSARY",
-            }]
-            update["assessments"] = [assessment, {**assessment, "subject": "local:state"}]
-        if mode == "withdrawn":
-            if not records:
-                return tools_reply("submit_verification_update", update)
-            update = {"retract_refs": [records[0]["assessment_id"]]}
-        report = {"assessment_refs": []} if mode == "empty" else {}
-        return tools_reply("submit_verification_update", update, ("report", report))
-
-    result, _ = await run_independent_hva(tmp_path, monkeypatch, provider)
-    [report] = events(result, "verification_report")
-    assert report["agent_reported"] and report["execution_outcome"] != "COMPLETED"
-    assert not report["reported_assessment_refs"]
-    assert len(report["accepted_assessments"]) == (1 if mode in {"empty", "stale"} else 2)
-    if mode == "stale":
-        assert not report["current_assessment_refs"]
-
-
 @pytest.mark.usefixtures("named_reasoning_refs")
 @pytest.mark.parametrize("mode", [
     "local", "mechanism", "invalid_sibling", "retry", "invalid_report",
     "critique", "joint", "joint_refutation", "condition_in_mechanism", "alternative_path",
     "batch_read", "batch_unknown", "multi_effect",
 ])
-async def test_reference_only_report_and_authoritative_update(tmp_path, monkeypatch, mode):
+async def test_report_and_incremental_claims_use_authoritative_material(tmp_path, monkeypatch, mode):
     general = verifier = 0
-    evidence = None
+    raw_ref = receipt = None
     captured = []
     mechanism = (
         "CE's configured import policy permits the selected prefix." if mode == "joint_refutation"
@@ -251,20 +201,25 @@ async def test_reference_only_report_and_authoritative_update(tmp_path, monkeypa
             " neighbor 192.0.2.8 route-map BACKUP in",
         ) + "route-map BACKUP permit 5\n"
     full = mode in {
-        "mechanism",
-        "joint",
-        "joint_refutation",
-        "condition_in_mechanism",
-        "alternative_path",
-        "multi_effect",
+        "mechanism", "joint", "joint_refutation", "condition_in_mechanism",
+        "alternative_path", "multi_effect",
     }
+    rejected = {
+        "invalid_sibling": "EVIDENCE_NOT_FOUND", "retry": "VERIFICATION_PERSISTENCE_ERROR",
+        "batch_unknown": "VERIFICATION_BATCH_READ_NOT_AUTHORIZED",
+    }
+    local = mode in {"condition_in_mechanism", "alternative_path"}
+    outcome = (
+        "REFUTED" if mode in {"critique", "joint_refutation"}
+        else "PROVISIONAL" if local else "SUPPORTED"
+    )
+    faulted = False
     if mode == "retry":
         original = DiagnosisTrace.append
-        faulted = False
 
         def inject(self, kind, payload, **kwargs):
             nonlocal faulted
-            if kind == "verification_assessment_committed" and not faulted:
+            if kind == "cognition_committed" and payload["producer"]["role"] == "diagnosis.verifier" and not faulted:
                 faulted = True
                 commit = kwargs["commit"]
 
@@ -278,7 +233,7 @@ async def test_reference_only_report_and_authoritative_update(tmp_path, monkeypa
         monkeypatch.setattr(DiagnosisTrace, "append", inject)
 
     def provider(request):
-        nonlocal general, verifier, evidence
+        nonlocal general, verifier, raw_ref, receipt
         wire = json.loads(request.content)
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
@@ -292,125 +247,70 @@ async def test_reference_only_report_and_authoritative_update(tmp_path, monkeypa
             return completion(content=SCOPING)
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
-            (tmp_path / f"wire-{verifier}.json").write_text(json.dumps(wire))
+            captured.append(wire)
             tools = {tool["function"]["name"]: tool["function"] for tool in wire["tools"]}
-            assert "evaluate" not in tools
+            assert not {"evaluate", "submit_verification_update"} & tools.keys()
             assert set(tools["report"]["parameters"]["properties"]) == {
-                "assessment_refs", "summary", "stop_intent",
+                "status", "rationale", "basis_refs", "unresolved", "incomplete", "reviewed_report_refs",
             }
-            schema = json.dumps(
-                tools["submit_verification_update"]["parameters"], separators=(",", ":"), ensure_ascii=False,
+            assert payload["goal"]["proposition"] == (
+                mechanism if full else "Check the configured import rule."
             )
-            assert len(schema.encode()) <= 6144
-            goal = payload["goal"]
-            assert goal["proposition"] == (mechanism if full else "Check the configured import rule.")
-            receipts = [row for row in messages if row["role"] == "tool"]
-            if mode == "batch_read" and verifier == 2:
-                batch = {row["tool_call_id"]: json.loads(row["content"]) for row in receipts}
-                assert batch["call-0"]["status"] == "EXECUTED"
-                assert batch["call-1"]["status"] == "COMMITTED"
-                return tools_reply("report", {
-                    "assessment_refs": [batch["call-1"]["refs"]["local:answer"]],
-                })
-            if mode == "batch_unknown" and verifier == 2:
-                results = [json.loads(row["content"]) for row in receipts]
-                assert len(results) == 2
-                assert {row["code"] for row in results} == {"VERIFICATION_BATCH_READ_NOT_AUTHORIZED"}
-                assert not payload["progress"]["admitted_assessments"]
+            if mode == "multi_effect":
+                assert [row["index"] for row in payload["reported_symptoms"]] == [0, 1]
+            feedback = {row["tool_call_id"]: json.loads(row["content"])
+                        for row in messages if row["role"] == "tool"}
             if verifier == 1:
                 window = next(row for row in payload["evidence_working_set"]
                               if "route-map FROM-ISP deny 5" in row["text"])
-                evidence = {"source": window["observation_id"], "quote": window["text"]}
-            update = {"assessments": [{
-                "ref": "local:answer", "judgment": "SUPPORTED",
-                "basis_refs": [evidence], "rationale": "Sequence five has a deny action.",
+                receipt = "receipt:" + window["receipt_id"]
+                if mode == "alternative_path":
+                    assert "neighbor 192.0.2.8 route-map BACKUP in" in window["text"]
+                    assert "route-map BACKUP permit 5" in window["text"]
+            graph = payload["context"].get("cognition_graph") or {}
+            claims = [row["ref"] for row in graph.get("nodes", ()) if row["kind"] == "claim"]
+            update = {"claims": [{
+                "ref": "local:binding", "statement": "The peer names FROM-ISP in its inbound policy.",
+                "basis_refs": [receipt],
+            }, {
+                "ref": "local:sequence", "statement": "The relevant sequence has a deny action.",
+                "basis_refs": [receipt],
             }]}
-            selectors = tools["submit_verification_update"]["parameters"]["$defs"][
-                "VerificationJudgment"
-            ]["properties"]
-            assert ("target_symptom_indices" in selectors) == (mode == "multi_effect")
-            if mode == "multi_effect":
-                assert [row["index"] for row in payload["reported_symptoms"]] == [0, 1]
-                update["assessments"][0].update(
-                    claims_causal_effect=True, target_symptom_indices=[1]
-                )
-            if mode in {"critique", "condition_in_mechanism"}:
-                update["conditions"] = [{
-                    "ref": "local:condition", "statement": "Sequence five is configured to permit.",
-                    "role": "NECESSARY",
-                }]
-                update["assessments"][0].update(
-                    subject="local:condition", judgment="REFUTED",
-                )
-            if mode == "critique":
-                update["leads"] = [{
-                    "ref": "local:critique", "statement": "The assumed permit action is absent.",
-                    "basis_refs": ["local:answer"], "goal_critique": "GOAL_PREMISE_INVALID",
-                }]
-            if mode == "alternative_path":
-                assert "neighbor 192.0.2.8 route-map BACKUP in" in window["text"]
-                assert "route-map BACKUP permit 5" in window["text"]
-                update["conditions"] = [{
-                    "ref": "local:backup", "role": "COUNTEREXAMPLE",
-                    "statement": "The secondary peer actually receives the selected prefix.",
-                }]
-                update["assessments"][0].update(
-                    judgment="PROVISIONAL",
-                    rationale="The primary filter denies the prefix. Backup permits it in configuration, "
-                              "so operational advertisement on the secondary session remains material.",
-                )
-            if mode in {"joint", "joint_refutation"}:
-                update["claims"] = [
-                    {"ref": "local:binding", "statement": "The peer names FROM-ISP.",
-                     "target_objects": ["CE"], "basis_refs": [evidence]},
-                    {"ref": "local:sequence", "statement": "Sequence five applies a deny action.",
-                     "target_objects": ["CE"], "basis_refs": [evidence]},
-                ]
-                update["assessments"][0]["basis_refs"] = ["local:binding", "local:sequence"]
-                if mode == "joint_refutation":
-                    update["assessments"][0].update(
-                        judgment="REFUTED",
-                        premise_conflict={
-                            "invalidated_ref": goal["hypothesis_refs"][0],
-                            "conflict_evidence_refs": ["local:binding", "local:sequence"],
-                        },
-                    )
             if mode == "invalid_sibling" and verifier == 1:
-                update["claims"] = [{
-                    "ref": "local:bad", "statement": "Undelivered evidence", "basis_refs": ["ev:missing"],
-                }]
-            if mode in {"invalid_sibling", "retry", "invalid_report"} and verifier == 2:
-                feedback = {row["tool_call_id"]: json.loads(row["content"]) for row in receipts}
-                if mode == "invalid_report":
-                    assert feedback["call-0"]["status"] == "REJECTED"
-                    assert feedback["call-1"]["status"] == "COMMITTED"
-                    assert len(payload["progress"]["admitted_assessments"]) == 1
-                else:
-                    assert feedback["call-0"]["status"] == "SKIPPED"
-                    assert feedback["call-1"]["status"] == "REJECTED"
-                    assert not payload["progress"]["admitted_assessments"]
-            refs = ["assess:missing"] if mode == "invalid_report" and verifier == 1 else ["local:answer"]
-            report = {"assessment_refs": refs, "summary": "Configured rule checked."}
-            if mode == "critique":
-                report["stop_intent"] = "GOAL_PREMISE_INVALID"
-            elif mode == "alternative_path":
-                report["stop_intent"] = "PARTIAL"
+                update["claims"].append({
+                    "ref": "local:bad", "statement": "An undelivered fact.", "basis_refs": ["ev:missing"],
+                })
+            if mode in rejected and verifier == 2:
+                assert not claims
+                assert all(rejected[mode] in row.get("codes", ()) or row.get("code") == rejected[mode]
+                           for row in feedback.values())
+            if not claims:
+                if mode == "batch_read":
+                    return tools_reply("read_cli", {"request": {
+                        "device": "CE", "command": "show interface brief", "purpose": "Inspect interfaces.",
+                    }}, ("submit_claims", update))
+                if mode == "batch_unknown" and verifier == 1:
+                    return tools_reply("submit_claims", update, ("inspect_evidence", {
+                        "request": {"operation": "inspect", "ref": "ev:unavailable"},
+                    }))
+                return tools_reply("submit_claims", update)
             if mode == "batch_read":
-                reply = tools_reply("read_cli", {"request": {
-                    "device": "CE", "command": "show interface brief",
-                    "purpose": "Independently collect interface state for the diagnosis.",
-                }}, ("submit_verification_update", update))
-            elif mode == "batch_unknown" and verifier == 1:
-                reply = tools_reply("submit_verification_update", update, ("inspect_evidence", {
-                    "request": {"operation": "inspect", "ref": "ev:unavailable"},
-                }))
-            else:
-                reply = tools_reply("report", report, ("submit_verification_update", update))
-            captured.append({
-                "request_bytes": len(request.content), "update_parameters_bytes": len(schema.encode()),
-                "request": wire, "response": reply.json(),
+                assert feedback["call-0"]["status"] == "EXECUTED"
+                assert feedback["call-1"]["status"] == "COMMITTED"
+            if mode == "invalid_report" and verifier == 2:
+                return tools_reply("report", {
+                    "status": outcome, "basis_refs": ["ev:missing"],
+                    "rationale": "A missing basis must be rejected.",
+                })
+            if mode == "invalid_report" and verifier == 3:
+                assert "EVIDENCE_NOT_FOUND" in feedback["call-0"]["codes"]
+            assert len(claims) == 2
+            return tools_reply("report", {
+                "status": outcome, "basis_refs": claims,
+                "rationale": "The archived import policy bears on the assigned proposition.",
+                "incomplete": local,
+                "unresolved": ["Whether the secondary peer receives the selected prefix."] if local else [],
             })
-            return reply
         general += 1
         if general == 1:
             return tools_reply("read_network", {
@@ -418,93 +318,51 @@ async def test_reference_only_report_and_authoritative_update(tmp_path, monkeypa
                 "args": {"section": "bgp"}, "purpose": "Obtain the configured import rule.",
             })
         if general == 2:
-            evidence = next(row["evidence_id"] for row in payload["context_pack"]["evidence_summary"]
-                            if row.get("fact", {}).get("kind") == "raw_cli")
+            raw_ref = next(row["evidence_id"] for row in payload["context_pack"]["evidence_summary"]
+                           if row.get("fact", {}).get("kind") == "raw_cli")
             return tools_reply("submit_reasoning_update", {"hypotheses": [{
                 "ref": "local:H", "mechanism": mechanism, "fault_targets": ["CE"],
                 "rationale": "Compare the rule action with the reported route symptom.",
             }]})
         if general == 3:
-            return tools_reply(
-                "verify_open",
-                {
-                    "goal": {
-                        "mode": "full_mechanism",
-                        "hypothesis": "H",
-                        "investigation_focus": "Check the configured import rule.",
-                    }
-                    if full
-                    else {
-                        "mode": "premise",
-                        "question": "Check the configured import rule.",
-                        "related_hypotheses": ["H"],
-                    },
-                    "targets": [{"device": "CE"}],
-                    "evidence_refs": [evidence],
+            return tools_reply("verify_open", {
+                "goal": {"mode": "full_mechanism", "hypothesis": "H"} if full else {
+                    "mode": "premise", "question": "Check the configured import rule.",
+                    "related_hypotheses": ["H"],
                 },
-            )
-        if mode == "critique":
-            report = payload["feedback"]
-            [critique] = report["goal_critiques"]
-            assert critique["goal_id"] == report["goal_id"]
-            assert critique["kind"] == "GOAL_PREMISE_INVALID"
-            assert critique["ref"] in report["cognition_refs"]
-            assert critique["statement"] == "The assumed permit action is absent."
+                "targets": [{"device": "CE"}], "evidence_refs": [raw_ref],
+                "cli_reads": [{"device": "CE", "command": "show interface brief"}] if mode == "batch_read" else [],
+            })
+        report = payload["feedback"]
+        assert report["status"] == outcome and report["material_refs"] == [receipt]
+        assert len(report["claim_versions"]) == 2
         return tools_reply("abstain", {"reason": "End the synthetic fixture."})
 
     result, store = await run_case(tmp_path, monkeypatch, provider, config=config)
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-10:]
-    expect_calls = 2 if mode in {
-        "invalid_sibling", "retry", "invalid_report", "batch_read", "batch_unknown",
-    } else 1
-    assert verifier == expect_calls, result.diagnosis_trace[-14:]
+    assert verifier == (3 if mode in rejected or mode == "invalid_report" else 2)
+    if mode == "retry":
+        assert faulted
     [reported] = events(result, "verification_report")
-    assert reported["agent_reported"] is True
-    partial = mode in {"condition_in_mechanism", "alternative_path"}
-    assert reported["execution_outcome"] == ("PARTIAL" if partial else "COMPLETED")
-    [ref] = reported["reported_assessment_refs"]
-    [record] = reported["accepted_assessments"]
-    assert record["argument"].get("causal_effect_ref") == (
-        result.context_pack.diagnosis_goal.symptoms[1].symptom_id
-        if mode == "multi_effect"
-        else None
-    )
-    assert ref == record["assessment_id"]
-    expected = "FULL_MECHANISM" if full and mode != "condition_in_mechanism" else "PREMISE_ONLY"
-    assert record["argument"]["coverage"] == expected
-    assert len(record["argument"]["observation_refs"]) == 1
-    if mode == "critique":
-        assert reported["stop_reason"] == "GOAL_PREMISE_INVALID"
-        assert reported["agent_assessment"]["status"] is None
-    if mode == "condition_in_mechanism":
-        assert record["argument"]["subject_ref"].startswith("condition:")
-    if mode == "alternative_path":
-        assert reported["agent_assessment"]["status"] == "PROVISIONAL"
-        assert "The secondary peer actually receives the selected prefix." in reported["unresolved_conditions"]
+    assert reported["agent_reported"] and reported["conclusion"] == outcome
+    assert reported["execution_outcome"] == ("PARTIAL" if local else "COMPLETED")
+    assert reported["coverage"] == ("FULL_MECHANISM" if full else "PREMISE_ONLY")
+    assert len(reported["observation_refs"]) == 1
+    assert len(reported["claims"]) == 2
+    assert reported["material"] == [{"ref": receipt, "version": receipt}]
+    assert reported["basis_refs"] == [row["ref"] for row in reported["claims"]]
     with store.transaction(write=False) as tx:
         persisted = tx.diagnosis_events(result.case_id)
-    [committed] = [event for event in persisted if event["kind"] == "verification_assessment_committed"]
-    assert committed["epistemic_commit"]["records"] == [record]
-    if mode in {"joint", "joint_refutation"}:
-        claims = committed["epistemic_commit"]["cognition"]
-        basis = [row["ref"] for row in claims]
-        assert record["argument"]["basis_refs"] == basis
-        graph = events(result, "diagnosis_stopped")[-1]["explanation_graph"]
-        relation = "REFUTES" if mode == "joint_refutation" else "SUPPORTS"
-        [edge] = [row for row in graph["edges"] if row["source"] == ref and row["kind"] == relation]
-        assert edge["target"] == "H"
-        assert edge["basis_refs"] == basis
-        if mode == "joint_refutation":
-            [hypothesis] = [row for row in graph["nodes"] if row["id"] == "H"]
-            assert hypothesis["payload"]["epistemic_conflict"] == "CONTESTED"
+    [committed] = [event for event in persisted if event["kind"] == "cognition_committed"
+                   and event["payload"]["producer"]["role"] == "diagnosis.verifier"]
+    assert {row["ref"] for row in committed["payload"]["claims"]} == set(reported["basis_refs"])
     report_sequence = next(i for i, row in enumerate(persisted) if row["kind"] == "verification_report")
     assert persisted.index(committed) < report_sequence
     if mode == "batch_read":
         read_sequence = next(i for i, row in enumerate(persisted) if row["kind"] == "verification_read")
         assert persisted.index(committed) < read_sequence < report_sequence
-    Path(tmp_path / "verification-proof.json").write_text(json.dumps({
-        "mock_sdk": captured,
-        "authority": committed["epistemic_commit"], "report": reported,
+    (tmp_path / "verification-proof.json").write_text(json.dumps({
+        "mock_sdk": captured, "authority": committed["payload"], "report": reported,
         "tool_results": events(result, "native_tool_batch"),
     }, ensure_ascii=False, indent=2))
 
@@ -541,7 +399,10 @@ async def test_supplemental_cli_requires_an_approved_exact_command(tmp_path, mon
                     return tools_reply("read_cli", {"request": {
                         "device": device, "command": extra, "purpose": "Check alternate route.",
                     }})
-            return tools_reply("report", {"summary": "The mechanism needs further checks.", "stop_intent": "PARTIAL"})
+            return tools_reply("report", {
+                "status": "UNDETERMINED", "rationale": "The mechanism needs further checks.",
+                "incomplete": True,
+            })
         general += 1
         if general == 1:
             return tools_reply("submit_reasoning_update", {"hypotheses": [{
@@ -579,12 +440,13 @@ async def test_supplemental_cli_requires_an_approved_exact_command(tmp_path, mon
 async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, swap):
     general = verifier = 0
     by_device = {}
-    assessment_refs = ()
+    report_refs = ()
+    gda_receipt = None
     proof = []
     cli = {"command": "show interface brief", "purpose": "Read the selected interfaces."}
 
     def provider(request):
-        nonlocal general, verifier, assessment_refs
+        nonlocal general, verifier, report_refs, gda_receipt
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content={
@@ -600,32 +462,17 @@ async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, s
                     if message["role"] == "tool"
                 ]
                 assert reply["status"] == "REJECTED"
-                assert "CLAIM_OBJECT_NOT_GROUNDED" in reply["codes"]
-                return tools_reply("report", {"summary": "The comparison remains unresolved."})
+                assert "EVIDENCE_RECEIPT_NOT_DELIVERED" in reply["codes"]
+                return tools_reply("report", {"status": None, "rationale": "The comparison remains unresolved."})
             windows = payload["evidence_working_set"]
             assert {window["device"] for window in windows} == {"CE", "ISP"}
-            quotes = {
-                window["device"]: {"source": window["observation_id"], "quote": window["text"]}
-                for window in windows
-            }
-            assert len({window["receipt_id"] for window in windows}) == 2
+            refs = ["receipt:" + window["receipt_id"] for window in windows]
+            assert len(set(refs)) == 2
             assert len({window["slice_digest"] for window in windows}) == 1
-            claims = [
-                {
-                    "ref": f"local:{device}", "statement": f"An interface summary was captured from {device}.",
-                    "target_objects": [row["subject_key"]],
-                    "basis_refs": [quotes["ISP" if swap and device == "CE" else device]],
-                }
-                for device, row in by_device.items()
-            ]
-            args = {"claims": claims, "assessments": [{
-                "ref": "local:comparison",
-                "judgment": "SUPPORTED", "basis_refs": ["local:CE", "local:ISP"],
-                "rationale": "The respective device captures both contain interface output.",
-            }]}
-            response = tools_reply("submit_verification_update", args) if swap else tools_reply(
-                "submit_verification_update", args, ("report", {"assessment_refs": ["local:comparison"]}),
-            )
+            response = tools_reply("report", {
+                "status": "SUPPORTED", "basis_refs": [gda_receipt, refs[1]] if swap else refs,
+                "rationale": "Both device captures contain interface output.",
+            })
             proof.append({"request": wire, "response": response.json()})
             return response
         general += 1
@@ -638,6 +485,7 @@ async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, s
             by_device[device] = row
             return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": row["evidence_id"]}})
         if general == 5:
+            gda_receipt = "receipt:" + payload["evidence_working_set"][0]["receipt_id"]
             return tools_reply(
                 "verify_open",
                 {
@@ -650,7 +498,7 @@ async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, s
                     "object_refs": [row["subject_key"] for row in by_device.values()],
                 },
             )
-        assessment_refs = tuple(payload["feedback"].get("current_assessment_refs", ()))
+        report_refs = tuple(payload["feedback"]["basis_refs"])
         return tools_reply("abstain", {"reason": "End the two-device fixture."})
 
     result, store = await run_case(
@@ -660,24 +508,20 @@ async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, s
     assert verifier == (2 if swap else 1)
     with store.transaction(write=False) as tx:
         decisions = tx.diagnosis_events(result.case_id)
-    checkpoints = [row["epistemic_commit"] for row in decisions
-                   if row["kind"] == "verification_assessment_committed"]
+    [report] = [row["payload"] for row in decisions if row["kind"] == "verification_report"]
     if swap:
-        assert not checkpoints
-        assert not assessment_refs
+        assert not report_refs and not report.get("material")
     else:
-        [committed] = checkpoints
-        [assessment] = committed["records"]
-        assert assessment_refs == (assessment["assessment_id"],)
-        assert len(assessment["argument"]["observation_refs"]) == 2
-        assert len(assessment["argument"]["basis_refs"]) == 2
+        assert report_refs == tuple(report["basis_refs"])
+        assert len(set(report["observation_refs"])) == len(report_refs) == 2
         (tmp_path / "comparison-proof.json").write_text(json.dumps({
-            "mock_sdk": proof, "authority": committed,
+            "mock_sdk": proof, "report": report,
         }, indent=2))
 
 
+
 @pytest.mark.usefixtures("named_reasoning_refs")
-async def test_local_assessment_can_ground_a_separate_mechanism_update(tmp_path, monkeypatch):
+async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monkeypatch):
     general = verifier = 0
     evidence = local_ref = None
 
@@ -689,18 +533,25 @@ async def test_local_assessment_can_ground_a_separate_mechanism_update(tmp_path,
         payload = json.loads(wire["messages"][-1]["content"])
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
+            [window] = payload["evidence_working_set"]
+            basis = "receipt:" + window["receipt_id"]
             if verifier == 1:
-                [window] = payload["evidence_working_set"]
-                basis = {"source": window["observation_id"], "quote": window["text"]}
-            else:
-                candidates = payload["context"]["authorized_investigation"]["reusable_local_assessments"]
-                assert local_ref in {row["ref"] for row in candidates}
-                basis = local_ref
-            return tools_reply("submit_verification_update", {"assessments": [{
-                "ref": "local:a",
-                "judgment": "SUPPORTED", "basis_refs": [basis],
+                return tools_reply("submit_claims", {
+                    "claims": [{
+                        "ref": "local:deny", "statement": "Sequence five has a deny action.",
+                        "status": "SUPPORTED", "basis_refs": [basis],
+                        "rationale": "The archive shows the action.",
+                    }],
+                    "relations": [{"source_ref": "local:deny", "target_ref": "H", "relation": "GROUNDS"}],
+                })
+            [claim] = [row for row in payload["context"]["cognition_graph"]["nodes"]
+                       if row["kind"] == "claim"]
+            if verifier == 3:
+                assert claim["ref"] == local_ref
+            return tools_reply("report", {
+                "status": "SUPPORTED", "basis_refs": [claim["ref"]],
                 "rationale": "The current configuration contains the cited deny action.",
-            }]}, ("report", {"assessment_refs": ["local:a"]}))
+            })
         general += 1
         if general == 1:
             return tools_reply("read_network", {
@@ -716,7 +567,7 @@ async def test_local_assessment_can_ground_a_separate_mechanism_update(tmp_path,
             }]})
         if general in {3, 4}:
             if general == 4:
-                [local_ref] = payload["feedback"]["current_assessment_refs"]
+                [local_ref] = payload["feedback"]["basis_refs"]
             return tools_reply(
                 "verify_open",
                 {
@@ -739,13 +590,13 @@ async def test_local_assessment_can_ground_a_separate_mechanism_update(tmp_path,
 
     result, store = await run_case(tmp_path, monkeypatch, provider)
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-    assert verifier == 2
+    assert verifier == 3
     first, second = events(result, "verification_report")
-    [local] = first["accepted_assessments"]
-    [full] = second["accepted_assessments"]
-    assert full["argument"]["coverage"] == "FULL_MECHANISM"
-    assert full["argument"]["basis_refs"] == [local["assessment_id"]]
-    assert full["argument"]["observation_refs"] == local["argument"]["observation_refs"]
+    assert first["coverage"] == "PREMISE_ONLY" and second["coverage"] == "FULL_MECHANISM"
+    assert first["basis_refs"] == second["basis_refs"] == [local_ref]
+    assert first["conclusion"] == second["conclusion"] == "SUPPORTED"
+    assert first["observation_refs"] == second["observation_refs"]
+    assert first["material"] != second["material"]
     delivered = [row for row in events(result, "evidence_window_delivered")
                  if row["actor"].startswith("assignment:")]
     assert len({row["actor"] for row in delivered}) == len({row["receipt_id"] for row in delivered}) == 2
@@ -757,13 +608,17 @@ async def test_local_assessment_can_ground_a_separate_mechanism_update(tmp_path,
 @pytest.mark.usefixtures("named_reasoning_refs")
 async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, independent_review):
     general = verifier = 0
-    evidence = source = dispute_ref = None
-    prior_statement = "FROM-ISP sequence five has a permit action."
-    current_statement = "FROM-ISP sequence five has a deny action."
-    mechanism = "The import decision affects the absent prefix."
+    refs = {}
+    captures = []
+    statement = "FROM-ISP sequence five has a permit action."
+    corrected = "FROM-ISP sequence five has a deny action."
+
+    def config_ref(pack):
+        return next(row["evidence_id"] for row in pack["evidence_summary"]
+                    if row["fact"].get("kind") == "raw_cli")
 
     def provider(request):
-        nonlocal general, verifier, evidence, source, dispute_ref
+        nonlocal general, verifier
         wire = json.loads(request.content)
         if "tools" not in wire:
             return completion(content=SCOPING)
@@ -771,160 +626,115 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
         payload = json.loads(messages[-1]["content"])
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
-            [claim] = payload["candidate_interpretations"]
-            assert claim["ref"] == "claim"
-            assert claim["claim_text"] == prior_statement
             [window] = payload["evidence_working_set"]
-            if verifier == 2:
-                assert independent_review and "permit 5" in window["text"]
-                candidates = payload["context"]["authorized_investigation"]["reusable_local_assessments"]
-                assert {"ref": dispute_ref, "statement": prior_statement,
-                        "judgment": "REFUTED", "contested_subject": "claim"} in candidates
-                return tools_reply(
-                    "submit_verification_update",
-                    {
-                        "assessments": [
-                            {
-                                "ref": "local:review",
-                                "subject": claim["ref"],
-                                "judgment": "SUPPORTED",
-                                "basis_refs": [
-                                    {"source": window["observation_id"], "quote": window["text"]}
-                                ],
-                                "rationale": "The new capture shows permit.",
-                                "reviewed_conflict_refs": [dispute_ref],
-                            }
-                        ]
-                    },
-                    ("report", {"assessment_refs": ["local:review"]}),
-                )
-            assert "deny 5" in window["text"]
-            return tools_reply(
-                "submit_verification_update",
-                {
-                    "assessments": [
-                        {
-                            "ref": "local:refutation",
-                            "subject": claim["ref"],
-                            "judgment": "REFUTED",
-                            "basis_refs": [
-                                {"source": window["observation_id"], "quote": window["text"]}
-                            ],
-                            "rationale": current_statement,
-                            "premise_conflict": {
-                                "invalidated_ref": claim["ref"],
-                                "conflict_evidence_refs": [
-                                    {"source": window["observation_id"], "quote": window["text"]}
-                                ],
-                            },
-                        }
-                    ]
-                },
-                ("report", {"assessment_refs": ["local:refutation"]}),
-            )
+            receipt = "receipt:" + window["receipt_id"]
+            [claim] = [row for row in payload["context"]["cognition_graph"]["nodes"]
+                       if row["kind"] == "claim"]
+            assert claim["ref"] == refs["claim"] and claim["statement"] == statement
+            first = verifier <= 2
+            needle = "deny 5" if first else "permit 5"
+            assert needle in window["text"]
+            status = "REFUTED" if first else "SUPPORTED"
+            if verifier % 2 == 1:
+                captures.append(window["observation_id"])
+                return tools_reply("submit_claims", {"claims": [{
+                    "ref": claim["ref"], "status": status, "basis_refs": [receipt],
+                    "rationale": f"The independently delivered configuration includes {needle}.",
+                }]})
+            return tools_reply("report", {
+                "status": status, "basis_refs": [receipt],
+                "rationale": f"The independently delivered configuration includes {needle}.",
+            })
 
         general += 1
         pack = payload["context_pack"]
         if general == 1:
             return tools_reply("read_network", {
-                "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
-                "purpose": "Collect the configured route policy.",
+                "device": "CE", "operation": "READ_DEVICE_CONFIG",
+                "args": {"section": "bgp"}, "purpose": "Collect the configured route policy.",
             })
         if general == 2:
-            source = next(row for row in pack["evidence_summary"] if row.get("fact", {}).get("kind") == "raw_cli")
-            evidence = source["evidence_id"]
-            return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": evidence}})
+            refs["original_evidence"] = config_ref(pack)
+            return tools_reply("inspect_evidence", {"request": {
+                "operation": "inspect", "ref": refs["original_evidence"],
+            }})
         if general == 3:
-            return tools_reply("submit_reasoning_update", {
-                "hypotheses": [{
-                    "ref": "local:H", "mechanism": mechanism,
-                    "rationale": "Check the action applied to the prefix.", "fault_targets": ["CE"],
-                    "basis_refs": ["local:claim"],
-                }],
-                "interpretations": [{
-                    "ref": "local:claim", "statement": prior_statement, "basis_refs": [evidence],
-                    "hypothesis_refs": ["local:H"], "target_objects": ["CE"],
-                }],
-            })
+            [window] = payload["evidence_working_set"]
+            refs["gda_basis"] = "receipt:" + window["receipt_id"]
+            return tools_reply("propose_hypotheses", {"hypotheses": [{
+                "mechanism": "The import decision affects the absent prefix.",
+                "rationale": "Check the action applied to the prefix.", "fault_targets": ["CE"],
+            }]})
         if general == 4:
-            return tools_reply(
-                "verify_open",
-                {
-                    "goal": {
-                        "mode": "premise",
-                        "question": "Which action is set on FROM-ISP sequence five?",
-                        "related_hypotheses": ["H"],
-                    },
-                    "targets": [{"device": "CE"}],
-                    "evidence_refs": [evidence],
-                },
-            )
-        if general == 5:
-            report = payload["feedback"]
-            [assessment] = report["accepted_assessments"]
-            assert assessment["argument"]["subject_ref"] == "claim"
-            assert assessment["proposal"]["assessment"] == "REFUTED"
-            [claim] = [node for node in pack["reasoning_graph"]["nodes"] if node["id"] == "claim"]
-            assert claim["label"] == prior_statement
-            assert claim["payload"]["epistemic_conflict"] == "CONTESTED"
-            assert payload["decision_input"]["conclusion_readiness"]["H"]["e_gate"] == "CONTESTED"
-            if independent_review:
-                dispute_ref = assessment["assessment_id"]
-                fixture = tmp_path / "fake_docker_p4a1.py"
-                fixture.write_text(fixture.read_text().replace("route-map FROM-ISP deny 5",
-                                                                "route-map FROM-ISP permit 5"))
-                return tools_reply("read_cli", {"request": {
-                    "device": "CE", "command": "show running-config bgpd",
-                    "purpose": "Collect a new capture for the disputed sequence.",
-                }})
-            return tools_reply("submit_reasoning_update", {
-                "interpretations": [{
-                    "ref": "claim", "statement": current_statement, "basis_refs": [evidence],
-                    "hypothesis_refs": ["H"], "target_objects": ["CE"],
+            [refs["hypothesis"]] = payload["committed_hypothesis_refs"]
+            return tools_reply("submit_claims", {
+                "claims": [{
+                    "ref": "local:claim", "statement": statement,
+                    "status": "PROVISIONAL", "basis_refs": [refs["gda_basis"]],
+                    "rationale": "A provisional interpretation to check independently.",
                 }],
+                "relations": [{"source_ref": "local:claim", "target_ref": refs["hypothesis"], "relation": "GROUNDS"}],
             })
-        if independent_review and general == 6:
-            updated = next(row["evidence_id"] for row in pack["evidence_summary"]
-                           if row.get("fact", {}).get("kind") == "raw_cli"
-                           and row["evidence_id"] != evidence)
-            return tools_reply(
-                "verify_open",
-                {
-                    "goal": {
-                        "mode": "premise",
-                        "question": "Recheck the disputed rule with an independent capture.",
-                        "related_hypotheses": ["H"],
-                    },
-                    "targets": [{"device": "CE"}],
-                    "evidence_refs": [updated],
-                },
+        if general in {5, 8} and (general == 5 or independent_review):
+            if general == 5:
+                [claim] = [row for row in pack["cognition_graph"]["nodes"] if row["kind"] == "claim"]
+                refs["claim"] = claim["ref"]
+                target_evidence = refs["original_evidence"]
+            else:
+                target_evidence = next(row["evidence_id"] for row in pack["evidence_summary"]
+                                       if row["fact"].get("kind") == "raw_cli"
+                                       and row["evidence_id"] != refs["original_evidence"])
+            return tools_reply("verify_open", {
+                "goal": {"mode": "premise", "question": statement,
+                         "related_hypotheses": [refs["hypothesis"]]},
+                "targets": [{"device": "CE"}], "evidence_refs": [target_evidence],
+            })
+        if general == 6:
+            assert payload["feedback"]["status"] == "REFUTED"
+            [claim] = [row for row in pack["cognition_graph"]["nodes"] if row["kind"] == "claim"]
+            assert claim["statement"] == statement
+            assert {row["status"] for row in claim["evaluations"]} == {"PROVISIONAL", "REFUTED"}
+            assert payload["decision_input"]["conclusion_readiness"][refs["hypothesis"]]["e_gate"] == (
+                "REQUIRES_INDEPENDENT_HVA_REPORT"
             )
-        assert payload["decision_input"]["conclusion_readiness"]["H"]["e_gate"] == "REQUIRES_CITED_HVA_SUPPORT"
-        return tools_reply("abstain", {"reason": "Need new independent mechanism verification."})
+            if independent_review:
+                assert "read_cli" not in {row["function"]["name"] for row in wire["tools"]}
+                fixture = tmp_path / "fake_docker_p4a1.py"
+                fixture.write_text(fixture.read_text().replace(
+                    "route-map FROM-ISP deny 5", "route-map FROM-ISP permit 5",
+                ))
+                # The first-report response itself was dispatched under the closed menu.
+                return tools_reply("revise_hypothesis", {
+                    "ref": refs["hypothesis"], "rationale": "Request a comparison capture next.",
+                })
+            return tools_reply("submit_claims", {"claims": [{
+                "ref": refs["claim"], "statement": corrected,
+                "status": "SUPPORTED", "basis_refs": [refs["gda_basis"]],
+                "rationale": "Revise the original statement to match the configured action.",
+            }]})
+        if general == 7 and independent_review:
+            return tools_reply("read_cli", {"request": {
+                "device": "CE", "command": "show running-config bgpd",
+                "purpose": "Collect a new capture for the disputed sequence.",
+            }})
+        return tools_reply("abstain", {"reason": "Need independent full mechanism verification."})
 
     result, store = await run_case(tmp_path, monkeypatch, provider)
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-12:]
-    assert (general, verifier) == ((7, 2) if independent_review else (6, 1)), result.diagnosis_trace[-12:]
-    graph = events(result, "diagnosis_stopped")[0]["explanation_graph"]
-    versions = [node for node in graph["nodes"] if node["kind"] == "candidate_interpretation_revision"]
-    statements = {prior_statement} if independent_review else {prior_statement, current_statement}
-    assert {node["label"] for node in versions} == statements
+    assert (general, verifier) == ((9, 4) if independent_review else (7, 2))
+    [claim] = [row for row in result.context_pack.cognition_graph["nodes"] if row["kind"] == "claim"]
+    assert claim["statement"] == (statement if independent_review else corrected)
+    assert claim["version"] == (1 if independent_review else 2)
+    expected = {"PROVISIONAL", "REFUTED", "SUPPORTED"} if independent_review else {"SUPPORTED"}
+    assert {row["status"] for row in claim["evaluations"]} == expected
     with store.transaction(write=False) as tx:
         history = tx.diagnosis_events(result.case_id)
-    record, *rechecks = [row["payload"]["accepted_assessments"][0] for row in history
-                         if row["kind"] == "verification_report"]
-    if independent_review:
-        [review] = rechecks
-        assert review["argument"]["reviewed_conflict_refs"] == [record["assessment_id"]]
-        assert review["argument"]["observation_refs"] != record["argument"]["observation_refs"]
-    else:
-        assert not rechecks
-    assert record["proposal"]["statement"] == prior_statement
-    assert record["argument"]["subject_revision"] == record["argument"]["conflict_revision"]
-    assert record["argument"]["coverage"] == "PREMISE_ONLY"
-    (tmp_path / "conflict-proof.json").write_text(json.dumps({
-        "authority": record, "explanation_graph": graph, "events": history,
-    }, ensure_ascii=False, indent=2))
+    reports = [row["payload"] for row in history if row["kind"] == "verification_report"]
+    assert [report["conclusion"] for report in reports] == (
+        ["REFUTED", "SUPPORTED"] if independent_review else ["REFUTED"]
+    )
+    assert all(report["coverage"] == "PREMISE_ONLY" for report in reports)
+    assert len(set(captures)) == len(reports)
 
 
 @pytest.mark.parametrize("resource", ["MODEL_RAW_BYTES", "NETWORK_READ", "VERIFY_STEP"])
@@ -948,7 +758,7 @@ async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_pat
             if verifier == 1:
                 [window] = payload["evidence_working_set"]
                 assert "deny 5" in window["text"]
-                receipt = {"source": window["observation_id"], "quote": window["text"]}
+                receipt = "receipt:" + window["receipt_id"]
                 return tools_reply("inspect_evidence", {"request": {"operation": "list_observations"}})
             assert payload["progress"]["remaining_budget"].get(resource, 0) == 0
             if resource == "MODEL_RAW_BYTES":
@@ -958,11 +768,10 @@ async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_pat
                 assert {"read_cli", "read_network"}.isdisjoint(payload["available_tools"])
             else:
                 assert {"check_claims", "retry_obligation"}.isdisjoint(payload["available_tools"])
-            return tools_reply("submit_verification_update", {"assessments": [{
-                "ref": "local:a",
-                "judgment": "SUPPORTED", "basis_refs": [receipt],
+            return tools_reply("report", {
+                "status": "SUPPORTED", "basis_refs": [receipt],
                 "rationale": "The previously delivered configuration includes the deny rule.",
-            }]}, ("report", {"assessment_refs": ["local:a"]}))
+            })
         general += 1
         if general == 1:
             return tools_reply("read_network", {
@@ -988,8 +797,8 @@ async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_pat
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-12:]
     assert (general, verifier) == (3, 2), result.diagnosis_trace[-12:]
     [report] = events(result, "verification_report")
-    assert report["agent_reported"] and report["agent_assessment"]["status"] == "SUPPORTED"
-    assert len(report["reported_assessment_refs"]) == 1
+    assert report["agent_reported"] and report["conclusion"] == "SUPPORTED"
+    assert report["basis_refs"] == [receipt]
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 1
         _, budget = tx.budget(result.case_id, "VERIFICATION")
@@ -1020,11 +829,10 @@ async def test_two_normalized_facts_need_no_duplicate_claims(tmp_path, monkeypat
             facts = [row for row in payload["context"]["evidence_summary"] if row["evidence_id"] in evidence_refs]
             assert len(facts) == 2 and all(row["fact"]["peers"] for row in facts)
             assert not payload.get("evidence_access_feedback", {}).get("windows")
-            return tools_reply("submit_verification_update", {"assessments": [{
-                "ref": "local:a",
-                "judgment": "SUPPORTED", "basis_refs": evidence_refs,
+            return tools_reply("report", {
+                "status": "SUPPORTED", "basis_refs": evidence_refs,
                 "rationale": "Each authorized device summary shows a peer in Established state.",
-            }]}, ("report", {"assessment_refs": ["local:a"]}))
+            })
         general += 1
         if general <= 2:
             return tools_reply("read_network", {
@@ -1060,9 +868,9 @@ async def test_two_normalized_facts_need_no_duplicate_claims(tmp_path, monkeypat
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-12:]
     assert (general, verifier) == (4, 1), result.diagnosis_trace[-12:]
     [report] = events(result, "verification_report")
-    [record] = report["accepted_assessments"]
-    assert not report["cognition_refs"]
-    assert set(record["argument"]["basis_refs"]) == set(evidence_refs)
-    assert len(record["argument"]["observation_refs"]) == 2
+    assert "claims" not in report
+    assert report["conclusion"] == "SUPPORTED"
+    assert set(report["basis_refs"]) == set(evidence_refs)
+    assert len(report["observation_refs"]) == 2
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 2

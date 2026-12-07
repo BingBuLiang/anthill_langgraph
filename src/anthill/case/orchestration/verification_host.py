@@ -30,7 +30,6 @@ from anthill.case.orchestration.verification_admission import (
     read_option_key,
     stable_claim_id,
 )
-from anthill.case.orchestration.verification_update import VerificationUpdate
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import AtomicClaim
@@ -651,25 +650,6 @@ class VerificationHost:
             if invalid <= retired:
                 return tuple(row for row in rows if row.ref not in retired)
             retired.update(invalid)
-
-    def commit_update(
-        self, assignment: VerificationAssignment, update: VerificationUpdate, persist: Callable[[], None],
-    ) -> bool:
-        self.authorize_turn(assignment)
-        key = assignment.assignment_ref
-        prior_records = self._assessments.get(key, {})
-        prior_cognition = self.cognition(assignment)
-        if update.assessments == tuple(prior_records.values()) and update.cognition == prior_cognition:
-            return False
-        self._assessments[key] = {row.assessment_id: row for row in update.assessments}
-        self._cognition[key] = update.cognition
-        try:
-            persist()
-        except BaseException:
-            self._assessments[key] = prior_records
-            self._cognition[key] = prior_cognition
-            raise
-        return True
 
     def assessment_projection(self, assignment: VerificationAssignment) -> GoalAssessment | None:
         if self._assignments.get(assignment.assignment_ref) != assignment:
@@ -1541,6 +1521,17 @@ class VerificationHost:
         assignment = self._assignments.get(report.assignment_ref)
         if assignment is None:
             raise PermissionDenied("ASSIGNMENT_NOT_FOUND")
+        if report.report_ref is not None:
+            from anthill.case.orchestration.report_admission import matches_assignment
+
+            if (
+                not matches_assignment(report, assignment)
+                or any(ref not in self._finding_claims for ref in report.finding_refs)
+                or not set(report.current_finding_refs) <= set(report.finding_refs)
+            ):
+                raise PermissionDenied("VERIFICATION_REPORT_MISMATCH")
+            return report
+
         previous = self.reports.get(report.assignment_ref)
         replay = previous == report
         if (

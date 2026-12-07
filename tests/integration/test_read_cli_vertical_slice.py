@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import pytest
-from native_tool_fixture import ScriptedVerificationFixture
+from native_tool_fixture import ScriptedVerificationFixture, report_material
 from pydantic import BaseModel
 from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT, inspect_stdout
 
@@ -77,34 +77,11 @@ class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
                 return schema.model_validate({"action": inspect_stdout(
                     record["observation_id"], "10.10.10.0/24",
                 )})
-            assert "10.10.10.0/24" in payload["evidence_working_set"][0]["text"]
-            return schema.model_validate(
-                {
-                    "action": {
-                        "kind": "STOP",
-                        "reason": "CE's delivered Loc-RIB output contains the route.",
-                        "assessments": [
-                            {
-                                "assessment": "SUPPORTED",
-                                "basis_refs": [
-                                    {
-                                        "source": self.route_evidence,
-                                        "quote": payload["evidence_working_set"][0]["text"],
-                                    }
-                                ],
-                                "explanation": "The route is present in the CE output.",
-                                "hypothesis_relations": [
-                                    {
-                                        "hypothesis_ref": "h_route",
-                                        "relation": "SUPPORTS",
-                                        "explanation": "The exact route appears in CE Loc-RIB.",
-                                    }
-                                ],
-                            }
-                        ],
-                    }
-                }
-            )
+            return schema.model_validate({"action": {
+                "kind": "REPORT_VERIFICATION", "status": "SUPPORTED",
+                "basis_refs": [report_material(payload, "10.10.10.0/24")],
+                "rationale": "The route is present in the CE output.",
+            }})
         if role == "diagnosis.scoping":
             return schema.model_validate({
                 "seed_hints": ["CE"],
@@ -266,13 +243,10 @@ class _ScriptedDiagnosisModel(ScriptedVerificationFixture, StructuredModel):
                 }
             )
         else:
-            [claim] = payload["feedback"].current_assessment_refs
-            return schema.model_validate({"hypotheses": [{
-                "ref": "h_route", "supports": [{
-                    "meaning": "Independent review of the exact route.", "basis_ids": [claim],
-                }],
-            }], "action": {
+            report = payload["feedback"]
+            return schema.model_validate({"action": {
                 "kind": "CONCLUDE", "selected_hypotheses": ["h_route"],
+                "report_refs": [report.report_ref],
                 "anchors": [{"hypothesis_ref": "h_route", "kind": "NON_CONFIGURATION",
                              "device": "CE", "localization": "CE Loc-RIB entry for 10.10.10.0/24",
                              "evidence_ref": self.route_evidence, "contribution": "Route observed"}],
@@ -379,8 +353,17 @@ async def test_read_cli_vertical_slice_through_application(tmp_path: Path) -> No
     assert {row.observation_id for row in evidence if row.fact["kind"] == "raw_cli"} == {
         obs.observation_id for obs in observations
     }
-    assert len(spans) == 2
-    assert {span.retained_by.split(":")[0] for span in spans} == {"assignment", "diagnosis.general"}
+    [span] = spans
+    assert span.retained_by.startswith("diagnosis.general:")
+    report = next(e["payload"] for e in result.diagnosis_trace
+                  if e["kind"] == "verification_report" and e["payload"].get("conclusion") == "SUPPORTED")
+    [basis] = report["basis_refs"]
+    assert any(
+        e["kind"] == "evidence_window_delivered"
+        and e["payload"]["actor"] == report["assignment_ref"]
+        and "receipt:" + e["payload"]["receipt_id"] == basis
+        for e in result.diagnosis_trace
+    )
     assert all("question_result" not in e["payload"] for e in result.diagnosis_trace
                if e["kind"] in {"evidence_access", "diagnosis_read"})
     question = result.context_pack.epistemic_state.critical_unknowns[0]
