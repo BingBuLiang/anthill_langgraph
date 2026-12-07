@@ -6,6 +6,7 @@ from collections import Counter
 from contextlib import nullcontext
 from argparse import Namespace
 from functools import partial
+from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from xml.etree.ElementTree import parse
@@ -58,7 +59,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
     directory = tmp_path / "run"
     dotenv = tmp_path / ".env"
     dotenv.write_text(
-        "OPENAI_API_KEY=fixture\nOPENAI_BASE_URL=https://api.deepseek.com\n"
+        "OPENAI_API_KEY=fixture-sdk-secret\nOPENAI_BASE_URL=https://api.deepseek.com\n"
         "ANTHILL_DEEPSEEK_THINKING=false\n"
     )
     for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHILL_DEEPSEEK_THINKING"):
@@ -66,6 +67,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
     monkeypatch.setenv("ANTHILL_DIAGNOSE", "true")
     reads = []
     wire_requests = []
+    request_digests = []
     turns = Counter()
     refs = {}
 
@@ -89,6 +91,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
         return HTTPReply(200, json.dumps(result).encode())
 
     def provider(request):
+        request_digests.append(sha256(request.content).hexdigest())
         wire = json.loads(request.content)
         wire_requests.append(wire)
         assert wire["thinking"] == {"type": "disabled"}
@@ -240,7 +243,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
     monkeypatch.setattr(openai, "AsyncOpenAI", client)
     monkeypatch.setattr(runner.CTBenchClient, "_request", replay)
     exit_code = runner.main([str(question), "--run-dir", str(directory), "--dotenv", str(dotenv),
-                             "--model", "fixture"])
+                             "--model", "fixture", "--archive-sdk"])
     result = json.loads((directory / "run.json").read_text())
     (directory / "sdk-wire.json").write_text(json.dumps(wire_requests, indent=2))
     assert exit_code == 0
@@ -255,6 +258,16 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
         [observation] = tx.observations(result["case_id"])
         _, budget = tx.budget(result["case_id"], "VERIFICATION")
         assert tx.get(result["case_id"]).status.value == result["status"]
+    requests = sorted((directory / "sdk").glob("*-request.json"))
+    responses = sorted((directory / "sdk").glob("*-response.json"))
+    starts = [row["payload"] for row in trace if row["kind"] == "llm_started"]
+    assert len(requests) == len(responses) == len(starts)
+    assert [json.loads(path.read_bytes())["body_sha256"] for path in requests] == request_digests
+    assert [row["sdk_body_sha256"] for row in starts] == request_digests
+    assert all(json.loads(path.read_bytes())["http_status"] == 200 for path in responses)
+    for path in (*requests, *responses):
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert b"fixture-sdk-secret" not in path.read_bytes()
     assert len(reads) == turns["hva"] == 1
     assert observation.observation_id == refs["observation"]
     assert budget.used[BudgetResource.LLM_CALL] == len(wire_requests)

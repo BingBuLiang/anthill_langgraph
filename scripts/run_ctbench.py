@@ -5,6 +5,7 @@ import json
 import re
 import sys
 from datetime import datetime
+from contextlib import nullcontext
 from ipaddress import ip_address
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
@@ -28,6 +29,7 @@ from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
+from anthill.ctbench.sdk_audit import archive_sdk_http
 from anthill.ctbench.session import CTBenchEnvironment, capture_commands
 from anthill.diagnosis.agents.structured import verification_model_call
 from anthill.entrypoints.pipeline import (
@@ -318,6 +320,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--server", default="http://127.0.0.1:8030")
     parser.add_argument("--dotenv", type=Path, default=root / ".env")
     parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--archive-sdk", action="store_true",
+                        help="Keep private, redacted SDK HTTP samples in the fresh run directory")
     parser.add_argument("--model")
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--probe", nargs=2, metavar=("DEVICE", "COMMAND"))
@@ -359,7 +363,12 @@ def _run_in_directory(
             prefix=f"{run_id}-", suffix=f"-Q{case.question_number}", dir=directory.parent,
         ))
     print(f"ctbench_run_dir={directory.resolve()}", flush=True)
-    return asyncio.run(run(args, case, directory, config))
+    audit = (
+        archive_sdk_http(directory, config.get("OPENAI_API_KEY"))
+        if args.archive_sdk and not args.probe else nullcontext()
+    )
+    with audit:
+        return asyncio.run(run(args, case, directory, config))
 
 
 if __name__ == "__main__":
