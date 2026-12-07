@@ -446,11 +446,16 @@ class GeneralDiagnosisAgent:
         record_correction: Callable[[dict[str, JsonValue]], None] = lambda _: None,
         record_tool_arguments: Callable[[dict[str, JsonValue]], None] = lambda _: None,
         record_tool_batch: Callable[[dict[str, JsonValue]], None] = lambda _: None,
+        authorize_wire: Callable[[], None] | None = None,
+        annotate_wire: Callable[[dict, tuple[dict, ...]], None] | None = None,
+        authorize_wire_material: Callable[[dict, tuple[dict, ...]], None] | None = None,
     ) -> DiagnosisStop:
         native = getattr(self._model, "supports_native_tools", None)
         if native is None:
             native = callable(getattr(self._model, "propose_tools", None))
         native_exchange: list[dict] = []
+        recent: list[dict] = []
+        known_tools: set[str] = set()
         feedback: str | None = None
         admission_feedback: JsonValue | None = None
         correction: dict[str, JsonValue] | None = None
@@ -720,6 +725,8 @@ class GeneralDiagnosisAgent:
                     max_retries=0 if replanning or settle_delivery or replanning_correction else None,
                     prepare=prepare if evidence_prepare is not None else None,
                     on_dispatch=lambda current, results, call_id: evidence_dispatch(current, call_id, results),
+                    recent=recent, known_tools=known_tools, authorize_wire=authorize_wire,
+                    annotate=annotate_wire, validate_material=authorize_wire_material,
                 )
 
                 def retry(
@@ -771,6 +778,7 @@ class GeneralDiagnosisAgent:
                         ]
                     _expose_native_actions(payload, delivery, tools, replanning=replanning,
                                            settle_delivery=settle_delivery)
+                    known_tools.update(tool["function"]["name"] for tool in tools)
                     current_message = {"role": "user", "content": to_json(project(payload)).decode()}
                     messages = [*native_exchange, current_message]
                     if not managed and delivery.prepare is not None:
@@ -1110,6 +1118,7 @@ class GeneralDiagnosisAgent:
                     **action_receipt(action),
                     **({
                         "goal_id": feedback.goal_id, "assignment_ref": feedback.assignment_ref,
+                        **({"report_ref": feedback.report_ref} if feedback.report_ref else {}),
                         "status": feedback.execution_outcome,
                         "executed": not feedback.assignment_ref.startswith("unissued:"),
                         "code": feedback.stop_reason,

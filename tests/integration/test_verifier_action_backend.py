@@ -1,7 +1,6 @@
 """Shared structured-model transport and JSON repair behavior."""
 
 import json
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -113,33 +112,32 @@ async def test_transport_retry_is_metered_and_bounded(monkeypatch):
     class Proposal(BaseModel):
         value: int
 
-    class Client:
-        def __init__(self, *, timeout, max_retries, **_):
-            assert timeout.connect == 20
-            assert max_retries == 0
-            self.chat = SimpleNamespace(completions=self)
+    real_client = openai.AsyncOpenAI
 
-        async def __aenter__(self):
-            return self
+    def provider(request):
+        attempts.append(1)
+        if len(attempts) <= 2:
+            raise httpx.ReadTimeout("fixture timeout", request=request)
+        return httpx.Response(200, json={
+            "id": "response", "object": "chat.completion", "created": 1, "model": "fixture",
+            "choices": [{
+                "index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": '{"value":1}'},
+            }],
+        })
 
-        async def __aexit__(self, *_):
-            pass
-
-        async def create(self, **_):
-            attempts.append(1)
-            if len(attempts) <= 2:
-                raise openai.APITimeoutError(request=httpx.Request("POST", "https://test.invalid"))
-            return SimpleNamespace(
-                _request_id=None, id="response", usage=None,
-                choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
-                    content='{"value":1}', refusal=None,
-                ))],
-            )
+    def client(*, timeout, max_retries, **kwargs):
+        assert timeout.connect == 20
+        assert max_retries == 0
+        return real_client(
+            timeout=timeout, max_retries=max_retries, **kwargs,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
+        )
 
     async def fake_sleep(delay):
         delays.append(delay)
 
-    monkeypatch.setattr(openai, "AsyncOpenAI", Client)
+    monkeypatch.setattr(openai, "AsyncOpenAI", client)
     monkeypatch.setattr(structured_openai, "sleep", fake_sleep)
     result = await backend.propose("diagnosis.scoping", "", {}, Proposal)
     assert result.value == 1

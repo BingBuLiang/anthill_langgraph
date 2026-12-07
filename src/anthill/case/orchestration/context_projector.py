@@ -336,6 +336,16 @@ class DiagnosisContextProjector:
         permits_source = permitted or session.permits_relation_source
         observations = tuple(row for row in session.committed_observations if permits_source(row))
         allowed_observations = {row.observation_id for row in observations}
+        handoff = self.scoping.result if goal is None else None
+        if handoff is not None and (
+            any(not session.case.task.can_read(device) or not session.scope.observes(device)
+                for device in handoff.goal.boundary_devices)
+            or not set(handoff.observation_refs) <= allowed_observations
+            or not session.allow_model_raw_output and bool(
+                handoff.span_refs or handoff.scoping_raw_coverage
+            )
+        ):
+            handoff = None
         access = role_access if goal else session.access
         active = session.ledger.active_for_case(session.case.case_id)
         active_ids = {row.evidence_id for row in active}
@@ -532,19 +542,19 @@ class DiagnosisContextProjector:
                     "network_view_capabilities": session.network_view_capabilities(permitted),
                 },
                 "scoping_result": (
-                    self.scoping.result.model_copy(
+                    handoff.model_copy(
                         update={
                             "topology_refs": tuple(
-                                ref for ref in self.scoping.result.topology_refs
+                                ref for ref in handoff.topology_refs
                                 if ref in current_refs
                             ),
                             "observation_refs": tuple(
                                 row.observation_id
                                 for row in result.observation_summary
-                                if row.observation_id in self.scoping.result.observation_refs
+                                if row.observation_id in handoff.observation_refs
                             ),
                             "scoping_raw_coverage": tuple(
-                                coverage for coverage in self.scoping.result.scoping_raw_coverage
+                                coverage for coverage in handoff.scoping_raw_coverage
                                 if any(
                                     row.observation_id == coverage.observation_id
                                     and row.epochs == result.target_epochs
@@ -558,18 +568,18 @@ class DiagnosisContextProjector:
                             "evidence_refs": tuple(
                                 row.evidence_id
                                 for row in result.evidence_summary
-                                if row.evidence_id in self.scoping.result.evidence_refs
+                                if row.evidence_id in handoff.evidence_refs
                                 and row.active
                                 and row.epoch_match is EpochMatch.MATCH
                             ),
                             "span_refs": tuple(
                                 ref
-                                for ref in self.scoping.result.span_refs
+                                for ref in handoff.span_refs
                                 if any(row.span_id == ref for row in result.retained_spans)
                             ),
                         }
                     )
-                    if goal is None and self.scoping.result
+                    if handoff is not None
                     else None
                 ),
                 "evidence_access_options": (
@@ -690,6 +700,20 @@ class DiagnosisContextProjector:
             if row["fact"].get("kind") not in ROUTE_PROJECTION_KINDS
         ]
         present_topology_versions(view.get("topology", {}), self.structural_projection().citation_basis())
+        hypotheses = view.get("epistemic_state", {}).get("hypotheses", ())
+        if any(row.get("evidence_assessment") != "REFUTED" for row in hypotheses):
+            dormant = {
+                row["ref"] for row in hypotheses
+                if row.get("evidence_assessment") == "REFUTED"
+                and row.get("snapshot_version", 1) in session.delivered_cognition_versions.get(
+                    row["ref"], (),
+                )
+            }
+            for row in (*hypotheses, *(view.get("cognition_graph") or {}).get("nodes", ())):
+                if row["ref"] in dormant:
+                    row.pop("mechanism", None)
+                    row.pop("rationale", None)
+                    row["visibility"] = "FOLDED"
         view["conclusion_readiness"] = {}
         delivered = delivered_report_refs(session.trace.events)
         explicit_reports = set()

@@ -6,7 +6,7 @@ import pytest
 from fixtures.route_evidence import RECEIVED_RAW
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
-from gda_fixtures import material_index, verifier_evidence_feedback
+from gda_fixtures import material_index, verifier_evidence_feedback, sdk_feedback
 
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -204,10 +204,10 @@ async def test_repeated_reference_error_reaches_wire_and_closes(tmp_path, monkey
                     "stream": "stdout", "byte_range": [0, 16],
                 }})
             feedback = verifier_evidence_feedback(payload, messages)
-            [reply] = [row for row in messages if row["role"] == "tool"]
-            assert reply["tool_call_id"] == "call-0"
+            [(call_id, reply)] = sdk_feedback(messages).items()
+            assert call_id == "call-0"
             code = "RAW_CAPTURE_OUTSIDE_ASSIGNMENT" if hva == 3 else "EVIDENCE_NOT_FOUND"
-            assert code in json.loads(reply["content"])["codes"]
+            assert code in reply["codes"]
             assert feedback["code"] == code
             if hva > 3:
                 assert feedback["field_path"] == "evidence_id"
@@ -257,8 +257,7 @@ async def test_gda_retry_exhaustion_uses_one_terminal_opportunity(tmp_path, monk
         payload = json.loads(messages[-1]["content"])
         assert payload["required_stop"] == "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
         assert payload["available_tools"] == ["abstain"] and payload["remaining_llm_calls"] > 1
-        paired = {row["tool_call_id"]: json.loads(row["content"]) for row in messages
-                  if row["role"] == "tool"}
+        paired = sdk_feedback(messages)
         assert set(paired) == {"call-0", "call-1"}
         assert all(row["code"] == "SINGLE_ACTION_REQUIRED" and not row["executed"]
                    for row in paired.values())

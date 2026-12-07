@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 import test_runtime_p01 as runtime
 
+from gda_fixtures import sdk_feedback
+
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import CTBenchClient, HTTPReply
@@ -138,7 +140,7 @@ async def test_run03_capture_cue_dispatches_independent_hva(tmp_path, monkeypatc
                 "reference_cues": ["obs:unavailable", refs["capture"]],
             })
         assert payload["feedback"]["status"] == "UNDETERMINED"
-        receipt = json.loads(next(row["content"] for row in messages if row["role"] == "tool"))
+        receipt = next(iter(sdk_feedback(messages).values()))
         assert [warning["field_path"] for warning in receipt["warnings"]] == ["reference_cues[0]"]
         assert "obs:unavailable" not in json.dumps(receipt)
         return runtime.tools_reply("abstain", {"reason": "The archived capture leaves the mechanism unresolved."})
@@ -281,7 +283,7 @@ async def test_sdk_binds_only_delivered_hypothesis_versions(tmp_path, monkeypatc
             assert payload["admission_feedback"]["code"] == "HYPOTHESIS_AMBIGUOUS"
             return locate(refs["v1"])
         elif step == 8:
-            results = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            results = list(sdk_feedback(messages).values())
             feedback = pack.get("evidence_access_feedback") or next(
                 row["evidence_access_feedback"] for row in results if "evidence_access_feedback" in row
             )

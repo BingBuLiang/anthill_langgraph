@@ -901,3 +901,31 @@ def test_default_first_read_and_explicit_stream_selection(archive):
         ]
         == "error"
     )
+
+
+def test_wire_seen_is_independent_by_capture_stream_actor_and_completeness(archive):
+    record, open_access, _, _ = archive
+    data = "AéB".encode()
+    source = record("obs:paired", data, stderr=data)
+    truncated = record("obs:truncated", data, truncated=True)
+    sender = open_access(actor="gda")
+    verifier = open_access(actor="hva")
+
+    def wire(access, observation, windows=()):
+        payload = {"context_pack": {"observation_summary": [observation.model_dump(mode="json")]},
+                   "evidence_working_set": windows}
+        access.annotate_wire(payload, ())
+        return {row["stream"]: row for row in
+                payload["context_pack"]["observation_summary"][0]["raw_output_refs"]}
+
+    send(sender, "gda:stdout", read(sender, source.observation_id, 0, len(data)))
+    pending = perform(sender, operation="read", observation_ids=[source.observation_id],
+                      stream="stderr", byte_range=(0, len(data)))["windows"]
+    streams = wire(sender, source, pending)
+    assert (streams["stdout"]["seen"], streams["stdout"]["visibility"]) == ("FULL", "FOLDED")
+    assert (streams["stderr"]["seen"], streams["stderr"]["visibility"]) == ("UNSEEN", "PRESENT")
+    assert streams["stderr"]["present_ranges"] == [[0, len(data)]]
+    assert all(row["seen"] == "UNSEEN" for row in wire(verifier, source).values())
+    assert wire(sender, truncated)["stdout"]["seen"] == "UNSEEN"
+    send(sender, "gda:truncated", read(sender, truncated.observation_id, 0, len(data)))
+    assert wire(sender, truncated)["stdout"]["seen"] == "PARTIAL"

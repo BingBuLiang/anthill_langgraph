@@ -13,7 +13,7 @@ from test_p4_a_1_vertical_slices import (
     inspect_stdout,
 )
 
-from gda_fixtures import material_index
+from gda_fixtures import material_index, sdk_feedback
 
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
@@ -309,7 +309,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
             if verifier == 1:
                 return reply("submit_claims", '{"claims":[],"claims":[]}')
             if verifier == 2:
-                [error] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+                [error] = list(sdk_feedback(messages).values())
                 assert error["detail"][0]["error_type"] == "duplicate_json_key"
                 return reply("submit_claims", {"claims": [{
                     "ref": "local:unknown", "statement": "The reported route could be present.",

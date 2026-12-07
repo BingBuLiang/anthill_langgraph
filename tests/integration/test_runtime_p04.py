@@ -4,7 +4,7 @@ import json
 
 import pytest
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
-from gda_fixtures import material_index
+from gda_fixtures import material_index, sdk_feedback
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
@@ -42,9 +42,8 @@ async def test_native_evaluation_correction_after_config_delivery(tmp_path, monk
                 assert "deny 5" in payload["evidence_working_set"][0]["text"]
                 return raw_call("report", '{"unresolved":[')
             if verifier == 4:
-                [reply] = [row for row in messages if row["role"] == "tool"]
-                assert reply["tool_call_id"] == "p04-call"
-                error = json.loads(reply["content"])
+                [(call_id, error)] = sdk_feedback(messages).items()
+                assert call_id == "p04-call"
                 assert error["code"] == "json_invalid"
                 assert error["tool"] == "report"
                 assert error["detail"][0]["field_path"] == "$"

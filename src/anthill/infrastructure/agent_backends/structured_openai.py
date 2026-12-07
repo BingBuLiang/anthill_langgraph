@@ -26,8 +26,9 @@ from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import (
     CASE_MODEL_CALL_LIMIT,
     CASE_MODEL_SECONDS,
+    RECENT_INTERACTION_LIMIT,
     model_delivery,
-    request_material,
+    compact_interactions, request_material,
     verification_model_call,
 )
 from anthill.diagnosis.agents.validation import invalid_output, schema_issue
@@ -311,6 +312,7 @@ class OpenAIStructuredModel:
         action_kind = None
         dispatched = False
         confirming = False
+        wire_block: ModelCallFailed | None = None
         started = monotonic()
         raw = None
         json_repair_kind = None
@@ -345,20 +347,38 @@ class OpenAIStructuredModel:
                         return [system_message, *candidate]
                     return [system_message, {"role": "user", "content": serialized.decode()}]
 
+                def rendered(candidate: object, limit: int) -> object:
+                    if (
+                        isinstance(candidate, list) and delivery is not None and delivery.role == role
+                        and delivery.recent is not None
+                    ):
+                        return compact_interactions(
+                            candidate, delivery.recent, (delivery.known_tools or set()) | {
+                                item["function"]["name"] for item in tools or ()
+                            }, annotate=delivery.annotate, limit=limit,
+                        )
+                    return candidate
+
+                def fit_rendered(candidate: object) -> tuple[object, bytes] | None:
+                    compact = isinstance(candidate, list) and delivery is not None and delivery.recent is not None
+                    limits = range(RECENT_INTERACTION_LIMIT, 0, -1) if compact else (0,)
+                    for limit in limits:
+                        final = rendered(candidate, limit)
+                        serialized = to_json(final)
+                        if len(serialized) > payload_capacity:
+                            continue
+                        if self._context_limit_tokens is not None:
+                            messages = messages_for(final, serialized)
+                            # Budget against the actual serial form and output reserve.
+                            request_bytes = len(to_json({"messages": messages, "tools": tools or []}))
+                            framing_tokens = 32 * (1 + len(messages) + len(tools or []))
+                            if request_bytes + framing_tokens + max_output_tokens > self._context_limit_tokens:
+                                continue
+                        return final, serialized
+                    return None
+
                 def fits(candidate: object) -> bool:
-                    serialized = to_json(candidate)
-                    if len(serialized) > payload_capacity:
-                        return False
-                    if self._context_limit_tokens is None:
-                        return True
-                    messages = messages_for(candidate, serialized)
-                    # Use serialized UTF-8 as an upper bound for byte-level tokenizers,
-                    # with framing allowance per message/tool and the actual output reserve.
-                    request_bytes = len(to_json({"messages": messages, "tools": tools or []}))
-                    framing_tokens = 32 * (1 + len(messages) + len(tools or []))
-                    return (
-                        request_bytes + framing_tokens + max_output_tokens <= self._context_limit_tokens
-                    )
+                    return fit_rendered(candidate) is not None
 
                 if delivery is not None and delivery.role == role and delivery.prepare is not None:
                     payload = delivery.prepare(payload, fits)
@@ -385,87 +405,111 @@ class OpenAIStructuredModel:
                     schema_json = json.dumps(tools, separators=(",", ":"))
                     tool_bytes = schema_json.encode()
                     payload_capacity = MAX_INPUT_BYTES - len(system_bytes) - len(tool_bytes)
-                content = to_json(payload)
-                if not fits(payload):
+                fitted = fit_rendered(payload)
+                if fitted is None:
                     raise ModelCallFailed("LLM_INPUT_LIMIT")
+                final_payload, content = fitted
                 if self.remaining_seconds() <= 0:
                     raise ModelCallFailed("LLM_CASE_DEADLINE")
-                messages = messages_for(payload, content)
-                quota = {BudgetResource.LLM_CALL: 1}
-                if call:
-                    call.on_dispatch()
-                precharged = self._case_budget_bound and call is not None and call.precharged
-                if delivery is not None and delivery.role == role and delivery.charge is not None:
-                    delivery.charge()
-                    precharged = True
-                if not precharged:
-                    self.budget.reserve(key, quota)
-                    self.budget.commit(key, quota)
-                if delivery is not None and delivery.role == role:
-                    delivery.dispatch(messages)
-                current_input, paired_results = request_material(messages)
-                evidence_feedback = [
-                    feedback for item in (current_input, *paired_results)
-                    for node in (item, item.get("context_pack") or {})
-                    if isinstance(feedback := node.get("evidence_access_feedback"), dict)
-                ]
-                raw_bytes = sum(EvidenceAccess.raw_bytes(row) for row in evidence_feedback)
-                raw_bytes += sum(
-                    EvidenceAccess.raw_bytes({"windows": node.get("evidence_working_set", [])})
-                    for node in (current_input, *paired_results)
-                )
-                admission_correction = {
-                    name: current_input[name] for name in (
-                        "admission_feedback", "admission_correction", "admission_correction_history"
-                    ) if current_input.get(name)
-                } if role == "diagnosis.general" else {}
-                paired_rejections = [
-                    row for row in paired_results if row.get("status") == "REJECTED"
-                ]
-                corrections = (
-                    len(to_json(admission_correction)) if admission_correction else 0
-                ) + (len(to_json(paired_rejections)) if paired_rejections else 0)
-                sizes: dict[str, JsonValue] = {
-                    "system": len(system_bytes), "instructions": len(instructions.encode()),
-                    "schema": len(schema_json.encode()), "payload": len(content),
-                    "correction": corrections + (call.correction_bytes if call else 0),
-                    "evidence_feedback": sum(len(to_json(row)) for row in evidence_feedback),
-                    "model_raw_bytes": raw_bytes,
-                }
-                self._trace.append("llm_started", {
-                    **binding, "role": role, "model": definition.model,
-                    "role_version": definition.definition_version,
-                    "input_sha256": sha256(
-                        system_bytes + b"\0" + content + (b"\0" + tool_bytes if tools is not None else b"")
-                    ).hexdigest(),
-                    "prompt_sha256": sha256(system_bytes).hexdigest(),
-                    "schema_sha256": sha256(schema_json.encode()).hexdigest(),
-                    "payload_sha256": sha256(content).hexdigest(),
-                    "input_component_bytes": sizes,
-                    **({"tool_schema_bytes": {
-                        tool["function"]["name"]: len(json.dumps(tool, separators=(",", ":")).encode())
-                        for tool in tools
-                    }} if tools is not None else {}),
-                    "precharged": precharged,
-                    "max_output_tokens": max_output_tokens,
-                    "response_format": "json_object" if schema else "tools",
-                    "tool_call_policy": (
-                        "HOST_ORDERED_VERIFICATION_BATCH" if allow_verification_batch
-                        else "HOST_ORDERED_POOL_BATCH" if allow_pool_batch
-                        else "PROVIDER_AND_HOST_SINGLE_ACTION" if provider_single_action
-                        else "HOST_SINGLE_ACTION" if single_action
-                        else "ROLE_BATCH" if tools is not None else None
-                    ),
-                    "temperature": temperature,
-                    "thinking_disabled": thinking_mode == "disabled",
-                    "thinking_mode": thinking_mode,
-                    "case_call_limit": self.budget.limits[BudgetResource.LLM_CALL],
-                    "timeout_seconds": round(seconds, 3),
-                })
-                self._call_count += 1
-                dispatched = True
-                if call:
-                    call.dispatched = True
+                messages = messages_for(final_payload, content)
+                if tools is not None:
+                    validate_tool_history(messages)
+                if delivery is not None and delivery.role == role and delivery.authorize_wire is not None:
+                    delivery.check_wire_authority(messages)
+                async def authorize_http(request: httpx.Request) -> None:
+                    nonlocal dispatched, wire_block
+                    if delivery is not None and delivery.role == role and delivery.authorize_wire is not None:
+                        try:
+                            actual = json.loads(request.content)
+                            if actual.get("messages") != messages or actual.get("tools") != tools:
+                                raise ModelCallFailed(
+                                    "SDK_WIRE_CONTENT_CHANGED", code="SDK_WIRE_CONTENT_CHANGED",
+                                    stage="HOST_DISPATCH",
+                                )
+                            delivery.check_wire_authority(actual["messages"])
+                        except ModelCallFailed as exc:
+                            wire_block = exc
+                            self._trace.append("model_wire_blocked", {
+                                **binding, "role": role, "code": exc.code,
+                            })
+                            raise
+                    quota = {BudgetResource.LLM_CALL: 1}
+                    if call:
+                        call.on_dispatch()
+                    precharged = self._case_budget_bound and call is not None and call.precharged
+                    if delivery is not None and delivery.role == role and delivery.charge is not None:
+                        delivery.charge()
+                        precharged = True
+                    if not precharged:
+                        self.budget.reserve(key, quota)
+                        self.budget.commit(key, quota)
+                    if delivery is not None and delivery.role == role:
+                        delivery.dispatch(messages)
+                    current_input, paired_results = request_material(messages)
+                    evidence_feedback = [
+                        feedback for item in (current_input, *paired_results)
+                        for node in (item, item.get("context_pack") or {})
+                        if isinstance(feedback := node.get("evidence_access_feedback"), dict)
+                    ]
+                    raw_bytes = sum(EvidenceAccess.raw_bytes(row) for row in evidence_feedback)
+                    raw_bytes += sum(
+                        EvidenceAccess.raw_bytes({"windows": node.get("evidence_working_set", [])})
+                        for node in (current_input, *paired_results)
+                    )
+                    admission_correction = {
+                        name: current_input[name] for name in (
+                            "admission_feedback", "admission_correction", "admission_correction_history"
+                        ) if current_input.get(name)
+                    } if role == "diagnosis.general" else {}
+                    paired_rejections = [
+                        row for row in paired_results if row.get("status") == "REJECTED"
+                    ]
+                    corrections = (
+                        len(to_json(admission_correction)) if admission_correction else 0
+                    ) + (len(to_json(paired_rejections)) if paired_rejections else 0)
+                    sizes: dict[str, JsonValue] = {
+                        "system": len(system_bytes), "instructions": len(instructions.encode()),
+                        "schema": len(schema_json.encode()), "payload": len(content),
+                        "correction": corrections + (call.correction_bytes if call else 0),
+                        "evidence_feedback": sum(len(to_json(row)) for row in evidence_feedback),
+                        "model_raw_bytes": raw_bytes,
+                    }
+                    self._trace.append("llm_started", {
+                        **binding, "role": role, "model": definition.model,
+                        "role_version": definition.definition_version,
+                        "input_sha256": sha256(
+                            system_bytes + b"\0" + content + (b"\0" + tool_bytes if tools is not None else b"")
+                        ).hexdigest(),
+                        "prompt_sha256": sha256(system_bytes).hexdigest(),
+                        "schema_sha256": sha256(schema_json.encode()).hexdigest(),
+                        "payload_sha256": sha256(content).hexdigest(),
+                        "input_component_bytes": sizes,
+                        **({"tool_schema_bytes": {
+                            tool["function"]["name"]: len(json.dumps(tool, separators=(",", ":")).encode())
+                            for tool in tools
+                        }} if tools is not None else {}),
+                        "precharged": precharged,
+                        "max_output_tokens": max_output_tokens,
+                        "response_format": "json_object" if schema else "tools",
+                        "tool_call_policy": (
+                            "HOST_ORDERED_VERIFICATION_BATCH" if allow_verification_batch
+                            else "HOST_ORDERED_POOL_BATCH" if allow_pool_batch
+                            else "PROVIDER_AND_HOST_SINGLE_ACTION" if provider_single_action
+                            else "HOST_SINGLE_ACTION" if single_action
+                            else "ROLE_BATCH" if tools is not None else None
+                        ),
+                        "temperature": temperature,
+                        "thinking_disabled": thinking_mode == "disabled",
+                        "thinking_mode": thinking_mode,
+                        "case_call_limit": self.budget.limits[BudgetResource.LLM_CALL],
+                        "timeout_seconds": round(seconds, 3),
+                    })
+                    self._call_count += 1
+                    dispatched = True
+                    if call:
+                        call.dispatched = True
+
+                client._client.event_hooks["request"].append(authorize_http)
                 completion = await client.chat.completions.create(
                     model=definition.model,
                     messages=messages,
@@ -536,6 +580,8 @@ class OpenAIStructuredModel:
             failure = exc
             raise
         except (OpenAIError, TimeoutError) as exc:
+            if wire_block is not None:
+                raise wire_block from None
             status = exc.status_code if isinstance(exc, APIStatusError) else None
             provider_http_status = status
             retryable = dispatched and (

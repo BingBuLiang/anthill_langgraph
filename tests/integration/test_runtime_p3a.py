@@ -8,6 +8,8 @@ from test_p4_a_1_vertical_slices import CE_IF_OUT
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 from test_runtime_p2a import CLI, HYPOTHESIS, verification_report
 
+from gda_fixtures import sdk_feedback
+
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
 
@@ -15,7 +17,7 @@ def _request(request):
     wire = json.loads(request.content)
     messages = wire["messages"]
     payload = json.loads(messages[-1]["content"])
-    receipts = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
+    receipts = list(sdk_feedback(messages).values())
     verifier = messages[0]["content"].startswith("# Hypothesis Verification Agent")
     return wire, payload, receipts, verifier
 

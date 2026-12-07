@@ -6,6 +6,8 @@ import pytest
 import test_runtime_p01 as fixture
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+from gda_fixtures import sdk_feedback
+
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.network import READ_CLI
@@ -244,11 +246,7 @@ async def test_parser_handoff_folds_stdout_and_offers_only_receiver_receipts(tmp
         if messages[0]["content"].startswith("# Scoping Agent"):
             scoping += 1
             if scoping in {2, 3}:
-                results = [
-                    json.loads(message["content"])
-                    for message in messages
-                    if message["role"] == "tool"
-                ]
+                results = list(sdk_feedback(messages).values())
                 updates = results[0]["committed_parser_updates"]
                 assert updates["nodes"]["count"]
                 assert set(updates["nodes"]["refs"]) & {

@@ -17,7 +17,7 @@ from test_p4_a_1_vertical_slices import IndependentRouteModel, _app
 from test_runtime_p01 import completion, tools_reply
 from test_runtime_p2a import verification_report
 
-from gda_fixtures import material_index
+from gda_fixtures import material_index, sdk_feedback
 
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
@@ -150,9 +150,9 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
                 "fault_targets": ["CE"],
             }]})
         if step == 3:
-            [result] = [msg for msg in messages if msg["role"] == "tool"]
-            assert result["tool_call_id"] == "call-0"
-            refs["hypothesis"] = json.loads(result["content"])["local_refs"]["local:h"]
+            [(call_id, result)] = sdk_feedback(messages).items()
+            assert call_id == "call-0"
+            refs["hypothesis"] = result["local_refs"]["local:h"]
         hypothesis = refs["hypothesis"]
         pivot = 6 if mode == "recover" else 3
         progress = payload["context_pack"]["investigation_progress"]
@@ -160,8 +160,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
             assert "read_cli" not in tools
             assert progress["consecutive_no_progress"] == step - 3
             if step > 3:
-                paired = {msg["tool_call_id"]: json.loads(msg["content"])
-                          for msg in messages if msg["role"] == "tool"}
+                paired = sdk_feedback(messages)
                 assert set(paired) == {"call-0", "call-1"}
                 access = paired["call-0"]["evidence_access_feedback"]
                 assert access["status"] == "ALREADY_IN_CONTEXT"
@@ -620,6 +619,7 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
     monkeypatch.setenv("ANTHILL_DIAGNOSE", "true")
     directory = tmp_path / "run"
     observed = {"scoping": [], "general": [], "verifier": []}
+    recheck = {}
     request_failures = []
 
     def replay(_client, path, payload):
@@ -644,8 +644,7 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
     def decode(wire):
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
-        paired = {row["tool_call_id"]: json.loads(row["content"])
-                  for row in messages if row["role"] == "tool"}
+        paired = sdk_feedback(messages)
         windows = payload.get("evidence_working_set", [])
         assert not any(
             row.get("evidence_access_feedback", {}).get("windows") for row in paired.values()
@@ -849,6 +848,9 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                 assert {window["tool_call_id"] for window in windows} == {"call-0", "call-1"}
                 assert paired["call-2"]["evidence_access_feedback"]["status"] == "REJECTED"
                 long = next(row for row in windows if row["end_byte"] == 4096)
+                short = next(row for row in windows if row["end_byte"] == 1353)
+                recheck.update(ref=short["observation_id"],
+                               byte_range=[short["start_byte"], short["end_byte"]])
                 assert any(p["evidence_access_feedback"].get("archive_visibility", {}).get("unread") == [[4096, 4785]]
                            for p in paired.values())
                 return tools_reply("inspect_evidence", {"request": {
@@ -893,8 +895,7 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                 })
             assert step < 9
             return tools_reply("inspect_evidence", {"request": {
-                "operation": "inspect", "ref": windows[0]["observation_id"],
-                "byte_range": [windows[0]["start_byte"], windows[0]["end_byte"]],
+                "operation": "inspect", **recheck,
             }})
         return tools_reply("abstain", {"reason": "The fixture does not establish a definitive cause."})
 

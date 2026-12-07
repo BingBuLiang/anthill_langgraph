@@ -8,7 +8,7 @@ import httpx
 import pytest
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
-from gda_fixtures import material_index
+from gda_fixtures import material_index, sdk_feedback
 
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -163,8 +163,8 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
                     },
                 )
             access = next(
-                value["evidence_access_feedback"] for message in messages if message["role"] == "tool"
-                if "evidence_access_feedback" in (value := json.loads(message["content"]))
+                value["evidence_access_feedback"] for value in sdk_feedback(messages).values()
+                if "evidence_access_feedback" in value
             )
             if mode != "other_device":
                 if mode == "corrupt_archive" and sdk_windows:

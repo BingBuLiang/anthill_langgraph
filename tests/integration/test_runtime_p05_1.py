@@ -7,7 +7,7 @@ from fixtures.route_evidence import RECEIVED_RAW
 from test_runtime_p01 import READ_ROUTE, SCOPING, completion, events, run_case, tools_reply
 from test_runtime_p05 import PEER_TARGET, _goal, _hypothesis, _read_peer
 
-from gda_fixtures import material_index, verifier_evidence_feedback
+from gda_fixtures import material_index, verifier_evidence_feedback, sdk_feedback
 
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -274,13 +274,13 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
         return tools_reply("read_network", selected, *others)
 
     def assert_exchange(messages):
-        tool_messages = [message for message in messages if message["role"] == "tool"]
+        tool_messages = sdk_feedback(messages)
         if variant in {"duplicate_id", "empty_id"}:
             assert not tool_messages
             return
         ids = ["call-0", "call-1", "call-2"] if variant == "accepted" else ["call-0", "call-1"]
-        assert [row["tool_call_id"] for row in tool_messages] == ids
-        first, *rest = [json.loads(row["content"]) for row in tool_messages]
+        assert list(tool_messages) == ids
+        first, *rest = tool_messages.values()
         if role == "verifier":
             if variant in {"accepted", "strict"}:
                 assert first["status"] == "EXECUTED"
@@ -415,7 +415,7 @@ async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, varia
         if (role == "verifier") == verifier:
             if step == 1:
                 return tools_reply(*first, second, ("read_network", READ_ROUTE))
-            results = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            results = list(sdk_feedback(messages).values())
             exchange.extend(results)
             if verifier:
                 return tools_reply("report", {"status": None, "rationale": "Stop."})

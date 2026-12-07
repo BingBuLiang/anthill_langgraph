@@ -1233,6 +1233,13 @@ class TurnAdmissionService:
                     staged[locator] = start, end
         return feedbacks, staged
 
+    def authorize_general_wire(self) -> None:
+        access = self.session.access
+        if access is not None and access.allow_text != self.session.allow_model_raw_output:
+            raise PermissionDenied("MODEL_WIRE_RAW_POLICY_CHANGED")
+        self.session.refresh_projection_evidence()
+        self._require_response_snapshot()
+
     def dispatch_general_evidence(
         self, payload: dict, invocation: str, tool_results: tuple[dict, ...] = (),
     ) -> None:

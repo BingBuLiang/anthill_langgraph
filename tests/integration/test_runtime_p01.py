@@ -8,7 +8,7 @@ import openai
 import pytest
 from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT, ENDPOINT, LAB, _fake_docker, inspect_stdout
 
-from gda_fixtures import material_index, verifier_evidence_feedback
+from gda_fixtures import material_index, verifier_evidence_feedback, sdk_feedback
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
@@ -81,6 +81,7 @@ async def run_case(
     peer_view=None, peer_stderr="", first_action_batch=False, devices=("CE",), operations=None,
     bgp_route=BGP_ROUTE_OUT, excluded_fault_targets=(), question="Does CE have the route?",
     scoping_only=False, delegated_scoping_limits=DELEGATED_SCOPING_LIMITS, case_id="case:p01",
+    sdk_request_hooks=(),
 ):
     if (provider is None) == (model_factory is None):
         raise ValueError("Provide either a mock provider or a model factory")
@@ -89,7 +90,10 @@ async def run_case(
 
         def client(**kwargs):
             return sdk(
-                **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
+                **kwargs, http_client=httpx.AsyncClient(
+                    transport=httpx.MockTransport(provider),
+                    event_hooks={"request": list(sdk_request_hooks)},
+                ),
             )
 
         async def no_delay(_):
@@ -381,16 +385,16 @@ async def test_native_open_to_rca_requires_independent_support(
                 return tools_reply("invalid_tool", {})
             assert verifier == 3
             assert "evidence_access_feedback" not in payload
-            feedback = [msg for msg in wire["messages"] if msg["role"] == "tool"]
+            feedback = sdk_feedback(wire["messages"])
             if relation == "unrelated":
-                assert [row["tool_call_id"] for row in feedback] == ["call-0", "call-1"]
-                assert {json.loads(row["content"])["code"] for row in feedback} == {
+                assert list(feedback) == ["call-0", "call-1"]
+                assert {row["code"] for row in feedback.values()} == {
                     "INVALID_VERIFICATION_BATCH",
                 }
             else:
-                [reply] = feedback
-                assert reply["tool_call_id"] == "call-0"
-                assert json.loads(reply["content"])["code"] == "TOOL_NOT_EXPOSED"
+                [(call_id, reply)] = feedback.items()
+                assert call_id == "call-0"
+                assert reply["code"] == "TOOL_NOT_EXPOSED"
             return tools_reply("report", {
                 "status": state, "rationale": "Scoped CE configuration evaluation",
                 "basis_refs": [basis] if relation else [],
@@ -558,7 +562,7 @@ async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp
         if scoping == 1:
             return tools_reply("read_network", READ_ROUTE)
         if scoping == 2:
-            [feedback] = [json.loads(msg["content"]) for msg in messages if msg["role"] == "tool"]
+            [feedback] = list(sdk_feedback(messages).values())
             assert not feedback["evidence_access_feedback"].get("windows")
             [window] = json.loads(messages[-1]["content"])["evidence_working_set"]
             assert PREFIX in window["text"]
@@ -612,7 +616,7 @@ async def test_gda_hva_and_rca_report_the_same_reference_problem(tmp_path, monke
                 return tools_reply("report", {
                     "status": "SUPPORTED", "basis_refs": [raw_ref], "rationale": "Check CE.",
                 })
-            paired = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            paired = list(sdk_feedback(messages).values())
             assert any(code in row.get("codes", ()) and row.get("field_path") == "basis_refs"
                        for row in paired)
             return tools_reply("report", {"status": None, "rationale": "No delivered raw text"})
@@ -719,7 +723,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
             assert "request_discovery" not in {tool["function"]["name"] for tool in wire["tools"]}
             if scoping == 1:
                 return tools_reply("query_topology", {"mode": "LIST_DEVICES"})
-            [tool] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            [tool] = list(sdk_feedback(messages).values())
             if scoping == 2:
                 assert tool["evidence_access_feedback"]["devices"] == []
                 if collect:
@@ -747,7 +751,7 @@ async def test_native_verification_discovers_structure_and_resumes(tmp_path, mon
                     "boundary_devices": [device], "structural_unknowns": ["Known adjacencies"],
                     "expected_result": "Determine which dependency remains unverified.",
                 })
-            [feedback] = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
+            [feedback] = list(sdk_feedback(messages).values())
             if collect and hva == 4:
                 material = verifier_evidence_feedback(payload, messages)
                 assert material["operation"] == "read"
@@ -971,7 +975,7 @@ async def test_gda_discovers_and_queries_sourced_structural_candidate(tmp_path, 
                     "device": "CE", "operation": "READ_DEVICE_CONFIG",
                     "args": {"section": "bgp"}, "purpose": "Identify configured neighbor bindings.",
                 })
-            [tool] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            [tool] = list(sdk_feedback(messages).values())
             window = next(row for row in payload["evidence_working_set"] if "neighbor" in row["text"])
             if scoping == 4:
                 return tools_reply("return_result", {
@@ -1251,9 +1255,7 @@ async def test_gda_sdk_working_set_keeps_same_device_windows_and_cites_them(
                 "source": "E1" if row.observation_id == sources["route"]["observation_id"] else "E2",
                 "range": list(coordinates[1:]), "digest": digest,
             })
-        assert [msg["tool_call_id"] for msg in messages if msg["role"] == "tool"] == [
-            call["id"] for msg in messages if msg["role"] == "assistant" for call in msg["tool_calls"]
-        ]
+        assert [row["role"] for row in messages] == ["system", "user"]
     (tmp_path / "projection.json").write_text(json.dumps(projected))
 
     assert [[row["source"] for row in turn] for turn in projected] == [
@@ -1521,7 +1523,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
             case 4 if mode == "retry":
                 return httpx.Response(503, json={"error": "controlled provider failure"})
             case 4 if mode == "all":
-                results = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+                results = list(sdk_feedback(messages).values())
                 if any(row.get("code") == "FIRST_ACTION_ONLY" for row in results):
                     return tools_reply("inspect_evidence", read(source["config"], 0, 24))
                 return tools_reply("abstain", {"reason": "Both requested results reached the fixture."})
@@ -1540,14 +1542,11 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
     )
     observed = []
     for wire in requests[3:]:
-        tools = [(item["tool_call_id"], json.loads(item["content"])) for item in wire["messages"]
-                 if item["role"] == "tool"]
         messages = wire["messages"]
+        tools = list(sdk_feedback(messages).items())
         payload = json.loads(messages[-1]["content"])
-        response_calls = next(
-            item["tool_calls"] for item in wire["messages"] if item["role"] == "assistant"
-        )
-        assert [call_id for call_id, _ in tools] == [item["id"] for item in response_calls]
+        expected_calls = {"partial": 3, "reasoning": 3, "limit": 5}.get(mode, 2)
+        assert [call_id for call_id, _ in tools] == [f"call-{i}" for i in range(expected_calls)]
         if mode == "topology":
             assert tools[1][1]["evidence_access_feedback"]["devices"] == []
         assert all(not item.get("evidence_access_feedback", {}).get("windows") for _, item in tools)
@@ -1698,7 +1697,7 @@ async def test_p1a_pool_batch_protocol_and_mixed_roles(tmp_path, monkeypatch, ta
                 function = {"name": "inspect_evidence", "arguments": json.dumps(inspect)}
                 return completion(calls=[{"id": "call-0", "type": "function", "function": function}] * 2)
             return tools_reply("inspect_evidence", inspect, tail)
-        captured.extend(json.loads(item["content"]) for item in wire["messages"] if item["role"] == "tool")
+        captured.extend(sdk_feedback(wire["messages"]).values())
         return tools_reply("abstain", {"reason": "Fixture protocol check complete."})
 
     result, _ = await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
@@ -1770,7 +1769,7 @@ async def test_p1a_pool_batch_context_change_and_cancel(tmp_path, monkeypatch, m
                 return {"request": {"operation": "read", "observation_ids": [row["observation_id"]],
                                     "stream": "stdout", "byte_range": [start, end]}}
             return tools_reply("inspect_evidence", read(0, 24), ("inspect_evidence", read(24, 48)))
-        results.extend(json.loads(item["content"]) for item in wire["messages"] if item["role"] == "tool")
+        results.extend(sdk_feedback(wire["messages"]).values())
         if mode == "cancel":
             raise CancelledError
         if mode == "timeout":
@@ -1912,11 +1911,10 @@ async def test_invalid_verification_goal_identifies_public_field(
         if "tools" not in wire:
             return completion(content=SCOPING)
         messages = wire["messages"]
-        if not any(row["role"] == "tool" for row in messages):
+        prior = sdk_feedback(messages)
+        if not prior:
             return tools_reply("verify_open", {**arguments, "targets": [{"device": "CE"}]})
-        for row in messages:
-            if row["role"] == "tool":
-                feedback.append(json.loads(row["content"]))
+        feedback.extend(prior.values())
         return tools_reply(
             "abstain", {"reason": "The proposed verification has no current subject."}
         )

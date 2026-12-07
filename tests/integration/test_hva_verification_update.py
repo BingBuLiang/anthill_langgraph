@@ -6,7 +6,7 @@ import pytest
 from test_runtime_p01 import CONFIG, SCOPING, completion, events, run_case, tools_reply
 from test_runtime_p2a import CLI, HYPOTHESIS, verification_report
 
-from gda_fixtures import material_index
+from gda_fixtures import material_index, sdk_feedback
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_trace import DiagnosisTrace
@@ -141,7 +141,7 @@ async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mod
         payload = json.loads(messages[-1]["content"])
         requests.append(payload["execution_phase"])
         if len(requests) == 4:
-            [feedback] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            [feedback] = list(sdk_feedback(messages).values())
             if mode == "no_change":
                 assert feedback["status"] == "NO_CHANGE"
                 return tools_reply("report", unknown)
@@ -273,8 +273,7 @@ async def test_report_and_incremental_claims_use_authoritative_material(tmp_path
             )
             if mode == "multi_effect":
                 assert [row["index"] for row in payload["reported_symptoms"]] == [0, 1]
-            feedback = {row["tool_call_id"]: json.loads(row["content"])
-                        for row in messages if row["role"] == "tool"}
+            feedback = sdk_feedback(messages)
             if verifier == 1:
                 window = next(row for row in payload["evidence_working_set"]
                               if "route-map FROM-ISP deny 5" in row["text"])
@@ -407,7 +406,7 @@ async def test_supplemental_cli_requires_an_approved_exact_command(tmp_path, mon
                     "reason": "Check whether an alternative route is configured.",
                 })
             if verifier == 2:
-                [feedback] = [json.loads(msg["content"]) for msg in wire["messages"] if msg["role"] == "tool"]
+                [feedback] = list(sdk_feedback(wire["messages"]).values())
                 assert feedback["status"] == ("GRANTED" if allowed else "REJECTED")
                 if allowed:
                     assert {item["args"]["command"] for item in payload["executable_read_targets"]["READ_CLI"]} == {exact, extra}
@@ -472,10 +471,7 @@ async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, s
             verifier += 1
             (tmp_path / f"comparison-wire-{verifier}.json").write_text(json.dumps(wire))
             if verifier == 2:
-                [reply] = [
-                    json.loads(message["content"]) for message in wire["messages"]
-                    if message["role"] == "tool"
-                ]
+                [reply] = list(sdk_feedback(wire["messages"]).values())
                 assert reply["status"] == "REJECTED"
                 assert "EVIDENCE_RECEIPT_NOT_DELIVERED" in reply["codes"]
                 return tools_reply("report", {"status": None, "rationale": "The comparison remains unresolved."})

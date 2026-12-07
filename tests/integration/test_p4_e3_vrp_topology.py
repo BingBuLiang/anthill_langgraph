@@ -7,6 +7,8 @@ import pytest
 import test_runtime_p01 as runtime_fixture
 from test_runtime_p01 import completion, events, run_case, tools_reply
 
+from gda_fixtures import sdk_feedback
+
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import topology_source_lookup
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
@@ -143,7 +145,7 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
                 "node_ref": node["id"], "attributes": {"uncommitted_field": "value"},
                 "attribute_basis": {"uncommitted_field": ["ev:undelivered"]},
             }]})
-        [feedback] = [json.loads(row["content"]) for row in wire["messages"] if row["role"] == "tool"]
+        [feedback] = list(sdk_feedback(wire["messages"]).values())
         assert feedback["knowledge_committed"] is False
         assert feedback["feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
         assert any(source["origin"] == "AGENT_PROPOSED" for source in node["attribute_sources"]["state"])

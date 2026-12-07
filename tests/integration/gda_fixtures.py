@@ -6,14 +6,26 @@ def validate_scripted_turn(schema, payload, data):
     return data if schema is dict else schema.model_validate(data)
 
 
+def sdk_feedback(messages):
+    """Read the actual current per-call feedback data from the captured SDK request."""
+    payload = loads(messages[-1]["content"])
+    for row in reversed(payload.get("recent_interactions", ())):
+        if row.get("current_feedback"):
+            return {item["call_id"]: item["result"] for item in row["actions"]}
+    # In-process doubles still receive their Host-side tool correlation input.
+    return {
+        message["tool_call_id"]: loads(message["content"])
+        for message in messages if message.get("role") == "tool"
+    }
+
+
 def verifier_evidence_feedback(payload, messages):
     direct = payload.get("evidence_access_feedback")
     if direct is not None:
         return direct
-    for message in reversed(messages):
-        if message.get("role") == "tool":
-            if feedback := loads(message["content"]).get("evidence_access_feedback"):
-                return feedback
+    for result in reversed(tuple(sdk_feedback(messages).values())):
+        if feedback := result.get("evidence_access_feedback"):
+            return feedback
     return {}
 
 

@@ -569,6 +569,10 @@ class _VerificationAssignmentSession:
             preflight_reads=self.preflight_reads,
             authorize_model_call=self.authorize_verifier_model_call,
             check_dispatch=self.check_verifier_dispatch,
+            annotate_wire=self.verifier_access.annotate_wire if self.verifier_access else None,
+            authorize_wire_material=(
+                self.verifier_access.authorize_wire if self.verifier_access else None
+            ),
             before_model_call=self.charge_verifier_model_call,
             remaining_assignment_resources=lambda: self.host.remaining_budget(self.assignment),
             remaining_seconds=self.verifier_seconds,
@@ -1139,7 +1143,9 @@ class _VerificationAssignmentSession:
             self.delivered_cognition_versions.setdefault(ref, set()).update(versions)
         if self.verifier_access is not None:
             windows = payload.get("evidence_working_set", [])
-            new_refs = list(self.verifier_access.confirm_working_set(invocation, windows))
+            new_refs = list(self.verifier_access.confirm_working_set(
+                invocation, windows, fold_idle=True, idle_turns=2,
+            ))
             for result in (payload, *results):
                 feedback = result.get("evidence_access_feedback")
                 new_refs.extend(self.verifier_access.delivered(feedback, invocation))
@@ -1410,6 +1416,12 @@ class _VerificationAssignmentSession:
 
     def check_verifier_context(self) -> None:
         session = self.runner.session
+        if self.verifier_access is not None and self.verifier_access.allow_text != session.allow_model_raw_output:
+            raise PermissionDenied("MODEL_WIRE_RAW_POLICY_CHANGED")
+        if self.assignment.granted_scope.task_contract_revision != session.case.task.revision:
+            raise PermissionDenied("STALE_TASK_CONTRACT")
+        if self.assignment.granted_scope.revision != session.scope.revision:
+            raise PermissionDenied("DIAGNOSIS_READ_SCOPE_CHANGED")
         if session.store is not None:
             with session.store.transaction(write=False) as tx:
                 stored = tx.get(session.case.case_id)
@@ -1614,9 +1626,10 @@ class _VerificationAssignmentSession:
             self.verifier_pool_feedback[call_id] = state
         if feedback.get("status") in {"REUSED", "ALREADY_IN_CONTEXT"}:
             return "REUSED"
+        changed = progress or self.verifier_access.used_spans != prior_spans
         if feedback.get("status") in {"OK", "PARTIAL"} and feedback.get("windows"):
-            return True
-        return rejection or (progress or self.verifier_access.used_spans != prior_spans)
+            return True if changed else "REUSED"
+        return rejection or changed
 
 
     def remaining_case_resources(self) -> dict[str, int]:

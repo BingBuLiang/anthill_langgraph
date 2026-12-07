@@ -8,6 +8,8 @@ import pytest
 import test_runtime_p01 as runtime_fixture
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+from gda_fixtures import sdk_feedback
+
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
@@ -98,9 +100,7 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
                 assert revision == 0 and budget.used == {BudgetResource.LLM_CALL: 1}
             return tools_reply("read_cli", read(short_command), ("read_cli", read(long_command)),
                                ("read_cli", read("display interface brief")))
-        tool_results = {
-            row["tool_call_id"]: json.loads(row["content"]) for row in messages if row["role"] == "tool"
-        }
+        tool_results = sdk_feedback(messages)
         if scoping == 2:
             with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(write=False) as tx:
                 parsed_graph = tx.topology("case:p01")
@@ -239,8 +239,7 @@ async def test_scoping_inspection_uses_confirmed_coverage_without_redispatch(tmp
             return tools_reply("read_cli", {
                 "device": "CE", "command": "show interface brief", "purpose": "Read the interface inventory.",
             })
-        [feedback] = [json.loads(row["content"])["evidence_access_feedback"]
-                      for row in messages if row["role"] == "tool"]
+        [feedback] = [row["evidence_access_feedback"] for row in sdk_feedback(messages).values()]
         if scoping == 2:
             [window] = json.loads(messages[-1]["content"])["evidence_working_set"]
             observation = window["observation_id"]
@@ -294,8 +293,7 @@ async def test_scoping_reads_uncovered_tail_of_overlapping_request(tmp_path, mon
             return tools_reply("read_cli", {
                 "device": "CE", "command": "show interface brief", "purpose": "Read membership.",
             })
-        [feedback] = [json.loads(row["content"])["evidence_access_feedback"]
-                      for row in messages if row["role"] == "tool"]
+        [feedback] = [row["evidence_access_feedback"] for row in sdk_feedback(messages).values()]
         windows = json.loads(messages[-1]["content"])["evidence_working_set"]
         window = windows[-1]
         if scoping == 2:
@@ -485,7 +483,7 @@ async def test_cli_topology_survives_stop_and_failed_transaction(tmp_path, monke
             expected = "TOPOLOGY_SOURCE_SCOPE_MISMATCH" if turn == 4 else (
                 "ARCHIVE_SCAN_BYTES_EXHAUSTED" if fail_write == "budget" else "TOPOLOGY_COMMIT_REJECTED"
             )
-            rejected = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            rejected = list(sdk_feedback(messages).values())
             issue = rejected[0]["feedback"]
             assert issue["code"] == expected
             if expected == "TOPOLOGY_SOURCE_SCOPE_MISMATCH":
@@ -608,7 +606,7 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
             return completion(content=SCOPING)
         payload = json.loads(messages[-1]["content"])
         pack = payload["context_pack"]
-        replies = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+        replies = list(sdk_feedback(messages).values())
         if messages[0]["content"].startswith("# Scoping Agent"):
             scoping += 1
             if scoping == 1:
@@ -750,7 +748,7 @@ async def test_topology_transport_boundaries(tmp_path, monkeypatch, fault):
             })
         if scoping == 3 and fault == "cancel":
             raise CancelledError
-        [tool] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+        [tool] = list(sdk_feedback(messages).values())
         [window] = json.loads(messages[-1]["content"])["evidence_working_set"]
         if fault == "retry-503" and scoping == 2:
             retry_window = window
@@ -893,11 +891,7 @@ async def test_invalid_alias_and_independent_cli_on_native_wire(
                 }]}
             name = "unknown_read" if invalid_envelope else "read_cli"
             return tools_reply("submit_topology_update", update, (name, {**command, "device": "ISP"}))
-        results = {
-            row["tool_call_id"]: json.loads(row["content"])
-            for row in messages
-            if row["role"] == "tool"
-        }
+        results = sdk_feedback(messages)
         return tools_reply("return_result", {"summary": "Return authorized observations."})
 
     result, store = await run_case(

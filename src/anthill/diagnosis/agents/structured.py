@@ -14,10 +14,13 @@ from pydantic_core import to_json
 
 from anthill.case.budget import BudgetLedger
 from anthill.contracts.enums import BudgetResource
+from anthill.contracts.errors import DomainError
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 
 CASE_MODEL_CALL_LIMIT = 36
 CASE_MODEL_SECONDS = 480
+RECENT_INTERACTION_LIMIT = 3
+
 
 
 def request_material(messages: Sequence[dict]) -> tuple[dict, tuple[dict, ...]]:
@@ -39,7 +42,128 @@ def request_material(messages: Sequence[dict]) -> tuple[dict, tuple[dict, ...]]:
                 current = data
             else:
                 results.append(data)
+    recent = current.get("recent_interactions", ())
+    if recent and (latest := recent[-1]).get("current_feedback") is True:
+        results.extend(
+            action["result"] for action in latest["actions"] if "result" in action
+        )
     return current, tuple(results)
+
+
+def compact_interactions(
+    messages: Sequence[dict], recent: list[dict], known_tools: set[str], *,
+    annotate: Callable[[dict, tuple[dict, ...]], None] | None = None,
+    limit: int = RECENT_INTERACTION_LIMIT,
+) -> list[dict]:
+    """Render the current real batch as data and retain bounded outcome records."""
+    current, _ = request_material(messages)
+    names = {
+        call["id"]: call["function"]["name"]
+        for message in messages if message["role"] == "assistant"
+        for call in message.get("tool_calls", ())
+    }
+    actions = []
+    for message in messages:
+        if message["role"] != "tool":
+            continue
+        call_id = message["tool_call_id"]
+        name = names[call_id]
+        result = loads(message["content"])
+        actions.append({
+            "action": name if name in known_tools else "unavailable_tool",
+            "call_id": call_id,
+            "status": result.get("status", "RECORDED"),
+            "result": result,
+        })
+    workbench = current.get("context_pack", current.get("context", {}))
+    feedbacks = [
+        result.get("evidence_access_feedback")
+        for result in (current, workbench, *(action["result"] for action in actions))
+    ]
+    explicit = {
+        (node["ref"], node.get("version_ref")): node
+        for feedback in feedbacks if isinstance(feedback, dict)
+        for node in (feedback.get("cognition_graph") or {}).get("nodes", ())
+        if node.get("version_ref")
+    }
+    for node in (
+        *(workbench.get("cognition_graph") or {}).get("nodes", ()),
+        *(workbench.get("epistemic_state") or {}).get("hypotheses", ()),
+    ):
+        if dedicated := explicit.get((node["ref"], node.get("version_ref"))):
+            for field in ("mechanism", "rationale", "statement"):
+                if field in dedicated and node.get(field) == dedicated[field]:
+                    node.pop(field, None)
+    if annotate is not None:
+        annotate(current, tuple(action["result"] for action in actions))
+    authorized_refs = {
+        row["ref"] for row in (workbench.get("cognition_graph") or {}).get("nodes", ())
+        if row.get("kind") != "evidence"
+    } | {
+        row["capture_ref"] for row in workbench.get("observation_summary", ())
+        if row.get("capture_ref")
+    } | {
+        row["report_ref"] for row in (
+            *workbench.get("verification_reports", ()), current.get("feedback")
+        ) if isinstance(row, dict) and row.get("report_ref")
+    }
+    slots = limit - bool(actions)
+    interactions = [
+        {**unit, "actions": [
+            {**{key: value for key, value in item.items() if key != "refs"}, **(
+                {"refs": refs} if (refs := [ref for ref in item.get("refs", ())
+                                          if ref in authorized_refs]) else {}
+            )}
+            for item in unit["actions"]
+        ]}
+        for unit in (recent[-slots:] if slots > 0 else ())
+    ]
+    if actions:
+        interactions.append({"current_feedback": True, "actions": actions})
+    # The task/assignment fields already carried by the role remain in one user
+    # payload. The previous assistant arguments and its free-form text stay local.
+    static_keys = ("mode", "scoping_goal", "goal", "reported_symptoms", "exact_targets")
+    stable = {key: current.pop(key) for key in static_keys if key in current}
+    if "context_pack" in current and not stable:
+        front = ("question", "diagnosis_goal", "task_constraints", "scoping_result")
+        prefix = {key: workbench.pop(key) for key in front if key in workbench}
+        stable["context_pack"] = {**prefix, **current.pop("context_pack")}
+    current = {
+        **stable, **({"recent_interactions": interactions} if interactions else {}), **current,
+    }
+    return [{**messages[-1], "content": to_json(current).decode()}]
+
+
+def remember_interaction(current: dict, recent: list[dict], invocation: str) -> None:
+    interactions = current.get("recent_interactions", ())
+    if not interactions or not interactions[-1].get("current_feedback"):
+        return
+    actions = []
+    statuses = {
+        "ADMITTED", "COMMITTED", "NO_CHANGE", "EXECUTED", "OK", "PARTIAL", "REUSED",
+        "ALREADY_IN_CONTEXT", "REJECTED", "SKIPPED", "STOPPED", "BLOCKED", "FAILED",
+        "COMPLETED",
+    }
+    for row in interactions[-1]["actions"]:
+        result = row["result"]
+        status = str(row["status"]).upper()
+        item = {"action": row["action"], "status": status if status in statuses else "RECORDED"}
+        for field in ("executed", "committed", "knowledge_committed"):
+            if isinstance(value := result.get(field), bool):
+                item[field] = value
+        refs = [
+            ref for ref in (
+                *(result.get("local_refs") or result.get("refs") or {}).values(),
+                result.get("observation_id"), result.get("report_ref"),
+            ) if isinstance(ref, str)
+        ]
+        if refs:
+            item["refs"] = refs
+        if isinstance(goal_id := result.get("goal_id"), str):
+            item["issued_goal"] = goal_id
+        actions.append(item)
+    recent.append({"confirmed_at": invocation, "actions": actions})
+    del recent[:-RECENT_INTERACTION_LIMIT]
 
 
 @dataclass
@@ -54,6 +178,23 @@ class ModelDelivery:
     allow_pool_batch: bool = False
     prepare: Callable[[object, Callable[[object], bool]], object] | None = None
     on_dispatch: Callable[[dict, tuple[dict, ...], str], None] | None = None
+    recent: list[dict] | None = None
+    known_tools: set[str] | None = None
+    authorize_wire: Callable[[], None] | None = None
+    annotate: Callable[[dict, tuple[dict, ...]], None] | None = None
+    validate_material: Callable[[dict, tuple[dict, ...]], None] | None = None
+
+    def check_wire_authority(self, messages: Sequence[dict]) -> None:
+        try:
+            if self.authorize_wire is not None:
+                self.authorize_wire()
+            if self.validate_material is not None:
+                self.validate_material(*request_material(messages))
+        except DomainError as exc:
+            reason = str(exc).partition(":")[0]
+            raise ModelCallFailed(reason, code=reason, stage="HOST_DISPATCH") from exc
+        except TimeoutError as exc:
+            raise ModelCallFailed("LLM_CASE_DEADLINE", code="LLM_CASE_DEADLINE", stage="HOST_DISPATCH") from exc
 
     def dispatch(self, messages: Sequence[dict]) -> None:
         if self.on_dispatch is not None:
@@ -61,7 +202,10 @@ class ModelDelivery:
 
     def acknowledge(self, messages: Sequence[dict]) -> None:
         if not self.confirmed:
-            self.confirm(*request_material(messages), self.invocation)
+            current, results = request_material(messages)
+            self.confirm(current, results, self.invocation)
+            if self.recent is not None:
+                remember_interaction(current, self.recent, self.invocation)
             self.confirmed = True
 
 

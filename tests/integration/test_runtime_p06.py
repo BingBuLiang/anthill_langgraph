@@ -5,6 +5,8 @@ import json
 import pytest
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+from gda_fixtures import sdk_feedback
+
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
@@ -41,8 +43,7 @@ async def test_reasoning_then_delegation_requires_separate_responses(tmp_path, m
             assert "parallel_tool_calls" not in wire
             return tools_reply("propose_hypotheses", {"hypotheses": [hypothesis]}, ("verify_open", goal))
         if gda == 2:
-            receipts = [(row["tool_call_id"], json.loads(row["content"]))
-                        for row in messages if row["role"] == "tool"]
+            receipts = list(sdk_feedback(messages).items())
             assert [call_id for call_id, _ in receipts] == ["call-0", "call-1"]
             assert [row["code"] for _, row in receipts] == ["SINGLE_ACTION_REQUIRED"] * 2
             assert not payload["committed_hypothesis_refs"]
@@ -97,7 +98,7 @@ async def test_report_rejects_inline_judgments_and_preserves_committed_work(
             return tools_reply("report", {
                 "status": None, "rationale": 3, "claims": [{"statement": "Uncommitted."}],
             })
-        [receipt] = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+        [receipt] = list(sdk_feedback(messages).values())
         assert receipt["code"] == "INVALID_TOOL_ARGUMENTS"
         assert {item["error_type"] for item in receipt["detail"]} == {
             "extra_forbidden", "string_type",
@@ -139,9 +140,9 @@ async def test_precise_correction_reaches_provider_as_paired_result(tmp_path, mo
         hva += 1
         if hva == 1:
             return tools_reply("report", {"status": "GUESSED", "rationale": "No observations."})
-        [correction] = [row for row in messages if row["role"] == "tool"]
-        [issue] = json.loads(correction["content"])["detail"]
-        assert correction["tool_call_id"] == "call-0"
+        [(call_id, correction)] = sdk_feedback(messages).items()
+        [issue] = correction["detail"]
+        assert call_id == "call-0"
         assert issue["error_type"] == "literal_error"
         assert issue["field_path"] == "status"
         assert "UNDETERMINED" in issue["message"]

@@ -102,6 +102,8 @@ class ModelVerificationPlanner:
         before_model_call: Callable[[], None] = lambda: None,
         authorize_model_call: Callable[[], None] = lambda: None,
         check_dispatch: Callable[[], None] = lambda: None,
+        annotate_wire: Callable[[dict, tuple[dict, ...]], None] | None = None,
+        authorize_wire_material: Callable[[dict, tuple[dict, ...]], None] | None = None,
         remaining_assignment_resources: Callable[[], dict[str, int]] | None = None,
         remaining_seconds: Callable[[], float] | None = None,
         remaining_case_resources: Callable[[], dict[str, int]] = dict,
@@ -124,6 +126,8 @@ class ModelVerificationPlanner:
         self._before_model_call = before_model_call
         self._authorize_model_call = authorize_model_call
         self._check_dispatch = check_dispatch
+        self._annotate_wire = annotate_wire
+        self._authorize_wire_material = authorize_wire_material
         self._remaining_assignment_resources = remaining_assignment_resources
         self._remaining_seconds = remaining_seconds
         self._remaining_case_resources = remaining_case_resources
@@ -141,6 +145,8 @@ class ModelVerificationPlanner:
         self._evidence_cleanup = evidence_cleanup
         self._structured_retries = structured_retries
         self._exchange: list[dict] = []
+        self._recent: list[dict] = []
+        self._known_tools: set[str] = set()
         self._pending_message: dict | None = None
         self._pending_actions: deque[tuple[str, VerificationAction]] = deque()
         self._active_call: str | None = None
@@ -304,6 +310,7 @@ class ModelVerificationPlanner:
                     request_read=self._request_read_available(),
                 )
                 exposed = exposed_tools(tools)
+                self._known_tools.update(exposed)
                 correction = self._correction_text(corrections)
                 call = VerificationModelCall(
                     call_id=f"llm:{uuid4().hex}", case_id=goal.case_id, goal_id=goal.goal_id,
@@ -331,6 +338,9 @@ class ModelVerificationPlanner:
                     "diagnosis.verifier", call.call_id, confirm,
                     on_dispatch=self._evidence_dispatch,
                     prepare=project_evidence if self._evidence_prepare is not None else None,
+                    recent=self._recent, known_tools=self._known_tools,
+                    authorize_wire=self._check_dispatch, annotate=self._annotate_wire,
+                    validate_material=self._authorize_wire_material,
                 )
                 try:
                     messages = []

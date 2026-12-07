@@ -479,10 +479,14 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                     "request": inspect_stdout(refs["source"], needle)["request"],
                 })
             if len(gda) == 5:
+                bound = next(
+                    row["version_ref"] for row in payload["context_pack"]["epistemic_state"]["hypotheses"]
+                    if row["ref"] == refs["hypothesis"]
+                )
                 return tools_reply("conclude", {
-                    "selected_hypotheses": [refs["hypothesis"]], "report_refs": [refs["report"]],
+                    "selected_hypotheses": [bound], "report_refs": [refs["report"]],
                     "anchors": [{
-                        "hypothesis_ref": refs["hypothesis"], "kind": "CONFIGURATION", "device": "CE",
+                        "hypothesis_ref": bound, "kind": "CONFIGURATION", "device": "CE",
                         "localization": LOCALIZATION, "evidence_ref": refs["raw"],
                         "span_ref": {"source": refs["source"], "quote": needle},
                         "contribution": "The ingress action applies to the destination route.",

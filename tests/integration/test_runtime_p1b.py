@@ -14,7 +14,7 @@ from test_runtime_p01 import (
     tools_reply,
 )
 
-from gda_fixtures import material_index
+from gda_fixtures import material_index, sdk_feedback
 
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.case.sqlite_store import DomainTransaction
@@ -33,9 +33,7 @@ def request_turn(request):
     if "tools" not in request:
         return None, {}
     messages = request["messages"]
-    return json.loads(messages[-1]["content"]), {
-        row["tool_call_id"]: json.loads(row["content"]) for row in messages if row["role"] == "tool"
-    }
+    return json.loads(messages[-1]["content"]), sdk_feedback(messages)
 
 
 @pytest.mark.parametrize("mode", [

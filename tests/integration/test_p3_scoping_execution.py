@@ -4,6 +4,8 @@ import json
 
 import test_runtime_p01 as runtime
 
+from gda_fixtures import sdk_feedback
+
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -109,7 +111,7 @@ async def test_scoping_follows_material_beyond_initial_seed(tmp_path, monkeypatc
                 "abstain", {"reason": "Scoping supplied structural context."},
             )
         assert messages[0]["content"].startswith("# Scoping Agent")
-        results = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+        results = list(sdk_feedback(messages).values())
         trace.append(payload)
         step = len(trace)
         authority = context["authorized_investigation"]
@@ -186,6 +188,7 @@ async def test_scoping_follows_material_beyond_initial_seed(tmp_path, monkeypatc
         raise AssertionError(f"Unexpected Scoping turn {step}")
 
     def capture(request):
+        (tmp_path / f"request-{len(exchange) + 1:02}.json").write_bytes(request.content)
         row = {"request": json.loads(request.content), "request_bytes": len(request.content)}
         exchange.append(row)
         try:

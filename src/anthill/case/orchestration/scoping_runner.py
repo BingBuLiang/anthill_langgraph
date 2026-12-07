@@ -444,6 +444,8 @@ class _ScopingPass:
     def check_action_context(self) -> None:
         session = self.runner.session
         session.require_current_model_context()
+        if self.child_access is not None and self.child_access.allow_text != session.allow_model_raw_output:
+            raise PermissionDenied("MODEL_WIRE_RAW_POLICY_CHANGED")
         if session.epochs != self.target_epochs:
             raise ContractViolation("SCOPING_EPOCH_CHANGED")
         if self.parent is not None:

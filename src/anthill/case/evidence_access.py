@@ -1301,6 +1301,7 @@ class EvidenceAccess:
 
     def confirm_working_set(
         self, invocation: str, windows: list[dict], *, fold_idle: bool = False,
+        idle_turns: int = 1,
     ) -> tuple[str, ...]:
         """Commit exactly the authorized locators in the trusted request."""
         old_pending = self._pending
@@ -1335,13 +1336,13 @@ class EvidenceAccess:
                 "actor": self.actor, "invocation": invocation, "windows": self._working_set_omissions,
             })
         self._visible_receipts = tuple(visible)
-        # A new read or explicit restore gets one follow-up turn. An automatic
-        # handoff is an initial view. Neither is kept alive by passive replays.
+        # Keep a bounded follow-up for an explicit selection. Passive replay
+        # never refreshes age. Automatic handoff is an initial view.
         self._working_set = {
             identity: visible[identity] for window in windows
             if (identity := window.get("receipt_id")) in visible
             and window.get("projection_source") != "HANDOFF"
-            and visible[identity][0] > self._access_sequence
+            and visible[identity][0] > self._access_sequence - idle_turns + 1
         } if fold_idle else visible
         self._working_plan.clear()
         self._access_sequence += 1
@@ -1422,6 +1423,94 @@ class EvidenceAccess:
             "missing_ranges": [list(gap) for gap in missing],
             "receipt_refs": ["receipt:" + identity for _, _, identity in spans],
         }
+
+    @staticmethod
+    def _wire_archives(payload: dict, results: tuple[dict, ...]) -> tuple[dict, list[dict], list[dict]]:
+        workbench = payload.get("context_pack", payload.get("context", {}))
+        windows = list(payload.get("evidence_working_set", ()))
+        observations = list(workbench.get("observation_summary", ()))
+        for item in (payload, workbench, *results):
+            feedback = item.get("evidence_access_feedback") or {}
+            observations.extend(feedback.get("observations", ()))
+            windows.extend(feedback.get("windows", ()))
+        return workbench, observations, windows
+
+    def authorize_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
+        """Check the actual raw windows and archive locators against live role authority."""
+        _, observations, windows = self._wire_archives(payload, results)
+        for window in windows:
+            self._window_receipt(window)
+        seen = set()
+        case = self.case()
+        policy = ReadPermissionPolicy.for_task(case.task)
+        with self.store.transaction(write=False) as tx:
+            if tx.get(case.case_id).task != case.task:
+                raise PermissionDenied("MODEL_WIRE_TASK_CHANGED")
+            for row in observations:
+                ref = row["observation_id"]
+                if ref not in seen:
+                    source = tx.observation(case.case_id, ref)
+                    if source is None or source.request is None or not self._admits(source):
+                        raise PermissionDenied("MODEL_WIRE_OBSERVATION_UNAUTHORIZED")
+                    policy.check(case.task, source.request)
+                    seen.add(ref)
+        for row in observations:
+            for raw in row.get("raw_output_refs", ()):
+                _, source = self._raw_ref(row["observation_id"], raw["stream"])
+                if (source.digest, source.captured_bytes) != (raw["digest"], raw["captured_bytes"]):
+                    raise ContractViolation("MODEL_WIRE_ARCHIVE_CHANGED")
+
+    def annotate_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
+        """Project confirmation history against the exact selected wire windows."""
+        workbench, observations, windows = self._wire_archives(payload, results)
+        displayed: dict[tuple[str, str], dict] = {}
+        for row in observations:
+            if "observation_id" not in row:
+                continue
+            ref = row["observation_id"]
+            streams = []
+            for stream in row.get("raw_output_refs", ()):
+                key = ref, stream["stream"]
+                if key not in displayed:
+                    try:
+                        if not self.allow_text:
+                            continue
+                        _, archived = self._raw_ref(*key)
+                    except _ACCESS_ERRORS:
+                        continue
+                    confirmed = self.merge_ranges([
+                        (receipt.start, receipt.end) for receipt in self.receipts.values()
+                        if (receipt.observation_id, receipt.stream, receipt.blob_digest)
+                        == (*key, archived.digest)
+                    ])
+                    present = [
+                        window for window in windows
+                        if (window["observation_id"], window["stream"], window["blob_digest"])
+                        == (*key, archived.digest) and window.get("text")
+                    ]
+                    complete = (
+                        archived.capture_complete and not archived.truncated
+                        and confirmed == [[0, archived.captured_bytes]]
+                    )
+                    displayed[key] = {
+                        **stream, "seen": "FULL" if complete else "PARTIAL" if confirmed else "UNSEEN",
+                        "visibility": "PRESENT" if present else "FOLDED",
+                        "confirmed_ranges": confirmed,
+                        "present_ranges": self.merge_ranges([
+                            (window["start_byte"], window["end_byte"]) for window in present
+                        ]),
+                        "present_evidence_refs": list(dict.fromkeys(
+                            window["evidence_ref"] for window in present if window.get("evidence_ref")
+                        )),
+                    }
+                streams.append(displayed[key])
+            if "raw_output_refs" in row:
+                row["raw_output_refs"] = streams
+        for row in workbench.get("evidence_catalog", ()):
+            if row.get("content_kind") == "RAW_CAPTURE":
+                stdout = displayed.get((row["observation_id"], "stdout"))
+                if stdout:
+                    row.update(seen=stdout["seen"], visibility=stdout["visibility"])
 
     def delivered_windows(self) -> list[dict[str, JsonValue]]:
         """Project bounded locators for your already delivered, reusable raw windows."""

@@ -167,40 +167,6 @@ _FINAL_INTERACTION = (
     "Investigation has ended. Call return_result once using committed, currently visible knowledge. "
     "Report gaps and limitations. No changes can be saved on this interaction."
 )
-_RECORDED_ACTIONS = {
-    "submit_topology_update",
-    "read_network", "read_cli", "inspect_evidence", "query_topology", "load_skill", "return_result",
-}
-_RECORDED_ERRORS = {
-    "TOPOLOGY_SOURCE_SCOPE_MISMATCH", "TOPOLOGY_SOURCE_UNAVAILABLE", "TOPOLOGY_SOURCE_REQUIRED",
-    "TOPOLOGY_REF_UNAVAILABLE", "TOPOLOGY_ENDPOINT_INVALID", "INVALID_TOOL_ARGUMENTS", "SCOPING_BATCH_CONFLICT",
-}
-
-
-def _summarize_exchange(exchange: list[dict]) -> list[dict]:
-    if not exchange:
-        return []
-    names = {
-        call["id"]: call["function"]["name"] for call in exchange[0].get("tool_calls", ())
-        if call["function"]["name"] in _RECORDED_ACTIONS
-    }
-    summary = []
-    for message in exchange[1:]:
-        if message["role"] != "tool" or (name := names.get(message["tool_call_id"])) is None:
-            continue
-        content = loads(message["content"])
-        status = str(content.get("status")).upper()
-        if status not in {"COMMITTED", "NO_CHANGE", "EXECUTED", "REJECTED", "SKIPPED"}:
-            continue
-        code = content.get("code") or _issue_code(content.get("feedback"))
-        summary.append({
-            "tool": name, "status": status,
-            **({"code": code} if isinstance(code, str) and code in _RECORDED_ERRORS else {}),
-            **({"knowledge_committed": status == "COMMITTED"} if name == "submit_topology_update" else {}),
-        })
-    return summary if len(dumps(summary).encode()) <= 2048 else []
-
-
 def _write_rejected(feedback: dict, tool: str) -> None:
     next_actions = "Correct this item if useful, or continue with committed knowledge."
     if tool == "submit_topology_update":
@@ -252,7 +218,8 @@ async def investigate_structure(
     pending_tool_deliveries = []
     pending_hints = []
     correction = None
-    earlier_actions = []
+    recent: list[dict] = []
+    known_tools: set[str] = set()
     committed_knowledge = False
 
     def remaining_resources() -> dict:
@@ -319,8 +286,6 @@ async def investigate_structure(
                 }
                 if terminal:
                     payload["final_instruction"] = _FINAL_INTERACTION
-                if earlier_actions:
-                    payload["earlier_actions"] = earlier_actions
                 knowledge_refs = {
                     (item.skill_id, item.section_id, item.content_digest):
                     SkillSessionState.canonical_ref(item)
@@ -361,7 +326,6 @@ async def investigate_structure(
                     None,
                 )
                 messages = messages[last_assistant:] if last_assistant is not None else []
-                earlier_actions = _summarize_exchange(messages)
                 messages.append({"role": "user", "content": dumps(agent.project_payload(payload), ensure_ascii=False)})
                 invocation = f"{delegation_id}:{calls}"
 
@@ -415,8 +379,6 @@ async def investigate_structure(
                         projected[-1]["content"] = dumps(agent.project_payload(current), ensure_ascii=False)
                         return projected
 
-                    if not fits(encode([])):
-                        current.pop("earlier_actions", None)
                     if not fits(encode([])):
                         slices = current["context_pack"].get("knowledge_slices", [])
                         while slices and not fits(encode([])):
@@ -548,8 +510,12 @@ async def investigate_structure(
                 delivery = ModelDelivery(
                     SCOPING_ROLE, invocation, confirm, retry=retry, max_retries=1,
                     charge=charge_model_call, prepare=prepare, on_dispatch=dispatch,
+                    recent=recent, known_tools=known_tools,
+                    authorize_wire=check_retry, annotate=getattr(access, "annotate_wire", None),
+                    validate_material=getattr(access, "authorize_wire", None),
                 )
                 tools = scoping_native_tools(terminal_availability if terminal else availability)
+                known_tools.update(tool["function"]["name"] for tool in tools)
                 managed = agent.manages_model_delivery
                 if not managed:
                     messages = prepare(messages, lambda _: True)

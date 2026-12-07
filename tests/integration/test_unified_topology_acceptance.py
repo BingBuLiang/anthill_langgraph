@@ -5,6 +5,8 @@ import json
 import pytest
 import test_runtime_p01 as runtime
 
+from gda_fixtures import sdk_feedback
+
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -75,7 +77,7 @@ async def diagnose(tmp_path, monkeypatch, provide, *, max_turns=12, max_reads=6)
                     "seed_hints": list(DEVICES),
                 })
             payload = json.loads(messages[-1]["content"])
-            prior = [json.loads(row["content"]) for row in messages if row["role"] == "tool"]
+            prior = list(sdk_feedback(messages).values())
             role = "scoping" if messages[0]["content"].startswith("# Scoping Agent") else "diagnosis"
             name, args, *extra = provide(role, payload, prior)
             assert name in {row["function"]["name"] for row in wire["tools"]}
@@ -442,7 +444,7 @@ async def test_configuration_path_query_keeps_policy_and_source_on_wire(tmp_path
                     "BGP_PEER", "OUTSIDE", peer="192.0.2.6", vrf="default", afi_safi="ipv4",
                 )}}),
             )
-        replies = [json.loads(msg["content"]) for msg in wire["messages"] if msg["role"] == "tool"]
+        replies = list(sdk_feedback(wire["messages"]).values())
         inbound, outbound, denied = replies
         found = PathResult.model_validate(inbound["evidence_access_feedback"]["path_result"])
         assert found.operational_status == "UNVERIFIED" and found.query.policy_stage == "bgp_import"
