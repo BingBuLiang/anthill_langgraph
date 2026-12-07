@@ -449,6 +449,7 @@ class GeneralDiagnosisAgent:
         authorize_wire: Callable[[], None] | None = None,
         annotate_wire: Callable[[dict, tuple[dict, ...]], None] | None = None,
         authorize_wire_material: Callable[[dict, tuple[dict, ...]], None] | None = None,
+        delivery_actor: str | None = None,
     ) -> DiagnosisStop:
         native = getattr(self._model, "supports_native_tools", None)
         if native is None:
@@ -727,6 +728,7 @@ class GeneralDiagnosisAgent:
                     on_dispatch=lambda current, results, call_id: evidence_dispatch(current, call_id, results),
                     recent=recent, known_tools=known_tools, authorize_wire=authorize_wire,
                     annotate=annotate_wire, validate_material=authorize_wire_material,
+                    actor=delivery_actor,
                 )
 
                 def retry(

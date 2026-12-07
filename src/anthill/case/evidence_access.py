@@ -1852,9 +1852,6 @@ class EvidenceAccess:
         if (fact := self._projected_feedback(feedback)) is not None and feedback.get("active") is True:
             marker = ("route_projection", self.case().task.revision, fact["evidence_id"])
             new_coverage = marker not in self._presented
-            self._presented.add(marker)
-            if new_coverage:
-                new_refs.append(fact["evidence_id"])
             self.trace.append("evidence_projection_delivered", {
                 "actor": self.actor, "invocation": invocation,
                 "evidence_id": fact["evidence_id"], "observation_id": fact["observation_id"],
@@ -1863,6 +1860,9 @@ class EvidenceAccess:
                 "projection_sha256": sha256(dumps(fact, sort_keys=True).encode()).hexdigest(),
                 "new_coverage": new_coverage,
             })
+            self._presented.add(marker)
+            if new_coverage:
+                new_refs.append(fact["evidence_id"])
         windows = feedback.get("windows")
         if feedback.get("operation") == "query_topology" and feedback.get("status") == "OK":
             self.trace.append("topology_delivered", {

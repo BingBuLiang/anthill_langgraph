@@ -215,6 +215,7 @@ async def run_diagnosis(
                 authorize_wire=admission.authorize_general_wire,
                 annotate_wire=session.access.annotate_wire if session.access else None,
                 authorize_wire_material=session.access.authorize_wire if session.access else None,
+                delivery_actor=session.access.actor if session.access else None,
                 execute_pool_batch=lambda calls, revision, invocation: admission.execute_pool_batch(
                     actions, calls, revision, invocation,
                 ),

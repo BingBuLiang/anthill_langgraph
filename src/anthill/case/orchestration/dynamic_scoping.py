@@ -513,6 +513,7 @@ async def investigate_structure(
                     recent=recent, known_tools=known_tools,
                     authorize_wire=check_retry, annotate=getattr(access, "annotate_wire", None),
                     validate_material=getattr(access, "authorize_wire", None),
+                    actor=f"{SCOPING_ROLE}:{delegation_id}",
                 )
                 tools = scoping_native_tools(terminal_availability if terminal else availability)
                 known_tools.update(tool["function"]["name"] for tool in tools)

@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
-from json import JSONDecodeError, loads
+from json import JSONDecodeError, dumps, loads
 from time import monotonic
 from typing import Any, Protocol
 
@@ -48,6 +48,50 @@ def request_material(messages: Sequence[dict]) -> tuple[dict, tuple[dict, ...]]:
             action["result"] for action in latest["actions"] if "result" in action
         )
     return current, tuple(results)
+
+
+def delivered_reference_identities(messages: Sequence[dict]) -> list[dict]:
+    """Index authored reference bodies from the actual wire without retaining their text."""
+    current, results = request_material(messages)
+    view = current.get("context_pack", current.get("context", {}))
+    feedbacks = [
+        feedback for item in (current, view, *results)
+        if isinstance(feedback := item.get("evidence_access_feedback"), dict)
+    ]
+    identities = {}
+
+    def record(layer: str, ref: str, row: dict) -> None:
+        digest = sha256(dumps(row, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        identities[layer, ref, digest] = {
+            "layer": layer, "ref": ref, "content_sha256": digest,
+            **{key: row[key] for key in (
+                "version", "version_ref", "snapshot_version", "mechanism_version", "observation_id",
+            ) if key in row},
+        }
+
+    for row in (
+        *view.get("evidence_summary", ()),
+        *(feedback.get("normalized_evidence") or {} for feedback in feedbacks),
+    ):
+        if row.get("fact") and row.get("evidence_id"):
+            record("normalized_evidence", row["evidence_id"], row)
+
+    for graph in (view.get("cognition_graph") or {}, *(row.get("cognition_graph") or {} for row in feedbacks)):
+        for row in graph.get("nodes", ()):
+            if row.get("statement") or row.get("mechanism"):
+                record("cognition", row["ref"], row)
+    for row in (view.get("epistemic_state") or {}).get("hypotheses", ()):
+        if row.get("mechanism"):
+            record("cognition", row["ref"], row)
+
+    for projection in (view.get("topology") or {}, *(
+        row for row in feedbacks if row.get("operation") == "query_topology"
+    )):
+        for row in (*projection.get("nodes", ()), *projection.get("edges", ()),
+                    projection.get("node"), projection.get("edge")):
+            if isinstance(row, dict) and row.get("id"):
+                record("topology", row["id"], row)
+    return list(identities.values())
 
 
 def compact_interactions(
@@ -183,6 +227,7 @@ class ModelDelivery:
     authorize_wire: Callable[[], None] | None = None
     annotate: Callable[[dict, tuple[dict, ...]], None] | None = None
     validate_material: Callable[[dict, tuple[dict, ...]], None] | None = None
+    actor: str | None = None
 
     def check_wire_authority(self, messages: Sequence[dict]) -> None:
         try:

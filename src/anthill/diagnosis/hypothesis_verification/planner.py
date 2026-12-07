@@ -341,6 +341,7 @@ class ModelVerificationPlanner:
                     recent=self._recent, known_tools=self._known_tools,
                     authorize_wire=self._check_dispatch, annotate=self._annotate_wire,
                     validate_material=self._authorize_wire_material,
+                    actor=call.assignment_ref,
                 )
                 try:
                     messages = []

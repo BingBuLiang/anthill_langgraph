@@ -2,6 +2,7 @@
 
 import json
 
+import httpx
 import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import CONFIG, LOCALIZATION, SCOPING, completion, events, run_case, tools_reply
@@ -21,12 +22,14 @@ from anthill.network.environment import LabEnvironment
 @pytest.mark.parametrize("scenario", [
     "supported", "refuted", "undetermined", "premise", "revised", "stale", "forged", "commit_failed",
     "claim_basis", "wrong_target", "forged_citation", "id_only", "scope_revised", "relation_only", "scoping_history", "unexplained",
+    "delivery_retry", "delivery_interrupted",
 ])
 async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenario):
     refs = {}
     general = []
     verifier = []
     errors = []
+    report_attempts = []
     independent_status = {
         "refuted": "REFUTED", "undetermined": "UNDETERMINED", "relation_only": None,
     }.get(scenario, "SUPPORTED")
@@ -135,6 +138,12 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 "status": independent_status, "rationale": rationale,
                 "basis_refs": [refs.get("claim", refs["hva_receipt"])],
             })
+
+        if len(general) == 4 and scenario in {"delivery_retry", "delivery_interrupted"}:
+            report_attempts.append(payload["feedback"])
+            refs["report"] = payload["feedback"]["report_ref"]
+            if len(report_attempts) == 1 or scenario == "delivery_interrupted":
+                return httpx.Response(503, json={"error": "controlled REPORT delivery failure"})
 
         general.append(payload)
         turn = len(general)
@@ -293,11 +302,21 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         return
     [report] = events(result, "verification_report")
     deliveries = events(result, "verification_report_delivered")
-    assert len(deliveries) == int(scenario != "id_only")
+    assert len(deliveries) == int(scenario not in {"id_only", "delivery_interrupted"})
     assert report["report_ref"] == refs["report"]
     if deliveries:
         assert deliveries[0]["report_ref"] == report["report_ref"]
     assert report["assignment_ref"] == events(result, "verification_started")[0]["assignment_ref"]
+    if scenario in {"delivery_retry", "delivery_interrupted"}:
+        assert len(events(result, "verification_started")) == 1
+        assert len(events(result, "verification_assignment")) == 1
+        if scenario == "delivery_retry":
+            assert len(report_attempts) == 2
+            assert report_attempts[0] == report_attempts[1]
+            assert ":retry:" in deliveries[0]["invocation"]
+        else:
+            assert len(report_attempts) > 1
+            assert report_attempts == [report_attempts[0]] * len(report_attempts)
     assert report.get("conclusion") == independent_status and "accepted_assessments" not in report
     assert refs["hva_receipt"] != refs["gda_receipt"]
     if scenario == "relation_only":
@@ -323,7 +342,25 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             assert tx.scope(result.case_id).revision > report["scope_revision"]
             assert not tx.invalidations(result.case_id, refs["anchor"])
             assert any(row["kind"] == "scope_revised" for row in journal)
-    if scenario in {"supported", "forged", "claim_basis", "scoping_history"}:
+    if scenario == "delivery_interrupted":
+        assert result.status is CaseStatus.FAILED and not result.diagnosis_result
+        restarted = VerificationCaseApplication(
+            environment=LabEnvironment(lab_name="offline", docker_endpoint="unused",
+                                       docker_cli="/unavailable-device-transport"),
+            domain_store=SQLiteDomainStore(store.path, read_only=True), allow_model_raw_output=True,
+        )
+        recovered = await restarted.recover_diagnosis(
+            result.case_id, current_epochs=ContextEpochs(
+                config_epoch=observation.payload["config_epoch"],
+                state_epoch=observation.payload["state_epoch"],
+            ),
+        )
+        [projection] = recovered["current_epistemic"]["verification_reports"]
+        assert projection["report_ref"] == report["report_ref"]
+        assert not projection["delivered"] and not projection["eligible_for_rca"]
+        assert recovered["current_epistemic"]["metrics"]["llm_calls"] == 0
+        return
+    if scenario in {"supported", "forged", "claim_basis", "scoping_history", "delivery_retry"}:
         assert result.status == CaseStatus.COMPLETED, result.rendered_answer
         assert result.diagnosis_result.proposal.report_refs == (refs["report"],)
         assert result.diagnosis_result.anchor_bindings[refs["hypothesis"]].span is not None
@@ -376,6 +413,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
     assert projection["eligible_for_rca"] is (scenario in {
         "supported", "forged", "claim_basis", "scoping_history", "unexplained",
         "wrong_target", "forged_citation",
+        "delivery_retry",
     })
     if scenario == "supported":
         revoked = VerificationCaseApplication(

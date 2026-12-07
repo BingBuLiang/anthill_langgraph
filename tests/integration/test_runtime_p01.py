@@ -2,6 +2,8 @@
 
 import json
 from dataclasses import replace
+from hashlib import sha256
+from sqlite3 import OperationalError
 
 import httpx
 import openai
@@ -14,7 +16,7 @@ from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import DELEGATED_SCOPING_LIMITS, ScopingLimits
 from anthill.case.policies.resolution import HostPolicy
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.infrastructure.agent_backends import structured_openai
@@ -149,6 +151,7 @@ async def test_gda_completion_acknowledges_exact_material_before_tool_parsing(
         monkeypatch.setattr(DiagnosisContextProjector, "model_input", crop)
 
     requests = []
+    bodies = []
     material = {}
 
     def provider(request):
@@ -158,6 +161,7 @@ async def test_gda_completion_acknowledges_exact_material_before_tool_parsing(
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
         requests.append(payload)
+        bodies.append(sha256(request.content).hexdigest())
         pack = payload["context_pack"]
         match len(requests):
             case 1:
@@ -207,6 +211,10 @@ async def test_gda_completion_acknowledges_exact_material_before_tool_parsing(
         [receipt] = received
         assert receipt["receipt_id"] == material["receipt"]
         assert receipt["invocation"] == "diagnosis:2"
+        [attempt] = [row for row in events(result, "model_response_acknowledged")
+                     if row["invocation"] == receipt["invocation"]]
+        assert attempt["actor"] == receipt["actor"]
+        assert attempt["sdk_body_sha256"] == bodies[2]
         assert result.context_pack.epistemic_state.hypotheses[0].ref == "H"
     with store.transaction(write=False) as tx:
         [source] = tx.observations(result.case_id)
@@ -240,7 +248,9 @@ async def test_gda_completion_acknowledges_exact_material_before_tool_parsing(
         assert recovered["current_epistemic"]["metrics"]["llm_calls"] == 0
 
 
-@pytest.mark.parametrize("failure", ["timeout", "connection", "invalid_completion", "byte_budget", "invalidated"])
+@pytest.mark.parametrize("failure", [
+    "timeout", "connection", "invalid_completion", "byte_budget", "invalidated", "shrunk",
+])
 async def test_gda_unconfirmed_request_retries_under_budget_and_keeps_prior_delivery(
     tmp_path, monkeypatch, failure,
 ):
@@ -275,6 +285,10 @@ async def test_gda_unconfirmed_request_retries_under_budget_and_keeps_prior_deli
             assert feedback["code"] == "MODEL_RAW_BYTES_EXHAUSTED"
             assert "windows" not in feedback
             return tools_reply("abstain", {"reason": "Retry raw budget exhausted"})
+        if failure == "shrunk" and len(turns) == 5:
+            assert [(row["start_byte"], row["end_byte"])
+                    for row in payload["evidence_working_set"]] == [(24, 48)]
+            return tools_reply("abstain", {"reason": "Received the remaining requested range."})
         window = next(row for row in payload["evidence_working_set"] if row["start_byte"] == 24)
         failed.append(window["receipt_id"])
         if failure == "invalidated":
@@ -287,20 +301,27 @@ async def test_gda_unconfirmed_request_retries_under_budget_and_keeps_prior_deli
             raise httpx.ConnectError("controlled loss", request=request)
         raise httpx.ReadTimeout("controlled loss", request=request)
 
-    limit = 48 if failure == "byte_budget" else 1024
+    limit = {"byte_budget": 48, "shrunk": 96}.get(failure, 1024)
     result, store = await run_case(tmp_path, monkeypatch, provider, quotas={
         BudgetResource.LLM_CALL: 8, BudgetResource.MODEL_RAW_BYTES: limit,
     })
-    expected = CaseStatus.ABSTAINED if failure == "byte_budget" else CaseStatus.FAILED
+    expected = CaseStatus.ABSTAINED if failure in {"byte_budget", "shrunk"} else CaseStatus.FAILED
     assert result.status == expected, result.rendered_answer
-    assert len(turns) == {"byte_budget": 5, "invalidated": 4}.get(failure, 7)
+    assert len(turns) == {"byte_budget": 5, "invalidated": 4, "shrunk": 5}.get(failure, 7)
     assert len(set(failed)) == 1
-    [receipt] = events(result, "evidence_window_delivered")
+    receipt, *later = events(result, "evidence_window_delivered")
     assert receipt["receipt_id"] not in failed
     assert receipt["invocation"] == "diagnosis:2"
     retry = [row for row in events(result, "evidence_working_set_dispatched") if ":retry:" in row["invocation"]]
-    assert len(retry) == {"byte_budget": 0, "invalidated": 0}.get(failure, 3)
-    if retry:
+    assert len(retry) == {"byte_budget": 0, "invalidated": 0, "shrunk": 1}.get(failure, 3)
+    if failure == "shrunk":
+        [confirmed] = later
+        assert confirmed["invocation"] == retry[0]["invocation"]
+        assert confirmed["new_coverage_bytes"] == retry[0]["raw_bytes"] == 24
+        assert (confirmed["start_byte"], confirmed["end_byte"]) == (24, 48)
+    else:
+        assert not later
+    if retry and failure != "shrunk":
         assert retry[0]["raw_bytes"] == 48
     if failure == "invalidated":
         assert events(result, "diagnosis_stopped")[-1]["reason"] == "DIAGNOSIS_RETRY_CONTEXT_CHANGED"
@@ -1327,7 +1348,7 @@ async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch):
     assert budget.used[BudgetResource.NETWORK_READ] == 1
 
 
-@pytest.mark.parametrize("interrupt", ["retry", "cancel", "input_limit"])
+@pytest.mark.parametrize("interrupt", ["retry", "cancel", "cancel_before_send", "input_limit", "sqlite"])
 async def test_gda_sdk_working_set_charges_each_dispatch_and_only_confirms_envelope(
     tmp_path, monkeypatch, interrupt,
 ):
@@ -1335,6 +1356,23 @@ async def test_gda_sdk_working_set_charges_each_dispatch_and_only_confirms_envel
 
     gda_requests = []
     retries = []
+    body_hashes = []
+
+    async def cancel_before_send(request):
+        actual = json.loads(request.content)
+        if interrupt == "cancel_before_send" and len(gda_requests) == 2 and "tools" in actual:
+            assert json.loads(actual["messages"][-1]["content"])["evidence_working_set"]
+            raise CancelledError
+
+    if interrupt == "sqlite":
+        append = DomainTransaction.append_diagnosis_event
+
+        def fail_receipt(tx, case_id, sequence, event):
+            if event["kind"] == "evidence_window_delivered":
+                raise OperationalError("controlled delivery write failure")
+            append(tx, case_id, sequence, event)
+
+        monkeypatch.setattr(DomainTransaction, "append_diagnosis_event", fail_receipt)
 
     def provider(request):
         wire = json.loads(request.content)
@@ -1343,6 +1381,7 @@ async def test_gda_sdk_working_set_charges_each_dispatch_and_only_confirms_envel
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
         gda_requests.append(payload)
+        body_hashes.append(sha256(request.content).hexdigest())
         if len(gda_requests) == 1:
             return tools_reply("read_network", READ_ROUTE)
         if len(gda_requests) == 2:
@@ -1358,6 +1397,11 @@ async def test_gda_sdk_working_set_charges_each_dispatch_and_only_confirms_envel
             retries.append(window["receipt_id"])
             if interrupt == "cancel":
                 raise CancelledError
+            if interrupt == "sqlite":
+                return tools_reply("propose_hypotheses", {"hypotheses": [{
+                    "ref": "local:H", "mechanism": "Local route", "rationale": "Controlled fixture",
+                    "basis_refs": ["receipt:" + window["receipt_id"]],
+                }]})
             if len(gda_requests) == 3:
                 return httpx.Response(503, json={"error": "controlled provider failure"})
             return tools_reply("propose_hypotheses", {"hypotheses": []})
@@ -1365,9 +1409,9 @@ async def test_gda_sdk_working_set_charges_each_dispatch_and_only_confirms_envel
         assert window["receipt_id"] == retries[0]
         return tools_reply("abstain", {"reason": "Controlled termination."})
 
-    if interrupt == "cancel":
+    if interrupt in {"cancel", "cancel_before_send"}:
         with pytest.raises(CancelledError):
-            await run_case(tmp_path, monkeypatch, provider)
+            await run_case(tmp_path, monkeypatch, provider, sdk_request_hooks=(cancel_before_send,))
     else:
         result, _ = await run_case(tmp_path, monkeypatch, provider)
         assert result.status is (CaseStatus.ABSTAINED if interrupt == "retry" else CaseStatus.FAILED)
@@ -1377,6 +1421,9 @@ async def test_gda_sdk_working_set_charges_each_dispatch_and_only_confirms_envel
         _, budget = tx.budget("case:p01", "VERIFICATION")
     dispatched = [row["payload"] for row in events if row["kind"] == "evidence_working_set_dispatched"]
     delivered = [row["payload"] for row in events if row["kind"] == "evidence_window_delivered"]
+    acknowledged = [row["payload"] for row in events
+                    if row["kind"] == "model_response_acknowledged"
+                    and row["payload"]["invocation"].startswith("diagnosis:2")]
     assert budget.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == sum(row["raw_bytes"] for row in dispatched)
     if interrupt == "retry":
         assert len(set(retries)) == 1
@@ -1384,12 +1431,18 @@ async def test_gda_sdk_working_set_charges_each_dispatch_and_only_confirms_envel
         assert [row["invocation"] for row in delivered] == ["diagnosis:2:retry:1"]
         assert budget.used[BudgetResource.MODEL_RAW_BYTES] == 72
         assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 1
+        assert [row["sdk_body_sha256"] for row in acknowledged] == [body_hashes[3]]
+        assert [row["transport_attempt"] for row in acknowledged] == [2]
     elif interrupt == "cancel":
         assert [row["invocation"] for row in dispatched] == ["diagnosis:2"]
+        assert not delivered and not acknowledged
+    elif interrupt == "sqlite":
+        assert [row["sdk_body_sha256"] for row in acknowledged] == [body_hashes[2]]
         assert not delivered
+        assert not any(row["kind"] == "cognition_committed" for row in events)
     else:
         assert len(gda_requests) == 2
-        assert not dispatched and not delivered
+        assert not dispatched and not delivered and not acknowledged
 
 
 async def test_gda_sdk_reprojection_and_repeat_do_not_reset_no_progress(tmp_path, monkeypatch):

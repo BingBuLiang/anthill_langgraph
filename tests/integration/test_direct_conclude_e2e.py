@@ -5,6 +5,7 @@ from native_tool_fixture import native_call
 from test_p4_a_1_vertical_slices import DirectRouteModel, IndependentRouteModel, _app
 from test_p4_a_2_vertical_slices import event_rows
 
+from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.diagnosis import AlternativeJudgment, DecisionBasis, FaultAnchor
 from anthill.contracts.enums import CaseStatus
@@ -84,8 +85,19 @@ async def test_invalid_conclusion_has_specific_feedback(tmp_path, fault):
     )
 
 
-@pytest.mark.parametrize("load_skill", [False, True])
-async def test_vrrp_checklist_is_loaded_on_request(tmp_path, load_skill):
+@pytest.mark.parametrize("mode", ["unloaded", "delivered", "cropped"])
+async def test_vrrp_checklist_is_loaded_on_request(tmp_path, monkeypatch, mode):
+    load_skill = mode != "unloaded"
+    if mode == "cropped":
+        model_input = DiagnosisContextProjector.model_input
+
+        def without_skill_body(self, context):
+            payload = model_input(self, context)
+            payload.pop("knowledge_slices", None)
+            return payload
+
+        monkeypatch.setattr(DiagnosisContextProjector, "model_input", without_skill_body)
+
     class VrrpModel:
         def __init__(self):
             self.calls = 0
@@ -106,9 +118,12 @@ async def test_vrrp_checklist_is_loaded_on_request(tmp_path, load_skill):
             else:
                 assert load_skill and self.calls == 2
                 assert pack["skill_feedback"]["status"] == "LOADED"
-                [skill] = pack["knowledge_slices"]
-                assert skill["skill_id"] == "diagnostic.vrrp"
-                assert "real interface address" in skill["content"]
+                if mode == "cropped":
+                    assert not pack.get("knowledge_slices")
+                else:
+                    [skill] = pack["knowledge_slices"]
+                    assert skill["skill_id"] == "diagnostic.vrrp"
+                    assert "real interface address" in skill["content"]
             return schema.model_validate({"action": {
                 "kind": "ABSTAIN", "reason": "Peer observations have not been collected.",
             }})
@@ -125,4 +140,4 @@ async def test_vrrp_checklist_is_loaded_on_request(tmp_path, load_skill):
     deliveries = event_rows(result, "diagnosis_knowledge_delivered")
     vrrp_refs = [ref for delivery in deliveries for ref in delivery["knowledge_refs"]
                  if ref.startswith("diagnostic.vrrp:SKILL@")]
-    assert bool(vrrp_refs) is load_skill
+    assert bool(vrrp_refs) is (mode == "delivered")

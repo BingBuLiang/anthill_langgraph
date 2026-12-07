@@ -29,6 +29,7 @@ from anthill.diagnosis.agents.structured import (
     RECENT_INTERACTION_LIMIT,
     model_delivery,
     compact_interactions, request_material,
+    delivered_reference_identities,
     verification_model_call,
 )
 from anthill.diagnosis.agents.validation import invalid_output, schema_issue
@@ -244,7 +245,9 @@ class OpenAIStructuredModel:
             retries = min(retries, delivery.max_retries)
         for attempt in range(retries + 1):
             try:
-                return await self._propose_once(role, instructions, payload, schema, tools=tools)
+                return await self._propose_once(
+                    role, instructions, payload, schema, tools=tools, transport_attempt=attempt + 1,
+                )
             except ModelCallFailed as exc:
                 delay = 2 ** attempt
                 if (
@@ -266,7 +269,7 @@ class OpenAIStructuredModel:
 
     async def _propose_once(
         self, role: str, instructions: str, payload: object, schema: type[BaseModel] | None,
-        *, tools: list[dict] | None = None,
+        *, tools: list[dict] | None = None, transport_attempt: int = 1,
     ):
         try:
             import httpx
@@ -294,10 +297,10 @@ class OpenAIStructuredModel:
         if seconds <= 0:
             raise ModelCallFailed("LLM_CASE_DEADLINE")
         key = call.call_id if call else f"llm:{self._call_count + 1}"
-        binding: dict[str, JsonValue] = {"call_id": key}
+        binding: dict[str, JsonValue] = {"call_id": key, "transport_attempt": transport_attempt}
         delivery = model_delivery.get()
         if delivery is not None and delivery.role == role:
-            binding["invocation"] = delivery.invocation
+            binding.update(invocation=delivery.invocation, actor=delivery.actor or role)
         if call:
             binding.update(
                 case_id=call.case_id, goal_id=call.goal_id,
@@ -317,6 +320,7 @@ class OpenAIStructuredModel:
         raw = None
         json_repair_kind = None
         provider_http_status: int | None = None
+        sent_messages: list[dict] | None = None
         system = schema_json = ""
         content = b""
         try:
@@ -417,8 +421,8 @@ class OpenAIStructuredModel:
                 if delivery is not None and delivery.role == role and delivery.authorize_wire is not None:
                     delivery.check_wire_authority(messages)
                 async def authorize_http(request: httpx.Request) -> None:
-                    nonlocal dispatched, wire_block
-                    if delivery is not None and delivery.role == role and delivery.authorize_wire is not None:
+                    nonlocal dispatched, wire_block, sent_messages
+                    if delivery is not None and delivery.role == role:
                         try:
                             actual = json.loads(request.content)
                             if actual.get("messages") != messages or actual.get("tools") != tools:
@@ -427,6 +431,7 @@ class OpenAIStructuredModel:
                                     stage="HOST_DISPATCH",
                                 )
                             delivery.check_wire_authority(actual["messages"])
+                            sent_messages = actual["messages"]
                         except ModelCallFailed as exc:
                             wire_block = exc
                             self._trace.append("model_wire_blocked", {
@@ -443,8 +448,9 @@ class OpenAIStructuredModel:
                     if not precharged:
                         self.budget.reserve(key, quota)
                         self.budget.commit(key, quota)
-                    if delivery is not None and delivery.role == role:
-                        delivery.dispatch(messages)
+                    if sent_messages is not None:
+                        delivery.dispatch(sent_messages)
+                    binding["sdk_body_sha256"] = sha256(request.content).hexdigest()
                     current_input, paired_results = request_material(messages)
                     evidence_feedback = [
                         feedback for item in (current_input, *paired_results)
@@ -531,7 +537,10 @@ class OpenAIStructuredModel:
             finish_reason = getattr(choice, "finish_reason", None)
             if delivery is not None and delivery.role == role:
                 trusted = (
-                    isinstance(completion_id, str) and bool(completion_id.strip())
+                    dispatched and sent_messages is not None
+                    and isinstance(choices, list) and len(choices) == 1
+                    and getattr(choice, "index", None) == 0
+                    and isinstance(completion_id, str) and bool(completion_id.strip())
                     and getattr(completion, "object", None) == "chat.completion"
                     and getattr(message, "role", None) == "assistant"
                     and finish_reason in {
@@ -543,7 +552,14 @@ class OpenAIStructuredModel:
                         "INCOMPLETE_MODEL_RESPONSE", stage="MODEL_TRANSPORT", retryable=True,
                     )
                 confirming = True
-                delivery.acknowledge(messages)
+                # Persist the successful attempt before any content-specific receipts
+                # or actions. A crash during confirmation leaves only committed facts.
+                self._trace.append("model_response_acknowledged", {
+                    **binding, "role": role, "request_id_sha256": request_id,
+                    "response_id_sha256": response_id, "finish_reason": finish_reason,
+                    "reference_identities": delivered_reference_identities(sent_messages),
+                })
+                delivery.acknowledge(sent_messages)
                 confirming = False
             if completion_usage := getattr(completion, "usage", None):
                 usage = _usage_tokens(completion_usage)

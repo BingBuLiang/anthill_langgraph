@@ -56,6 +56,7 @@ from anthill.contracts.context_pack import (
     ContextPack,
     ContextPackFocus,
     EpochMatch,
+    KnowledgeSlice,
     ReadFeedback,
 )
 from anthill.contracts.enums import (
@@ -539,7 +540,6 @@ class _VerificationAssignmentSession:
         self.handoff_states: list[tuple] = []
         self.verifier_pool_feedback: dict[str, tuple] = {}
 
-        self.projected_knowledge: tuple[str, ...] = ()
         self.knowledge_deliveries: list[tuple[str, ...]] = []
 
 
@@ -1178,11 +1178,14 @@ class _VerificationAssignmentSession:
                         and feedback.get("epoch_match") != "HISTORICAL"):
                     self.delivered_verifier_evidence.add(normalized["evidence_id"])
                     self.verifier_material_in_context.add(normalized["evidence_id"])
-        if context.get("knowledge_slices") and self.projected_knowledge and (
-            not self.knowledge_deliveries
-            or self.knowledge_deliveries[-1] != self.projected_knowledge
+        delivered_knowledge = tuple(
+            self.verifier_skills.canonical_ref(KnowledgeSlice.model_validate(row))
+            for row in context.get("knowledge_slices", ()) if row.get("content")
+        )
+        if delivered_knowledge and (
+            not self.knowledge_deliveries or delivered_knowledge != self.knowledge_deliveries[-1]
         ):
-            self.knowledge_deliveries.append(self.projected_knowledge)
+            self.knowledge_deliveries.append(delivered_knowledge)
 
     def note_new_material(self, refs: tuple[str, ...], invocation: str) -> None:
         if not refs:
@@ -1262,9 +1265,6 @@ class _VerificationAssignmentSession:
                 material.append_once(row)
         catalog, omitted_catalog = self.verifier_skills.catalog()
         slices, omitted_slices = self.verifier_skills.slices()
-        self.projected_knowledge = tuple(
-            self.verifier_skills.canonical_ref(item) for item in slices
-        )
         feedback = self.verifier_feedback
         if feedback is not None and self.verifier_access is not None:
             feedback = feedback.model_copy(

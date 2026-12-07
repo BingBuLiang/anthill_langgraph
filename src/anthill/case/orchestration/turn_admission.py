@@ -43,6 +43,7 @@ from anthill.contracts.case import SymptomType
 from anthill.contracts.cognition import BoundRef, Producer, ReviseHypothesis
 from anthill.contracts.context_pack import (
     EpochMatch,
+    KnowledgeSlice,
 )
 from anthill.contracts.diagnosis import (
     DiagnosisResult,
@@ -878,10 +879,10 @@ class TurnAdmissionService:
         )
         feedback = wire.get("evidence_access_feedback")
         note_topology_delivery(session.request_cognition_versions, wire.get("topology", {}))
+        handoff = wire.get("scoping_result") or {}
         if (
             self.projector.general_scoping is not None
-            and (wire.get("scoping_result") or {}).get("delegation_id")
-            == self.projector.general_scoping.delegation_id
+            and handoff.get("delegation_id") == self.projector.general_scoping.delegation_id
             and self.projector.general_scoping.delegation_id != self.scoping.delivered_scoping_id
         ):
             session.trace.append(
@@ -891,10 +892,10 @@ class TurnAdmissionService:
                     "case_revision": session.case.revision,
                     "diagnosis_revision": int(invocation.split(":")[1]),
                     "invocation": invocation,
-                    "topology_refs": (wire.get("scoping_result") or {}).get("topology_refs", []),
-                    "observation_refs": list(self.projector.general_scoping.observation_refs),
-                    "evidence_refs": list(self.projector.general_scoping.evidence_refs),
-                    "span_refs": list(self.projector.general_scoping.span_refs),
+                    "topology_refs": handoff.get("topology_refs", []),
+                    "observation_refs": handoff.get("observation_refs", []),
+                    "evidence_refs": handoff.get("evidence_refs", []),
+                    "span_refs": handoff.get("span_refs", []),
                 },
             )
             self.scoping.delivered_scoping_id = self.projector.general_scoping.delegation_id
@@ -955,12 +956,15 @@ class TurnAdmissionService:
             if not isinstance(item, dict) or item.get("operation") != "query_topology":
                 continue
             note_topology_delivery(session.request_cognition_versions, item)
-        if self.projector.general_knowledge:
+        if slices := wire.get("knowledge_slices"):
             session.trace.append(
                 "diagnosis_knowledge_delivered",
                 {
                     "invocation": invocation,
-                    "knowledge_refs": list(self.projector.general_knowledge),
+                    "knowledge_refs": [
+                        session.skill_state.canonical_ref(KnowledgeSlice.model_validate(row))
+                        for row in slices if row.get("content")
+                    ],
                 },
             )
         general_basis = {

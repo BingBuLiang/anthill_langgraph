@@ -69,7 +69,6 @@ class DiagnosisContextProjector:
     scoping: ScopingContext
     progress: ProgressAndStallTracker
     probe_gw: GatekeepingReadGateway
-    general_knowledge: tuple[str, ...] = ()
     general_scoping: ScopingResult | None = None
     model_snapshot: tuple[int, int, str] | None = None
     model_context: ContextPack | None = None
@@ -644,9 +643,6 @@ class DiagnosisContextProjector:
         session = self.session
         self.model_context = context
         self.general_scoping = context.scoping_result
-        self.general_knowledge = tuple(
-            session.skill_state.canonical_ref(item) for item in context.knowledge_slices
-        )
         if context.read_feedback is not None:
             session.trace.append(
                 "diagnosis_read_context",
