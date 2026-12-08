@@ -85,10 +85,10 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
                 "purpose": "Observe the neighbor state suggested by investigation guidance.",
             }})
         if general == 5:
-            return tools_reply("submit_claims", {"claims": [{
-                "ref": "local:neighbor", "statement": "The local neighbor is in ExStart.",
-                "status": "SUPPORTED", "rationale": "Try treating reference material as field evidence.",
-                "basis_refs": ["skill:protocol.ospf"],
+            return tools_reply("hypothesize", {"hypotheses": [{
+                "mechanism": "An adjacency failure may explain the symptoms.",
+                "fault_targets": ["CE"], "rationale": "Try treating reference material as field evidence.",
+                "grounds": ["skill:protocol.ospf"],
             }]})
         assert payload["admission_feedback"]["code"] == "EVIDENCE_NOT_FOUND"
         return tools_reply("abstain", {"reason": "A skill describes mechanisms but cannot establish current state."})

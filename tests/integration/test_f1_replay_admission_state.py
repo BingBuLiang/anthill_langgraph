@@ -26,10 +26,12 @@ async def test_rejected_span_does_not_commit_domain_delta(tmp_path, monkeypatch)
         payloads.append(json.loads(wire["messages"][-1]["content"]))
         if len(payloads) == 1:
             snapshots.append(snapshot())
-            return tools_reply("submit_claims", {"claims": [
-                {"ref": "local:first", "statement": "A local interface merits inspection."},
-                {"ref": "local:forged", "statement": "The interface contains this purported setting.",
-                 "basis_refs": ["span:synthetic-not-committed"]},
+            return tools_reply("hypothesize", {"hypotheses": [
+                {"mechanism": "A local interface setting might suppress the route.",
+                 "rationale": "Inspect the local route.", "fault_targets": ["CE"]},
+                {"mechanism": "A different setting might suppress the route.",
+                 "rationale": "Test an uncommitted reference.", "fault_targets": ["CE"],
+                 "grounds": ["span:synthetic-not-committed"]},
             ]})
         if len(payloads) == 2:
             snapshots.append(snapshot())
@@ -43,7 +45,7 @@ async def test_rejected_span_does_not_commit_domain_delta(tmp_path, monkeypatch)
     [rejected] = events(result, "diagnosis_turn_rejected")
     issue = rejected["admission_issue"]
     assert issue["code"] == "EVIDENCE_SPAN_NOT_FOUND" and not issue["committed"]
-    assert issue["field_path"] == "claims[1].basis_refs[0]"
+    assert issue["field_path"] == "hypotheses[1].basis_refs[0]"
     assert issue["invalid_refs"] == ["span:synthetic-not-committed"]
     feedback = payloads[1]["admission_feedback"]
     assert {key: feedback[key] for key in issue} == issue

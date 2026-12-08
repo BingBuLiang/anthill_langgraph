@@ -254,20 +254,12 @@ class ExperimentTransport:
         if turn == 4:
             refs = [row["evidence_ref"] for row in payload["evidence_working_set"]
                     if row["command"] == "display vrrp verbose"]
-            return [("claim", {"claims": [{
-                "statement": "Both local VRRP snapshots report Master for VRID 6 on Vlanif120.",
-                "rationale": "Both delivered local displays list Master for the same VRID.",
-                "status": "SUPPORTED", "basis_refs": refs,
-            }]})]
-        if turn == 5:
-            nodes = payload["context_pack"]["cognition_graph"]["nodes"]
-            [hypothesis] = [node for node in nodes if node["kind"] == "hypothesis"]
-            [claim] = [node for node in nodes if node["kind"] == "claim"]
+            [hypothesis] = payload["context_pack"]["epistemic_state"]["hypotheses"]
             return [("relate", {"relations": [{
-                "source_ref": claim["version_ref"], "target_ref": hypothesis["version_ref"],
+                "source_ref": ref, "target_ref": hypothesis["version_ref"],
                 "relation": "GROUNDS",
-                "reason": "The two local roles motivate investigation of the transport premise.",
-            }]})]
+                "reason": "The local role motivates investigation of the transport premise.",
+            } for ref in refs]})]
         return [STOP]
 
     def sdk(self):

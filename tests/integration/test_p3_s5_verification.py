@@ -10,7 +10,7 @@ import pytest
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.cognition import stage_cognition
 from anthill.case.orchestration.epistemic_state import EpistemicState
-from anthill.contracts.cognition import CognitionCommit, Producer, ReviseHypothesis
+from anthill.contracts.cognition import CognitionCommit, Producer, ReviseHypothesis, SubmitClaims
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation
@@ -148,23 +148,17 @@ async def test_s5_t2_claim_update_uses_the_new_observation(s5, tmp_path, scenari
             claims[s5.OBSERVED]["version_ref"], claims[precise]["version_ref"],
         ], "unresolved": ["The synthetic receive record is local to the stated capture interval."]})]
 
-    def gda(turn, payload, _):
+    def gda(turn, payload, menu):
+        assert "claim" not in menu
         subject = claim_rows(payload, key="context_pack")[precise]
         assert subject["version"] == 2
         if turn == 3:
             assert payload["feedback"]["status"] == status
             assert subject["evaluations"][0]["status"] == status
-            return [("claim", {"claims": [{
-                "ref": subject["version_ref"], "statement": "Attempt to rewrite the verifier's Claim.",
-            }]})]
-        if turn == 4:
-            return [("claim", {"claims": [{
-                "ref": subject["version_ref"], "status": "UNDETERMINED",
-                "rationale": "The GDA records its own uncertainty about this independent observation.",
-            }]})]
-        assert {entry["producer"]["role"] for entry in subject["evaluations"]} == {
-            "diagnosis.general", "diagnosis.verifier",
-        }
+            hypothesis = payload["context_pack"]["epistemic_state"]["hypotheses"][0]["version_ref"]
+            return [("revise", {"ref": hypothesis, "status": status, "rationale": reason,
+                                "basis_refs": [subject["version_ref"]],
+                                "report_refs": [payload["feedback"]["report_ref"]]})]
         return [("respond", {"decision": "abstain", "summary": "The controlled feedback exchange is complete."})]
 
     result, store = await s5.run(fixture, directory, offline_hva=hva, offline_gda=gda)
@@ -182,7 +176,7 @@ async def test_s5_t2_claim_update_uses_the_new_observation(s5, tmp_path, scenari
     [rejected] = [row for row in events(result, "verification_action_result")
                   if row["outcome"] == "REJECTED"]
     assert rejected["reason_codes"] == ["CLAIM_STALE"]
-    assert "CLAIM_STATEMENT_EDIT_FORBIDDEN" in str(events(result, "diagnosis_turn_rejected"))
+    assert not events(result, "diagnosis_turn_rejected")
 
     with store.transaction(write=False) as tx:
         journal = tx.diagnosis_events(result.case_id)
@@ -203,6 +197,31 @@ async def test_s5_t2_claim_update_uses_the_new_observation(s5, tmp_path, scenari
     for commit in history:
         state.record_cognition(commit)
     assert len(state.hypothesis_refs) == 1
+    settings = dict(
+        revision=0, task=case.task, devices=scope.devices,
+        resolve_material=lambda ref, field: ref,
+        current_material=lambda ref, field: ref,
+        bind_version=lambda ref, field, version, kind: ref.partition("@")[0],
+    )
+    general = Producer(role="diagnosis.general")
+    create = SubmitClaims(claims=({"ref": "local:legacy", "statement": precise,
+                                  "status": "UNDETERMINED", "rationale": "Historical evaluation."},))
+    old_commit, with_legacy = stage_cognition(
+        state, create, producer=general, tool_call=("test", "legacy"), **settings,
+    )
+    [legacy] = old_commit.claims
+    verifier = Producer(role="diagnosis.verifier", assignment_ref=identity)
+    edit = SubmitClaims(claims=({"ref": legacy.ref + "@1", "statement": "Rewrite a legacy Claim."},))
+    with pytest.raises(ContractViolation, match="CLAIM_STATEMENT_EDIT_FORBIDDEN"):
+        stage_cognition(with_legacy, edit, producer=verifier, tool_call=("test", "edit"), **settings)
+    assess = SubmitClaims(claims=({"ref": legacy.ref + "@1", "status": status,
+                                 "rationale": reason, "basis_refs": [new_basis]},))
+    independent, updated = stage_cognition(
+        with_legacy, assess, producer=verifier, tool_call=("test", "assess"), **settings,
+    )
+    assert not independent.claims and updated.claims[legacy.ref] == legacy
+    assert {evaluation.producer for evaluation in updated.claim_evaluations.values()
+            if evaluation.subject.ref == legacy.ref} == {general, verifier}
     with pytest.raises(ContractViolation, match="HYPOTHESIS_WRITE_FORBIDDEN"):
         stage_cognition(
             state, ReviseHypothesis(ref=state.hypothesis_refs[0], rationale="Forbidden"),

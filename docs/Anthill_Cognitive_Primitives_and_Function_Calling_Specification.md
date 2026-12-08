@@ -180,7 +180,7 @@ Tool Schema 仅描述 Agent-facing 合同；内部数据类型由适配层绑定
 | `structure_update` | 补充或纠正有来源的结构 | ✓ | ✓* | ✓* |
 | `hypothesize` | 创建未评价的候选机制 | — | ✓ | — |
 | `revise` | 修订既有全局 H | — | ✓ | — |
-| `claim` | 创建/修订/评价局部 Claim | — | ✓ | ✓ |
+| `claim` | 创建/修订/评价局部 Claim | — | — | ✓ |
 | `relate` | 为已存在认识建立证据作用 | — | ✓ | ✓ |
 | `verify` | 提交独立验证命题 | — | ✓ | — |
 | `request_scope` | 对确实不足的调查范围请求 Host 核定 | — | ✓* | ✓* |
@@ -492,7 +492,7 @@ claim:
 
 Host 为 create 发放稳定 C 引用，内部记录生产者和评价来源。若 `status` 有评价，明确实际理由；不得只凭任意非空引用便宣称确定性语义正确。grounds 是中性来源记录，不自动生成方向性 SUPPORTS；若希望表明方向，可通过 `relate`。未评价 C 可以保存有价值的待查认识，但不能充当已核实事实。修改 statement 时旧评价不自动适用于新语义；按 02 版本边界处理。其他 Agent 可以提出不同 Claim 或对既有版本给自己的评价，不覆盖他者内容。具体既有 Claim 更新权限与版本落点需源码映射确认，若不支持合法同对象修改，可在目标审查中选择新 Claim 表达修订，不另建版本管理器。
 
-`claim` 每次处理一个目标，避免在一个大型 `submit_claims` 中同时维护多个创建 alias、更新、跨对象边与评估字段。它可与后述 `relate` 配合，但对新生成 C 引用的关系必须等正式回执后再提交。Host 不能强制 HVA 在 report 前先造 C，也不能要求 GDA 为每行回显建立 Claim。
+`claim` 每次处理一个目标，避免在一个大型 `submit_claims` 中同时维护多个创建 alias、更新、跨对象边与评估字段。它可与后述 `relate` 配合，但对新生成 C 引用的关系必须等正式回执后再提交。Host 不能强制 HVA 在 report 前先造 C，GDA 使用已交付 Evidence 和已有 Claim 形成假设，常规菜单不提供 Claim 写入。
 
 ### 6.4 `relate` — 明确材料对目标认识的作用
 

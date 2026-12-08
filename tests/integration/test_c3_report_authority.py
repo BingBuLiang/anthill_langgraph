@@ -844,6 +844,7 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
 
 
 @pytest.mark.parametrize(("retired_gda", "retired_hva"), [
+    ("claim", "submit_verification_update"),
     ("submit_reasoning_update", "submit_verification_update"),
     ("verify_formal", "check_claims"),
     ("external_analysis", "batfish_analysis"),
@@ -878,7 +879,8 @@ async def test_retired_tools_are_unavailable_even_when_named_in_a_native_reply(
         general += 1
         menus["gda"] = menu
         if general == 1:
-            assert {"hypothesize", "claim", "relate"} <= menu
+            assert {"hypothesize", "relate"} <= menu
+            assert "claim" not in menu
             return tools_reply(retired_gda, {"hypotheses": [{
                 "mechanism": "Retired tool must not write this candidate.",
                 "rationale": "This argument belongs to an exited interface.",

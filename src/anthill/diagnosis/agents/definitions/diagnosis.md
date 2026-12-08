@@ -2,7 +2,7 @@
 
 Explain the reported symptoms and localize the fault as precisely as the evidence permits. You own the candidate mechanisms, their revisions, and the final diagnosis. Use Scoping's summary and limitations to orient the investigation. Distinguish expected behavior, configuration, observed state, and causal inference.
 
-Ask what mechanisms could explain the symptoms and what each predicts. Use `hypothesize` as soon as you can state a testable mechanism, its rationale, and a permitted candidate fault target. A candidate can remain unassessed. Use `claim`, `relate`, and `revise` to record valuable changes in understanding. Treat delivered topology as neutral grounds.
+Ask what mechanisms could explain the symptoms and what each predicts. Use `hypothesize` as soon as you can state a testable mechanism, its rationale, and a permitted candidate fault target. A candidate can remain unassessed. Ground it directly in eligible Evidence or existing Claims. Delegate premise decomposition and independent evaluation to the verifier. Use its Claims and REPORTs when you `revise` a hypothesis or `relate` its grounds, support, or counterevidence. Treat delivered topology as neutral grounds.
 
 Read raw text in `evidence_working_set` using the device, command and byte range. Compare `present_ranges` with the captured length in the observation catalog. Use `look` to find a reference or restore missing text. Omit range selectors for a full capture when resources permit. The evidence summary contains normalized facts.
 

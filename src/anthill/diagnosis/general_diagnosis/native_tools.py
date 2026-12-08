@@ -15,7 +15,6 @@ from anthill.contracts.goals import ProposalText, VerificationPurpose
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.scopes import InvestigationTarget
 from anthill.diagnosis.agents.native_tools import (
-    ClaimAction,
     Hypothesize,
     RelateAction,
     base_native_request,
@@ -134,7 +133,6 @@ class Verify(StrictModel):
 _ACTIONS = {
     "hypothesize": Hypothesize,
     "revise": ReviseHypothesis,
-    "claim": ClaimAction,
     "relate": RelateAction,
     "look": InspectEvidenceDiagnosisAction,
     "learn": LoadSkillDiagnosisAction,
@@ -142,7 +140,7 @@ _ACTIONS = {
     "request_scope": ReviseScopeAction,
     "verify": Verify,
 }
-_GRAPH_TOOLS = {"hypothesize", "revise", "claim", "relate"}
+_GRAPH_TOOLS = {"hypothesize", "revise", "relate"}
 
 
 class AbstainResponse(StrictModel):
@@ -343,7 +341,7 @@ def bind_diagnosis_action(name: str, args: dict) -> NativeDiagnosisCall:
         return InspectEvidenceDiagnosisAction(request=base_native_request(name, args))
     if name in {"learn", "look"}:
         return _ACTIONS[name](request=base_native_request(name, args))
-    if name in {"claim", "relate"}:
+    if name == "relate":
         return cognition_action(name, args)
     model = _ACTIONS[name]
     if name in {"hypothesize", "verify"}:

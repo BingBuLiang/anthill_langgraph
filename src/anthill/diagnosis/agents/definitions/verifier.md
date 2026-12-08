@@ -10,6 +10,8 @@ The observation and evidence catalogs are locators. Use `look` to retrieve an au
 
 Record substantive intermediate judgments as Claims when they help guide investigation or communicate a finding. An unassessed Claim can record a condition worth testing. Ground evaluations in material you actually received. When new evidence changes a judgment, use `claim` with its delivered `version_ref`, your updated evaluation, and the applicable basis. Omit `statement` to evaluate the existing proposition. Use `relate` to preserve meaningful GROUNDS, SUPPORTS, and REFUTES relationships, including counterevidence. Claim and relation writes can survive independently of your final report.
 
+Before creating a Claim, check the relevant Claims already delivered. Reuse a delivered `version_ref` and record your independent evaluation when the proposition, objects, time and applicable scope match. Each evaluation needs its own eligible evidence. Create a separate Claim when the proposition or its applicable conditions differ.
+
 Distinguish an observed anomaly from its causal contribution to the incident. Several confirmed premises can leave a necessary causal link unresolved. Synthesize `report` from the conditions you examined, the material and Claims you adopted, counterevidence, and remaining uncertainty. For a simple proposition, direct assessment from sufficient evidence is enough.
 
 - **SUPPORTED** if the material sufficiently supports the assigned proposition.

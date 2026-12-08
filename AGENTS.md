@@ -76,7 +76,7 @@ CaseLead、PathGoal 管理及 ScopePrior 机制退出生产。合法定向发现
 - GDA 独占全局 Hypothesis Set 的创建、修订与综合评价权。根据症状、环境及已有材料提出可能机制，允许竞争解释或并发故障解释存在。
 - 新假设只需要有意义的 `mechanism`、`rationale` 和非空合法的 `fault_targets`（候选归因对象，并非已经证实的根因）。在 C01 修订完成前保留这一既有约束；不由 Host 猜测或补全归因对象。允许 `status=None`、无方向性支持边、无中性依据引用；不得为了创建假设而凑证据或预先完成验证。显式提供的引用仍须合法。
 - GDA 判断什么命题最有判别价值，生成 VerificationGoal，选择调查顺序。无需事先列出完整 Claim 集、固定命令流程或形式化证明计划。Host 不替它计算语义最优调查目标。
-- GDA 可理解已有 Evidence、提出和评价有价值的 Claim、建立 Relation，也可在当前已授权的生产策略、权限及预算内补充读取；P2 已移除首交接 Read Gate，现行保护见 §5.5；但不能默认亲自承担全部深入验证，不能以自我评价替代完整 RCA 的 HVA 独立验证。
+- GDA 直接使用 Evidence 和已交付的 Claim 形成及修订假设，并可建立 Relation。常规 GDA 工具菜单不提供 Claim 写入。GDA 也可在当前已授权的生产策略、权限及预算内补充读取；P2 已移除首交接 Read Gate，现行保护见 §5.5；但不能默认亲自承担全部深入验证，不能以自我评价替代完整 RCA 的 HVA 独立验证。
 - 消费 HVA 的真实反馈，根据其支持、反证和局限修订认识、细化机制、转移调查方向或提出新假设。不得仅为了满足结案接口而机械引用报告。
 - GDA 作出最终完整诊断、部分诊断或主动弃权决策。未选假设不等于被证伪，不要求调查完所有候选，也不强制创建固定数量的假设。
 
@@ -84,7 +84,7 @@ CaseLead、PathGoal 管理及 ScopePrior 机制退出生产。合法定向发现
 
 - 围绕实际委派的目标，在任务授权范围内按需分解局部 Claim、消费 Host 已呈现的 Evidence/Topology、必要时采集新材料，结合 Skills 和协议知识形成独立评价。不把 Pool 当查询库。
 - 主动寻找可能反驳目标的材料及未解条件，不只是复述 GDA 的观点。能够复用已有合法材料时不强制重复物理读取；局部验证与完整机制验证均有价值，但必须区分其实际覆盖范围。
-- HVA 和 GDA 使用同一 E–C–H 认识工作区。可逐步提交有诊断价值的 Claim、评价、Relation，并复用已合法提交的认识继续调查。不要求所有推理步骤都写图；已提交的有效认识不因后续中断而消失。
+- HVA 和 GDA 使用同一 E–C–H 认识工作区。HVA 分解复杂命题，可逐步提交有价值的 Claim、评价和 Relation。优先复用条件和适用范围等价的已交付 Claim 版本，依据自己的合法交付独立评价。原子 Goal 可直接报告。不要求所有推理步骤都写图；已提交的有效认识不因后续中断而消失。
 - HVA 对所委派 Hypothesis 可以给出独立评价，但不能覆盖 GDA 的全局 Hypothesis 状态或接管最终决策。通过 `REPORT` 反馈目标评价、真实依据、理由、局限及相关图引用；不在 REPORT 中重复提交整张图。调查计划属于 HVA；在 P2 核定的 Assignment 范围内直接选择并调用合法只读工具，由 Host 核定，不由 GDA 预先列出精确命令剧本。
 - 不将 HVA 降级为字段校验器，不要求它为每条明显配置事实盖章，不因工具失败、材料缺失或预算耗尽判定命题为假。
 - HVA 有独立的证据交付边界。不能因 Scoping/GDA 已读过某原文就直接引用自身未合法收到的内容。
@@ -117,7 +117,7 @@ Network → Host / Network Tools → Evidence Pool
 | Evidence Pool                 | 真实原始观测、来源、稳定引用             | Host/Gateway 归档；Agent 请求采集，不管理账本 | 经 Workbench 呈现给获授权主体 |
 | Topology Pool                 | 当前 Case 的部分网络结构、关系及必要属性 | Host 有界推导；Scoping 等仅按既有授权补充 | 经 Workbench / `explore` 消费 |
 | ScopingResult                 | 环境摘要、未解问题、限制和材料交接       | Scoping；Host 保存实际足迹与交付            | GDA 及后续获授权调查         |
-| Claim / Relation              | 有诊断价值的局部命题、评价与证据推理关系 | GDA/HVA 按职责及任务范围提交                | GDA/HVA                      |
+| Claim / Relation              | 有诊断价值的局部命题、评价与证据推理关系 | HVA 提交 Claim 和独立评价；GDA/HVA 按任务范围提交 Relation                | GDA/HVA                      |
 | Hypothesis Set                | 候选机制及全局评价、修订                 | GDA 独占；HVA 独立评价经 REPORT 反馈        | GDA/HVA、终态输出            |
 | VerificationGoal / assignment | 具体委派目标、授权、运行状态             | GDA 提出；Host 绑定及派发                   | HVA、Host                    |
 | VerificationReport            | 对委派目标的独立评价、依据和执行结果     | HVA 提交语义；Host 绑定真实身份、目标与交付 | GDA、结案准入及审计          |

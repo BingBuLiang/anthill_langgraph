@@ -18,7 +18,7 @@ def call(name, args):
 
 def test_retired_writes_are_rejected_by_the_native_parser():
     tools = diagnosis_native_tools({})
-    for retired in ("submit_reasoning_update", "update_hypotheses", "update_interpretations",
+    for retired in ("claim", "submit_reasoning_update", "update_hypotheses", "update_interpretations",
                     "update_critical_unknowns", "update_question_dispositions", "reassess"):
         with pytest.raises(ModelCallFailed) as failure:
             diagnosis_native_action(call(retired, {}), tools)
@@ -34,7 +34,7 @@ def test_semantic_schema_appears_only_in_its_update_tool():
     candidate = tools["hypothesize"]["$defs"]["Candidate"]
     assert set(candidate["required"]) == {"mechanism", "rationale", "fault_targets"}
     assert not {"ref", "status", "supports", "questions"} & candidate["properties"].keys()
-    assert set(tools["claim"]["properties"]) == {"claims"}
+    assert "claim" not in tools
     assert set(tools["relate"]["properties"]) == {"relations"}
 
 
@@ -77,7 +77,8 @@ def test_unavailable_network_budget_hides_physical_read_tool_only():
     names = {item["function"]["name"] for item in tools}
     assert "observe" not in names
     assert {"look", "learn", "request_discovery", "verify",
-            "hypothesize", "revise", "claim", "relate"} <= names
+            "hypothesize", "revise", "relate"} <= names
+    assert "claim" not in names
 
 
 def test_wire_schemas_have_resolvable_references():

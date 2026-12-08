@@ -97,7 +97,9 @@ async def test_frozen_pipeline(
             cwd=acceptance.ROOT, encoding="utf-8",
         )
         if prompt == "baseline":
-            assert instructions == (acceptance.ROOT / acceptance.GDA_PROMPT).read_text()
+            assert "Use `claim`" in instructions
+            instructions = (acceptance.ROOT / acceptance.GDA_PROMPT).read_text()
+            assert "Use `claim`" not in instructions
         else:
             assert "`hypothesize` and `claim` require separate responses" in instructions
             assert "what would distinguish an alternative" in instructions
@@ -107,6 +109,7 @@ async def test_frozen_pipeline(
             wire = private_inputs.sdk_record(directory, row["sdk"], "request")["body"]
             if row["role"] == "gda":
                 assert wire["messages"][0]["content"] == expected
+                assert "claim" not in {tool["function"]["name"] for tool in wire["tools"]}
             if row["role"] == "hva":
                 verifier = acceptance.GDA_PROMPT.with_name("verifier.md")
                 assert wire["messages"][0]["content"] == (
@@ -121,10 +124,11 @@ async def test_frozen_pipeline(
         assert report["unresolved_conditions"] == source["delivery"]["unresolved"]
     assert all(ref.startswith("span:") for ref in report["basis_refs"])
     after = [row for row in audit["cognition"] if row["revision"] >= 2]
-    assert [bool(row["hypotheses"]) for row in after] == [True, False, False]
+    assert [bool(row["hypotheses"]) for row in after] == [True, False]
     assert after[0]["hypotheses"][0]["evidence_assessment"] is None
-    assert after[1]["claims"][0]["statement"].startswith("Both local VRRP snapshots")
-    assert after[2]["relations"][0]["relation"] == "GROUNDS"
+    assert not after[1]["claims"]
+    assert {row["relation"] for row in after[1]["relations"]} == {"GROUNDS"}
+    assert all(row["source"]["ref"].startswith("span:") for row in after[1]["relations"])
 
 
 async def test_provider_envelope_and_joint_budget(acceptance, tmp_path, monkeypatch):
