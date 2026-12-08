@@ -333,6 +333,17 @@ class DomainTransaction:
         )
         _check_cas(result.rowcount, "SCOPE", scope.case_id)
 
+    def material_watermarks(self, case_id: str) -> tuple[int, ...]:
+        """Identify appends to the existing immutable material and invalidation tables."""
+        return tuple(self._db.execute(
+            """SELECT
+                 (SELECT coalesce(max(rowid), 0) FROM observations WHERE case_id = :case),
+                 (SELECT coalesce(max(rowid), 0) FROM evidence WHERE case_id = :case),
+                 (SELECT coalesce(max(rowid), 0) FROM evidence_invalidations WHERE case_id = :case),
+                 (SELECT coalesce(max(rowid), 0) FROM evidence_spans WHERE case_id = :case)""",
+            {"case": case_id},
+        ).fetchone())
+
     def observations(self, case_id: str) -> tuple[ObservationRecord, ...]:
         rows = self._db.execute(
             "SELECT payload FROM observations WHERE case_id = ? ORDER BY rowid", (case_id,)

@@ -500,6 +500,9 @@ class _VerificationAssignmentSession:
             self.verifier_access.topology_devices = lambda: self.host.investigation_scope(self.assignment).devices
             self.verifier_access.path_query = lambda goal: self.verifier_path(goal)
             self.verifier_access.relations = self.verifier_relations
+            self.verifier_access.topology_query_stamp = lambda: self.runner.projector.topology_query_stamp(
+                self.verifier_access, lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
+            )
             self.verifier_access.cognition_graph = lambda refs: cognition_view(
                 session.epistemic, self.cognition_material,
                 hypothesis_refs=self.goal.hypothesis_refs, assignment_ref=self.assignment.assignment_ref,
@@ -1582,7 +1585,7 @@ class _VerificationAssignmentSession:
         rejection = self.verifier_access.rejection_code
         if call_id and (state := self.verifier_access.detach_feedback()) is not None:
             self.verifier_pool_feedback[call_id] = state
-        if feedback.get("status") in {"REUSED", "ALREADY_IN_CONTEXT"}:
+        if feedback.get("status") in {"REUSED", "ALREADY_IN_CONTEXT", "REUSED_QUERY"}:
             return "REUSED"
         changed = progress or self.verifier_access.used_spans != prior_spans
         if feedback.get("status") in {"OK", "PARTIAL"} and feedback.get("windows"):

@@ -236,6 +236,9 @@ class _ScopingPass:
             self.child_access.permits_observation = self.permits_observation
             self.child_access.topology_devices = lambda: frozenset(self.boundary_devices)
             self.child_access.path_query = self.query_path
+            self.child_access.topology_query_stamp = lambda: self.runner.projector.topology_query_stamp(
+                self.child_access, self.permits_observation,
+            )
         self.initial_topology = session.network_context.fingerprints()
         self.topology_refs: set[str] = set()
         self.delivered_topology: set[str] = set()

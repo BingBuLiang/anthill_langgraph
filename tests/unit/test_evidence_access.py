@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from sqlite3 import IntegrityError
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -114,6 +115,82 @@ def cite(session, receipt, bounds=None):
         session.discard_staged_spans()
     with session.store.transaction(write=False) as tx:
         return tx.span(case_id, ref)
+
+
+def test_visible_search_reuses_only_confirmed_current_archive_windows(archive):
+    record, access, store, case = archive
+    oid = "obs:search-reuse"
+    raw = b"interface test1\n ip address 192.0.2.1\n"
+    session = access(actor="assignment:first")
+    session.epochs = ContextEpochs(config_epoch="old")
+    args = {"operation": "search", "observation_ids": [oid], "query": "ip address"}
+    assert perform(session, **args)["status"] == "REJECTED"
+    record(oid, raw)
+    first = perform(session, **args)
+    assert first["status"] == "OK"
+    first = perform(session, **args)  # First result was never delivered.
+    assert first["status"] == "OK"
+    first = session.prepare_delivery(first, "search:1")
+    assert first["status"] == "OK"
+    send(session, "search:1", first)
+    session.delivered(first, "search:1")
+    before = dict(session.budget.used)
+    reused = perform(session, **args)
+    assert reused["status"] == "REUSED_QUERY"
+    assert session.budget.used[BudgetResource.EVIDENCE_ACCESS] == before[BudgetResource.EVIDENCE_ACCESS] + 1
+    assert session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES] == before[BudgetResource.ARCHIVE_SCAN_BYTES]
+    assert session.trace.events[-1]["payload"]["backend_executed"] is False
+
+    sibling = access(actor="assignment:second")
+    sibling.epochs = session.epochs
+    assert perform(sibling, **args)["status"] == "OK"
+    assert perform(session, byte_range=(0, len(raw) - 1), **args)["status"] == "OK"
+    # A fresh SDK request can omit a query result. The earlier Receipt remains citable.
+    send(session, "fold", terminal=True)
+    assert perform(session, **args)["status"] == "OK"
+    restored = perform(session, operation="restore", observation_ids=[oid], stream="stdout")
+    assert restored["status"] == "OK" and restored["windows"]
+    session.permits_observation = lambda _: False
+    assert perform(session, **args)["status"] == "REJECTED"
+    session.permits_observation = None
+    evidence = EvidenceRecord(
+        evidence_id=f"ev:{oid}:raw-cli", case_id=case.case_id, observation_id=oid,
+        subject_key="CE", origin="EXPLICIT_CONFIG",
+        coverage=Coverage(domain=oid, completeness="PARTIAL", negative_proof="OPEN_WORLD"),
+        version=VersionAnchor(observed_at=datetime.now(UTC)), parser_version="fixture",
+        fact={"kind": "raw_cli"},
+    )
+    with store.transaction() as tx:
+        tx.append_evidence(evidence)
+        tx.mark_evidence_invalid(case.case_id, evidence.evidence_id, "superseded")
+    assert perform(session, **args)["status"] != "REUSED_QUERY"
+
+
+def test_topology_reuse_requires_same_authority_and_visible_result(archive):
+    _, access, _, _ = archive
+    session = access()
+    authority = ["CE"]
+    backend = []
+
+    def projection():
+        backend.append(tuple(authority))
+        return SimpleNamespace(nodes=tuple(SimpleNamespace(
+            object=SimpleNamespace(object_type=SimpleNamespace(value="DEVICE"), identity={"device": device}),
+            model_dump=lambda *, device=device, **_: {"id": device, "object": {"device": device}},
+        ) for device in authority))
+
+    session.relations = projection
+    session.topology_devices = lambda: frozenset(authority)
+    session.topology_query_stamp = lambda: tuple(authority)
+    args = {"operation": "query_topology", "mode": "LIST_DEVICES"}
+    first = perform(session, **args)
+    assert first["devices"][0]["id"] == "CE"
+    session.delivered(first, "first")
+    assert perform(session, **args)["status"] == "REUSED_QUERY"
+    assert backend == [("CE",)]
+    authority.append("CE2")
+    assert [row["id"] for row in perform(session, **args)["devices"]] == ["CE", "CE2"]
+    assert backend == [("CE",), ("CE", "CE2")]
 
 
 def test_rejected_read_audits_target_without_raw_content(archive):

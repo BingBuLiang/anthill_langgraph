@@ -259,6 +259,7 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
         def take_feedback(self): return None
         def cursor_refs(self): return frozenset()
         def spans(self, **_): return ()
+        def topology_progress(self, *_, **__): return False
         def delivered(self, *_): pass
         def archived_stdout_hint(self, oid, **_):
             return {"observation_ids": [oid], "stream": "stdout", "captured_bytes": 6000}

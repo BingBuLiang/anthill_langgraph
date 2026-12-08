@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from time import monotonic
 
 from pydantic import JsonValue
@@ -123,6 +124,39 @@ class DiagnosisContextProjector:
         return self.structural_projection(
             devices=frozenset(device for device in session.scope.observation_targets if session.case.task.can_read(device)),
         )
+
+    def topology_query_stamp(
+        self, access: EvidenceAccess, permits: Callable[[ObservationRecord], bool],
+    ) -> tuple | None:
+        """Take a conservative Case-wide stamp without rebuilding the topology projection."""
+        session = self.session
+        case_id = session.case.case_id
+        if session.store is None:
+            return None
+        with session.store.transaction(write=False) as tx:
+            session.require_current_read_context(tx, ())
+            material = tx.material_watermarks(case_id)
+            inventories = tx.inventories(case_id)
+        now = datetime.now(UTC)
+        active_aliases = tuple(
+            (inventory.source_ref, index)
+            for inventory in inventories for index, alias in enumerate(inventory.endpoint_aliases)
+            if (alias.valid_from is None or alias.valid_from <= now)
+            and (alias.valid_until is None or now < alias.valid_until)
+        )
+        archive = session.store.raw_outputs(case_id)
+        sources = []
+        for row in session.committed_observations:
+            if not permits(row):
+                continue
+            stdout = next((ref for ref in row.raw_output_refs if ref.stream == "stdout"), None)
+            raw_allowed = access.permits_raw is None or access.permits_raw(row, "stdout")
+            sources.append((row.observation_id, raw_allowed, archive.archive_stamp(
+                stdout.digest, stdout.captured_bytes,
+            ) if stdout is not None else None))
+        return (session.scope, session.network_context.fingerprints(), material, inventories, active_aliases,
+                tuple(sources), tuple(event["payload"]["receipt_id"] for event in session.trace.events
+                                      if event["kind"] == "evidence_window_delivered"))
 
     def query_path(
         self,

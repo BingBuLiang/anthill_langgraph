@@ -229,6 +229,10 @@ class RawOutputStore:
         Raises:
             RawOutputError: 引用形状非法、归档缺失、大小不符或文件属性不安全。
         """
+        self.archive_stamp(digest, size)
+
+    def archive_stamp(self, digest: str, size: int) -> tuple[int, ...]:
+        """Identify an unchanged archive file after checking the same safe path and metadata."""
         if (
             not isinstance(digest, str) or not _SHA256.fullmatch(digest)
             or type(size) is not int or size < 0
@@ -247,6 +251,8 @@ class RawOutputStore:
             raise RawOutputError("OBSERVATION_ARCHIVE_UNSAFE_FILE")
         if metadata.st_size != size:
             raise RawOutputError("OBSERVATION_ARCHIVE_SIZE_MISMATCH")
+        return (metadata.st_dev, metadata.st_ino, metadata.st_size,
+                metadata.st_mtime_ns, metadata.st_ctime_ns)
 
     def structure_range(
         self, digest: str, size: int, kind: str, anchor: int, *,

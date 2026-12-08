@@ -191,6 +191,9 @@ async def run_diagnosis(
                     and (not session.scope.observation_targets or session.scope.observes(row.device))
                 )
                 session.access.cognition_graph = projector.cognition_query
+                session.access.topology_query_stamp = lambda: projector.topology_query_stamp(
+                    session.access, session.permits_relation_source,
+                )
             actions = DiagnosisActionExecutor(session, progress)
             admission = TurnAdmissionService(
                 session, projector, progress, read_coordinator, scoping_runner, model_calls_remaining,

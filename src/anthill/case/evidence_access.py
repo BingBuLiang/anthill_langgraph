@@ -73,6 +73,7 @@ def coverage_principal(actor: str) -> str:
 
 _TEXT_OPERATIONS = {"search", "restore"}
 _ACCESS_ERRORS = (BudgetExceeded, PermissionDenied, ContractViolation, UnsupportedCapability)
+_REUSABLE_TOPOLOGY_MODES = {"LIST_DEVICES", "GET_NODE", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,6 +266,7 @@ class EvidenceAccess:
         self.path_query = path_query
         self.publish_evidence = publish_evidence
         self.topology_devices: Callable[[], frozenset[str]] | None = None
+        self.topology_query_stamp: Callable[[], object] | None = None
         self.permits_observation = permits_observation
         self.permits_raw = permits_raw
         self.raw_turn_bytes = raw_turn_bytes
@@ -292,6 +294,7 @@ class EvidenceAccess:
         self._staged_spans: dict[str, EvidenceSpan] = {}
         self._cursors: dict[str, tuple[str, int, int, tuple[str, ...]]] = {}
         self._presented: set[tuple[object, ...]] = set()
+        self._query_results: dict[str, tuple[object, dict, int | None]] = {}
         self._feedback: dict[str, JsonValue] | None = None
         self._feedback_origin: tuple[str, EvidenceAction, str, int] | None = None
         self._feedback_raw_ref: RawOutputRef | None = None
@@ -1320,6 +1323,11 @@ class EvidenceAccess:
             feedback.clear()
             feedback.update(original_feedback)
             if not receipts:
+                query = self._query_results.get(feedback.get("query_ref"))
+                if (feedback.get("status") == "REUSED_QUERY" and query
+                        and not self._query_ranges_visible(query[1], coverage)):
+                    feedback.update(status="OMITTED", code="QUERY_RESULT_FOLDED",
+                                    meaning="Use look to recover the folded archive material as needed.")
                 if feedback.get("status") == "ALREADY_IN_CONTEXT" and not terminal:
                     feedback.update(status="OMITTED", code="EVIDENCE_WORKING_SET_UNAVAILABLE",
                                     ranges_in_this_request=[], undelivered_ranges=[feedback["requested_range"]])
@@ -1853,7 +1861,9 @@ class EvidenceAccess:
     ):
         """Recheck authorization and archive identity immediately before tool dispatch."""
         feedback, pending, origin, original_ref, original_epoch = state
-        if origin is None or feedback.get("status") not in {"OK", "PARTIAL", "ALREADY_IN_CONTEXT"}:
+        if origin is None or feedback.get("status") not in {
+            "OK", "PARTIAL", "ALREADY_IN_CONTEXT", "REUSED_QUERY",
+        }:
             return state
         old_pending, old_origin, old_ref, old_epoch = (
             self._pending, self._feedback_origin, self._feedback_raw_ref, self._feedback_epoch,
@@ -1907,6 +1917,15 @@ class EvidenceAccess:
         self, feedback: dict[str, JsonValue], invocation: str,
     ) -> dict[str, JsonValue]:
         """Refresh an acquired projection without executing its EvidenceAction again."""
+        if feedback.get("status") == "REUSED_QUERY":
+            origin = self._feedback_origin
+            if origin is not None:
+                action, key = origin[1:3]
+                cached = self._query_results.get(key)
+                if cached and self._query_stamp(action) == cached[0]:
+                    return {**feedback, "remaining": self.remaining()}
+            return {"operation": feedback["operation"], "status": "REJECTED",
+                    "code": "QUERY_CONTEXT_CHANGED", "remaining": self.remaining()}
         if feedback.get("status") not in {"OK", "PARTIAL"}:
             prepared = {**feedback, "remaining": self.remaining()}
             if feedback.get("status") == "ALREADY_IN_CONTEXT":
@@ -1955,6 +1974,9 @@ class EvidenceAccess:
             "operation": feedback.get("operation"), "status": "OK", **result,
             "remaining": self.remaining(),
         }
+        if (query_ref := feedback.get("query_ref")) and (query := self._query_results.get(query_ref)):
+            if prepared["status"] == "OK" and self._query_stamp(action) == query[0]:
+                prepared["query_ref"] = query_ref
         if spent or prepared["status"] == "REJECTED":
             self.trace.append("evidence_feedback_revalidated", {
                 "actor": self.actor, "invocation": invocation,
@@ -2049,6 +2071,11 @@ class EvidenceAccess:
         """Acknowledge the matching windows in the confirmed Provider request."""
         if not isinstance(feedback, dict):
             return ()
+        if (cache_key := feedback.get("query_ref")) and (cached := self._query_results.get(cache_key)):
+            stamp, result, seen = cached
+            if feedback.get("status") == "OK" or feedback.get("status") == "REUSED_QUERY" and seen is not None:
+                if self._query_ranges_visible(result):
+                    self._query_results[cache_key] = stamp, result, self._access_sequence
         new_refs = []
         if (fact := self._projected_feedback(feedback)) is not None and feedback.get("active") is True:
             marker = ("route_projection", self.case().task.revision, fact["evidence_id"])
@@ -2067,9 +2094,11 @@ class EvidenceAccess:
                 new_refs.append(fact["evidence_id"])
         windows = feedback.get("windows")
         if feedback.get("operation") == "query_topology" and feedback.get("status") == "OK":
+            novel = self.topology_progress(feedback, confirm=True)
             self.trace.append("topology_delivered", {
                 "actor": self.actor, "invocation": invocation, "case_revision": self.case().revision,
                 "mode": feedback.get("mode"),
+                "new_knowledge": novel,
                 "result_sha256": sha256(dumps(feedback, sort_keys=True).encode()).hexdigest(),
             })
         if not isinstance(windows, list):
@@ -2305,6 +2334,58 @@ class EvidenceAccess:
             "next_cursor": self._cursor(key, 0, offset + page_size) if more else None,
         }, selection.citation_basis())
 
+    def _query_stamp(self, action: EvidenceAction, sources=None) -> object | None:
+        """Recheck the actual read authority without scanning archive bytes or traversing edges."""
+        query = action.root
+        if getattr(query, "cursor", None):
+            return None
+        case = self.case()
+        try:
+            if isinstance(query, QueryTopologyAction) and query.mode in _REUSABLE_TOPOLOGY_MODES:
+                if self.topology_query_stamp is not None and self.topology_devices is not None:
+                    devices = self.topology_devices()
+                    if query.device and query.device.upper() not in devices:
+                        return None
+                    authority = self.topology_query_stamp()
+                    if authority is not None:
+                        return case.task, self.epochs, devices, authority
+            elif isinstance(query, SearchEvidenceAction) and len(query.observation_ids) == 1 and self.allow_text:
+                [(row, ref)] = self._sources(action) if sources is None else sources
+                epoch = self._epoch_snapshot(row)
+                if epoch[0] == "HISTORICAL" or ref.truncated or not ref.capture_complete:
+                    return None
+                with self.store.transaction(write=False) as tx:
+                    if tx.invalidations(case.case_id, f"ev:{row.observation_id}:raw-cli"):
+                        return None
+                stamp = self.store.raw_outputs(case.case_id).archive_stamp(ref.digest, ref.captured_bytes)
+                return case.task, self.epochs, row.observation_id, ref, epoch, stamp
+        except _ACCESS_ERRORS:
+            pass
+        return None
+
+    def _query_ranges_visible(self, result: dict, coverage=None) -> bool:
+        for receipt, start, end in result.get("query_ranges", ()):
+            ranges = (coverage.get(receipt, ()) if coverage is not None else [
+                (row.start, row.end, identity) for identity in self._visible_receipts
+                if (row := self.receipts[identity]).source == receipt
+            ])
+            if self._range_gaps((start, end), ranges):
+                return False
+        return True
+
+    def _reused_query(self, key: str, stamp: object) -> dict | None:
+        cached = self._query_results.get(key)
+        if stamp is None or cached is None or cached[0] != stamp or cached[2] != self._access_sequence:
+            return None
+        _, result, _ = cached
+        if not self._query_ranges_visible(result):
+            return None
+        return {
+            **{name: value for name, value in result.items() if name != "query_ranges"},
+            "status": "REUSED_QUERY", "query_ref": key,
+            "meaning": "The confirmed result is still visible and its sources are unchanged.",
+        }
+
     def execute(
         self, action: EvidenceAction, *, in_context: Collection[str] = (), automatic: bool = False,
         tool_call: tuple[str, str] | None = None, raw_capacity: int | None = None,
@@ -2317,6 +2398,12 @@ class EvidenceAccess:
         binding = {"invocation": tool_call[0], "tool_call_id": tool_call[1]} if tool_call else {}
         spent: dict[BudgetResource, int] = {}
         call = uuid4().hex
+        if isinstance(inner, QueryTopologyAction):
+            inner = inner.model_copy(update={
+                field: value.upper() for field in ("device", "relation_type")
+                if (value := getattr(inner, field)) is not None
+            })
+            action = EvidenceAction(root=inner)
         key = sha256(action.model_dump_json(exclude={"cursor"}).encode()).hexdigest()
         self.discard_feedback()
         observation_id = None
@@ -2346,6 +2433,11 @@ class EvidenceAccess:
             details: dict[str, JsonValue] = {}
             if op in _TEXT_OPERATIONS:
                 sources = self._sources(action)
+            stamp = None if automatic else self._query_stamp(action, sources)
+            duplicate = self._reused_query(key, stamp)
+            if duplicate is not None:
+                details.update(duplicate)
+                sources = ()
             visible_range = None
             bounds = None
             gaps = []
@@ -2458,7 +2550,7 @@ class EvidenceAccess:
                             action, key, sources, index, offset, capacity, account,
                         )
                         details.update(window_result)
-                elif isinstance(inner, QueryTopologyAction):
+                elif isinstance(inner, QueryTopologyAction) and duplicate is None:
                     details = self._topology(inner, key, offset)
                 if bounds is None and isinstance(inner, ReadEvidenceAction) and details.get("windows"):
                     [window] = details["windows"]
@@ -2494,6 +2586,18 @@ class EvidenceAccess:
             finally:
                 self.budget.commit(call, spent)
 
+            if (stamp is not None and duplicate is None and details.get("status", "OK") == "OK"
+                    and details.get("next_cursor") is None
+                    and not any(row.get("omitted_sources") or row.get("omitted_conflicts")
+                                or row.get("omitted_compositions") for row in details.get("edges", ()))
+                    and (isinstance(inner, QueryTopologyAction) or details.get("windows")
+                         and all(window.get("receipt_id") for window in details["windows"]))):
+                metadata = {name: value for name, value in details.items()
+                            if name not in {"windows", "verified_bytes"}}
+                metadata["query_ranges"] = [(receipt.source, receipt.start, receipt.end)
+                                            for receipt in self._pending.values()]
+                self._query_results[key] = stamp, metadata, None
+                details["query_ref"] = key
             event: dict[str, JsonValue] = {
                 "operation": op, "status": details.get("status", "OK"), "actor": self.actor, "action_id": call,
                 "usage": {key.value: value for key, value in spent.items()},
@@ -2501,6 +2605,8 @@ class EvidenceAccess:
                 "observation_ids": [observation_id] if observation_id else list(getattr(inner, "observation_ids", ())),
                 "span_id": None, "case_revision": self.case().revision,
                 "relation_ref": getattr(inner, "relation_ref", None),
+                **({"backend_executed": duplicate is None, "parameters_sha256": key}
+                   if isinstance(inner, (SearchEvidenceAction, QueryTopologyAction)) else {}),
                 **({"material_refs": details["material_refs"], "new_coverage": False}
                    if details.get("status") == "REUSED" else {}),
             }
@@ -2597,9 +2703,37 @@ class EvidenceAccess:
             for window in details.get("windows") or ():
                 if isinstance(window, dict) and (oid := window.get("observation_id")):
                     self._pinned_captures.add(str(oid))
-        if details.get("status") in {"REUSED", "ALREADY_IN_CONTEXT"}:
+        if details.get("status") in {"REUSED", "ALREADY_IN_CONTEXT", "REUSED_QUERY"}:
             return False
         return self._progress(op, key, offset, index, details)
+
+    def topology_progress(self, details: dict, *, confirm: bool = False) -> bool:
+        """Count new structural content, independently of which selector returned it."""
+        if details.get("status", "OK") != "OK":
+            return False
+        rows = [*details.get("devices", ()), *details.get("edges", ()), *details.get("nodes", ())]
+        if node := details.get("node"):
+            rows.append(node)
+        keys = {
+            ("topology_entity", row["id"], dumps({name: row[name] for name in (
+                "object", "source_object", "target_object", "relation_type", "attributes",
+                "conflicting_relation_refs", "compositions",
+            ) if name in row}, sort_keys=True))
+            for row in rows
+        }
+        if path := details.get("path_result"):
+            result = PathResult.model_validate(path)
+            keys.add(("topology_path", result.completeness, tuple(
+                (chain.completeness, chain.joint_applicability, tuple(
+                    (hop.start.model_dump_json(), hop.end.model_dump_json() if hop.end else "",
+                     hop.prefix_list, hop.origin, hop.corroborated)
+                    for hop in chain.hops
+                )) for chain in result.paths
+            ), tuple((gap.reason, gap.frontier.model_dump_json()) for gap in result.gaps)))
+        new = bool(keys - self._presented)
+        if confirm:
+            self._presented.update(keys)
+        return new
 
     def _progress(
         self, op: str, key: str, offset: int, index: int, details: dict[str, JsonValue],
@@ -2610,23 +2744,8 @@ class EvidenceAccess:
             ) not in self._presented
         if op == "search" and not self._pending:
             return False
-        if "path_result" in details:
-            path = PathResult.model_validate(details["path_result"])
-            signature = (
-                op, key, path.completeness,
-                tuple(
-                    (chain.completeness, chain.joint_applicability, tuple(
-                        (hop.start.model_dump_json(), hop.end.model_dump_json() if hop.end else "",
-                         hop.prefix_list, hop.origin, hop.corroborated)
-                        for hop in chain.hops
-                    )) for chain in path.paths
-                ),
-                tuple((gap.reason, gap.frontier.model_dump_json()) for gap in path.gaps),
-            )
-            if signature in self._presented:
-                return False
-            self._presented.add(signature)
-            return True
+        if op == "query_topology":
+            return self.topology_progress(details)
         if op in {"restore", "search"} and "windows" in details:
             return any(
                 self._new_coverage_bytes(self._pending[window["receipt_id"]]) > 0

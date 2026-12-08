@@ -214,6 +214,7 @@ async def investigate_structure(
     confirmed_knowledge: set[str] = set()
     confirmed_coverage: dict[tuple, list[list[int]]] = {}
     coverage_changes = 0
+    topology_confirmations = 0
     pending_tool_deliveries = []
     pending_hints = []
     correction = None
@@ -258,8 +259,10 @@ async def investigate_structure(
         accesses_left = available(BudgetResource.EVIDENCE_ACCESS) if access else 0
         material_count = len(confirmed_material)
         coverage_before = coverage_changes
+        topology_before = topology_confirmations
         knowledge_count = len(confirmed_knowledge)
         state_before = semantic_state()
+        restored_folded = False
         calls += 1
         audit("scoping_input", {
             "round": calls,
@@ -405,14 +408,15 @@ async def investigate_structure(
                         )
 
                 def confirm(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
-                    nonlocal coverage_changes
+                    nonlocal coverage_changes, topology_confirmations, restored_folded
                     wire = current.get("context_pack", {})
                     batch = [row["evidence_access_feedback"] for row in tool_results
                              if isinstance(row.get("evidence_access_feedback"), dict)]
                     if access:
-                        refs = access.confirm_working_set(
-                            invocation, current.get("evidence_working_set", []), fold_idle=True,
-                        )
+                        windows = current.get("evidence_working_set", [])
+                        refs = access.confirm_working_set(invocation, windows, fold_idle=True)
+                        if access.topology_progress(wire.get("topology") or {}, confirm=True):
+                            topology_confirmations += 1
                         for ref in refs:
                             receipt = access.confirmed_stdout_receipt(ref)
                             if receipt is not None:
@@ -428,6 +432,14 @@ async def investigate_structure(
                                     confirmed_coverage[key] = merged
                                     coverage_changes += 1
                         for row in batch:
+                            if row.get("operation") == "query_topology" and access.topology_progress(row):
+                                topology_confirmations += 1
+                            if row.get("operation") == "restore":
+                                restored_folded |= any(
+                                    any(a <= start < end <= b for a, b in row.get("previously_delivered_ranges", ()))
+                                    and not any(a <= start < end <= b for a, b in row.get("visible_ranges", ()))
+                                    for start, end in row.get("ranges_in_this_request", ())
+                                )
                             access.delivered(row, invocation)
                     sent_evidence = {row["evidence_id"]: row["fact"] for row in wire.get("evidence_summary", [])
                                      if row.get("fact")}
@@ -457,7 +469,7 @@ async def investigate_structure(
                         for item in wire.get("topology", {}).get(group, ()) if "id" in item
                     }
                     for item in batch:
-                        for group in ("nodes", "edges"):
+                        for group in ("nodes", "edges", "devices"):
                             topology_refs.update(
                                 row["id"] for row in item.get(group, ()) if "id" in row
                             )
@@ -591,6 +603,7 @@ async def investigate_structure(
         hard_stop = None
         update_issue = None
         correction = batch_issue
+        mechanical_error = batch_issue is not None
         ending = any(call['function']['name'] == 'handoff' for call in calls_in_response)
         # Validate each action once against current authority. Updates precede the
         # end decision, while evidence reads are bound to the pre-response snapshot.
@@ -667,6 +680,7 @@ async def investigate_structure(
                             "Use a cursor from a previous response.",
                         )
             except (ValidationError, ValueError) as exc:
+                mechanical_error = True
                 schema = next((tool["function"]["parameters"] for tool in tools
                                if tool["function"]["name"] == name), {})
                 failure = (
@@ -708,6 +722,7 @@ async def investigate_structure(
                 try:
                     receipt = submit(turn, retrieved)
                 except ReferenceIssue as exc:
+                    mechanical_error = True
                     feedback = {"stage": "HOST_ADMISSION", **exc.feedback()}
                     _write_rejected(feedback, name)
                     update_issue = feedback
@@ -860,7 +875,7 @@ async def investigate_structure(
                 pending_hints.append((message, observation_id))
             audit("scoping_turn", {
                 "round": calls, "action": action, "status": "REJECTED" if feedback else "EXECUTED",
-                "reason": feedback, "progress": progress,
+                "reason": feedback, "progress": progress, "progress_basis": "ACTION_RESULT",
             })
             audit("scoping_tool_result", {
                 "invocation": invocation, "tool_call_id": tool_id,
@@ -868,14 +883,24 @@ async def investigate_structure(
             })
         if hard_stop:
             return None, hard_stop, calls
-        progressed = (
-            len(confirmed_material) != material_count
-            or coverage_changes != coverage_before
-            or len(confirmed_knowledge) != knowledge_count
-            or semantic_state() != state_before
-        )
-        no_progress = 0 if progressed else no_progress + 1
-        audit("scoping_turn", {"round": calls, "no_progress": no_progress, "progress": progressed})
+        sources = [name for name, changed in (
+            ("DELIVERED_FACT", len(confirmed_material) != material_count),
+            ("DELIVERED_RAW", coverage_changes != coverage_before),
+            ("DELIVERED_TOPOLOGY", topology_confirmations != topology_before),
+            ("DELIVERED_SKILL", len(confirmed_knowledge) != knowledge_count),
+            ("COMMITTED_TOPOLOGY", semantic_state() != state_before),
+        ) if changed]
+        effect = "RESET" if sources else "FREEZE" if restored_folded or mechanical_error else "INCREMENT"
+        if effect == "RESET":
+            no_progress = 0
+        elif effect == "INCREMENT":
+            no_progress += 1
+        audit("scoping_turn", {
+            "round": calls, "no_progress": no_progress, "progress": bool(sources),
+            "progress_effect": effect, "progress_basis": sources or [name for name, present in (
+                ("RESTORED_FOLDED_RAW", restored_folded), ("MECHANICAL_REJECTION", mechanical_error),
+            ) if present],
+        })
         if terminal:
             return None, (
                 "SCOPING_MODEL_BUDGET" if available(BudgetResource.LLM_CALL) <= 0
