@@ -102,9 +102,6 @@ class EvidenceSummary(StrictModel):
     派生记录**共享同一物理采样**（INV-10 谱系去重），不能被当作多次独立的
     交叉验证计权。
     """
-    # P0-2 按需明细：命中了 `ContextPackFocus.evidence_detail_ids` 的已提交证据，
-    # 在此投影其完整事实（不裁剪条目），且只读已入库记录、绝不触发网络读取。
-    detail_requested: bool = False
 
 
 class EvidenceSourceGroup(StrictModel):

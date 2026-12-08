@@ -1365,7 +1365,9 @@ class EvidenceAccess:
                         gap for left, right, _ in historical
                         for gap in self._range_gaps((left, right), actual)
                     ]),
-                    "unread": [list(gap) for gap in self._range_gaps(archive, historical + actual)],
+                    "not_present_or_confirmed": [
+                        list(gap) for gap in self._range_gaps(archive, historical + actual)
+                    ],
                 }
             feedback["ranges_in_this_request"] = self.merge_ranges(visible)
             feedback["projected_receipt_refs"] = list(dict.fromkeys(refs))
@@ -1713,54 +1715,68 @@ class EvidenceAccess:
     def annotate_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
         """Project confirmation history against the exact selected wire windows."""
         workbench, observations, windows = self._wire_archives(payload, results)
-        displayed: dict[tuple[str, str], dict] = {}
+
+        displayed: dict[tuple[str, OutputStream], tuple[ObservationRecord, RawOutputRef, dict] | None] = {}
+        task_revision = self.case().task.revision
+
+        def describe(capture: str, stream: OutputStream):
+            key = capture, stream
+            if key in displayed:
+                return displayed[key]
+            displayed[key] = None
+            if not self.allow_text:
+                return None
+            try:
+                row, archived = self._raw_ref(capture, stream)
+                self.store.raw_outputs(row.case_id).assert_archived(archived.digest, archived.captured_bytes)
+            except _ACCESS_ERRORS:
+                return None
+            confirmed = self.merge_ranges([
+                (receipt.start, receipt.end) for receipt in self.receipts.values()
+                if (receipt.observation_id, receipt.stream, receipt.blob_digest, receipt.task_revision)
+                == (*key, archived.digest, task_revision)
+            ])
+            present = [window for window in windows if (
+                window["observation_id"], window["stream"], window["blob_digest"],
+            ) == (*key, archived.digest) and window.get("text") and not window.get("text_lossy")]
+            complete = (archived.capture_complete and not archived.truncated
+                        and confirmed == [[0, archived.captured_bytes]])
+            view = {
+                "delivery": "FULL" if complete else "PARTIAL" if confirmed else "NONE",
+                "visibility": "PRESENT" if present else "FOLDED" if confirmed else "ABSENT",
+                "confirmed_ranges": confirmed,
+                "present_ranges": self.merge_ranges([(window["start_byte"], window["end_byte"])
+                                                     for window in present]),
+                "present_evidence_refs": list(dict.fromkeys(window["evidence_ref"] for window in present
+                                                            if window.get("evidence_ref"))),
+            }
+            displayed[key] = row, archived, view
+            return displayed[key]
+
         for row in observations:
             if "observation_id" not in row:
                 continue
-            ref = row["observation_id"]
-            streams = []
-            for stream in row.get("raw_output_refs", ()):
-                key = ref, stream["stream"]
-                if key not in displayed:
-                    try:
-                        if not self.allow_text:
-                            continue
-                        _, archived = self._raw_ref(*key)
-                    except _ACCESS_ERRORS:
-                        continue
-                    confirmed = self.merge_ranges([
-                        (receipt.start, receipt.end) for receipt in self.receipts.values()
-                        if (receipt.observation_id, receipt.stream, receipt.blob_digest)
-                        == (*key, archived.digest)
-                    ])
-                    present = [
-                        window for window in windows
-                        if (window["observation_id"], window["stream"], window["blob_digest"])
-                        == (*key, archived.digest) and window.get("text")
-                    ]
-                    complete = (
-                        archived.capture_complete and not archived.truncated
-                        and confirmed == [[0, archived.captured_bytes]]
-                    )
-                    displayed[key] = {
-                        **stream, "seen": "FULL" if complete else "PARTIAL" if confirmed else "UNSEEN",
-                        "visibility": "PRESENT" if present else "FOLDED",
-                        "confirmed_ranges": confirmed,
-                        "present_ranges": self.merge_ranges([
-                            (window["start_byte"], window["end_byte"]) for window in present
-                        ]),
-                        "present_evidence_refs": list(dict.fromkeys(
-                            window["evidence_ref"] for window in present if window.get("evidence_ref")
-                        )),
-                    }
-                streams.append(displayed[key])
             if "raw_output_refs" in row:
-                row["raw_output_refs"] = streams
+                row["raw_output_refs"] = [
+                    {**stream, **description[2]} for stream in row["raw_output_refs"]
+                    if (description := describe(row["observation_id"], stream["stream"])) is not None
+                ]
+        described = {row["observation_id"] for row in observations if "observation_id" in row}
         for row in workbench.get("evidence_catalog", ()):
-            if row.get("content_kind") == "RAW_CAPTURE":
-                stdout = displayed.get((row["observation_id"], "stdout"))
-                if stdout:
-                    row.update(seen=stdout["seen"], visibility=stdout["visibility"])
+            if row.get("content_kind") != "RAW_CAPTURE":
+                continue
+            if (description := describe(row["observation_id"], "stdout")) is None:
+                row.pop("capture_ref", None)
+                continue
+            source, archived, view = description
+            if source.observation_id in described:
+                row.update(delivery=view["delivery"], visibility=view["visibility"])
+            else:
+                row.update(view, device=source.device, operation=source.operation,
+                           stream="stdout", captured_bytes=archived.captured_bytes,
+                           capture_complete=archived.capture_complete, truncated=archived.truncated)
+                if source.request is not None and "command" in source.request.args:
+                    row["command"] = source.request.args["command"]
 
     def delivered_windows(self) -> list[dict[str, JsonValue]]:
         """Project bounded locators for your already delivered, reusable raw windows."""

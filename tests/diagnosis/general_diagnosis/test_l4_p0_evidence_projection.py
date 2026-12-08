@@ -28,7 +28,7 @@ entry at sequence 5"*，正是这条投影缺陷的直接后果。本文件把�
 5. 未知 `kind`、缺失 `match`、畸形 entry → 安全降级：不伪造字段、不抛异常、
    不把原始载荷塞进展示字段。
 6. ContextPack 按需明细（`ContextPackFocus.evidence_detail_ids`，P0-2）：
-   命中已入库证据时投影完整明细且 `detail_requested=True`；引用未知
+   命中已入库证据时投影完整明细；引用未知
    evidence_id 时显式 `ContractViolation`——明细请求绝不触发网络读取。
 
 **负向约束**：所有断言不依赖真实设备名/策略/IP。fixture 用中性占位值
@@ -468,12 +468,12 @@ def test_evidence_detail_request_projects_full_entries() -> None:
         focus=ContextPackFocus(evidence_detail_ids=(ev_id,), max_items=2),
     )
     (summary,) = pack.evidence_summary
-    assert summary.detail_requested is True
+    assert "detail_requested" not in summary.model_dump()
     assert len(summary.fact["entries"]) == 3
     assert summary.omitted_fact_items == 0
 
 
-def test_without_detail_request_flag_stays_false_and_clips() -> None:
+def test_normalized_summary_clips_without_explicit_detail_focus() -> None:
     ev_id = "ev:prefix-list-b"
     record = _record(
         ev_id,
@@ -490,7 +490,7 @@ def test_without_detail_request_flag_stays_false_and_clips() -> None:
         focus=ContextPackFocus(max_items=2),
     )
     (summary,) = pack.evidence_summary
-    assert summary.detail_requested is False
+    assert "detail_requested" not in summary.model_dump()
     assert len(summary.fact["entries"]) == 2
     assert summary.omitted_fact_items == 1
 
@@ -520,7 +520,6 @@ def test_evidence_detail_only_reads_committed_ledger() -> None:
         focus=ContextPackFocus(evidence_detail_ids=(ev_id,)),
     )
     (summary,) = pack.evidence_summary
-    assert summary.detail_requested is True
     assert [e["prefix"] for e in summary.fact["entries"]] == [_PREFIX_1, _PREFIX_2]
 
 

@@ -144,7 +144,8 @@ async def test_full_restore_distinguishes_folded_and_visible_on_wire(tmp_path, m
             row = next(row for row in payload["context_pack"]["observation_summary"]
                        if row["observation_id"] == first_id)
             stdout = next(raw for raw in row["raw_output_refs"] if raw["stream"] == "stdout")
-            assert stdout["seen"] == "FULL" and stdout["visibility"] == "FOLDED"
+            assert stdout["delivery"] == "FULL" and stdout["visibility"] == "FOLDED"
+            assert stdout["confirmed_ranges"] == [[0, 4785]] and stdout["present_ranges"] == []
             return tools_reply("look", restore(first_id))
         feedback = payload["context_pack"]["evidence_access_feedback"]
         assert {row["command"] for row in windows} == {OSPF}
@@ -178,6 +179,71 @@ async def test_full_restore_distinguishes_folded_and_visible_on_wire(tmp_path, m
     assert [row["charged_bytes"] for row in dispatches if row["raw_bytes"]] == [4785, 4785, 0, 0]
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 2
+
+
+async def test_hva_discovers_and_restores_a_capture_outside_the_goal_cues(tmp_path, monkeypatch):
+    install_captures(monkeypatch, {OSPF: b"Neighbor state Init\n", INTERFACES: b"eth0 is up\n"})
+    gda_windows = {}
+    verifier = []
+    errors = []
+
+    def handle(request):
+        wire, payload = wire_input(request)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
+            verifier.append(payload)
+            context = payload["context"]
+            locator = gda_windows[INTERFACES]["capture_ref"]
+            [row] = [row for row in context["observation_summary"] if row["capture_ref"] == locator]
+            [stream] = [raw for raw in row["raw_output_refs"] if raw["stream"] == "stdout"]
+            assert stream["delivery"] == "NONE" and stream["confirmed_ranges"] == []
+            assert row["command"] == INTERFACES
+            if len(verifier) == 1:
+                assert stream["visibility"] == "ABSENT" and stream["present_ranges"] == []
+                assert locator not in payload["goal"]["reference_cues"]
+                return tools_reply("look", restore(locator))
+            assert stream["visibility"] == "PRESENT" and stream["present_ranges"] == [[0, 11]]
+            window = next(item for item in payload["evidence_working_set"] if item["capture_ref"] == locator)
+            assert window["receipt_id"] != gda_windows[INTERFACES]["receipt_id"]
+            return tools_reply("report", {
+                "status": "UNDETERMINED", "basis_refs": [window["evidence_ref"]],
+                "rationale": "The local port is up, but the capture does not explain the adjacency state.",
+            })
+        context = payload["context_pack"]
+        if not payload.get("evidence_working_set") and not gda_windows:
+            return tools_reply("observe", cli(OSPF), ("observe", cli(INTERFACES)))
+        if not gda_windows:
+            gda_windows.update({row["command"]: row for row in payload["evidence_working_set"]})
+            return tools_reply("hypothesize", GDA_HYPOTHESES)
+        if not verifier:
+            node = context["epistemic_state"]["hypotheses"][0]
+            return tools_reply("verify", {
+                "question": "Does the port state explain the adjacency?",
+                "rationale": "Compare already collected interface and adjacency captures.",
+                "coverage": "full_mechanism", "target_hypotheses": [node["version_ref"]],
+                "reference_cues": [gda_windows[OSPF]["capture_ref"]],
+            })
+        return tools_reply("respond", {"decision": "abstain", "summary": "The incident is unresolved."})
+
+    def provider(request):
+        try:
+            return handle(request)
+        except Exception as exc:
+            errors.append(exc)
+            raise
+
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, operations={READ_CLI}, first_action_batch=True,
+        quotas={BudgetResource.NETWORK_READ: 2},
+    )
+    if errors:
+        raise errors[0]
+    assert len(verifier) == 2 and events(result, "verification_report_delivered")
+    window = next(row for row in verifier[-1]["evidence_working_set"] if row["command"] == INTERFACES)
+    assert_confirmed_wire(result, store, verifier[-1]["evidence_working_set"], "assignment:")
+    assert any(row["receipt_id"] == window["receipt_id"] and row["actor"].startswith("assignment:")
+               for row in events(result, "evidence_window_delivered"))
 
 
 @pytest.mark.parametrize("judgment", [None, "PROVISIONAL", "UNDETERMINED", "PROVIDER_FAILURE"])

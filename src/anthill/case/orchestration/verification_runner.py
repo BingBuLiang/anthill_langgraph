@@ -1228,7 +1228,9 @@ class _VerificationAssignmentSession:
                     ),
                 }
             )
-        scoped_observations = {row.observation_id for row in self.visible_rows()}
+        observations = self.visible_rows()
+        reference_cues = self.reference_cues()
+        scoped_observations = {row.observation_id for row in observations}
         topology_sources = self.verifier_access.topology_sources() if self.verifier_access is not None else None
 
         def permitted_context_material(ref: str) -> bool:
@@ -1247,7 +1249,7 @@ class _VerificationAssignmentSession:
             budget=session.budget,
             budget_stage="VERIFICATION",
             epochs=session.epochs,
-            observations=self.visible_rows(),
+            observations=observations,
             relation_projection=self.verifier_relations(raw_material=topology_sources),
             permitted_context_material=permitted_context_material,
             read_feedback=feedback,
@@ -1259,6 +1261,7 @@ class _VerificationAssignmentSession:
             retained_spans=self.verifier_access.spans(limit=None) if self.verifier_access else (),
             focus=ContextPackFocus(
                 object_hints=tuple(sorted(self.host.investigation_scope(self.assignment).devices)),
+                observation_refs=reference_cues,
                 evidence_max_items=24,
                 evidence_detail_ids=tuple(
                     ref
@@ -1271,13 +1274,13 @@ class _VerificationAssignmentSession:
             ),
         )
         raw_sources = {
-            row.observation_id for row in self.visible_rows()
+            row.observation_id for row in observations
             if self.verifier_access and self.verifier_access.archived_stdout_hint(
                 row.observation_id, include_incomplete=True,
             ) is not None
         }
         raw_text_devices = sorted({
-            row.device for row in self.visible_rows() if row.observation_id in raw_sources
+            row.device for row in observations if row.observation_id in raw_sources
         })
         goal_material = {
             row.evidence_id: (
@@ -1285,7 +1288,7 @@ class _VerificationAssignmentSession:
                 else "ARCHIVE_INSPECTABLE" if row.observation_id in raw_sources
                 else "RAW_CAPTURE_OUTSIDE_ASSIGNMENT" if any(
                     origin.observation_id == row.observation_id and not self.permits_raw(origin)
-                    for origin in self.visible_rows()
+                    for origin in observations
                 )
                 else "RAW_ARCHIVE_UNAVAILABLE"
             )
@@ -1332,7 +1335,7 @@ class _VerificationAssignmentSession:
                         "available": True,
                         "raw_text_authorized": bool(raw_text_devices),
                         "raw_text_devices": raw_text_devices,
-                        "reference_cues": list(self.reference_cues()),
+                        "reference_cues": list(reference_cues),
                         "goal_material_access": goal_material,
                         "omitted_goal_material": omitted_goal_material,
                         "delivered_evidence_refs": sorted(

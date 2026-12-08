@@ -244,7 +244,7 @@ def build_context_pack(
             hints=hints,
             limit=limit,
             shared_source_count=shared_source_counts.get(record.observation_id, 1),
-            detail_requested=record.evidence_id in detail_ids,
+            extended_fact=record.evidence_id in detail_ids,
             include_scoping_fact=record.evidence_id in scoped_facts,
         )
         for record in evidence[: selection.evidence_max_items or limit]
@@ -586,7 +586,7 @@ def _summarize_evidence(
     hints: set[str],
     limit: int,
     shared_source_count: int = 1,
-    detail_requested: bool = False,
+    extended_fact: bool = False,
     include_scoping_fact: bool = False,
 ) -> EvidenceSummary:
     """由产出该事实的能力决定显示哪些字段，并按条目上限裁剪。
@@ -596,10 +596,8 @@ def _summarize_evidence(
     但把未展示的条目数如实记进 `omitted_fact_items`。
     原始回显由调用方在授权和预算允许时单独投影，不在此处读取归档。
 
-    `detail_requested`（P0-2）表示调用方按 `evidence_detail_ids` 指名要看这条
-    **已入库**证据的明细：此时把能力投影的条目上限放宽到 `EVIDENCE_DETAIL_LIMIT`，
-    让被普通裁剪掉的 prefix-list 条目 / route-map 序号在 Pack 里完整可见。这只读
-    已提交的 `EvidenceRecord.fact`，**绝不触发网络读取**，也不会重放观测。
+    `extended_fact` 只调整已提交结构化事实的条目上限，用于呈现完整的配置事实。
+    原始回显的确认交付及当前范围由接收方的 Workbench 在发送时投影。
 
     `shared_source_count` 是 P2-1 谱系去重视图：本 Case 里与该证据共享同一
     源观测的证据条数（`>=1`），由 `_shared_source_counts` 在全量活跃证据上算好
@@ -612,7 +610,7 @@ def _summarize_evidence(
         fact = dict(record.fact)
         omitted = 0
     elif capability is not None:
-        effective_limit = EVIDENCE_DETAIL_LIMIT if detail_requested else limit
+        effective_limit = EVIDENCE_DETAIL_LIMIT if extended_fact else limit
         summary = capability.summarize_fact(
             record.fact, limit=effective_limit, relevant=hints
         )
@@ -635,7 +633,6 @@ def _summarize_evidence(
         fact=fact,
         omitted_fact_items=omitted,
         shared_source_evidence_count=max(1, shared_source_count),
-        detail_requested=detail_requested,
     )
 
 
