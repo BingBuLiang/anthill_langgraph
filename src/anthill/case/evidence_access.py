@@ -599,6 +599,29 @@ class EvidenceAccess:
             return None
         return None
 
+    def span_citation_receipts(self, span: EvidenceSpan, row: ObservationRecord) -> tuple[str, ...]:
+        """Identify this actor's confirmed stdout coverage for an admitted direct citation."""
+        exact = []
+        coverage = []
+        for identity, receipt in self.receipts.items():
+            if (identity not in self._substantive_receipts or receipt.observation_id != row.observation_id
+                    or receipt.stream != span.stream or receipt.blob_digest != span.blob_digest
+                    or receipt.task_revision != self.case().task.revision
+                    or (receipt.epoch_match, receipt.epochs) != self._epoch_snapshot(row)):
+                continue
+            if (receipt.start, receipt.end, receipt.slice_digest) == (
+                span.start_byte, span.end_byte, span.slice_digest,
+            ):
+                exact.append(identity)
+            elif receipt.start < span.end_byte and span.start_byte < receipt.end:
+                coverage.append((receipt.start, receipt.end, identity))
+        if exact:
+            return (exact[-1],)
+        if (self._retained_deliveries.get(span.span_id)
+                and not self._range_gaps((span.start_byte, span.end_byte), coverage)):
+            return tuple(identity for _, _, identity in coverage)
+        return ()
+
     def _current_receipt_source(self, receipt: Receipt) -> tuple[ObservationRecord, RawOutputRef]:
         if (
             not self.allow_text or receipt.case_id != self.case().case_id

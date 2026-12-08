@@ -5,7 +5,9 @@ from collections.abc import Callable
 from pydantic import JsonValue
 
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
-from anthill.case.orchestration.report_admission import delivered_report_refs, report_wire
+from anthill.case.orchestration.report_admission import (
+    delivered_report_refs, report_audit, report_is_current,
+)
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.presentation import render_diagnosis_result, render_diagnosis_stop
 from anthill.case.sqlite_store import DomainTransaction
@@ -40,12 +42,19 @@ def finalize_diagnosis(
 
     final_pack = projector.pack()
     cognition = projector.cognition_graph(bounded=False) or {"nodes": [], "relations": []}
-    final_pack = final_pack.model_copy(update={"cognition_graph": cognition})
     delivered = delivered_report_refs(session.trace.events)
-    reports = [
-        report_wire(report) for report in session.completed_reports.values()
-        if report.report_ref in delivered
-    ]
+    saved_reports = tuple(report for report in session.completed_reports.values() if report.report_ref)
+    current = {
+        report.report_ref for report in saved_reports if report_is_current(
+            report, session.epistemic, session.scope.revision, session.case.task.revision,
+            projector.cognition_material,
+        )
+    }
+    reports = report_audit(saved_reports, session.trace.events, result, delivered=delivered, current=current)
+    final_pack = final_pack.model_copy(update={
+        "cognition_graph": cognition,
+        "prior_verification_reports": [row for row in reports if row["delivered"]],
+    })
     formal = next((row["payload"] for row in reversed(session.trace.events)
                    if row["kind"] == "diagnosis_turn" and row["payload"].get("diagnostic_decision")), {})
     presentation_error = None

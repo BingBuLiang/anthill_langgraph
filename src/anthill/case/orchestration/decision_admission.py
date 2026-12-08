@@ -105,6 +105,7 @@ def bind_decision_basis(
             if projector.cognition_material(ref, field) != version:
                 raise ReferenceIssue("STRUCTURE", "STALE", field, reference)
             continue
+        retained_from = None
         if not direct and ref.startswith("receipt:") and ref == version:
             window = next((
                 event["payload"] for event in session.trace.events
@@ -114,6 +115,7 @@ def bind_decision_basis(
             ), {})
             if not (span_ref := window.get("evidence_ref")):
                 raise ReferenceIssue("EVIDENCE_RECEIPT", "STALE", field, ref)
+            retained_from = window
             ref = version = span_ref
         if ref.startswith("span:") and session.access is not None:
             span, source = session.access.resolve_span(ref, field, delivered=direct)
@@ -124,7 +126,17 @@ def bind_decision_basis(
             row = session.resolve_general_evidence(
                 f"ev:{source.observation_id}:raw-cli", field, require_delivery=False,
             )
-            sources[ref] = bind_source(row, source, span)
+            if retained_from:
+                span = span.model_copy(update={
+                    "retained_by": retained_from["actor"], "receipt_id": retained_from["receipt_id"],
+                })
+            binding = bind_source(row, source, span)
+            if direct:
+                receipts = session.access.span_citation_receipts(span, source)
+                if not receipts:
+                    raise ReferenceIssue("EVIDENCE_SPAN", "NOT_DELIVERED", field, ref)
+                binding = binding.model_copy(update={"citation_receipt_ids": receipts})
+            sources[span.span_id if retained_from is None else retained_from["receipt_id"]] = binding
         elif ref.startswith("ev:"):
             row = session.resolve_general_evidence(ref, field, strict_epochs=True, require_delivery=direct)
             if row.fact.get("kind") == "raw_cli":

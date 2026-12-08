@@ -116,6 +116,42 @@ def delivered_report_refs(events: Iterable[dict]) -> set[str]:
     }
 
 
+def report_audit(reports, events, result, *, delivered, current) -> list[dict]:
+    """Project saved reports using confirmed delivery and committed GDA adoption."""
+    from anthill.case.orchestration.cognition import topology_ref
+
+    revised = {
+        (pin["ref"], pin["version"])
+        for event in events
+        if event["kind"] == "cognition_committed"
+        and event["payload"]["producer"]["role"] == "diagnosis.general"
+        for pins in event["payload"].get("hypothesis_evaluation_basis", {}).values()
+        for pin in pins if pin["ref"].startswith("REPORT:")
+    }
+    response_refs = set(result.proposal.report_refs) if result else set()
+    eligible = set()
+    by_target = {}
+    for report in reports:
+        if (report.report_ref in current and report.coverage == "FULL_MECHANISM"
+                and report.execution_outcome == "COMPLETED" and report.interaction_error is None
+                and any(not topology_ref(pin.ref) for pin in report.material)):
+            by_target.setdefault(report.target_ref, []).append(report)
+    for target_reports in by_target.values():
+        eligible.update(proven_support(tuple(target_reports), delivered)[0])
+    return [
+        {
+            **report_wire(report),
+            "producer": {"role": "diagnosis.verifier", "assignment_ref": report.assignment_ref},
+            "delivered": report.report_ref in delivered,
+            "applicable": report.report_ref in current,
+            "eligible_for_rca": report.report_ref in eligible,
+            "adopted_in_revise": (report.report_ref, report_fingerprint(report)) in revised,
+            "adopted_in_response": report.report_ref in response_refs,
+        }
+        for report in reports
+    ]
+
+
 def report_is_current(report, state, scope_revision, task_revision, material: Callable) -> bool:
     from anthill.case.orchestration.cognition import material_binding
 

@@ -219,6 +219,8 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             refs["report"] = report["report_ref"]
             revise = {"ref": refs["hypothesis"], "status": independent_status, "rationale": rationale,
                       "basis_refs": [refs["gda_receipt"]]}
+            if scenario == "supported":
+                revise["report_refs"] = [refs["report"]]
             if scenario == "revised":
                 revise["mechanism"] = "A different ingress policy stage rejects the route."
             return tools_reply("revise_hypothesis", revise)
@@ -354,6 +356,16 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
     if deliveries:
         assert deliveries[0]["report_ref"] == report["report_ref"]
     assert report["assignment_ref"] == events(result, "verification_started")[0]["assignment_ref"]
+    [audit] = events(result, "diagnosis_stopped")[0]["verification_reports"]
+    assert audit["producer"] == {
+        "role": "diagnosis.verifier", "assignment_ref": report["assignment_ref"],
+    }
+    assert audit["delivered"] == bool(deliveries)
+    assert audit["adopted_in_revise"] is (scenario == "supported")
+    assert audit["adopted_in_response"] == bool(
+        result.diagnosis_result and report["report_ref"] in result.diagnosis_result.proposal.report_refs
+    )
+    assert result.context_pack.prior_verification_reports == ([audit] if deliveries else [])
     if scenario in {"delivery_retry", "delivery_interrupted"}:
         assert len(events(result, "verification_started")) == 1
         assert len(events(result, "verification_assignment")) == 1
@@ -407,6 +419,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         )
         [projection] = recovered["current_epistemic"]["verification_reports"]
         assert projection["report_ref"] == report["report_ref"]
+        assert projection == audit
         assert not projection["delivered"] and not projection["eligible_for_rca"]
         assert recovered["current_epistemic"]["metrics"]["llm_calls"] == 0
         return
@@ -433,6 +446,11 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         anchor = export["diagnosis_result"]["anchor_bindings"][refs["hypothesis"]]
         assert anchor["observation_id"] == refs["observation"]
         assert anchor["span"]["stream"] == "stdout"
+        owned = {row["receipt_id"] for row in events(result, "evidence_window_delivered")
+                 if row["actor"].startswith("diagnosis.general")
+                 and row.get("evidence_ref") == anchor["span"]["span_id"]}
+        assert anchor["citation_receipt_ids"] and set(anchor["citation_receipt_ids"]) <= owned
+        assert refs["hva_receipt"].removeprefix("receipt:") not in anchor["citation_receipt_ids"]
     if scenario == "scoping_history":
         [handoff] = events(result, "scoping_result")
         assert handoff["outcome"] == "PARTIAL"
@@ -461,6 +479,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         ),
     )
     [projection] = recovered["current_epistemic"]["verification_reports"]
+    assert projection == audit
     assert projection["report_ref"] == refs["report"]
     assert projection["delivered"] is (scenario != "id_only")
     assert projection["applicable"] is (scenario not in {"revised", "stale", "scope_revised"})

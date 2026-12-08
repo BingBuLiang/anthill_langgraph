@@ -17,7 +17,7 @@ from anthill.case.orchestration.epistemic_state import (
 )
 from anthill.case.orchestration.report_admission import (
     hypothesis_report_pin, matches_assignment, native_report_action, report_assignment_started,
-    proven_support, report_is_current, report_wire,
+    report_audit, report_is_current, report_wire,
 )
 from anthill.case.orchestration.verification_admission import read_option_key
 from anthill.case.policies.permissions import ReadPermissionPolicy
@@ -298,16 +298,6 @@ def recover_epistemic_projection(
         if history_valid and report_is_current(report, state, scope.revision,
                                                case.task.revision, cognition_material)
     }
-    eligible = set()
-    for hypothesis_ref in state.hypothesis_refs:
-        reports = tuple(
-            report for ref, report in independent_reports.items()
-            if ref in current_reports and report.target_ref == hypothesis_ref
-            and report.coverage == "FULL_MECHANISM" and report.execution_outcome == "COMPLETED"
-            and report.interaction_error is None
-            and any(not topology_ref(pin.ref) for pin in report.material)
-        )
-        eligible.update(proven_support(reports, delivered_reports)[0])
     return {
         "epistemic_state": {"hypotheses": [
             row.model_dump(mode="json") | {
@@ -319,15 +309,10 @@ def recover_epistemic_projection(
             span.model_dump(mode="json") for ref, span in all_spans.items()
             if epochs_known and (state.has_cognition or independent_reports) and raw_material(ref)
         ],
-        "verification_reports": [
-            {
-                **report_wire(report),
-                "delivered": report.report_ref in delivered_reports,
-                "applicable": report.report_ref in current_reports,
-                "eligible_for_rca": report.report_ref in eligible,
-            }
-            for report in independent_reports.values()
-        ],
+        "verification_reports": report_audit(
+            tuple(independent_reports.values()), events, case.diagnosis_result,
+            delivered=delivered_reports, current=current_reports,
+        ),
         "history_limitations": limitations,
         "cognition_graph": graph,
         "metrics": {
