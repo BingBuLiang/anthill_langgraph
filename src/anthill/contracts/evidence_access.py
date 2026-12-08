@@ -193,7 +193,8 @@ class GetCognitionGraphAction(StrictModel):
     operation: Literal["get_cognition_graph"] = "get_cognition_graph"
     refs: tuple[ObservationId, ...] = Field(
         min_length=1, max_length=4,
-        description="Select Evidence, Claim or Hypothesis refs in scope. GDA can restore previously delivered REPORT refs.",
+        description="Select Evidence, Claim or Hypothesis refs in scope. GDA can open delivered REPORT refs "
+        "and current full refutations listed in conclusion readiness.",
     )
 
 

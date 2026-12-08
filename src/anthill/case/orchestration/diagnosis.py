@@ -1,11 +1,13 @@
 """Case-side authority and persistence for the diagnosis supervisor's tools."""
 
+from asyncio import CancelledError
 from collections.abc import Callable
 from sqlite3 import Error as SQLiteError
 from uuid import uuid4
 
 from anthill.case.assembly import AssembleDelegation
-from anthill.case.budget import BudgetLedger
+from anthill.case.budget import BudgetLedger, protected_resources, set_protected_resources
+from anthill.contracts.enums import BudgetResource
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.inventory import AttestedInventory
 from anthill.case.orchestration.action_executor import DiagnosisActionExecutor
@@ -29,9 +31,6 @@ from anthill.case.orchestration.read_coordinator import (
 from anthill.case.orchestration.scoping_runner import ScopingRunner
 from anthill.case.orchestration.session import (
     DiagnosisSession,
-)
-from anthill.case.orchestration.session import (
-    _active_hypothesis_refs as _active_hypothesis_refs,
 )
 from anthill.case.orchestration.turn_admission import (
     TurnAdmissionService,
@@ -101,7 +100,6 @@ async def run_diagnosis(
     ],
     skill_registry: SkillRegistry | None = None,
     validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
-    gate_gda_reads_until_first_handoff: bool = True,
     first_action_batch: bool = True,
 ) -> CaseRunResult:
     probe_gw = read_gateway(case, InMemoryObservationStore(), "diagnosis.general")
@@ -129,9 +127,16 @@ async def run_diagnosis(
         read_deadline=read_deadline,
         model_seconds=getattr(model, "remaining_seconds", lambda: None),
         allow_model_raw_output=allow_model_raw_output,
-        gate_gda_reads_until_first_handoff=gate_gda_reads_until_first_handoff,
     )
     model_calls_remaining = getattr(model, "remaining_calls", lambda: None)
+
+    def settlement_calls() -> int:
+        return protected_resources(budget, "settlement").get(BudgetResource.LLM_CALL, 0)
+
+    def begin_settlement() -> None:
+        if protected_resources(budget, "settlement"):
+            set_protected_resources(budget, "settlement", {})
+            trace.append("settlement_budget_opened", {}, commit=session.persist_budget)
     progress = ProgressAndStallTracker(session, lambda: projector.read_relation_projection())
     read_coordinator = DiagnosisReadCoordinator(
         session, progress, read_gateway, persist_material, read_wall_time_seconds,
@@ -162,7 +167,7 @@ async def run_diagnosis(
             stop = DiagnosisStop(scoping.stop_reason, scoping.stop_reason, failure_stage="HOST_EXECUTION")
         elif scoping_only:
             stop = DiagnosisStop("SCOPING_ONLY", "Scoping handoff saved.")
-        elif session.read_seconds() <= 0 or model_calls_remaining() == 0:
+        elif session.read_seconds() <= 0 or model_calls_remaining() == 0 and not settlement_calls():
             stop = DiagnosisStop(scoping.stop_reason, scoping.stop_reason)
         elif scoping.stop_reason == "MODEL_TOOLS_UNSUPPORTED":
             stop = DiagnosisStop(scoping.stop_reason, scoping.stop_reason, failure_stage="MODEL")
@@ -226,6 +231,8 @@ async def run_diagnosis(
                 ),
                 review_native_decision=admission.review_native_decision,
                 required_stop=progress.required_stop,
+                settlement_calls=settlement_calls,
+                begin_settlement=begin_settlement,
                 try_replan=lambda pack: not progress.replanning_used
                 and bool(projector.replanning_paths(pack)),
                 awaiting_progress_delivery=lambda: (
@@ -237,11 +244,18 @@ async def run_diagnosis(
                 record_correction=admission.record_correction,
                 model_input=projector.model_input,
             )
+    except CancelledError:
+        set_protected_resources(budget, "verification", {})
+        set_protected_resources(budget, "settlement", {})
+        trace.append("collaboration_budget_interrupted", {}, commit=session.persist_budget)
+        raise
     except Exception as exc:
         if session.conclusion_result is not None:
             raise
         # Keep the first engineering failure if SQLite also cannot record it.
         try:
+            set_protected_resources(budget, "verification", {})
+            set_protected_resources(budget, "settlement", {})
             session.persist_failure(exc)
         except (SQLiteError, ContractViolation):
             raise exc from None
@@ -253,6 +267,8 @@ async def run_diagnosis(
     finally:
         if admission is not None:
             admission.settle_unconfirmed_progress()
+        set_protected_resources(budget, "verification", {})
+        set_protected_resources(budget, "settlement", {})
     return finalize_diagnosis(
         session=session, projector=projector, stop=stop,
         no_progress=progress.no_progress,

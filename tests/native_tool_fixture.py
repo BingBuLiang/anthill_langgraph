@@ -10,7 +10,7 @@ def primitive_call(name, arguments):
     renamed = {
         "load_skill": "learn", "inspect_evidence": "look", "query_topology": "explore",
         "return_result": "handoff", "submit_topology_update": "structure_update",
-        "request_verification_read": "request_scope", "revise_scope": "request_scope",
+        "revise_scope": "request_scope",
         "delegate_scoping": "request_discovery", "revise_hypothesis": "revise",
         "read_network": "observe", "read_cli": "observe", "submit_claims": "claim",
         "propose_hypotheses": "hypothesize", "verify_open": "verify",
@@ -33,8 +33,8 @@ def primitive_call(name, arguments):
             "question": (goal.get("investigation_focus") or "Does the candidate mechanism explain the symptom?")
             if full else goal["question"],
             "rationale": arguments.get("expected_decision_impact", "Investigate the candidate independently."),
-            "focus": arguments["targets"],
-            **{key: arguments[key] for key in ("reference_cues", "cli_reads") if key in arguments},
+            "focus_devices": arguments.get("targets", []),
+            **{key: arguments[key] for key in ("reference_cues",) if key in arguments},
         }
     if name == "propose_hypotheses":
         if named_refs is not None:

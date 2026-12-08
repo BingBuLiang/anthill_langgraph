@@ -15,7 +15,7 @@ def test_workbench_prefers_explicit_fact_body_and_keeps_locators_separate():
     raw = {"evidence_id": "ev:raw", "observation_id": "obs:raw", "subject_key": "cli", "origin": "OBSERVED_STATE", "fact": {"kind": "raw_cli"}}
     view = project_workbench({"evidence_summary": [fact, empty, raw]})
 
-    expected = [fact | {"evidence_ref": "ev:fact"}]
+    expected = [fact]
     assert view["evidence_summary"] == expected
     assert [row["content_kind"] for row in view["evidence_catalog"]] == ["FACT_LOCATOR", "RAW_CAPTURE"]
     assert all("fact" not in row for row in view["evidence_catalog"])

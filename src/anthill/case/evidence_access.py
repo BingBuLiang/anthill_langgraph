@@ -626,7 +626,7 @@ class EvidenceAccess:
             "Use a listed receipt for its confirmed byte range. A bare raw-cli ID only locates the capture."
             if refs else
             "A bare raw-cli ID only locates the capture. Cite a delivered normalized fact or use "
-            "INSPECT_EVIDENCE to retrieve the needed archive range and cite its receipt."
+            "look to retrieve the needed archive range and cite its receipt."
         )
         return ReferenceIssue(
             "EVIDENCE", "QUOTE_REQUIRED" if refs or not delivered else "NOT_DELIVERED", field, ref,

@@ -111,10 +111,15 @@ async def test_open_verifier_cannot_read_denied_operation(tmp_path, monkeypatch)
             return tools_reply("report", {"status": None, "rationale": "The material is unavailable."})
         general.append(payload)
         if len(general) == 1:
+            return tools_reply("hypothesize", {"hypotheses": [{
+                "mechanism": "Configuration affects the route.", "rationale": "Determine the available evidence.",
+                "fault_targets": ["CE"],
+            }]})
+        if len(general) == 2:
             return tools_reply("verify_open", {
-                "goal": {"mode": "premise", "question": "What is CE's configuration?"},
-                "cli_reads": [{"device": "CE", "command": "show running-config bgpd"}],
-                "targets": [{"device": "CE"}],
+                "goal": {"mode": "premise", "question": "What is CE's configuration?",
+                         "related_hypotheses": payload["committed_hypothesis_refs"]},
+                    "targets": [{"device": "CE"}],
             })
         return tools_reply("abstain", {"reason": "The configuration read is unauthorized."})
 
@@ -123,7 +128,7 @@ async def test_open_verifier_cannot_read_denied_operation(tmp_path, monkeypatch)
     assert not events(result, "verification_read")
     [report] = events(result, "verification_report")
     assert report["execution_outcome"] == "BLOCKED"
-    assert report["stop_reason"] == "UNSUPPORTED"
+    assert report["stop_reason"] == "NO_AUTHORIZED_VERIFICATION_PATH"
     assert report.get("report_ref") is None
     assert report["assignment_ref"].startswith("unissued:")
     with store.transaction(write=False) as tx:

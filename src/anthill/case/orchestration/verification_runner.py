@@ -29,11 +29,11 @@ from anthill.case.orchestration.read_coordinator import (
 )
 from anthill.case.orchestration.scoping_runner import ScopingRunner
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.case.orchestration.verification_admission import observation_grant_target, observation_target
 from anthill.case.orchestration.verification_host import (
     VerificationHost,
 )
 from anthill.case.orchestration.verification_material import capture_is_exact
+from anthill.case.orchestration.verification_admission import observation_grant_target, observation_target
 from anthill.case.orchestration.cognition import (
     cognition_view, commit_cognition, evidence_pin, note_cognition_delivery,
     topology_ref,
@@ -79,19 +79,18 @@ from anthill.contracts.evidence_access import (
     SelectStructureAction,
 )
 from anthill.contracts.goals import (
-    CliCaptureAccess,
     ReportVerification,
     InspectEvidenceAction,
     LoadSkillAction,
     ReadCliAction,
     ReadNetworkAction,
-    RequestVerificationRead,
+    RequestVerificationScope,
     VerificationGoal,
     VerificationGoalProposal,
     VerificationReferenceIssue,
     VerificationReport,
 )
-from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
+from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.scopes import InvestigationTarget
@@ -183,88 +182,33 @@ class VerificationRunner:
     max_rounds: int
     projector: DiagnosisContextProjector
     scoping_runner: ScopingRunner | None = None
-    def cli_capture_grants(
-        self, call: VerificationGoalProposal,
-    ) -> tuple[dict[str, dict[str, CliCaptureAccess]], tuple[str, ...]]:
-        """Check exact CLI reads and resolve capture cues without borrowing GDA delivery."""
+    def initial_targets(self, goal: VerificationGoal, call: VerificationGoalProposal) -> tuple[InvestigationTarget, ...]:
         session = self.session
-        targets = {target.device.upper() for target in call.targets}
-
-        def authorized(request: ReadRequest) -> str:
-            target = InvestigationTarget(device=request.device)
-            if request.device not in targets or not session.scope.admits(target):
-                raise PermissionDenied("CLI_CAPTURE_OUTSIDE_PARENT_SCOPE")
-            normalized, _ = self.probe_gw.admit_cli_request(request)
-            return normalized.args["command"]
-
-        grants: dict[str, dict[str, CliCaptureAccess]] = {}
-        for item in call.cli_reads:
-            request = ReadRequest(
-                case_id=session.case.case_id, request_id="verification-cli-grant",
-                operation=READ_CLI, device=item.device.upper(), args={"command": item.command},
-            )
-            command = authorized(request)
-            grants.setdefault(request.device, {})[command] = "ACQUIRE_AND_ARCHIVE"
-
-        captures = {
-            row.observation_id: row for row in session.committed_observations
-            if row.device in targets
-        }
-        invalid_captures = {
-            item.observation_id for item in session.ledger.all_for_case(session.case.case_id)
-            if item.fact.get("kind") == "raw_cli" and session.ledger.invalidations(item.evidence_id)
-        }
         selected = []
-        now = datetime.now(UTC)
-        cutoff = now - timedelta(seconds=self.read_coordinator.read_wall_time_seconds)
-        for index, ref in enumerate(call.reference_cues):
-            row = captures.get(ref)
-            request = row.request if row is not None else None
-            if (
-                row is not None and request is not None and row.matches_request(request)
-                and row.status is ObservationStatus.SUCCEEDED
-                and cutoff <= row.collected_at <= now
-                and all(expected is None or row.payload.get(name) == expected
-                        for name, expected in session.epochs.model_dump().items())
-                and session.access is not None
-                and session.permits_general_source(row)
-                and session.access.archived_stdout_hint(ref, include_incomplete=True) is not None
-                and ref not in invalid_captures
-            ):
-                if request.operation != READ_CLI:
-                    target = observation_target(request)
-                    device_target = InvestigationTarget(device=row.device)
-                    if (
-                        target is not None and request.operation in session.capabilities.operations
-                        and (device_target in call.targets or capture_is_exact(row))
-                        and (
-                            request.operation == "READ_DEVICE_CONFIG"
-                            and request.args == {"section": "bgp"}
-                            and session.scope.admits(device_target)
-                            or any(
-                                observation_grant_target(request.operation, item).matches_exactly(target)
-                                for item in call.targets
-                            ) and (
-                                not session.scope.targets or any(
-                                    observation_grant_target(request.operation, item).matches_exactly(target)
-                                    for item in session.scope.targets
-                                )
-                            )
-                        )
-                    ):
-                        selected.append(ref)
-                        continue
-                elif request.scope == ReadScope() and set(request.args) == {"command"}:
-                    try:
-                        command = authorized(request)
-                        if command == request.args["command"]:
-                            grants.setdefault(row.device, {}).setdefault(command, "ARCHIVE")
-                            selected.append(ref)
-                            continue
-                    except (ContractViolation, PermissionDenied, UnsupportedCapability):
-                        pass
-            self.warn_cue(index)
-        return grants, tuple(dict.fromkeys(selected))
+        for index, focus in enumerate(call.targets):
+            focus = focus.model_copy(update={"device": focus.device.upper()})
+            admitted = session.case.task.can_read(focus.device) and session.scope.admits(focus)
+            if admitted and focus.peer is not None:
+                try:
+                    ip_address(focus.peer)
+                except ValueError:
+                    admitted = False
+            if admitted:
+                if focus not in selected:
+                    selected.append(focus)
+                continue
+            session.verification_cue_warnings.append({
+                "code": "FOCUS_NOT_ADOPTED", "field_path": f"focus_devices[{index}]",
+                "next_step": "Use an authorized starting point in the current parent scope.",
+            })
+        for device in sorted({d for target in goal.target_bindings for d in target.fault_targets}):
+            if not session.case.task.can_read(device) or any(item.device == device for item in selected):
+                continue
+            if session.scope.targets:
+                selected.extend(item for item in session.scope.targets if item.device == device)
+            elif session.scope.observes(device):
+                selected.append(InvestigationTarget(device=device))
+        return tuple(selected)
 
     def warn_cue(self, index: int) -> None:
         self.session.verification_cue_warnings.append({
@@ -272,6 +216,33 @@ class VerificationRunner:
             "field_path": f"reference_cues[{index}]",
             "next_step": "Use an available capture_ref from the authorized Evidence Pool inventory.",
         })
+
+    def locate_cues(
+        self, cues: tuple[str, ...], targets: tuple[InvestigationTarget, ...],
+    ) -> tuple[str, ...]:
+        session = self.session
+        now = datetime.now(UTC)
+        cutoff = now - timedelta(seconds=self.read_coordinator.read_wall_time_seconds)
+        captures = {row.observation_id: row for row in session.committed_observations}
+        accepted = []
+        for ref in cues:
+            row = captures.get(ref)
+            request = row.request if row is not None else None
+            if (
+                row is None or request is None or not cutoff <= row.collected_at <= now
+                or session.access is None
+                or not session.access.archived_stdout_hint(ref, include_incomplete=True)
+            ):
+                continue
+            target = observation_target(request)
+            if InvestigationTarget(device=request.device) in targets or (
+                target is not None and capture_is_exact(row) and any(
+                    observation_grant_target(request.operation, item).matches_exactly(target)
+                    for item in targets
+                )
+            ):
+                accepted.append(ref)
+        return tuple(dict.fromkeys(accepted))
 
     def authorize(
         self, turn: DiagnosisTurn, goal: VerificationGoal, call: VerificationGoalProposal,
@@ -347,27 +318,12 @@ class VerificationRunner:
                 ),
             )
         try:
-            for target in call.targets:
-                if not session.case.task.can_read(target.device):
-                    raise PermissionDenied(f"READ_NOT_AUTHORIZED: {target.device}")
-                if session.scope.ready and not session.scope.admits(target):
-                    raise ContractViolation(
-                        f"OUTSIDE_INVESTIGATION_SCOPE: {target.device}; use revise_scope "
-                        "with a task-related rationale and the current scope revision"
-                    )
-                if target.peer is not None:
-                    try:
-                        ip_address(target.peer)
-                    except ValueError as exc:
-                        raise ContractViolation(
-                            "UNKNOWN_PEER_IP: use a concrete peer IP from approved context"
-                        ) from exc
-            cli_capture_commands, cues = self.cli_capture_grants(call)
-            goal = goal.model_copy(update={"reference_cues": cues})
-            assembly = self.assemble(
-                session.scope, goal, call.targets, session.budget,
-                cli_capture_commands,
-            )
+            targets = self.initial_targets(goal, call)
+            if not targets:
+                return blocked("NO_AUTHORIZED_VERIFICATION_PATH",
+                               "No Goal seed has authorized access in the current parent scope.")
+            goal = goal.model_copy(update={"reference_cues": self.locate_cues(call.reference_cues, targets)})
+            assembly = self.assemble(session.scope, goal, targets, session.budget)
         except UnsupportedCapability as exc:
             return blocked("UNSUPPORTED", str(exc))
         except BudgetExceeded as exc:
@@ -381,18 +337,18 @@ class VerificationRunner:
             work = assignment_session.create_work()
             path = assignment_session.executable_path()
         except Exception:
-            session.budget.release(assembly.assignment.budget.lease_ref)
+            assembly.host.cancel_unstarted(assembly.assignment)
             raise
         allowed = set(assignment_session.reference_cues())
         for index, ref in enumerate(call.reference_cues):
-            if ref in cues and ref not in allowed:
+            if ref not in allowed:
                 self.warn_cue(index)
         if not path:
-            session.budget.release(assembly.assignment.budget.lease_ref)
+            assembly.host.cancel_unstarted(assembly.assignment)
             return blocked(
                 "NO_AUTHORIZED_VERIFICATION_PATH",
                 "No current Assignment material or executable reads. Select authorized sources "
-                "or propose an exact allowed command within the current scope.",
+                "or select a readable starting point within the current scope.",
             )
 
         budget_revision = session.budget_revision
@@ -404,7 +360,7 @@ class VerificationRunner:
             )
         except Exception:
             session.budget_revision = budget_revision
-            session.budget.release(assembly.assignment.budget.lease_ref)
+            assembly.host.cancel_unstarted(assembly.assignment)
             raise
         session.goal_ids.add(goal.goal_id)
         session.assignment_hosts.append(assembly.host)
@@ -516,7 +472,7 @@ class _VerificationAssignmentSession:
             registry=session.skill_state.registry,
             platforms=frozenset(
                 platform_by_device[device]
-                for device in self.assignment.granted_scope.devices
+                for device in self.host.investigation_scope(self.assignment).devices
                 if device in platform_by_device
             ),
             protocol_domains=frozenset(session.scope.protocol_domains),
@@ -545,7 +501,7 @@ class _VerificationAssignmentSession:
 
 
         if self.verifier_access is not None:
-            self.verifier_access.topology_devices = lambda: self.assignment.granted_scope.devices
+            self.verifier_access.topology_devices = lambda: self.host.investigation_scope(self.assignment).devices
             self.verifier_access.path_query = lambda goal: self.verifier_path(goal)
             self.verifier_access.relations = self.verifier_relations
             self.verifier_access.cognition_graph = lambda refs: cognition_view(
@@ -564,9 +520,8 @@ class _VerificationAssignmentSession:
             evidence_dispatch=self.dispatch_verifier_evidence,
             evidence_cleanup=self.clear_verifier_feedback,
             refresh_context=self.verifier_pack,
-            request_read_available=lambda: READ_CLI in self.assignment.observation_operations
-            and any(session.scope.admits(InvestigationTarget(device=device))
-                    for device in self.assignment.granted_scope.devices),
+            scope_expansion_available=lambda: self.host.can_expand(self.assignment),
+            investigation_targets=lambda: self.host.investigation_targets(self.assignment),
             preflight_reads=self.preflight_reads,
             authorize_model_call=self.authorize_verifier_model_call,
             check_dispatch=self.check_verifier_dispatch,
@@ -603,7 +558,7 @@ class _VerificationAssignmentSession:
             material_identity=self.material_identity,
             prepare_report=self.prepare_report,
             submit_claims=self.submit_claims,
-            request_read=self.request_verification_read,
+            request_scope=self.request_verification_scope,
             record_action=session.trace.append,
             check_action_context=self.check_verifier_context,
             close_evidence=self.clear_verifier_feedback,
@@ -809,14 +764,8 @@ class _VerificationAssignmentSession:
                 for name, expected in session.epochs.model_dump().items()
             )
             and (
-                self.assignment.granted_scope.contains_exact_target(
+                self.host.investigation_scope(self.assignment).contains_exact_target(
                     InvestigationTarget(device=row.device)
-                )
-                or (
-                    stream == "stdout"
-                    and row.request is not None
-                    and row.request.operation == READ_CLI
-                    and self.host.has_cli_capture_grant(self.assignment, row.request)
                 )
                 or (stream == "stdout" and capture_is_exact(row))
             )
@@ -1021,24 +970,19 @@ class _VerificationAssignmentSession:
         except (OSError, SQLiteError) as exc:
             raise RuntimeError("VERIFICATION_PERSISTENCE_ERROR") from exc
 
-    def request_verification_read(self, action: RequestVerificationRead) -> tuple[bool, str]:
+    def request_verification_scope(self, action: RequestVerificationScope) -> tuple[str, ...]:
         self.check_verifier_context()
         session = self.runner.session
-        request, _ = self.runner.probe_gw.admit_cli_request(ReadRequest(
-            case_id=session.case.case_id, request_id=f"verification-grant:{uuid4().hex}",
-            task_ref=self.assignment.assignment_ref, operation=READ_CLI,
-            device=action.read.device.upper(), args={"command": action.read.command},
-        ))
-        changed = self.host.grant_cli(self.assignment, request, lambda: session.trace.append(
-            "verification_read_granted",
+        return self.host.expand_scope(self.assignment, action.devices, lambda added, revision: session.trace.append(
+            "verification_scope_extended",
             {
                 "assignment_ref": self.assignment.assignment_ref, "goal_id": self.goal.goal_id,
-                "device": request.device, "command": request.args["command"],
-                "reason": action.reason, "scope_revision": self.assignment.granted_scope.revision,
+                "added_targets": [target.model_dump(mode="json", exclude_none=True) for target in added],
+                "rationale": action.rationale, "parent_scope_revision": session.scope.revision,
+                "assignment_scope_revision": revision,
             },
             commit=lambda tx: session.require_current_read_context(tx, ()),
         ))
-        return changed, request.args["command"]
 
     def preflight_reads(self, action, observes: bool) -> None:
         """Prevent same-response dependencies before any verifier action is executed."""
@@ -1075,7 +1019,7 @@ class _VerificationAssignmentSession:
             session.require_available_network_view(request)
         else:
             return
-        if not self.host.permits_acquisition(self.assignment, request):
+        if not self.host.permits_observation(self.assignment, request):
             raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
 
     def visible_evidence(self) -> tuple[EvidenceRecord, ...]:
@@ -1233,7 +1177,7 @@ class _VerificationAssignmentSession:
         return self.runner.projector.structural_projection(
             permitted=lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
             role_access=self.verifier_access,
-            devices=self.assignment.granted_scope.devices,
+            devices=self.host.investigation_scope(self.assignment).devices,
             raw_material=raw_material,
         )
 
@@ -1291,7 +1235,7 @@ class _VerificationAssignmentSession:
 
         result = build_context_pack(
             case=session.case,
-            scope=self.assignment.granted_scope,
+            scope=self.host.investigation_scope(self.assignment),
             network_view=session.network_context,
             ledger=material,
             capabilities=session.capabilities,
@@ -1309,7 +1253,7 @@ class _VerificationAssignmentSession:
             skill_feedback=self.verifier_skills.take_feedback(),
             retained_spans=self.verifier_access.spans(limit=None) if self.verifier_access else (),
             focus=ContextPackFocus(
-                object_hints=tuple(sorted(self.assignment.granted_scope.devices)),
+                object_hints=tuple(sorted(self.host.investigation_scope(self.assignment).devices)),
                 evidence_max_items=24,
                 evidence_detail_ids=tuple(
                     ref
@@ -1486,7 +1430,7 @@ class _VerificationAssignmentSession:
                     remaining_seconds=seconds,
                     task_ref=self.assignment.assignment_ref,
                 )
-            if not self.host.permits_acquisition(self.assignment, admitted.request):
+            if not self.host.permits_observation(self.assignment, admitted.request):
                 raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
             session.require_available_network_view(admitted.request)
             key = diagnosis_read_key(admitted.request, session.epochs)

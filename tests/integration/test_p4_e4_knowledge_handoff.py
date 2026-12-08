@@ -149,6 +149,7 @@ async def test_graph_provenance_does_not_confirm_missing_fact(tmp_path, monkeypa
     """T04: the exact SDK body either omits the fact or carries only a fragment of it."""
     replay(monkeypatch)
     old_project = ModelScopingAgent.project_payload
+    source = {}
 
     def projected(self, payload):
         value = old_project(self, payload)
@@ -157,6 +158,7 @@ async def test_graph_provenance_does_not_confirm_missing_fact(tmp_path, monkeypa
                 fact = row.get("fact", {})
                 if (fact.get("object", {}).get("identity", {}).get("device") == DEVICES[0]
                         and "configured_ip_prefixes" in fact.get("attributes", {})):
+                    source["unconfirmed"] = row["evidence_id"]
                     row["fact"] = {"kind": fact["kind"], "object": fact["object"]} if partial_source else {}
         return value
 
@@ -176,7 +178,8 @@ async def test_graph_provenance_does_not_confirm_missing_fact(tmp_path, monkeypa
             return tools_reply("read_cli", read(DEVICES[0], SCOPED_CONFIG))
         if rounds == 2:
             node = next(n for n in payload["context_pack"]["topology"]["nodes"] if n["object"] == endpoint(DEVICES[0]))
-            provenance = node["attribute_sources"]["configured_ip_prefixes"][0]["refs"][0]
+            assert "attribute_sources" not in node
+            provenance = source["unconfirmed"]
             return tools_reply("submit_topology_update", {"objects": [{
                 "node_ref": node["id"], "attributes": {"uncommitted_field": "value"},
                 "attribute_basis": {"uncommitted_field": [provenance]},

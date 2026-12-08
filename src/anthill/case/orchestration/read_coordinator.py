@@ -314,10 +314,6 @@ class DiagnosisReadCoordinator:
         advance_footprint: Callable[[tuple[ObservationRecord, ...]], InvestigationScope] | None = None,
     ) -> bool:
         session = self.session
-        if role == "diagnosis.general" and session.gda_read_gate_blocked(
-            session.epistemic.summary().hypotheses
-        ):
-            raise ContractViolation("GDA_READS_AWAIT_FIRST_HANDOFF")
         reused = admitted.reused_from
         if reused is not None:
             observation = next(

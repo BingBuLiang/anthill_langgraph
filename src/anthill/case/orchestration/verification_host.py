@@ -3,7 +3,7 @@
 from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 
-from anthill.case.budget import BudgetLedger
+from anthill.case.budget import BudgetLedger, protected_resources, set_protected_resources
 from anthill.case.orchestration.diagnosis_read import bind_unique_afi
 from anthill.case.orchestration.verification_admission import (
     _check_assignment,
@@ -39,6 +39,7 @@ class VerificationHost:
         permissions: ReadPermissionPolicy,
         capabilities: CapabilityRegistry,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        protected_lease: Mapping[BudgetResource, int] | None = None,
     ) -> None:
         self.case = case
         self.active_scope = active_scope
@@ -48,8 +49,9 @@ class VerificationHost:
         self.budget = budget
         self.permissions = permissions
         self.capabilities = capabilities
-        self._supplemental_cli: dict[str, dict[str, set[str]]] = {}
+        self._added_targets: dict[str, tuple[InvestigationTarget, ...]] = {}
         self.now = now
+        self._protected_lease = dict(protected_lease or {})
         self._access_budgets: dict[str, BudgetLedger] = {}
         self._report_spans: dict[str, set[str]] = {}
         self._usage: dict[str, dict[BudgetResource, int]] = {}
@@ -88,6 +90,21 @@ class VerificationHost:
         if lease in self.budget.reservations or any(usage.values()):
             self.budget.commit(lease, usage)
         del self._usage[lease]
+        self._return_protection(usage)
+
+    def cancel_unstarted(self, assignment: VerificationAssignment) -> None:
+        self.budget.release(assignment.budget.lease_ref)
+        self._return_protection({})
+
+    def _return_protection(self, used: Mapping[BudgetResource, int]) -> None:
+        unused = {resource: amount - used.get(resource, 0)
+                  for resource, amount in self._protected_lease.items() if amount > used.get(resource, 0)}
+        if unused:
+            reserve = protected_resources(self.budget, "verification")
+            for resource, amount in unused.items():
+                reserve[resource] = reserve.get(resource, 0) + amount
+            set_protected_resources(self.budget, "verification", reserve)
+        self._protected_lease.clear()
 
     def remaining_seconds(self, assignment: VerificationAssignment) -> float:
         self._check(assignment)
@@ -100,44 +117,47 @@ class VerificationHost:
         )
         return max(0.0, (deadline - self.now()).total_seconds())
 
-    def has_cli_capture_grant(
-        self, assignment: VerificationAssignment, request: ReadRequest,
-    ) -> bool:
-        target = InvestigationTarget(device=request.device)
-        return (
-            request.operation == READ_CLI
-            and request.scope == ReadScope()
-            and set(request.args) == {"command"}
-            and isinstance(request.args["command"], str)
-            and self.active_scope.admits(target)
-            and (
-                request.args["command"] in assignment.cli_capture_commands.get(request.device, {})
-                or self.has_supplemental_cli(assignment, request.device, request.args["command"])
-            )
+    def investigation_targets(self, assignment: VerificationAssignment) -> tuple[InvestigationTarget, ...]:
+        return (*assignment.granted_scope.targets, *self._added_targets.get(assignment.assignment_ref, ()))
+
+    def investigation_scope(self, assignment: VerificationAssignment) -> InvestigationScope:
+        targets = self.investigation_targets(assignment)
+        return assignment.granted_scope.model_copy(update={
+            "targets": targets, "observation_targets": frozenset(target.device for target in targets),
+        })
+
+    def can_expand(self, assignment: VerificationAssignment) -> bool:
+        scope = self.investigation_scope(assignment)
+        return self._remaining(assignment, BudgetResource.SCOPE_PIVOT) > 0 and any(
+            self.case.task.can_read(device) for device in self.active_scope.observation_targets - scope.devices
         )
 
-    def has_supplemental_cli(self, assignment: VerificationAssignment, device: str, command: str) -> bool:
-        return command in self._supplemental_cli.get(assignment.assignment_ref, {}).get(device, ())
-
-    def grant_cli(self, assignment: VerificationAssignment, request: ReadRequest, persist: Callable[[], None]) -> bool:
+    def expand_scope(
+        self, assignment: VerificationAssignment, devices: Collection[str],
+        persist: Callable[[tuple[InvestigationTarget, ...], int], None],
+    ) -> tuple[str, ...]:
         self.authorize_turn(assignment)
-        command = request.args.get("command")
-        if (
-            request.operation != READ_CLI or request.scope != ReadScope()
-            or request.case_id != assignment.goal.case_id or not isinstance(command, str)
-            or set(request.args) != {"command"} or READ_CLI not in assignment.observation_operations
-            or request.device not in assignment.granted_scope.devices
-            or not self.active_scope.admits(InvestigationTarget(device=request.device))
-        ):
-            raise PermissionDenied("CLI_CAPTURE_OUTSIDE_ASSIGNMENT")
-        self.permissions.check(self.case.task, request)
-        if self.permits_acquisition(assignment, request):
-            return False
-        persist()
-        self._supplemental_cli.setdefault(assignment.assignment_ref, {}).setdefault(
-            request.device, set(),
-        ).add(command)
-        return True
+        current = self.investigation_scope(assignment)
+        requested = frozenset(device.upper() for device in devices)
+        if any(not self.case.task.can_read(device) or not self.active_scope.observes(device) for device in requested):
+            raise PermissionDenied("VERIFICATION_SCOPE_OUTSIDE_PARENT")
+        new_devices = requested - current.devices
+        if not new_devices:
+            return ()
+        added = tuple(target for target in self.active_scope.targets if target.device in new_devices)
+        if not self.active_scope.targets:
+            added = tuple(InvestigationTarget(device=device) for device in sorted(new_devices))
+        if {target.device for target in added} != new_devices:
+            raise PermissionDenied("VERIFICATION_SCOPE_OUTSIDE_PARENT")
+        self._charge(assignment, BudgetResource.SCOPE_PIVOT)
+        prior = self._added_targets.get(assignment.assignment_ref, ())
+        try:
+            persist(added, len(prior) + len(added))
+        except BaseException:
+            self._usage[assignment.budget.lease_ref][BudgetResource.SCOPE_PIVOT] -= 1
+            raise
+        self._added_targets[assignment.assignment_ref] = (*prior, *added)
+        return tuple(sorted(new_devices))
 
     def permits_observation(
         self, assignment: VerificationAssignment, request: ReadRequest,
@@ -156,39 +176,29 @@ class VerificationHost:
             self.permissions.check(self.case.task, request)
         except (PermissionDenied, ContractViolation, UnsupportedCapability):
             return False
-        if self.has_cli_capture_grant(assignment, request):
-            return True
         target = observation_target(request)
         if (
             request.operation == READ_DEVICE_CONFIG and target is not None
             and request.args == {"section": "bgp"}
-            and request.device in assignment.normalized_config_devices
+            and (request.device in assignment.normalized_config_devices
+                 or target in self.investigation_targets(assignment))
         ):
             return self.active_scope.observes(request.device)
         if target is None or not self.active_scope.observes(target.device):
             return False
+        device_target = InvestigationTarget(device=target.device)
+        if (
+            device_target in self.investigation_targets(assignment)
+            and self.active_scope.admits(device_target)
+        ):
+            return True
         return any(
             observation_grant_target(request.operation, granted).matches_exactly(target)
-            for granted in assignment.granted_scope.targets
+            for granted in self.investigation_targets(assignment)
         ) and (
             not self.active_scope.targets or any(
                 observation_grant_target(request.operation, granted).matches_exactly(target)
                 for granted in self.active_scope.targets
-            )
-        )
-
-    def permits_acquisition(self, assignment: VerificationAssignment, request: ReadRequest) -> bool:
-        if not self.permits_observation(assignment, request):
-            return False
-        if request.operation != READ_CLI:
-            return True
-        target = InvestigationTarget(device=request.device)
-        command = request.args.get("command")
-        return assignment.granted_scope.contains_exact_target(target) or (
-            isinstance(command, str)
-            and (
-                assignment.cli_capture_commands.get(request.device, {}).get(command) == "ACQUIRE_AND_ARCHIVE"
-                or self.has_supplemental_cli(assignment, request.device, command)
             )
         )
 
@@ -204,22 +214,10 @@ class VerificationHost:
         for operation in sorted(assignment.observation_operations):
             if operation == READ_CLI and admit_cli is not None:
                 options = []
-                for device in sorted(assignment.granted_scope.devices):
-                    exact = tuple(
-                        command for command, access in
-                        assignment.cli_capture_commands.get(device, {}).items()
-                        if access == "ACQUIRE_AND_ARCHIVE"
-                    )
-                    supplemental = sorted(self._supplemental_cli.get(
-                        assignment.assignment_ref, {},
-                    ).get(device, ()))
-                    commands = (*exact, *supplemental, *(
-                        cli_candidates(device)
-                        if assignment.granted_scope.contains_exact_target(
-                            InvestigationTarget(device=device),
-                        )
-                        else ()
-                    ))
+                for device in sorted(self.investigation_scope(assignment).devices):
+                    if InvestigationTarget(device=device) not in self.investigation_targets(assignment):
+                        continue
+                    commands = cli_candidates(device)
                     for command in dict.fromkeys(commands):
                         request = ReadRequest(
                             case_id=self.case.case_id, request_id="projection",
@@ -229,17 +227,15 @@ class VerificationHost:
                             request, _ = admit_cli(request)
                         except (PermissionDenied, ContractViolation, UnsupportedCapability):
                             continue
-                        if self.permits_acquisition(assignment, request):
+                        if self.permits_observation(assignment, request):
                             options.append({
                                 "device": device, "scope": {}, "args": request.args,
-                                "binding": (
-                                    "EXACT_CLI_CAPTURE" if command in exact else "DEVICE_SCOPE"
-                                ),
+                                "binding": "DEVICE_SCOPE",
                             })
                 if options:
                     result[operation] = options
                 continue
-            targets = assignment.granted_scope.targets
+            targets = self.investigation_targets(assignment)
             if operation == READ_DEVICE_CONFIG:
                 targets = (*targets, *(InvestigationTarget(device=device)
                                       for device in sorted(assignment.normalized_config_devices)))
@@ -296,7 +292,7 @@ class VerificationHost:
 
     def charge_read(self, assignment: VerificationAssignment, request: ReadRequest) -> None:
         self._check(assignment)
-        if request.task_ref != assignment.assignment_ref or not self.permits_acquisition(
+        if request.task_ref != assignment.assignment_ref or not self.permits_observation(
             assignment, request,
         ):
             raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")

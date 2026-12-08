@@ -189,7 +189,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                         "The actual communication path is not fully known.",
                     ]
             refs["hypothesis"] = node["ref"]
-            assert "observe" not in tools
+            assert "observe" in tools
             goal = (
                 {"mode": "premise", "question": "Check the policy action.",
                  "related_hypotheses": [node["ref"]]}
@@ -201,7 +201,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         if turn == 5:
             report = payload["feedback"]
             if scenario == "id_only":
-                assert "observe" not in tools and set(report) == {"goal_id", "report_ref"}
+                assert "observe" in tools and set(report) == {"goal_id", "report_ref"}
                 refs["report"] = report["report_ref"]
                 return tools_reply("revise_hypothesis", {
                     "ref": refs["hypothesis"], "rationale": "The report contents have yet to arrive.",
@@ -228,7 +228,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 "rationale": "Inspect the upstream comparison device.",
             })
         if turn == (7 if scenario == "scope_revised" else 6):
-            assert ("observe" in tools) is (scenario != "id_only")
+            assert "observe" in tools
             if scenario == "scope_revised":
                 readiness = payload["context_pack"]["conclusion_readiness"][refs["hypothesis"]]
                 assert readiness["eligible_hva_report_refs"] == []
@@ -732,9 +732,24 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
     assert len({row["assignment_ref"] for row in persisted}) == 2
 
 
-@pytest.mark.parametrize("local_only", [False, True])
-async def test_only_full_refutation_requires_an_independent_review(tmp_path, monkeypatch, local_only):
+@pytest.mark.parametrize(("local_only", "withhold_refutation"), [(False, False), (True, False), (False, True)])
+async def test_only_full_refutation_requires_an_independent_review(
+    tmp_path, monkeypatch, local_only, withhold_refutation,
+):
     from test_runtime_p01 import READ_ROUTE
+
+    if withhold_refutation:
+        from anthill.diagnosis.general_diagnosis import supervisor
+
+        compact = supervisor._compact_verification_feedback
+
+        def index_counterevidence(feedback):
+            result = compact(feedback)
+            if isinstance(result, dict) and result.get("status") == "REFUTED":
+                return {key: result[key] for key in ("goal_id", "report_ref")}
+            return result
+
+        monkeypatch.setattr(supervisor, "_compact_verification_feedback", index_counterevidence)
 
     turns = 0
     verifier = {}
@@ -754,7 +769,6 @@ async def test_only_full_refutation_requires_an_independent_review(tmp_path, mon
         return tools_reply("verify_open", {
             "goal": goal,
             "targets": [{"device": "CE"}],
-            "cli_reads": [{"device": "CE", "command": "show running-config bgpd"}],
         })
 
     def conclude(report):
@@ -852,16 +866,30 @@ async def test_only_full_refutation_requires_an_independent_review(tmp_path, mon
             change_policy("deny 5", "permit 5")
             return verify()
         if turns == 6:
-            assert payload["feedback"]["status"] == "REFUTED"
+            if withhold_refutation:
+                assert set(payload["feedback"]) == {"goal_id", "report_ref"}
+            else:
+                assert payload["feedback"]["status"] == "REFUTED"
             refs["refute"] = payload["feedback"]["report_ref"]
             return conclude(refs["support"])
         if turns == 7:
             assert payload["admission_feedback"]["code"] == "RCA_CONTESTED_MECHANISM"
             return verify()
-        assert turns == 8
-        verdict = payload["feedback"]
-        assert verdict["reviewed_report_refs"] == [refs["refute"]]
-        return conclude(verdict["report_ref"])
+        if turns == 8:
+            verdict = payload["feedback"]
+            assert verdict["reviewed_report_refs"] == [refs["refute"]]
+            refs["reviewed_support"] = verdict["report_ref"]
+            if withhold_refutation:
+                assert pack["conclusion_readiness"][refs["hyp"]]["e_gate"] == "CONTESTED"
+            return conclude(refs["reviewed_support"])
+        assert withhold_refutation
+        if turns == 9:
+            assert payload["admission_feedback"]["code"] == "RCA_CONTESTED_MECHANISM"
+            return tools_reply("look", {"request": {"operation": "get_cognition_graph", "refs": [refs["refute"]]}})
+        assert turns == 10
+        [counter] = pack["evidence_access_feedback"]["verification_reports"]
+        assert counter["status"] == "REFUTED" and counter["rationale"] == checks[1][2]
+        return conclude(refs["reviewed_support"])
 
     def provider(request):
         try:
@@ -880,6 +908,10 @@ async def test_only_full_refutation_requires_an_independent_review(tmp_path, mon
     with store.transaction(write=False) as tx:
         reports = [event["payload"] for event in tx.diagnosis_events(result.case_id)
                    if event["kind"] == "verification_report"]
+    if withhold_refutation:
+        deliveries = {event["report_ref"]: event["invocation"]
+                      for event in events(result, "verification_report_delivered")}
+        assert deliveries[refs["refute"]] == "diagnosis:9"
     if local_only:
         assert [report["conclusion"] for report in reports] == ["SUPPORTED", "REFUTED"]
         assert reports[-1]["coverage"] == "PREMISE_ONLY"
@@ -935,8 +967,14 @@ async def test_retired_tools_are_unavailable_even_when_named_in_a_native_reply(
         if general == 2:
             assert "TOOL_NOT_EXPOSED" in json.dumps(wire)
             assert not payload["context_pack"].get("epistemic_state", {}).get("hypotheses")
+            return tools_reply("hypothesize", {"hypotheses": [{
+                "mechanism": "The configured route may be absent.",
+                "rationale": "Check the route state.", "fault_targets": ["CE"],
+            }]})
+        if general == 3:
             return tools_reply("verify_open", {
-                "goal": {"mode": "premise", "question": "Is the destination route installed?"},
+                "goal": {"mode": "premise", "question": "Is the destination route installed?",
+                         "related_hypotheses": payload["committed_hypothesis_refs"]},
                 "targets": [{"device": "CE"}],
             })
         assert payload["feedback"]["status"] is None
@@ -946,7 +984,7 @@ async def test_retired_tools_are_unavailable_even_when_named_in_a_native_reply(
     assert result.status == CaseStatus.ABSTAINED and verifier == 2, json.dumps(result.diagnosis_trace[-12:])
     assert set(menus) == {"gda", "hva"}
     with store.transaction(write=False) as tx:
-        assert not any(row["kind"] == "cognition_committed" for row in tx.diagnosis_events(result.case_id))
+        assert sum(row["kind"] == "cognition_committed" for row in tx.diagnosis_events(result.case_id)) == 1
         assert not tx.observations(result.case_id)
 
 

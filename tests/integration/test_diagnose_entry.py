@@ -522,7 +522,6 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
-        gate_gda_reads_until_first_handoff=False,
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="scope-pivot",
         question=f"Destination {PREFIX} is unreachable from CE.",
@@ -1344,7 +1343,6 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
         environment=environment, domain_store=store, allow_model_raw_output=True,
         scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
         quotas=dict(DEFAULT_QUOTAS) | {BudgetResource.NETWORK_READ: 3},
-        gate_gda_reads_until_first_handoff=False,
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p1a-refresh", requested_read_devices=("CE", "ISP"),
         question=f"Destination {PREFIX} is unreachable from CE.",

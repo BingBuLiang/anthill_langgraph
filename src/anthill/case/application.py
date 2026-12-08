@@ -53,7 +53,7 @@ from uuid import uuid4
 from pydantic import JsonValue
 
 from anthill.case.assembly import Assembly
-from anthill.case.budget import BudgetLedger
+from anthill.case.budget import BudgetLedger, protected_resources, set_protected_resources
 from anthill.case.context_pack import build_context_pack
 from anthill.case.diagnosis_trace import (
     DiagnosisTrace,
@@ -96,7 +96,6 @@ from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
 from anthill.contracts.goals import (
-    CliCaptureAccess,
     VerificationGoal,
 )
 from anthill.contracts.network import READ_CLI
@@ -211,9 +210,10 @@ class VerificationCaseApplication:
         scoping_only: bool = False,
         scoping_limits: ScopingLimits = ScopingLimits(),
         delegated_scoping_limits: ScopingLimits = DELEGATED_SCOPING_LIMITS,
-        gate_gda_reads_until_first_handoff: bool = True,
         trace_action_tags: bool = False,
         first_action_batch: bool = True,
+        verification_protection: Mapping[BudgetResource, int] | None = None,
+        settlement_protection: Mapping[BudgetResource, int] | None = None,
         validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
     ) -> None:
         if wall_time_seconds <= 0:
@@ -232,9 +232,14 @@ class VerificationCaseApplication:
         self._scoping_only = scoping_only
         self._scoping_limits = scoping_limits
         self._delegated_scoping_limits = delegated_scoping_limits
-        self._gate_gda_reads_until_first_handoff = gate_gda_reads_until_first_handoff
         self._trace_action_tags = trace_action_tags
         self._first_action_batch = first_action_batch
+        self._verification_protection = dict(
+            {BudgetResource.LLM_CALL: 2} if verification_protection is None else verification_protection
+        )
+        self._settlement_protection = dict(
+            {BudgetResource.LLM_CALL: 1} if settlement_protection is None else settlement_protection
+        )
         self._validate_conclusion = validate_conclusion
 
     async def start(self, command: StartDiagnosisCommand) -> CaseRunResult:
@@ -584,6 +589,17 @@ class VerificationCaseApplication:
             case_budget if case_budget is not None
             else BudgetLedger({BudgetResource.NETWORK_READ: 0})
         )
+        protects_resources = None
+        if model is not None and not self._scoping_only:
+            verification, settlement = self._verification_protection, self._settlement_protection
+            protects_resources = all(
+                verification.get(resource, 0) + settlement.get(resource, 0)
+                + int(resource == BudgetResource.LLM_CALL) <= budget.available(resource)
+                for resource in verification.keys() | settlement.keys()
+            )
+            if protects_resources:
+                set_protected_resources(budget, "verification", verification)
+                set_protected_resources(budget, "settlement", settlement)
         inventory = attested_inventory(
             lab_name=session.topology.lab_name,
             devices=session.topology.devices,
@@ -602,6 +618,12 @@ class VerificationCaseApplication:
                 "VERIFICATION" if model is not None else "INITIALIZATION",
             )
         if model is not None:
+            if protects_resources is not None:
+                trace.append("collaboration_budget", {
+                    "status": "PROTECTED" if protects_resources else "LIMITED",
+                    "verification": {key.value: amount for key, amount in self._verification_protection.items()},
+                    "settlement": {key.value: amount for key, amount in self._settlement_protection.items()},
+                })
             trace.record("scoping_approved", scope)
             return await run_diagnosis(
                 case=case, scope=scope,
@@ -613,7 +635,6 @@ class VerificationCaseApplication:
                 scoping_only=self._scoping_only,
                 scoping_limits=self._scoping_limits,
                 delegated_scoping_limits=self._delegated_scoping_limits,
-                gate_gda_reads_until_first_handoff=self._gate_gda_reads_until_first_handoff,
                 first_action_batch=self._first_action_batch,
                 allow_model_raw_output=self._allow_model_raw_output,
                 read_gateway=lambda active_case, observations, initiator: session.gateway(
@@ -621,10 +642,9 @@ class VerificationCaseApplication:
                     permissions=ReadPermissionPolicy.for_task(active_case.task),
                     initiator=initiator,
                 ),
-                assemble=lambda active, goal, targets, budget, cli: self._assemble(
+                assemble=lambda active, goal, targets, budget: self._assemble(
                     case=case, scope=active, session=session, capabilities=capabilities,
                     goal=goal, targets=targets, budget=budget,
-                    cli_capture_commands=cli,
                 ),
                 persist_material=self._persist_material,
                 validate_conclusion=self._validate_conclusion,
@@ -724,7 +744,6 @@ class VerificationCaseApplication:
         goal: VerificationGoal,
         targets: Sequence[InvestigationTarget],
         budget: BudgetLedger,
-        cli_capture_commands: dict[str, dict[str, CliCaptureAccess]] | None = None,
     ) -> Assembly[VerificationHost]:
         r"""装配运行时、网关与 Host，并签发一次委派。"""
         now = datetime.now(UTC)
@@ -736,40 +755,55 @@ class VerificationCaseApplication:
             rationale="exact verification selectors reviewed against the active scope",
         )
         permissions = ReadPermissionPolicy.for_task(case.task)
-        resources = {*self._quotas, *ACCESS_LIMITS, BudgetResource.LLM_CALL}
+        protected = protected_resources(budget, "verification")
+        settlement = protected_resources(budget, "settlement")
+        resources = {*self._quotas, *ACCESS_LIMITS, *protected, BudgetResource.LLM_CALL}
         local_quotas = {
             resource: amount for resource in sorted(resources)
-            if (amount := budget.available(resource)) > 0
+            if (amount := budget.available(resource) + protected.get(resource, 0)) > 0
         }
+        if budget.available(BudgetResource.SCOPE_PIVOT) and scope.observation_targets - granted_scope.devices:
+            local_quotas[BudgetResource.SCOPE_PIVOT] = 1
         calls = local_quotas.get(BudgetResource.LLM_CALL, 0)
-        if calls < 2:
+        combined_calls = calls + settlement.get(BudgetResource.LLM_CALL, 0)
+        if not calls or combined_calls < 2:
             raise BudgetExceeded("VERIFICATION_REQUIRES_REPORT_AND_PARENT_FOLLOW_UP")
         # Two calls can fund a report using existing material and a parent decision.
         # A third call adds one investigation or independent evaluation opportunity.
-        parent_calls = 2 if calls >= 4 else 1
-        local_quotas[BudgetResource.LLM_CALL] = min(calls - parent_calls, 2 * calls // 3)
+        parent_calls = 2 if combined_calls >= 4 else 1
+        local_quotas[BudgetResource.LLM_CALL] = min(
+            calls, combined_calls - parent_calls, 2 * combined_calls // 3,
+        )
+        source = {resource: min(amount, local_quotas.get(resource, 0)) for resource, amount in protected.items()}
+        set_protected_resources(budget, "verification", {
+            resource: amount - source[resource] for resource, amount in protected.items()
+            if amount > source[resource]
+        })
         if not local_quotas:
             raise BudgetExceeded("VERIFICATION_BUDGET_EXHAUSTED")
-        assignment = issue_verification_assignment(
-            goal=goal,
-            case=case,
-            requested_scope=scope,
-            active_scope=scope,
-            granted_scope=granted_scope,
-            host_authorized_operations=case.task.allowed_operations,
-            installed_operations=capabilities.operations | {READ_CLI},
-            observation_operations=capabilities.operations | {READ_CLI},
-            allow_normalized_config=True,
-            cli_capture_commands=cli_capture_commands,
-            case_budget=budget,
-            quotas=local_quotas,
-            assignment_ref=assignment_ref,
-            authorization_ref=f"lab:{session.topology.lab_name}",
-            budget_lease_ref=f"lease:{uuid4()}",
-            now=now,
-            deadline=now + timedelta(seconds=self._wall_time_seconds),
-            wall_time_seconds=self._wall_time_seconds,
-        )
+        try:
+            assignment = issue_verification_assignment(
+                goal=goal,
+                case=case,
+                requested_scope=scope,
+                active_scope=scope,
+                granted_scope=granted_scope,
+                host_authorized_operations=case.task.allowed_operations,
+                installed_operations=capabilities.operations | {READ_CLI},
+                observation_operations=capabilities.operations | {READ_CLI},
+                allow_normalized_config=True,
+                case_budget=budget,
+                quotas=local_quotas,
+                assignment_ref=assignment_ref,
+                authorization_ref=f"lab:{session.topology.lab_name}",
+                budget_lease_ref=f"lease:{uuid4()}",
+                now=now,
+                deadline=now + timedelta(seconds=self._wall_time_seconds),
+                wall_time_seconds=self._wall_time_seconds,
+            )
+        except BaseException:
+            set_protected_resources(budget, "verification", protected)
+            raise
         host = VerificationHost(
             case=case,
             active_scope=scope,
@@ -779,6 +813,7 @@ class VerificationCaseApplication:
             permissions=permissions,
             capabilities=capabilities,
             now=lambda: datetime.now(UTC),
+            protected_lease={resource: amount for resource, amount in source.items() if amount},
         )
         return Assembly(assignment=assignment, host=host)
 

@@ -307,7 +307,7 @@ def recover_epistemic_projection(
             and report.interaction_error is None
             and any(not topology_ref(pin.ref) for pin in report.material)
         )
-        eligible.update(proven_support(reports)[0] & delivered_reports)
+        eligible.update(proven_support(reports, delivered_reports)[0])
     return {
         "epistemic_state": {"hypotheses": [
             row.model_dump(mode="json") | {

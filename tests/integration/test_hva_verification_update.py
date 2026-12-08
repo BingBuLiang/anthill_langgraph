@@ -60,7 +60,6 @@ async def run_independent_hva(tmp_path, monkeypatch, provider=None, *, model_fac
             "goal": {"mode": "premise", "question": "Is eth0 listed on CE?",
                      "related_hypotheses": [refs[HYPOTHESIS["ref"]]]},
             "targets": [{"device": CLI["device"]}],
-            "cli_reads": [{key: CLI[key] for key in ("device", "command")}],
         }
 
     prepare_independent_hva(monkeypatch, {"hypotheses": [HYPOTHESIS]}, verification)
@@ -182,7 +181,7 @@ async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mod
     updates = [row for row in events(result, "verification_action_result")
                if row["action_kind"] == "SUBMIT_CLAIMS"]
     if mode == "budget":
-        assert len(requests) == 3 and not report["agent_reported"]
+        assert requests == ["INVESTIGATION", "INVESTIGATION", "CLOSING"] and not report["agent_reported"]
         assert report["stop_reason"] == "BUDGET_EXCEEDED"
     elif mode == "closing_rejected":
         assert len(requests) == 4 and not report["agent_reported"]
@@ -353,7 +352,6 @@ async def test_report_and_incremental_claims_use_authoritative_material(tmp_path
                     "related_hypotheses": ["H"],
                 },
                 "targets": [{"device": "CE"}], "reference_cues": [raw_ref],
-                "cli_reads": [{"device": "CE", "command": "show interface brief"}] if mode == "batch_read" else [],
             })
         report = payload["feedback"]
         assert report["status"] == outcome and report["material_refs"] == [receipt]
@@ -391,70 +389,64 @@ async def test_report_and_incremental_claims_use_authoritative_material(tmp_path
 
 @pytest.mark.usefixtures("named_reasoning_refs")
 @pytest.mark.parametrize("allowed", [True, False])
-async def test_supplemental_cli_requires_an_approved_exact_command(tmp_path, monkeypatch, allowed):
-    general = verifier = 0
-    exact = "show interface brief"
-    extra = "show ip route"
-    device = "CE" if allowed else "OTHER"
+async def test_hva_scope_expansion_preserves_case_authority(tmp_path, monkeypatch, allowed):
+    verifier = 0
+    selected = "ISP" if allowed else "UNAUTHORIZED"
+    command = "show ip route"
 
     def provider(request):
-        nonlocal general, verifier
+        nonlocal verifier
         wire = json.loads(request.content)
         if "tools" not in wire:
-            return completion(content=SCOPING)
-        payload = json.loads(wire["messages"][-1]["content"])
-        if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
+            return completion(content={**SCOPING, "seed_hints": ["CE", "ISP"]})
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
+        names = {tool["function"]["name"] for tool in wire["tools"]}
+        if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
-            names = {tool["function"]["name"] for tool in wire["tools"]}
-            assert "request_scope" in names
             if verifier == 1:
-                assert {item["args"]["command"] for item in payload["executable_read_targets"]["READ_CLI"]} == {exact}
-                return tools_reply("request_verification_read", {
-                    "read": {"device": device, "command": extra},
-                    "reason": "Check whether an alternative route is configured.",
+                assert {"observe", "request_scope"} <= names
+                assert {row["device"] for row in payload["exact_targets"]} == {"CE"}
+                return tools_reply("request_scope", {
+                    "devices": [selected], "rationale": "Check the relevant adjacent routing state.",
                 })
             if verifier == 2:
-                [feedback] = list(sdk_feedback(wire["messages"]).values())
+                [feedback] = list(sdk_feedback(messages).values())
                 assert feedback["status"] == ("GRANTED" if allowed else "REJECTED")
-                if allowed:
-                    assert {item["args"]["command"] for item in payload["executable_read_targets"]["READ_CLI"]} == {exact, extra}
-                    return tools_reply("read_cli", {"request": {
-                        "device": device, "command": extra, "purpose": "Check alternate route.",
-                    }})
-            return tools_reply("report", {
-                "status": "UNDETERMINED", "rationale": "The mechanism needs further checks.",
-                "incomplete": True,
-            })
-        general += 1
-        if general == 1:
+                assert {row["device"] for row in payload["exact_targets"]} == (
+                    {"CE", "ISP"} if allowed else {"CE"}
+                )
+                return tools_reply("read_cli", {"request": {
+                    "device": "ISP" if allowed else "CE", "command": command,
+                    "purpose": "Check alternate route.",
+                }})
+            return tools_reply("report", {"status": "UNDETERMINED", "rationale": "Capture needs corroboration."})
+        hypotheses = payload["context_pack"].get("epistemic_state", {}).get("hypotheses", ())
+        if not hypotheses:
             return tools_reply("propose_hypotheses", {"hypotheses": [{
-                "ref": "local:H", "mechanism": "The interface state contributes to the symptom.",
-                "rationale": "Check interface and route availability.",
+                "mechanism": "Interface state contributes to the symptom.",
+                "rationale": "Check interface and route availability.", "fault_targets": ["CE"],
             }]})
-        if general == 2:
-            return tools_reply(
-                "verify_open",
-                {
-                    "goal": {
-                        "mode": "premise",
-                        "question": "Which interfaces and routes are available?",
-                        "related_hypotheses": ["H"],
-                    },
-                    "targets": [{"device": "CE", "interface": "eth1"}],
-                    "cli_reads": [{"device": "CE", "command": exact}],
-                },
-            )
-        return tools_reply("abstain", {"reason": "This test stops after the scoped verification."})
+        if not payload.get("feedback"):
+            return tools_reply("verify", {
+                "target_hypotheses": [hypotheses[0]["version_ref"]],
+                "question": "Which interface path is available?", "rationale": "Check a routing premise.",
+            })
+        assert payload["feedback"]["status"] == "UNDETERMINED"
+        return tools_reply("abstain", {"reason": "The local premise needs corroboration."})
 
-    result, store = await run_case(tmp_path, monkeypatch, provider, operations={"READ_CLI"})
-    assert result.status is CaseStatus.ABSTAINED
-    assert verifier == (3 if allowed else 2)
-    assert len(events(result, "verification_read_granted")) == int(allowed)
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, operations={"READ_CLI"}, devices=("CE", "ISP"),
+    )
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert verifier == 3
+    assert len(events(result, "verification_scope_extended")) == int(allowed)
     with store.transaction(write=False) as tx:
-        observations = tx.observations(result.case_id)
-    assert len(observations) == int(allowed)
-    if allowed:
-        assert observations[0].request.args == {"command": extra}
+        [observation] = tx.observations(result.case_id)
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+    assert observation.request.args == {"command": command}
+    assert observation.request.device == ("ISP" if allowed else "CE")
+    assert budget.used.get(BudgetResource.SCOPE_PIVOT, 0) == int(allowed)
 
 
 @pytest.mark.parametrize("swap", [False, True])
@@ -505,12 +497,18 @@ async def test_comparison_handoff_keeps_source_identity(tmp_path, monkeypatch, s
             return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": row["evidence_id"]}})
         if general == 5:
             gda_receipt = "receipt:" + payload["evidence_working_set"][0]["receipt_id"]
+            return tools_reply("hypothesize", {"hypotheses": [{
+                "mechanism": "The interface state affects the path.", "rationale": "Compare the captures.",
+                "fault_targets": ["CE"],
+            }]})
+        if general == 6:
             return tools_reply(
                 "verify_open",
                 {
                     "goal": {
                         "mode": "premise",
                         "question": "Do both device captures contain interface output?",
+                        "related_hypotheses": payload["committed_hypothesis_refs"],
                     },
                     "targets": [{"device": "CE"}, {"device": "ISP"}],
                     "reference_cues": [row["capture_ref"] for row in by_device.values()],
@@ -736,12 +734,11 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
                 "REQUIRES_INDEPENDENT_HVA_REPORT"
             )
             if independent_review:
-                assert "observe" not in {row["function"]["name"] for row in wire["tools"]}
+                assert "observe" in {row["function"]["name"] for row in wire["tools"]}
                 fixture = tmp_path / "fake_docker_p4a1.py"
                 fixture.write_text(fixture.read_text().replace(
                     "route-map FROM-ISP deny 5", "route-map FROM-ISP permit 5",
                 ))
-                # The first-report response itself was dispatched under the closed menu.
                 return tools_reply("revise_hypothesis", {
                     "ref": refs["hypothesis"], "rationale": "Request a comparison capture next.",
                 })
@@ -817,10 +814,16 @@ async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_pat
         if general == 2:
             evidence = next(row["capture_ref"] for row in payload["context_pack"]["evidence_catalog"]
                             if row["content_kind"] == "RAW_CAPTURE")
+            return tools_reply("hypothesize", {"hypotheses": [{
+                "mechanism": "The filtering action contributes to the symptom.",
+                "rationale": "Check the configured action.", "fault_targets": ["CE"],
+            }]})
+        if general == 3:
             return tools_reply(
                 "verify_open",
                 {
-                    "goal": {"mode": "premise", "question": "Does sequence five have deny action?"},
+                    "goal": {"mode": "premise", "question": "Does sequence five have deny action?",
+                             "related_hypotheses": payload["committed_hypothesis_refs"]},
                     "targets": [{"device": "CE"}],
                     "reference_cues": [evidence],
                 },
@@ -831,7 +834,7 @@ async def test_budget_exhaustion_keeps_applicable_material_and_reporting(tmp_pat
         tmp_path, monkeypatch, provider, quotas={BudgetResource(resource): limit},
     )
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-12:]
-    assert (general, verifier) == (3, 2), result.diagnosis_trace[-12:]
+    assert (general, verifier) == (4, 2), result.diagnosis_trace[-12:]
     [report] = events(result, "verification_report")
     assert report["agent_reported"] and report["conclusion"] == "SUPPORTED"
     assert report["basis_refs"] == [receipt]
@@ -880,19 +883,25 @@ async def test_two_normalized_facts_need_no_duplicate_claims(tmp_path, monkeypat
             rows = [row for row in payload["context_pack"]["evidence_summary"] if row.get("fact", {}).get("peers")]
             assert len(rows) == 2
             evidence_refs = tuple(row["evidence_id"] for row in rows)
+            return tools_reply("hypothesize", {"hypotheses": [{
+                "mechanism": "Failure of peering disrupts routing.",
+                "rationale": "Compare the peer summaries.", "fault_targets": ["CE"],
+            }]})
+        if general == 4:
             return tools_reply(
                 "verify_open",
                 {
                     "goal": {
                         "mode": "premise",
                         "question": "Do both device summaries show an established peer?",
+                        "related_hypotheses": payload["committed_hypothesis_refs"],
                     },
                     "targets": [
                         {"device": name, "vrf": "default", "afi_safi": "ipv4"}
                         for name in ("CE", "ISP")
                     ],
-                    "reference_cues": [row["observation_id"] for row in rows],
-                    "object_refs": [row["subject_key"] for row in rows],
+                    "reference_cues": [row["observation_id"] for row in payload["context_pack"]["evidence_summary"]
+                                       if row["evidence_id"] in evidence_refs],
                 },
             )
         return tools_reply("abstain", {"reason": "The comparison answers the assigned local question."})
@@ -902,7 +911,7 @@ async def test_two_normalized_facts_need_no_duplicate_claims(tmp_path, monkeypat
         operations={"READ_BGP_PEER_STATUS"}, bgp_summary=peers,
     )
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-12:]
-    assert (general, verifier) == (4, 1), result.diagnosis_trace[-12:]
+    assert (general, verifier) == (5, 1), result.diagnosis_trace[-12:]
     [report] = events(result, "verification_report")
     assert "claims" not in report
     assert report["conclusion"] == "SUPPORTED"

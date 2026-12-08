@@ -404,7 +404,7 @@ async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, varia
             step = gda
         if (role == "verifier") == verifier:
             if step == 1:
-                return tools_reply(*first, second, ("read_network", READ_ROUTE))
+                return tools_reply(*first, second, ("read_network", READ_ROUTE | ({"device": "ISP"} if verifier else {})))
             results = list(sdk_feedback(messages).values())
             exchange.extend(results)
             if verifier:
@@ -421,8 +421,7 @@ async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, varia
                         "question": "Is the route advertised to the selected peer?",
                         "related_hypotheses": ["H"],
                     },
-                    "targets": [PEER_TARGET],
-                    "cli_reads": [{"device": "CE", "command": "show ip ospf neighbor json"}],
+                    "targets": [PEER_TARGET, {"device": "CE"}],
                 },
             )
         return tools_reply("abstain", {"reason": "Stop."})

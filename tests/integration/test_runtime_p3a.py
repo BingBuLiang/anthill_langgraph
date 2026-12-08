@@ -29,8 +29,7 @@ def _goal(hypothesis):
             "question": "Does the selected interface satisfy the local condition?",
             "related_hypotheses": [hypothesis],
         },
-        "targets": [{"device": "CE", "interface": "eth1"}],
-        "cli_reads": [{"device": "CE", "command": CLI["command"]}],
+        "targets": [{"device": "CE"}],
     }
 
 
@@ -73,11 +72,11 @@ async def test_hypothesis_reference_survives_new_assignment_and_authorized_read_
             [receipt] = receipts
             refs["local:h"], = receipt["created_refs"]
             assert receipt["changed"] and refs["local:h"].startswith("hyp:")
-            assert "observe" not in payload["available_tools"]
+            assert "observe" in payload["available_tools"]
             return tools_reply("verify_open", _goal(refs["local:h"]))
         assert payload["feedback"]["status"] == "PROVISIONAL"
         if general == 5:
-            assert "observe" not in payload["available_tools"]
+            assert "observe" in payload["available_tools"]
             refs["first_report"] = payload["feedback"]["report_ref"]
             return tools_reply("verify_open", _goal(refs["local:h"]))
         assert "observe" in payload["available_tools"]
@@ -124,7 +123,7 @@ async def test_no_progress_allows_one_replan_and_preserves_an_honest_close(
         if payload.get("replanning"):
             assert general == 6
             assert payload["context_pack"]["investigation_progress"]["consecutive_no_progress"] == 3
-            assert "observe" not in payload["available_tools"]
+            assert "observe" in payload["available_tools"]
             return (tools_reply("verify_open", _goal(hypothesis)) if valid_report else
                     tools_reply("inspect_evidence", inventory))
         if payload["final_turn"]:
@@ -136,7 +135,7 @@ async def test_no_progress_allows_one_replan_and_preserves_an_honest_close(
                                            "unresolved": ["The interface role is unverified."]})
         if valid_report and general == 7:
             assert payload["feedback"]["report_ref"]
-            assert "observe" not in payload["available_tools"]
+            assert "observe" in payload["available_tools"]
         return tools_reply("inspect_evidence", inventory)
 
     result, _ = await run_case(
@@ -299,7 +298,7 @@ async def test_terminal_sends_pending_coverage_without_replaying_history(tmp_pat
 
     result, _ = await run_case(
         tmp_path, monkeypatch, provider, operations={"READ_CLI"},
-        quotas={BudgetResource.LLM_CALL: 5}, first_action_batch=True,
+        quotas={BudgetResource.LLM_CALL: 7}, first_action_batch=True,
         base_url="https://api.openai.com/v1",
     )
     assert result.status is CaseStatus.ABSTAINED and len(requests) == 4

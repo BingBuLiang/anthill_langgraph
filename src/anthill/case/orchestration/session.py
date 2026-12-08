@@ -1,6 +1,6 @@
 """Mutable state and persistence shared by the diagnosis collaborators."""
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Protocol
@@ -27,7 +27,6 @@ from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextEpochs,
-    HypothesisStateSummary,
     ReadFeedback,
 )
 from anthill.contracts.diagnosis import (
@@ -74,10 +73,6 @@ from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 from anthill.network.topology_query import TopologySelection
 
 
-def _active_hypothesis_refs(hypotheses: Sequence[HypothesisStateSummary]) -> set[str]:
-    return {row.ref for row in hypotheses if row.evidence_assessment != "REFUTED"}
-
-
 class _QueryPath(Protocol):
     def __call__(
         self,
@@ -104,7 +99,6 @@ class DiagnosisSession:
     read_deadline: float
     model_seconds: Callable[[], float | None]
     allow_model_raw_output: bool
-    gate_gda_reads_until_first_handoff: bool
     epistemic: EpistemicState = field(init=False)
     budget_revision: int = 0
     case_skill_loads: int = 0
@@ -419,19 +413,6 @@ class DiagnosisSession:
                 },
             )
         return fb.status
-
-    def gda_read_gate_blocked(self, hypotheses: Sequence[HypothesisStateSummary]) -> bool:
-        active_refs = _active_hypothesis_refs(hypotheses)
-        if not self.gate_gda_reads_until_first_handoff or not active_refs:
-            return False
-        from anthill.case.orchestration.report_admission import delivered_report_refs
-
-        delivered = delivered_report_refs(self.trace.events)
-        return not any(
-            report.report_ref in delivered and report.agent_reported
-            and report.rounds > 0 and report.execution_outcome in {"COMPLETED", "PARTIAL"}
-            for report in self.completed_reports.values()
-        )
 
     def start(self) -> None:
         self.epistemic = EpistemicState(case_id=self.case.case_id)

@@ -35,7 +35,10 @@ from anthill.case.orchestration.read_coordinator import (
     _cli_admission_issue as _cli_admission_issue,
 )
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.case.orchestration.report_admission import report_matches_delivery, report_wire, require_independent_reports
+from anthill.case.budget import protected_resources
+from anthill.case.orchestration.report_admission import (
+    delivered_report_refs, report_matches_delivery, report_wire, require_independent_reports,
+)
 from anthill.case.references import ReferenceIssue, canonical_ref, note_topology_delivery
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import SymptomType
@@ -64,6 +67,7 @@ from anthill.contracts.evidence_access import (
 )
 from anthill.contracts.goals import (
     VerificationGoalProposal,
+    VerificationTargetBinding,
 )
 from anthill.contracts.scoping import (
     ScopingGoal,
@@ -321,6 +325,15 @@ class TurnAdmissionService:
                     self.bind_hypothesis(ref, f"target_hypotheses[{index}]")
                     for index, ref in enumerate(refs)
                 )
+                target_bindings = []
+                for pin in bindings:
+                    hypothesis = session.epistemic.hypothesis(pin.ref)
+                    assert hypothesis is not None
+                    target_bindings.append(VerificationTargetBinding(
+                        hypothesis=pin, mechanism=hypothesis.mechanism,
+                        mechanism_version=hypothesis.mechanism_version,
+                        fault_targets=tuple(hypothesis.fault_targets),
+                    ))
                 if full:
                     selected = session.epistemic.hypothesis(bindings[0].ref)
                     assert selected is not None
@@ -337,14 +350,11 @@ class TurnAdmissionService:
                 request = VerificationGoalProposal(
                     question=focus,
                     purpose=spec.purpose,
-                    **(
-                        {"expected_decision_impact": action.expected_decision_impact,
-                         "cli_reads": action.cli_reads, "object_refs": action.object_refs}
-                        if isinstance(action, VerifyOpenAction)
-                        else {}
-                    ),
+                    expected_decision_impact=action.expected_decision_impact,
+                    object_refs=action.object_refs,
                     hypothesis_refs=tuple(pin.ref for pin in bindings),
                     hypothesis_bindings=bindings,
+                    target_bindings=tuple(target_bindings),
                     conclusion_scope=action.conclusion_scope,
                     causal_scope="ACTUAL_FAULT_CONTRIBUTION" if full else spec.causal_scope,
                     verification_scope="FULL_MECHANISM" if full else "PREMISE_ONLY",
@@ -472,10 +482,6 @@ class TurnAdmissionService:
                     if targets and set(targets) <= set(self.progress.stalled_devices):
                         raise ContractViolation("INVESTIGATION_SWITCH_DEVICE_REQUIRED")
                 state = self.projector.current_epistemic()
-                if isinstance(
-                    action, (ReadNetworkDiagnosisAction, ReadCliDiagnosisAction)
-                ) and session.gda_read_gate_blocked(state.hypotheses):
-                    raise ContractViolation("GDA_READS_AWAIT_FIRST_HANDOFF")
                 if isinstance(action, ReadNetworkDiagnosisAction):
                     admitted_read = self.read_coordinator.prepare_read(
                         action.request,
@@ -998,15 +1004,25 @@ class TurnAdmissionService:
                 row["span_id"] for row in wire.get("retained_spans", [])
                 if session.access.delivered_span(row["span_id"], substantive=True)
             )
-        if isinstance(report := payload.get("feedback"), dict):
+        report_feedback = payload.get("feedback")
+        reported = delivered_report_refs(session.trace.events)
+        for report in (
+            report_feedback, *wire.get("verification_reports", ()),
+            *(report for item in delivered_feedback if isinstance(item, dict)
+              for report in item.get("verification_reports", ())),
+        ):
+            if not isinstance(report, dict) or report.get("report_ref") in reported:
+                continue
+            persisted = session.completed_reports.get(report.get("goal_id"))
+            if persisted and persisted.report_ref and report_matches_delivery(
+                persisted, {key: value for key, value in report.items() if key != "applicable"},
+            ):
+                session.trace.append("verification_report_delivered", {
+                    **report_wire(persisted), "invocation": invocation,
+                })
+                reported.add(persisted.report_ref)
+        if isinstance(report := report_feedback, dict):
             goal_id = report.get("goal_id")
-            persisted = session.completed_reports.get(goal_id) if isinstance(goal_id, str) else None
-            if persisted and persisted.report_ref:
-                wire_report = report_wire(persisted)
-                if report_matches_delivery(persisted, report):
-                    session.trace.append("verification_report_delivered", {
-                        **wire_report, "invocation": invocation,
-                    })
             if (
                 not report.get("report_ref") and isinstance(goal_id, str)
                 and "assignment_ref" in report and "stop_reason" in report
@@ -1091,7 +1107,9 @@ class TurnAdmissionService:
         }
         call_limit = payload.get("remaining_llm_calls")
         if isinstance(call_limit, int):
-            calls = min(call_limit, remaining.get("LLM_CALL", call_limit))
+            available = remaining.get("LLM_CALL", call_limit)
+            closing = protected_resources(session.budget, "settlement").get(BudgetResource.LLM_CALL, 0)
+            calls = min(call_limit, available + closing)
             payload["remaining_llm_calls"] = calls
             remaining["LLM_CALL"] = max(0, calls - 1)
         terminal = payload.get("final_turn") is True

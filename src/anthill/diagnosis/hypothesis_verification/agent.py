@@ -25,7 +25,7 @@ from anthill.contracts.goals import (
     ReadNetworkAction,
     ReportVerification,
     RequestDiscoveryAction,
-    RequestVerificationRead,
+    RequestVerificationScope,
     VerificationAssignment,
     VerificationReferenceIssue,
     VerificationReport,
@@ -63,7 +63,7 @@ class HypothesisVerificationAgent:
         material_identity: Callable[[str, str], str] = lambda ref, origin: origin,
         prepare_report: Callable[[ReportVerification, int], VerificationReport] | None = None,
         submit_claims: Callable[[SubmitClaims], tuple[bool, dict[str, str]]] | None = None,
-        request_read: Callable[[RequestVerificationRead], tuple[bool, str]] | None = None,
+        request_scope: Callable[[RequestVerificationScope], tuple[str, ...]] | None = None,
         record_action: Callable[[str, dict[str, JsonValue]], None] | None = None,
         check_action_context: Callable[[], None] = lambda: None,
         close_evidence: Callable[[], None] = lambda: None,
@@ -79,7 +79,7 @@ class HypothesisVerificationAgent:
         self._material_identity = material_identity
         self._prepare_report = prepare_report
         self._submit_claims = submit_claims
-        self._request_read = request_read
+        self._request_scope = request_scope
         self._record_action = record_action
         self._check_action_context = check_action_context
         self._close_evidence = close_evidence
@@ -374,17 +374,17 @@ class HypothesisVerificationAgent:
                             outcome = "COMMITTED" if changed else "NO_CHANGE"
                         continue
 
-                    if isinstance(action, RequestVerificationRead):
+                    if isinstance(action, RequestVerificationScope):
                         try:
-                            if self._request_read is None:
-                                raise PermissionDenied("VERIFICATION_READ_REQUEST_UNAVAILABLE")
-                            changed, command = self._request_read(action)
+                            if self._request_scope is None:
+                                raise PermissionDenied("VERIFICATION_SCOPE_REQUEST_UNAVAILABLE")
+                            devices = self._request_scope(action)
                         except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
                             outcome = "REJECTED"
                             action_codes.add(str(exc))
                         else:
-                            outcome = "GRANTED" if changed else "ALREADY_AUTHORIZED"
-                            result_payload["authorized_command"] = command
+                            outcome = "GRANTED" if devices else "ALREADY_AUTHORIZED"
+                            result_payload["authorized_devices"] = list(devices)
                         continue
 
                     if isinstance(action, ReportVerification):

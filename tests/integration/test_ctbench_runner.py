@@ -208,7 +208,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
         pivot = 6 if mode == "recover" else 3
         progress = payload["context_pack"]["investigation_progress"]
         if step <= pivot:
-            assert "observe" not in tools
+            assert "observe" in tools
             assert progress["consecutive_no_progress"] == step - 3
             if step > 3:
                 paired = sdk_feedback(messages)
@@ -244,12 +244,12 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
                             "Does the configured shutdown explain loss of forwarding on CE eth1?"
                         ),
                     },
-                    "targets": [{"device": "CE", "interface": "eth1"}],
+                    "targets": [{"device": "CE"}],
                     "reference_cues": [refs["observation"]],
                 },
             )
         if step == pivot + 1:
-            assert "observe" not in tools
+            assert "observe" in tools
             report = payload["feedback"]
             status = report["status"]
             refs["report"] = report["report_ref"]
@@ -820,16 +820,10 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                             "investigation_focus": "Do the local views support the mechanism?",
                         },
                         "targets": [{"device": "CE"}],
-                        "cli_reads": [
-                            {"device": "CE", "command": command}
-                            for command in captures
-                            if command != parent_command
-                        ],
                     },
                 )
             if blocked:
                 tools = payload["available_tools"]
-                assert "observe" not in tools
                 if step == 6:
                     if scenario == "blocked_budget":
                         assert tools == ["respond"] and payload["required_stop"] == "NO_PROGRESS"

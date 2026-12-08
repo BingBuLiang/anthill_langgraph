@@ -316,8 +316,8 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     assert pack["device_platforms"] == {"CE": "frr", "ISP": "frr"}
     assert not pack.get("device_capabilities", {}).get("CE", {}).get(READ_BGP_PEER_STATUS)
     assert payload["remaining_after_planned_dispatch"]["NETWORK_READ"] == 7
-    assert payload["remaining_llm_calls"] == 14
-    assert payload["remaining_after_planned_dispatch"]["LLM_CALL"] == 13
+    assert payload["remaining_llm_calls"] == 12
+    assert payload["remaining_after_planned_dispatch"]["LLM_CALL"] == 11
     assert pack["evidence_summary"][0]["fact"]["peers"][0]["state"] == "Established"
     assert "raw_text" not in pack["evidence_summary"][0]["fact"]
     [relation] = pack["topology"]["edges"]
@@ -651,13 +651,13 @@ async def test_physical_budget_and_model_turn_limits(
     )
     if reads == 2:
         assert event_rows(result, "scoping_result")[0]["stop_reason"] == expected
-        assert model.first_gda["remaining_llm_calls"] == 15
+        assert model.first_gda["remaining_llm_calls"] == 13
     else:
         scoping = event_rows(result, "scoping_result")[0]
         assert scoping["stop_reason"] == expected
         assert model.native_tools[0] == {"handoff"}
         assert scoping["physical_reads"] == 0
-        assert model.first_gda["remaining_llm_calls"] == 14
+        assert model.first_gda["remaining_llm_calls"] == 12
     assert model.first_gda["remaining_after_planned_dispatch"]["NETWORK_READ"] >= 2
 
 
@@ -683,7 +683,7 @@ async def test_scoping_local_deadline_hands_off(tmp_path, monkeypatch, fake_dock
         limits=ScopingLimits(seconds=0.05, case_reserve=()),
     )
     assert event_rows(result, "scoping_result")[0]["stop_reason"] == "SCOPING_DEADLINE"
-    assert model.first_gda["remaining_llm_calls"] == 15
+    assert model.first_gda["remaining_llm_calls"] == 13
 
 
 async def test_case_deadline_is_not_restarted_after_scoping(tmp_path, monkeypatch, fake_docker):
@@ -720,7 +720,10 @@ async def test_initial_scoping_handoff_without_automatic_probe(
             assert revision >= 0
             assert budget.used.get(BudgetResource.NETWORK_READ, 0) == 0
             assert budget.used[BudgetResource.LLM_CALL] >= 1
-            assert budget.reservations == {}
+            assert len(budget.reservations) == 2
+            assert {tuple(row.items()) for row in budget.reservations.values()} == {
+                ((BudgetResource.LLM_CALL, 1),), ((BudgetResource.LLM_CALL, 2),),
+            }
             assert tx.get("case:initial").status is CaseStatus.RUNNING
             assert len(tx.inventories("case:initial")) == 1
         return {"read_network": BGP_READ}
@@ -818,7 +821,8 @@ async def test_session_start_rejects_budget_revised_after_initialization(
         assert not tx.observations("case:initial") and not tx.inventories("case:initial")
         revision, budget = tx.budget("case:initial", "VERIFICATION")
         assert revision == 1
-        assert budget.reservations == {"concurrent-reservation": {BudgetResource.NETWORK_READ: 1}}
+        assert budget.reservations["concurrent-reservation"] == {BudgetResource.NETWORK_READ: 1}
+        assert len(budget.reservations) == 3
 
 
 async def test_scoping_read_commit_rolls_back_material_after_journal_failure(

@@ -576,7 +576,7 @@ verify:
 
 不含 `cli_reads`、精确命令 grant、`parent_goal_ref`、assignment ID、mechanism hash、内部 targets 授权清单等；Host 负责绑定。GDA 不需要逐项规划 HVA 的读法。HVA 自己决定是否先 `look`、`explore`、`learn` 或 `observe`。调查范围和归因范围按 00/04 分开；不会自动授权所有邻居。
 
-P0-C 使用 `verify_open`。P1 使用 `verify` 提交问题、价值、目的与候选机制。现行执行需要明确 `focus`，可直接使用设备 ID，必要时保留精确结构选择器。可选 `cli_reads` 仍走现行授权。Capture Locator 继续使用 `reference_cues`。引用仍遵循实际交付与版本核验。
+P2 的生产 `verify` 绑定至少一个已提交且已交付的候选版本，接受命题、理由、覆盖与目的。`focus_devices` 和 `reference_cues` 是可选调查起点。Host 从候选归因设备和有效起点核定 Assignment。HVA 在 Assignment 内自主选择只读操作，由 Host 与 Gateway 逐次核验。命题特有的必需范围表达仍有待 C02 确认。当前完整机制验证仍绑定单个候选，原因见 04 的多目标报告合同。
 
 ### 7.2 可选线索无效时怎么处理（D4 的关键）
 
@@ -1227,7 +1227,7 @@ verify:
 
 ### 16.3 与现行 AGENTS.md 的关系
 
-现行 AGENTS.md §3、§4、§5.1–5.4、§6 已明确三角色职责、E–C–H、四值评价、独立 REPORT、合法知识消费及 Host 确定性执行。本规格延续这些保护。其 §5.5 的首交接读取 Gate 仍是当前生产默认，P1 将公开入口迁移到 `verify` 与 `respond`，现行 Assignment、逐命令 HVA 授权及完整 RCA 准入继续使用生产合同。目标接口切换、Read Gate 退出与业务迁移必须在六份文档确认、源码差距分析、实施计划获得授权后进行。本文不是提前修改 AGENTS.md 或生产行为的许可。
+AGENTS.md §3、§4、§5.1–5.4、§6 定义三角色职责、E–C–H、独立 REPORT、合法知识消费及 Host 执行保护。P1 迁移了 `verify` 和 `respond` 的公开表达。经授权的 P2 将首交接 Read Gate 和逐命令 HVA grant 切换为 Case 启动时的预算保护与有界 Assignment。适用完整反证经既有报告查询入口实际交付后才可继续完整结案。结案与终态的后续迁移仍按 05 和单独授权实施。
 
 ### 16.4 依据与本次交付边界
 

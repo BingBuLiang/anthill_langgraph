@@ -30,7 +30,6 @@ from anthill.contracts.goals import (
     CausalScope,
     ProposalText,
     ScopingProposal,
-    VerificationCliRead,
     VerificationGoalProposal,
     VerificationPurpose,
     VerificationReport,
@@ -184,7 +183,7 @@ class FullMechanism(StrictModel):
 
 class _VerificationRequest(StrictModel):
     goal: Annotated[VerificationPremise | FullMechanism, Field(discriminator="mode")]
-    targets: tuple[InvestigationTarget, ...] = Field(min_length=1, max_length=4)
+    targets: tuple[InvestigationTarget, ...] = Field(default=(), max_length=4)
     parent_goal_ref: ProposalText | None = Field(
         default=None, max_length=64, description="ID of a previously issued goal in this Case.",
     )
@@ -203,7 +202,6 @@ class VerifyOpenAction(_VerificationRequest):
         description="Optional capture_ref values from the Workbench or Evidence Pool inventory. "
         "An authorized archived capture can be selected before you read it.",
     )
-    cli_reads: tuple[VerificationCliRead, ...] = Field(default=(), max_length=4)
     object_refs: tuple[ProposalText, ...] = Field(
         default=(), max_length=8, description="Investigation selectors from the subject_key of applicable Evidence.",
     )
@@ -391,6 +389,8 @@ class GeneralDiagnosisAgent:
         revise_scope: ReviewScope,
         review_turn: ReviewTurn,
         required_stop: Callable[[], str | None],
+        settlement_calls: Callable[[], int] = lambda: 0,
+        begin_settlement: Callable[[], None] = lambda: None,
         try_replan: Callable[[ContextPack], bool] = lambda _: False,
         awaiting_progress_delivery: Callable[[], bool] = lambda: False,
         read_network: Callable[[DiagnosisReadProposal], Awaitable[None]] | None = None,
@@ -449,6 +449,7 @@ class GeneralDiagnosisAgent:
             local, limit = case_calls(), role_call_limit("diagnosis.general")
             if local is None:
                 return limit
+            local += settlement_calls()
             return local if limit is None else min(local, limit)
         remaining_seconds = getattr(self._model, "remaining_seconds", lambda: None)
         replanning = False
@@ -571,7 +572,7 @@ class GeneralDiagnosisAgent:
             seconds = remaining_seconds()
             if seconds == 0:
                 return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
-            if remaining == 1 and stop_code is None:
+            if (remaining == 1 or case_calls() == 0) and stop_code is None:
                 stop_code = "LLM_LAST_CALL"
             awaiting_material = awaiting_progress_delivery()
             settle_delivery = (
@@ -587,6 +588,8 @@ class GeneralDiagnosisAgent:
             )
             if replanning or settle_delivery:
                 stop_code = None
+            if stop_code is not None:
+                begin_settlement()
             invocation = f"diagnosis:{revision}"
             evidence_feedback = evidence_input()
             if evidence_feedback is not None:
@@ -688,6 +691,7 @@ class GeneralDiagnosisAgent:
                         self._first_action_batch and execute_pool_batch is not None and stop_code is None
                     ),
                     max_retries=0 if replanning or settle_delivery else None,
+                    retry_available=lambda: remaining_calls() != 0,
                     prepare=prepare if evidence_prepare is not None else None,
                     on_dispatch=lambda current, results, call_id: evidence_dispatch(current, call_id, results),
                     recent=recent, known_tools=known_tools, authorize_wire=authorize_wire,
@@ -707,13 +711,9 @@ class GeneralDiagnosisAgent:
                     calls_left = remaining_calls()
                     current["remaining_llm_calls"] = calls_left
                     current["remaining_case_seconds"] = remaining_seconds()
-                    availability = current["context_pack"].get(
-                        "action_availability", {},
-                    )
-                    if case_calls() is not None and case_calls() <= 2 and "verify" in availability:
-                        availability["verify"]["available"] = False
-                    if calls_left == 1 and stop_code is None:
+                    if (calls_left == 1 or case_calls() == 0) and stop_code is None:
                         stop_code = "LLM_LAST_CALL"
+                        begin_settlement()
                         dispatch.allow_pool_batch = False
                         current.update(
                             final_turn=True, required_stop=stop_code,
@@ -983,7 +983,7 @@ class GeneralDiagnosisAgent:
                     "committed_hypothesis_refs": committed_hypothesis_refs(),
                     "resubmission": (
                         "Submit a revised proposal. A permitted read can be proposed on its own."
-                        if stop_code is None else "Submit a grounded CONCLUDE or ABSTAIN."
+                        if stop_code is None else "Use respond for a grounded complete diagnosis or abstention."
                     ),
                 }
                 detail: dict[str, JsonValue] = {

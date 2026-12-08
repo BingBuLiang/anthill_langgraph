@@ -1,9 +1,8 @@
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.orchestration.diagnosis import _active_hypothesis_refs
 from anthill.case.orchestration.diagnosis_read import diagnosis_read_key
-from anthill.contracts.context_pack import ContextEpochs, HypothesisStateSummary
+from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import NextAction
 from anthill.contracts.network import ReadRequest
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
@@ -48,11 +47,3 @@ def test_read_deduplication_is_query_and_version_bound() -> None:
     assert diagnosis_read_key(request, first) != diagnosis_read_key(
         request, ContextEpochs(config_epoch="C2", state_epoch="S1"),
     )
-
-
-def test_gate_uses_only_active_hypotheses() -> None:
-    rows = tuple(HypothesisStateSummary(
-        ref=ref, mechanism="An interface fault", rationale="Check interface behavior",
-        evidence_assessment=status,
-    ) for ref, status in (("active", None), ("refuted", "REFUTED")))
-    assert _active_hypothesis_refs(rows) == {"active"}

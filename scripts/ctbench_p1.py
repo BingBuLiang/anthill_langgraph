@@ -163,7 +163,7 @@ class StageTransport(httpx.AsyncBaseTransport):
                 "purpose": "confirm",
                 "question": "What do the observations establish about delivery of peer advertisements?",
                 "rationale": "Check the transport premise of the candidate mechanism.",
-                "focus": ["CORE_SW_01", "CORE_SW_02"],
+                "focus_devices": ["CORE_SW_01", "CORE_SW_02"],
                 "reference_cues": [row["capture_ref"] for row in pack["evidence_catalog"]
                                    if row.get("content_kind") == "RAW_CAPTURE"],
             })]

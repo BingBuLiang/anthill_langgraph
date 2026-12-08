@@ -38,8 +38,7 @@ async def test_raw_cli_evidence_can_close_after_independent_review(tmp_path):
             if self.calls == 4:
                 [ref] = payload["committed_hypothesis_refs"]
                 return native_call("verify_open", {"goal": {"mode": "full_mechanism", "hypothesis": ref},
-                                                   "targets": [{"device": "CE"}],
-                                                   "cli_reads": [{"device": "CE", "command": "show ip ospf neighbor json"}]})
+                                                   "targets": [{"device": "CE"}]})
             return super().general_action(payload)
 
     model = CliRoute()

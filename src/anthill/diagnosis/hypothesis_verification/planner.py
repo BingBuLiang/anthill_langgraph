@@ -111,7 +111,8 @@ class ModelVerificationPlanner:
         reported_symptoms: tuple[ReportedSymptom, ...] = (),
         discovery_available: bool = False,
         evidence_available: bool = True,
-        request_read_available: Callable[[], bool] = lambda: False,
+        scope_expansion_available: Callable[[], bool] = lambda: False,
+        investigation_targets: Callable[[], tuple] | None = None,
         preflight_reads: Callable[[VerificationAction, bool], None] = lambda *_: None,
     ) -> None:
         if structured_retries < 0:
@@ -136,7 +137,8 @@ class ModelVerificationPlanner:
         self._reported_symptoms = reported_symptoms
         self._discovery_available = discovery_available
         self._evidence_available = evidence_available
-        self._request_read_available = request_read_available
+        self._scope_expansion_available = scope_expansion_available
+        self._investigation_targets = investigation_targets or (lambda: self._assignment.granted_scope.targets)
         self._preflight_reads = preflight_reads
         self._record = record
         self._evidence_delivered = evidence_delivered
@@ -307,7 +309,7 @@ class ModelVerificationPlanner:
                     closing=progress.closing_reason is not None,
                     network_reads=resources.get("NETWORK_READ") != 0,
                     read_operations=self._read_targets().keys() if self._constrain_reads else None,
-                    request_read=self._request_read_available(),
+                    scope_expansion=self._scope_expansion_available(),
                 )
                 exposed = exposed_tools(tools)
                 self._known_tools.update(exposed)
@@ -510,11 +512,11 @@ class ModelVerificationPlanner:
             context.get("evidence_access_options", {}).pop("remaining", None)
         goal_view = goal.model_dump(mode="json", exclude={
             "case_id", "goal_id", "diagnosis_revision", "scope_revision",
-            "mechanism_subject", "mechanism_revision", "mechanism_statement", "hypothesis_bindings",
+            "mechanism_subject", "mechanism_revision", "mechanism_statement", "hypothesis_bindings", "target_bindings",
             "requested_scope_ref", "question",
         })
         if goal.question != goal.proposition:
-            goal_view["investigation_focus"] = goal.question
+            goal_view["question"] = goal.question
         context.pop("diagnosis_goal", None)
         goal_material = context.get("evidence_access_options", {}).get("goal_material_access", {})
         visible_evidence = {row["evidence_id"] for row in context.get("evidence_summary", ())}
@@ -539,7 +541,7 @@ class ModelVerificationPlanner:
             "execution_phase": "CLOSING" if progress.closing_reason else "INVESTIGATION",
             "exact_targets": [
                 target.model_dump(mode="json", exclude_none=True)
-                for target in self._assignment.granted_scope.targets
+                for target in self._investigation_targets()
             ],
             "context": project_workbench(context),
             "progress": replace(

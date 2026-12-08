@@ -92,22 +92,22 @@ class _VerificationCoverage(StrictModel):
     causal_scope: CausalScope | None = None
     verification_scope: VerificationScope = "PREMISE_ONLY"
 
-class VerificationCliRead(StrictModel):
-    """Request one exact read-only command for a verification objective."""
-
-    device: Ref = Field(max_length=120)
-    command: Ref = Field(max_length=240)
+class VerificationTargetBinding(StrictModel):
+    hypothesis: BoundRef
+    mechanism_version: int = Field(ge=1)
+    mechanism: Ref
+    fault_targets: tuple[Ref, ...]
 
 
 class VerificationGoalProposal(_VerificationCoverage):
     """Verification intent and selected targets. The Host binds IDs and authority."""
 
-    cli_reads: tuple[VerificationCliRead, ...] = Field(default=(), max_length=4)
     targets: tuple[InvestigationTarget, ...] = Field(default=(), max_length=4)
     question: str = Field(min_length=1)
     purpose: VerificationPurpose = VerificationPurpose.CONFIRM_MECHANISM
     hypothesis_refs: tuple[Ref, ...] = ()
     hypothesis_bindings: tuple[BoundRef, ...] = ()
+    target_bindings: tuple[VerificationTargetBinding, ...] = ()
     object_refs: tuple[Ref, ...] = ()
     span_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[Ref, ...] = ()
@@ -148,6 +148,7 @@ class VerificationGoalProposal(_VerificationCoverage):
             requested_scope_ref=requested_scope_ref,
             hypothesis_refs=self.hypothesis_refs,
             hypothesis_bindings=self.hypothesis_bindings,
+            target_bindings=self.target_bindings,
             object_refs=self.object_refs,
             span_refs=self.span_refs,
             evidence_refs=self.evidence_refs,
@@ -173,6 +174,7 @@ class VerificationGoal(_VerificationCoverage):
     requested_scope_ref: Ref
     hypothesis_refs: tuple[Ref, ...] = ()
     hypothesis_bindings: tuple[BoundRef, ...] = ()
+    target_bindings: tuple[VerificationTargetBinding, ...] = ()
     object_refs: tuple[Ref, ...] = ()
     span_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
     evidence_refs: tuple[Ref, ...] = ()
@@ -356,10 +358,10 @@ class ReportVerification(StrictModel):
     )
 
 
-class RequestVerificationRead(StrictModel):
-    kind: Literal["REQUEST_VERIFICATION_READ"]
-    read: VerificationCliRead
-    reason: VerificationStatement
+class RequestVerificationScope(StrictModel):
+    kind: Literal["REQUEST_VERIFICATION_SCOPE"] = "REQUEST_VERIFICATION_SCOPE"
+    devices: tuple[ProposalText, ...] = Field(min_length=1, max_length=4)
+    rationale: VerificationStatement
 
 
 class ScopingProposal(StrictModel):
@@ -377,7 +379,7 @@ class RequestDiscoveryAction(ScopingProposal):
 VerificationAction = Annotated[
     ReadNetworkAction | ReadCliAction | InspectEvidenceAction | LoadSkillAction
     | RequestDiscoveryAction | ReportVerification
-    | RequestVerificationRead | SubmitClaims,
+    | RequestVerificationScope | SubmitClaims,
     Field(discriminator="kind"),
 ]
 

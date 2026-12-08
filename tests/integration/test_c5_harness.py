@@ -96,7 +96,7 @@ async def test_unrelated_query_preserves_reference_failure_and_explicit_reread_i
                 issue = payload["admission_feedback"]
                 assert issue["code"] == "EVIDENCE_NOT_DELIVERED"
                 assert issue["field_path"] == "claims[0].basis_refs[0]"
-                assert "INSPECT_EVIDENCE" in issue["next_step"] and not issue["committed"]
+                assert "look" in issue["next_step"] and not issue["committed"]
                 return tools_reply("query_topology", {"mode": "LIST_DEVICES"})
             case 4:
                 return claim(refs["evidence"])
@@ -150,23 +150,29 @@ async def test_delivered_premise_report_is_indexed_and_restorable_to_gda(tmp_pat
             })
         general += 1
         if general == 1:
+            return tools_reply("hypothesize", {"hypotheses": [{
+                "mechanism": "The route is missing.", "rationale": "Check the current route.",
+                "fault_targets": ["CE"],
+            }]})
+        if general == 2:
             return tools_reply("verify_open", {
-                "goal": {"mode": "premise", "question": "Does the route match?"},
+                "goal": {"mode": "premise", "question": "Does the route match?",
+                         "related_hypotheses": payload["committed_hypothesis_refs"]},
                 "targets": [{"device": "CE"}],
             })
-        if general == 2:
+        if general == 3:
             report = payload["feedback"]
             report_ref = report["report_ref"]
             assert report["rationale"] == "Premise remains open."
             return tools_reply("query_topology", {"mode": "LIST_DEVICES"})
-        if general == 3:
+        if general == 4:
             [index] = payload["context_pack"]["verification_reports"]
             assert index["report_ref"] == report_ref and index["indexed"]
             assert "rationale" not in index
             return tools_reply("inspect_evidence", {
                 "request": {"operation": "get_cognition_graph", "refs": [report_ref]},
             })
-        if general == 4:
+        if general == 5:
             [restored] = payload["context_pack"]["evidence_access_feedback"]["verification_reports"]
             assert restored["report_ref"] == report_ref and restored["applicable"]
             assert restored["rationale"] == "Premise remains open."
@@ -175,7 +181,7 @@ async def test_delivered_premise_report_is_indexed_and_restorable_to_gda(tmp_pat
         raise AssertionError("Unexpected model call")
 
     result, store = await run_case(tmp_path, monkeypatch, provider)
-    assert result.status is CaseStatus.ABSTAINED and general == 4, result.rendered_answer
+    assert result.status is CaseStatus.ABSTAINED and general == 5, result.rendered_answer
     with store.transaction(write=False) as tx:
         journal = tx.diagnosis_events(result.case_id)
     [delivery] = [row for row in journal if row["kind"] == "verification_report_delivered"]

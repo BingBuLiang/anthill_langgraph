@@ -1,6 +1,6 @@
 """Deterministic binding and applicability of independent verification reports."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from hashlib import sha256
 
 from pydantic import ValidationError
@@ -186,12 +186,16 @@ def applicable_reports(
     )
 
 
-def proven_support(reports: tuple[VerificationReport, ...]) -> tuple[set[str], set[str]]:
+def proven_support(
+    reports: tuple[VerificationReport, ...], delivered: Collection[str],
+) -> tuple[set[str], set[str]]:
     refutations = {report.report_ref for report in reports if report.conclusion == "REFUTED"}
     supported = {
         report.report_ref
         for report in reports
         if report.conclusion == "SUPPORTED"
+        and report.report_ref in delivered
+        and refutations <= delivered
         and refutations <= set(report.reviewed_report_refs)
     }
     return supported, refutations
@@ -208,8 +212,7 @@ def require_independent_reports(session, selected, refs, material, *, state=None
         all_current = applicable_reports(
             session, hypothesis_ref, material, delivered=False, state=state,
         )
-        support, refutations = proven_support(all_current)
-        support &= delivered
+        support, refutations = proven_support(all_current, delivered)
         if not expected & support:
             code = "RCA_CONTESTED_MECHANISM" if refutations else "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"
             raise ContractViolation(f"{code}: {hypothesis_ref}; cite an applicable complete HVA report")

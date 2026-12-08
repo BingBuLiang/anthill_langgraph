@@ -89,6 +89,7 @@ def test_host_access_reuses_current_exact_capture_without_broadening_scope(tmp_p
     work.runner = SimpleNamespace(session=SimpleNamespace(case=case, epochs=ContextEpochs(config_epoch="v1")),
         read_coordinator=SimpleNamespace(read_wall_time_seconds=60))
     work.host = SimpleNamespace(now=lambda: datetime.now(UTC),
+        investigation_scope=lambda assignment: assignment.granted_scope,
         permits_observation=lambda assignment, candidate: candidate == request)
     work.assignment = SimpleNamespace(granted_scope=SimpleNamespace(contains_exact_target=lambda _: False))
     access = EvidenceAccess(store=store, case=lambda: case, actor="assignment:new", allow_text=True,
@@ -145,6 +146,7 @@ def test_explicit_goal_handoff_resolves_observation_and_keeps_guards(tmp_path, k
     work = object.__new__(_VerificationAssignmentSession)
     work.runner = SimpleNamespace(session=session, read_coordinator=SimpleNamespace(read_wall_time_seconds=60))
     work.host = SimpleNamespace(now=lambda: datetime.now(UTC),
+        investigation_scope=lambda assignment: assignment.granted_scope,
         permits_observation=lambda assignment, candidate: candidate == request)
     work.assignment = SimpleNamespace(granted_scope=SimpleNamespace(contains_exact_target=lambda _: False))
     work.goal = SimpleNamespace(evidence_refs=("evidence:1",) if kind == "evidence" else (),

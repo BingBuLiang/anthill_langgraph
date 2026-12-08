@@ -218,6 +218,7 @@ class ModelDelivery:
     retry: Callable[[object, int], object] | None = None
     max_retries: int | None = None
     charge: Callable[[], None] | None = None
+    retry_available: Callable[[], bool] | None = None
     confirmed: bool = False
     allow_pool_batch: bool = False
     prepare: Callable[[object, Callable[[object], bool]], object] | None = None

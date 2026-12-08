@@ -73,14 +73,12 @@ def test_scoping_view_retains_evidence_and_authorization_without_mutating_host_c
         if key not in {"revision", "readable_devices", "allowed_operations"}
     }
     assert view["authorized_investigation"] == original["authorized_investigation"]
-    assert view["evidence_summary"] == [
-        row | {"evidence_ref": row["evidence_id"]} for row in original["evidence_summary"]
-    ]
+    assert view["evidence_summary"] == original["evidence_summary"]
     assert "budget_stage" not in view
     assert pack.model_dump(mode="json", exclude_defaults=True) == original
 
 
-def test_scoping_view_keeps_one_edge_with_multiple_sources():
+def test_scoping_view_uses_capture_locators_for_edges_with_multiple_sources():
     from anthill.contracts.claims import ObjectRef
     from anthill.contracts.scoping import TopologyEdgeDetail, TopologySupport
 
@@ -91,12 +89,16 @@ def test_scoping_view_keeps_one_edge_with_multiple_sources():
         source_object=left, target_object=right,
         sources=tuple(TopologySupport(
             edge_ref="topology:edge:fixture", origin=origin, applicability="CURRENT",
-            material_refs=(ref,),
+            material_refs=(ref,), observation_refs=(f"obs:{ref}",),
         ) for origin, ref in (("AGENT_PROPOSED", "receipt:a"), ("OBSERVATION_DERIVED", "ev:b"))),
     )
     pack = context().model_copy(update={"topology": PackTopology(edges=(edge,))})
     [visible] = DiagnosisContextProjector.scoping_model_input(pack)["topology"]["edges"]
-    assert visible == edge.model_dump(mode="json", exclude_defaults=True)
+    assert visible == edge.model_dump(mode="json", exclude_defaults=True, exclude={"sources"}) | {
+        "source_captures": ["obs:ev:b", "obs:receipt:a"],
+        "source_origins": ["AGENT_PROPOSED", "OBSERVATION_DERIVED"],
+    }
+    assert pack.topology.edges[0].sources == edge.sources
 
 
 class ScriptedNativeModel:

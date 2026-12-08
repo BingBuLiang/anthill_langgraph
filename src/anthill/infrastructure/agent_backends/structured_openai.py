@@ -254,7 +254,11 @@ class OpenAIStructuredModel:
                     exc.stage != "MODEL_TRANSPORT" or not exc.retryable
                     or (delivery is not None and delivery.confirmed)
                     or attempt == retries
-                    or ((delivery is None or delivery.charge is None) and self.remaining_calls() <= 0)
+                    or (
+                        not delivery.retry_available()
+                        if delivery and delivery.retry_available is not None
+                        else (delivery is None or delivery.charge is None) and self.remaining_calls() <= 0
+                    )
                     or self.remaining_seconds() <= delay
                 ):
                     raise

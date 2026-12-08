@@ -143,6 +143,7 @@ async def test_verification_interruption_windows(tmp_path, monkeypatch, window):
     result, store = await run_case(
         tmp_path, monkeypatch, provider,
         quotas={BudgetResource.LLM_CALL: limits.get(window, 16)},
+        verification_protection={BudgetResource.LLM_CALL: 1} if window == "report_only" else None,
     )
     recovered = recover_diagnosis_trace(store, result.case_id)
     [task] = recovered["verification_tasks"]

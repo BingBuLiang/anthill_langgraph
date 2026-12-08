@@ -275,7 +275,6 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
                         "related_hypotheses": [refs["h1"]],
                     },
                     "targets": [{"device": "CE"}],
-                    "cli_reads": [{"device": "CE", "command": command}],
                 },
             )
         if turn == 6:

@@ -11,7 +11,7 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
 from anthill.contracts.diagnosis import CliReadProposal
 from anthill.contracts.evidence_access import QueryTopologyAction
-from anthill.contracts.goals import ProposalText, VerificationCliRead, VerificationPurpose
+from anthill.contracts.goals import ProposalText, VerificationPurpose
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.scopes import InvestigationTarget
 from anthill.diagnosis.agents.native_tools import (
@@ -78,13 +78,11 @@ class Verify(StrictModel):
     rationale: ProposalText = Field(max_length=600)
     coverage: Literal["premise", "full_mechanism"] = "premise"
     purpose: Literal["confirm", "challenge", "distinguish"] = "confirm"
-    target_hypotheses: tuple[ProposalText, ...] = Field(default=(), max_length=4)
-    focus: tuple[ProposalText | InvestigationTarget, ...] = Field(
-        min_length=1, max_length=4,
-        description="Device IDs or exact structured selectors when the investigation requires them.",
+    target_hypotheses: tuple[ProposalText, ...] = Field(min_length=1, max_length=4)
+    focus_devices: tuple[ProposalText | InvestigationTarget, ...] = Field(
+        default=(), max_length=4, description="Optional authorized starting points for the investigation.",
     )
     reference_cues: tuple[ProposalText, ...] = Field(default=(), max_length=12)
-    cli_reads: tuple[VerificationCliRead, ...] = Field(default=(), max_length=4)
 
     @model_validator(mode="after")
     def check_coverage(self):
@@ -109,10 +107,10 @@ class Verify(StrictModel):
         else:
             goal = VerificationPremise(mode="premise", question=self.question,
                                        related_hypotheses=self.target_hypotheses,
-                                       purpose=purpose if self.target_hypotheses else VerificationPurpose.DISCOVER_DEPENDENCY)
+                                       purpose=purpose)
         return VerifyOpenAction(
-            goal=goal, targets=tuple(InvestigationTarget(device=row) if isinstance(row, str) else row for row in self.focus),
-            expected_decision_impact=self.rationale, cli_reads=self.cli_reads,
+            goal=goal, targets=tuple(InvestigationTarget(device=row) if isinstance(row, str) else row for row in self.focus_devices),
+            expected_decision_impact=self.rationale,
             reference_cues=self.reference_cues,
         )
 

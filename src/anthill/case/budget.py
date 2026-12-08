@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
@@ -7,6 +8,31 @@ from anthill.contracts.errors import BudgetExceeded, ContractViolation
 def reservation_key(case_id: str, request_id: str) -> str:
     """Identify a network-read reservation by its Case and request."""
     return f"network-read:{case_id}:{request_id}"
+
+
+def protected_resources(budget: "BudgetLedger", purpose: str) -> dict[BudgetResource, int]:
+    prefix = f"case-protection:{purpose}:"
+    return next((amounts.copy() for key, amounts in budget.reservations.items()
+                 if key.startswith(prefix)), {})
+
+
+def set_protected_resources(
+    budget: "BudgetLedger", purpose: str, amounts: dict[BudgetResource, int],
+) -> None:
+    """Replace a Case protection in the caller's serialized budget transaction."""
+    prefix = f"case-protection:{purpose}:"
+    current = protected_resources(budget, purpose)
+    if current == amounts:
+        return
+    budget._validate_amounts("protection", amounts, positive=True)
+    for resource, amount in amounts.items():
+        if amount > budget.available(resource) + current.get(resource, 0):
+            raise BudgetExceeded(f"{resource.value} exhausted")
+    for key in tuple(budget.reservations):
+        if key.startswith(prefix):
+            budget.release(key)
+    if amounts:
+        budget.reserve(prefix + uuid4().hex, amounts)
 
 
 @dataclass

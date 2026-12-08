@@ -518,7 +518,6 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, mon
             return tools_reply("verify_open", {
                 "goal": {"mode": "full_mechanism", "hypothesis": refs["policy"]},
                 "targets": [{"device": "CE"}],
-                "cli_reads": [{"device": "CE", "command": "show running-config bgpd"}],
             })
         if general == 6:
             report = payload["feedback"]

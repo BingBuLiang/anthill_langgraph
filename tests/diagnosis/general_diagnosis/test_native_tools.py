@@ -27,7 +27,7 @@ def test_retired_writes_are_rejected_by_the_native_parser():
 def test_semantic_schema_appears_only_in_its_update_tool():
     tools = {item["function"]["name"]: item["function"]["parameters"]
              for item in diagnosis_native_tools({})}
-    assert set(tools["verify"]["required"]) == {"question", "rationale", "focus"}
+    assert set(tools["verify"]["required"]) == {"question", "rationale", "target_hypotheses"}
     assert "goal" not in tools["verify"]["properties"]
     assert "target_hypotheses" in tools["verify"]["properties"]
     candidate = tools["hypothesize"]["$defs"]["Candidate"]
@@ -69,9 +69,9 @@ def test_observe_has_only_available_read_variants():
         diagnosis_native_action(call("read_cli", {}), tools)
 
 
-def test_read_gate_hides_physical_read_tool_only():
+def test_unavailable_network_budget_hides_physical_read_tool_only():
     tools = diagnosis_native_tools({"context_pack": {"action_availability": {
-        "network_read_unavailable_reason": "GDA_READS_AWAIT_FIRST_HANDOFF",
+        "network_read_unavailable_reason": "NETWORK_READ_BUDGET_EXHAUSTED",
     }}})
     names = {item["function"]["name"] for item in tools}
     assert "observe" not in names
@@ -228,7 +228,7 @@ async def test_native_turn_uses_host_admission_before_dispatch():
                     "verify",
                     {
                         "question": "Is it reachable?", "rationale": "Check the open condition.",
-                        "focus": ["CE"],
+                        "focus_devices": ["CE"], "target_hypotheses": ["hyp:fixture@1"],
                     },
                 )
             return call("respond", {"decision": "abstain", "reason": "Blocked"})

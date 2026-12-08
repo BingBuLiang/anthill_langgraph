@@ -38,7 +38,7 @@ class ProposeHypothesis(StrictModel):
 
 
 class ProposeHypotheses(StrictModel):
-    """Create unassessed candidates. Omit ref, basis_refs and uncertain fault_targets. The Host generates formal hyp: IDs. Wait for the result before calling submit_claims or verify_open. Minimal input: {"hypotheses":[{"mechanism":"A local configuration rule blocks the affected traffic.","rationale":"Selective loss is consistent with a rule matching only that traffic."}]}"""
+    """Create unassessed candidates from a mechanism, rationale and legal fault targets. The Host returns committed hypothesis references for subsequent actions."""
 
     hypotheses: tuple[ProposeHypothesis, ...] = Field(min_length=1, max_length=8)
 

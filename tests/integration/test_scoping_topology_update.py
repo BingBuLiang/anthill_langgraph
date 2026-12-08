@@ -619,7 +619,7 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
                 refs["evidence"] = peer_list["evidence_id"]
                 [parser_edge] = pack["topology"]["edges"]
                 if scoping == 2:
-                    assert parser_edge["sources"][0]["origin"] == "OBSERVATION_DERIVED"
+                    assert parser_edge["source_origins"] == ["OBSERVATION_DERIVED"]
                     refs["parser_edge"] = parser_edge["id"]
                 [device] = [item for item in pack["topology"]["nodes"]
                             if item["object"]["object_type"] == "DEVICE"]

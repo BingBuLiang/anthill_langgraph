@@ -82,8 +82,7 @@ async def test_comparison_device_can_supply_hva_evidence_but_cannot_be_attribute
                         "question": "Is the comparison interface present?",
                         "related_hypotheses": [ref],
                     },
-                    "targets": [{"device": "ISP", "interface": "eth1"}],
-                    "cli_reads": [{"device": "ISP", "command": CLI["command"]}],
+                    "targets": [{"device": "ISP"}],
                 },
             )
         if gda == 3:
@@ -154,7 +153,7 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
                     "command" in branch.get("required", ())
                     for parameters in observations
                     for branch in parameters.get("oneOf", (parameters,))
-                ) == (mode == "other_device")
+                )
                 return tools_reply(
                     "inspect_evidence",
                     {
@@ -222,7 +221,7 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
                 },
             )
         if gda == 3:
-            return tools_reply("propose_hypotheses", {"hypotheses": [HYPOTHESIS]})
+            return tools_reply("propose_hypotheses", {"hypotheses": [HYPOTHESIS | {"fault_targets": ["ISP" if mode == "other_device" else "CE"]}]})
         if gda == 4:
             [ref] = payload["committed_hypothesis_refs"]
             return tools_reply(
@@ -236,12 +235,10 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
                         "related_hypotheses": [ref],
                     },
                     "targets": [
-                        {"device": "ISP" if mode == "other_device" else "CE", "interface": "eth1"}
+                        {"device": "ISP" if mode == "other_device" else "CE"}
                     ],
                     "reference_cues": [origin["capture_ref"]],
-                    "cli_reads": [{"device": "ISP", "command": CLI["command"]}]
-                    if mode == "other_device"
-                    else [],
+
                 },
             )
         return tools_reply("abstain", {"reason": "No complete causal conclusion."})
@@ -347,7 +344,7 @@ async def test_exact_goal_consumes_authorized_cli_capture(tmp_path, monkeypatch,
 async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatch, mode):
     gda = hva = 0
     proof = {}
-    forbidden = {**CLI, "command": "show ip route"}
+    forbidden = {**CLI, "command": "configure terminal"}
 
     def provider(request):
         nonlocal gda, hva
@@ -362,14 +359,10 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
             hva += 1
             if hva == 1:
                 assert "observe" in names
-                assert payload["executable_read_targets"]["READ_CLI"] == [
-                    {
-                        "device": "CE",
-                        "scope": {},
-                        "args": {"command": "show interface brief"},
-                        "binding": "EXACT_CLI_CAPTURE",
-                    }
-                ]
+                assert any(
+                    option["device"] == "CE" and option["binding"] == "DEVICE_SCOPE"
+                    for option in payload["executable_read_targets"]["READ_CLI"]
+                )
                 if mode == "outside_command":
                     return tools_reply("read_cli", {"request": forbidden})
                 return tools_reply("read_cli", {"request": CLI})
@@ -401,12 +394,8 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
             assert "observe" in names
             return tools_reply("propose_hypotheses", {"hypotheses": [HYPOTHESIS]})
         if gda == 2:
-            assert "observe" not in names and "verify" in names
-            availability = payload["context_pack"]["action_availability"]
-            assert (
-                availability["network_read_unavailable_reason"] == "GDA_READS_AWAIT_FIRST_HANDOFF"
-            )
-            assert availability["read_gate_guidance"]["hypothesis_refs"]
+            assert {"observe", "verify"} <= names
+            assert "read_gate_guidance" not in payload["context_pack"]["action_availability"]
             [ref] = payload["committed_hypothesis_refs"]
             return tools_reply(
                 "verify_open",
@@ -416,17 +405,13 @@ async def test_exact_cli_capability_and_no_path_disposition(tmp_path, monkeypatc
                         "question": "Does the interface state satisfy the local condition?",
                         "related_hypotheses": [ref],
                     },
-                    "targets": [{"device": "CE", "interface": "eth1"}],
-                    "cli_reads": []
-                    if mode == "blocked"
-                    else [
-                        {"device": CLI["device"], "command": CLI["command"]},
-                    ],
+                    "targets": [{"device": "CE", "interface": "eth1"}] if mode == "blocked"
+                    else [{"device": "CE"}],
                 },
             )
         if gda == 3:
             feedback = payload["feedback"]
-            assert "observe" not in names
+            assert "observe" in names
             if mode == "blocked":
                 assert feedback["stop_reason"] == "NO_AUTHORIZED_VERIFICATION_PATH"
             else:

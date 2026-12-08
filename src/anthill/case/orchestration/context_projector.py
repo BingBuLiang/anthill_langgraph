@@ -6,6 +6,7 @@ from time import monotonic
 
 from pydantic import JsonValue
 
+from anthill.case.budget import protected_resources
 from anthill.case.context_pack import build_context_pack
 from anthill.case.evidence_access import EvidenceAccess, topology_source_lookup
 from anthill.case.interpretation import scoping_task_limits
@@ -221,7 +222,7 @@ class DiagnosisContextProjector:
         )
 
     def cognition_query(self, refs: tuple[str, ...]) -> dict:
-        """Restore previously delivered report content alongside the requested graph slice."""
+        """Restore delivered reports and allow retrieval of applicable complete counterevidence."""
         session = self.session
         plain = tuple(ref for ref in refs if ref == canonical_ref(ref))
         graph = self.cognition_graph(refs=plain) if plain else None
@@ -258,13 +259,19 @@ class DiagnosisContextProjector:
                             })
                             break
         delivered = delivered_report_refs(session.trace.events)
+        counterevidence = {
+            report.report_ref
+            for hypothesis in session.epistemic.hypothesis_refs
+            for report in applicable_reports(session, hypothesis, self.cognition_material, delivered=False)
+            if report.conclusion == "REFUTED" and report.report_ref in refs
+        }
         reports = [
             {**report_wire(report), "applicable": report_is_current(
                 report, session.epistemic, session.scope.revision, session.case.task.revision,
                 self.cognition_material,
             )}
             for report in session.completed_reports.values()
-            if report.report_ref in refs and report.report_ref in delivered
+            if report.report_ref in refs and report.report_ref in delivered | counterevidence
         ]
         return {**graph, **({"verification_reports": reports} if reports else {})}
 
@@ -718,8 +725,7 @@ class DiagnosisContextProjector:
                 current = applicable_reports(
                     session, hypothesis_ref, self.cognition_material, delivered=False,
                 )
-                refs, refutations = proven_support(current)
-                refs &= delivered
+                refs, refutations = proven_support(current, delivered)
                 explicit_reports.update(refutations & delivered)
                 latest = next((row.report_ref for row in reversed(current) if row.report_ref in delivered), None)
                 if latest:
@@ -791,9 +797,7 @@ class DiagnosisContextProjector:
             & session.case.task.readable_devices - session.case.task.denied_read_devices
         )
         read_unavailable = (
-            "GDA_READS_AWAIT_FIRST_HANDOFF"
-            if session.gda_read_gate_blocked(state.hypotheses)
-            else "RAW_OUTPUT_ARCHIVE_FAILED"
+            "RAW_OUTPUT_ARCHIVE_FAILED"
             if session.archive_failed
             else "NETWORK_READ_BUDGET_EXHAUSTED"
             if session.budget.available(BudgetResource.NETWORK_READ) == 0
@@ -806,7 +810,7 @@ class DiagnosisContextProjector:
                 "available": bool(
                     verification_devices
                     and not session.archive_failed
-                    and session.budget.available(BudgetResource.LLM_CALL) > 2
+                    and self.verification_calls() > 2
                 ),
                 "target_devices": list[JsonValue](verification_devices),
             },
@@ -814,20 +818,14 @@ class DiagnosisContextProjector:
             if read_unavailable is None else [],
             "network_read_unavailable_reason": read_unavailable,
         }
-        if read_unavailable == "GDA_READS_AWAIT_FIRST_HANDOFF":
-            availability["read_gate_guidance"] = {
-                "hypothesis_refs": [
-                    row.ref for row in state.hypotheses
-                    if row.evidence_assessment != "REFUTED"
-                ],
-                "next_step": (
-                    "GDA physical reads, including delegated Scoping reads, await a valid HVA "
-                    "handoff. Propose verify with a concrete target and authorized material "
-                    "or collection needs. Pool queries, "
-                    "reasoning revisions and abstain remain available."
-                ),
-            }
         return availability
+
+    def verification_calls(self) -> int:
+        budget = self.session.budget
+        return budget.available(BudgetResource.LLM_CALL) + sum(
+            protected_resources(budget, purpose).get(BudgetResource.LLM_CALL, 0)
+            for purpose in ("verification", "settlement")
+        )
 
     def replanning_paths(self, context: ContextPack) -> list[str]:
         """Find concrete starting points for another decision using current authority."""
@@ -859,11 +857,11 @@ class DiagnosisContextProjector:
                     paths.append("Inspect a relevant uncovered range of an authorized archive.")
                     break
         collection = self._recovery_can_collect(context)
-        if collection and not session.gda_read_gate_blocked(context.epistemic_state.hypotheses):
+        if collection:
             paths.append("Collect a different authorized observation.")
         if (
             (material or archive or collection)
-            and session.budget.available(BudgetResource.LLM_CALL) > 2
+            and self.verification_calls() > 2
             and set(context.investigation_scope.observation_targets)
             & session.case.task.readable_devices - session.case.task.denied_read_devices
         ):

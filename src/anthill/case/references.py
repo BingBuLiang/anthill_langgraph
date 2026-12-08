@@ -14,16 +14,16 @@ from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.observations import ObservationRecord
 
 _GUIDANCE = {
-    "NOT_FOUND": "Use an exact reference from current Case context or INSPECT_EVIDENCE.",
+    "NOT_FOUND": "Use an exact reference from current Case context or look.",
     "OUTSIDE_SCOPE": "Use material within the authorized scope or request a new authorized assignment.",
     "SOURCE_UNAVAILABLE": "Retrieve a successful observation from an authorized source.",
     "WRONG_SOURCE": "Read configuration on the anchored device and cite that evidence.",
     "DEVICE_MISMATCH": "Use configuration evidence from the device named in this anchor.",
-    "NOT_DELIVERED": "Use INSPECT_EVIDENCE to retrieve the fact or archive window before citing it.",
+    "NOT_DELIVERED": "Use look to retrieve the fact or archive window before citing it.",
     "STALE": "Obtain current evidence or reassess using current dependencies.",
     "NO_DIRECTIONAL_BASIS": (
         "Use this Topology reference as a neutral GROUNDS source. For SUPPORTS or REFUTES, "
-        "retrieve actual Evidence with INSPECT_EVIDENCE or cite an applicable Claim."
+        "retrieve actual Evidence with look or cite an applicable Claim."
     ),
     "NOT_CURRENT_OR_DELIVERED": "Retrieve the current topology node or edge before citing it.",
     "RANGE_MISMATCH": "Retrieve the current archive range and use its delivered span or receipt ID.",
@@ -122,7 +122,7 @@ def bind_delivered_version(
     shown = request.get(canonical, set())
     guidance = (
         "Use the version_ref from the current Workbench or retrieve the canonical ref "
-        "with INSPECT_EVIDENCE before retrying."
+        "with look before retrying."
     )
     if marker:
         binding = {version for version in known if ref == f"{canonical}@{version}"}

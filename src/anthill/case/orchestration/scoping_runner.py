@@ -152,7 +152,6 @@ class ScopingRunner:
         goal = pending[0]
         await _ScopingPass(
             self, goal, pending[2], self.delegated_limits,
-            gda_reads_blocked=session.gda_read_gate_blocked(session.epistemic.summary().hypotheses),
         ).run()
     async def discover_for_verification(
         self, proposal: RequestDiscoveryAction, assignment: VerificationAssignment, host: VerificationHost,
@@ -165,7 +164,7 @@ class ScopingRunner:
         host.authorize_turn(assignment)
         session.require_current_model_context()
         devices = frozenset(device.upper() for device in proposal.boundary_devices)
-        if not devices <= assignment.granted_scope.devices or any(
+        if not devices <= host.investigation_scope(assignment).devices or any(
             not object_within_devices(obj, devices) for obj in proposal.known_objects
         ):
             raise PermissionDenied("DISCOVER_OUTSIDE_PARENT_SCOPE")
@@ -194,7 +193,6 @@ class _ScopingPass:
         limits: ScopingLimits,
         *,
         parent: tuple[VerificationAssignment, VerificationHost] | None = None,
-        gda_reads_blocked: bool = False,
         permits_parent_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
         permits_parent_observation: Callable[[ObservationRecord], bool] | None = None,
     ) -> None:
@@ -203,7 +201,6 @@ class _ScopingPass:
         self.parent_action_id = parent_action_id
         self.limits = limits
         self.parent = parent
-        self.gda_reads_blocked = gda_reads_blocked
         self.permits_parent_raw = permits_parent_raw
         self.permits_parent_observation = permits_parent_observation
         self.initial = goal.mode == "INITIAL_SCOPE"
@@ -219,7 +216,7 @@ class _ScopingPass:
         self.initial_budget = dict(session.budget.used)
         self.initial_parent_usage = self.parent[1].resource_usage(self.parent[0]) if self.parent else {}
         authorized = session.inventory.devices & session.case.task.readable_devices
-        authority = self.parent[0].granted_scope if self.parent else session.scope
+        authority = self.parent[1].investigation_scope(self.parent[0]) if self.parent else session.scope
         self.boundary_devices = authorized if self.initial else (
             authorized & authority.observation_targets
             & {device.upper() for device in self.goal.boundary_devices}
@@ -659,7 +656,7 @@ class _ScopingPass:
 
     def permits_scope_request(self, request: ReadRequest) -> bool:
         if self.parent is not None:
-            return True  # The parent Host checks its exact selector and explicit CLI grants.
+            return True  # The parent Host independently checks its scope and read authority.
         scope = self.runner.session.scope
         if self.initial and not scope.targets:
             return True
@@ -689,6 +686,9 @@ class _ScopingPass:
 
     def model_input(self, context: ContextPack) -> dict:
         view = self.runner.projector.scoping_model_input(context)
+        from anthill.case.references import present_topology_versions
+
+        present_topology_versions(view.get("topology", {}), self.relation_projection().citation_basis())
         selectors = []
         if self.parent is not None:
             assignment, host = self.parent
@@ -780,8 +780,6 @@ class _ScopingPass:
             operation = read.operation if isinstance(read, DiagnosisReadProposal) else READ_CLI
             if operation not in self.read_operations().get(read.device.upper(), ()):
                 raise PermissionDenied("DISCOVER_OPERATION_NOT_AUTHORIZED")
-            if self.gda_reads_blocked:
-                raise PermissionDenied("GDA_READS_AWAIT_FIRST_HANDOFF")
             if isinstance(read, DiagnosisReadProposal):
                 if read.operation == READ_CLI:
                     raise ContractViolation("USE_READ_CLI_FOR_COMMAND")
@@ -808,7 +806,7 @@ class _ScopingPass:
             if self.parent is not None:
                 assignment, host = self.parent
                 host.authorize_turn(assignment)
-                if not host.permits_acquisition(assignment, admitted.request):
+                if not host.permits_observation(assignment, admitted.request):
                     raise PermissionDenied("DISCOVER_READ_OUTSIDE_PARENT_SCOPE")
         except (
             BudgetExceeded,

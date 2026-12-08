@@ -137,7 +137,7 @@ async def test_run03_capture_cue_dispatches_independent_hva(tmp_path, monkeypatc
             return runtime.tools_reply("verify", {
                 "coverage": "full_mechanism", "target_hypotheses": [hypothesis["version_ref"]],
                 "question": "Does the local configuration explain the appearance?",
-                "rationale": "Compare the candidate with independent material.", "focus": [DEVICE],
+                "rationale": "Compare the candidate with independent material.", "focus_devices": [DEVICE],
                 "reference_cues": ["obs:unavailable", refs["capture"]],
             })
         assert payload["feedback"]["status"] == "UNDETERMINED"
@@ -169,7 +169,7 @@ async def test_run03_capture_cue_dispatches_independent_hva(tmp_path, monkeypatc
         return [row["payload"] for row in journal if row["kind"] == kind]
 
     [assignment] = payloads("verification_assignment")
-    assert assignment["cli_capture_commands"] == {DEVICE: {COMMAND: "ARCHIVE"}}
+    assert not assignment.get("cli_capture_commands")
     assert assignment["goal"]["reference_cues"] == [refs["capture"]]
     assert assignment["goal"]["hypothesis_bindings"] == [{"ref": refs["hypothesis"], "version": 1}]
     assert assignment["goal"]["evidence_refs"] == []
@@ -221,7 +221,7 @@ async def test_sdk_binds_only_delivered_hypothesis_versions(tmp_path, monkeypatc
         return runtime.tools_reply("verify", {
             "coverage": "full_mechanism", "target_hypotheses": [ref],
             "question": "Does this route mechanism explain the symptom?",
-            "rationale": "Check independently.", "focus": ["CE", {"device": "CE", **runtime.ROUTE_SCOPE, "prefix": runtime.PREFIX}],
+            "rationale": "Check independently.", "focus_devices": ["CE", {"device": "CE", **runtime.ROUTE_SCOPE, "prefix": runtime.PREFIX}],
         })
 
     def handle(request):

@@ -463,7 +463,6 @@ def project_workbench(context: dict) -> dict:
     described_captures = {row["observation_id"] for row in observations}
     for row in catalog:
         if row.get("capture_ref") in described_captures:
-            row.pop("subject_key", None)
             row.pop("origin", None)
     if "evidence_summary" in context:
         context["evidence_summary"] = facts
@@ -525,8 +524,14 @@ def project_topology_material(view: dict) -> None:
         if not isinstance(row, dict):
             continue
         sources = row.pop("sources", ())
-        row.pop("attribute_sources", None)
-        row.pop("same_attribute_sources_as", None)
+        attributes = row.pop("attribute_sources", {})
+        proposed = sorted(name for name, entries in attributes.items()
+                          if any(source.get("origin") == "AGENT_PROPOSED" for source in entries))
+        if proposed:
+            row["agent_proposed_attributes"] = proposed
+        origins = sorted({source["origin"] for source in sources if "origin" in source})
+        if origins:
+            row["source_origins"] = origins
         captures = sorted({ref for source in sources for ref in source.get("observation_refs", ())})
         if captures:
             row["source_captures"] = captures

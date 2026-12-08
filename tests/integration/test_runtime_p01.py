@@ -84,7 +84,7 @@ async def run_case(
     peer_view=None, peer_stderr="", first_action_batch=False, devices=("CE",), operations=None,
     bgp_route=BGP_ROUTE_OUT, excluded_fault_targets=(), question="Does CE have the route?",
     scoping_only=False, delegated_scoping_limits=DELEGATED_SCOPING_LIMITS, case_id="case:p01",
-    sdk_request_hooks=(),
+    sdk_request_hooks=(), verification_protection=None,
 ):
     if (provider is None) == (model_factory is None):
         raise ValueError("Provide either a mock provider or a model factory")
@@ -129,6 +129,7 @@ async def run_case(
             allowed_config_sections=frozenset({"bgp"}),
         ),
         model_factory=model_factory, quotas={**FIXTURE_QUOTAS, **(quotas or {})},
+        verification_protection=verification_protection,
     )
     result = await app.start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="scenario:p01", question=question,
@@ -304,7 +305,7 @@ async def test_gda_unconfirmed_request_retries_under_budget_and_keeps_prior_deli
 
     limit = {"byte_budget": 48, "shrunk": 96}.get(failure, 1024)
     result, store = await run_case(tmp_path, monkeypatch, provider, quotas={
-        BudgetResource.LLM_CALL: 8, BudgetResource.MODEL_RAW_BYTES: limit,
+        BudgetResource.LLM_CALL: 10, BudgetResource.MODEL_RAW_BYTES: limit,
     })
     expected = CaseStatus.ABSTAINED if failure in {"byte_budget", "shrunk"} else CaseStatus.FAILED
     assert result.status == expected, result.rendered_answer
@@ -1671,6 +1672,44 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
     ) for row in delivered)
 
 
+async def test_skill_and_four_archive_windows_share_one_native_response(tmp_path, monkeypatch):
+    general = 0
+
+    def provider(request):
+        nonlocal general
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        messages = wire["messages"]
+        payload = json.loads(messages[-1]["content"])
+        general += 1
+        if general == 1:
+            return tools_reply("read_network", READ_ROUTE)
+        if general == 2:
+            [source] = payload["context_pack"]["observation_summary"]
+            lookups = tuple(("look", {"request": {
+                "operation": "read", "observation_ids": [source["capture_ref"]],
+                "stream": "stdout", "byte_range": [offset, offset + 8],
+            }}) for offset in range(0, 32, 8))
+            return tools_reply("load_skill", {
+                "skill_id": "diagnostic.routing", "purpose": "Read route interpretation guidance.",
+            }, *lookups)
+        results = list(sdk_feedback(messages).values())
+        assert len(results) == 5
+        assert [item["status"] for item in results] == ["OK"] * 5
+        assert results[0]["code"] == "SKILL_LOADED"
+        return tools_reply("abstain", {"reason": "The fixture delivered the requested material."})
+
+    result, store = await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
+    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    [batch] = events(result, "native_tool_batch")
+    assert batch["response_calls"] == batch["executed"] == 5
+    with store.transaction(write=False) as tx:
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+    assert budget.used[BudgetResource.EVIDENCE_ACCESS] == 4
+    assert len(events(result, "evidence_window_delivered")) == 4
+
+
 @pytest.mark.parametrize(
     ("tail", "expected"),
     [
@@ -1962,7 +2001,7 @@ async def test_scope_revision_uses_dispatched_scope_and_rejects_concurrent_chang
 
 @pytest.mark.parametrize(("arguments", "path"), [
     ({"coverage": "full_mechanism", "target_hypotheses": ["A", "B"]}, "$"),
-    ({"coverage": "premise", "purpose": "distinguish"}, "$"),
+    ({"coverage": "premise", "purpose": "distinguish"}, "target_hypotheses"),
     ({"coverage": "full_mechanism", "target_hypotheses": ["hyp:other-case"]}, "target_hypotheses[0]"),
     ({"target_hypotheses": ["hyp:other-case"]}, "target_hypotheses[0]"),
 ])
@@ -1981,7 +2020,7 @@ async def test_invalid_verification_goal_identifies_public_field(
             return tools_reply("verify", {
                 "question": "Check the local routing condition.",
                 "rationale": "The hypothesis is relevant to the symptom.",
-                "focus": ["CE"], **arguments,
+                "focus_devices": ["CE"], **arguments,
             })
         feedback.extend(prior.values())
         return tools_reply(

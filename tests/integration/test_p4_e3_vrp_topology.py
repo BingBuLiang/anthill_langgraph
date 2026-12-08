@@ -148,7 +148,8 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
         [feedback] = list(sdk_feedback(wire["messages"]).values())
         assert feedback["knowledge_committed"] is False
         assert feedback["feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
-        assert any(source["origin"] == "AGENT_PROPOSED" for source in node["attribute_sources"]["state"])
+        assert "state" in node["agent_proposed_attributes"]
+        assert node["version_ref"].startswith(node["id"] + "@")
         assert "uncommitted_field" not in node["attributes"]
         return tools_reply("return_result", {
             "unresolved": ["Whether peer traffic reaches the bound interface."],

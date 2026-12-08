@@ -18,7 +18,6 @@ from anthill.contracts.errors import (
     PermissionDenied,
 )
 from anthill.contracts.goals import (
-    CliCaptureAccess,
     LocalBudgetGrant,
     ResourceQuota,
     VerificationAssignment,
@@ -52,7 +51,6 @@ def issue_verification_assignment(
     wall_time_seconds: int,
     observation_operations: Collection[str] = (),
     allow_normalized_config: bool = False,
-    cli_capture_commands: dict[str, dict[str, CliCaptureAccess]] | None = None,
 ) -> VerificationAssignment:
     """Host chooses an attenuated scope and operations, then reserves local budget.
 
@@ -95,19 +93,11 @@ def issue_verification_assignment(
         frozenset(observation_operations) & frozenset(installed_operations)
         & frozenset(host_authorized_operations) & case.task.allowed_operations
     ) - case.task.denied_operations
-    cli_capture_commands = dict(cli_capture_commands or {})
-    if any(
-        not requested_scope.admits(InvestigationTarget(device=device))
-        or not active_scope.admits(InvestigationTarget(device=device))
-        for device in cli_capture_commands
-    ):
-        raise PermissionDenied("CLI_CAPTURE_OUTSIDE_PARENT_SCOPE")
     grant = VerificationAssignment(
         assignment_ref=assignment_ref,
         goal=goal,
         granted_scope=granted_scope,
         observation_operations=observable,
-        cli_capture_commands=cli_capture_commands,
         normalized_config_devices=(
             frozenset(device for device in granted_scope.devices
                       if active_scope.admits(InvestigationTarget(device=device)))

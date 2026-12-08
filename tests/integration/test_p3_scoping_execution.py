@@ -204,7 +204,7 @@ async def test_scoping_follows_material_beyond_initial_seed(tmp_path, monkeypatc
         question="Investigate unexpected behavior at SW1.",
         excluded_fault_targets=("SW3",),
         scoping_limits=ScopingLimits(max_calls=10),
-        quotas={BudgetResource.LLM_CALL: 14, BudgetResource.EVIDENCE_ACCESS: 32,
+        quotas={BudgetResource.LLM_CALL: 17, BudgetResource.EVIDENCE_ACCESS: 32,
                 BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
     (tmp_path / "scoping-sdk-exchange.json").write_text(

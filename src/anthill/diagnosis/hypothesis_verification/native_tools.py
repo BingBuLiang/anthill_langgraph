@@ -12,7 +12,7 @@ from anthill.contracts.goals import (
     ReadNetworkAction,
     ReportVerification,
     RequestDiscoveryAction,
-    RequestVerificationRead,
+    RequestVerificationScope,
     VerificationAction,
     VerificationAssignment,
 )
@@ -37,8 +37,7 @@ _ACTIONS = {
     "look": (InspectEvidenceAction, "Use returned locators to find relevant excerpts."),
     "learn": (LoadSkillAction, "Use newly loaded guidance in a later response."),
     "request_discovery": (RequestDiscoveryAction, "Request scoped discovery of missing structure."),
-    "request_scope": (RequestVerificationRead, "Request one read-only CLI command. "
-                                  "Wait for a grant before reading."),
+    "request_scope": (RequestVerificationScope, "Request additional devices within the parent Case authority."),
     "report": (
         ReportVerification,
         "Evaluate the assigned proposition. State the judgment and its key evidence in a short rationale "
@@ -46,7 +45,7 @@ _ACTIONS = {
         "eligible claims in basis_refs. Use null when you have no evaluation.",
     ),
 }
-_KINDS = {"report": "REPORT_VERIFICATION", "request_scope": "REQUEST_VERIFICATION_READ",
+_KINDS = {"report": "REPORT_VERIFICATION", "request_scope": "REQUEST_VERIFICATION_SCOPE",
           "look": "INSPECT_EVIDENCE", "learn": "LOAD_SKILL"}
 
 
@@ -71,7 +70,7 @@ def verification_native_tools(
     closing: bool = False,
     network_reads: bool = True,
     read_operations: Collection[str] | None = None,
-    request_read: bool = False,
+    scope_expansion: bool = False,
 ) -> list[dict]:
     names = set(_ACTIONS)
     tools = []
@@ -83,7 +82,7 @@ def verification_native_tools(
             tools.append(observe_tool(cli="READ_CLI" in operations, structured=bool(set(operations) - {"READ_CLI"})))
         if not discovery:
             names.discard("request_discovery")
-        if not network_reads or not request_read:
+        if not scope_expansion:
             names.discard("request_scope")
         if not evidence:
             names.discard("look")
