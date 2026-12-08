@@ -1,6 +1,6 @@
 ---
 skill_id: diagnostic.vrrp
-version: 1.1.0
+version: 1.2.0
 kind: diagnostic
 summary: VRRP roles, address ownership, and advertisement semantics.
 applicability:
@@ -20,9 +20,13 @@ address. Those three identities are distinct: real interface address, virtual IP
 and the Master IP reported in advertisements.
 
 Priority, preemption, authentication, and advertisement reception determine role
-transitions. Local interface state or VLAN membership shows only that a device
-could participate; it does not establish that advertisements were delivered to
-the peer.
+transitions. Establish VLAN membership and tagging, operational path state, and
+advertisement arrival and handling as separate conditions. Local membership or
+an Up VLAN interface only supports local preconditions. When testing delivery
+as an explanation, identify the relevant forwarding path and seek observations
+that distinguish an advertisement failing to arrive from a received
+advertisement being rejected. If the available evidence establishes only local
+conditions, report the remaining delivery or handling uncertainty.
 
 Two Masters for the same VRID means each participant currently believes it is
 Master. That observation does not, by itself, identify the defective object.
