@@ -1035,7 +1035,7 @@ class _VerificationAssignmentSession:
         ))
         return changed, request.args["command"]
 
-    def preflight_reads(self, action) -> None:
+    def preflight_reads(self, action, observes: bool) -> None:
         """Prevent same-response dependencies before any verifier action is executed."""
         session = self.runner.session
         if isinstance(action, InspectEvidenceAction):
@@ -1044,6 +1044,8 @@ class _VerificationAssignmentSession:
                 self.verifier_access is not None and not self.verifier_access.knows_cursor(action.request)
             ):
                 raise ContractViolation("VERIFICATION_BATCH_REQUIRES_INDEPENDENT_ARCHIVE_QUERIES")
+            if not observes:
+                return
             observations = {row.observation_id for row in self.visible_rows()}
             if isinstance(query, (ReadEvidenceAction, SearchEvidenceAction, SelectStructureAction)):
                 if not set(query.observation_ids) <= observations:

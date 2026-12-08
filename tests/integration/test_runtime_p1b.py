@@ -80,10 +80,11 @@ async def test_cognition_commit_and_independent_companions(tmp_path, monkeypatch
         if rounds == 3:
             [window] = payload["evidence_working_set"]
             source = "ev:missing" if mode == "invalid_source" else "receipt:" + window["receipt_id"]
-            claim = {"ref": "local:c", "statement": "The local RIB selects a route to this prefix."}
-            write = ("submit_claims", {"claims": [claim] * (2 if mode == "duplicate" else 1),
-                                       "relations": [{"source_ref": source, "target_ref": "local:c",
-                                                      "relation": "SUPPORTS", "reason": "The route is selected in the returned RIB."}]})
+            claim = {"statement": "The local RIB selects a route to this prefix.", "basis_refs": [source]}
+            claims = [claim]
+            if mode == "duplicate":
+                claims += [{"ref": "local:unissued", "statement": "An invalid sibling."}]
+            write = ("claim", {"claims": claims})
             if mode == "terminal":
                 return tools_reply("abstain", {"reason": "More path information is required."}, write)
             if mode == "mixed_terminal":
@@ -102,7 +103,7 @@ async def test_cognition_commit_and_independent_companions(tmp_path, monkeypatch
             graph = payload["context_pack"]["evidence_access_feedback"]["cognition_graph"]
             assert {node["kind"] for node in graph["nodes"]} == {"claim", "evidence"}
             [relation] = graph["relations"]
-            assert relation["relation"] == "SUPPORTS"
+            assert relation["relation"] == "GROUNDS"
         if rounds == 4 and mode == "invalid_source":
             assert receipts["call-1"]["status"] == "REJECTED"
             assert receipts["call-0"]["status"] == receipts["call-2"]["status"] == "OK"
@@ -124,7 +125,7 @@ async def test_cognition_commit_and_independent_companions(tmp_path, monkeypatch
     with store.transaction(write=False) as tx:
         commits = [row["payload"] for row in tx.diagnosis_events(result.case_id)
                    if row["kind"] == "cognition_committed"]
-    if mode in {"pool", "partial_pool", "terminal", "replay"}:
+    if mode in {"pool", "partial_pool", "replay"}:
         [commit] = commits
         assert commit["tool_call_id"] == "call-1"
         assert commit["local_refs"]["local:c1"].startswith("claim:")

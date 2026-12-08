@@ -273,52 +273,42 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
         others = [second, ("read_network", CONFIG_READ if role == "verifier" else READ_ROUTE)] if variant == "accepted" else [second]
         return tools_reply("read_network", selected, *others)
 
+    partial = {"bad_args", "bad_selector", "unexposed", "retain"}
+    mixed_verifier = partial | {"business_write", "delegate"}
+    protocol_errors = {"duplicate_id", "empty_id"}
+
     def assert_exchange(messages):
         tool_messages = sdk_feedback(messages)
-        if variant in {"duplicate_id", "empty_id"}:
+        if variant in protocol_errors:
             assert not tool_messages
             return
         ids = ["call-0", "call-1", "call-2"] if variant == "accepted" else ["call-0", "call-1"]
         assert list(tool_messages) == ids
         first, *rest = tool_messages.values()
-        if role == "verifier":
-            if variant in {"accepted", "strict"}:
-                assert first["status"] == "EXECUTED"
-                assert rest[0]["status"] == "EXECUTED"
-                if variant == "accepted":
-                    assert rest[1]["status"] == "REUSED"
-            else:
-                code = {
-                    "first_denied": "VERIFICATION_BATCH_READ_NOT_AUTHORIZED",
-                    "bad_args": "INVALID_TOOL_ARGUMENTS", "bad_selector": "INVALID_TOOL_ARGUMENTS",
-                    "unexposed": "TOOL_NOT_EXPOSED", "business_write": "INVALID_TOOL_ARGUMENTS",
-                    "delegate": "INVALID_TOOL_ARGUMENTS", "terminal": "INVALID_VERIFICATION_BATCH",
-                    "retain": "INVALID_TOOL_ARGUMENTS",
-                }[variant]
-                assert all(row["status"] == "REJECTED" and row["code"] == code
-                           for row in [first, *rest])
-            return
-        if variant in {"accepted", "first_denied"}:
-            for skipped in rest:
-                assert skipped["status"] == "SKIPPED" and skipped["executed"] is False
-                assert skipped["code"] == "FIRST_ACTION_ONLY"
-            assert first["status"].upper() == (
-                "REJECTED"
-                if variant == "first_denied"
-                else "EXECUTED"
-                if role == "verifier"
-                else "ADMITTED"
+        if role == "verifier" and variant in {"accepted", "strict", "first_denied"}:
+            assert first["status"] == ("REJECTED" if variant == "first_denied" else "EXECUTED")
+            if variant == "first_denied":
+                assert first["code"] == "VERIFICATION_BATCH_READ_NOT_AUTHORIZED"
+            assert rest[0]["status"] == "REUSED"
+            assert rest[0]["evidence_access_feedback"]["status"] == "OK"
+            if variant == "accepted":
+                assert rest[1]["status"] == "REUSED"
+        elif role == "general" and variant in {"accepted", "first_denied"}:
+            assert all(row["status"] == "SKIPPED" and row["code"] == "FIRST_ACTION_ONLY"
+                       and row["executed"] is False for row in rest)
+            assert first["status"] == ("rejected" if variant == "first_denied" else "admitted")
+        elif variant in (mixed_verifier if role == "verifier" else partial):
+            [rejected] = rest
+            assert first["status"] == ("EXECUTED" if role == "verifier" else "admitted")
+            assert rejected["status"] == "REJECTED" and not rejected["executed"]
+            assert rejected["code"] == (
+                "TOOL_NOT_EXPOSED" if variant in {"unexposed", "business_write"}
+                else "INVALID_TOOL_ARGUMENTS"
             )
         else:
-            [rejected] = rest
-            assert [first["status"], rejected["status"]] == ["REJECTED", "REJECTED"]
-            expected = {
-                "bad_args": "INVALID_TOOL_ARGUMENTS",
-                "bad_selector": "INVALID_TOOL_ARGUMENTS",
-                "unexposed": "TOOL_NOT_EXPOSED",
-                "retain": "INVALID_TOOL_ARGUMENTS",
-            }.get(variant, "SINGLE_ACTION_REQUIRED")
-            assert first["code"] == rejected["code"] == expected
+            code = "INVALID_VERIFICATION_BATCH" if role == "verifier" else "SINGLE_ACTION_REQUIRED"
+            assert all(row["status"] == "REJECTED" and row["code"] == code
+                       and row["executed"] is False for row in [first, *rest])
 
     def provider(request):
         nonlocal gda, hva
@@ -361,7 +351,7 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
                if row["role"] == f"diagnosis.{role}" and
                (role != "verifier" or len(row.get("results", ())) > 1)]
     if role == "verifier":
-        assert len(batches) == int(variant in {"accepted", "strict"})
+        assert len(batches) == int(variant not in protocol_errors | {"terminal"})
     elif variant in {"accepted", "first_denied"}:
         [row] = batches
         assert row["role"] == f"diagnosis.{role}"
@@ -371,13 +361,13 @@ async def test_first_action_batch_sdk_pairing_and_resources(tmp_path, monkeypatc
     else:
         assert not batches
     assert len(events(result, "evidence_access")) == int(
-        role == "verifier" and variant in {"accepted", "strict"}
+        role == "verifier" and variant in {"accepted", "strict", "first_denied"}
     )
     recovered = recover_diagnosis_trace(store, result.case_id)
     budget = recovered["budgets"]["VERIFICATION"]
     assert budget["used"]["LLM_CALL"] == 1 + gda + hva
     assert budget["used"].get("NETWORK_READ", 0) == int(
-        variant == "accepted" or role == "verifier" and variant == "strict"
+        variant in {"accepted", *partial} or role == "verifier" and variant in {"strict", *mixed_verifier}
     )
     assert not budget["pending_leases"]
 
@@ -445,29 +435,43 @@ async def test_cli_skill_first_action_batches(tmp_path, monkeypatch, role, varia
     batches = [row for row in events(result, "native_tool_batch")
                if row["role"] == f"diagnosis.{role}" and
                (role != "verifier" or len(row.get("results", ())) > 1)]
-    if role == "verifier":
-        assert not batches
-    elif variant in {"cli_first", "skill_first", "cli_denied"}:
-        [batch] = batches
-        assert batch["role"] == f"diagnosis.{role}"
-        assert [row["call_id"] for row in batch["skipped"]] == ["call-1", "call-2"]
-    else:
-        assert not batches
     recovered = recover_diagnosis_trace(store, result.case_id)
     budget = recovered["budgets"]["VERIFICATION"]
     assert len(exchange) == 3
     if role == "verifier":
-        code = "INVALID_TOOL_ARGUMENTS" if variant in {"bad_cli", "bad_skill"} else "INVALID_VERIFICATION_BATCH"
-        assert all(row["status"] == "REJECTED" and row["code"] == code for row in exchange)
-    elif variant in {"bad_cli", "bad_skill", "strict"}:
-        code = "SINGLE_ACTION_REQUIRED" if variant == "strict" else "INVALID_TOOL_ARGUMENTS"
-        assert all(row["status"] == "REJECTED" and row["code"] == code for row in exchange)
+        [batch] = batches
+        assert [row["call_id"] for row in batch["results"]] == ["call-0", "call-1", "call-2"]
+        expected = {
+            "cli_denied": ("VERIFICATION_BATCH_READ_NOT_AUTHORIZED", None),
+            "bad_cli": (None, "INVALID_TOOL_ARGUMENTS"),
+            "bad_skill": (None, "INVALID_TOOL_ARGUMENTS"),
+        }.get(variant, (None, None))
+        for row, code in zip(exchange, (*expected, "VERIFICATION_BATCH_READ_NOT_AUTHORIZED"), strict=True):
+            assert row.get("code") == code
+            assert row["status"] == ("REJECTED" if code else "EXECUTED")
+            if code:
+                assert row["executed"] is False
+    elif variant == "strict":
+        assert not batches
+        assert all(row["status"] == "REJECTED" and row["code"] == "SINGLE_ACTION_REQUIRED"
+                   and row["executed"] is False for row in exchange)
     else:
-        assert all(row["status"] == "SKIPPED" and row["code"] == "FIRST_ACTION_ONLY"
-                   and row["executed"] is False for row in exchange[1:])
-        assert exchange[0]["status"].upper() == (
-            "REJECTED" if variant == "cli_denied"
-            else "EXECUTED" if role == "verifier" else "ADMITTED"
-        ), exchange[0]
-    assert budget["used"].get("NETWORK_READ", 0) == int(role == "general" and variant == "cli_first")
+        [batch] = batches
+        bad_sibling = variant in {"bad_cli", "bad_skill"}
+        assert [row["call_id"] for row in batch["skipped"]] == (
+            ["call-2"] if bad_sibling else ["call-1", "call-2"]
+        )
+        assert exchange[0]["status"] == ("rejected" if variant == "cli_denied" else "admitted")
+        if bad_sibling:
+            assert exchange[1]["status"] == "REJECTED"
+            assert exchange[1]["code"] == "INVALID_TOOL_ARGUMENTS"
+            assert exchange[1]["executed"] is False
+        else:
+            assert exchange[1]["status"] == "SKIPPED" and not exchange[1]["executed"]
+        assert exchange[2]["status"] == "SKIPPED" and not exchange[2]["executed"]
+    expected_reads = (
+        variant in {"cli_first", "skill_first", "bad_skill", "strict"} if role == "verifier"
+        else variant in {"cli_first", "bad_skill"}
+    )
+    assert budget["used"].get("NETWORK_READ", 0) == int(expected_reads)
     assert not budget["pending_leases"]

@@ -107,7 +107,9 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
         tools = {tool["function"]["name"]: tool["function"]["parameters"] for tool in wire["tools"]}
 
         def reply(name, args, *more):
-            assert {name, *(item[0] for item in more)} <= tools.keys()
+            from native_tool_fixture import primitive_call
+
+            assert {primitive_call(*item)[0] for item in ((name, args), *more)} <= tools.keys()
             return tools_reply(name, args, *more)
 
         if messages[0]["content"].startswith("# Scoping Agent"):
@@ -134,7 +136,7 @@ def test_runner_native_scoping_verification_and_close(tmp_path, monkeypatch, mod
         pack = payload["context_pack"]
         assert payload["available_tools"] == list(tools)
         if "observe" in tools:
-            assert "command" in tools["observe"]["parameters"]["properties"]
+            assert "command" in tools["observe"]["properties"]
         if step == 1:
             [window] = payload["evidence_working_set"]
             assert window["projection_source"] == "HANDOFF" and window["text"] == body
@@ -719,7 +721,7 @@ def test_runner_projects_joint_evidence_on_the_native_wire(tmp_path, monkeypatch
                 return tools_reply("inspect_evidence", {"request": {"operation": "list_observations"}})
             if scenario == "scoping_budget" and step == 3:
                 assert sum(len(row["text"].encode()) for row in windows) <= 2530
-                assert "submit_topology_update" in {item["function"]["name"] for item in wire["tools"]}
+                assert "structure_update" in {item["function"]["name"] for item in wire["tools"]}
             return tools_reply("return_result", {"summary": "Scoping is complete."})
         if role == "general" and scenario == "four_archives":
             if step == 1:

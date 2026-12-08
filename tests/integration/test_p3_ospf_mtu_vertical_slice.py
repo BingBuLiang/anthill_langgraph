@@ -115,11 +115,14 @@ async def test_shared_ospf_claims_preserve_explicit_relations_and_partial(tmp_pa
                 "claims": [{"ref": "local:interface", "statement": "The local interface appears in the capture.",
                             "status": "SUPPORTED", "rationale": "The interface is listed.",
                             "basis_refs": [refs["material"]]}],
-                "relations": [{"source_ref": "local:interface", "target_ref": refs["hypothesis"],
-                               "relation": "GROUNDS", "reason": "The capture identifies a local comparison target."}],
             })
         graph = pack["cognition_graph"]
         [claim] = [node for node in graph["nodes"] if node["kind"] == "claim"]
+        if step == 5:
+            return tools_reply("relate", {"relations": [{
+                "source_ref": claim["ref"], "target_ref": refs["hypothesis"], "relation": "GROUNDS",
+                "reason": "The capture identifies a local comparison target.",
+            }]})
         assert any(row["source"]["ref"] == claim["ref"] and row["target"]["ref"] == refs["hypothesis"]
                    for row in graph["relations"])
         return tools_reply("abstain", {

@@ -70,8 +70,7 @@ async def test_sdk_and_host_exclude_both_legacy_writes(tmp_path, monkeypatch, de
         assert not any(name in wire["messages"][0]["content"] for name, _ in attempted)
         tools = {row["function"]["name"] for row in wire["tools"]}
         if rounds == 1:
-            assert tools == {"read_cli", "inspect_evidence", "query_topology", "load_skill",
-                             "submit_topology_update", "return_result"}
+            assert tools == {"observe", "look", "explore", "learn", "structure_update", "handoff"}
         if rounds <= len(attempted):
             return tools_reply(*attempted[rounds - 1])
         return tools_reply("return_result", {"sufficiency": "PARTIAL"})

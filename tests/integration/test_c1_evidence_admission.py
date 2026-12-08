@@ -161,6 +161,13 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
             assert fact["attributes"]["reported_ip_prefix"]
             assert not any(row.get("fact") == fact for row in pack["evidence_summary"])
             return submit(proposal("local:grounded", evidence))
+        if stage == 5:
+            return tools_reply("relate", {"relations": [{
+                "source_ref": evidence, "target_ref": refs["grounded"],
+                "relation": "SUPPORTS", "reason": "The entry reports the matching interface state.",
+            }]})
+        if stage >= 6:
+            stage -= 1
         if stage in {4, 5, 6, 7}:
             assert payload.get("admission_feedback") is None, payload["admission_feedback"]
         state = pack["epistemic_state"]
@@ -169,13 +176,9 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
             refs["grounded"] = grounded["ref"]
             assert grounded["ref"].startswith("hyp:")
             assert not grounded.get("evidence_assessment")
-            return tools_reply("submit_claims", {"claims": [{
-                "ref": "local:observation", "statement": "The interface table reports an IP prefix.",
-                "status": "SUPPORTED", "rationale": "The delivered table entry shows its IP prefix.",
-                "basis_refs": [evidence],
-            }], "relations": [{
-                "source_ref": evidence, "target_ref": refs["grounded"],
-                "relation": "SUPPORTS", "reason": "The entry reports the matching interface state.",
+            return tools_reply("claim", {"claims": [{
+                "statement": "The interface table reports an IP prefix.", "status": "SUPPORTED",
+                "rationale": "The delivered table entry shows its IP prefix.", "basis_refs": [evidence],
             }]})
         if stage == 5:
             graph = pack["cognition_graph"]
@@ -197,7 +200,7 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
                 "supports", "conflicts", "basis_refs", "evidence_refs", "necessary_unknown_refs",
             ))
             assert not state.get("critical_unknowns")
-            assert "verify_open" in {row["function"]["name"] for row in wire["tools"]}
+            assert "verify" in {row["function"]["name"] for row in wire["tools"]}
             return tools_reply("verify_open", {
                 "goal": {"mode": "premise", "question": "Does the archived interface table answer the premise?",
                          "related_hypotheses": [refs["minimal"]]},
@@ -263,6 +266,6 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
     assert all(issue["committed"] is False for issue in issues if "committed" in issue)
     updates = [event["payload"] for event in persisted if event["kind"] == "cognition_committed"]
     assert [[row["ref"] for row in update["hypotheses"]] for update in updates] == [
-        [refs["grounded"]], [], [refs["grounded"]], [refs["minimal"]],
+        [refs["grounded"]], [], [], [refs["grounded"]], [refs["minimal"]],
     ]
     assert updates[1]["evaluations"][0]["basis"][0]["ref"] == refs["e25"]

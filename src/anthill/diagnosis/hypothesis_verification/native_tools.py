@@ -41,8 +41,9 @@ _ACTIONS = {
                                   "Wait for a grant before reading."),
     "report": (
         ReportVerification,
-        "Evaluate the assigned proposition. Cite delivered material or committed claims, explain the "
-        "judgment, and include material gaps. Use null when you have no evaluation.",
+        "Evaluate the assigned proposition. State the judgment and its key evidence in a short rationale "
+        "(maximum 1200 characters). List gaps separately in unresolved. Cite delivered evidence or "
+        "eligible claims in basis_refs. Use null when you have no evaluation.",
     ),
 }
 _KINDS = {"report": "REPORT_VERIFICATION", "request_scope": "REQUEST_VERIFICATION_READ",

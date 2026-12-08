@@ -398,7 +398,7 @@ class OpenAIStructuredModel:
                 terminal_tools = bool(single_action and tools) and all(
                     tool["function"]["name"] in (
                         {"report"} if allow_verification_batch
-                        else {"conclude", "abstain", "report"}
+                        else {"respond", "report"}
                     ) for tool in tools
                 )
                 provider_requires_terminal_tool = terminal_tools and (

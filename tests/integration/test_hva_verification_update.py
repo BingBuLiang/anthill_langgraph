@@ -227,7 +227,6 @@ async def test_report_and_incremental_claims_use_authoritative_material(tmp_path
     }
     rejected = {
         "invalid_sibling": "EVIDENCE_NOT_FOUND", "retry": "VERIFICATION_PERSISTENCE_ERROR",
-        "batch_unknown": "VERIFICATION_BATCH_READ_NOT_AUTHORIZED",
     }
     local = mode in {"condition_in_mechanism", "alternative_path"}
     outcome = (
@@ -314,6 +313,9 @@ async def test_report_and_incremental_claims_use_authoritative_material(tmp_path
                         "request": {"operation": "inspect", "ref": "ev:unavailable"},
                     }))
                 return tools_reply("submit_claims", update)
+            if mode == "batch_unknown":
+                assert feedback["call-0"]["status"] == "COMMITTED"
+                assert feedback["call-1"]["evidence_access_feedback"]["code"] == "EVIDENCE_NOT_FOUND"
             if mode == "batch_read":
                 assert feedback["call-0"]["status"] == "EXECUTED"
                 assert feedback["call-1"]["status"] == "COMMITTED"
@@ -404,7 +406,7 @@ async def test_supplemental_cli_requires_an_approved_exact_command(tmp_path, mon
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
             names = {tool["function"]["name"] for tool in wire["tools"]}
-            assert "request_verification_read" in names
+            assert "request_scope" in names
             if verifier == 1:
                 assert {item["args"]["command"] for item in payload["executable_read_targets"]["READ_CLI"]} == {exact}
                 return tools_reply("request_verification_read", {
@@ -558,11 +560,14 @@ async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monk
                         "status": "SUPPORTED", "basis_refs": [basis],
                         "rationale": "The archive shows the action.",
                     }],
-                    "relations": [{"source_ref": "local:deny", "target_ref": "H", "relation": "GROUNDS"}],
                 })
             [claim] = [row for row in payload["context"]["cognition_graph"]["nodes"]
                        if row["kind"] == "claim"]
-            if verifier == 3:
+            if verifier == 2:
+                return tools_reply("relate", {"relations": [{
+                    "source_ref": claim["ref"], "target_ref": "H", "relation": "GROUNDS",
+                }]})
+            if verifier == 4:
                 assert payload["evidence_working_set"]
                 assert claim["ref"] == local_ref
             else:
@@ -609,7 +614,7 @@ async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monk
 
     result, store = await run_case(tmp_path, monkeypatch, provider)
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-    assert verifier == 3
+    assert verifier == 4
     first, second = events(result, "verification_report")
     assert first["coverage"] == "PREMISE_ONLY" and second["coverage"] == "FULL_MECHANISM"
     assert first["basis_refs"] == second["basis_refs"] == [local_ref]
@@ -694,10 +699,18 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
                     "status": "PROVISIONAL", "basis_refs": [refs["gda_basis"]],
                     "rationale": "A provisional interpretation to check independently.",
                 }],
-                "relations": [{"source_ref": "local:claim", "target_ref": refs["hypothesis"], "relation": "GROUNDS"}],
             })
-        if general in {5, 8} and (general == 5 or independent_review):
-            if general == 5:
+        if general == 5:
+            [claim] = [row for row in pack["cognition_graph"]["nodes"] if row["kind"] == "claim"]
+            return tools_reply("relate", {"relations": [{
+                "source_ref": claim["ref"], "target_ref": refs["hypothesis"], "relation": "GROUNDS",
+            }]})
+        if general > 5:
+            step = general - 1
+        else:
+            step = general
+        if step in {5, 8} and (step == 5 or independent_review):
+            if step == 5:
                 [claim] = [row for row in pack["cognition_graph"]["nodes"] if row["kind"] == "claim"]
                 refs["claim"] = claim["ref"]
                 target_evidence = refs["original_evidence"]
@@ -714,7 +727,7 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
                     if row["evidence_id"] == target_evidence
                 ],
             })
-        if general == 6:
+        if step == 6:
             assert payload["feedback"]["status"] == "REFUTED"
             [claim] = [row for row in pack["cognition_graph"]["nodes"] if row["kind"] == "claim"]
             assert claim["statement"] == statement
@@ -723,7 +736,7 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
                 "REQUIRES_INDEPENDENT_HVA_REPORT"
             )
             if independent_review:
-                assert "read_cli" not in {row["function"]["name"] for row in wire["tools"]}
+                assert "observe" not in {row["function"]["name"] for row in wire["tools"]}
                 fixture = tmp_path / "fake_docker_p4a1.py"
                 fixture.write_text(fixture.read_text().replace(
                     "route-map FROM-ISP deny 5", "route-map FROM-ISP permit 5",
@@ -737,7 +750,7 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
                 "status": "SUPPORTED", "basis_refs": [refs["gda_basis"]],
                 "rationale": "Revise the original statement to match the configured action.",
             }]})
-        if general == 7 and independent_review:
+        if step == 7 and independent_review:
             return tools_reply("read_cli", {"request": {
                 "device": "CE", "command": "show running-config bgpd",
                 "purpose": "Collect a new capture for the disputed sequence.",
@@ -746,7 +759,7 @@ async def test_gda_claim_conflict_retains_both_versions(tmp_path, monkeypatch, i
 
     result, store = await run_case(tmp_path, monkeypatch, provider)
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-12:]
-    assert (general, verifier) == ((9, 4) if independent_review else (7, 2))
+    assert (general, verifier) == ((10, 4) if independent_review else (8, 2))
     [claim] = [row for row in result.context_pack.cognition_graph["nodes"] if row["kind"] == "claim"]
     assert claim["statement"] == (statement if independent_review else corrected)
     assert claim["version"] == (1 if independent_review else 2)

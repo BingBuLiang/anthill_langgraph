@@ -449,14 +449,15 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, mon
                         "status": "SUPPORTED", "basis_refs": ["receipt:" + window["receipt_id"]],
                         "rationale": "The target prefix appears in the archive.",
                     }],
-                    "relations": [{
-                        "source_ref": "local:route", "target_ref": refs["withdrawal"], "relation": "REFUTES",
-                        "reason": "The archive contains a path, inconsistent with complete withdrawal.",
-                    }],
                 })
             if route:
                 [claim] = [row for row in context["cognition_graph"]["nodes"] if row["kind"] == "claim"]
                 refs["route_claim"] = claim["ref"]
+                if phase == 3:
+                    return tools_reply("relate", {"relations": [{
+                        "source_ref": claim["ref"], "target_ref": refs["withdrawal"], "relation": "REFUTES",
+                        "reason": "The archive contains a path, inconsistent with complete withdrawal.",
+                    }]})
                 return tools_reply("report", {
                     "status": "SUPPORTED", "basis_refs": [claim["ref"]],
                     "rationale": "A path exists. Selective suppression remains a separate investigation.",
@@ -496,7 +497,7 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, mon
             }]})
         if general == 3:
             for row in pack["epistemic_state"]["hypotheses"]:
-                refs["policy" if row.get("fault_targets") else "withdrawal"] = row["ref"]
+                refs["policy" if row["mechanism"] == "Selective import policy" else "withdrawal"] = row["ref"]
             return tools_reply("verify_open", {
                 "goal": {"mode": "premise", "question": "Is the target network represented in the archived RIB?",
                          "related_hypotheses": [refs["withdrawal"], refs["policy"]]},

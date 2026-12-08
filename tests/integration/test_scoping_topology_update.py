@@ -334,7 +334,7 @@ async def test_scoping_retry_consumes_the_last_model_call(tmp_path, monkeypatch)
         assert resources["LLM_CALL"] == 3 - scoping
         if scoping == 2:
             assert {row["function"]["name"] for row in wire["tools"]} == {"handoff"}
-            assert "Call return_result once" in payload["final_instruction"]
+            assert "Call handoff once" in payload["final_instruction"]
         assert scoping <= 2
         if scoping == 1:
             assert "final_instruction" not in payload

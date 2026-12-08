@@ -131,7 +131,7 @@ async def test_no_progress_allows_one_replan_and_preserves_an_honest_close(
             assert payload["required_stop"] == "NO_PROGRESS"
             assert "evidence_working_set" not in payload
             [abstain] = wire["tools"]
-            assert "blocking_unknown_refs" not in abstain["function"]["parameters"]["properties"]
+            assert "blocking_unknown_refs" not in abstain["function"]["parameters"]["oneOf"][0]["properties"]
             return tools_reply("abstain", {"reason": "The full mechanism is still tentative.",
                                            "unresolved": ["The interface role is unverified."]})
         if valid_report and general == 7:
@@ -177,7 +177,7 @@ async def test_sdk_projects_budget_after_raw_delivery_and_keeps_metadata_tools(t
         if general == 3:
             assert payload["remaining_after_planned_dispatch"]["MODEL_RAW_BYTES"] == 0
             assert not pack["evidence_access_options"]["raw_window_available_after_dispatch"]
-            assert {"inspect_evidence", "query_topology", "submit_claims", "abstain"} <= set(
+            assert {"look", "explore", "claim", "respond"} <= set(
                 payload["available_tools"],
             )
             feedback = pack["evidence_access_feedback"]

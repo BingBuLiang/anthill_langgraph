@@ -1,6 +1,7 @@
 """Controlled Q1 prefixes on the ordinary SDK and Host execution path."""
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,6 +9,8 @@ import httpx
 
 STAGES = ("hypothesize", "verify", "hva", "joint")
 HISTORICAL_RUN = Path(".anthill/ctbench/20261208-context-engineering/run-03/sdk")
+MAX_PAID_WIRE_BYTES = 130_000
+MAX_PAID_OUTPUT_TOKENS = 6_000
 
 
 def frozen_observations(directory: Path) -> tuple[dict, ...]:
@@ -45,18 +48,24 @@ def response(request: httpx.Request, actions: list[tuple[str, dict]], index: int
 class StageTransport(httpx.AsyncBaseTransport):
     """Supply a fixed prefix and forward only the role under measurement."""
 
-    def __init__(self, stage: str, observations: tuple[dict, ...], max_paid_requests: int) -> None:
+    def __init__(
+        self, stage: str, observations: tuple[dict, ...], max_paid_requests: int,
+        paid_audit: Path,
+    ) -> None:
         self.stage = stage
         self.observations = observations
         self.max_paid_requests = max_paid_requests
         self.paid_requests = 0
+        self.verifier_requests = 0
+        self.paid_audit = paid_audit
         self.scoping_round = 0
         self.request_index = 0
         self.seeded = False
         self.dispatched = False
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        wire = json.loads(await request.aread())
+        body = await request.aread()
+        wire = json.loads(body)
         role = wire["messages"][0]["content"].splitlines()[0]
         payload = json.loads(wire["messages"][-1]["content"])
         tools = {row["function"]["name"] for row in wire.get("tools", ())}
@@ -66,15 +75,44 @@ class StageTransport(httpx.AsyncBaseTransport):
             if any(name not in tools for name, _ in actions):
                 raise ValueError("A controlled action is unavailable on the current SDK menu.")
             return response(request, actions, self.request_index)
-        if self.paid_requests >= self.max_paid_requests:
+        verifying = role.startswith("# Hypothesis Verification Agent")
+        reserved_parent_calls = 2 if self.stage == "joint" else 0
+        if self.paid_requests >= self.max_paid_requests or (
+            verifying and self.verifier_requests >= self.max_paid_requests - reserved_parent_calls
+        ):
             return httpx.Response(432, request=request, json={
                 "error": {"message": "P1 paid request allowance reached.", "type": "p1_request_limit"},
             })
+        if (
+            request.url.scheme != "https" or request.url.host != "api.deepseek.com"
+            or wire["model"] != "deepseek-flash" or len(body) > MAX_PAID_WIRE_BYTES
+            or not 0 < wire["max_tokens"] <= MAX_PAID_OUTPUT_TOKENS
+        ):
+            return httpx.Response(432, request=request, json={
+                "error": {"message": "P1 request exceeds the measured model or token envelope.",
+                          "type": "p1_request_envelope"},
+            })
         self.paid_requests += 1
+        self.verifier_requests += verifying
+        attempt = {"attempt": self.paid_requests, "sdk_index": self.request_index,
+                   "sent_at": datetime.now(UTC).isoformat(), "role": role, "request_bytes": len(body)}
+        self.record_paid({**attempt, "event": "sent"})
         async with httpx.AsyncHTTPTransport(retries=0) as upstream:
             upstream_response = await upstream.handle_async_request(request)
             await upstream_response.aread()
-            return upstream_response
+        try:
+            payload = upstream_response.json()
+        except ValueError:
+            payload = {}
+        self.record_paid({
+            **attempt, "event": "received", "http_status": upstream_response.status_code,
+            "model": payload.get("model"), "usage": payload.get("usage"),
+        })
+        return upstream_response
+
+    def record_paid(self, event: dict) -> None:
+        with self.paid_audit.open("a", encoding="utf-8") as log:
+            log.write(json.dumps(event) + "\n")
 
     def controlled_actions(self, role: str, payload: dict, tools: set[str]) -> list[tuple[str, dict]] | None:
         if role.startswith("# Scoping Agent"):

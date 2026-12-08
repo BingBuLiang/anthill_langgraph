@@ -77,7 +77,7 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
         "scoping_limits": ScopingLimits(max_calls=3, case_reserve=()),
         "quotas": {
             BudgetResource.MODEL_RAW_BYTES: len(stdout.encode()),
-            BudgetResource.LLM_CALL: 24,
+            BudgetResource.LLM_CALL: 32,
         },
     }
 
@@ -114,7 +114,10 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
         }
 
     def commit(*, claims=(), relations=()):
-        return tools_reply("submit_claims", {"claims": list(claims), "relations": list(relations)})
+        if claims:
+            assert not relations
+            return tools_reply("submit_claims", {"claims": list(claims)})
+        return tools_reply("relate", {"relations": list(relations)})
 
     def handle(request):
         wire = json.loads(request.content)
@@ -124,12 +127,12 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
         payload = json.loads(messages[-1]["content"])
         menu = {row["function"]["name"]: row["function"] for row in wire["tools"]}
         if messages[0]["content"].startswith("# Scoping Agent"):
-            assert not {"propose_hypotheses", "revise_hypothesis", "submit_claims"} & menu.keys()
+            assert not {"hypothesize", "revise", "claim", "relate"} & menu.keys()
             return scoping_reply(payload)
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier.append(wire)
-            assert "submit_claims" in menu
-            assert not {"propose_hypotheses", "revise_hypothesis"} & menu.keys()
+            assert {"claim", "relate"} <= menu.keys()
+            assert not {"hypothesize", "revise"} & menu.keys()
             graph = payload["context"]["cognition_graph"]
             assert refs["c1"] in {node["ref"] for node in graph["nodes"]}
             if len(verifier) == 1:
@@ -151,9 +154,10 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
                             "rationale": "The assignment has yet to establish the cause.",
                         }
                     ],
-                    relations=[edge(refs["c1"], refs["h1"], "REFUTES")],
                 )
-            assert len(verifier) == 4
+            if len(verifier) == 4:
+                return commit(relations=[edge(refs["c1"], refs["h1"], "REFUTES")])
+            assert len(verifier) == 5
             return tools_reply(
                 "report",
                 {
@@ -163,6 +167,10 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
             )
         turns.append(wire)
         turn = len(turns)
+        # Additional rounds exercise the separate claim and relation primitives.
+        extra = {5: "initial_relations", 9: "cycle_a_b", 10: "cycle_evaluation", 16: "topology_ground"}
+        phase = extra.get(turn)
+        turn -= sum(index < turn for index in extra)
         pack = payload["context_pack"]
         graph = pack.get("cognition_graph") or {"nodes": [], "relations": []}
         nodes = {node["ref"]: node for node in graph["nodes"]}
@@ -171,7 +179,7 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
         assert len(pack["evidence_catalog"]) == 24
         assert all("fact" not in row for row in pack["evidence_catalog"])
         if turn == 1:
-            assert "status" not in json.dumps(menu["propose_hypotheses"]["parameters"])
+            assert "status" not in json.dumps(menu["hypothesize"]["parameters"])
             sources = {
                 ref: node["id"]
                 for node in pack["topology"]["nodes"]
@@ -208,12 +216,14 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
             assert all(
                 node["status"] == "UNASSESSED" and node["version"] == 1 for node in hypotheses
             )
-            assert not graph["relations"] and "verify_open" in menu
-            refs["h1"] = next(node["ref"] for node in hypotheses if node["fault_targets"])
-            refs["other"] = next(node["ref"] for node in hypotheses if not node["fault_targets"])
+            assert not graph["relations"] and "verify" in menu
+            refs["h1"], refs["other"] = (
+                next(node["ref"] for node in pack["epistemic_state"]["hypotheses"]
+                     if node["mechanism"].startswith(start))
+                for start in ("Interface state", "An unrelated uplink")
+            )
             return commit(
-                claims=[{"ref": "local:not-written", "statement": "An incomplete inference."}],
-                relations=[edge(refs["e25"], "local:not-written")],
+                claims=[{"statement": "An incomplete inference.", "basis_refs": [refs["e25"]]}],
             )
         if turn == 3:
             assert payload["admission_feedback"]["code"] == "EVIDENCE_NOT_DELIVERED"
@@ -221,7 +231,7 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
             return tools_reply(
                 "inspect_evidence", {"request": {"operation": "inspect", "ref": refs["e25"]}}
             )
-        if turn == 4:
+        if turn == 4 and phase is None:
             material = pack["evidence_access_feedback"]["normalized_evidence"]
             assert material["fact"]["attributes"] and material["evidence_id"] == refs["e25"]
             return commit(
@@ -238,14 +248,17 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
                         "statement": "The interface could participate in local forwarding.",
                     },
                 ],
-                relations=[
-                    edge(refs["e25"], "local:c1"),
-                    edge(refs["e25"], refs["h1"]),
-                    edge("local:c1", "local:c2"),
-                    edge("local:c2", refs["h1"], "REFUTES"),
-                    edge(refs["topology"], refs["h1"], "GROUNDS"),
-                ],
             )
+        if phase == "initial_relations":
+            refs["c1"] = next(node["ref"] for node in nodes.values()
+                              if node.get("statement") == "The interface reports a local IP prefix.")
+            refs["c2"] = next(node["ref"] for node in nodes.values()
+                              if node.get("statement") == "The interface could participate in local forwarding.")
+            return commit(relations=[
+                edge(refs["e25"], refs["c1"]), edge(refs["e25"], refs["h1"]),
+                edge(refs["c1"], refs["c2"]), edge(refs["c2"], refs["h1"], "REFUTES"),
+                edge(refs["topology"], refs["h1"], "GROUNDS"),
+            ])
         if turn == 5:
             refs["c1"] = next(
                 node["ref"]
@@ -289,6 +302,18 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
                     "basis_refs": [refs["c1"]],
                 },
             )
+        if phase == "cycle_a_b":
+            refs["cycle_a"] = next(node["ref"] for node in nodes.values()
+                                   if node.get("statement") == "One ungrounded proposition.")
+            refs["cycle_b"] = next(node["ref"] for node in nodes.values()
+                                   if node.get("statement") == "A second ungrounded proposition.")
+            # The valid reference cycle alone does not provide evidence.
+            return commit(relations=[edge(refs["cycle_a"], refs["cycle_b"], "GROUNDS"),
+                                     edge(refs["cycle_b"], refs["cycle_a"], "GROUNDS")])
+        if phase == "cycle_evaluation":
+            snapshots["cycle"] = graph
+            return commit(claims=[{"ref": refs["cycle_a"], "status": "SUPPORTED",
+                                  "rationale": "A circuit is not evidence.", "basis_refs": [refs["cycle_b"]]}])
         if turn == 7:
             assert (
                 nodes[refs["h1"]]["version"] == 1 and nodes[refs["h1"]]["status"] == "PROVISIONAL"
@@ -298,23 +323,13 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
                 payload["context_pack"]["conclusion_readiness"][refs["h1"]]["e_gate"]
                 != "SATISFIED"
             )
-            snapshots["versions"] = graph
-            return commit(
-                claims=[
-                    {
-                        "ref": "local:a",
-                        "statement": "One ungrounded proposition.",
-                        "status": "SUPPORTED",
-                        "rationale": "The other proposition supports it.",
-                        "basis_refs": ["local:b"],
-                    },
-                    {"ref": "local:b", "statement": "A second ungrounded proposition."},
-                ],
-                relations=[edge("local:a", "local:b"), edge("local:b", "local:a")],
-            )
+            return commit(claims=[
+                {"statement": "One ungrounded proposition."},
+                {"statement": "A second ungrounded proposition."},
+            ])
         if turn == 8:
             assert payload["admission_feedback"]["code"] == "COGNITION_EVIDENCE_REQUIRED"
-            assert graph == snapshots["versions"]
+            assert graph == snapshots["cycle"]
             return commit(relations=[edge(refs["topology"], refs["c1"])])
         if turn == 9:
             assert payload["admission_feedback"]["code"] == "STRUCTURE_NO_DIRECTIONAL_BASIS"
@@ -334,6 +349,8 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
                     "mechanism": "An interface filtering policy affects forwarding.",
                 },
             )
+        if phase == "topology_ground":
+            return commit(relations=[edge(refs["other_topology"], refs["c1"], "GROUNDS")])
         if turn == 12:
             assert nodes[refs["h1"]]["version"] == 2
             assert all(row["target"]["ref"] != refs["h1"] for row in graph["relations"])
@@ -345,10 +362,9 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
                         "rationale": "The current configuration leaves this condition unresolved.",
                     }
                 ],
-                relations=[edge(refs["other_topology"], refs["c1"], "GROUNDS")],
             )
         if turn == 13:
-            assert len(nodes[refs["c2"]]["evaluations"]) == 1 and len(graph["relations"]) == 1
+            assert len(nodes[refs["c2"]]["evaluations"]) == 1 and len(graph["relations"]) == 3
             return tools_reply(
                 "propose_hypotheses",
                 {
@@ -409,19 +425,19 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
     if errors:
         raise errors[0]
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-    assert len(captures) == 2 and len(turns) == 16 and len(verifier) == 4
+    assert len(captures) == 2 and len(turns) == 20 and len(verifier) == 5
     with store.transaction(write=False) as tx:
         persisted = tx.diagnosis_events(result.case_id)
         [observation] = tx.observations(result.case_id)
         assert len(tx.evidence(result.case_id, include_invalid=True)) == 31
     assert persisted == tuple(result.diagnosis_trace)
     cognition = events(result, "cognition_committed")
-    assert len(cognition) == 7
+    assert len(cognition) == 12
     assert (
-        cognition[2]["producer"]["assignment_ref"]
+        cognition[3]["producer"]["assignment_ref"]
         == events(result, "verification_started")[0]["assignment_ref"]
     )
-    assert len(cognition[1]["relations"]) == 5
+    assert len(cognition[2]["relations"]) == 5
     assert "accepted_assessments" not in events(result, "verification_report")[0]
     restarted = VerificationCaseApplication(
         environment=LabEnvironment(
@@ -441,4 +457,5 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
     )
     restored = current["current_epistemic"]["cognition_graph"]
     assert restored == result.context_pack.cognition_graph
-    assert len(restored["relations"]) == 1 and restored["relations"][0]["relation"] == "GROUNDS"
+    assert len(restored["relations"]) == 3
+    assert all(row["relation"] == "GROUNDS" for row in restored["relations"])

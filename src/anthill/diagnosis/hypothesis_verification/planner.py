@@ -112,7 +112,7 @@ class ModelVerificationPlanner:
         discovery_available: bool = False,
         evidence_available: bool = True,
         request_read_available: Callable[[], bool] = lambda: False,
-        preflight_reads: Callable[[VerificationAction], None] = lambda _: None,
+        preflight_reads: Callable[[VerificationAction, bool], None] = lambda *_: None,
     ) -> None:
         if structured_retries < 0:
             raise ValueError("structured_retries must be non-negative")
@@ -361,6 +361,7 @@ class ModelVerificationPlanner:
                     self._exchange = []
                     calls = tool_calls(response)
                     rejected = {}
+                    observes = any(row["function"]["name"] == "observe" for row in calls)
                     try:
                         actions = validate_native_actions(
                             calls, exposed, verification_native_action,
@@ -373,7 +374,7 @@ class ModelVerificationPlanner:
                             ),
                             check_batch=check_verification_batch,
                             rejected=rejected,
-                            preflight=self._check_batch_item,
+                            preflight=lambda item: self._check_batch_item(item, observes),
                         )
                         if len(actions) == 1:
                             check_verification_batch(actions)
@@ -470,9 +471,9 @@ class ModelVerificationPlanner:
             return progress.remaining_budget
         return self._remaining_assignment_resources()
 
-    def _check_batch_item(self, action: VerificationAction) -> None:
+    def _check_batch_item(self, action: VerificationAction, observes: bool) -> None:
         try:
-            self._preflight_reads(action)
+            self._preflight_reads(action, observes)
         except (ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
             raise tool_failure(
                 "VERIFICATION_BATCH_READ_NOT_AUTHORIZED", "tool_calls", str(exc),

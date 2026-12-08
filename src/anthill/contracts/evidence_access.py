@@ -218,7 +218,7 @@ class EvidenceAction(RootModel[EvidenceActionUnion]):
 
 
 class EvidenceSpan(StrictModel):
-    """A retained raw slice. Semantic evidence continues to use EvidenceRecord."""
+    """Coordinates of an exact retained slice or a previously delivered raw window."""
 
     span_id: str
     observation_id: str
@@ -242,6 +242,6 @@ class EvidenceSpan(StrictModel):
 
     @model_validator(mode="after")
     def check_span(self) -> Self:
-        if not 0 < self.end_byte - self.start_byte <= 2048:
-            raise ValueError("invalid retained byte range")
+        if self.end_byte <= self.start_byte:
+            raise ValueError("invalid evidence span byte range")
         return self

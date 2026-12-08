@@ -376,7 +376,7 @@ def _run_in_directory(
                 raise ValueError("Controlled P1 stages require Q1 diagnosis mode.")
             stage = StageTransport(
                 args.p1_stage, frozen_observations(args.p1_run03_sdk or root / HISTORICAL_RUN),
-                args.p1_max_paid_requests,
+                args.p1_max_paid_requests, directory / "p1-paid.jsonl",
             )
             stack.enter_context(stage.sdk())
             if not args.p1_max_paid_requests:

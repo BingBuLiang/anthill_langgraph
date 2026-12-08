@@ -220,18 +220,18 @@ async def test_scoping_reused_skill_is_not_rejected_and_restoration_is_progress(
             scoping.append(payload)
             step = len(scoping)
             if step == 1:
-                action = {"load_skill": {"skill_id": "diagnostic.ospf"}}
+                action = {"learn": {"skill_id": "diagnostic.ospf"}}
             elif step == 2:
-                action = {"load_skill": {"skill_id": "diagnostic.ospf"}}
+                action = {"learn": {"skill_id": "diagnostic.ospf"}}
             elif step == 3:
                 assert payload["context_pack"]["skill_feedback"]["status"] == "REUSED"
                 assert "admission_feedback" not in payload
-                action = {"load_skill": {"skill_id": "diagnostic.l3_reachability"}}
+                action = {"learn": {"skill_id": "diagnostic.l3_reachability"}}
             elif step == 4:
-                action = {"load_skill": {"skill_id": "diagnostic.ospf"}}
+                action = {"learn": {"skill_id": "diagnostic.ospf"}}
             else:
                 assert payload["context_pack"]["skill_feedback"]["status"] == "REUSED"
-                action = {"return_result": {"summary": "Done", "unresolved": ["Evidence"]}}
+                action = {"handoff": {"summary": "Done", "unresolved": ["Evidence"]}}
             kind, fields = next(iter(action.items()))
             assert kind in {tool["function"]["name"] for tool in tools}
             return {"role": "assistant", "content": None, "tool_calls": [{

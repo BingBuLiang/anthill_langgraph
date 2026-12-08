@@ -107,4 +107,5 @@ def named_reasoning_refs(monkeypatch):
     refs = {}
     monkeypatch.setattr(native_tool_fixture, "named_refs", refs)
     monkeypatch.setattr(cognition, "_allocate_ref",
-                        lambda case, call, kind, alias: refs.pop(alias, alias.removeprefix("local:")))
+                        lambda case, call, kind, alias: (("claim:" if kind == "claim" else "")
+                            + refs.pop(alias, alias.removeprefix("local:"))))

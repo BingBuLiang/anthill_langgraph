@@ -406,6 +406,8 @@ class DomainTransaction:
         return tuple(EvidenceSpan.model_validate_json(row["payload"]) for row in rows)
 
     def retain_span(self, case_id: str, span: EvidenceSpan) -> tuple[EvidenceSpan, bool]:
+        if span.end_byte - span.start_byte > 2048:
+            raise ContractViolation("SPAN_RETENTION_LIMIT")
         existing = self.span(case_id, span.span_id)
         if existing is not None:
             provenance = {"retained_by", "receipt_id"}

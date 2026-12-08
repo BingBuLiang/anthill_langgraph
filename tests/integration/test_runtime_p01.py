@@ -495,12 +495,16 @@ async def test_native_open_to_rca_requires_independent_support(
                     "explained_symptoms": ["symptom-1"],
                 }, ("revise_hypothesis", {
                     "ref": "H", "basis_refs": [gda_receipt],
-                }))
+                }), ("look", {"request": {"operation": "list_observations"}}))
             return tools_reply("revise_hypothesis", {
                 "ref": "H", "rationale": "Use the scoped material",
                 "basis_refs": [gda_receipt],
             })
         if general == 7:
+            if mixed:
+                feedback = sdk_feedback(messages)
+                assert feedback["call-0"]["code"] == feedback["call-1"]["code"] == "TERMINAL_CALL_MUST_BE_ALONE"
+                assert feedback["call-2"]["status"] == "OK"
             if relation == "stale":
                 with SQLiteDomainStore(tmp_path / "p01.db").transaction() as tx:
                     tx.mark_evidence_invalid("case:p01", raw["evidence_id"], "Dependency superseded")
@@ -545,10 +549,11 @@ async def test_native_open_to_rca_requires_independent_support(
     if mixed:
         [batch] = [row for row in events(result, "native_tool_batch")
                    if row["role"] == "diagnosis.general"]
-        assert [row["status"] for row in batch["results"]] == ["ADMITTED", "ADMITTED"]
+        assert [row["status"] for row in batch["results"]] == ["REJECTED", "REJECTED", "OK"]
         commits = [row for row in events(result, "cognition_committed") if row["invocation"] == "diagnosis:5"]
         turns = [row for row in events(result, "diagnosis_turn") if row.get("invocation") == "diagnosis:5"]
-        assert [row["tool_call_id"] for row in (*commits, *turns)] == ["call-1", "call-0"]
+        assert not commits
+        assert [row["tool_call_id"] for row in turns] == ["call-2"]
     if relation == "mixed_raw_zero":
         with store.transaction(write=False) as tx:
             _, budget = tx.budget(result.case_id, "VERIFICATION")
@@ -1518,10 +1523,10 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
     if mode == "retry":
         original = TurnAdmissionService.execute_pool_batch
 
-        def replay(service, *args):
-            results = original(service, *args)
+        def replay(service, *args, **kwargs):
+            results = original(service, *args, **kwargs)
             with pytest.raises(ContractViolation, match="POOL_BATCH_ALREADY_PROCESSED"):
-                original(service, *args)
+                original(service, *args, **kwargs)
             return results
 
         monkeypatch.setattr(TurnAdmissionService, "execute_pool_batch", replay)
@@ -1701,7 +1706,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
             ),
             "SINGLE_ACTION_REQUIRED",
         ),
-        (("abstain", {"reason": "Fixture stop"}), "SINGLE_ACTION_REQUIRED"),
+        (("abstain", {"reason": "Fixture stop"}), "TERMINAL_CALL_MUST_BE_ALONE"),
         (
             (
                 "inspect_evidence",
@@ -1772,9 +1777,13 @@ async def test_p1a_pool_batch_protocol_and_mixed_roles(tmp_path, monkeypatch, ta
             assert captured[0]["status"] == "OK"
             assert captured[1]["status"] == "REJECTED"
             assert len(accesses) == 2
-        else:
+        elif expected == "SINGLE_ACTION_REQUIRED":
             assert all(row["status"] == "REJECTED" and not row["executed"] for row in captured)
             assert accesses == []
+        else:
+            assert captured[0]["status"] == "OK"
+            assert captured[1]["status"] == "REJECTED" and not captured[1]["executed"]
+            assert len(accesses) == 1
     assert not events(result, "diagnosis_cli_read_admitted")
     assert not events(result, "verification_requested")
     assert not events(result, "skill_loaded")
@@ -2023,7 +2032,7 @@ async def test_dispatched_mechanism_revision_must_still_be_current(tmp_path, mon
                 "goal": {"mode": "full_mechanism", "hypothesis": sent.ref},
                 "targets": [{"device": "CE"}],
             })
-        assert payload["admission_feedback"]["field_path"] == "goal.hypothesis"
+        assert payload["admission_feedback"]["field_path"] == "target_hypotheses[0]"
         assert payload["admission_feedback"]["code"] == "HYPOTHESIS_STALE"
         return tools_reply(
             "abstain", {"reason": "The proposed verification used an older mechanism."}

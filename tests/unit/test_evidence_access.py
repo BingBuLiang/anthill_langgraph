@@ -168,7 +168,7 @@ def test_working_set_byte_capacity_and_utf8(archive, capacity, count):
 
 @pytest.mark.parametrize("length", [2048, 2049, 2832, 4096])
 def test_working_set_has_no_per_window_threshold(archive, length):
-    record, open_access, _, _ = archive
+    record, open_access, store, case = archive
     data = b"x" * length
     row = record("obs:sized", data)
     session = open_access()
@@ -177,6 +177,16 @@ def test_working_set_has_no_per_window_threshold(archive, length):
     [window] = session.select_working_set([])
     assert (window["start_byte"], window["end_byte"]) == (0, length)
     assert window["slice_digest"] == sha256(data).hexdigest()
+    span, source = session.resolve_span(window["evidence_ref"], "basis_refs[0]", delivered=True)
+    assert source.observation_id == row.observation_id
+    assert (span.start_byte, span.end_byte, span.slice_digest) == (0, length, window["slice_digest"])
+    if length > 2048:
+        with store.transaction() as tx:
+            with pytest.raises(ContractViolation, match="SPAN_RETENTION_LIMIT"):
+                tx.retain_span(case.case_id, span)
+            assert tx.span(case.case_id, span.span_id) is None
+        with pytest.raises(ContractViolation, match="EVIDENCE_WINDOW_TOO_WIDE"):
+            cite(session, window["receipt_id"])
 
 
 def test_working_set_exact_duplicates_and_union_coverage(archive):
