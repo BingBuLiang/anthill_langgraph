@@ -1,6 +1,6 @@
 # Anthill P2 材料可见性与协作收尾报告
 
-2026-12-08，上海时间。材料可见性整改的基线为 `a977720`，免费回归通过生产 Host、OpenAI SDK 的 MockTransport 和 SQLite 执行。历史核查使用两次 Q1 的结果 JSON、完整 SDK 请求及响应档案和只读 SQLite。本报告也记录了后续获授权的四次固定输入 HVA 真实验收。 [P2 资源与执行收尾报告](Anthill_P2_Resource_and_Execution_Closure_Report.md)
+2026-12-08，上海时间。材料可见性整改的基线为 `a977720`，免费回归通过生产 Host、OpenAI SDK 的 MockTransport 和 SQLite 执行。历史核查使用两次 Q1 的结果 JSON、完整 SDK 请求及响应档案和只读 SQLite。本报告也记录了后续三组共六次固定输入 HVA 真实验收，以及 REPORT 准入纠偏的免费回放。 [P2 资源与执行收尾报告](Anthill_P2_Resource_and_Execution_Closure_Report.md)
 
 ## 两次真实 Q1 的事实
 
@@ -119,3 +119,42 @@ runner=.anthill/ctbench/20261208-p2-hva-report-4096/run_fixed_hva.py
 .venv/bin/python "$runner" live-1 --live &&
   .venv/bin/python "$runner" live-2 --live
 ```
+
+### 4,096 字符上限的两轮真实复验
+
+2026-12-08 上海时间。提交 `0b9ff46` 上经授权运行两次，固定 Assignment、八份静态原文、模型参数和调用限额沿用前次。首轮 Wire 命中冻结签名，SQLite 各确认 8 个 HVA Receipt。两轮最终 SDK 请求均只开放 `report`，理由均通过 4,096 字符的参数校验。
+
+| 轮次（首次外发） | 调用 | 收尾原因 | 原生提交 | SQLite 与 GDA 交付 |
+| --- | ---: | --- | --- | --- |
+| 第 1 轮（17:39:21） | 6 | `BUDGET_EXCEEDED` | `PROVISIONAL`，2,279 字符，8 个合法原文引用 | `COMPLETED + PROVISIONAL`。`REPORT:101b1071be6e89a3b56788c7` 持久化，GDA 的 `0012-request.json` 保留原理由、依据和未决项，`diagnosis:2` 确认送达。 |
+| 第 2 轮（17:40:17） | 4 | `INVESTIGATION_NO_PROGRESS` | `UNDETERMINED`，1,734 字符，`basis_refs` 使用裸 raw-cli 目录 ID | Host 准入返回 `EVIDENCE_QUOTE_REQUIRED`。报文发出前还有 3 次额度，失败后还有 2 次。现有收尾分支终止，GDA 只收到执行状态。 |
+
+与 1,200 字符上限下的前两轮复测相比，两组分别有 **0/2 和 2/2** 通过理由长度校验，正式 REPORT 实际交付由 **0/2 到 1/2**。第 1 轮从原生响应到 SQLite 和 GDA Wire 的理由全文一致。第 2 轮失败发生在工具参数校验之后的引用准入。当时的收尾只为单一理由超长提供纠偏，Host 返回 `EVIDENCE_QUOTE_REQUIRED` 后直接结束。尚无真实的 `COMPLETED + UNDETERMINED` 送达样本。 [逐轮 SDK、SQLite 与费用对照](../.anthill/ctbench/20261208-p2-hva-report-4096/comparison.json)
+
+共 10 次真实 HVA 调用，全部 HTTP 200。两轮估算分别为 USD 0.035770980 和 USD 0.023492112，合计 **USD 0.059263092**，峰时最坏预留 USD 0.2812443。各轮最多 6 次真实调用，两轮费用低于 USD 0.60 上限。 [DeepSeek 官方费率](https://api-docs.deepseek.com/quick_start/pricing/)
+
+## REPORT 通用准入纠偏
+
+Run 2 的最终 SDK 请求 `0009-request.json` 在 `context.evidence_catalog[].evidence_id` 与 `context.evidence_access_options.delivered_evidence_refs` 同时列出 8 个裸 raw-cli ID。可引用的 8 个 Span 在 `context.evidence_access_options.delivered_windows[].evidence_ref`，该字段的记录当时含设备与范围，但缺少命令。模型提交的 1,734 字符理由通过参数校验，`basis_refs` 中的 8 个目录 ID 触发 `EVIDENCE_QUOTE_REQUIRED`。发送前有 3 次调用额度，拒绝后有 2 次。SQLite 没有正式报告引用，也没有正式报告送达事件。 [真实 Run 2 请求](../.anthill/ctbench/20261208-p2-hva-report-4096/live-2/sdk/0009-request.json) · [真实 Run 2 响应](../.anthill/ctbench/20261208-p2-hva-report-4096/live-2/sdk/0009-response.json)
+
+- **准入与执行**。Runner 继续校验报告身份、目标、版本和依据。Planner 将可修复的 Host 准入拒绝与原生参数校验接入同一纠偏循环。回复定位到具体字段或数组项，说明错误和修正依据。仅在响应已确认且调用额度、纠偏次数、期限和授权允许时安排一次仅开放 `report` 的纠偏。事务仍由 Runner 保存。调用耗尽或执行条件失效时保留真实状态。
+- **引用视图**。裸 raw-cli ID 留在材料目录。收尾请求将已交付且当前适用的 Span 和 Receipt 列在 `delivered_windows`，附设备、命令和精确字节范围，沿用该 Assignment 的实际 Receipt。纠偏可选用这些引用或合法的认识版本。Host 保留模型提交的依据，不代替模型选择证据。REPORT 的 4,096 字符上限沿用原合同。
+
+### Run 2 免费回放
+
+使用生产 Host、OpenAI SDK、MockTransport 和新 SQLite，回放同一固定 Assignment、原始 8 份材料及 Run 2 录制的四组原生响应。仅将录制响应中的观测身份按设备和命令映射到本次数据库。第五组由 Mock 模型把原报告的八个裸 ID 改为本次已交付的 Span，理由、认识评价及未解条件保持原样。
+
+| 观测点 | 最终回放结果 |
+| --- | --- |
+| `0009` 第一次收尾 | SDK 只开放 `report`。目录仍列出 8 个裸 ID，可引用证据清单中为 0 个裸 ID。8 条已交付窗口均给出命令、Span、Receipt 和范围。原始提交在 `basis_refs[0]` 被拒绝。 |
+| `0010` 纠偏请求 | SDK 仍只开放 `report`。实际 Wire 的 `recent_interactions` 给出配对的 `EVIDENCE_QUOTE_REQUIRED` 及本 Assignment 的合法 Receipt。HVA `LLM_CALL` 在初次收尾、纠偏请求和纠偏响应之后依次余 **3 → 2 → 1**。Host 审计记录 `CORRECT_ADMISSION`。 |
+| SQLite 与 `0011` GDA 请求 | `REPORT:ec3054d14da0ddfb58d114bb` 为 `COMPLETED + UNDETERMINED`。1,734 字符全文、8 个 Span 和未解条件与纠偏响应一致。SQLite 的 `verification_report_delivered` 确认同一报告在 `diagnosis:2` 实际送达。 |
+| 资源与派发 | SQLite 仅有 1 个 Assignment 和起始 8 条观测。HVA 纠偏新增物理读取和原文交付字节均为 0。真实 Provider 请求 0 次，费用 USD 0。 |
+
+[Wire、SQLite 与预算逐项对照](../.anthill/ctbench/20261208-p2-hva-report-admission/wire-sqlite-comparison.json) · [免费回放入口](../.anthill/ctbench/20261208-p2-hva-report-admission/replay_run_2.py) · [回放 SQLite](../.anthill/ctbench/20261208-p2-hva-report-admission/final-replay/state.sqlite3)
+
+### 免费回归与提交
+
+定向回归 **104 项通过**。集成测试覆盖裸 ID、有剩余额度时的纠偏、未交付的 Claim 版本、未交付的反证报告、Host 绑定的目标字段、参数边界和最后一次调用耗尽。回归继续覆盖四值认识、C07、完整 RCA gate、证据资格及事务保护。 [定向回归日志](../.anthill/ctbench/20261208-p2-hva-report-admission/targeted-free-regression.log) · [收尾集成测试](../tests/integration/test_p2_material_visibility.py#L322)
+
+全量运行 `OPENAI_API_KEY=anthill-free-regression .venv/bin/python -m pytest -q --tb=short`，**1,266 项通过，1 项跳过**，耗时 150.48 秒。源码与测试提交为 `f19bb39a3655313eda5b79f7477b0ac0746154b9`。 [全量回归日志](../.anthill/ctbench/20261208-p2-hva-report-admission/full-free-regression.log)
