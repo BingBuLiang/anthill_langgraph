@@ -520,6 +520,7 @@ class _VerificationAssignmentSession:
             scope_expansion_available=lambda: self.host.can_expand(self.assignment),
             investigation_targets=lambda: self.host.investigation_targets(self.assignment),
             preflight_reads=self.preflight_reads,
+            prepare_closing_report=self.prepare_report,
             authorize_model_call=self.authorize_verifier_model_call,
             check_dispatch=self.check_verifier_dispatch,
             annotate_wire=self.verifier_access.annotate_wire if self.verifier_access else None,
@@ -812,7 +813,10 @@ class _VerificationAssignmentSession:
         session = self.runner.session
         goal = self.goal
         if len(set(action.basis_refs)) != len(action.basis_refs):
-            raise ContractViolation("REPORT_DUPLICATE_BASIS")
+            raise ReferenceIssue(
+                "REPORT", "DUPLICATE_BASIS", "basis_refs", "",
+                guidance="Submit each supporting reference only once.",
+            )
         claims: dict[str, BoundRef] = {}
         material: dict[str, BoundRef] = {}
         receipts = {
@@ -825,10 +829,9 @@ class _VerificationAssignmentSession:
             EvidenceAccess.window_key(row) + (row["slice_digest"],): ref
             for ref, row in receipts.items() if row["actor"] == self.assignment.assignment_ref
         }
-        pending = [(ref, None) for ref in action.basis_refs]
+        pending = [(ref, None, f"basis_refs[{index}]") for index, ref in enumerate(action.basis_refs)]
         while pending:
-            ref, version = pending.pop(0)
-            field = "basis_refs"
+            ref, version, field = pending.pop(0)
             if claim := session.epistemic.claims.get(canonical_ref(ref)):
                 if version is None:
                     ref = self.bind_cognition_version(ref, field, claim.version, "CLAIM")
@@ -838,7 +841,7 @@ class _VerificationAssignmentSession:
                     continue
                 claims[ref] = BoundRef(ref=ref, version=claim.version)
                 for basis in self.report_claim_basis.get((ref, claim.version), ()):
-                    pending.extend((pin.ref, pin.version) for pin in basis)
+                    pending.extend((pin.ref, pin.version, field) for pin in basis)
                 continue
             # A Claim may point to a window originally delivered to its producer.
             # The new verifier must have received the identical authorized bytes.
@@ -855,16 +858,22 @@ class _VerificationAssignmentSession:
         if action.status in {"SUPPORTED", "REFUTED", "PROVISIONAL"} and not any(
             not topology_ref(ref) for ref in material
         ):
-            raise ContractViolation("REPORT_EVIDENCE_BASIS_REQUIRED: cite actual delivered Evidence")
+            raise ReferenceIssue(
+                "REPORT", "EVIDENCE_BASIS_REQUIRED", "basis_refs", "",
+                guidance="Cite actual evidence delivered to this assignment for a directional assessment.",
+            )
         refutations = {
             report.report_ref for report in applicable_reports(
                 session, goal.subject_ref, self.cognition_material, delivered=False,
             )
             if report.conclusion == "REFUTED"
         }
-        for ref in action.reviewed_report_refs:
+        for index, ref in enumerate(action.reviewed_report_refs):
             if ref not in refutations or ref not in self.delivered_verification_reports:
-                raise ReferenceIssue("REPORT", "NOT_DELIVERED", "reviewed_report_refs", ref)
+                raise ReferenceIssue(
+                    "REPORT", "NOT_DELIVERED", f"reviewed_report_refs[{index}]", ref,
+                    guidance="Use a current, delivered counter-report or omit an unreviewed reference.",
+                )
         observations = []
         for ref in material:
             if record := session.ledger.get(ref):
@@ -1324,7 +1333,9 @@ class _VerificationAssignmentSession:
                         "goal_material_access": goal_material,
                         "omitted_goal_material": omitted_goal_material,
                         "delivered_evidence_refs": sorted(
-                            self.delivered_verifier_evidence & {row.evidence_id for row in records}
+                            row.evidence_id for row in records
+                            if row.fact.get("kind") != "raw_cli"
+                            and row.evidence_id in self.delivered_verifier_evidence
                         ),
                         "normalized_config_devices": sorted(
                             self.assignment.normalized_config_devices

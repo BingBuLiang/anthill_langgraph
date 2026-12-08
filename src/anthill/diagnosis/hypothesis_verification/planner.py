@@ -11,6 +11,7 @@ from uuid import uuid4
 from pydantic import JsonValue
 from pydantic_core import to_json
 
+from anthill.case.references import ReferenceIssue
 from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.case import ReportedSymptom
 from anthill.contracts.context_pack import ContextPack
@@ -30,6 +31,7 @@ from anthill.contracts.goals import (
     VerificationAssignment,
     VerificationGoal,
     VerificationReferenceIssue,
+    VerificationReport,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
@@ -78,7 +80,7 @@ class PlannerExhausted(Exception):
 class VerificationPlanner(Protocol):
     async def propose_next(
         self, goal: VerificationGoal, progress: VerificationProgress
-    ) -> VerificationAction: ...
+    ) -> VerificationAction | VerificationReport: ...
 
 
 class ModelVerificationPlanner:
@@ -116,6 +118,7 @@ class ModelVerificationPlanner:
         scope_expansion_available: Callable[[], bool] = lambda: False,
         investigation_targets: Callable[[], tuple] | None = None,
         preflight_reads: Callable[[VerificationAction, bool], None] = lambda *_: None,
+        prepare_closing_report: Callable[[ReportVerification, int], VerificationReport] | None = None,
     ) -> None:
         if structured_retries < 0:
             raise ValueError("structured_retries must be non-negative")
@@ -142,6 +145,7 @@ class ModelVerificationPlanner:
         self._scope_expansion_available = scope_expansion_available
         self._investigation_targets = investigation_targets or (lambda: self._assignment.granted_scope.targets)
         self._preflight_reads = preflight_reads
+        self._prepare_closing_report = prepare_closing_report
         self._record = record
         self._evidence_delivered = evidence_delivered
         self._evidence_prepare = evidence_prepare
@@ -207,7 +211,7 @@ class ModelVerificationPlanner:
 
     async def propose_next(
         self, goal: VerificationGoal, progress: VerificationProgress
-    ) -> VerificationAction:
+    ) -> VerificationAction | VerificationReport:
         if (goal.case_id, goal.goal_id) != (
             self._assignment.goal.case_id, self._assignment.goal.goal_id,
         ):
@@ -356,6 +360,7 @@ class ModelVerificationPlanner:
                     actor=call.assignment_ref,
                 )
                 try:
+                    admitted_report = None
                     messages = []
                     if not getattr(self._model, "manages_verification_dispatch", False):
                         messages = prepare()
@@ -390,6 +395,30 @@ class ModelVerificationPlanner:
                         )
                         if len(actions) == 1:
                             check_verification_batch(actions)
+                        if progress.closing_reason and self._prepare_closing_report:
+                            if len(actions) != 1:
+                                raise tool_failure(
+                                    "INVALID_VERIFICATION_BATCH", "tool_calls", "Submit report alone.",
+                                )
+                            [submission] = actions
+                            assert isinstance(submission, ReportVerification)
+                            self.last_invocation = call.call_id
+                            self._active_call = calls[0]["id"]
+                            try:
+                                admitted_report = self._prepare_closing_report(
+                                    submission, progress.rounds,
+                                )
+                            except ReferenceIssue as issue:
+                                raise ModelCallFailed(
+                                    issue.code, code=issue.code, stage="HOST_ADMISSION",
+                                    retryable=True, detail=({
+                                        **issue.feedback(), "stage": "HOST_ADMISSION",
+                                        "error_type": issue.code, "constraint": issue.code,
+                                        "message": issue.guidance, "retryable": True,
+                                    },),
+                                ) from None
+                            finally:
+                                self._active_call = None
                     except ModelCallFailed as failure:
                         self._exchange = rejected_exchange("Previous verification action.", response, calls, failure)
                         raise
@@ -411,19 +440,18 @@ class ModelVerificationPlanner:
                         issue.get("stage") in {"TOOL_PROTOCOL", "TOOL_ARGUMENT_VALIDATION"} for issue in detail
                     )
                     stage = failure.stage
-                    signature = _issue_signature(detail) if is_schema else None
+                    is_admission = stage == "HOST_ADMISSION" and failure.retryable
+                    correctable = is_schema or is_admission
+                    signature = _issue_signature(detail) if correctable else None
                     retryable = (
                         all(issue.get("retryable") is True for issue in detail)
-                        if is_schema else failure.retryable
+                        if correctable else failure.retryable
                     )
                     remaining_calls = self._assignment_resources(progress).get("LLM_CALL")
                     closing_correction = (
                         progress.closing_reason is not None and delivery.confirmed
                         and remaining_calls is not None and remaining_calls > 0
-                        and len(detail) == 1
-                        and detail[0].get("stage") == "TOOL_ARGUMENT_VALIDATION"
-                        and detail[0].get("field_path") == "rationale"
-                        and detail[0].get("error_type") == "string_too_long"
+                        and correctable
                     )
                     if not retryable:
                         decision = "TERMINAL_FAILURE"
@@ -435,6 +463,8 @@ class ModelVerificationPlanner:
                         decision = "ATTEMPT_LIMIT"
                     elif is_schema:
                         decision = "CORRECT_SCHEMA"
+                    elif is_admission:
+                        decision = "CORRECT_ADMISSION"
                     elif transport_retried:
                         decision = "TRANSPORT_LIMIT"
                     else:
@@ -452,12 +482,12 @@ class ModelVerificationPlanner:
                         ),
                         "remaining_case_resources": dict(self._remaining_case_resources()),
                     })
-                    if decision == "CORRECT_SCHEMA" and signature is not None:
+                    if decision in {"CORRECT_SCHEMA", "CORRECT_ADMISSION"} and signature is not None:
                         if closing_correction:
                             corrections[signature] = (
-                                "Resubmit report once. Shorten rationale to at most "
-                                f"{MAX_REPORT_RATIONALE_LENGTH} characters. "
-                                "Keep the assessment, supporting references and unresolved conditions."
+                                "Resubmit report once. Only report is available. "
+                                "For reference corrections, choose applicable references already "
+                                "delivered to this assignment. " + _correction_hint(detail)
                             )
                         else:
                             corrections[signature] = "" if self._exchange else _correction_hint(detail)
@@ -488,7 +518,7 @@ class ModelVerificationPlanner:
                     "action": self._trace_action(action),
                 })
                 self.last_invocation = call.call_id
-                return action
+                return admitted_report or action
             raise PlannerExhausted  # pragma: no cover
         finally:
             if confirmed:
@@ -587,6 +617,8 @@ class ModelVerificationPlanner:
             payload["action_contract"] = (
                 "Use report with the available evidence and unresolved conditions. "
                 f"Keep rationale within {MAX_REPORT_RATIONALE_LENGTH} characters. "
+                "For archived text, cite evidence_ref or receipt_ref from delivered_windows. "
+                "Raw capture IDs in evidence_catalog only locate archived material. "
                 "Use UNDETERMINED when the evidence supports no reliable directional judgment."
             )
         return payload

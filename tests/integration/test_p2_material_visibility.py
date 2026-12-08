@@ -322,26 +322,36 @@ async def test_unconfirmed_search_stall_keeps_its_stop_reason(tmp_path, monkeypa
     ("INVESTIGATION_NO_PROGRESS", False, "corrected", 1393, "UNDETERMINED"),
     ("INVESTIGATION_NO_PROGRESS", False, "still-invalid", 4097, "UNDETERMINED"),
     ("BUDGET_EXCEEDED", False, "exhausted", 4097, "UNDETERMINED"),
+    ("INVESTIGATION_NO_PROGRESS", False, "raw-locator", 1734, "UNDETERMINED"),
+    ("BUDGET_EXCEEDED", False, "raw-locator-exhausted", 1734, "UNDETERMINED"),
+    ("INVESTIGATION_NO_PROGRESS", False, "reviewed-report", 1734, "UNDETERMINED"),
+    ("INVESTIGATION_NO_PROGRESS", False, "target-argument", 1734, "UNDETERMINED"),
+    ("INVESTIGATION_NO_PROGRESS", False, "undelivered-version", 1734, "UNDETERMINED"),
 ])
 async def test_hva_closing_delivers_formal_report(
     tmp_path, monkeypatch, closing_reason, incomplete, rationale_case, length, judgment,
 ):
     install_captures(monkeypatch, {OSPF: b'{"neighbor": "Init"}\n'})
     stalled = closing_reason == "INVESTIGATION_NO_PROGRESS"
-    first_closing_turn = 3 if stalled else 2
-    expected_turns = first_closing_turn + int(rationale_case in {"corrected", "still-invalid"})
-    should_deliver = rationale_case in {"valid", "corrected"}
+    version_case = rationale_case == "undelivered-version"
+    first_closing_turn = 5 if version_case else (3 if stalled else 2)
+    admission_cases = {"raw-locator", "reviewed-report", "undelivered-version"}
+    corrects = rationale_case in admission_cases | {"corrected", "target-argument"}
+    expected_turns = first_closing_turn + int(corrects or rationale_case == "still-invalid")
+    should_deliver = rationale_case == "valid" or corrects
     expected_outcome = "PARTIAL" if incomplete else "COMPLETED"
     gda_turns = 0
     hva_turns = 0
     received = None
     basis = None
+    capture = None
+    used_claim = None
     unresolved = "The capture does not show the remote state."
     sentence = "本地邻居处于 Init，单次观测缺少对端状态和持续时间。"
     rationale = (sentence * ((length + len(sentence) - 1) // len(sentence)))[:length]
 
-    def provider(request):
-        nonlocal gda_turns, hva_turns, received, basis
+    def handle_report_case(request):
+        nonlocal gda_turns, hva_turns, received, basis, capture, used_claim
         wire, payload = wire_input(request)
         if "tools" not in wire:
             return completion(content=SCOPING)
@@ -350,10 +360,15 @@ async def test_hva_closing_delivers_formal_report(
             if hva_turns == 1:
                 [window] = payload["evidence_working_set"]
                 basis = window["evidence_ref"]
+                capture = window["capture_ref"]
+                if version_case:
+                    return tools_reply("submit_claims", {"claims": [{
+                        "ref": "local:peer", "statement": "The local peer is shown in Init.",
+                        "rationale": "The local capture records that state.", "basis_refs": [basis],
+                    }]})
             if hva_turns < first_closing_turn:
-                [window] = payload["evidence_working_set"]
-                return tools_reply("look", restore(window["capture_ref"], byte_range=[0, 3]),
-                                   ("look", restore(window["capture_ref"], byte_range=[3, 6])))
+                return tools_reply("look", restore(capture, byte_range=[0, 3]),
+                                   ("look", restore(capture, byte_range=[3, 6])))
             assert hva_turns <= expected_turns
             assert payload["execution_phase"] == "CLOSING"
             assert payload["closing_reason"] == closing_reason
@@ -364,16 +379,42 @@ async def test_hva_closing_delivers_formal_report(
             assert properties["unresolved"]["items"]["maxLength"] == 1200
             assert "4096" in properties["rationale"]["description"]
             assert "4096" in payload["action_contract"]
+            access = payload["context"]["evidence_access_options"]
+            [window_ref] = [window for window in access["delivered_windows"]
+                            if window["evidence_ref"] == basis]
+            [locator] = [row["evidence_id"] for row in payload["context"]["evidence_catalog"]
+                         if row["content_kind"] == "RAW_CAPTURE"]
+            assert locator not in access["delivered_evidence_refs"]
+            assert window_ref["evidence_ref"] == basis
+            assert window_ref["device"] == "CE" and window_ref["command"] == OSPF
+            assert (window_ref["start_byte"], window_ref["end_byte"]) == (0, 21)
+            assert window_ref["receipt_ref"] == f"receipt:{window_ref['receipt_id']}"
+            assert not payload.get("evidence_working_set")
             budget = payload["progress"]["remaining_budget"]["LLM_CALL"]
             if hva_turns > first_closing_turn:
                 [(call_id, rejection)] = sdk_feedback(wire["messages"]).items()
                 assert call_id == "call-0" and rejection["tool"] == "report"
                 assert rejection["status"] == "REJECTED"
                 [issue] = rejection["detail"]
-                assert issue["field_path"] == "rationale" and issue["error_type"] == "string_too_long"
-                assert "4096" in issue["message"]
-                assert "rationale" in payload["schema_feedback"]
-                assert "4096" in payload["schema_feedback"]
+                if rationale_case == "raw-locator":
+                    assert issue["field_path"] == "basis_refs[0]"
+                    assert issue["error_type"] == "EVIDENCE_QUOTE_REQUIRED"
+                    assert issue["invalid_refs"] == [locator]
+                    assert issue["usable_receipts"][0]["ref"] == window_ref["receipt_ref"]
+                    assert budget == 2
+                elif rationale_case == "reviewed-report":
+                    assert issue["field_path"] == "reviewed_report_refs[0]"
+                    assert issue["error_type"] == "REPORT_NOT_DELIVERED"
+                elif rationale_case == "target-argument":
+                    assert issue["error_type"] == "extra_forbidden"
+                elif version_case:
+                    assert issue["field_path"] == "basis_refs[0]"
+                    assert issue["error_type"] == "CLAIM_NOT_DELIVERED"
+                else:
+                    assert issue["field_path"] == "rationale"
+                    assert issue["error_type"] == "string_too_long"
+                    assert "4096" in issue["message"]
+                assert "Resubmit report once" in payload["schema_feedback"]
                 if rationale_case == "corrected":
                     assert budget == 1
             elif stalled:
@@ -384,17 +425,34 @@ async def test_hva_closing_delivers_formal_report(
                 }
                 if rationale_case == "corrected":
                     assert budget == 2
+                if rationale_case == "raw-locator":
+                    assert budget == 3
             else:
                 assert budget == 1
             submitted_rationale = rationale
             if rationale_case == "corrected" and hva_turns == first_closing_turn:
                 submitted_rationale = "x" * 4097
-            return tools_reply("report", {
+            report = {
                 "status": judgment, "basis_refs": [basis],
                 "rationale": submitted_rationale,
                 "unresolved": [unresolved],
                 **({"incomplete": True} if incomplete else {}),
-            })
+            }
+            if version_case:
+                [claim] = [row for row in payload["context"]["cognition_graph"]["nodes"]
+                           if row["kind"] == "claim"]
+                used_claim = claim["version_ref"]
+                report["basis_refs"] = [used_claim]
+            if hva_turns == first_closing_turn:
+                if rationale_case.startswith("raw-locator"):
+                    report["basis_refs"] = [locator]
+                elif rationale_case == "reviewed-report":
+                    report["reviewed_report_refs"] = ["REPORT:not-delivered"]
+                elif rationale_case == "target-argument":
+                    report["target_ref"] = "hyp:other"
+                elif version_case:
+                    report["basis_refs"] = [f"{claim['ref']}@{claim['version'] + 1}"]
+            return tools_reply("report", report)
 
         gda_turns += 1
         if gda_turns == 1:
@@ -417,7 +475,22 @@ async def test_hva_closing_delivers_formal_report(
         quotas[BudgetResource.LLM_CALL] = 8
     elif rationale_case == "corrected":
         quotas[BudgetResource.LLM_CALL] = 11
-    result, store = await run_case(tmp_path, monkeypatch, provider, operations={READ_CLI}, quotas=quotas)
+    elif rationale_case == "raw-locator":
+        quotas[BudgetResource.LLM_CALL] = 12
+    provider_errors = []
+
+    def provider(request):
+        try:
+            return handle_report_case(request)
+        except Exception as error:
+            provider_errors.append(error)
+            raise
+
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, operations={READ_CLI}, quotas=quotas,
+    )
+    if provider_errors:
+        raise provider_errors[0]
     assert result.status is CaseStatus.ABSTAINED
     assert hva_turns == expected_turns
     with store.transaction(write=False) as tx:
@@ -427,11 +500,12 @@ async def test_hva_closing_delivers_formal_report(
     [report] = [row["payload"] for row in persisted if row["kind"] == "verification_report"]
     deliveries = [row["payload"] for row in persisted if row["kind"] == "verification_report_delivered"]
     failures = events(result, "verification_model_failure")
-    if rationale_case == "exhausted":
+    if rationale_case.endswith("exhausted"):
         [failure] = failures
         assert failure["decision"] == "NO_REMAINING_CALLS"
     elif rationale_case != "valid":
-        assert failures[0]["decision"] == "CORRECT_SCHEMA"
+        decision = "CORRECT_ADMISSION" if rationale_case in admission_cases else "CORRECT_SCHEMA"
+        assert failures[0]["decision"] == decision
         assert failures[0]["remaining_assignment_resources"]["LLM_CALL"] >= 1
         if rationale_case == "still-invalid":
             assert len(failures) == 2 and failures[1]["decision"] == "REPEATED_SCHEMA_ERROR"
@@ -449,9 +523,11 @@ async def test_hva_closing_delivers_formal_report(
     assert report["conclusion"] == received["status"] == judgment
     assert VerificationReport.model_validate(report).rationale == rationale
     assert report["rationale"] == report["answer"] == received["rationale"] == delivered["rationale"] == rationale
-    assert report["basis_refs"] == received["basis_refs"] == [basis]
+    assert report["basis_refs"] == received["basis_refs"] == [used_claim if version_case else basis]
     assert report["unresolved_conditions"] == received["unresolved"] == [unresolved]
     if stalled:
         accesses = [row for row in events(result, "verification_action_result")
                     if row["action_kind"] == "INSPECT_EVIDENCE"]
-        assert [row["access_stalls"] for row in accesses] == [1, 2, 3]
+        assert [row["access_stalls"] for row in accesses] == (
+            [0, 0, 1, 2, 3] if version_case else [1, 2, 3]
+        )

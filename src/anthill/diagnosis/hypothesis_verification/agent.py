@@ -304,6 +304,17 @@ class HypothesisVerificationAgent:
                         closing_reason = getattr(self._planner, "closing_reason", None) or closing_reason
                         gaps.add(exc.code)
                         interaction_error = exc.code
+                        if exc.stage == "HOST_ADMISSION":
+                            reference_issues.extend(
+                                VerificationReferenceIssue.model_validate({
+                                    "field": issue["field_path"], "code": exc.code,
+                                    "invalid_refs": issue.get("invalid_refs", ()),
+                                    "reference_source": issue["message"],
+                                })
+                                for issue in exc.detail
+                            )
+                            stop = closing_reason or exc.code
+                            break
                         if (
                             closing_reason is None
                             and exc.stage in {"TOOL_ARGUMENT_VALIDATION", "TOOL_PROTOCOL"}
@@ -341,6 +352,11 @@ class HypothesisVerificationAgent:
                 try:
                     self._host.authorize_turn(assignment)
                     self._check_action_context()
+                    if isinstance(action, VerificationReport):
+                        verified_report = action
+                        outcome = "STOPPED"
+                        interaction_error = None
+                        break
                     if isinstance(action, SubmitClaims):
                         try:
                             if self._submit_claims is None:
@@ -409,7 +425,7 @@ class HypothesisVerificationAgent:
                             latest_reference_issues = (VerificationReferenceIssue(
                                 field=getattr(exc, "field", "report"),
                                 code=interaction_error,
-                                invalid_refs=(exc.ref,) if hasattr(exc, "ref") else (),
+                                invalid_refs=(ref,) if (ref := getattr(exc, "ref", None)) else (),
                                 reference_source=getattr(exc, "guidance", str(exc)),
                             ),)
                             reference_issues.extend(latest_reference_issues)
@@ -510,11 +526,14 @@ class HypothesisVerificationAgent:
                             "assignment_ref": assignment.assignment_ref,
                             "round": rounds,
                             "call_id": invocation,
-                            "action_kind": action.kind,
+                            "action_kind": (
+                                "REPORT_VERIFICATION" if isinstance(action, VerificationReport)
+                                else action.kind
+                            ),
                             **({"report_digest": report_fingerprint(verified_report),
                                 "native_invocation": verified_report.native_invocation,
                                 "native_call_id": verified_report.native_call_id}
-                               if isinstance(action, ReportVerification)
+                               if isinstance(action, (ReportVerification, VerificationReport))
                                and verified_report is not None else {}),
                             "outcome": outcome,
                             "acquisition_status": acquisition_status,

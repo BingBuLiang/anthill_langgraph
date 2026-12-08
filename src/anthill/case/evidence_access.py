@@ -1739,6 +1739,9 @@ class EvidenceAccess:
                 row, source = self._raw_ref(receipt.observation_id, receipt.stream)
                 windows.append({
                     "receipt_id": identity, "device": row.device, "operation": row.operation,
+                    "receipt_ref": f"receipt:{identity}",
+                    **({"command": row.request.args["command"]}
+                       if row.request is not None and "command" in row.request.args else {}),
                     "observation_id": receipt.observation_id,
                     "capture_ref": receipt.observation_id,
                     **self._window_evidence_ref(receipt),

@@ -81,6 +81,13 @@ async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mod
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
         requests.append(payload["execution_phase"])
+        if len(requests) == 5:
+            assert mode == "closing_rejected"
+            assert payload["available_tools"] == ["report"]
+            [rejection] = sdk_feedback(messages).values()
+            assert rejection["code"] == "REPORT_EVIDENCE_BASIS_REQUIRED"
+            assert rejection["detail"][0]["field_path"] == "basis_refs"
+            return tools_reply("report", unsupported)
         if len(requests) == 4:
             [feedback] = list(sdk_feedback(messages).values())
             if mode == "no_change":
@@ -120,7 +127,7 @@ async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mod
         assert requests == ["INVESTIGATION", "INVESTIGATION", "CLOSING"] and not report["agent_reported"]
         assert report["stop_reason"] == "BUDGET_EXCEEDED"
     elif mode == "closing_rejected":
-        assert len(requests) == 4 and not report["agent_reported"]
+        assert len(requests) == 5 and not report["agent_reported"]
         assert report["stop_reason"] == "EVALUATE_REJECTIONS_NO_PROGRESS"
     else:
         assert len(requests) == 4

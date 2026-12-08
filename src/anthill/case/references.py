@@ -50,7 +50,7 @@ class ReferenceIssue(ContractViolation):
 
     def feedback(self) -> dict[str, JsonValue]:
         return {
-            "code": self.code, "field_path": self.field, "invalid_refs": [self.ref],
+            "code": self.code, "field_path": self.field, "invalid_refs": [self.ref] if self.ref else [],
             "next_step": self.guidance,
             **self.details,
         }
