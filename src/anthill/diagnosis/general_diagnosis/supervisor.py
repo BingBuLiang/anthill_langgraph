@@ -20,6 +20,9 @@ from anthill.contracts.diagnosis import (
     ContradictionJudgment,
     DiagnosisDecisionProposal,
     DiagnosisReadProposal,
+    DirectBasisRef,
+    HypothesisRef,
+    ReportRef,
     SelectedMechanism,
     SkillLoadProposal,
     SymptomExplanation,
@@ -260,8 +263,9 @@ class ConcludeAction(StrictModel):
     kind: Literal["CONCLUDE"] = "CONCLUDE"
     summary: Text
     selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=16)
-    basis: tuple[Text, ...] = Field(
-        min_length=1, max_length=32, description="Adopt delivered Span, Evidence, or Claim references.",
+    basis: tuple[DirectBasisRef, ...] = Field(
+        min_length=1, max_length=32,
+        description="Direct citations: delivered span:, substantive ev:, or claim:. Adopt REPORT: IDs in selected[].reports.",
     )
     explained_symptoms: tuple[Text | SymptomExplanation, ...] = Field(
         min_length=1, max_length=32,
@@ -276,9 +280,13 @@ class PartialAction(StrictModel):
 
     kind: Literal["PARTIAL"] = "PARTIAL"
     summary: Text
-    basis: tuple[Text, ...] = Field(default=(), max_length=32)
-    hypotheses: tuple[Text, ...] = Field(default=(), max_length=16)
-    reports: tuple[Text, ...] = Field(default=(), max_length=16)
+    basis: tuple[DirectBasisRef, ...] = Field(
+        default=(), max_length=32, description="Direct citations: delivered span:, substantive ev:, or claim:.",
+    )
+    hypotheses: tuple[HypothesisRef, ...] = Field(default=(), max_length=16)
+    reports: tuple[ReportRef, ...] = Field(
+        default=(), max_length=16, description="Delivered independent reports explicitly adopted as partial findings.",
+    )
     unresolved: tuple[Text, ...] = Field(min_length=1, max_length=16)
     limitations: tuple[Text, ...] = Field(default=(), max_length=16)
     follow_up: Text | None = None

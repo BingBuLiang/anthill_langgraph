@@ -15,7 +15,7 @@ from anthill.case.policies.fault_targets import (
     ensure_decision_fault_target,
     ensure_hypothesis_fault_targets,
 )
-from anthill.case.presentation import scoring_line
+from anthill.case.presentation import requested_destination, scoring_line, scoring_locators
 from anthill.case.references import ReferenceIssue, canonical_ref
 from anthill.contracts.cognition import BoundRef
 from anthill.contracts.context_pack import ContextEpochs
@@ -148,7 +148,12 @@ def bind_decision_basis(
                 raise ReferenceIssue("EVIDENCE", "STALE", field, ref)
             sources[ref] = bind_source(row, observations[row.observation_id])
         else:
-            raise ReferenceIssue("DIAGNOSIS_BASIS", "WRONG_TYPE", field, ref)
+            guidance = (
+                "Put adopted REPORT: IDs in selected[].reports for complete or reports for partial. "
+                "Use span:, substantive ev:, or claim: in basis."
+                if ref.startswith("REPORT:") else None
+            )
+            raise ReferenceIssue("DIAGNOSIS_BASIS", "WRONG_TYPE", field, ref, guidance=guidance)
     if not sources:
         raise ReferenceIssue(
             "CLAIM", "NO_EVIDENCE_BASIS", field, reference,
@@ -197,6 +202,7 @@ def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, fie
             "CONFIGURATION_ANCHOR", "WRONG_SOURCE", f"{field}.evidence", anchor.evidence,
             guidance="Select a configuration source for a configuration anchor, or a state source for a state anchor.",
         )
+    interface = None
     if binding.span:
         assert session.store is not None
         span = binding.span
@@ -222,38 +228,64 @@ def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, fie
         projection = source.payload.get("capture_projection")
         scoped = projection.get("interface") if isinstance(projection, dict) else None
         name = anchor.object.casefold()
-        if isinstance(scoped, str) and (
-            name not in {scoped.casefold(), f"interface {scoped.casefold()}"}
-            or anchor.fault_port and anchor.fault_port.casefold() != scoped.casefold()
-        ):
+        if isinstance(scoped, str) and name not in {scoped.casefold(), f"interface {scoped.casefold()}"}:
             raise ReferenceIssue(
                 "CONFIGURATION_ANCHOR", "RANGE_MISMATCH", f"{field}.object", anchor.evidence,
                 guidance="Select the interface covered by this scoped configuration capture.",
             )
-        block = None
+        block = ""
+        matched_block = ""
         matches = 0
         for line in lines:
             if line and not line[0].isspace():
-                block = line.strip().casefold()
+                block = line.strip()
             if line.strip() == anchor.entry and (
-                not config or scoped or block and config_object_matches(name, block)
+                not config or scoped or block and config_object_matches(name, block.casefold())
             ):
                 matches += 1
+                matched_block = block
         if matches != 1:
             raise ReferenceIssue(
                 "CONFIGURATION_ANCHOR", "RANGE_MISMATCH", f"{field}.entry", anchor.evidence,
                 guidance="Choose one exact line inside the delivered source and object scope.",
             )
-    elif config and (
-        binding.config_path is None
-        or anchor.entry not in binding.config_path.blocks
-        or not any(config_object_matches(anchor.object.casefold(), block.casefold())
-                   for block in binding.config_path.blocks)
-    ):
-        raise ReferenceIssue(
-            "CONFIGURATION_ANCHOR", "RANGE_MISMATCH", f"{field}.entry", anchor.evidence,
-            guidance="Select a configuration entry and object covered by this normalized source.",
-        )
+        if isinstance(scoped, str):
+            if anchor.fault_port and anchor.fault_port.casefold() != scoped.casefold():
+                raise ReferenceIssue(
+                    "CONFIGURATION_ANCHOR", "LOCATOR_MISMATCH", f"{field}.fault_port", anchor.fault_port,
+                    guidance=f"Use the interface covered by this configuration capture ({scoped}).",
+                )
+            if config:
+                interface = scoped
+        elif config and matched_block.casefold().startswith("interface "):
+            interface = matched_block.split()[1]
+    elif config:
+        blocks = binding.config_path.blocks if binding.config_path else ()
+        matched = {block for block in blocks if config_object_matches(anchor.object.casefold(), block.casefold())}
+        if anchor.entry not in blocks or not matched:
+            raise ReferenceIssue(
+                "CONFIGURATION_ANCHOR", "RANGE_MISMATCH", f"{field}.entry", anchor.evidence,
+                guidance="Select a configuration entry and object covered by this normalized source.",
+            )
+        # Only an explicit canonical interface path proves the entry belongs to that object.
+        if len(matched) == 1 and len(blocks) == 2:
+            [block] = matched
+            if block.casefold().startswith("interface ") and block != anchor.entry:
+                interface = block.split()[1]
+    output = session.case.task.output_spec
+    if output is not None and output.fault_reasons_by_locator:
+        locators = scoring_locators(output, anchor.fault_reason)
+        if interface and (locators.keys() == {"fault-port"} or "fault-port" in locators and anchor.fault_port):
+            if anchor.fault_port and anchor.fault_port.casefold() != interface.casefold():
+                raise ReferenceIssue(
+                    "CTBENCH", "ANSWER_FIELDS", f"{field}.fault_port", anchor.fault_port,
+                    guidance=f"Use the interface bound by the configuration anchor ({interface}).",
+                )
+            if not anchor.fault_port:
+                normalized = normalized.model_copy(update={"fault_port": interface})
+        if locators.keys() == {"destination-IP"} and not anchor.destination:
+            if destination := requested_destination(session.case.task):
+                normalized = normalized.model_copy(update={"destination": destination})
     return normalized, binding.model_copy(update={
         "anchor_object": anchor.object, "anchor_entry": anchor.entry,
     })
@@ -363,7 +395,10 @@ def admit_response(
                 field, bind_response_anchor, projector, item.anchor, canonical_ref(item.hypothesis), field,
             )
             if output is not None and output.fault_reasons_by_locator:
-                check(field, scoring_line, item.anchor, output, field)
+                if anchor is not None or not scoring_locators(output, item.anchor.fault_reason):
+                    check(field, scoring_line, anchor[0] if anchor else item.anchor, output, field)
+                else:
+                    unchecked.append({"field": f"{field}.locator", "reason": "Anchor binding failed."})
 
             for report_index, ref in enumerate(item.reports):
                 if ref in adopted:
@@ -394,17 +429,20 @@ def admit_response(
 
         expected = {row.symptom_id for row in case.task.goal.symptoms}
         seen_symptoms, explained = set(), set()
+        symptom_binding_failed = False
         for index, item in enumerate(action.explained_symptoms):
             path = f"explained_symptoms[{index}]"
             if isinstance(item, str):
                 if len(expected) != 1:
                     error(path, "RCA_SYMPTOM_ID_REQUIRED",
                           "Identify each symptom explicitly when the task has multiple symptoms.")
+                    symptom_binding_failed = True
                     continue
                 item = SymptomExplanation(symptom=next(iter(expected)), explanation=item)
             if item.symptom not in expected or item.symptom in seen_symptoms:
                 error(f"{path}.symptom", "RCA_INVALID_SYMPTOM",
                       "Use each Task symptom ID exactly once.", reference=item.symptom)
+                symptom_binding_failed = True
             seen_symptoms.add(item.symptom)
             links = []
             for link_index, ref in enumerate(item.hypotheses):
@@ -422,7 +460,9 @@ def admit_response(
                           "State which selected mechanisms explain this symptom.")
             explained.update(links)
             symptoms.append(item.model_copy(update={"hypotheses": tuple(links)}))
-        if expected - seen_symptoms:
+        if (expected - seen_symptoms) and symptom_binding_failed:
+            unchecked.append({"field": "explained_symptoms", "reason": "Symptom identity binding failed."})
+        elif expected - seen_symptoms:
             error("explained_symptoms", "RCA_UNEXPLAINED_SYMPTOMS",
                   f"Explain the remaining Task symptoms: {sorted(expected - seen_symptoms)}.")
         if explicit - explained and not expected - seen_symptoms:

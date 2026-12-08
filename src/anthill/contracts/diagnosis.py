@@ -13,6 +13,9 @@ from anthill.contracts.evidence_access import EvidenceQuote, EvidenceSpan
 from anthill.contracts.network import ReadScope
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1600)]
+DirectBasisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^(ev:|span:|claim:)"})]
+ReportRef = Annotated[Text, Field(json_schema_extra={"pattern": "^REPORT:"})]
+HypothesisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^hyp:"})]
 
 
 class FaultAnchor(StrictModel):
@@ -77,17 +80,19 @@ class ResponseAnchor(StrictModel):
 
 
 class SelectedMechanism(StrictModel):
-    hypothesis: Text = Field(description="Current, delivered Hypothesis version_ref.")
-    reports: tuple[Text, ...] = Field(
-        max_length=16, description="Explicitly adopt applicable independent full-mechanism REPORT IDs.",
+    hypothesis: HypothesisRef = Field(description="Current, delivered Hypothesis version_ref.")
+    reports: tuple[ReportRef, ...] = Field(
+        max_length=16, description="Adopt delivered independent full-mechanism REPORT IDs for this mechanism.",
     )
     anchor: ResponseAnchor
 
 
 class SymptomExplanation(StrictModel):
-    symptom: Text
+    symptom: Text = Field(description="Exact symptom_id from the Task.")
     explanation: Text
-    hypotheses: tuple[Text, ...] = Field(default=(), max_length=16)
+    hypotheses: tuple[HypothesisRef, ...] = Field(
+        default=(), max_length=16, description="Selected mechanisms explaining this symptom. Required when selecting multiple mechanisms.",
+    )
 
 
 class DecisionBasis(StrictModel):
@@ -181,11 +186,9 @@ class DiagnosisDecisionProposal(StrictModel):
     selected_hypotheses: tuple[Text, ...] = ()
     report_refs: tuple[Text, ...] = ()
     anchors: tuple[FaultAnchor, ...] = ()
-    causal_adequacy: DecisionBasis | None = None
     explained_symptoms: tuple[Text, ...] = ()
     alternatives: tuple[AlternativeJudgment, ...] = ()
     contradictions: tuple[ContradictionJudgment, ...] = ()
-    investigation_value: Text | None = None
     follow_up: Text | None = None
     summary: Text | None = None
     basis: tuple[Text, ...] = ()
@@ -196,6 +199,14 @@ class DiagnosisDecisionProposal(StrictModel):
     mechanism_versions: dict[str, int] = {}
     reports_by_hypothesis: dict[str, tuple[str, ...]] = {}
     report_fingerprints: dict[str, str] = {}
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_historical_proposal(cls, value):
+        if isinstance(value, dict) and {"causal_adequacy", "investigation_value"} & value.keys():
+            return {key: item for key, item in value.items()
+                    if key not in {"causal_adequacy", "investigation_value"}}
+        return value
 
 
 class DiagnosisResult(StrictModel):

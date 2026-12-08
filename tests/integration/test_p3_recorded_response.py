@@ -2,6 +2,7 @@
 
 import json
 from hashlib import sha256
+from os import environ
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,12 +14,13 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
 from anthill.case.evidence_access import EvidenceAccess, Receipt
 from anthill.case.orchestration.cognition import evidence_pin, note_cognition_delivery
-from anthill.case.orchestration.decision_admission import evidence_version
+from anthill.case.orchestration.decision_admission import admit_response, evidence_version
 from anthill.case.orchestration.epistemic_state import EpistemicState
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.case.presentation import render_diagnosis_result
 from anthill.contracts.case import OutputSpec
 from anthill.contracts.cognition import CognitionCommit
 from anthill.contracts.context_pack import ContextEpochs
@@ -27,14 +29,19 @@ from anthill.diagnosis.general_diagnosis.native_tools import (
     diagnosis_native_action,
     diagnosis_native_tools,
 )
+from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
 ARCHIVE = (Path(__file__).resolve().parents[2] /
            ".anthill/ctbench/20261208-p2-ca3-strategy-live/baseline-01")
+MANUAL_RUN = ARCHIVE.parents[1] / "20261208-210334-Q1"
+RECORDED_TURNS = [(14, 369), (15, 404), (16, 439), (17, 450)]
+if environ.get("ANTHILL_STABILIZATION_Q1_REPLAY") == "1":
+    RECORDED_TURNS.extend(((21, 545), (22, 577)))
 
 
-def body(sequence, direction):
-    return json.loads((ARCHIVE / "sdk" / f"{sequence:04d}-{direction}.json").read_text())["body"]
+def body(sequence, direction, archive=ARCHIVE):
+    return json.loads((archive / "sdk" / f"{sequence:04d}-{direction}.json").read_text())["body"]
 
 
 def translated(arguments):
@@ -71,14 +78,17 @@ def translated(arguments):
     }
 
 
-@pytest.mark.parametrize(("sequence", "through"), [(14, 369), (15, 404), (16, 439), (17, 450)])
+@pytest.mark.parametrize(("sequence", "through"), RECORDED_TURNS)
 async def test_recorded_response_uses_confirmed_historical_scope(
     sequence, through, record_property, monkeypatch,
 ):
     if not ARCHIVE.is_dir():
         pytest.skip("The private baseline-01 capture is required for historical replay.")
-    store = SQLiteDomainStore(ARCHIVE / "state.sqlite3", read_only=True)
-    case_id = json.loads((ARCHIVE / "result.json").read_text())["case_id"]
+    manual = sequence >= 21
+    archive = MANUAL_RUN if manual else ARCHIVE
+    store = SQLiteDomainStore(archive / "state.sqlite3", read_only=True)
+    result_path = archive / (f"{archive.name}.json" if manual else "result.json")
+    case_id = json.loads(result_path.read_text())["case_id"]
     with store.transaction(write=False) as tx:
         archived = tx.get(case_id)
         scope = tx.scope(case_id)
@@ -132,7 +142,7 @@ async def test_recorded_response_uses_confirmed_historical_scope(
             report = VerificationReport.model_validate(event["payload"])
             reports[report.goal_id] = report
 
-    request = body(sequence, "request")
+    request = body(sequence, "request", archive)
     workbench = json.loads(request["messages"][-1]["content"])["context_pack"]
     versions = {}
     note_cognition_delivery(versions, workbench.get("cognition_graph"),
@@ -183,12 +193,18 @@ async def test_recorded_response_uses_confirmed_historical_scope(
         session=session, model_snapshot=(case.revision, scope.revision, evidence_version(epochs, evidence.values())),
         cognition_material=material,
     )
-    response = body(sequence, "response")
+    response = body(sequence, "response", archive)
     message = response["choices"][0]["message"]
     [call] = message["tool_calls"]
-    args = translated(json.loads(call["function"]["arguments"]))
-    call["function"]["arguments"] = json.dumps(args)
-    tools = diagnosis_native_tools({"final_turn": sequence == 17})
+    args = json.loads(call["function"]["arguments"])
+    if not manual:
+        args = translated(args)
+        call["function"]["arguments"] = json.dumps(args)
+    tools = diagnosis_native_tools({
+        "final_turn": sequence == 17,
+        "context_pack": {"diagnosis_goal": case.task.goal.model_dump(mode="json"),
+                         "output_spec": output.model_dump(mode="json")},
+    })
     captured = []
 
     def provider(sdk_request):
@@ -214,7 +230,54 @@ async def test_recorded_response_uses_confirmed_historical_scope(
     record_property("wire_respond_sha256", sha256(json.dumps(
         tool, sort_keys=True, separators=(",", ":"),
     ).encode()).hexdigest())
+    record_property("wire_respond_bytes", len(json.dumps(tool, separators=(",", ":")).encode()))
+    complete = tool["parameters"]["oneOf"][0]["properties"]
+    assert complete["explained_symptoms"]["items"]["type"] == "string"
+    assert complete["explained_symptoms"]["maxItems"] == 1
+    assert complete["basis"]["items"]["pattern"] == "^(ev:|span:|claim:)"
     action = diagnosis_native_action(returned, tools)
+    if manual:
+        turn = DiagnosisTurn(action=action)
+
+        def admit(action):
+            return admit_response(projector, turn.model_copy(update={"action": action}),
+                                  action_identity=("recorded", call["id"]), action_digest="recorded")
+
+        candidate, issue = admit(action)
+        record_property("historical_sdk", sequence)
+        record_property("response_admission", json.dumps(issue, ensure_ascii=False))
+        if sequence == 21:
+            assert not candidate
+            assert {row["code"] for row in issue["errors"]} == {
+                "DIAGNOSIS_BASIS_WRONG_TYPE", "RCA_INVALID_SYMPTOM",
+            }
+            assert issue["unchecked"][0]["field"] == "explained_symptoms"
+            return
+        [item] = action.selected
+        simplified = action.model_copy(update={
+            "selected": (item.model_copy(update={"anchor": item.anchor.model_copy(update={"fault_port": None})}),),
+            "explained_symptoms": (action.explained_symptoms[0].explanation,),
+        })
+        derived, issue = admit(simplified)
+        assert issue is None and derived is not None and candidate is not None
+        assert derived.proposal.anchors == candidate.proposal.anchors
+        assert derived.proposal.symptom_explanations == candidate.proposal.symptom_explanations
+        assert render_diagnosis_result(derived, output, case.task) == "CORE_SW_01;Vlanif120;interface IP error"
+        [anchor] = derived.anchor_bindings.values()
+        assert anchor.citation_receipt_ids and anchor.span.receipt_id not in anchor.citation_receipt_ids
+        conflicting = item.model_copy(update={"anchor": item.anchor.model_copy(update={"fault_port": "Vlanif121"})})
+        assert admit(action.model_copy(update={"selected": (conflicting,)}))[1]["field_path"] == "selected[0].anchor.fault_port"
+        ambiguous = item.model_copy(update={"anchor": item.anchor.model_copy(update={
+            "fault_reason": "OSPF configuration error", "fault_port": None, "destination": None,
+        })})
+        assert admit(action.model_copy(update={"selected": (ambiguous,)}))[1]["field_path"] == "selected[0].anchor.fault_reason"
+        recovered = recover_diagnosis_trace(store, case_id)
+        assert recovered["rendered_answer"] == "CORE_SW_01;Vlanif120;interface IP error"
+        assert "causal_adequacy" not in recovered["diagnosis_result"]["proposal"]
+        assert "investigation_value" not in recovered["diagnosis_result"]["proposal"]
+        access.receipts.clear()
+        assert admit(action)[1]["code"] == "EVIDENCE_SPAN_NOT_DELIVERED"
+        return
     review = TurnAdmissionService(session, projector, None, None, None, lambda: 0, set(), None)
     issue = review.review_native_decision(
         action, sequence, "LLM_LAST_CALL" if sequence == 17 else None,

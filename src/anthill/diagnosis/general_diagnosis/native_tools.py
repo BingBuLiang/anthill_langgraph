@@ -9,7 +9,7 @@ from pydantic import Field, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
-from anthill.contracts.diagnosis import CliReadProposal, Text
+from anthill.contracts.diagnosis import CliReadProposal, SymptomExplanation, Text
 from anthill.contracts.evidence_access import QueryTopologyAction
 from anthill.contracts.goals import ProposalText, VerificationPurpose
 from anthill.contracts.network import READ_CLI
@@ -154,6 +154,19 @@ class AbstainResponse(StrictModel):
 _DECISIONS = {"complete": ConcludeAction, "partial": PartialAction, "abstain": AbstainResponse}
 
 
+class SingleSymptomConclusion(ConcludeAction):
+    explained_symptoms: tuple[Text, ...] = Field(
+        min_length=1, max_length=1,
+        description="One causal explanation of the Task symptom. Explain how each selected mechanism contributes.",
+    )
+
+
+class MultipleSymptomConclusion(ConcludeAction):
+    explained_symptoms: tuple[SymptomExplanation, ...] = Field(
+        min_length=1, max_length=32, description="Identify each Task symptom and explain its selected causes.",
+    )
+
+
 def diagnosis_native_tools(payload: dict) -> list[dict]:
     """Build an exposure snapshot; Host admission remains authoritative."""
     view = payload.get("context_pack") or {}
@@ -198,13 +211,33 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         }})
     branches, definitions = [], {}
     for decision, model in _DECISIONS.items():
-        bound = ("kind",) if "kind" in model.model_fields else ()
-        schema = function_tool("respond", model, "", *bound)["function"]["parameters"]
+        wire_model = model
+        if decision == "complete":
+            symptoms = (view.get("diagnosis_goal") or {}).get("symptoms", ())
+            wire_model = SingleSymptomConclusion if len(symptoms) == 1 else MultipleSymptomConclusion
+        bound = ("kind",) if "kind" in wire_model.model_fields else ()
+        schema = function_tool("respond", wire_model, "", *bound)["function"]["parameters"]
         definitions.update(schema.pop("$defs", {}))
         schema.pop("description", None)
         schema["properties"]["decision"] = {"const": decision}
         schema["required"].insert(0, "decision")
         branches.append(schema)
+    locators = (view.get("output_spec") or {}).get("fault_reasons_by_locator") or {}
+    if locators:
+        fields = definitions["ResponseAnchor"]["properties"]
+        fields["fault_reason"] = {
+            "type": "string", "enum": list(dict.fromkeys(label for labels in locators.values() for label in labels)),
+            "description": "Choose the most specific category for the diagnosed mechanism. Use Workbench fault_reasons_by_locator to select its output locator.",
+        }
+        definitions["ResponseAnchor"]["required"].append("fault_reason")
+        fields["fault_port"]["description"] = (
+            "For a port category, omit when the configuration source uniquely identifies the anchored interface. "
+            "Otherwise give the exact fault port. For categories in both groups choose one locator."
+        )
+        fields["destination"]["description"] = (
+            "For a route category, give the affected destination IP from the Task or evidence. "
+            "An IP configured on the faulting object does not by itself identify an affected destination."
+        )
     result.append({"type": "function", "function": {
         "name": "respond",
         "description": "Submit a complete diagnosis, a grounded partial diagnosis, or abstain. Call alone.",

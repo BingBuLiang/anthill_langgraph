@@ -256,10 +256,10 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 assert {row["field"] for row in feedback["errors"]} == {
                     "selected[0].hypothesis", "selected[0].anchor.device",
                     "selected[0].anchor.fault_reason", "basis[1]",
-                    "explained_symptoms[0].symptom", "explained_symptoms",
+                    "explained_symptoms[0].symptom",
                 }
                 assert {row["field"] for row in feedback["unchecked"]} == {
-                    "selected[0].reports", "selected[0].anchor.device",
+                    "selected[0].reports", "selected[0].anchor.device", "explained_symptoms",
                 }
                 assert payload["admission_correction"]["consecutive_rejections"] == 1
             assert "observe" in tools
@@ -270,6 +270,16 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 with SQLiteDomainStore(tmp_path / "p01.db").transaction() as tx:
                     tx.mark_evidence_invalid("case:p01", refs["anchor"], "Configuration superseded")
             selected = refs.get("wrong_target", refs["hypothesis"])
+            if scenario == "unexplained":
+                return tools_reply("respond", {
+                    "decision": "complete", "summary": rationale, "basis": [refs["gda_span"]],
+                    "selected": [{"hypothesis": selected, "reports": [refs["report"]], "anchor": {
+                        "device": "CE", "object": "FROM-ISP", "entry": needle,
+                        "evidence": refs["gda_span"],
+                    }}],
+                    "explained_symptoms": [{"symptom": pack["diagnosis_goal"]["symptoms"][0]["symptom_id"],
+                                            "explanation": rationale, "hypotheses": [selected]}],
+                })
             return tools_reply("conclude", {
                 "selected_hypotheses": [selected],
                 "report_refs": ["REPORT:nonexistent" if scenario == "forged_citation" else refs["report"]],
@@ -292,7 +302,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         assert turn == (8 if scenario == "scope_revised" else 7)
         assert payload["admission_feedback"]["code"] in {
             "RCA_INDEPENDENT_HVA_REPORT_REQUIRED", "RCA_CONTESTED_MECHANISM",
-            "REASONING_CONTEXT_CHANGED", "EVIDENCE_STALE", "EVIDENCE_SPAN_STALE", "RCA_SYMPTOM_ID_REQUIRED",
+            "REASONING_CONTEXT_CHANGED", "EVIDENCE_STALE", "EVIDENCE_SPAN_STALE", "RCA_SYMPTOM_ID_REQUIRED", "RCA_UNEXPLAINED_SYMPTOMS",
         }
         if scenario == "unexplained":
             assert any(row["code"] == "RCA_UNEXPLAINED_SYMPTOMS"

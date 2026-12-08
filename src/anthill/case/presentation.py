@@ -266,7 +266,7 @@ def _join(values: frozenset[str] | Sequence[str]) -> str:
     return ", ".join(ordered) if ordered else "(none)"
 
 
-def _requested_destination(task: TaskContract | None) -> str | None:
+def requested_destination(task: TaskContract | None) -> str | None:
     """Use an explicitly assigned destination only when the task is unambiguous."""
     if task is None:
         return None
@@ -284,15 +284,19 @@ def _requested_destination(task: TaskContract | None) -> str | None:
     return next(iter(addresses)) if len(addresses) == 1 else None
 
 
+def scoring_locators(output: OutputSpec, reason: str | None) -> dict[str, str]:
+    return {
+        locator: label for locator, categories in output.fault_reasons_by_locator.items()
+        for label in categories if reason and label.casefold() == reason.casefold()
+    }
+
+
 def scoring_line(anchor: FaultAnchor | ResponseAnchor, output: OutputSpec, field: str) -> str:
     """Validate and render one explicit product scoring row."""
     def issue(key: str, message: str) -> ReferenceIssue:
         return ReferenceIssue("CTBENCH", "ANSWER_FIELDS", f"{field}.{key}", "", guidance=message)
 
-    labels = {
-        locator: label for locator, categories in output.fault_reasons_by_locator.items()
-        for label in categories if anchor.fault_reason and label.casefold() == anchor.fault_reason.casefold()
-    }
+    labels = scoring_locators(output, anchor.fault_reason)
     if not labels:
         message = (
             "fault_reason is required for a scoring row."
@@ -340,14 +344,14 @@ def render_diagnosis_result(
             scoring_line(anchor, output, f"selected[{index}].anchor")
             for index, anchor in enumerate(anchors)
         )
-    requested_destination = _requested_destination(task)
+    task_destination = requested_destination(task)
     if output is not None and output.format == "LINE_RECORDS" and output.delimiter:
         lines: list[str] = []
         for anchor in anchors:
             reason = result.fault_reasons.get(anchor.hypothesis_ref)
             values = {
                 "fault-node": anchor.device,
-                "destination-IP": anchor.destination or requested_destination,
+                "destination-IP": anchor.destination or task_destination,
                 "fault-port": anchor.fault_port,
                 "fault-reason": reason,
             }
