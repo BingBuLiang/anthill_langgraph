@@ -338,13 +338,23 @@ class LoadSkillAction(StrictModel):
     request: SkillLoadProposal
 
 
-VerificationStatement = Annotated[str, StringConstraints(min_length=1, max_length=1200, pattern=r"\S")]
+MAX_VERIFICATION_STATEMENT_LENGTH = 1200
+VerificationStatement = Annotated[
+    str, StringConstraints(min_length=1, max_length=MAX_VERIFICATION_STATEMENT_LENGTH, pattern=r"\S"),
+]
+
+MAX_REPORT_RATIONALE_LENGTH = 4096
+ReportRationale = Annotated[
+    str, StringConstraints(min_length=1, max_length=MAX_REPORT_RATIONALE_LENGTH, pattern=r"\S"),
+]
 
 
 class ReportVerification(StrictModel):
     kind: Literal["REPORT_VERIFICATION"]
     status: EvidenceAssessment | None
-    rationale: VerificationStatement
+    rationale: ReportRationale = Field(
+        description=f"Explain the assessment in at most {MAX_REPORT_RATIONALE_LENGTH} characters.",
+    )
     basis_refs: tuple[ProposalText, ...] = Field(
         default=(), max_length=12,
         description="Use delivered applicable normalized Evidence, your own stdout receipt: or retained span: IDs, "
@@ -418,7 +428,7 @@ class VerificationReport(StrictModel):
     native_invocation: Ref | None = None
     native_call_id: Ref | None = None
     conclusion: EvidenceAssessment | None = None
-    rationale: VerificationStatement | None = None
+    rationale: ReportRationale | None = None
     coverage: VerificationScope | None = None
     target_ref: Ref | None = None
     target_version: int | None = None

@@ -124,7 +124,7 @@ async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mod
         assert report["stop_reason"] == "EVALUATE_REJECTIONS_NO_PROGRESS"
     else:
         assert len(requests) == 4
-        assert report["execution_outcome"] == ("PARTIAL" if mode == "closing" else "COMPLETED")
+        assert report["execution_outcome"] == "COMPLETED"
         assert report["conclusion"] == "UNDETERMINED"
     assert events(result, "verification_report_available")
     if mode == "closing":

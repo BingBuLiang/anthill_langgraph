@@ -874,6 +874,9 @@ class _VerificationAssignmentSession:
             elif self.verifier_access and ref.startswith("span:"):
                 if span := self.verifier_access.visible_span(ref):
                     observations.append(span.observation_id)
+        closing_reason = self.planner.closing_reason
+        # A constrained exit without an assessment records unfinished work.
+        incomplete = action.incomplete or (action.status is None and closing_reason is not None)
         return VerificationReport(
             report_ref=report_ref(self.assignment.assignment_ref),
             native_invocation=self.planner.last_invocation,
@@ -900,8 +903,8 @@ class _VerificationAssignmentSession:
             reviewed_report_refs=action.reviewed_report_refs,
             unresolved_conditions=action.unresolved,
             answer=action.rationale,
-            execution_outcome="PARTIAL" if action.incomplete or self.planner.closing_reason else "COMPLETED",
-            closing_reason=self.planner.closing_reason,
+            execution_outcome="PARTIAL" if incomplete else "COMPLETED",
+            closing_reason=closing_reason,
             agent_reported=True,
             decision_impact=goal.expected_decision_impact,
             stop_reason="AGENT_STOPPED",

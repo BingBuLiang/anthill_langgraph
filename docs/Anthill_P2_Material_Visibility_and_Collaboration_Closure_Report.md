@@ -1,6 +1,6 @@
 # Anthill P2 材料可见性与协作收尾报告
 
-2026-12-08。基线为 `a977720`。本次验收通过生产 Host、OpenAI SDK 的 MockTransport 和 SQLite。真实 Provider 请求 0，费用 USD 0。历史核查使用两次 Q1 的结果 JSON、完整 SDK 请求及响应档案、只读 SQLite，以及上一份资源与执行报告。[P2 资源与执行收尾报告](Anthill_P2_Resource_and_Execution_Closure_Report.md)
+2026-12-08，上海时间。材料可见性整改的基线为 `a977720`，免费回归通过生产 Host、OpenAI SDK 的 MockTransport 和 SQLite 执行。历史核查使用两次 Q1 的结果 JSON、完整 SDK 请求及响应档案和只读 SQLite。本报告也记录了后续获授权的四次固定输入 HVA 真实验收。 [P2 资源与执行收尾报告](Anthill_P2_Resource_and_Execution_Closure_Report.md)
 
 ## 两次真实 Q1 的事实
 
@@ -36,7 +36,7 @@
 | REPLACE | `diagnosis/general_diagnosis/supervisor.py` 的 `run`、`reject`，及 `case/orchestration/turn_admission.py` 的准入及批次回执 | 确认后才发现真实停滞时，对已经收到调查菜单的模型动作记录 `SKIPPED / NO_PROGRESS`，转入已有重规划或终端机会。普通查找仍由既有进度器核算。参数与引用错误保留真实纠偏，资源阻塞和执行失败保留各自的原因，终端准入另记阶段。删去暗示首交接 Read Gate 仍存在的错误说明。 |
 | REPLACE | `context_projector.py`、GDA 与 HVA 的 `native_tools.py`、HVA `planner.py` 及角色说明 | 显示具体、可用的 H 版本引用，标识尚未交付可用完整机制独立评价，说明可作为起点的设备及潜在读取操作。Verify schema 说明局部命题与完整机制、独立读权限和可选材料线索。HVA Wire 标明 CLI 列表是示例，每条命令仍交由 Host 核定。收尾说明明确允许基于实际材料提交 `COMPLETED + UNDETERMINED`。 |
 | RETAIN | 首次交付覆盖、SQLite 事务、权限与报告准入 | Case `MODEL_RAW_BYTES` 仍为 131,072 B，`LLM_CALL` 与网络读配置保持既有值。24,576 B HVA 原文保护独立于 32 KiB 工作集上限。首次交付仍由可信响应后确认的精确范围扣费。保留独立 REPORT、完整 RCA gate、报告依据闭包、反证交付、角色隔离与撤权保护。 |
-| DEFER | 固定输入 HVA 的真实认知验收 | 本次完成软件执行合同验证。真实模型能否自主选择高判别力的 Goal、正确利用完整原文并在限制内形成评价，仍待单独授权。 |
+| REPLACE | HVA `agent.py` 的收尾循环及 `verification_runner.py` 的 `prepare_report` | 首组真实验收后，Host 在同批 `look` 触发停滞时跳过未执行的调查动作，资源允许时开放仅含 `report` 的收尾轮。报告独立记录收尾原因和完成度，合法的 `COMPLETED + UNDETERMINED` 可持久化并送达 GDA。 |
 
 上述变更复用现有工作集、进度器与 Assignment Runner。正式候选、委派选择与最终诊断继续由相应 Agent 决定。覆盖不足的命令回显只能支持其实际范围内的判断。
 
@@ -52,7 +52,31 @@
 | 停滞与纠偏 | 交付失败后对调查动作产生 `TOOL_PROTOCOL / NO_PROGRESS` | 强制工作集压力，合法查询确实尝试交付但未上屏。下一动作按停滞停止，没有机械纠偏记录，终态原因是 `NO_PROGRESS`。 |
 | GDA 与 HVA | 两个候选可见，实际未委派 | 同一组候选可由 GDA 主动退出，或仅委派其中一个。正常分支均通过生产 Host 持久化 Assignment。HVA 自选合法但未列为样例的 CLI，获取自身 Receipt；`PROVISIONAL` 与 `UNDETERMINED` 都能以 `COMPLETED` 发表正式 REPORT 并由 GDA 确认收到。拒绝响应的分支保存 `FAILED`，无正式报告。 |
 
-## 回归与 Git
+## 固定输入 HVA 的四次真实验收
+
+两组各运行两次，每次使用独立 Case 和 SQLite。只有 HVA 请求真实 Provider。Scoping 和 GDA 以本地受控响应完成材料入库、Assignment 派发和 REPORT 接收确认。实验范围限于 HVA 的独立调查、收尾与交付。
+
+四次都使用同一个 `PREMISE_ONLY / CONFIRM_MECHANISM` 命题，调查 Vlanif120 上对端 VRRP 通告是否实际到达。起始材料均为 Run03 的 8 份静态回放原文，共 16,102 B。首轮实际 SDK 请求的材料身份、范围、摘要、Goal、授权目标、系统说明、工具及模型参数一致。每次 HVA 均取得该次 Assignment 的 8 份 Receipt，新网络采集额度为 0。模型为 `deepseek-flash`，温度 0，thinking 关闭，每请求最多输出 6,000 token，每轮最多 6 次真实 HTTP 请求。四次的 Provider fingerprint 一致。
+
+| HVA 收尾版本 | 首次外发时间 | HTTP 调用 | 收尾 SDK 工具菜单 | SQLite 最终记录 | GDA 确认收到的内容 | 费用估算（USD） |
+| --- | --- | ---: | --- | --- | --- | ---: |
+| 修复前第 1 轮 | 16:54:52 | 3 | 停滞后未发出仅含 `report` 的请求 | `BLOCKED / INVESTIGATION_NO_PROGRESS` | 执行状态 | 0.019769172 |
+| 修复前第 2 轮 | 16:55:51 | 6 | 预算收尾，仅 `report` | `PARTIAL + UNDETERMINED` | 正式 REPORT | 0.036578196 |
+| 修复后第 1 轮 | 17:10:15 | 5 | 停滞收尾，仅 `report` | `FAILED / INVALID_TOOL_ARGUMENTS` | 执行状态 | 0.030020016 |
+| 修复后第 2 轮 | 17:11:18 | 6 | 预算收尾，仅 `report` | `PARTIAL / INVALID_TOOL_ARGUMENTS` | 执行状态 | 0.036109068 |
+
+调用均收到 HTTP 200。修复前 9 次调用，费用估算 USD 0.056347368。修复后 11 次调用，费用估算 USD 0.066129084，发送前按峰时最坏情况累计预留 USD 0.3142734，满足两次合计 USD 0.60 的授权上限。四次合计 20 次真实调用，费用估算 USD 0.122476452，仅计这组 HVA 验收。费用根据 Provider 返回的 token 用量和所处时段费率估算。 [DeepSeek 官方费率](https://api-docs.deepseek.com/quick_start/pricing/)
+
+### Wire、SQLite 与稳定性
+
+- **修复前第 1 轮**。第二个 `look` 批次中，第 3 次无增量查询触发停滞。同批第 4 次查询继续执行，HVA 在尚余 3 次调用时结束，GDA 只收到执行状态。
+- **修复前第 2 轮**。第 6 次 HVA 请求只开放 `report`。模型在 1,165 字符的理由中说明本地双 Master 状态不足以判断通告是否到达，提交 `UNDETERMINED`。报告以 `PARTIAL` 保存，当时 Host 将预算收尾直接用于完成度映射。同一报告 `REPORT:91ef9a76ae412d31c9314761` 出现在 GDA 的 `0012-request.json`，SQLite 的 `verification_report_delivered` 确认了送达。
+- **修复后第 1 轮**。第 3 次无增量查询触发停滞后，SQLite 记录后续子项为 `SKIPPED`。紧接的 `0010-request.json` 记录 `closing_reason=INVESTIGATION_NO_PROGRESS` 与仅含 `report` 的工具菜单，当时还有两次调用。模型尝试提交 `PROVISIONAL`，其 `rationale` 为 1,393 字符，超过 1,200 字符上限。Host 拒绝了这次调用，记录 `ATTEMPT_LIMIT`。
+- **修复后第 2 轮**。`0011-request.json` 在最后一次调用给出预算收尾菜单。模型尝试提交 `UNDETERMINED`，省略了 `incomplete`，但 `rationale` 为 1,205 字符，同样超过上限。Host 拒绝了这次调用，记录 `NO_REMAINING_CALLS`。两条超长提交均未取得正式 `report_ref`。
+
+在触发停滞的可比轮次中，修复前后各有一次触发，实际获得仅含 `report` 的请求由 **0/1 到 1/1**。计入预算收尾，两组任一原因触发的仅报告请求分别为 **1/2 和 2/2**。正式 REPORT 交付分别为 **1/2 和 0/2**。修复后两次都停在理由长度校验，尚无真实 `COMPLETED + UNDETERMINED` 交付样本。两次被拒的评价只能记录为提交尝试，稳定性仍无两份已交付评价可供比较。 [修复前验收原档](../.anthill/ctbench/20261208-p2-hva-fixed/HVA_Fixed_Input_Acceptance_Report.md) · [修复后复测原档](../.anthill/ctbench/20261208-p2-hva-fixed-postfix/HVA_Post_Fix_Acceptance_Report.md) · [四轮机器可读对照](../.anthill/ctbench/20261208-p2-hva-fixed-postfix/comparison.json)
+
+## 免费回归与 Git
 
 定向执行使用 `OPENAI_API_KEY=anthill-free-regression .venv/bin/pytest -q --tb=short`，覆盖以下文件。
 
@@ -69,6 +93,29 @@ OPENAI_API_KEY=anthill-free-regression .venv/bin/python -m pytest -q --tb=short
 ```
 
 - 最终全量结果为 **1,252 passed、1 skipped**，耗时 143.11 秒。全量包含 C07 当前完整反证及双端实际交付、完整 RCA gate、版本与角色隔离、权限和预算保护的既有用例。
+- 两处 HVA 收尾修复后的定向回归为 **78 passed**，全量免费回归为 **1,255 passed、1 skipped**，耗时 139.40 秒。真实 Host、MockTransport 和 SQLite 覆盖了同批停滞、最后一次模型调用的预算收尾，以及显式 `incomplete=true` 的分支。两条收尾路径均验证了合法的 `COMPLETED + UNDETERMINED` 实际送达 GDA。显式未完成的报告仍以 `PARTIAL` 送达。 [收尾集成测试](../tests/integration/test_p2_material_visibility.py#L319)
 - 源码及测试提交为 `1280838b599a7614d15da2506d1f5a43d58bf01f`，共 18 个文件，新增 520 行，删除 136 行。
-- 本次验证工作树运行包 SHA256 为 `833ae00fede7eb9d9ddad8a5f76c7ddd704f3b6c1d9aa2c60b02e2ed611fdc64`。指纹包含工作区里已有的 repair 文件删除状态。
+- 材料可见性整改及首组真实 HVA 的运行包 SHA256 为 `833ae00fede7eb9d9ddad8a5f76c7ddd704f3b6c1d9aa2c60b02e2ed611fdc64`。HVA 收尾修复后的真实复测运行包 SHA256 为 `651a08e9ce7dfc399679e76aa4446cc6454fd1c1c9d6bb6690dd86348d035b86`。两者均包含工作区里已有的 repair 文件删除状态。
 - 已有用户改动，包括 `AGENTS.md`、`.gitignore`、repair 相关删除及 `docs/archive_gda/`，留在原工作区。实验原档按只读方式核查。
+
+## REPORT 提交接口专项收尾
+
+P1 曾出现 1,226 和 1,208 字符的正式报告提交失败。固定输入 HVA 复测中的 1,393 和 1,205 字符提交遇到同一字段约束。两次复测的首轮材料交付和报告工具菜单均正常。 [P1 历史验收记录](Anthill_P1_Cognitive_Primitives_and_Function_Calling_Implementation_Report.md)
+
+| 处置 | 实施结果 |
+| --- | --- |
+| REPLACE | `contracts/goals.py` 为 REPORT 专用 `ReportRationale` 设暂行上限 4,096 字符。`ReportVerification` 和 `VerificationReport` 共用同一约束。原生 Schema 直接由提交 DTO 生成，SQLite 复原使用保存 DTO。收尾说明和纠正指令读取同一上限。 |
+| RETAIN | `ModelVerificationPlanner.propose_next` 继续复用现有预算、期限和纠偏循环。收尾收到已确认响应且唯一错误为理由过长时，有剩余调用额度可获得一次仅含 `report` 的纠正。理由全文进入正式事件和 GDA 反馈。其他字段上限、引用与版本校验、完整 RCA gate 和总体模型资源限制沿用现有配置。 |
+| DEFER | 真实复验待授权。下一轮本地预检对照了固定输入签名，八份材料、Goal、授权、系统说明和模型参数一致。首轮工具 Schema 的差异限于理由长度及说明。 |
+
+免费验收以生产 Host、MockTransport 和 SQLite 确认 1,200、1,205、1,226、1,393、4,096 字符的报告均可原样持久化并送达 GDA。`PROVISIONAL` 和 `COMPLETED + UNDETERMINED` 保留原评价。4,097 字符被拒时，分别覆盖纠正后送达、再次超限以及最后一次调用耗尽额度三条路径。真实 Provider 请求 0 次，费用 USD 0。 [REPORT 边界与纠偏集成测试](../tests/integration/test_p2_material_visibility.py#L322)
+
+定向回归 99 项通过。运行 `OPENAI_API_KEY=anthill-free-regression .venv/bin/python -m pytest -q --tb=short` 的完整免费回归为 1,261 项通过、1 项跳过，耗时 134.15 秒。 [全量回归日志](../.anthill/ctbench/20261208-p2-hva-report-4096/full-free-regression.log)
+
+代码及测试提交范围为 6 个文件，新增 194 行，删除 10 行，包含本专项依赖的两处 HVA 收尾修复。下一轮真实验收使用当前工作区准备好的本地入口，需另行授权。每轮最多 6 次请求及 USD 0.30 预留，两轮合计 USD 0.60。入口核对冻结 Wire 与运行包 SHA256 `208cdabfd34f22c581fb5d99160f67f61f2f15c71f0210f3ae6516a3b0e67b1d`。
+
+```sh
+runner=.anthill/ctbench/20261208-p2-hva-report-4096/run_fixed_hva.py
+.venv/bin/python "$runner" live-1 --live &&
+  .venv/bin/python "$runner" live-2 --live
+```

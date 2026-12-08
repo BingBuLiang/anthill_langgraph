@@ -7,9 +7,12 @@ import pytest
 from httpx import Response
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+from gda_fixtures import sdk_feedback
+
 from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.contracts.goals import VerificationReport
 from anthill.contracts.network import READ_CLI
 from anthill.network.containerlab import Capture, DockerExecTransport
 
@@ -307,3 +310,148 @@ async def test_unconfirmed_search_stall_keeps_its_stop_reason(tmp_path, monkeypa
         row["status"] == "SKIPPED" and row["code"] == "NO_PROGRESS"
         for event in events(result, "native_tool_batch") for row in event.get("results", [])
     )
+
+
+@pytest.mark.parametrize(("closing_reason", "incomplete", "rationale_case", "length", "judgment"), [
+    ("INVESTIGATION_NO_PROGRESS", False, "valid", 1200, "UNDETERMINED"),
+    ("BUDGET_EXCEEDED", False, "valid", 1205, "UNDETERMINED"),
+    ("BUDGET_EXCEEDED", False, "valid", 1226, "PROVISIONAL"),
+    ("BUDGET_EXCEEDED", False, "valid", 1393, "PROVISIONAL"),
+    ("BUDGET_EXCEEDED", False, "valid", 4096, "UNDETERMINED"),
+    ("BUDGET_EXCEEDED", True, "valid", 1200, "UNDETERMINED"),
+    ("INVESTIGATION_NO_PROGRESS", False, "corrected", 1393, "UNDETERMINED"),
+    ("INVESTIGATION_NO_PROGRESS", False, "still-invalid", 4097, "UNDETERMINED"),
+    ("BUDGET_EXCEEDED", False, "exhausted", 4097, "UNDETERMINED"),
+])
+async def test_hva_closing_delivers_formal_report(
+    tmp_path, monkeypatch, closing_reason, incomplete, rationale_case, length, judgment,
+):
+    install_captures(monkeypatch, {OSPF: b'{"neighbor": "Init"}\n'})
+    stalled = closing_reason == "INVESTIGATION_NO_PROGRESS"
+    first_closing_turn = 3 if stalled else 2
+    expected_turns = first_closing_turn + int(rationale_case in {"corrected", "still-invalid"})
+    should_deliver = rationale_case in {"valid", "corrected"}
+    expected_outcome = "PARTIAL" if incomplete else "COMPLETED"
+    gda_turns = 0
+    hva_turns = 0
+    received = None
+    basis = None
+    unresolved = "The capture does not show the remote state."
+    sentence = "本地邻居处于 Init，单次观测缺少对端状态和持续时间。"
+    rationale = (sentence * ((length + len(sentence) - 1) // len(sentence)))[:length]
+
+    def provider(request):
+        nonlocal gda_turns, hva_turns, received, basis
+        wire, payload = wire_input(request)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
+            hva_turns += 1
+            if hva_turns == 1:
+                [window] = payload["evidence_working_set"]
+                basis = window["evidence_ref"]
+            if hva_turns < first_closing_turn:
+                [window] = payload["evidence_working_set"]
+                return tools_reply("look", restore(window["capture_ref"], byte_range=[0, 3]),
+                                   ("look", restore(window["capture_ref"], byte_range=[3, 6])))
+            assert hva_turns <= expected_turns
+            assert payload["execution_phase"] == "CLOSING"
+            assert payload["closing_reason"] == closing_reason
+            [function] = [tool["function"] for tool in wire["tools"]]
+            assert function["name"] == "report"
+            properties = function["parameters"]["properties"]
+            assert properties["rationale"]["maxLength"] == 4096
+            assert properties["unresolved"]["items"]["maxLength"] == 1200
+            assert "4096" in properties["rationale"]["description"]
+            assert "4096" in payload["action_contract"]
+            budget = payload["progress"]["remaining_budget"]["LLM_CALL"]
+            if hva_turns > first_closing_turn:
+                [(call_id, rejection)] = sdk_feedback(wire["messages"]).items()
+                assert call_id == "call-0" and rejection["tool"] == "report"
+                assert rejection["status"] == "REJECTED"
+                [issue] = rejection["detail"]
+                assert issue["field_path"] == "rationale" and issue["error_type"] == "string_too_long"
+                assert "4096" in issue["message"]
+                assert "rationale" in payload["schema_feedback"]
+                assert "4096" in payload["schema_feedback"]
+                if rationale_case == "corrected":
+                    assert budget == 1
+            elif stalled:
+                feedback = sdk_feedback(wire["messages"])
+                assert feedback["call-0"]["status"] == "REUSED"
+                assert feedback["call-1"] == {
+                    "status": "SKIPPED", "executed": False, "code": closing_reason,
+                }
+                if rationale_case == "corrected":
+                    assert budget == 2
+            else:
+                assert budget == 1
+            submitted_rationale = rationale
+            if rationale_case == "corrected" and hva_turns == first_closing_turn:
+                submitted_rationale = "x" * 4097
+            return tools_reply("report", {
+                "status": judgment, "basis_refs": [basis],
+                "rationale": submitted_rationale,
+                "unresolved": [unresolved],
+                **({"incomplete": True} if incomplete else {}),
+            })
+
+        gda_turns += 1
+        if gda_turns == 1:
+            return tools_reply("observe", cli(OSPF))
+        if gda_turns == 2:
+            return tools_reply("hypothesize", GDA_HYPOTHESES)
+        if gda_turns == 3:
+            hypothesis = payload["context_pack"]["epistemic_state"]["hypotheses"][0]
+            return tools_reply("verify", {
+                "target_hypotheses": [hypothesis["version_ref"]], "coverage": "premise",
+                "question": "Did the peer reach an established adjacency?",
+                "rationale": "Check whether local and remote adjacency states agree.",
+                "reference_cues": [payload["evidence_working_set"][0]["capture_ref"]],
+            })
+        received = payload["feedback"]
+        return tools_reply("respond", {"decision": "abstain", "reason": "The premise remains open."})
+
+    quotas = {BudgetResource.NETWORK_READ: 1}
+    if not stalled:
+        quotas[BudgetResource.LLM_CALL] = 8
+    elif rationale_case == "corrected":
+        quotas[BudgetResource.LLM_CALL] = 11
+    result, store = await run_case(tmp_path, monkeypatch, provider, operations={READ_CLI}, quotas=quotas)
+    assert result.status is CaseStatus.ABSTAINED
+    assert hva_turns == expected_turns
+    with store.transaction(write=False) as tx:
+        persisted = tx.diagnosis_events(result.case_id)
+        assert len(tx.observations(result.case_id)) == 1
+    assert sum(row["kind"] == "verification_assignment" for row in persisted) == 1
+    [report] = [row["payload"] for row in persisted if row["kind"] == "verification_report"]
+    deliveries = [row["payload"] for row in persisted if row["kind"] == "verification_report_delivered"]
+    failures = events(result, "verification_model_failure")
+    if rationale_case == "exhausted":
+        [failure] = failures
+        assert failure["decision"] == "NO_REMAINING_CALLS"
+    elif rationale_case != "valid":
+        assert failures[0]["decision"] == "CORRECT_SCHEMA"
+        assert failures[0]["remaining_assignment_resources"]["LLM_CALL"] >= 1
+        if rationale_case == "still-invalid":
+            assert len(failures) == 2 and failures[1]["decision"] == "REPEATED_SCHEMA_ERROR"
+            assert failures[1]["remaining_assignment_resources"]["LLM_CALL"] >= 1
+        else:
+            assert len(failures) == 1
+    if not should_deliver:
+        assert not deliveries and report.get("report_ref") is None
+        assert received.get("report_ref") is None and received.get("status") is None
+        return
+    [delivered] = deliveries
+    assert report["report_ref"] == received["report_ref"] == delivered["report_ref"]
+    assert report["closing_reason"] == closing_reason
+    assert report["execution_outcome"] == received["execution_outcome"] == expected_outcome
+    assert report["conclusion"] == received["status"] == judgment
+    assert VerificationReport.model_validate(report).rationale == rationale
+    assert report["rationale"] == report["answer"] == received["rationale"] == delivered["rationale"] == rationale
+    assert report["basis_refs"] == received["basis_refs"] == [basis]
+    assert report["unresolved_conditions"] == received["unresolved"] == [unresolved]
+    if stalled:
+        accesses = [row for row in events(result, "verification_action_result")
+                    if row["action_kind"] == "INSPECT_EVIDENCE"]
+        assert [row["access_stalls"] for row in accesses] == [1, 2, 3]

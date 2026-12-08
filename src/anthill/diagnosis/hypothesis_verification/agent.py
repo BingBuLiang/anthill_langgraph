@@ -255,6 +255,10 @@ class HypothesisVerificationAgent:
 
         try:
             while True:
+                if closing_reason is not None:
+                    # A boundary reached by one action ends its investigation batch.
+                    # The next model turn can use the report-only menu.
+                    finish_batch(closing_reason)
                 pending = take_pending()
                 if pending is None and rounds >= self._max_rounds:
                     break

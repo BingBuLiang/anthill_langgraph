@@ -21,6 +21,7 @@ from anthill.contracts.errors import (
     UnsupportedCapability,
 )
 from anthill.contracts.goals import (
+    MAX_REPORT_RATIONALE_LENGTH,
     InspectEvidenceAction,
     InvestigationProgress,
     ReadNetworkAction,
@@ -298,7 +299,8 @@ class ModelVerificationPlanner:
                 self._before_model_call()
                 call.precharged = True
 
-            total = 1 if progress.closing_reason else 1 + self._structured_retries
+            total = 1 + (min(self._structured_retries, 1) if progress.closing_reason
+                         else self._structured_retries)
             for attempt in range(1, total + 1):
                 resources = self._assignment_resources(progress)
                 if resources.get("LLM_CALL") == 1:
@@ -414,13 +416,22 @@ class ModelVerificationPlanner:
                         all(issue.get("retryable") is True for issue in detail)
                         if is_schema else failure.retryable
                     )
+                    remaining_calls = self._assignment_resources(progress).get("LLM_CALL")
+                    closing_correction = (
+                        progress.closing_reason is not None and delivery.confirmed
+                        and remaining_calls is not None and remaining_calls > 0
+                        and len(detail) == 1
+                        and detail[0].get("stage") == "TOOL_ARGUMENT_VALIDATION"
+                        and detail[0].get("field_path") == "rationale"
+                        and detail[0].get("error_type") == "string_too_long"
+                    )
                     if not retryable:
                         decision = "TERMINAL_FAILURE"
-                    elif self._assignment_resources(progress).get("LLM_CALL") == 0:
+                    elif remaining_calls == 0:
                         decision = "NO_REMAINING_CALLS"
                     elif signature is not None and signature in corrections:
                         decision = "REPEATED_SCHEMA_ERROR"
-                    elif attempt >= total:
+                    elif attempt >= total or (progress.closing_reason and not closing_correction):
                         decision = "ATTEMPT_LIMIT"
                     elif is_schema:
                         decision = "CORRECT_SCHEMA"
@@ -442,7 +453,14 @@ class ModelVerificationPlanner:
                         "remaining_case_resources": dict(self._remaining_case_resources()),
                     })
                     if decision == "CORRECT_SCHEMA" and signature is not None:
-                        corrections[signature] = "" if self._exchange else _correction_hint(detail)
+                        if closing_correction:
+                            corrections[signature] = (
+                                "Resubmit report once. Shorten rationale to at most "
+                                f"{MAX_REPORT_RATIONALE_LENGTH} characters. "
+                                "Keep the assessment, supporting references and unresolved conditions."
+                            )
+                        else:
+                            corrections[signature] = "" if self._exchange else _correction_hint(detail)
                         continue
                     if decision == "RETRY_TRANSPORT":
                         transport_retried = True
@@ -568,6 +586,7 @@ class ModelVerificationPlanner:
             payload["closing_reason"] = progress.closing_reason
             payload["action_contract"] = (
                 "Use report with the available evidence and unresolved conditions. "
+                f"Keep rationale within {MAX_REPORT_RATIONALE_LENGTH} characters. "
                 "Use UNDETERMINED when the evidence supports no reliable directional judgment."
             )
         return payload
