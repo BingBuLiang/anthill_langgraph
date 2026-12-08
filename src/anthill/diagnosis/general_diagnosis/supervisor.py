@@ -17,11 +17,12 @@ from anthill.contracts.diagnosis import (
     AlternativeJudgment,
     CliReadProposal,
     ContradictionJudgment,
-    DecisionBasis,
     DiagnosisDecisionProposal,
     DiagnosisReadProposal,
-    FaultAnchor,
+    SelectedMechanism,
     SkillLoadProposal,
+    SymptomExplanation,
+    Text,
 )
 from anthill.contracts.enums import DiagnosisDecision, NextAction
 from anthill.contracts.errors import BudgetExceeded
@@ -45,8 +46,8 @@ from anthill.diagnosis.agents.structured import ModelDelivery, StructuredModel, 
 from anthill.network.capabilities import CapabilityRegistry
 
 TERMINAL_TOOL_GUIDANCE = (
-    "Call respond with decision=abstain when the available assessments "
-    "and configuration grounding cannot support a conclusion."
+    "Call respond alone. Use complete for an independently supported diagnosis, partial for "
+    "grounded findings with unresolved gaps, or abstain when no substantive finding can be submitted."
 )
 
 
@@ -247,47 +248,41 @@ class ReviseScopeAction(StrictModel):
 
 
 class ConcludeAction(StrictModel):
-    """Submit a formal grounded RCA conclusion for Host C1-C5 admission."""
+    """Select the independently supported mechanisms and explain the task symptoms."""
 
     kind: Literal["CONCLUDE"] = "CONCLUDE"
-    selected_hypotheses: tuple[ProposalText, ...] = Field(
-        min_length=1,
-        description="Delivered hypothesis references for the selected mechanisms.",
-    )
-    anchors: tuple[FaultAnchor, ...] = Field(min_length=1)
-    report_refs: tuple[ProposalText, ...] = Field(
-        default=(), max_length=16, description="Applicable delivered full-mechanism HVA REPORT: IDs for each selected hypothesis.",
-    )
-    causal_adequacy: DecisionBasis
-    explained_symptoms: tuple[ProposalText, ...] = Field(min_length=1)
+    summary: Text
+    selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=16)
+    basis: tuple[Text, ...] = Field(min_length=1, max_length=32)
+    explained_symptoms: tuple[Text | SymptomExplanation, ...] = Field(min_length=1, max_length=32)
     alternatives: tuple[AlternativeJudgment, ...] = ()
     contradictions: tuple[ContradictionJudgment, ...] = ()
 
-    def to_decision_proposal(
-        self, *, case_revision: int, scope_revision: int, evidence_version: str,
-    ) -> DiagnosisDecisionProposal:
-        return DiagnosisDecisionProposal(
-            decision=DiagnosisDecision.CONCLUDE,
-            case_revision=case_revision,
-            scope_revision=scope_revision,
-            evidence_version=evidence_version,
-            selected_hypotheses=self.selected_hypotheses,
-            report_refs=self.report_refs,
-            anchors=self.anchors,
-            causal_adequacy=self.causal_adequacy,
-            explained_symptoms=self.explained_symptoms,
-            alternatives=self.alternatives,
-            contradictions=self.contradictions,
-        )
+
+class PartialAction(StrictModel):
+    """State an evidence-grounded diagnosis with remaining causal or localization limits."""
+
+    kind: Literal["PARTIAL"] = "PARTIAL"
+    summary: Text
+    basis: tuple[Text, ...] = Field(min_length=1, max_length=32)
+    hypotheses: tuple[Text, ...] = Field(default=(), max_length=16)
+    reports: tuple[Text, ...] = Field(default=(), max_length=16)
+    unresolved: tuple[Text, ...] = Field(min_length=1, max_length=16)
+    limitations: tuple[Text, ...] = Field(default=(), max_length=16)
+    follow_up: Text | None = None
 
 
 class AbstainAction(StrictModel):
-    """Stop diagnosis with an explicit grounded limitation and optional follow-up."""
+    """Stop with an explicit reason and optional material limits."""
 
     kind: Literal["ABSTAIN"] = "ABSTAIN"
-    reason: ProposalText = Field(description="Explain the material gap that prevents a complete conclusion.")
-    unresolved: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    follow_up: ProposalText | None = None
+    reason: Text
+    limitations: tuple[Text, ...] = Field(default=(), max_length=16)
+    unresolved: tuple[Text, ...] = Field(default=(), max_length=8)
+    follow_up: Text | None = None
+
+
+TerminalAction = ConcludeAction | PartialAction | AbstainAction
 
 
 class CognitionRecorded:
@@ -304,8 +299,7 @@ DiagnosisAction = Annotated[
     | DelegateScopingAction
     | ReviseScopeAction
     | VerifyOpenAction
-    | ConcludeAction
-    | AbstainAction,
+    | TerminalAction,
     Field(discriminator="kind"),
 ]
 
@@ -318,6 +312,7 @@ _NEXT_ACTION_BY_KIND = {
     "INSPECT_EVIDENCE": NextAction.INSPECT_EVIDENCE,
     "DELEGATE_SCOPING": NextAction.DELEGATE_SCOPING,
     "CONCLUDE": NextAction.NONE,
+    "PARTIAL": NextAction.NONE,
     "ABSTAIN": NextAction.NONE,
 }
 
@@ -333,6 +328,8 @@ class _DiagnosisTurnBase(StrictModel):
     def decision(self) -> DiagnosisDecision:
         if isinstance(self.action, ConcludeAction):
             return DiagnosisDecision.CONCLUDE
+        if isinstance(self.action, PartialAction):
+            return DiagnosisDecision.PARTIAL
         if isinstance(self.action, AbstainAction):
             return DiagnosisDecision.ABSTAIN
         return DiagnosisDecision.CONTINUE
@@ -419,7 +416,7 @@ class GeneralDiagnosisAgent:
             tuple[dict[str, str], JsonValue | None],
         ] | None = None,
         review_native_decision: Callable[
-            [ConcludeAction | AbstainAction, int, str | None, tuple[str, str]],
+            [TerminalAction, int, str | None, tuple[str, str]],
             JsonValue | None,
         ] | None = None,
         review_native_action: Callable[
@@ -793,7 +790,7 @@ class GeneralDiagnosisAgent:
                     ) is not None:
                         # Confirmation can settle pending progress after the model has
                         # already seen the investigation menu. Preserve that distinction.
-                        if any(action is not None and not isinstance(action, (ConcludeAction, AbstainAction))
+                        if any(action is not None and not isinstance(action, (ConcludeAction, PartialAction, AbstainAction))
                                for action in actions):
                             results = [
                                 receipts.get(call["id"]) or {
@@ -998,7 +995,7 @@ class GeneralDiagnosisAgent:
             action = turn.action if isinstance(turn, DiagnosisProposal) else turn
             if reasoning_issue is not None or isinstance(action, CognitionRecorded) and reasoning_call is not None:
                 admission_feedback = reasoning_issue
-            elif native and isinstance(action, (ConcludeAction, AbstainAction)) and review_native_decision is not None:
+            elif native and isinstance(action, (ConcludeAction, PartialAction, AbstainAction)) and review_native_decision is not None:
                 admission_feedback = review_native_decision(
                     action, revision, stop_code, (delivery.invocation, calls[selected_index]["id"]),
                 )
@@ -1066,28 +1063,6 @@ class GeneralDiagnosisAgent:
                     candidate_key = dumps(action.model_dump(
                         mode="json", include={"hypothesis_refs", "targets"},
                     ), sort_keys=True)
-                if isinstance(action, ConcludeAction):
-                    candidate = action
-                    candidate_key = dumps({
-                        "hypotheses": sorted(candidate.selected_hypotheses),
-                        "anchors": sorted(
-                            (anchor.hypothesis_ref, anchor.kind, anchor.device, anchor.localization,
-                             anchor.evidence_ref, anchor.destination or "")
-                            for anchor in candidate.anchors
-                        ),
-                        "basis": sorted(candidate.causal_adequacy.evidence_refs),
-                        "symptoms": sorted(candidate.explained_symptoms),
-                        "alternatives": sorted(
-                            (row.hypothesis_ref, row.disposition, row.anchor_evidence_ref or "",
-                             sorted(row.evidence_refs))
-                            for row in candidate.alternatives
-                        ),
-                        "contradictions": sorted(
-                            (row.disposition,
-                             sorted(row.evidence_refs))
-                            for row in candidate.contradictions
-                        ),
-                    }, sort_keys=True)
                 if stop := reject(
                     revision, (detail,), reason, stop_code, action_kind=action.kind,
                     candidate_key=candidate_key,
@@ -1105,9 +1080,10 @@ class GeneralDiagnosisAgent:
                 for failure in tuple(repeat_counts):
                     if failure[0] == action.kind:
                         del repeat_counts[failure]
-            if isinstance(action, ConcludeAction):
-                return DiagnosisStop("CONCLUDE", "Host accepted the diagnosis.",
-                                     DiagnosisDecision.CONCLUDE)
+            if isinstance(action, (ConcludeAction, PartialAction, AbstainAction)):
+                decision = DiagnosisTurn(action=action).decision
+                summary = action.reason if isinstance(action, AbstainAction) else action.summary
+                return DiagnosisStop(stop_code or action.kind, summary, decision)
             if isinstance(action, VerifyOpenAction):
                 if verify_hypothesis is None:
                     raise RuntimeError("Verification dispatcher is unavailable")
@@ -1146,8 +1122,6 @@ class GeneralDiagnosisAgent:
                 feedback = None
             elif isinstance(action, CognitionRecorded):
                 feedback = None
-            elif isinstance(action, AbstainAction):
-                return DiagnosisStop(stop_code or "ABSTAIN", action.reason)
             if native_exchange and reasoning_call is None:
                 native_exchange[selected_index + 2]["content"] = to_json({
                     "status": "admitted", "executed": True, "committed": True,

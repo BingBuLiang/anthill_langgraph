@@ -289,15 +289,19 @@ def recover_diagnosis_trace(
         )
         reason = terminal_event.get("reason") if isinstance(terminal_event, dict) else None
         rendered = None
+        presentation_error = None
         if case and result:
-            rendered = render_diagnosis_result(result, case.task.output_spec, case.task)
+            try:
+                rendered = render_diagnosis_result(result, case.task.output_spec, case.task)
+            except Exception as exc:
+                presentation_error = f"{type(exc).__name__}: {exc}"
         elif case and isinstance(reason, str):
             rendered = render_diagnosis_stop(
                 case.status, reason, partial if isinstance(partial, dict) else {},
             )
         projection = project(tx, case, events) if case is not None and project else None
         current_partial = None
-        if case is not None and case.status is CaseStatus.ABSTAINED and projection is not None:
+        if case is not None and result is None and case.status is CaseStatus.ABSTAINED and projection is not None:
             current_partial = dict(partial or {})
             current_partial.update(
                 supporting_spans=projection["supporting_spans"],
@@ -315,7 +319,8 @@ def recover_diagnosis_trace(
                 rendered = None
                 current_refs = {
                     row["report_ref"] for row in projection["verification_reports"]
-                    if row["eligible_for_rca"]
+                    if (row["eligible_for_rca"] if result.diagnostic_decision == "complete"
+                        else row["applicable"] and row["delivered"])
                 }
                 invalid_result_refs.extend(sorted(set(result.proposal.report_refs) - current_refs))
         return {
@@ -328,6 +333,8 @@ def recover_diagnosis_trace(
                 } else "INCOMPLETE"
             ),
             "diagnosis_result": result.model_dump(mode="json") if result else None,
+            "diagnostic_decision": result.diagnostic_decision if result else None,
+            "presentation_error": presentation_error,
             "rendered_answer": rendered,
             "partial_diagnosis": partial,
             "result_applicability": (

@@ -164,6 +164,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         if turn == 3:
             window = next(row for row in payload["evidence_working_set"] if needle in row["text"])
             refs["gda_receipt"] = "receipt:" + window["receipt_id"]
+            refs["gda_span"] = window["evidence_ref"]
             hypotheses = [{
                 "mechanism": "The ingress policy rejects the target route before candidate selection.",
                 "rationale": "An ingress policy could account for the missing route.",
@@ -242,19 +243,20 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 "anchors": [{
                     "hypothesis_ref": selected, "kind": "CONFIGURATION", "device": "CE",
                     "localization": LOCALIZATION, "evidence_ref": refs["anchor"],
-                    "span_ref": {"source": refs["observation"], "quote": needle},
+                    "span_ref": refs["gda_span"], "entry": needle, "object": "FROM-ISP",
                     "contribution": "Rejects the route before candidate selection.",
                 }],
-                "causal_adequacy": {"rationale": rationale, "evidence_refs": [refs["anchor"]]},
+                "causal_adequacy": {"rationale": rationale, "evidence_refs": [refs["gda_span"]]},
                 "explained_symptoms": ["symptom-1"],
             })
         assert turn == (8 if scenario == "scope_revised" else 7)
         assert payload["admission_feedback"]["code"] in {
             "RCA_INDEPENDENT_HVA_REPORT_REQUIRED", "RCA_CONTESTED_MECHANISM",
-            "REASONING_CONTEXT_CHANGED", "EVIDENCE_STALE", "RCA_UNEXPLAINED_SYMPTOMS",
+            "REASONING_CONTEXT_CHANGED", "EVIDENCE_STALE", "EVIDENCE_SPAN_STALE", "RCA_SYMPTOM_ID_REQUIRED",
         }
         if scenario == "unexplained":
-            assert payload["admission_feedback"]["code"] == "RCA_UNEXPLAINED_SYMPTOMS"
+            assert any(row["code"] == "RCA_UNEXPLAINED_SYMPTOMS"
+                       for row in payload["admission_feedback"]["errors"])
             return tools_reply("abstain", {
                 "reason": "The remaining symptom requires a separate explanation.",
                 "unresolved": ["No observation establishes the cause of the second symptom."],
@@ -368,7 +370,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         assert result.diagnosis_result.anchor_bindings[refs["hypothesis"]].span is not None
     else:
         assert result.status == CaseStatus.ABSTAINED, result.rendered_answer
-        assert result.diagnosis_result is None
+        assert result.diagnosis_result.diagnostic_decision == "abstain"
     assert export_graphs(store.path, result.case_id, tmp_path / "graphs") == {}
     graph_path = tmp_path / "graphs" / "cognition_graph.json"
     export = json.loads(graph_path.read_text())
@@ -377,7 +379,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
     assert {node["kind"] for node in export["cognition_graph"]["nodes"]} <= {
         "claim", "hypothesis", "evidence",
     }
-    if result.diagnosis_result:
+    if result.diagnosis_result.diagnostic_decision == "complete":
         anchor = export["diagnosis_result"]["anchor_bindings"][refs["hypothesis"]]
         assert anchor["observation_id"] == refs["observation"]
         assert anchor["span"]["stream"] == "stdout"
@@ -394,7 +396,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         assert relation["target"]["ref"] == refs["claim"]
         assert relation["source"]["ref"] == refs["hva_receipt"]
     if scenario == "unexplained":
-        assert export["partial_diagnosis"]["unresolved"] == [
+        assert export["diagnosis_result"]["proposal"]["limitations"] == [
             "No observation establishes the cause of the second symptom.",
         ]
     restarted = VerificationCaseApplication(
@@ -519,6 +521,10 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                     "request": inspect_stdout(refs["source"], needle)["request"],
                 })
             if len(gda) == 5:
+                refs["gda_span"] = next(
+                    row["evidence_ref"] for row in payload["evidence_working_set"]
+                    if needle in row["text"]
+                )
                 bound = next(
                     row["version_ref"] for row in payload["context_pack"]["epistemic_state"]["hypotheses"]
                     if row["ref"] == refs["hypothesis"]
@@ -528,10 +534,10 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                     "anchors": [{
                         "hypothesis_ref": bound, "kind": "CONFIGURATION", "device": "CE",
                         "localization": LOCALIZATION, "evidence_ref": refs["raw"],
-                        "span_ref": {"source": refs["source"], "quote": needle},
+                        "span_ref": refs["gda_span"], "entry": needle, "object": "FROM-ISP",
                         "contribution": "The ingress action applies to the destination route.",
                     }],
-                    "causal_adequacy": {"rationale": rationale, "evidence_refs": [refs["raw"]]},
+                    "causal_adequacy": {"rationale": rationale, "evidence_refs": [refs["gda_span"]]},
                     "explained_symptoms": ["symptom-1"],
                 })
             assert len(gda) == 6 and not support
@@ -612,7 +618,8 @@ async def test_accepted_open_goal_with_no_read_budget_is_blocked_without_handoff
     result, store = await run_case(
         tmp_path, monkeypatch, provider, quotas={BudgetResource.NETWORK_READ: 0},
     )
-    assert result.status == CaseStatus.ABSTAINED and result.diagnosis_result is None
+    assert result.status == CaseStatus.ABSTAINED
+    assert result.diagnosis_result.diagnostic_decision == "abstain"
     [requested] = events(result, "verification_requested")
     assert not events(result, "verification_started")
     [report] = events(result, "verification_report")
@@ -646,12 +653,12 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
             "anchors": [{
                 "hypothesis_ref": ref, "kind": "CONFIGURATION", "device": "CE",
                 "localization": line, "evidence_ref": observations["raw"],
-                "span_ref": {"source": observations["source"], "quote": line},
+                "span_ref": observations["span"], "entry": line, "object": ("FROM-ISP" if line.startswith("route-map") else "router bgp 65000"),
                 "contribution": mechanism,
             } for mechanism, ref in hypotheses.items() for line in [mechanisms[mechanism]]],
             "causal_adequacy": {
                 "rationale": "The configured peer binding and matching policy jointly explain the symptom.",
-                "evidence_refs": [observations["raw"]],
+                "evidence_refs": [observations["span"]],
             },
             "explained_symptoms": ["symptom-1"],
         })
@@ -694,6 +701,10 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
                 "request": inspect_stdout(raw["observation_id"], "FROM-ISP")["request"],
             })
         if general == 3:
+            observations["span"] = next(
+                row["evidence_ref"] for row in payload["evidence_working_set"]
+                if all(line in row["text"] for line in mechanisms.values())
+            )
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "mechanism": mechanism, "rationale": "Investigate whether the configuration explains the symptom.",
                 "fault_targets": ["CE"],

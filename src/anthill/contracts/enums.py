@@ -65,6 +65,8 @@ class DiagnosisDecision(StrEnum):
     ABSTAIN = "ABSTAIN"
     """提议弃权（当前无法收敛且继续取证已无收益，提请 Host 裁决）。"""
 
+    PARTIAL = "PARTIAL"
+
 
 class NextAction(StrEnum):
     """CONTINUE 后的下一跳动作类型。

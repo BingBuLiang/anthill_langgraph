@@ -182,6 +182,15 @@ class DiagnosisDecisionProposal(StrictModel):
     contradictions: tuple[ContradictionJudgment, ...] = ()
     investigation_value: Text | None = None
     follow_up: Text | None = None
+    summary: Text | None = None
+    basis: tuple[Text, ...] = ()
+    unresolved: tuple[Text, ...] = ()
+    limitations: tuple[Text, ...] = ()
+    symptom_explanations: tuple[SymptomExplanation, ...] = ()
+    hypothesis_bindings: tuple[BoundRef, ...] = ()
+    mechanism_versions: dict[str, int] = {}
+    reports_by_hypothesis: dict[str, tuple[str, ...]] = {}
+    report_fingerprints: dict[str, str] = {}
 
 
 class DiagnosisResult(StrictModel):
@@ -198,6 +207,16 @@ class DiagnosisResult(StrictModel):
     evidence_versions: dict[str, VersionAnchor]
     evidence_ids: tuple[str, ...] = ()
     basis_bindings: tuple[DiagnosisBasisBinding, ...] = ()
+    action_identity: tuple[str, str] | None = None
+    action_digest: str | None = None
     config_epoch: str | None = None
     semantic_profile_digests: tuple[str, ...] = ()
     host_admission: Literal["ACCEPTED_GROUNDED_AGENT_JUDGMENT"] = "ACCEPTED_GROUNDED_AGENT_JUDGMENT"
+
+    @property
+    def diagnostic_decision(self) -> Literal["complete", "partial", "abstain"]:
+        return {
+            DiagnosisDecision.CONCLUDE: "complete",
+            DiagnosisDecision.PARTIAL: "partial",
+            DiagnosisDecision.ABSTAIN: "abstain",
+        }[self.proposal.decision]

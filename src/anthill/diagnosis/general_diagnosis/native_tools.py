@@ -9,7 +9,7 @@ from pydantic import Field, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
-from anthill.contracts.diagnosis import CliReadProposal
+from anthill.contracts.diagnosis import CliReadProposal, Text
 from anthill.contracts.evidence_access import QueryTopologyAction
 from anthill.contracts.goals import ProposalText, VerificationPurpose
 from anthill.contracts.network import READ_CLI
@@ -40,6 +40,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     FullMechanism,
     InspectEvidenceDiagnosisAction,
     LoadSkillDiagnosisAction,
+    PartialAction,
     ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
     ReviseScopeAction,
@@ -142,7 +143,15 @@ _ACTIONS = {
     "verify": Verify,
 }
 _GRAPH_TOOLS = {"hypothesize", "revise", "claim", "relate"}
-_DECISIONS = {"complete": ConcludeAction, "abstain": AbstainAction}
+
+
+class AbstainResponse(StrictModel):
+    summary: Text
+    limitations: tuple[Text, ...] = Field(default=(), max_length=16)
+    follow_up: Text | None = None
+
+
+_DECISIONS = {"complete": ConcludeAction, "partial": PartialAction, "abstain": AbstainResponse}
 
 
 def diagnosis_native_tools(payload: dict) -> list[dict]:
@@ -150,15 +159,8 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
     view = payload.get("context_pack") or {}
     availability = view.get("action_availability") or {}
     names = set(_ACTIONS)
-    decisions = _DECISIONS
     if payload.get("final_turn"):
         names.clear()
-        readiness = view.get("conclusion_readiness")
-        if readiness is not None and not any(
-            row.get("e_gate") == "SATISFIED"
-            for row in readiness.values()
-        ):
-            decisions = {"abstain": AbstainAction}
     if availability.get("verify", {}).get("available") is False:
         names.discard("verify")
     operations = view.get("task_constraints", {}).get("allowed_operations", ())
@@ -195,8 +197,9 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
             "name": name, "description": description, "parameters": parameters,
         }})
     branches, definitions = [], {}
-    for decision, model in decisions.items():
-        schema = function_tool("respond", model, "", "kind")["function"]["parameters"]
+    for decision, model in _DECISIONS.items():
+        bound = ("kind",) if "kind" in model.model_fields else ()
+        schema = function_tool("respond", model, "", *bound)["function"]["parameters"]
         definitions.update(schema.pop("$defs", {}))
         schema.pop("description", None)
         schema["properties"]["decision"] = {"const": decision}
@@ -204,7 +207,7 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         branches.append(schema)
     result.append({"type": "function", "function": {
         "name": "respond",
-        "description": "Finish with a fully supported RCA or an explicit abstention. Call alone.",
+        "description": "Submit a complete diagnosis, a grounded partial diagnosis, or abstain. Call alone.",
         "parameters": compact_schema({"type": "object", "oneOf": branches, "$defs": definitions}),
     }})
     return result
@@ -261,20 +264,8 @@ def diagnosis_native_actions(
     special = {"respond", *_GRAPH_TOOLS}
     names = tuple(call["function"]["name"] for call in calls)
     split_hint = PROPOSAL_CALL_ORDER if "hypothesize" in names else ""
-    decisions = {
-        branch["properties"]["decision"]["const"]
-        for row in tools if row["function"]["name"] == "respond"
-        for branch in row["function"]["parameters"]["oneOf"]
-    }
-
-    def bind(name: str, arguments: dict) -> NativeDiagnosisCall:
-        action = bind_diagnosis_action(name, arguments)
-        if isinstance(action, ConcludeAction) and "complete" not in decisions:
-            raise tool_failure("DECISION_NOT_EXPOSED", "decision", "Complete diagnosis is unavailable in this turn.")
-        return action
-
     return validate_native_actions(
-        calls, exposed_tools(tools), bind,
+        calls, exposed_tools(tools), bind_diagnosis_action,
         first_action=first_action, role="diagnosis", audit=audit,
         case_id=case_id, capabilities=capabilities,
         check_batch=(
@@ -300,9 +291,15 @@ def bind_diagnosis_action(name: str, args: dict) -> NativeDiagnosisCall:
     if name == "respond":
         decision = args.get("decision")
         if not isinstance(decision, str) or decision not in _DECISIONS:
-            raise tool_failure("INVALID_DECISION", "decision", "Use complete or abstain.")
+            raise tool_failure("INVALID_DECISION", "decision", "Use complete, partial, or abstain.")
         model = _DECISIONS[decision]
-        return validate_arguments(model, {key: value for key, value in args.items() if key != "decision"},
+        fields = {key: value for key, value in args.items() if key != "decision"}
+        if model is AbstainResponse:
+            response = validate_arguments(AbstainResponse, fields)
+            return AbstainAction(
+                reason=response.summary, limitations=response.limitations, follow_up=response.follow_up,
+            )
+        return validate_arguments(model, fields,
                                   kind=model.model_fields["kind"].default)
     if name == "observe":
         request = observe_request(args)

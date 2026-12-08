@@ -254,19 +254,24 @@ async def run_diagnosis(
         trace.append("collaboration_budget_interrupted", {}, commit=session.persist_budget)
         raise
     except Exception as exc:
-        if session.conclusion_result is not None:
+        if str(exc) == "DIAGNOSIS_COMMIT_UNCONFIRMED":
             raise
-        # Keep the first engineering failure if SQLite also cannot record it.
-        try:
-            set_protected_resources(budget, "verification", {})
-            set_protected_resources(budget, "settlement", {})
-            session.persist_failure(exc)
-        except (SQLiteError, ContractViolation):
-            raise exc from None
-        failure_already_persisted = True
-        stop = DiagnosisStop(
-            "DIAGNOSIS_HOST_FAILED", str(exc), failure_stage="HOST_EXECUTION",
-        )
+        if session.conclusion_result is not None:
+            stop = DiagnosisStop(
+                "POST_COMMIT_EXECUTION_FAILED", str(exc), failure_stage="HOST_EXECUTION",
+            )
+        else:
+            # Keep the first engineering failure if SQLite also cannot record it.
+            try:
+                set_protected_resources(budget, "verification", {})
+                set_protected_resources(budget, "settlement", {})
+                session.persist_failure(exc)
+            except (SQLiteError, ContractViolation):
+                raise exc from None
+            failure_already_persisted = True
+            stop = DiagnosisStop(
+                "DIAGNOSIS_HOST_FAILED", str(exc), failure_stage="HOST_EXECUTION",
+            )
 
     finally:
         if admission is not None:

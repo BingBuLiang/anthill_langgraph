@@ -326,6 +326,14 @@ def render_diagnosis_result(
     result: DiagnosisResult, output: OutputSpec | None, task: TaskContract | None = None,
 ) -> str:
     """Project committed fields and explicit task assignments without changing the result."""
+    if result.diagnostic_decision != "complete":
+        proposal = result.proposal
+        return "\n".join((
+            proposal.summary or "",
+            *(f"Unresolved: {item}" for item in proposal.unresolved),
+            *(f"Limitation: {item}" for item in proposal.limitations),
+            *((f"Follow-up: {proposal.follow_up}",) if proposal.follow_up else ()),
+        ))
     anchors = result.proposal.anchors
     if output is not None and output.fault_reasons_by_locator:
         return "\n".join(
@@ -373,7 +381,8 @@ def render_diagnosis_result(
         f"Evidence IDs: {', '.join(result.evidence_ids) or '(none)'}",
         f"Config Epoch: {result.config_epoch or '(none)'}",
     ))
-    return "\n".join((conclusion, *details))
+    summary = result.proposal.summary
+    return "\n".join((*((summary,) if summary else ()), conclusion, *details))
 
 def render_diagnosis_stop(
     status: CaseStatus, reason: str, partial: Mapping[str, JsonValue],

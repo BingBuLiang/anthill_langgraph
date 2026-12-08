@@ -247,11 +247,15 @@ class DomainTransaction:
         current = self.get(case.case_id)
         _check_cas(int(current.revision == expected_revision), "CASE", case.case_id)
         result = case.diagnosis_result
-        if (current.status is not CaseStatus.RUNNING or case.status is not CaseStatus.COMPLETED
+        expected_status = {
+            DiagnosisDecision.CONCLUDE: CaseStatus.COMPLETED,
+            DiagnosisDecision.PARTIAL: CaseStatus.COMPLETED,
+            DiagnosisDecision.ABSTAIN: CaseStatus.ABSTAINED,
+        }.get(result.proposal.decision) if result else None
+        if (current.status is not CaseStatus.RUNNING or case.status is not expected_status
             or result is None or result.case_id != case.case_id
             or result.case_revision != case.revision
             or result.proposal.case_revision != expected_revision
-            or result.proposal.decision is not DiagnosisDecision.CONCLUDE
             or result.proposal.scope_revision != self.scope(case.case_id).revision
         ):
             raise ContractViolation("INVALID_FORMAL_CONCLUSION_COMMIT")
@@ -260,6 +264,8 @@ class DomainTransaction:
             audit.get("kind") != "diagnosis_turn" or not isinstance(payload, dict)
             or payload.get("proposal") != result.proposal.model_dump(mode="json")
             or payload.get("host_admission") != result.host_admission
+            or result.action_identity != (payload.get("invocation"), payload.get("tool_call_id"))
+            or not result.action_digest or payload.get("action_digest") != result.action_digest
         ):
             raise ContractViolation("DECISION_AUDIT_MISMATCH")
         versions = {item.evidence_id: item.version for item in self.evidence(case.case_id)}

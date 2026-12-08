@@ -121,7 +121,7 @@ def finalize_diagnosis(
     failure_already_persisted: bool = False,
 ) -> CaseRunResult:
     status = (
-        CaseStatus.COMPLETED
+        session.case.status
         if session.conclusion_result is not None
         else CaseStatus.FAILED
         if stop.failure_stage is not None
@@ -178,6 +178,16 @@ def finalize_diagnosis(
         report_wire(report) for report in session.completed_reports.values()
         if report.report_ref in delivered
     ]
+    result = session.conclusion_result
+    presentation_error = None
+    if result:
+        try:
+            rendered = render_diagnosis_result(result, session.case.task.output_spec, session.case.task)
+        except Exception as exc:
+            rendered = None
+            presentation_error = f"{type(exc).__name__}: {exc}"
+    else:
+        rendered = render_diagnosis_stop(status, stop.reason, partial)
     session.trace.append(
         "diagnosis_stopped",
         {
@@ -186,9 +196,11 @@ def finalize_diagnosis(
             "stop_code": stop.code,
             "terminal_action": terminal_action,
             "system_stop_code": system_stop_code,
+            "diagnostic_decision": result.diagnostic_decision if result else None,
+            **({"presentation_error": presentation_error} if presentation_error else {}),
             **({"failure_stage": stop.failure_stage} if stop.failure_stage else {}),
             **({"interaction_error": stop.interaction_error} if stop.interaction_error else {}),
-            "partial_diagnosis": partial if status is not CaseStatus.COMPLETED else None,
+            "partial_diagnosis": partial if session.conclusion_result is None else None,
             "consecutive_no_progress": no_progress,
             "consecutive_rejections": consecutive_rejections,
             "verification_budget_used": {
@@ -215,14 +227,10 @@ def finalize_diagnosis(
             else f"diagnosis-trace:{session.case.case_id}"
         ),
         diagnosis_result=session.conclusion_result,
-        partial_diagnosis=partial if status is not CaseStatus.COMPLETED else None,
-        rendered_answer=(
-            render_diagnosis_result(
-                session.conclusion_result, session.case.task.output_spec, session.case.task
-            )
-            if session.conclusion_result
-            else render_diagnosis_stop(status, stop.reason, partial)
-        ),
+        diagnostic_decision=result.diagnostic_decision if result else None,
+        presentation_error=presentation_error,
+        partial_diagnosis=partial if session.conclusion_result is None else None,
+        rendered_answer=rendered,
         context_pack=final_pack,
         diagnosis_trace=tuple(session.trace.events),
     )

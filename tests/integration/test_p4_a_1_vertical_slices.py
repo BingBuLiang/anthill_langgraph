@@ -152,15 +152,17 @@ class DirectRouteModel:
 
     def conclusion(self, payload, report_ref=None):
         [hypothesis] = payload["committed_hypothesis_refs"]
+        # A raw capture is a locator. Adopt the excerpt actually delivered to GDA.
+        span = getattr(self, "gda_span", None)
         return {
             "selected_hypotheses": [hypothesis],
             "report_refs": [report_ref] if report_ref else [],
             "anchors": [{"hypothesis_ref": hypothesis, "kind": "NON_CONFIGURATION", "device": "CE",
                          "localization": "CE route or policy entry", "evidence_ref": self.evidence_id,
-                         "contribution": "Route observed"}],
+                         "span_ref": span, "contribution": "Route observed"}],
             "causal_adequacy": {
                 "rationale": "Route explains observation",
-                "evidence_refs": ["ev:missing" if self.invalid else self.evidence_id],
+                "evidence_refs": ["ev:missing" if self.invalid else span or self.evidence_id],
             },
             "explained_symptoms": ["symptom-1"],
         }
@@ -192,7 +194,14 @@ class DirectRouteModel:
         assert role == "diagnosis.general"
         self.roles.append(role)
         self.calls += 1
-        return self.general_action(native_payload(messages))
+        payload = native_payload(messages)
+        if span := next((
+            row.get("evidence_ref") for row in payload.get("evidence_working_set", ())
+            if row.get("observation_id") == getattr(self, "observation_id", None)
+            and self.prefix in row["text"]
+        ), None):
+            self.gda_span = span
+        return self.general_action(payload)
 
 
 class IndependentRouteModel(DirectRouteModel):
@@ -246,7 +255,7 @@ async def test_direct_evidence_decision_and_invalid_basis(tmp_path, invalid):
     assert ("diagnosis.verifier" in model.roles) is not invalid
     if invalid:
         assert result.status is CaseStatus.ABSTAINED
-        assert result.diagnosis_result is None
+        assert result.diagnosis_result.diagnostic_decision == "abstain"
         assert any("EVIDENCE_NOT_FOUND" in str(row["payload"]) for row in result.diagnosis_trace
                    if row["kind"] == "diagnosis_turn_rejected")
     else:

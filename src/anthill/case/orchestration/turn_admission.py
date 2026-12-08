@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from functools import partial
+from hashlib import sha256
 from typing import Protocol
 
 from pydantic import JsonValue, ValidationError
@@ -17,8 +18,7 @@ from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,
 )
 from anthill.case.orchestration.decision_admission import (
-    admit_conclusion,
-    bind_decision_basis,
+    admit_response,
     evidence_version,
 )
 from anthill.case.orchestration.diagnosis_read import (
@@ -38,7 +38,7 @@ from anthill.case.orchestration.read_coordinator import (
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.budget import protected_resources
 from anthill.case.orchestration.report_admission import (
-    delivered_report_refs, report_matches_delivery, report_wire, require_independent_reports,
+    delivered_report_refs, report_matches_delivery, report_wire,
 )
 from anthill.case.references import ReferenceIssue, canonical_ref, note_topology_delivery
 from anthill.case.sqlite_store import DomainTransaction
@@ -75,6 +75,8 @@ from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.general_diagnosis.supervisor import (
     AbstainAction,
     ConcludeAction,
+    PartialAction,
+    TerminalAction,
     DelegateScopingAction,
     DiagnosisAction,
     DiagnosisProposal,
@@ -87,7 +89,6 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     FullMechanism,
     VerifyOpenAction,
 )
-from anthill.evidence.observations import InMemoryObservationStore
 
 
 @dataclass(frozen=True)
@@ -211,15 +212,98 @@ class TurnAdmissionService:
         return refs, None
 
     def review_native_decision(
-        self, action: ConcludeAction | AbstainAction, revision: int, required_stop: str | None,
+        self, action: TerminalAction, revision: int, required_stop: str | None,
         tool_call: tuple[str, str],
     ) -> JsonValue | None:
+        session = self.session
+        digest = sha256(action.model_dump_json().encode()).hexdigest()
+        if result := session.case.diagnosis_result:
+            if result.action_identity == tool_call and result.action_digest == digest:
+                return None
+            return {"stage": "HOST_ADMISSION", "code": "CASE_ALREADY_FINALIZED",
+                    "reason": "The Case already has a formal response.", "retryable": False}
+
+        session.refresh_projection_evidence()
+        authority_kinds = {"cognition_committed", "verification_report", "verification_report_delivered"}
+        authority = tuple(row for row in session.trace.events if row["kind"] in authority_kinds)
         try:
-            self.session.refresh_projection_evidence()
             self._require_response_snapshot()
+            if isinstance(action, ConcludeAction):
+                journal_reports = {
+                    row["payload"].get("report_ref") for row in authority
+                    if row["kind"] == "verification_report" and row["payload"].get("report_ref")
+                }
+                if journal_reports != {
+                    row.report_ref for row in session.completed_reports.values() if row.report_ref
+                }:
+                    raise ContractViolation("DECISION_REPORT_AUTHORITY_UNSYNCHRONIZED")
+            turn = DiagnosisTurn(action=action)
+            candidate, issue = admit_response(
+                self.projector, turn, action_identity=tool_call, action_digest=digest,
+                validate_conclusion=self.validate_conclusion,
+            )
         except ContractViolation as exc:
-            return self._reasoning_rejection(exc, revision, tool_call)
-        return self.review_turn(action, revision, required_stop, tool_call=tool_call)
+            if str(exc) == "DECISION_ANCHOR_ARCHIVE_INTEGRITY":
+                raise
+            return self._reasoning_rejection(exc, revision, tool_call, extra={"committed": False})
+        if issue is not None:
+            session.trace.append("diagnosis_turn_rejected", {
+                "diagnosis_revision": revision, "invocation": tool_call[0], "tool_call_id": tool_call[1],
+                "reason": issue["reason"], "admission_issue": issue,
+            })
+            return issue
+        assert candidate is not None
+        status = CaseStatus.ABSTAINED if isinstance(action, AbstainAction) else CaseStatus.COMPLETED
+        completed = session.case.advance(status, result=candidate)
+        previous_budget_revision = session.budget_revision
+        def validate_snapshot(tx: DomainTransaction) -> None:
+            self._require_response_snapshot(tx)
+            if tuple(row for row in tx.diagnosis_events(session.case.case_id)
+                     if row["kind"] in authority_kinds) != authority:
+                raise ContractViolation("DECISION_REPORT_OR_COGNITION_AUTHORITY_CHANGED")
+            session.persist_budget(tx)
+
+        payload = {
+            "action": action.model_dump(mode="json"),
+            "diagnosis_revision": revision,
+            "invocation": tool_call[0], "tool_call_id": tool_call[1], "action_digest": digest,
+            "decision": turn.decision.value, "diagnostic_decision": candidate.diagnostic_decision,
+            "proposal": candidate.proposal.model_dump(mode="json"),
+            "host_admission": candidate.host_admission,
+            "closing_trigger": required_stop,
+        }
+        try:
+            session.trace.append("diagnosis_turn", payload, completion=completed, commit=validate_snapshot)
+        except Exception as exc:
+            if session.store is None:
+                raise
+            # Only the authoritative response, keyed to this action, can settle a lost acknowledgement.
+            try:
+                with session.store.transaction(write=False) as tx:
+                    saved = tx.get(session.case.case_id)
+                    revision_on_disk, _ = tx.budget(session.case.case_id, "VERIFICATION")
+                    events = tx.diagnosis_events(session.case.case_id)
+            except Exception:
+                raise ContractViolation("DIAGNOSIS_COMMIT_UNCONFIRMED") from exc
+            session.budget_revision = revision_on_disk
+            if saved.diagnosis_result != candidate:
+                session.budget_revision = previous_budget_revision
+                if isinstance(exc, ContractViolation) and str(exc) in {
+                    "DECISION_REPORT_OR_COGNITION_AUTHORITY_CHANGED",
+                    "DECISION_EVIDENCE_CHANGED", "REASONING_CONTEXT_CHANGED",
+                    "MODEL_CASE_CONTEXT_CHANGED", "DIAGNOSIS_READ_SCOPE_CHANGED",
+                    "TOPOLOGY_CONTEXT_CHANGED",
+                }:
+                    if saved != session.case or events != tuple(session.trace.events):
+                        session.decision_conflict = True
+                    session.trace.events[:] = events
+                    return self._reasoning_rejection(exc, revision, tool_call, extra={"committed": False})
+                raise
+            completed = saved
+            session.trace.events[:] = events
+        session.case, session.conclusion_result = completed, candidate
+        session.approved_turn = turn.model_copy(update={"decision_proposal": candidate.proposal})
+        return None
 
     def review_native_action(
         self, action: DiagnosisAction, revision: int, required_stop: str | None,
@@ -272,6 +356,10 @@ class TurnAdmissionService:
         tool_call: tuple[str, str] | None = None,
     ) -> JsonValue | None:
         action = incoming.action if isinstance(incoming, DiagnosisProposal) else incoming
+        if isinstance(action, (ConcludeAction, PartialAction, AbstainAction)):
+            return self.review_native_decision(
+                action, revision, required_stop, tool_call or (f"structured:{revision}", action.kind),
+            )
         turn = DiagnosisTurn(action=action)
         session = self.session
         session.refresh_projection_evidence()
@@ -280,7 +368,7 @@ class TurnAdmissionService:
         )
         if isinstance(
             turn.action,
-            (ConcludeAction, VerifyOpenAction, DelegateScopingAction),
+            (VerifyOpenAction, DelegateScopingAction),
         ):
             if self.projector.model_snapshot is None:
                 raise RuntimeError("Missing model input snapshot")
@@ -361,36 +449,6 @@ class TurnAdmissionService:
                     targets=action.targets,
                 )
                 turn = turn.model_copy(update={"verification_goal": request})
-            if isinstance(turn.action, ConcludeAction):
-                assert self.projector.model_snapshot is not None
-                bound = tuple(
-                    self.bind_hypothesis(ref, f"selected_hypotheses[{index}]").ref
-                    for index, ref in enumerate(turn.action.selected_hypotheses)
-                )
-                decision = turn.action.model_copy(update={
-                    "selected_hypotheses": bound,
-                    "anchors": tuple(
-                        row.model_copy(update={"hypothesis_ref": self.bind_hypothesis(
-                            row.hypothesis_ref, f"anchors[{index}].hypothesis_ref",
-                        ).ref})
-                        for index, row in enumerate(turn.action.anchors)
-                    ),
-                    "alternatives": tuple(
-                        row.model_copy(update={"hypothesis_ref": self.bind_hypothesis(
-                            row.hypothesis_ref, f"alternatives[{index}].hypothesis_ref",
-                        ).ref})
-                        for index, row in enumerate(turn.action.alternatives)
-                    ),
-                })
-                turn = turn.model_copy(
-                    update={
-                        "decision_proposal": decision.to_decision_proposal(
-                            case_revision=self.projector.model_snapshot[0],
-                            scope_revision=self.projector.model_snapshot[1],
-                            evidence_version=self.projector.model_snapshot[2],
-                        )
-                    }
-                )
         except (ContractViolation, ValidationError) as exc:
             reason = (
                 str(exc)
@@ -461,7 +519,6 @@ class TurnAdmissionService:
         if turn.verification_goal is not None:
             payload["verification_goal_id"] = f"goal:{session.case.case_id}:{revision}:1"
         proposal = turn.decision_proposal
-        candidate_result = None
         admitted_read = None
         if verdict is None:
             try:
@@ -474,7 +531,6 @@ class TurnAdmissionService:
                     targets = self.progress.activity_devices(activity)
                     if targets and set(targets) <= set(self.progress.stalled_devices):
                         raise ContractViolation("INVESTIGATION_SWITCH_DEVICE_REQUIRED")
-                state = self.projector.current_epistemic()
                 if isinstance(action, ReadNetworkDiagnosisAction):
                     admitted_read = self.read_coordinator.prepare_read(
                         action.request,
@@ -532,127 +588,56 @@ class TurnAdmissionService:
                         f"scoping:{session.case.case_id}:{session.case.revision + 1}"
                     )
                     payload["parent_action_id"] = f"diagnosis:{revision}"
-                if proposal is not None:
-                    current_input = self.projector.decision_input(context)
-                    if proposal.case_revision != session.case.revision:
-                        raise ContractViolation("DECISION_CASE_REVISION_MISMATCH")
-                    if proposal.scope_revision != session.scope.revision:
-                        raise ContractViolation("DECISION_SCOPE_REVISION_MISMATCH")
-                    if proposal.evidence_version != current_input.evidence_version:
-                        raise ContractViolation("DECISION_EVIDENCE_VERSION_MISMATCH")
-                    if not set(proposal.selected_hypotheses) <= {
-                        row.ref for row in state.hypotheses
-                    }:
-                        raise ContractViolation("UNKNOWN_SELECTED_HYPOTHESIS")
-                if turn.decision is DiagnosisDecision.CONCLUDE:
-                    assert proposal is not None
-                    candidate_result = admit_conclusion(
-                        session.case,
-                        turn,
-                        context,
-                        {
-                            row.evidence_id: row
-                            for row in session.ledger.all_for_case(session.case.case_id)
-                        },
-                        {row.observation_id: row for row in session.committed_observations},
-                        is_active=lambda ref: not session.ledger.invalidations(ref),
-                        permitted=session.permits_general_source,
-                        delivered=session.delivered_material_refs.__contains__,
-                        resolve_span=session.access.resolve_anchor_span if session.access else None,
-                        resolve_basis=partial(bind_decision_basis, self.projector),
+                successor = session.case.advance(CaseStatus.RUNNING)
+
+                def commit_turn(tx: DomainTransaction) -> None:
+                    if tool_call is not None or admitted_read is not None:
+                        evidence_refs = (
+                            action.request.evidence_refs
+                            if isinstance(action, ReadNetworkDiagnosisAction)
+                            else ()
+                        )
+                        session.require_current_read_context(tx, evidence_refs)
+                    tx.replace(successor, session.case.revision)
+                    if admitted_read is not None and admitted_read.reused_from is None:
+                        session.budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
+                    session.persist_budget(tx)
+
+                if admitted_read is not None:
+                    payload.update(
+                        case_revision=successor.revision,
+                        read_request_id=admitted_read.request.request_id,
+                        read_role="diagnosis.general",
                     )
-                    require_independent_reports(
-                        session, proposal.selected_hypotheses, proposal.report_refs,
-                        self.projector.cognition_material, state=session.epistemic,
+                if isinstance(action, DelegateScopingAction) or turn.verification_goal is not None:
+                    payload["case_revision"] = successor.revision
+                budget_before_commit = deepcopy(session.budget)
+                previous_budget_revision = session.budget_revision
+                try:
+                    if (
+                        admitted_read is not None
+                        and admitted_read.reused_from is None
+                        and session.store is None
+                    ):
+                        session.budget.reserve(
+                            admitted_read.lease, {BudgetResource.NETWORK_READ: 1}
+                        )
+                    session.trace.append("diagnosis_turn", payload, commit=commit_turn)
+                except Exception:
+                    session.budget.__dict__.update(deepcopy(budget_before_commit.__dict__))
+                    session.budget_revision = previous_budget_revision
+                    raise
+                session.case = successor
+                if admitted_read is not None and isinstance(action, ReadNetworkDiagnosisAction):
+                    session.pending_read = (action.request, admitted_read)
+                if admitted_read is not None and isinstance(action, ReadCliDiagnosisAction):
+                    session.pending_cli_read = (action.request, admitted_read)
+                if isinstance(action, DelegateScopingAction):
+                    session.pending_scoping = (
+                        goal,
+                        successor.revision,
+                        f"diagnosis:{revision}",
                     )
-                    if self.validate_conclusion is not None:
-                        self.validate_conclusion(candidate_result)
-                    payload["proposal"] = candidate_result.proposal.model_dump(mode="json")
-                    payload["host_admission"] = candidate_result.host_admission
-                    completed = session.case.advance(CaseStatus.COMPLETED, result=candidate_result)
-                    anchor_spans = {binding.span.span_id for binding in candidate_result.anchor_bindings.values()
-                                    if binding.span is not None}
-
-                    def validate_snapshot(tx: DomainTransaction) -> None:
-                        if tool_call is not None:
-                            self._require_response_snapshot(tx)
-                        self.read_coordinator.persist_material(
-                            tx, session.case.case_id, InMemoryObservationStore(), session.ledger
-                        )
-                        snapshot = evidence_version(
-                            session.epochs, tx.evidence(session.case.case_id)
-                        )
-                        if snapshot != proposal.evidence_version:
-                            raise ContractViolation("DECISION_EVIDENCE_CHANGED")
-                        if session.access is not None:
-                            session.access.commit_staged_spans(
-                                tx, anchor_spans
-                            )
-                        session.persist_budget(tx)
-
-                    session.trace.append(
-                        "diagnosis_turn", payload, completion=completed, commit=validate_snapshot
-                    )
-                    if session.access is not None:
-                        session.access.staged_spans_committed(anchor_spans)
-                    session.case, session.conclusion_result = completed, candidate_result
-                elif turn.decision is DiagnosisDecision.CONTINUE:
-                    successor = session.case.advance(CaseStatus.RUNNING)
-
-                    def commit_turn(tx: DomainTransaction) -> None:
-                        if tool_call is not None or admitted_read is not None:
-                            evidence_refs = (
-                                action.request.evidence_refs
-                                if isinstance(action, ReadNetworkDiagnosisAction)
-                                else ()
-                            )
-                            session.require_current_read_context(tx, evidence_refs)
-                        tx.replace(successor, session.case.revision)
-                        if admitted_read is not None and admitted_read.reused_from is None:
-                            session.budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
-                        session.persist_budget(tx)
-
-                    if admitted_read is not None:
-                        payload.update(
-                            case_revision=successor.revision,
-                            read_request_id=admitted_read.request.request_id,
-                            read_role="diagnosis.general",
-                        )
-                    if isinstance(action, DelegateScopingAction) or turn.verification_goal is not None:
-                        payload["case_revision"] = successor.revision
-                    budget_before_commit = deepcopy(session.budget)
-                    previous_budget_revision = session.budget_revision
-                    try:
-                        if (
-                            admitted_read is not None
-                            and admitted_read.reused_from is None
-                            and session.store is None
-                        ):
-                            session.budget.reserve(
-                                admitted_read.lease, {BudgetResource.NETWORK_READ: 1}
-                            )
-                        session.trace.append("diagnosis_turn", payload, commit=commit_turn)
-                    except Exception:
-                        session.budget.__dict__.update(deepcopy(budget_before_commit.__dict__))
-                        session.budget_revision = previous_budget_revision
-                        raise
-                    session.case = successor
-                    if admitted_read is not None and isinstance(action, ReadNetworkDiagnosisAction):
-                        session.pending_read = (action.request, admitted_read)
-                    if admitted_read is not None and isinstance(action, ReadCliDiagnosisAction):
-                        session.pending_cli_read = (action.request, admitted_read)
-                    if isinstance(action, DelegateScopingAction):
-                        session.pending_scoping = (
-                            goal,
-                            successor.revision,
-                            f"diagnosis:{revision}",
-                        )
-                else:
-                    def commit_stop(tx: DomainTransaction) -> None:
-                        if tool_call is not None:
-                            self._require_response_snapshot(tx)
-                        session.persist_budget(tx)
-                    session.trace.append("diagnosis_turn", payload, commit=commit_stop)
             except (
                 BudgetExceeded,
                 ContractViolation,

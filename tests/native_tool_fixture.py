@@ -20,8 +20,42 @@ def primitive_call(name, arguments):
         return renamed.get(name, name), arguments
     if name in {"read_cli", "read_network"}:
         return "observe", arguments.get("request", arguments)
-    if name in {"abstain", "conclude"}:
-        return "respond", {"decision": "abstain" if name == "abstain" else "complete", **arguments}
+    if name == "abstain":
+        return "respond", {
+            "decision": "abstain", "summary": arguments["reason"],
+            "limitations": arguments.get("unresolved", ()),
+            **({"follow_up": arguments["follow_up"]} if "follow_up" in arguments else {}),
+        }
+    if name == "conclude":
+        # Historical fixture semantics mapped explicitly into the native response contract.
+        refs = arguments["selected_hypotheses"]
+        adoption = arguments.get("report_refs", ())
+        explanation = arguments["causal_adequacy"]["rationale"]
+        selected = []
+        for index, ref in enumerate(refs):
+            anchor = next(row for row in arguments["anchors"] if row["hypothesis_ref"] == ref)
+            source = anchor.get("span_ref") or anchor["evidence_ref"]
+            assert isinstance(source, str), "Use a delivered Span explicitly in this fixture"
+            selected.append({
+                "hypothesis": ref,
+                "reports": list(adoption if len(refs) == 1 else adoption[index:index + 1]),
+                "anchor": {
+                    "device": anchor["device"], "kind": anchor["kind"],
+                    "object": anchor.get("object", anchor["localization"]),
+                    "entry": anchor.get("entry", anchor["localization"]), "evidence": source,
+                    **{key: anchor[key] for key in ("fault_reason", "fault_port", "destination") if key in anchor},
+                },
+            })
+        symptoms = arguments["explained_symptoms"]
+        return "respond", {
+            "decision": "complete", "summary": explanation, "selected": selected,
+            "basis": arguments["causal_adequacy"]["evidence_refs"],
+            "explained_symptoms": [explanation] if symptoms == ["symptom-1"] else [
+                {"symptom": symptom, "explanation": explanation} for symptom in symptoms
+            ],
+            "alternatives": arguments.get("alternatives", ()),
+            "contradictions": arguments.get("contradictions", ()),
+        }
     if name == "verify_open" and "goal" in arguments:
         goal = arguments["goal"]
         full = goal["mode"] == "full_mechanism"
