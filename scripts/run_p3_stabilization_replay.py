@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import httpx
 import openai
+from ctbench_p1 import response as controlled_response
 from ctbench_p2_inputs import StaticReplay, sdk_record
 from run_ctbench import _diagnose
 
@@ -98,6 +99,7 @@ async def replay(args):
     trace = None
     requests = []
     errors = []
+    stop_after = getattr(args, "stop_after", None)
     sdk = openai.AsyncOpenAI
 
     class TraceBinding:
@@ -114,8 +116,18 @@ async def replay(args):
         sequence = len(requests) + 1
         try:
             wire = json.loads(request.content)
-            recorded_wire = sdk_record(archive, sequence, "request")["body"]
             role = wire["messages"][0]["content"].splitlines()[0]
+            if stop_after is not None and sequence == stop_after + 1:
+                if role != "# General Diagnosis Agent":
+                    raise ValueError("A controlled prefix must end before a GDA response.")
+                reply = controlled_response(request, [("respond", {
+                    "decision": "abstain", "summary": "Controlled stop after the recorded prefix.",
+                })], sequence)
+                requests.append(role)
+                dump(args.run_dir / f"{sequence:04d}-request.json", wire)
+                dump(args.run_dir / f"{sequence:04d}-controlled-response.json", reply.json())
+                return reply
+            recorded_wire = sdk_record(archive, sequence, "request")["body"]
             if role != recorded_wire["messages"][0]["content"].splitlines()[0]:
                 raise ValueError(f"Request {sequence}: role order changed ({role})")
             payload = json.loads(wire["messages"][-1]["content"])
@@ -201,6 +213,9 @@ async def replay(args):
     dump(args.run_dir / "metrics.json", metrics)
     if errors:
         raise errors[0]
+    if stop_after is not None:
+        assert len(requests) == stop_after + 1 and result.diagnostic_decision == "abstain"
+        return result
     assert len(requests) == len(tuple((archive / "sdk").glob("*-request.json")))
     assert result.rendered_answer == original["rendered_answer"]
     assert result.diagnostic_decision == "complete"
@@ -216,8 +231,9 @@ async def replay(args):
     assert recovered["diagnosis_result"] == result.diagnosis_result.model_dump(mode="json")
     receipts = {row["payload"]["receipt_id"]: row["payload"]["actor"] for row in result.diagnosis_trace
                 if row["kind"] == "evidence_window_delivered"}
+    direct = [bound for bound in result.diagnosis_result.basis_bindings if bound.reference.startswith("span:")]
     bindings = [*result.diagnosis_result.anchor_bindings.values(),
-                *(source for bound in result.diagnosis_result.basis_bindings for source in bound.sources)]
+                *(source for bound in direct for source in bound.sources)]
     assert all(bound.citation_receipt_ids and all(receipts[ref].startswith("diagnosis.general:")
                for ref in bound.citation_receipt_ids) for bound in bindings if bound.span)
     print(json.dumps({key: value for key, value in metrics.items() if key != "scoping_progress"},
@@ -230,4 +246,6 @@ if __name__ == "__main__":
     parser.add_argument("--run-dir", type=Path, required=True, help="New output directory")
     parser.add_argument("--model", default="deepseek-flash")
     parser.add_argument("--disable-query-reuse", action="store_true", help="Run the same actions with reuse disabled")
+    parser.add_argument("--stop-after", type=int,
+                        help="Replay this many historical replies, then submit a controlled GDA abstention")
     asyncio.run(replay(parser.parse_args()))

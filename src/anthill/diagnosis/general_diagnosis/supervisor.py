@@ -271,8 +271,15 @@ class ConcludeAction(StrictModel):
         min_length=1, max_length=32,
         description="For one symptom explain it in text. For multiple symptoms give each Task ID and explanation.",
     )
-    alternatives: tuple[AlternativeJudgment, ...] = ()
+    alternatives: tuple[AlternativeJudgment, ...] = Field(
+        default=(), description="Optional dispositions of committed, unselected hypotheses.",
+    )
     contradictions: tuple[ContradictionJudgment, ...] = ()
+    limitations: tuple[Text, ...] = Field(default=(), max_length=16)
+    unresolved: tuple[Text, ...] = Field(
+        default=(), max_length=16,
+        description="Remaining conditions that do not prevent explaining the Task symptoms.",
+    )
 
 
 class PartialAction(StrictModel):

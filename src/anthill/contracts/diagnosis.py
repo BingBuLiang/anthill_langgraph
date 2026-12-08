@@ -116,7 +116,7 @@ class DecisionBasis(StrictModel):
 
 
 class AlternativeJudgment(DecisionBasis):
-    hypothesis_ref: Text = Field(description="Compared hyp: ID or an alias bound by the paired reasoning update.")
+    hypothesis_ref: HypothesisRef = Field(description="Current delivered version of an unselected hypothesis.")
     disposition: Literal["REFUTED", "SAME_RCA", "COEXISTS", "CHANGES_RCA", "UNRESOLVED"]
     anchor_evidence_ref: Text | None = Field(default=None, description="Current delivered Evidence ID for the alternative anchor.")
 

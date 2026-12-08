@@ -146,6 +146,7 @@ _GRAPH_TOOLS = {"hypothesize", "revise", "relate"}
 class AbstainResponse(StrictModel):
     summary: Text
     limitations: tuple[Text, ...] = Field(default=(), max_length=16)
+    unresolved: tuple[Text, ...] = Field(default=(), max_length=8)
     follow_up: Text | None = None
 
 
@@ -328,7 +329,8 @@ def bind_diagnosis_action(name: str, args: dict) -> NativeDiagnosisCall:
         if model is AbstainResponse:
             response = validate_arguments(AbstainResponse, fields)
             return AbstainAction(
-                reason=response.summary, limitations=response.limitations, follow_up=response.follow_up,
+                reason=response.summary, limitations=response.limitations,
+                unresolved=response.unresolved, follow_up=response.follow_up,
             )
         return validate_arguments(model, fields,
                                   kind=model.model_fields["kind"].default)

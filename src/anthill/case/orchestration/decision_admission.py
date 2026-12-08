@@ -194,7 +194,7 @@ def _index_cited_claims(bindings: list[DiagnosisBasisBinding]) -> tuple[Diagnosi
         for source in binding.sources:
             key = source.span.span_id if source.span else source.evidence_id
             by_source.setdefault(key, {}).update(dict.fromkeys(source.claims))
-    indexed = []
+    indexed = {}
     for binding in bindings:
         if binding.reference.startswith(("span:", "receipt:", "ev:")):
             claims = tuple(dict.fromkeys(
@@ -203,8 +203,8 @@ def _index_cited_claims(bindings: list[DiagnosisBasisBinding]) -> tuple[Diagnosi
             ))
             if claims:
                 binding = binding.model_copy(update={"claims": claims})
-        indexed.append(binding)
-    return tuple(indexed)
+        indexed.setdefault(binding.reference, binding)
+    return tuple(indexed.values())
 
 
 def config_object_matches(name: str, header: str) -> bool:
@@ -418,8 +418,8 @@ def admit_response(
     reports_by_hypothesis = {}
     report_refs = ()
     basis_bindings = []
-    limitations = action.limitations if not complete else ()
-    unresolved = action.unresolved if not complete else ()
+    limitations = action.limitations
+    unresolved = action.unresolved
     summary = action.reason if isinstance(action, AbstainAction) else action.summary
     if complete or partial:
         basis_bindings.extend(citations(action.basis, "basis"))

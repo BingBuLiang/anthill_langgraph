@@ -71,7 +71,7 @@ class Fixture:
         return sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
-def q1_fixture(archive=Q1):
+def q1_fixture(archive=Q1, *, read_turns=(1, 3, 8), proposal_turn=9, goal_turn=12, handoff_turn=7):
     original = json.loads((archive / f"{archive.name}.json").read_bytes())
     data = json.loads((archive / "public_question.json").read_bytes())
     case = CTBenchCase(data["question_number"], data["scenario_id"], data["question"],
@@ -91,15 +91,16 @@ def q1_fixture(archive=Q1):
         assert payload["command_executed"] == (CONFIG_CAPTURE if command == SCOPED_CONFIG else command)
         replies[payload["device_name"], payload["command_executed"]] = reply
         catalog.setdefault(row.device, []).append(command)
-    actions = tuple(args for sequence in (1, 3, 8)
+    actions = tuple(args for sequence in read_turns
                     for name, args in tool_calls(sdk_record(archive, sequence, "response")["body"])
                     if name == "observe")
-    [(name, candidate)] = tool_calls(sdk_record(archive, 9, "response")["body"])
-    [(tool, goal)] = tool_calls(sdk_record(archive, 12, "response")["body"])
-    [(closing, handoff)] = tool_calls(sdk_record(archive, 7, "response")["body"])
+    [(name, candidate)] = tool_calls(sdk_record(archive, proposal_turn, "response")["body"])
+    [(tool, goal)] = tool_calls(sdk_record(archive, goal_turn, "response")["body"])
+    [(closing, handoff)] = tool_calls(sdk_record(archive, handoff_turn, "response")["body"])
     assert (name, tool, closing) == ("hypothesize", "verify", "handoff")
-    assert len(actions) == len(replies) == 8 and goal["coverage"] == "full_mechanism"
-    historical = user_payload(sdk_record(archive, 9, "request")["body"])
+    assert len(replies) == 8 and goal["coverage"] == "full_mechanism"
+    assert all(row["command"] in catalog.get(row["device"].upper(), ()) for row in actions)
+    historical = user_payload(sdk_record(archive, proposal_turn, "request")["body"])
     grounds = {window["evidence_ref"]: window_key(window) for window in historical["evidence_working_set"]}
     return Fixture(case, actions, replies, {key: tuple(values) for key, values in catalog.items()},
                    candidate, goal, handoff, "recorded Q1 materials and Goal", grounds)
