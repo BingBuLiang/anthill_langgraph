@@ -162,7 +162,7 @@ async def test_full_restore_distinguishes_folded_and_visible_on_wire(tmp_path, m
         assert [row["receipt_id"] for row in windows] == [
             row["receipt_id"] for row in gda[1]["evidence_working_set"]
         ]
-        return tools_reply("respond", {"decision": "abstain", "reason": "No causal comparison."})
+        return tools_reply("respond", {"decision": "abstain", "summary": "No causal comparison."})
 
     result, store = await run_case(
         tmp_path, monkeypatch, provider, operations={READ_CLI}, first_action_batch=True,
@@ -237,7 +237,7 @@ async def test_gda_optionally_delegates_and_hva_returns_bounded_report(tmp_path,
                     "rationale": "Separate transient adjacency changes from policy filtering.",
                     "reference_cues": [payload["evidence_working_set"][0]["capture_ref"]],
                 })
-        return tools_reply("respond", {"decision": "abstain", "reason": "The mechanism remains open."})
+        return tools_reply("respond", {"decision": "abstain", "summary": "The mechanism remains open."})
 
     result, store = await run_case(
         tmp_path, monkeypatch, provider, operations={READ_CLI}, first_action_batch=True,
@@ -296,16 +296,18 @@ async def test_unconfirmed_search_stall_keeps_its_stop_reason(tmp_path, monkeypa
                                                     "observation_ids": [capture]}})
         if payload["final_turn"]:
             assert payload["required_stop"] == "NO_PROGRESS"
-            return tools_reply("respond", {"decision": "abstain", "reason": "No new evidence."})
+            return tools_reply("respond", {"decision": "abstain", "summary": "No new evidence."})
         return tools_reply("look", visible_slice)
 
     result, _ = await run_case(
         tmp_path, monkeypatch, provider, operations={READ_CLI}, first_action_batch=True,
     )
     assert result.status is CaseStatus.ABSTAINED
+    assert result.diagnostic_decision == "abstain"
     assert not events(result, "diagnosis_correction")
     [stop] = events(result, "diagnosis_stopped")
-    assert stop["stop_code"] == "NO_PROGRESS"
+    assert stop["trigger"] == "NO_PROGRESS"
+    assert stop["stop_code"] == "ABSTAIN"
     assert any(
         row["status"] == "SKIPPED" and row["code"] == "NO_PROGRESS"
         for event in events(result, "native_tool_batch") for row in event.get("results", [])
@@ -468,7 +470,7 @@ async def test_hva_closing_delivers_formal_report(
                 "reference_cues": [payload["evidence_working_set"][0]["capture_ref"]],
             })
         received = payload["feedback"]
-        return tools_reply("respond", {"decision": "abstain", "reason": "The premise remains open."})
+        return tools_reply("respond", {"decision": "abstain", "summary": "The premise remains open."})
 
     quotas = {BudgetResource.NETWORK_READ: 1}
     if not stalled:

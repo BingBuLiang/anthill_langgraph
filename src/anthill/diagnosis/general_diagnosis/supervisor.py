@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from json import dumps, loads
+from re import sub
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, JsonValue, model_validator
@@ -84,6 +85,12 @@ def _expose_native_actions(
         ):
             current["context_pack"].pop(key, None)
         current["required_next_action"] = TERMINAL_TOOL_GUIDANCE
+        if isinstance(issue := current.get("admission_feedback"), dict):
+            current["admission_feedback"] = {
+                **{key: value for key, value in issue.items()
+                   if key not in {"next_step", "resubmission", "next_step_guidance"}},
+                "available_responses": ["complete", "partial", "abstain"],
+            }
         return
     current["call_combinations"] = (
         "Up to five independent observe calls may share one response. "
@@ -253,8 +260,13 @@ class ConcludeAction(StrictModel):
     kind: Literal["CONCLUDE"] = "CONCLUDE"
     summary: Text
     selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=16)
-    basis: tuple[Text, ...] = Field(min_length=1, max_length=32)
-    explained_symptoms: tuple[Text | SymptomExplanation, ...] = Field(min_length=1, max_length=32)
+    basis: tuple[Text, ...] = Field(
+        min_length=1, max_length=32, description="Adopt delivered Span, Evidence, or Claim references.",
+    )
+    explained_symptoms: tuple[Text | SymptomExplanation, ...] = Field(
+        min_length=1, max_length=32,
+        description="For one symptom explain it in text. For multiple symptoms give each Task ID and explanation.",
+    )
     alternatives: tuple[AlternativeJudgment, ...] = ()
     contradictions: tuple[ContradictionJudgment, ...] = ()
 
@@ -264,7 +276,7 @@ class PartialAction(StrictModel):
 
     kind: Literal["PARTIAL"] = "PARTIAL"
     summary: Text
-    basis: tuple[Text, ...] = Field(min_length=1, max_length=32)
+    basis: tuple[Text, ...] = Field(default=(), max_length=32)
     hypotheses: tuple[Text, ...] = Field(default=(), max_length=16)
     reports: tuple[Text, ...] = Field(default=(), max_length=16)
     unresolved: tuple[Text, ...] = Field(min_length=1, max_length=16)
@@ -359,9 +371,12 @@ ReviewTurn = Callable[[DiagnosisAction | DiagnosisProposal, int, str | None], Js
 class DiagnosisStop:
     code: str
     reason: str
-    decision: DiagnosisDecision = DiagnosisDecision.ABSTAIN
+    decision: DiagnosisDecision | None = None
     failure_stage: str | None = None
     interaction_error: str | None = None
+    trigger: str | None = None
+    terminal_response: Literal["rejected", "unavailable", "not_attempted"] = "not_attempted"
+    secondary_causes: tuple[str, ...] = ()
 
 
 MAX_CONSECUTIVE_REJECTIONS = 6
@@ -466,23 +481,29 @@ class GeneralDiagnosisAgent:
         ) -> DiagnosisStop | None:
             nonlocal consecutive_rejections, correction, admission_feedback, closing_after_rejection
             remaining = remaining_calls()
-            if stop_code is not None:
+            responding = action_kind in {"CONCLUDE", "PARTIAL", "ABSTAIN"}
+            if stop_code is not None and (
+                not responding or remaining == 0 or remaining_seconds() == 0
+                or revision + 1 >= self._max_turns
+            ):
                 record_correction({
                     "diagnosis_revision": revision, "phase": "TERMINAL",
                     "retryable": False, "remaining_llm_calls": remaining, "detail": list(details),
                 })
                 return DiagnosisStop(
-                    "LLM_CALL_BUDGET_EXHAUSTED" if stop_code == "LLM_LAST_CALL" and remaining == 0
-                    else stop_code, reason,
+                    exhausted_calls() if stop_code == "LLM_LAST_CALL" and remaining == 0
+                    else stop_code, reason, trigger=stop_code, terminal_response="rejected",
                     interaction_error=str(details[0].get("code") or details[0].get("error_type")
                                           or "TERMINAL_ACTION_REJECTED"),
                 )
             consecutive_rejections += 1
+            if stop_code is not None:
+                closing_after_rejection = stop_code
             signature = frozenset(
                 dumps([action_kind, candidate_key, *(item.get(key) for key in (
-                    "stage", "error_type", "field_path", "constraint",
+                    "stage", "error_type", "constraint",
                     "hypothesis_ref", "value",
-                )), [
+                )), item.get("signature_path", item.get("field_path")), [
                     (entry.get("field_path"), entry.get("invalid_refs"))
                     for entry in (item.get("invalid_fields") or []) if isinstance(entry, dict)
                 ]], sort_keys=True)
@@ -533,7 +554,7 @@ class GeneralDiagnosisAgent:
                     "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"} if closing else {}),
                 "detail": list(details),
             }
-            if action_blocked and action_kind is not None:
+            if action_blocked and action_kind is not None and not responding:
                 outcome_label = (
                     "CONCLUDE_BLOCKED_ON_CURRENT_STATE"
                     if action_kind == "CONCLUDE"
@@ -560,14 +581,22 @@ class GeneralDiagnosisAgent:
                 closing_after_rejection = str(correction["closing_reason"])
                 return None
             if exhausted:
-                return DiagnosisStop("DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED", reason)
+                return DiagnosisStop("DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED", reason,
+                                     trigger=stop_code, terminal_response="rejected" if responding else "not_attempted")
             if remaining == 0:
-                return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", reason)
+                return DiagnosisStop(exhausted_calls(), reason,
+                                     trigger=stop_code, terminal_response="rejected" if responding else "unavailable")
             return DiagnosisStop((
                 "DIAGNOSIS_HOST_ADMISSION_FAILED"
                 if any(item.get("responsibility") == "HOST" for item in details)
                 else "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
             ), reason)
+
+        def exhausted_calls() -> str:
+            local = case_calls()
+            if role_call_limit("diagnosis.general") == 0 and (local is None or local + settlement_calls() > 0):
+                return "GDA_ROLE_CALL_LIMIT"
+            return "LLM_CALL_BUDGET_EXHAUSTED"
 
         for revision in range(self._max_turns):
             pack = context_pack()
@@ -576,10 +605,12 @@ class GeneralDiagnosisAgent:
                 stop_code = "SUPERVISOR_TURN_LIMIT"
             remaining = remaining_calls()
             if remaining == 0:
-                return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", "LLM call budget exhausted.")
+                return DiagnosisStop(exhausted_calls(), "No GDA model calls remain.",
+                                     trigger=stop_code, terminal_response="unavailable")
             seconds = remaining_seconds()
             if seconds == 0:
-                return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
+                return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.",
+                                     trigger=stop_code, terminal_response="unavailable")
             if (remaining == 1 or case_calls() == 0) and stop_code is None:
                 stop_code = "LLM_LAST_CALL"
             awaiting_material = awaiting_progress_delivery()
@@ -1033,10 +1064,16 @@ class GeneralDiagnosisAgent:
                 if issue.get("stage") == "RESOURCE" and stop_code is None:
                     correction = None
                     continue
+                responding = isinstance(action, (ConcludeAction, PartialAction, AbstainAction))
                 admission_feedback = {
                     **issue, "code": code, "reason": reason, "committed": False,
+                    **({"available_responses": ["complete", "partial", "abstain"]} if responding else {}),
                     "committed_hypothesis_refs": committed_hypothesis_refs(),
                     "resubmission": (
+                        (
+                            "Address the listed response fields or choose a response whose requirements "
+                            "are supported by your current findings."
+                        ) if responding else
                         "Submit a revised proposal. A permitted read can be proposed on its own."
                         if stop_code is None else "Use respond for a grounded complete diagnosis or abstention."
                     ),
@@ -1063,8 +1100,26 @@ class GeneralDiagnosisAgent:
                     candidate_key = dumps(action.model_dump(
                         mode="json", include={"hypothesis_refs", "targets"},
                     ), sort_keys=True)
+                details = (detail,)
+                if responding and isinstance(faults := issue.get("errors"), list) and faults:
+                    details = tuple({
+                        "stage": "HOST_ADMISSION", "error_type": fault["code"],
+                        "field_path": fault["field"], "message": fault["message"],
+                        "constraint": fault["code"], "value": fault.get("reference"),
+                        "responsibility": "HOST" if fault.get("blocked") else "AGENT",
+                        "signature_path": sub(r"\[\d+\]", "[]", fault["field"]),
+                    } for fault in faults)
+                    # Normalize list ordering for retry accounting. The response still
+                    # identifies every bad field at its original index.
+                    candidate_key = dumps({
+                        "scope": pack.investigation_scope.revision,
+                        "epochs": pack.target_epochs.model_dump(mode="json"),
+                        "reports": sorted((row.ref, row.snapshot_version)
+                                          for row in pack.epistemic_state.hypotheses),
+                        "readiness": payload.get("context_pack", {}).get("conclusion_readiness"),
+                    }, sort_keys=True)
                 if stop := reject(
-                    revision, (detail,), reason, stop_code, action_kind=action.kind,
+                    revision, details, reason, stop_code, action_kind=action.kind,
                     candidate_key=candidate_key,
                 ):
                     return stop
@@ -1083,7 +1138,7 @@ class GeneralDiagnosisAgent:
             if isinstance(action, (ConcludeAction, PartialAction, AbstainAction)):
                 decision = DiagnosisTurn(action=action).decision
                 summary = action.reason if isinstance(action, AbstainAction) else action.summary
-                return DiagnosisStop(stop_code or action.kind, summary, decision)
+                return DiagnosisStop(action.kind, summary, decision, trigger=stop_code)
             if isinstance(action, VerifyOpenAction):
                 if verify_hypothesis is None:
                     raise RuntimeError("Verification dispatcher is unavailable")

@@ -51,4 +51,5 @@ async def test_terminal_abstain_preserves_explicit_unresolved_condition(tmp_path
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-5:]
     [stop] = events(result, "diagnosis_stopped")
     assert stop["terminal_action"] == "ABSTAIN"
-    assert stop["partial_diagnosis"]["unresolved"] == [unresolved]
+    assert result.diagnosis_result.proposal.limitations == (unresolved,)
+    assert stop["terminal_response"] == "accepted"

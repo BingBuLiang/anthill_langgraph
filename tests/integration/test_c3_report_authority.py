@@ -14,6 +14,7 @@ from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.contracts.case import OutputSpec
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.network.environment import LabEnvironment
@@ -22,7 +23,7 @@ from anthill.network.environment import LabEnvironment
 @pytest.mark.parametrize("scenario", [
     "supported", "refuted", "undetermined", "premise", "revised", "stale", "forged", "commit_failed",
     "claim_basis", "wrong_target", "forged_citation", "id_only", "scope_revised", "relation_only", "scoping_history", "unexplained",
-    "delivery_retry", "delivery_interrupted",
+    "delivery_retry", "delivery_interrupted", "aggregated",
 ])
 async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenario):
     refs = {}
@@ -228,7 +229,33 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 "proposed_targets": [{"device": "ISP"}],
                 "rationale": "Inspect the upstream comparison device.",
             })
-        if turn == (7 if scenario == "scope_revised" else 6):
+        if turn == 6 and scenario == "aggregated":
+            assert pack["output_spec"]["fault_reasons_by_locator"] == {"destination-IP": ["import-policy"]}
+            return tools_reply("respond", {
+                "decision": "complete", "summary": "The policy rejects the target prefix.",
+                "selected": [{
+                    "hypothesis": "claim:wrong", "reports": [refs["report"]],
+                    "anchor": {
+                        "device": "OTHER", "object": "FROM-ISP", "entry": needle,
+                        "evidence": refs["gda_span"], "fault_reason": "unlisted",
+                    },
+                }],
+                "basis": [refs["gda_span"], "cap:locator-only"],
+                "explained_symptoms": [{"symptom": "unknown", "explanation": "Filtering."}],
+            })
+        if turn == (7 if scenario in {"scope_revised", "aggregated"} else 6):
+            if scenario == "aggregated":
+                feedback = payload["admission_feedback"]
+                assert feedback["available_responses"] == ["complete", "partial", "abstain"]
+                assert {row["field"] for row in feedback["errors"]} == {
+                    "selected[0].hypothesis", "selected[0].anchor.device",
+                    "selected[0].anchor.fault_reason", "basis[1]",
+                    "explained_symptoms[0].symptom", "explained_symptoms",
+                }
+                assert {row["field"] for row in feedback["unchecked"]} == {
+                    "selected[0].reports", "selected[0].anchor.device",
+                }
+                assert payload["admission_correction"]["consecutive_rejections"] == 1
             assert "observe" in tools
             if scenario == "scope_revised":
                 readiness = payload["context_pack"]["conclusion_readiness"][refs["hypothesis"]]
@@ -245,6 +272,8 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                     "localization": LOCALIZATION, "evidence_ref": refs["anchor"],
                     "span_ref": refs["gda_span"], "entry": needle, "object": "FROM-ISP",
                     "contribution": "Rejects the route before candidate selection.",
+                    **({"fault_reason": "import-policy", "destination": "10.10.10.1"}
+                       if scenario == "aggregated" else {}),
                 }],
                 "causal_adequacy": {"rationale": rationale, "evidence_refs": [refs["gda_span"]]},
                 "explained_symptoms": ["symptom-1"],
@@ -275,6 +304,11 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         options["devices"] = ("CE", "ISP")
     if scenario == "unexplained":
         options["question"] = "The destination route on CE is missing. The BGP session on CE is down."
+    if scenario == "aggregated":
+        options["output_spec"] = OutputSpec(
+            format="LINE_RECORDS", fields=("fault-node", "destination-IP", "fault-reason"),
+            delimiter=";", fault_reasons_by_locator={"destination-IP": ("import-policy",)},
+        )
     result, store = await run_case(tmp_path, monkeypatch, provider, config=config, **options)
     (tmp_path / "c3-events.json").write_text(json.dumps(result.diagnosis_trace, indent=2))
     if errors:
@@ -364,7 +398,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         assert not projection["delivered"] and not projection["eligible_for_rca"]
         assert recovered["current_epistemic"]["metrics"]["llm_calls"] == 0
         return
-    if scenario in {"supported", "forged", "claim_basis", "scoping_history", "delivery_retry"}:
+    if scenario in {"supported", "forged", "claim_basis", "scoping_history", "delivery_retry", "aggregated"}:
         assert result.status == CaseStatus.COMPLETED, result.rendered_answer
         assert result.diagnosis_result.proposal.report_refs == (refs["report"],)
         assert result.diagnosis_result.anchor_bindings[refs["hypothesis"]].span is not None
@@ -388,7 +422,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         assert handoff["outcome"] == "PARTIAL"
         assert any(row.ref == refs["competitor"] and row.evidence_assessment is None
                    for row in result.context_pack.epistemic_state.hypotheses)
-        assert export["partial_diagnosis"] is None
+        assert export["investigation_snapshot"] is None
         [hva_commit] = [row for row in events(result, "cognition_committed")
                         if row["producer"]["role"] == "diagnosis.verifier" and row["relations"]]
         [relation] = hva_commit["relations"]
@@ -417,8 +451,12 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
     assert projection["eligible_for_rca"] is (scenario in {
         "supported", "forged", "claim_basis", "scoping_history", "unexplained",
         "wrong_target", "forged_citation",
-        "delivery_retry",
+        "delivery_retry", "aggregated",
     })
+    if scenario == "aggregated":
+        assert result.rendered_answer == "CE;10.10.10.1;import-policy"
+        assert len(events(result, "verification_assignment")) == 1
+        assert len(events(result, "diagnosis_turn_rejected")) == 1
     if scenario == "supported":
         revoked = VerificationCaseApplication(
             environment=LabEnvironment(lab_name="offline", docker_endpoint="unused",

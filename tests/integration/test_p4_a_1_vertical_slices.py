@@ -159,6 +159,7 @@ class DirectRouteModel:
             "report_refs": [report_ref] if report_ref else [],
             "anchors": [{"hypothesis_ref": hypothesis, "kind": "NON_CONFIGURATION", "device": "CE",
                          "localization": "CE route or policy entry", "evidence_ref": self.evidence_id,
+                         "entry": getattr(self, "gda_anchor_line", "CE route or policy entry"),
                          "span_ref": span, "contribution": "Route observed"}],
             "causal_adequacy": {
                 "rationale": "Route explains observation",
@@ -195,12 +196,15 @@ class DirectRouteModel:
         self.roles.append(role)
         self.calls += 1
         payload = native_payload(messages)
-        if span := next((
-            row.get("evidence_ref") for row in payload.get("evidence_working_set", ())
+        if window := next((
+            row for row in payload.get("evidence_working_set", ())
             if row.get("observation_id") == getattr(self, "observation_id", None)
-            and self.prefix in row["text"]
+            and self.prefix in row["text"] and row.get("evidence_ref")
         ), None):
-            self.gda_span = span
+            self.gda_span = window["evidence_ref"]
+            self.gda_anchor_line = next(
+                line.strip() for line in window["text"].splitlines() if self.prefix in line
+            )
         return self.general_action(payload)
 
 

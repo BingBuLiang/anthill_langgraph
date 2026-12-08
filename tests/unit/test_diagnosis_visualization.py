@@ -11,7 +11,7 @@ def test_svg_keeps_graph_types_and_escapes_evidence_labels():
         "case_id": "case:render",
         "status": "ABSTAINED",
         "task_scope": {"readable_devices": ["CE"]},
-        "partial_diagnosis": {"unresolved": ["The peer path remains unknown."]},
+        "diagnosis_result": {"proposal": {"unresolved": ["The peer path remains unknown."]}},
         "material_locators": {"ev:1": {"observation_id": "obs:1"}},
         "cognition_graph": {
             "nodes": [

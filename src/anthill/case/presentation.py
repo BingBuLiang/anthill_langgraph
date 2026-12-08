@@ -20,8 +20,6 @@ import re
 from collections.abc import Mapping, Sequence
 from ipaddress import ip_address
 
-from pydantic import JsonValue
-
 from anthill.case.intent import derive_network_intents
 from anthill.case.references import ReferenceIssue
 from anthill.contracts.case import OutputSpec, TaskContract
@@ -384,22 +382,5 @@ def render_diagnosis_result(
     summary = result.proposal.summary
     return "\n".join((*((summary,) if summary else ()), conclusion, *details))
 
-def render_diagnosis_stop(
-    status: CaseStatus, reason: str, partial: Mapping[str, JsonValue],
-) -> str:
-    lines = [f"{status.value}: {reason}"]
-    if status is not CaseStatus.ABSTAINED:
-        return lines[0]
-    stop_code = partial.get("decision_stop_code")
-    if isinstance(stop_code, str):
-        lines[0] = f"ABSTAINED [{stop_code}] {reason}"
-    candidates = partial.get("candidate_localizations")
-    if isinstance(candidates, dict):
-        lines.extend(f"Candidate {ref}: {label}" for ref, label in candidates.items())
-    unresolved = partial.get("unresolved")
-    if isinstance(unresolved, list):
-        lines.extend(f"Unresolved: {item}" for item in unresolved)
-    follow_up = partial.get("follow_up")
-    if isinstance(stop_code, str) and isinstance(follow_up, str):
-        lines.append(f"Follow-up: {follow_up}")
-    return "\n".join(lines)
+def render_diagnosis_stop(status: CaseStatus, reason: str) -> str:
+    return f"{status.value}: {reason}"

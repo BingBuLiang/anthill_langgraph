@@ -83,7 +83,8 @@ async def test_gda_retry_exhaustion_uses_one_terminal_opportunity(tmp_path, monk
     assert general == 3
     [stop] = events(result, "diagnosis_stopped")
     assert stop["terminal_action"] == "ABSTAIN"
-    assert stop["stop_code"] == "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
+    assert stop["trigger"] == "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
+    assert stop["stop_code"] == "ABSTAIN"
 
 
 async def test_hypothesis_rephrasing_does_not_reset_case_stall_count(tmp_path, monkeypatch):

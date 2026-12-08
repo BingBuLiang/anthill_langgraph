@@ -76,6 +76,7 @@ class CaseRunResult(StrictModel):
     diagnosis_result: DiagnosisResult | None = None
     diagnostic_decision: Literal["complete", "partial", "abstain"] | None = None
     presentation_error: str | None = None
-    partial_diagnosis: dict[str, JsonValue] | None = None
+    termination: dict[str, JsonValue] | None = None
+    investigation_snapshot: dict[str, JsonValue] | None = None
     context_pack: ContextPack | None = None
     diagnosis_trace: tuple[dict[str, JsonValue], ...] = ()

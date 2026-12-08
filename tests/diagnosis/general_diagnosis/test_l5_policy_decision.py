@@ -1,31 +1,26 @@
 """Synthetic L5 component tests for policy scope and presentation."""
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.budget import BudgetLedger
-from anthill.case.context_pack import build_context_pack
-from anthill.case.orchestration.decision_admission import admit_conclusion
+from anthill.case.orchestration import decision_admission
+from anthill.case.orchestration.cognition import evidence_pin
+from anthill.case.orchestration.epistemic_state import EpistemicState
+from anthill.case.references import resolve_evidence
 from anthill.case.presentation import render_diagnosis_result
 from anthill.case.scoping import initialize_scope
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, OutputSpec, TaskContract
-from anthill.contracts.context_pack import (
-    ContextEpochs,
-    EpistemicStateSummary,
-    EpochMatch,
-    EvidenceSummary,
-    HypothesisStateSummary,
-)
+from anthill.contracts.cognition import Hypothesis
+from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.diagnosis import ResponseAnchor
 from anthill.contracts.enums import EvidenceOrigin, ObservationStatus
-from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.observations import ObservationRecord
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
-from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.network.capabilities import BgpRouteScope, containerlab_capabilities
-from anthill.network.context import TopologyPool
+from anthill.network.capabilities import BgpRouteScope
 
 DEVICE = "edge-a"
 PREFIX = "198.51.100.0/24"
@@ -55,7 +50,7 @@ VERSION = VersionAnchor(**EPOCHS.model_dump(), observed_at=datetime(2026, 11, 26
         ("adj_rib_in_pre_policy", PEER, "omitted"),
     ],
 )
-def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history):
+def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, monkeypatch):
     case = CaseRecord(
         case_id="case:synthetic-policy",
         task=TaskContract(
@@ -127,196 +122,113 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history):
         {"present": True, "prefix": PREFIX, "observed_prefixes": [PREFIX]},
     )
     records = {row.evidence_id: row for row in (entry, binding, observed)}
-    ledger = InMemoryEvidenceLedger()
-    for row in records.values():
-        ledger.append_once(row)
-    scope = initialize_scope(task=case.task, case_id=case.case_id, known_topology=(DEVICE,))
-    pack = build_context_pack(
-        case=case,
-        scope=scope,
-        network_view=TopologyPool(case_id=case.case_id),
-        ledger=ledger,
-        capabilities=containerlab_capabilities(),
-        budget=BudgetLedger({}),
-        budget_stage="VERIFICATION",
-        epochs=EPOCHS,
-    ).model_copy(
-        update={
-            "evidence_summary": tuple(
-                EvidenceSummary(
-                    **row.model_dump(
-                        include={
-                            "evidence_id",
-                            "observation_id",
-                            "subject_key",
-                            "origin",
-                            "coverage",
-                            "version",
-                            "parser_version",
-                            "semantic_model_version",
-                            "fact",
-                        }
-                    ),
-                    epoch_match=EpochMatch.MATCH,
-                    active=True,
-                )
-                for row in records.values()
-            ),
-        }
-    )
-    hypothesis = HypothesisStateSummary(
-        ref="H", mechanism="Import policy rejects the received prefix.",
-        rationale="Policy runs on the route received from the bound peer.",
-        fault_targets=(DEVICE,),
-    )
-    pack = pack.model_copy(update={"epistemic_state": EpistemicStateSummary(hypotheses=(hypothesis,))})
-    turn = DiagnosisTurn.model_validate({
-            "action": {
-                "kind": "CONCLUDE",
-                "selected_hypotheses": ["H"],
-                "causal_adequacy": {
-                    "evidence_refs": [entry.evidence_id],
-                    "rationale": "Check the input and verdict.",
-                },
-                "explained_symptoms": ["symptom-1"],
-                "anchors": [
-                    {
-                        "hypothesis_ref": "H",
-                        "kind": "CONFIGURATION",
-                        "device": DEVICE,
-                        "localization": "route-map IMPORT-UPLINK deny 5",
-                        "evidence_ref": entry.evidence_id,
-                        "contribution": "The entry rejects the peer's prefix.",
-                        "destination": DESTINATION,
-                    }
-                ],
-            },
-        }
-    )
     if history in {"processed", "omitted"}:
-        peer_record = evidence(
-            "ev:peer",
-            "bgp-peer:edge-a",
-            {
-                "peer": PEER,
-                "session_state": "Established",
-            },
-        )
-        records[peer_record.evidence_id] = peer_record
-        pack = pack.model_copy(
-            update={
-                "evidence_summary": (*pack.evidence_summary, EvidenceSummary(
-                    **peer_record.model_dump(include={
-                        "evidence_id", "observation_id", "subject_key", "origin", "coverage",
-                        "version", "parser_version", "semantic_model_version", "fact",
-                    }),
-                    epoch_match=EpochMatch.MATCH, active=True,
-                )),
-            }
-        )
-        if history == "processed":
-            payload = turn.model_dump(mode="json")
-            payload["action"]["contradictions"] = [
-                {
-                    "disposition": "SUPERSEDED_BY_REVISION",
-                    "evidence_refs": [peer_record.evidence_id],
-                    "rationale": "The session is established. The revised mechanism is filtering.",
-                }
-            ]
-            turn = DiagnosisTurn.model_validate(payload)
-
-    turn = turn.model_copy(
-        update={
-            "decision_proposal": turn.action.to_decision_proposal(
-                case_revision=case.revision,
-                scope_revision=scope.revision,
-                evidence_version="test",
-            )
-        }
-    )
+        records["ev:peer"] = evidence("ev:peer", "bgp-peer:edge-a", {
+            "peer": PEER, "session_state": "Established",
+        })
     observations = {row.observation_id: ObservationRecord(
         observation_id=row.observation_id, request_id="request:fixture", case_id=row.case_id,
         device=DEVICE, operation="READ_CLI", status="SUCCEEDED", collected_at=row.version.observed_at,
     ) for row in records.values()}
-    result = admit_conclusion(case, turn, pack, records, observations)
-    assert result.configuration_sources["H"] == entry.source_span
+    scope = initialize_scope(task=case.task, case_id=case.case_id, known_topology=(DEVICE,))
+    state = EpistemicState(case_id=case.case_id)
+    state.record_hypothesis(Hypothesis(
+        ref="hyp:test", mechanism="Import policy rejects the received prefix.",
+        rationale="Policy runs on the route received from the bound peer.", fault_targets=(DEVICE,),
+    ), 1)
+    permit = lambda _: True
+    retained = set(records)
+    active = set(records)
+
+    def resolve(ref, field, *, strict_epochs=False, require_delivery=True):
+        row = records.get(ref)
+        return resolve_evidence(
+            case.case_id, field, ref, row, observations.get(row.observation_id) if row else None,
+            epochs=EPOCHS, strict_epochs=strict_epochs, delivered=not require_delivery or ref in retained,
+            active=ref in active, permitted=permit,
+        )[0]
+
+    session = SimpleNamespace(
+        case=case, scope=scope, epochs=EPOCHS, epistemic=state, access=None,
+        completed_reports={}, committed_observations=list(observations.values()),
+        resolve_general_evidence=resolve, bind_cognition_version=lambda *_: None,
+    )
+    projector = SimpleNamespace(
+        session=session, model_snapshot=(case.revision, scope.revision, "test"),
+        cognition_material=lambda ref, field, delivered=False: evidence_pin(
+            resolve(ref, field, require_delivery=delivered),
+        ),
+    )
+    # Independent report production and verification are covered by the SDK tests.
+    monkeypatch.setattr(decision_admission, "require_independent_reports", lambda *args, **kw: None)
+    anchor = ResponseAnchor(
+        device=DEVICE, object="IMPORT-UPLINK", entry="route-map IMPORT-UPLINK deny 5",
+        evidence=entry.evidence_id, destination=DESTINATION, fault_reason="import-policy",
+    )
+    payload = {
+        "kind": "CONCLUDE", "summary": "The entry rejects the peer's prefix.",
+        "selected": [{"hypothesis": "hyp:test", "anchor": anchor.model_dump(), "reports": []}],
+        "explained_symptoms": ["Filtering accounts for the missing route."],
+        "basis": [entry.evidence_id],
+        "contradictions": [{
+            "disposition": "SUPERSEDED_BY_REVISION", "evidence_refs": ["ev:peer"],
+            "rationale": "The session is established. The revised mechanism is filtering.",
+        }] if history == "processed" else [],
+    }
+
+    def admit(action):
+        return decision_admission.admit_response(
+            projector, DiagnosisTurn.model_validate({"action": action}),
+            action_identity=("test", "test-call"), action_digest="test",
+        )
+
+    result, issue = admit(payload)
+    assert issue is None
+    assert result.configuration_sources["hyp:test"] == entry.source_span
     expected_evidence = {entry.evidence_id, *({"ev:peer"} if history == "processed" else set())}
     assert set(result.evidence_ids) == expected_evidence
     assert result.config_epoch == EPOCHS.config_epoch
-    rendered = render_diagnosis_result(result, case.task.output_spec)
-    assert rendered == f"{DEVICE};{DESTINATION};import-policy"
+    assert render_diagnosis_result(result, case.task.output_spec) == f"{DEVICE};{DESTINATION};import-policy"
     assert result.proposal.anchors[0].evidence_ref == entry.evidence_id
+    _, duplicate = admit(payload | {"selected": payload["selected"] * 2})
+    assert any(row["code"] == "DUPLICATE_SELECTED_HYPOTHESIS" for row in duplicate["errors"])
 
-    second = hypothesis.model_copy(update={"ref": "H2"})
-    original_anchor = turn.decision_proposal.anchors[0]
-    for anchors, expected in (
-        ((original_anchor,), "missing anchor for ['H2']"),
-        ((original_anchor, original_anchor, original_anchor.model_copy(update={"hypothesis_ref": "H2"})),
-         "duplicate anchors for ['H']"),
-        ((original_anchor, original_anchor.model_copy(update={"hypothesis_ref": "H3"})),
-         "anchors for unselected hypotheses ['H3']"),
-    ):
-        invalid = turn.model_copy(update={
-            "decision_proposal": turn.decision_proposal.model_copy(update={
-                "selected_hypotheses": ("H", "H2"), "anchors": anchors,
-            }),
-        })
-        with pytest.raises(ContractViolation) as error:
-            admit_conclusion(case, invalid, pack.model_copy(update={
-                "epistemic_state": EpistemicStateSummary(hypotheses=(hypothesis, second)),
-            }), records, observations)
-        assert "C3_MISSING_OR_DUPLICATE_FAULT_ANCHOR" in str(error.value)
-        assert "selected_hypotheses ['H', 'H2']" in str(error.value)
-        assert expected in str(error.value)
-        if "missing" in expected:
-            assert "Either select only ['H'] or provide an anchor for each" in str(error.value)
-
-    # An anchor may cite a different current record than the hypothesis itself.
-    anchor = turn.decision_proposal.anchors[0].model_copy(
-        update={"evidence_ref": binding.evidence_id, "localization": "BGP neighbor import binding"}
-    )
-    anchor_turn = turn.model_copy(update={
-        "decision_proposal": turn.decision_proposal.model_copy(update={"anchors": (anchor,)})
-    })
-    anchored = admit_conclusion(case, anchor_turn, pack, records, observations)
+    different_source = anchor.model_copy(update={"evidence": binding.evidence_id})
+    selected = {"hypothesis": "hyp:test", "reports": [], "anchor": different_source.model_dump()}
+    anchored, issue = admit(payload | {"selected": [selected]})
+    assert issue is None
     assert anchored.proposal.anchors[0].evidence_ref == binding.evidence_id
     assert set(anchored.evidence_ids) == expected_evidence | {binding.evidence_id}
-    assert anchored.evidence_versions[binding.evidence_id] == binding.version
-    assert anchored.anchor_bindings["H"].subject_key == binding.subject_key
-    assert anchored.anchor_bindings["H"].config_path == binding.source_span
-    assert anchored.localization["H"] == "BGP neighbor import binding"
-    anchor_only_turn = anchor_turn.model_copy(update={"decision_proposal":
-        anchor_turn.decision_proposal.model_copy(update={"contradictions": ()})})
-    for gate, code in (
-        ({"delivered": lambda ref: ref != binding.evidence_id}, "EVIDENCE_NOT_DELIVERED"),
-        ({"is_active": lambda ref: ref != binding.evidence_id}, "EVIDENCE_STALE"),
-        ({"permitted": lambda source: source.observation_id != binding.observation_id},
-         "EVIDENCE_OUTSIDE_SCOPE"),
-    ):
-        with pytest.raises(ContractViolation, match=code) as error:
-            admit_conclusion(case, anchor_only_turn, pack,
-                             records, observations, **gate)
-        assert error.value.feedback()["field_path"] == "action.anchors[0].evidence_ref"
-    wrong_device = anchor.model_copy(update={"device": "unrelated"})
-    mismatched = anchor_only_turn.model_copy(update={"decision_proposal":
-        anchor_only_turn.decision_proposal.model_copy(update={"anchors": (wrong_device,)})})
-    with pytest.raises(ContractViolation, match="CONFIGURATION_ANCHOR_DEVICE_MISMATCH") as error:
-        admit_conclusion(case, mismatched, pack,
-                         records, observations)
-    assert error.value.feedback()["field_path"] == "action.anchors[0].device"
-    for invalid_records, invalid_observations in (
-        ({key: value for key, value in records.items() if key != binding.evidence_id}, observations),
-        (records, {key: value for key, value in observations.items() if key != binding.observation_id}),
-        (records | {binding.evidence_id: binding.model_copy(update={
-            "version": binding.version.model_copy(update={"config_epoch": "old"}),
-        })}, observations),
-        (records, observations | {binding.observation_id: observations[binding.observation_id].model_copy(
-            update={"status": ObservationStatus.FAILED},
-        )}),
-    ):
-        with pytest.raises(ContractViolation, match="EVIDENCE_(NOT_FOUND|SOURCE_UNAVAILABLE|STALE)"):
-            admit_conclusion(case, anchor_only_turn, pack,
-                             invalid_records, invalid_observations)
+    assert anchored.anchor_bindings["hyp:test"].subject_key == binding.subject_key
+    assert anchored.anchor_bindings["hyp:test"].config_path == binding.source_span
+
+    for code in ("EVIDENCE_NOT_DELIVERED", "EVIDENCE_STALE", "EVIDENCE_OUTSIDE_SCOPE",
+                 "EVIDENCE_NOT_FOUND", "EVIDENCE_SOURCE_UNAVAILABLE"):
+        if code == "EVIDENCE_NOT_DELIVERED":
+            retained.remove(binding.evidence_id)
+        elif code == "EVIDENCE_STALE":
+            active.remove(binding.evidence_id)
+        elif code == "EVIDENCE_OUTSIDE_SCOPE":
+            permit = lambda row: row.observation_id != binding.observation_id
+        elif code == "EVIDENCE_NOT_FOUND":
+            del records[binding.evidence_id]
+        else:
+            original = observations[binding.observation_id]
+            observations[binding.observation_id] = original.model_copy(update={"status": ObservationStatus.FAILED})
+        _, issue = admit(payload | {"selected": [selected]})
+        assert issue["code"] == code and issue["field_path"] == "selected[0].anchor.evidence"
+        retained.add(binding.evidence_id)
+        active.add(binding.evidence_id)
+        permit = lambda _: True
+        records[binding.evidence_id] = binding
+        if code == "EVIDENCE_SOURCE_UNAVAILABLE":
+            observations[binding.observation_id] = original
+
+    _, issue = admit(payload | {"selected": [
+        selected | {"anchor": different_source.model_dump() | {"device": "unrelated"}},
+    ]})
+    assert any(row["code"] == "CONFIGURATION_ANCHOR_DEVICE_MISMATCH" for row in issue["errors"])
+
 
 def test_conclude_cannot_delegate_or_omit_causal_basis() -> None:
     payload = {

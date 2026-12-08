@@ -1,5 +1,6 @@
 """Formal terminal decisions through OpenAI SDK MockTransport and SQLite."""
 
+from asyncio import CancelledError
 from contextlib import contextmanager
 import json
 
@@ -7,6 +8,7 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+from anthill.case.diagnosis_graph_export import load_snapshot
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.orchestration import finalizer
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
@@ -26,17 +28,20 @@ def reply(request, decision):
 ABSTAIN = {"decision": "abstain", "summary": "The available sources establish no diagnosis."}
 
 
-@pytest.mark.parametrize("mode", ["normal", "rollback", "lost_receipt", "unknown", "duplicate", "presenter"])
+@pytest.mark.parametrize("mode", ["normal", "rollback", "lost_receipt", "unknown", "duplicate", "presenter", "stop_audit", "cancel"])
 async def test_formal_abstain_commit_and_recovery(tmp_path, monkeypatch, mode):
     committed = False
     lost = False
     unavailable = False
+    append = DomainTransaction.append_diagnosis_event
     complete = DomainTransaction.complete
     transaction = SQLiteDomainStore.transaction
     review = TurnAdmissionService.review_native_decision
 
     def inject_commit(tx, *args, **kwargs):
         nonlocal committed
+        if mode == "cancel":
+            raise CancelledError
         complete(tx, *args, **kwargs)
         if mode == "rollback":
             raise RuntimeError("injected rollback after response write")
@@ -62,14 +67,24 @@ async def test_formal_abstain_commit_and_recovery(tmp_path, monkeypatch, mode):
     def fail_presenter(*args):
         raise RuntimeError("injected Presenter error")
 
+    def inject_audit(tx, case_id, sequence, event):
+        if mode == "stop_audit" and event["kind"] == "diagnosis_stopped":
+            raise OSError("injected failure writing post-commit stop event")
+        return append(tx, case_id, sequence, event)
+
     monkeypatch.setattr(DomainTransaction, "complete", inject_commit)
+    monkeypatch.setattr(DomainTransaction, "append_diagnosis_event", inject_audit)
     monkeypatch.setattr(SQLiteDomainStore, "transaction", inject_transaction)
     if mode == "duplicate":
         monkeypatch.setattr(TurnAdmissionService, "review_native_decision", duplicate)
     if mode == "presenter":
         monkeypatch.setattr(finalizer, "render_diagnosis_result", fail_presenter)
 
-    if mode == "unknown":
+    if mode == "cancel":
+        with pytest.raises(CancelledError):
+            await run_case(tmp_path, monkeypatch, lambda request: reply(request, ABSTAIN))
+        store = SQLiteDomainStore(tmp_path / "p01.db", read_only=True)
+    elif mode == "unknown":
         with pytest.raises(Exception, match="DIAGNOSIS_COMMIT_UNCONFIRMED"):
             await run_case(tmp_path, monkeypatch, lambda request: reply(request, ABSTAIN))
         store = SQLiteDomainStore(tmp_path / "p01.db", read_only=True)
@@ -84,8 +99,11 @@ async def test_formal_abstain_commit_and_recovery(tmp_path, monkeypatch, mode):
     recovered = recover_diagnosis_trace(store, "case:p01")
     formal = [row for row in recovered["events"] if row["kind"] == "diagnosis_turn"
               and row["payload"].get("diagnostic_decision")]
-    if mode == "rollback":
+    if mode in {"rollback", "cancel"}:
         assert not formal and recovered["diagnosis_result"] is None
+        assert recovered["execution_status"] == ("FAILED" if mode == "rollback" else "STOPPED")
+        if mode == "cancel":
+            assert recovered["termination"]["stop_code"] == "CANCELLED"
     else:
         [record] = formal
         assert recovered["diagnostic_decision"] == "abstain"
@@ -93,6 +111,10 @@ async def test_formal_abstain_commit_and_recovery(tmp_path, monkeypatch, mode):
         assert recovered["diagnosis_result"]["action_identity"] == [
             record["payload"]["invocation"], record["payload"]["tool_call_id"],
         ]
+        if mode in {"unknown", "stop_audit"}:
+            assert not any(row["kind"] == "diagnosis_stopped" for row in recovered["events"])
+            assert recovered["termination"]["terminal_response"] == "accepted"
+            assert load_snapshot(store.path, "case:p01")["diagnostic_decision"] == "abstain"
 
 
 async def test_partial_without_hypothesis_has_authoritative_span(tmp_path, monkeypatch):

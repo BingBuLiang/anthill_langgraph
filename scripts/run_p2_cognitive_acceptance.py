@@ -53,7 +53,7 @@ ROLES = {
     "# General Diagnosis Agent": "gda",
     "# Hypothesis Verification Agent": "hva",
 }
-STOP = ("respond", {"decision": "abstain", "reason": "The controlled experiment is complete."})
+STOP = ("respond", {"decision": "abstain", "summary": "The controlled experiment is complete."})
 UNRESOLVED = [
     "Peer advertisement arrival and acceptance were not measured in the relevant incident window.",
 ]
@@ -390,6 +390,8 @@ async def run(phase, branch, directory, *, live=False, ca3_budget=None, gda_prom
     summary = audit(directory, store, result.case_id, experiment.requests)
     summary.update(
         phase=phase, branch=branch, runtime=baseline, live=live, status=result.status.value,
+        diagnostic_decision=result.diagnostic_decision,
+        complete_rca=result.diagnostic_decision == "complete",
         case_id=result.case_id, paid=dict(experiment.paid), reserve_usd=str(experiment.reserve),
         input_sha256=input_digest,
         source_report=feedback.source if phase == "ca2" and branch == "recorded" else None,

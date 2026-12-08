@@ -9,8 +9,10 @@ from tempfile import NamedTemporaryFile
 
 from anthill.case.diagnosis_graph_svg import render_svg
 from anthill.case.diagnosis_visualization import cognition_svg_view
+from anthill.case.epistemic_recovery import recover_epistemic_projection
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.errors import ContractViolation
+from anthill.network.capabilities import CapabilityRegistry
 
 VIEWS = ("cognition",)
 MANIFEST = "diagnosis_graph_exports.json"
@@ -29,7 +31,24 @@ def load_snapshot(db_path: Path, case_id: str) -> dict:
              if event["kind"] == "diagnosis_stopped"), None,
         )
         if final is None:
-            raise ContractViolation("DIAGNOSIS_TERMINAL_CHECKPOINT_NOT_FOUND")
+            if not case.diagnosis_result:
+                raise ContractViolation("DIAGNOSIS_TERMINAL_CHECKPOINT_NOT_FOUND")
+            authority = next((
+                index for index, event in reversed(list(enumerate(events, 1)))
+                if event["kind"] == "diagnosis_turn"
+                and event["payload"].get("action_digest") == case.diagnosis_result.action_digest
+                and case.diagnosis_result.action_digest is not None
+            ), None)
+            if authority is None:
+                raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
+            projection = recover_epistemic_projection(
+                tx, store, case, events, epochs=None, host_policy=None, allow_raw=False,
+                freshness_seconds=0, capabilities=CapabilityRegistry(()), parser_versions=frozenset(),
+            )
+            final = authority, {
+                "status": case.status.value, "cognition_graph": projection["cognition_graph"],
+                "verification_reports": projection["verification_reports"],
+            }
         sequence, terminal = final
         if terminal.get("status") != case.status.value:
             raise ContractViolation("DIAGNOSIS_TERMINAL_STATUS_MISMATCH")
@@ -60,7 +79,8 @@ def load_snapshot(db_path: Path, case_id: str) -> dict:
         "case_id": case_id, "terminal_sequence": sequence, "status": case.status.value,
         "cognition_graph": graph, "material_locators": locators,
         "diagnosis_result": case.diagnosis_result.model_dump(mode="json") if case.diagnosis_result else None,
-        "partial_diagnosis": terminal.get("partial_diagnosis"),
+        "diagnostic_decision": case.diagnosis_result.diagnostic_decision if case.diagnosis_result else None,
+        "investigation_snapshot": terminal.get("investigation_snapshot"),
         "verification_reports": terminal["verification_reports"],
         "task_scope": {
             "readable_devices": sorted(case.task.readable_devices - case.task.denied_read_devices),

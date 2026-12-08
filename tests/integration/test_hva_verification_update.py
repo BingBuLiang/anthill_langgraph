@@ -388,7 +388,8 @@ async def test_verifier_keeps_valid_observation_with_invalid_archive_sibling(tmp
         })
 
     result, store = await run_independent_hva(tmp_path, monkeypatch, provider)
-    assert result.status is CaseStatus.ABSTAINED
+    assert result.status is CaseStatus.STOPPED
+    assert result.diagnostic_decision is None
     receipts = sdk_feedback(requests[1]["messages"])
     assert receipts["call-0"]["code"] == "INVALID_TOOL_ARGUMENTS"
     assert receipts["call-1"]["status"] != "REJECTED"

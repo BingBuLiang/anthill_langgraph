@@ -32,7 +32,7 @@ async def test_exhausted_read_budget_cannot_produce_a_conclusion(tmp_path):
         requested_read_devices=("CE", "ISP"),
     ))
     assert result.status is CaseStatus.ABSTAINED
-    assert result.diagnosis_result is None
+    assert result.diagnostic_decision == "abstain"
     assert model.evidence_id is None
     assert "NETWORK_READ_BUDGET_EXHAUSTED" in str(result.diagnosis_trace)
     assert not any(row["kind"] == "verification_report" for row in result.diagnosis_trace)

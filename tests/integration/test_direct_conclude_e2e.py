@@ -77,11 +77,13 @@ async def test_invalid_conclusion_has_specific_feedback(tmp_path, fault):
         case_id="case:invalid-anchor", scenario_id="scenario:direct", question="Does CE have the route?",
         requested_read_devices=("CE", "ISP"),
     ))
-    assert result.status is CaseStatus.ABSTAINED and result.diagnosis_result is None
+    assert result.status is CaseStatus.ABSTAINED
+    assert result.diagnostic_decision == "abstain"
     [rejection] = event_rows(result, "diagnosis_turn_rejected")
-    assert rejection["admission_issue"]["code"] == (
-        "SELECTED_HYPOTHESIS_REFUTED" if fault == "self_refutation" else "CONFIGURATION_ANCHOR_WRONG_SOURCE"
-    )
+    assert (
+        "SELECTED_HYPOTHESIS_IS_ALTERNATIVE" if fault == "self_refutation"
+        else "CONFIGURATION_ANCHOR_WRONG_SOURCE"
+    ) in {error["code"] for error in rejection["admission_issue"]["errors"]}
 
 
 @pytest.mark.parametrize("mode", ["unloaded", "delivered", "cropped"])

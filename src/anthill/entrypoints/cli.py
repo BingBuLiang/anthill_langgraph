@@ -33,6 +33,7 @@ from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import DomainError
 from anthill.diagnosis.agents.structured import CASE_MODEL_CALL_LIMIT
 from anthill.entrypoints.bootstrap import build_application
@@ -218,13 +219,13 @@ async def _diagnose(args: argparse.Namespace) -> int:
         llm_call_limit=args.llm_call_limit, first_action_batch=not args.strict_single_action,
     )
     outcome = await app.start(command)
-    if args.state_db and any(
+    if args.state_db and (outcome.diagnosis_result is not None or any(
         event.get("kind") in {"diagnosis_stopped", "diagnosis_failed"}
         for event in outcome.diagnosis_trace
-    ):
+    )):
         await asyncio.to_thread(_export_graphs, args, outcome.case_id)
     print(outcome.model_dump_json(indent=2))
-    return 0
+    return 2 if outcome.status is CaseStatus.FAILED else 0
 
 
 def _export_graphs(args: argparse.Namespace, case_id: str) -> bool:

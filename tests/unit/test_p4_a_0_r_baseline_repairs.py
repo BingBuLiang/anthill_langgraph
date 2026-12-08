@@ -1,12 +1,10 @@
 from datetime import UTC, datetime
-from types import SimpleNamespace
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
-from anthill.case.orchestration.diagnosis import _build_certainty_disclaimer
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
 from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus
-from anthill.contracts.enums import BudgetResource, ObservationStatus
+from anthill.contracts.enums import BudgetResource
 from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.scopes import InvestigationScope
 from anthill.evidence.ledger import InMemoryEvidenceLedger
@@ -74,63 +72,3 @@ def test_build_context_pack_deduplicates_and_bounds_retained_spans() -> None:
     assert pack.retained_spans[0].end_byte == 42
     # EvidenceSpan projection does not fabricate trusted EvidenceRecord entries.
     assert pack.evidence_summary == ()
-
-
-def test_certainty_disclaimer_distinguishes_stop_reasons_and_preserves_multiple() -> None:
-    # 1. No capability -> capability gap stated
-    no_capability = _build_certainty_disclaimer(
-        stop_code="ABSTAIN",
-        stop_reason="No investigation capability available",
-        trace_events=(
-            {"kind": "verification_report", "payload": {"reason_codes": ["CAPABILITY_UNAVAILABLE"]}},
-        ),
-        observations=(),
-        competing_hypotheses=False,
-        archive_failed=False,
-    )
-    assert "investigation capability unavailable" in no_capability
-    assert "resource budget" not in no_capability
-
-    # 2. Budget exhausted does not imply an unavailable capability
-    budget_only = _build_certainty_disclaimer(
-        stop_code="INVESTIGATION_BUDGET_EXHAUSTED",
-        stop_reason="Budget exhausted",
-        trace_events=(),
-        observations=(),
-        competing_hypotheses=False,
-        archive_failed=False,
-    )
-    assert "resource budget or turn/deadline limit exhausted" in budget_only
-    assert "investigation capability unavailable" not in budget_only
-
-    # 3. Permission denied -> preserves permission limitation
-    perm = _build_certainty_disclaimer(
-        stop_code="ABSTAIN",
-        stop_reason="READ_NOT_AUTHORIZED: ISP",
-        trace_events=(
-            {"kind": "verification_report", "payload": {"stop_reason": "ASSIGNMENT_REJECTED", "reason_codes": ["READ_NOT_AUTHORIZED"]}},
-        ),
-        observations=(SimpleNamespace(status=ObservationStatus.PERMISSION_DENIED, error_code="PERMISSION_DENIED", raw_archive_status="SKIPPED"),),
-        competing_hypotheses=False,
-        archive_failed=False,
-    )
-    assert "read or verification permission denied" in perm
-    assert "investigation capability unavailable" not in perm
-
-    # 4. Multiple concurrent limitations -> all preserved
-    multi = _build_certainty_disclaimer(
-        stop_code="LLM_CALL_BUDGET_EXHAUSTED",
-        stop_reason="LLM budget exhausted",
-        trace_events=(
-            {"kind": "verification_report",
-             "payload": {"reason_codes": ["CAPABILITY_UNAVAILABLE", "MISSING_EVIDENCE"]}},
-        ),
-        observations=(SimpleNamespace(status=ObservationStatus.FAILED, error_code="TIMEOUT", raw_archive_status="FAILED"),),
-        competing_hypotheses=True,
-        archive_failed=True,
-    )
-    assert "investigation capability unavailable" in multi
-    assert "resource budget or turn/deadline limit exhausted" in multi
-    assert "read or verification execution failed" in multi
-    assert "insufficient field evidence or unresolved material conditions" in multi
-    assert "multiple competing explanations remain unresolved" in multi

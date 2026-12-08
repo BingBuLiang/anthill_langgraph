@@ -224,14 +224,15 @@ class DomainTransaction:
         if current.task != case.task:
             raise ContractViolation("the Case task contract is frozen")
         transitions = {
-            CaseStatus.CREATED: {CaseStatus.CREATED, CaseStatus.RUNNING, CaseStatus.FAILED},
+            CaseStatus.CREATED: {CaseStatus.CREATED, CaseStatus.RUNNING, CaseStatus.STOPPED, CaseStatus.FAILED},
             CaseStatus.RUNNING: {
-                CaseStatus.RUNNING, CaseStatus.COMPLETED, CaseStatus.ABSTAINED, CaseStatus.FAILED,
+                CaseStatus.RUNNING, CaseStatus.COMPLETED, CaseStatus.ABSTAINED,
+                CaseStatus.STOPPED, CaseStatus.FAILED,
             },
         }
         if case.status not in transitions.get(current.status, set()):
             raise ContractViolation(f"ILLEGAL_CASE_TRANSITION: {current.status} -> {case.status}")
-        if case.diagnosis_result is not None or case.status is CaseStatus.COMPLETED:
+        if case.diagnosis_result is not None or case.status in {CaseStatus.COMPLETED, CaseStatus.ABSTAINED}:
             raise ContractViolation("FORMAL_CONCLUSION_REQUIRES_ATOMIC_COMMIT")
         self._replace_case(case, expected_revision, current)
 
@@ -677,7 +678,7 @@ class DomainTransaction:
         """Apply a trusted operator's cumulative limit increase to a settled Case."""
         revision, current = self.budget(case_id, "VERIFICATION")
         _check_cas(int(revision == expected_revision), "BUDGET", f"{case_id}/VERIFICATION")
-        if self.get(case_id).status is not CaseStatus.ABSTAINED or current.reservations:
+        if self.get(case_id).status is not CaseStatus.STOPPED or current.reservations:
             raise ContractViolation("BUDGET_EXTENSION_REQUIRES_SETTLED_CASE")
         if not limits or any(value <= current.limits.get(key, 0) for key, value in limits.items()):
             raise ContractViolation("BUDGET_EXTENSION_REQUIRES_INCREASE")

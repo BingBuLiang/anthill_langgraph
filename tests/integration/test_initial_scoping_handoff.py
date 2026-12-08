@@ -432,7 +432,11 @@ async def test_scoping_timeout_and_archive_failure_settle_the_dispatched_read(
     with store.transaction(write=False) as tx:
         case = tx.get(result.case_id)
         [observation] = tx.observations(result.case_id)
-        assert not tx.evidence(result.case_id) and case.diagnosis_result is None
+        assert not tx.evidence(result.case_id)
+        if archive_failure:
+            assert case.diagnosis_result is None
+        else:
+            assert case.diagnosis_result.diagnostic_decision == "abstain"
         _, budget = tx.budget(result.case_id, "VERIFICATION")
         assert budget.used[BudgetResource.NETWORK_READ] == 1 and not budget.reservations
         if archive_failure:
@@ -584,6 +588,7 @@ async def test_case_deadline_is_not_restarted_after_scoping(tmp_path, monkeypatc
         model,
         wall_seconds=3,
         expect_gda=False,
+        expected_status=CaseStatus.STOPPED,
     )
     assert event_rows(result, "scoping_result")[0]["stop_reason"] == "SCOPING_DEADLINE"
     assert event_rows(result, "diagnosis_stopped")[0]["stop_code"] == "SCOPING_DEADLINE"

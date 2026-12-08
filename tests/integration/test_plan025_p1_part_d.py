@@ -86,7 +86,7 @@ async def test_repeated_invalid_evidence_and_unauthorized_read_remain_blocked(tm
         if row.get("kind") == "diagnosis_turn_rejected"
     )
     assert model.attempts == 3
-    assert outcome.diagnosis_trace[-1]["payload"]["stop_code"] == (
+    assert outcome.diagnosis_trace[-1]["payload"]["trigger"] == (
         "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
     )
     reads = event_rows(outcome, "diagnosis_read")

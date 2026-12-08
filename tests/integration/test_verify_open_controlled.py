@@ -41,6 +41,9 @@ async def test_direct_report_supports_non_configuration_conclusion(tmp_path, mon
                 refs["observation"], PREFIX,
             )["request"]})
         if len(gda) == 3:
+            window = next(row for row in payload["evidence_working_set"] if PREFIX in row["text"])
+            refs["span"] = window["evidence_ref"]
+            refs["line"] = next(line.strip() for line in window["text"].splitlines() if PREFIX in line)
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "mechanism": "The route is installed and selected for the destination.",
                 "rationale": "Check the next hop and selected route.", "fault_targets": ["CE"],
@@ -66,11 +69,11 @@ async def test_direct_report_supports_non_configuration_conclusion(tmp_path, mon
             "selected_hypotheses": [current["version_ref"]], "report_refs": [refs["report"]],
             "anchors": [{
                 "hypothesis_ref": current["version_ref"], "kind": "NON_CONFIGURATION", "device": "CE",
-                "localization": "The selected CE route", "evidence_ref": refs["evidence"],
+                "localization": "The selected CE route", "entry": refs["line"], "evidence_ref": refs["span"],
                 "contribution": "CE has a selected route to the destination.",
             }],
             "causal_adequacy": {"rationale": "The observed route matches the destination.",
-                                "evidence_refs": [refs["evidence"]]},
+                                "evidence_refs": [refs["span"]]},
             "explained_symptoms": ["symptom-1"],
         })
 

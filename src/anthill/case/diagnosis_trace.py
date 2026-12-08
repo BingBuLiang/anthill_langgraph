@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 from subprocess import DEVNULL, SubprocessError, check_output
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.presentation import render_diagnosis_result, render_diagnosis_stop
@@ -283,11 +283,40 @@ def recover_diagnosis_trace(
              if event.get("kind") in {"diagnosis_stopped", "diagnosis_failed"}),
             None,
         )
-        partial = (
-            TypeAdapter(JsonValue).validate_python(terminal_event.get("partial_diagnosis"))
-            if isinstance(terminal_event, dict) else None
-        )
+        formal_event = next((
+            event["payload"] for event in reversed(events)
+            if event["kind"] == "diagnosis_turn" and event["payload"].get("diagnostic_decision")
+        ), None)
+        if result and result.action_identity is not None and (
+            formal_event is None
+            or result.action_identity != (formal_event.get("invocation"), formal_event.get("tool_call_id"))
+            or result.action_digest != formal_event.get("action_digest")
+            or result.proposal.model_dump(mode="json") != formal_event.get("proposal")
+        ):
+            raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
+        status = case.status if case else None
+        if status is CaseStatus.ABSTAINED and result is None and terminal_event:
+            if not terminal_event.get("terminal_action"):
+                # Historical executions without an accepted action used ABSTAINED.
+                # The underlying Case and journal retain their original values.
+                status = CaseStatus.STOPPED
         reason = terminal_event.get("reason") if isinstance(terminal_event, dict) else None
+        termination = {
+            key: terminal_event[key]
+            for key in (
+                "trigger", "stop_code", "reason", "secondary_causes", "role", "stage",
+                "terminal_response", "terminal_action", "interaction_error", "failure_stage",
+                "verification_budget_used", "verification_budget_limits", "presentation_error",
+            )
+            if key in terminal_event
+        } if isinstance(terminal_event, dict) else None
+        if formal_event and termination is None:
+            termination = {
+                "trigger": formal_event.get("closing_trigger") or formal_event["decision"],
+                "stop_code": formal_event["decision"], "terminal_response": "accepted",
+                "terminal_action": formal_event["decision"], "secondary_causes": [],
+            }
+        investigation = (terminal_event or {}).get("investigation_snapshot")
         rendered = None
         presentation_error = None
         if case and result:
@@ -295,25 +324,12 @@ def recover_diagnosis_trace(
                 rendered = render_diagnosis_result(result, case.task.output_spec, case.task)
             except Exception as exc:
                 presentation_error = f"{type(exc).__name__}: {exc}"
-        elif case and isinstance(reason, str):
-            rendered = render_diagnosis_stop(
-                case.status, reason, partial if isinstance(partial, dict) else {},
-            )
+        elif status is not None and isinstance(reason, str):
+            rendered = render_diagnosis_stop(status, reason)
         projection = project(tx, case, events) if case is not None and project else None
-        current_partial = None
-        if case is not None and result is None and case.status is CaseStatus.ABSTAINED and projection is not None:
-            current_partial = dict(partial or {})
-            current_partial.update(
-                supporting_spans=projection["supporting_spans"],
-            )
-            if isinstance(reason, str):
-                rendered = render_diagnosis_stop(case.status, reason, current_partial)
         current_fields: dict[str, JsonValue] = {}
         if projection is not None:
-            current_fields = {
-                "current_epistemic": projection,
-                "current_partial_diagnosis": current_partial,
-            }
+            current_fields["current_epistemic"] = projection
             if result is not None:
                 current_fields["historical_rendered_answer"] = rendered
                 rendered = None
@@ -329,14 +345,16 @@ def recover_diagnosis_trace(
             "case": case.model_dump(mode="json") if case else None,
             "checkpoint_status": (
                 "COMPLETE" if case and case.status in {
-                    CaseStatus.COMPLETED, CaseStatus.ABSTAINED, CaseStatus.FAILED,
+                    CaseStatus.COMPLETED, CaseStatus.ABSTAINED, CaseStatus.STOPPED, CaseStatus.FAILED,
                 } else "INCOMPLETE"
             ),
             "diagnosis_result": result.model_dump(mode="json") if result else None,
             "diagnostic_decision": result.diagnostic_decision if result else None,
             "presentation_error": presentation_error,
             "rendered_answer": rendered,
-            "partial_diagnosis": partial,
+            "execution_status": status.value if status else None,
+            "termination": termination,
+            "investigation_snapshot": investigation,
             "result_applicability": (
                 "INVALIDATED" if invalid_result_refs else "HISTORICAL_NETWORK_STATE_UNCHECKED"
             ) if result else None,

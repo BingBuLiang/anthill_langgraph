@@ -17,7 +17,8 @@ class CaseStatus(StrEnum):
         CREATED: 任务已创建但尚未开始执行调度。
         RUNNING: 任务正在运行/诊断执行中。
         COMPLETED: 任务已正常执行完毕并产生诊断结论。
-        ABSTAINED: 任务主动弃权（如因证据不足、置信度未达标或预算耗尽而无法得出确定结论）。
+        ABSTAINED: 已提交正式主动弃权。
+        STOPPED: 执行受限而结束，未提交正式诊断响应。
         FAILED: 任务执行异常失败（非假设证伪；Case `FAILED` 不意味着任何假设为 FALSE）。
     """
 
@@ -31,7 +32,10 @@ class CaseStatus(StrEnum):
     """任务已正常执行完毕并产生诊断结论。"""
 
     ABSTAINED = "ABSTAINED"
-    """任务主动弃权（如因证据不足、置信度未达标或预算耗尽而无法得出确定结论）。"""
+    """任务已正式主动弃权。"""
+
+    STOPPED = "STOPPED"
+    """执行已停止，未提交正式诊断响应。"""
 
     FAILED = "FAILED"
     """任务执行异常失败（非假设证伪；Case `FAILED` 不意味着任何假设为 FALSE）。"""

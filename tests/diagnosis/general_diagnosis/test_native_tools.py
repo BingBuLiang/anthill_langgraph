@@ -49,8 +49,8 @@ def test_exposure_and_single_action_are_enforced():
         diagnosis_native_action(call("submit_reasoning_update", {
             "hypotheses": [{"ref": "h", "mechanism": "m", "rationale": "r"}],
         }), tools)
-    message = call("respond", {"decision": "abstain", "reason": "unknown"})
-    second = call("respond", {"decision": "abstain", "reason": "another decision"})["tool_calls"][0]
+    message = call("respond", {"decision": "abstain", "summary": "unknown"})
+    second = call("respond", {"decision": "abstain", "summary": "another decision"})["tool_calls"][0]
     second["id"] = "call-2"
     message["tool_calls"].append(second)
     with pytest.raises(ModelCallFailed) as exc:
@@ -97,7 +97,7 @@ def test_wire_schemas_have_resolvable_references():
 
 
 @pytest.mark.parametrize(("name", "args", "path", "error_type", "constraint"), [
-    ("respond", {"decision": "abstain"}, "reason", "missing", "required"),
+    ("respond", {"decision": "abstain"}, "summary", "missing", "required"),
     ("hypothesize", {"hypotheses": [{"ref": "H", "mechanism": "x" * 1601, "rationale": "test"}]},
      "hypotheses[0].mechanism", "string_too_long", "1600"),
     ("request_scope", {"base_revision": -1, "rationale": "test"},
@@ -118,7 +118,7 @@ def test_validation_feedback_is_specific_and_safe(name, args, path, error_type, 
 def test_validation_feedback_never_includes_unknown_keys_or_input_values():
     secret = "API_KEY_PRIVATE_123"
     with pytest.raises(ModelCallFailed) as exc:
-        diagnosis_native_action(call("respond", {"decision": "abstain", "reason": secret, secret: secret}), diagnosis_native_tools({}))
+        diagnosis_native_action(call("respond", {"decision": "abstain", "summary": secret, secret: secret}), diagnosis_native_tools({}))
     assert exc.value.detail[0]["field_path"] == "<extra>"
     assert secret not in str(exc.value)
     assert secret not in json.dumps(exc.value.detail)
@@ -145,7 +145,7 @@ async def test_validation_failure_reaches_retry_without_input_values():
                     "hypotheses": [{"ref": "H", "mechanism": secret * 200, "rationale": "Test"}],
                     secret: secret,
                 })
-            return call("respond", {"decision": "abstain", "reason": "Blocked"})
+            return call("respond", {"decision": "abstain", "summary": "Blocked"})
 
     async def dispatch(action):
         raise AssertionError("unexpected dispatch")
@@ -181,12 +181,12 @@ async def test_multiple_actions_send_safe_correction_to_next_turn():
         async def propose_tools(self, role, instructions, messages, tools):
             conversations.append(messages)
             if len(conversations) == 1:
-                message = call("respond", {"decision": "abstain", "reason": "private input"})
-                second = call("respond", {"decision": "abstain", "reason": "another decision"})["tool_calls"][0]
+                message = call("respond", {"decision": "abstain", "summary": "private input"})
+                second = call("respond", {"decision": "abstain", "summary": "another decision"})["tool_calls"][0]
                 second["id"] = "call-2"
                 message["tool_calls"].append(second)
                 return message
-            return call("respond", {"decision": "abstain", "reason": "Blocked"})
+            return call("respond", {"decision": "abstain", "summary": "Blocked"})
 
     async def dispatch(action):
         raise AssertionError("unexpected dispatch")
@@ -232,7 +232,7 @@ async def test_native_turn_uses_host_admission_before_dispatch():
                         "focus_devices": ["CE"], "target_hypotheses": ["hyp:fixture@1"],
                     },
                 )
-            return call("respond", {"decision": "abstain", "reason": "Blocked"})
+            return call("respond", {"decision": "abstain", "summary": "Blocked"})
 
     def review(turn, revision, stop_code):
         reviewed.append(turn.kind)

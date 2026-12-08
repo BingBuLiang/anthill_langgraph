@@ -19,9 +19,6 @@ from anthill.case.orchestration.dynamic_scoping import (
     ScopingLimits,
 )
 from anthill.case.orchestration.finalizer import (
-    _build_certainty_disclaimer as _build_certainty_disclaimer,
-)
-from anthill.case.orchestration.finalizer import (
     finalize_diagnosis,
 )
 from anthill.case.orchestration.progress import ProgressAndStallTracker
@@ -251,12 +248,18 @@ async def run_diagnosis(
     except CancelledError:
         set_protected_resources(budget, "verification", {})
         set_protected_resources(budget, "settlement", {})
-        trace.append("collaboration_budget_interrupted", {}, commit=session.persist_budget)
+        finalize_diagnosis(
+            session=session, projector=projector,
+            stop=DiagnosisStop("CANCELLED", "Diagnosis execution was cancelled."),
+            no_progress=progress.no_progress,
+            consecutive_rejections=admission.admission_state["consecutive_rejections"] if admission else 0,
+            persist_material=persist_material,
+        )
         raise
     except Exception as exc:
         if str(exc) == "DIAGNOSIS_COMMIT_UNCONFIRMED":
             raise
-        if session.conclusion_result is not None:
+        if session.case.diagnosis_result is not None:
             stop = DiagnosisStop(
                 "POST_COMMIT_EXECUTION_FAILED", str(exc), failure_stage="HOST_EXECUTION",
             )

@@ -165,19 +165,19 @@ async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
                 })
             return decision
 
-    def validate(result):
-        runner._ctbench_answer(result, case.question)
+    from anthill.case.presentation import render_diagnosis_result
 
+    output = runner._ctbench_output_spec(case.question)
     model = MissingFieldsFirst()
-    app, store = _app(tmp_path, model, validate_conclusion=validate)
+    app, store = _app(tmp_path, model)
     case_id = "case:benchmark-fields"
     result = await app.start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="scenario:direct", question="Does CE have the route?",
-        requested_read_devices=("CE",),
+        requested_read_devices=("CE",), output_spec=output,
     ))
     assert result.status is CaseStatus.COMPLETED
     assert result.diagnosis_result is not None and model.calls == 7
-    assert runner._ctbench_answer(result.diagnosis_result, case.question) == (
+    assert result.rendered_answer == (
         "CE;Vlanif120;interface IP error"
     )
     with store.transaction(write=False) as tx:
@@ -191,11 +191,11 @@ async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
         )})
 
     with pytest.raises(ContractViolation, match="fault_port is required"):
-        runner._ctbench_answer(replace_anchor(fault_port=None), case.question)
+        render_diagnosis_result(replace_anchor(fault_port=None), output)
     with pytest.raises(ContractViolation, match="destination is required"):
-        runner._ctbench_answer(replace_anchor(fault_reason="blackhole route"), case.question)
+        render_diagnosis_result(replace_anchor(fault_reason="blackhole route"), output)
     route = replace_anchor(fault_reason="BLACKHOLE ROUTE", destination="192.0.2.1", fault_port=None)
-    assert runner._ctbench_answer(route, case.question) == "CE;192.0.2.1;blackhole route"
+    assert render_diagnosis_result(route, output) == "CE;192.0.2.1;blackhole route"
 
 
 def test_trajectory_keeps_diagnosis_order(tmp_path):

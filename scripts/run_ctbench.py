@@ -19,12 +19,10 @@ from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.case.presentation import render_diagnosis_result
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import OutputSpec
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
-from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import DomainError
 from anthill.contracts.network import READ_CLI, ReadRequest
@@ -137,10 +135,6 @@ def _ctbench_output_spec(question: str) -> OutputSpec:
             "fault-port": tuple(_reason_labels(question, "Port").values()),
         },
     )
-
-
-def _ctbench_answer(result: DiagnosisResult, question: str) -> str:
-    return render_diagnosis_result(result, _ctbench_output_spec(question))
 
 
 def _replay_environment(args: argparse.Namespace, case: CTBenchCase) -> CTBenchEnvironment:
@@ -265,11 +259,14 @@ async def run(
         args, case, SQLiteDomainStore(db_path), config, environment, case_prefix,
         **({"stage_transport": stage_transport} if stage_transport is not None else {}),
     )
-    answer = result.rendered_answer
+    answer = result.rendered_answer if result.diagnostic_decision == "complete" else None
     (directory / f"{directory.name}.json").write_text(
         result.model_dump_json(indent=2) + "\n", encoding="utf-8",
     )
-    print(f"case_id={result.case_id} status={result.status.value}", flush=True)
+    print(
+        f"case_id={result.case_id} status={result.status.value} decision={result.diagnostic_decision or 'none'}",
+        flush=True,
+    )
     if answer is not None:
         print(answer, flush=True)
     diagnosis_events = result.diagnosis_trace
@@ -277,7 +274,7 @@ async def run(
     _export_trajectory(
         directory, result.case_id, diagnosis_events, show_action_tags=show_action_tags,
     )
-    return 2 if result.status is CaseStatus.FAILED else 0
+    return 2 if result.status is CaseStatus.FAILED or result.presentation_error else 0
 
 
 def main(argv: list[str] | None = None) -> int:

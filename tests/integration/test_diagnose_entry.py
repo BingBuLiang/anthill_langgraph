@@ -544,14 +544,14 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
     ("shell", "UNSUPPORTED_OPERATION"),
     ("denied-operation", "READ_NOT_AUTHORIZED"),
     ("foreign-evidence", "DIAGNOSIS_READ_INVALID_EVIDENCE_REF"),
-    ("stale", "DECISION_CASE_REVISION_MISMATCH"),
+    ("stale", "MODEL_CASE_CONTEXT_CHANGED"),
     ("deadline", "DIAGNOSIS_READ_DEADLINE"),
     ("no-network-budget", "NETWORK_READ_BUDGET_EXHAUSTED"),
     ("out-of-focus-excluded", None),
     ("invalidated-resample", None),
     ("commit-failure", None),
     ("admission-commit-failure", None),
-    ("no-hypothesis-conclude", "UNKNOWN_SELECTED_HYPOTHESIS"),
+    ("no-hypothesis-conclude", "EVIDENCE_NOT_FOUND"),
     ("unreachable", "CONNECTION_FAILED"),
     ("timeout", "COMMAND_TIMEOUT"),
 ])
@@ -648,36 +648,22 @@ async def test_p0a_direct_read_guards_and_feedback(
                     assert device not in context["investigation_scope"]["observation_targets"]
                     assert device in context["task_constraints"]["excluded_fault_targets"]
                     assert device in context["task_constraints"]["readable_devices"]
-                if mode == "stale":
-                    with store.transaction() as tx:
-                        current = tx.get(case_id)
-                        tx.replace(current.advance(CaseStatus.RUNNING), current.revision)
-                        concurrent_revisions.append(current.revision + 1)
-                    return validate_scripted_turn(schema, payload, turn | {
-                        "action": {
-                            "kind": "CONCLUDE",
-                            "selected_hypotheses": ["missing"],
-                            "explained_symptoms": ["symptom-1"],
-                            "causal_adequacy": {"rationale": "No grounded basis.", "evidence_refs": ["f"]},
-                            "anchors": [{
-                                "hypothesis_ref": "missing", "device": "CE", "localization": "Observed device state",
-                                "evidence_ref": "e", "kind": "NON_CONFIGURATION",
-                                "contribution": "Unproven.",
-                            }],
-                        },
-                    })
-                if mode == "no-hypothesis-conclude":
+                if mode in {"stale", "no-hypothesis-conclude"}:
+                    if mode == "stale":
+                        with store.transaction() as tx:
+                            current = tx.get(case_id)
+                            tx.replace(current.advance(CaseStatus.RUNNING), current.revision)
+                            concurrent_revisions.append(current.revision + 1)
                     return validate_scripted_turn(schema, payload, turn | {"action": {
-                        "kind": "CONCLUDE", "selected_hypotheses": ["missing"],
-                        "explained_symptoms": ["symptom-1"],
-                        "causal_adequacy": {
-                            "rationale": "No grounded basis.", "evidence_refs": ["f"],
-                        },
-                        "anchors": [{
-                            "hypothesis_ref": "missing", "device": "CE", "localization": "Observed device state",
-                            "evidence_ref": "e", "kind": "NON_CONFIGURATION",
-                            "contribution": "Unproven.",
+                        "kind": "CONCLUDE", "summary": "No grounded basis.",
+                        "selected": [{
+                            "hypothesis": "hyp:missing", "reports": [],
+                            "anchor": {
+                                "device": "CE", "object": "CE route", "entry": "Observed device state",
+                                "evidence": "ev:missing", "kind": "NON_CONFIGURATION",
+                            },
                         }],
+                        "explained_symptoms": ["Unproven."], "basis": ["ev:missing"],
                     }})
                 if mode == "deadline":
                     self.deadline_expired = True
@@ -728,7 +714,7 @@ async def test_p0a_direct_read_guards_and_feedback(
             committed = tx.get(case_id)
             assert committed.revision > concurrent_revisions[0]
             assert committed.status is CaseStatus.ABSTAINED
-            assert committed.diagnosis_result is None
+            assert committed.diagnosis_result.diagnostic_decision == "abstain"
     assert "diagnosis.verifier" not in roles
     if mode == "admission-commit-failure":
         assert result.status is CaseStatus.FAILED
@@ -751,7 +737,8 @@ async def test_p0a_direct_read_guards_and_feedback(
                       if e["kind"] == "diagnosis_failed")
         assert failed["read_commit"] == "ROLLED_BACK" and failed["physical_reads"] == 1
         return
-    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
+    assert result.status is (CaseStatus.STOPPED if mode == "deadline" else CaseStatus.ABSTAINED), result.rendered_answer
+    assert result.diagnostic_decision == (None if mode == "deadline" else "abstain")
     failures = {"unreachable", "timeout"}
     if mode in {"out-of-focus-excluded", "invalidated-resample"} | failures:
         expected = {"invalidated-resample": 2}.get(mode, 1)
@@ -778,7 +765,10 @@ async def test_p0a_direct_read_guards_and_feedback(
             event["payload"] for event in result.diagnosis_trace
             if event["kind"] == "diagnosis_turn_rejected"
         ]
-        assert str(rejected["reason"]).startswith(reason)
+        assert (
+            str(rejected["reason"]).startswith(reason)
+            or rejected.get("admission_issue", {}).get("code") == reason
+        )
 
 
 @pytest.mark.parametrize("mode", ["available", "archive-failure", "ephemeral"])

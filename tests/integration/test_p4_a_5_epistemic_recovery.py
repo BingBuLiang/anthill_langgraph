@@ -395,16 +395,17 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, mon
             return tools_reply("inspect_evidence", {
                 "request": inspect_stdout(refs["config_source"], needle)["request"],
             })
+        span = next(row["evidence_ref"] for row in payload["evidence_working_set"] if needle in row["text"])
         return tools_reply("conclude", {
             "selected_hypotheses": [refs["policy"]], "report_refs": [refs["report"]],
             "anchors": [{
                 "hypothesis_ref": refs["policy"], "kind": "CONFIGURATION", "device": "CE",
                 "localization": "CE import policy entry", "evidence_ref": refs["config"],
-                "span_ref": {"source": refs["config_source"], "quote": needle},
+                "span_ref": span, "entry": needle, "object": "IMPORT",
                 "contribution": "IMPORT sequence 10 rejects the matching route.",
             }],
             "causal_adequacy": {"rationale": "The applied import policy suppresses the matching path.",
-                                "evidence_refs": [refs["config"]]},
+                                "evidence_refs": [span]},
             "explained_symptoms": ["symptom-1"],
         })
 
@@ -426,7 +427,7 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, mon
         assert result.diagnosis_result.proposal.anchors[0].kind == "CONFIGURATION"
     else:
         assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-        assert result.diagnosis_result is None
+        assert result.diagnostic_decision == "abstain"
     candidate = next(row for row in result.context_pack.epistemic_state.hypotheses if row.ref == refs["policy"])
     assert candidate.evidence_assessment == ("SUPPORTED" if policy_applies else "REFUTED")
     with store.transaction(write=False) as tx:

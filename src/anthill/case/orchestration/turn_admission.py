@@ -1,5 +1,6 @@
 """Case-side authority and persistence for the diagnosis supervisor's tools."""
 
+from asyncio import CancelledError
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -89,6 +90,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     FullMechanism,
     VerifyOpenAction,
 )
+from anthill.network.raw_outputs import RawOutputError
 
 
 @dataclass(frozen=True)
@@ -243,7 +245,7 @@ class TurnAdmissionService:
                 validate_conclusion=self.validate_conclusion,
             )
         except ContractViolation as exc:
-            if str(exc) == "DECISION_ANCHOR_ARCHIVE_INTEGRITY":
+            if isinstance(exc, RawOutputError) or str(exc) == "DECISION_ANCHOR_ARCHIVE_INTEGRITY":
                 raise
             return self._reasoning_rejection(exc, revision, tool_call, extra={"committed": False})
         if issue is not None:
@@ -274,7 +276,7 @@ class TurnAdmissionService:
         }
         try:
             session.trace.append("diagnosis_turn", payload, completion=completed, commit=validate_snapshot)
-        except Exception as exc:
+        except (Exception, CancelledError) as exc:
             if session.store is None:
                 raise
             # Only the authoritative response, keyed to this action, can settle a lost acknowledgement.
@@ -301,7 +303,7 @@ class TurnAdmissionService:
                 raise
             completed = saved
             session.trace.events[:] = events
-        session.case, session.conclusion_result = completed, candidate
+        session.case = completed
         session.approved_turn = turn.model_copy(update={"decision_proposal": candidate.proposal})
         return None
 

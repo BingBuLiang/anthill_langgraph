@@ -170,7 +170,7 @@ class StageTransport(httpx.AsyncBaseTransport):
         if (not self.max_paid_requests or self.stage == "hva"
                 or self.stage == "hypothesize" and hypotheses
                 or self.stage == "verify" and self.dispatched):
-            return [("respond", {"decision": "abstain", "reason": "The controlled pass is complete."})]
+            return [("respond", {"decision": "abstain", "summary": "The controlled pass is complete."})]
         return None
 
     def sdk(self):

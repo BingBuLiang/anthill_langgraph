@@ -52,12 +52,12 @@ async def test_invalid_evidence_cannot_close_case(tmp_path):
         requested_read_devices=("CE", "ISP"),
     ))
     assert result.status is CaseStatus.ABSTAINED
-    assert result.diagnosis_result is None
-    assert any("EVIDENCE_NOT_FOUND" in row["reason"]
+    assert result.diagnostic_decision == "abstain"
+    assert any(row.get("admission_issue", {}).get("code") == "EVIDENCE_NOT_FOUND"
                for row in event_rows(result, "diagnosis_turn_rejected"))
     assert "diagnosis.verifier" not in model.roles
     with store.transaction(write=False) as tx:
-        assert tx.get(result.case_id).diagnosis_result is None
+        assert tx.get(result.case_id).diagnosis_result == result.diagnosis_result
 
 
 @pytest.mark.asyncio

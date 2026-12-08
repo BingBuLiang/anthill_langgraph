@@ -32,7 +32,6 @@ from anthill.contracts.context_pack import (
 from anthill.contracts.diagnosis import (
     CliReadProposal,
     DiagnosisReadProposal,
-    DiagnosisResult,
     SkillLoadProposal,
 )
 from anthill.contracts.enums import (
@@ -109,7 +108,6 @@ class DiagnosisSession:
     committed_observations: list[ObservationRecord] = field(default_factory=list)
     archive_failed: bool = False
     approved_turn: DiagnosisTurn | None = None
-    conclusion_result: DiagnosisResult | None = None
     decision_conflict: bool = False
     read_feedback: ReadFeedback | None = None
     uncommitted_read: ReadFeedback | None = None

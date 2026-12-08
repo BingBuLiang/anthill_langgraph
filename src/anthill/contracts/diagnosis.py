@@ -52,6 +52,8 @@ class FaultAnchorBinding(StrictModel):
     source_config_digest: str | None = None
     stdout_digest: str | None = None
     span: EvidenceSpan | None = None
+    anchor_object: str | None = None
+    anchor_entry: str | None = None
 
 
 class DiagnosisBasisBinding(StrictModel):
@@ -74,8 +76,10 @@ class ResponseAnchor(StrictModel):
 
 
 class SelectedMechanism(StrictModel):
-    hypothesis: Text
-    reports: tuple[Text, ...] = Field(max_length=16)
+    hypothesis: Text = Field(description="Current, delivered Hypothesis version_ref.")
+    reports: tuple[Text, ...] = Field(
+        max_length=16, description="Explicitly adopt applicable independent full-mechanism REPORT IDs.",
+    )
     anchor: ResponseAnchor
 
 

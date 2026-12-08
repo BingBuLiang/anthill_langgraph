@@ -103,7 +103,8 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
     result, store = await run_case(tmp_path, monkeypatch, provider)
     if errors:
         raise errors[0]
-    assert result.status is CaseStatus.ABSTAINED and result.diagnosis_result is None
+    assert result.status is CaseStatus.ABSTAINED
+    assert result.diagnostic_decision == "abstain"
     assert events(result, "skill_discovered")
     assert not events(result, "cognition_committed")
     with store.transaction(write=False) as tx:

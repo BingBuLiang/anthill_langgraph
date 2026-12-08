@@ -61,7 +61,7 @@ async def test_terminal_choice_preserves_budget_and_missing_e_gate(tmp_path, mon
         tmp_path, monkeypatch, provider,
         base_url="https://api.openai.com/v1", quotas={BudgetResource.LLM_CALL: 2},
     )
-    assert result.status == CaseStatus.ABSTAINED
+    assert result.status == (CaseStatus.STOPPED if plain_text else CaseStatus.ABSTAINED)
     [wire] = sent
     assert wire["tool_choice"] == "required" and wire["parallel_tool_calls"] is False
     assert [row["function"]["name"] for row in wire["tools"]] == ["respond"]
@@ -70,10 +70,10 @@ async def test_terminal_choice_preserves_budget_and_missing_e_gate(tmp_path, mon
         assert stop["interaction_error"] == "TOOL_CALL_REQUIRED"
         assert stop["stop_code"] == "LLM_CALL_BUDGET_EXHAUSTED"
     else:
-        assert "interaction_error" not in stop
+        assert stop["interaction_error"] is None
         assert stop["reason"] == reasons
     assert stop["verification_budget_used"]["LLM_CALL"] == 2
-    assert result.diagnosis_result is None
+    assert result.diagnostic_decision == (None if plain_text else "abstain")
 
 
 async def test_known_bgp_view_limit_blocks_another_physical_read(tmp_path, monkeypatch):
