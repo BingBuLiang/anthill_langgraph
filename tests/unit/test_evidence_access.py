@@ -185,10 +185,13 @@ def test_topology_reuse_requires_same_authority_and_visible_result(archive):
     args = {"operation": "query_topology", "mode": "LIST_DEVICES"}
     first = perform(session, **args)
     assert first["devices"][0]["id"] == "CE"
+    assert session.prepare_delivery(first, "first")["devices"] == first["devices"]
     session.delivered(first, "first")
-    assert perform(session, **args)["status"] == "REUSED_QUERY"
+    reused = perform(session, **args)
+    assert reused["status"] == "REUSED_QUERY" and reused["new_knowledge"] is False
     assert backend == [("CE",)]
     authority.append("CE2")
+    assert session.prepare_delivery(reused, "next")["code"] == "QUERY_CONTEXT_CHANGED"
     assert [row["id"] for row in perform(session, **args)["devices"]] == ["CE", "CE2"]
     assert backend == [("CE",), ("CE", "CE2")]
 

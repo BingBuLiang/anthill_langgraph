@@ -38,6 +38,12 @@ async def test_scoping_repeated_query_tracks_material_and_stops(tmp_path, monkey
     config = (root / "tests/fixtures/run03_vlanif120.stdout").read_text().replace("}\n", "#\n")
     query = {"mode": "GET_DEPENDENCIES", "device": device}
     rounds = []
+    backend = []
+    topology = EvidenceAccess._topology
+
+    def count_topology(access, *args):
+        backend.append(access.actor)
+        return topology(access, *args)
 
     async def archive_request(_, path, payload=None):
         if path == "/ip/health":
@@ -73,6 +79,7 @@ async def test_scoping_repeated_query_tracks_material_and_stops(tmp_path, monkey
         **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
     ))
     monkeypatch.setattr(CTBenchClient, "request", archive_request)
+    monkeypatch.setattr(EvidenceAccess, "_topology", count_topology)
     if not reuse:
         monkeypatch.setattr(EvidenceAccess, "_reused_query", lambda *_: None)
     environment = CTBenchEnvironment(CTBenchClient("http://127.0.0.1:8030"),
@@ -90,9 +97,11 @@ async def test_scoping_repeated_query_tracks_material_and_stops(tmp_path, monkey
     record_property("query_outcomes", json.dumps([
         [row["status"], row["backend_executed"], row["usage"]] for row in queries
     ]))
+    record_property("topology_backend_calls", len(backend))
     assert len(queries) >= 4 and all(row["usage"] == {"EVIDENCE_ACCESS": 1} for row in queries)
     assert [row["backend_executed"] for row in queries[:3]] == [True, not reuse, True]
     assert any(row and row.get("edges") for batch in rounds for row in batch if row)
+    assert any(row and row.get("new_knowledge") is False for batch in rounds for row in batch if row)
     progress = [event["payload"] for event in events if event["kind"] == "scoping_turn"
                 and "progress_effect" in event["payload"]]
     record_property("progress", json.dumps([(row["round"], row["progress_effect"], row["progress_basis"])

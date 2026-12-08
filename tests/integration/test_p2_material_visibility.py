@@ -157,6 +157,8 @@ async def test_full_restore_distinguishes_folded_and_visible_on_wire(tmp_path, m
             assert not feedback.get("undelivered_ranges")
             return tools_reply("look", restore(first_id, byte_range=[4097, 4300]))
         assert feedback["status"] == "ALREADY_IN_CONTEXT"
+        assert feedback["new_knowledge"] is False
+        assert "Use the displayed text and its evidence_ref." in feedback["meaning"]
         assert feedback["projected_receipt_refs"] == [
             "receipt:" + windows[1]["receipt_id"],
         ]

@@ -1398,7 +1398,10 @@ class EvidenceAccess:
                     feedback.update(status="OK")
                     feedback.pop("code")
                 if feedback.get("status") == "ALREADY_IN_CONTEXT":
-                    feedback["meaning"] = "The requested text is in evidence_working_set at these receipt references."
+                    feedback["meaning"] = (
+                        "The requested text is already visible in evidence_working_set at these references. "
+                        "Use the displayed text and its evidence_ref. This range needs no further restore."
+                    )
 
     def _historical_ranges(self, receipt: Receipt) -> list[tuple[int, int, str]]:
         ranges = [(other.start, other.end, identity) for identity, other in self.receipts.items()
@@ -1986,7 +1989,13 @@ class EvidenceAccess:
             if self._feedback_raw_ref is not None:
                 result = self._prepare_raw_delivery(action, feedback, invocation, quota, spent)
             elif isinstance(inner, QueryTopologyAction):
+                query = self._query_results.get(feedback.get("query_ref"))
+                if query and self._query_stamp(action) == query[0]:
+                    return {**feedback, "remaining": self.remaining()}
                 result = self._topology(inner, key, offset)
+                result["new_knowledge"] = self.topology_progress(result)
+                if not result["new_knowledge"]:
+                    result["meaning"] = "This query added no new topology. Use the returned structure where applicable."
             else:
                 raise ContractViolation("EVIDENCE_FEEDBACK_REVALIDATION_UNAVAILABLE")
         except _ACCESS_ERRORS as exc:
@@ -2408,7 +2417,7 @@ class EvidenceAccess:
         return {
             **{name: value for name, value in result.items() if name != "query_ranges"},
             "status": "REUSED_QUERY", "query_ref": key,
-            "meaning": "The confirmed result is still visible and its sources are unchanged.",
+            "meaning": "The confirmed result is still visible. This query added no new knowledge.",
         }
 
     def execute(
@@ -2728,9 +2737,13 @@ class EvidenceAccess:
             for window in details.get("windows") or ():
                 if isinstance(window, dict) and (oid := window.get("observation_id")):
                     self._pinned_captures.add(str(oid))
-        if details.get("status") in {"REUSED", "ALREADY_IN_CONTEXT", "REUSED_QUERY"}:
-            return False
-        return self._progress(op, key, offset, index, details)
+        reused = details.get("status") in {"REUSED", "ALREADY_IN_CONTEXT", "REUSED_QUERY"}
+        progress = not reused and self._progress(op, key, offset, index, details)
+        if op in {"query_topology", "restore", "search"}:
+            self._feedback["new_knowledge"] = progress
+        if op == "query_topology" and not progress and not reused:
+            self._feedback["meaning"] = "This query added no new topology. Use the returned structure where applicable."
+        return progress
 
     def topology_progress(self, details: dict, *, confirm: bool = False) -> bool:
         """Count new structural content, independently of which selector returned it."""

@@ -14,6 +14,8 @@ Before creating a Claim, check the relevant Claims already delivered. Reuse a de
 
 Use `relate` to connect material Claim judgments to the assigned hypothesis when you can explain their role. Record neutral grounds, directional support, or counterevidence according to what the investigation established.
 
+Use visible material for the next judgment. Restore folded text when you need to inspect it again. Group independent Claim updates (up to 8) or Relations (up to 16) in their respective tools. Wait for new references before using them in a dependent action, and submit REPORT alone.
+
 Distinguish an observed anomaly from its causal contribution to the incident. Several confirmed premises can leave a necessary causal link unresolved. Synthesize `report` from the conditions you examined, the material and Claims you adopted, counterevidence, and remaining uncertainty. For a simple proposition, direct assessment from sufficient evidence is enough.
 
 - **SUPPORTED** if the material sufficiently supports the assigned proposition.
