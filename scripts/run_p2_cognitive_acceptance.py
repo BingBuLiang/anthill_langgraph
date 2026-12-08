@@ -1,0 +1,456 @@
+"""Run one P2 cognitive collaboration experiment through the CTBench diagnosis entry."""
+
+import argparse
+import asyncio
+import json
+from collections import Counter
+from dataclasses import replace
+from decimal import Decimal
+from hashlib import sha256
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+from ctbench_p1 import MAX_PAID_OUTPUT_TOKENS, MAX_PAID_WIRE_BYTES, response
+from ctbench_p2_inputs import (
+    HANDOFF,
+    QUESTION,
+    ROOT,
+    StaticReplay,
+    input_manifest,
+    load_archived_feedback,
+    load_material,
+    sdk_record,
+    tool_calls,
+    user_payload,
+)
+from pydantic import ValidationError
+from run_ctbench import _diagnose
+
+from anthill.case.diagnosis_trace import runtime_source_identity
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.case.orchestration.report_admission import report_wire
+from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.enums import BudgetResource
+from anthill.contracts.goals import VerificationReport
+from anthill.ctbench import CTBenchCase
+from anthill.ctbench.sdk_audit import archive_sdk_http
+from anthill.ctbench.session import CTBenchEnvironment
+from anthill.entrypoints.pipeline import load_pipeline_config
+
+MODEL = "deepseek-flash"
+BASE_URL = "https://api.deepseek.com"
+MAX_PAID_REQUESTS = {"ca1": 6, "ca2": 4, "ca3": 6}
+COST_LIMIT = {"ca1": Decimal("0.30"), "ca2": Decimal("0.20"), "ca3": Decimal("0.30")}
+FROZEN_PACKAGE = "cbb9a46821c9cebdba5fcd364b58c9807b88963899e78aa66973eeabab233d94"
+FROZEN_INPUTS = "e045fa56a504b2d50ee5587d65f2ecc24a30c6a1a5712c26f0bdb4374612f4a0"
+ROLES = {
+    "# Scoping Agent": "scoping",
+    "# General Diagnosis Agent": "gda",
+    "# Hypothesis Verification Agent": "hva",
+}
+STOP = ("respond", {"decision": "abstain", "reason": "The controlled experiment is complete."})
+UNRESOLVED = [
+    "Peer advertisement arrival and acceptance were not measured in the relevant incident window.",
+]
+
+
+class ExperimentTransport:
+    """Serve controlled SDK turns locally and meter eligible real requests."""
+
+    def __init__(self, phase, branch, live, actions, stdout, feedback, directory):
+        self.phase = phase
+        self.branch = branch
+        self.live = live
+        self.actions = actions
+        self.stdout = stdout
+        self.feedback = feedback
+        self.directory = directory
+        self.turns = Counter()
+        self.paid = Counter()
+        self.requests = []
+        self.reserve = Decimal(0)
+        self.ca2_report = None
+        self.ca2_ready = False
+
+    def remaining_paid(self, role):
+        remaining = MAX_PAID_REQUESTS[self.phase] - self.paid.total()
+        if self.phase == "ca3":
+            if role == "hva":
+                # Protect one subsequent GDA request even if HVA uses its allowance.
+                return max(0, min(3 - self.paid[role], remaining - 1))
+            return max(0, min(4 - self.paid[role], remaining))
+        return remaining
+
+    def role_call_limit(self, role):
+        if role == "diagnosis.verifier":
+            if self.phase == "ca2" and self.ca2_report is not None:
+                return 0  # Later Goals are measurable without replaying the fixed REPORT onto them.
+            return self.remaining_paid("hva") if self.live and self.phase == "ca3" else None
+        if role == "diagnosis.general" and self.live:
+            if self.phase == "ca1" and self.turns["hva"]:
+                return None  # Controlled settlement after the measured Assignment launch.
+            return self.remaining_paid("gda")
+        return None
+
+    def check_first_gda(self, payload):
+        pack = payload["context_pack"]
+        if not (pack["scoping_result"]["outcome"] == "PARTIAL"
+                and pack["topology"]["nodes"]
+                and not pack.get("epistemic_state", {}).get("hypotheses")
+                and not payload.get("feedback") and not pack.get("verification_reports")):
+            raise ValueError("The opening GDA Wire is not the frozen empty cognitive start")
+        windows = payload["evidence_working_set"]
+        delivered = {}
+        for row in sorted(windows, key=lambda row: row["start_byte"]):
+            key = (row["device"], row["command"])
+            prior = delivered.get(key, b"")
+            data = row["text"].encode()
+            if row["start_byte"] != len(prior) or sha256(data).hexdigest() != row["slice_digest"]:
+                raise ValueError("Opening GDA evidence is not contiguous and byte-identical")
+            delivered[key] = prior + data
+        if delivered != self.stdout:
+            raise ValueError("Opening GDA Wire did not receive the complete frozen material")
+
+    def controls(self, role, payload, menu):
+        turn = self.turns[role]
+        if role == "scoping":
+            if turn <= 2:
+                batch = self.actions[(turn - 1) * 4:turn * 4]
+                return [("observe", row) for row in batch], "frozen-scoping"
+            if turn != 3:
+                raise ValueError("Unexpected Scoping round after the fixed handoff")
+            return [("handoff", HANDOFF)], "frozen-scoping"
+
+        if role == "hva":
+            if self.phase == "ca3" and self.live:
+                return None, "provider"
+            if self.phase == "ca1":
+                return [("report", {
+                    "status": "UNDETERMINED",
+                    "rationale": "The controlled run validates execution of the delegation.",
+                })], "ca1-execution-control"
+            windows = payload.get("evidence_working_set", [])
+            if self.phase == "ca2":
+                self.check_ca2_goal(turn, payload)
+                if self.branch == "recorded":
+                    self.ca2_report = self.feedback.report_arguments(windows)
+                    return [("report", self.ca2_report)], "archived-hva-report"
+            if self.phase == "ca3" and turn == 1 and "look" in menu:
+                return [("look", {"request": {"operation": "restore",
+                                             "observation_ids": [windows[0]["observation_id"]],
+                                             "stream": "stdout"}})], "mock-joint"
+            report = {
+                "status": "UNDETERMINED",
+                "rationale": "The archived VRRP output describes local roles and the VLAN output "
+                             "describes local membership. These snapshots do not measure peer "
+                             "advertisement arrival or acceptance during the incident.",
+                "basis_refs": [row["evidence_ref"] for row in windows
+                               if row["command"] in {"display vrrp verbose", "display vlan"}],
+                "unresolved": UNRESOLVED,
+            }
+            if len(report["basis_refs"]) != 4:
+                raise ValueError("The Q1 assessment requires both pairs of archived captures")
+            self.ca2_report = report if self.phase == "ca2" else None
+            return [("report", report)], (
+                "controlled-q1-unresolved" if self.phase == "ca2" else "mock-joint"
+            )
+
+        if turn == 1:
+            self.check_first_gda(payload)
+        if self.phase == "ca1" and self.turns["hva"]:
+            return [STOP], "ca1-settlement"
+        if self.phase == "ca2" or not self.live:
+            if turn == 1:
+                source = "frozen-candidate" if self.phase == "ca2" else "mock-gda"
+                return [self.feedback.prefix[0]], source
+            if turn == 2:
+                return [("verify", self.feedback.goal_arguments(payload))], (
+                    "frozen-goal" if self.phase == "ca2" else "mock-gda"
+                )
+        if self.phase == "ca2" and not self.ca2_ready:
+            shown = payload.get("feedback") or {}
+            if not (
+                self.ca2_report and shown.get("report_ref") and shown["coverage"] == "PREMISE_ONLY"
+                and shown["execution_outcome"] == "COMPLETED"
+                and all(shown[key] == value for key, value in self.ca2_report.items())
+            ):
+                raise ValueError("The measured CA2 GDA requires the full REPORT on Wire")
+            self.ca2_ready = True
+        if self.live:
+            return None, "provider"
+        return self.mock_after_report(turn, payload), "mock-gda"
+
+    def check_ca2_goal(self, turn, payload):
+        frozen = self.feedback.assignment["goal"]
+        actual = payload["goal"]
+        if (turn != 1 or actual["proposition"] != frozen["question"]
+                or actual["verification_scope"] != frozen["verification_scope"]
+                or actual["purpose"] != frozen["purpose"]
+                or [target["device"] for target in payload["exact_targets"]]
+                   != self.feedback.prefix[1][1]["focus_devices"]):
+            raise ValueError("The controlled CA2 REPORT is bound to its original Goal and scope")
+
+    @staticmethod
+    def mock_after_report(turn, payload):
+        if turn == 3:
+            report = payload["feedback"]
+            [h] = payload["context_pack"]["epistemic_state"]["hypotheses"]
+            return [("revise", {"ref": h["ref"],
+                               "rationale": f"The premise review was {report['status']}; "
+                                            "local state leaves advertisement delivery open."})]
+        if turn == 4:
+            refs = [row["evidence_ref"] for row in payload["evidence_working_set"]
+                    if row["command"] == "display vrrp verbose"]
+            return [("claim", {"claims": [{
+                "statement": "Both local VRRP snapshots report Master for VRID 6 on Vlanif120.",
+                "rationale": "Both delivered local displays list Master for the same VRID.",
+                "status": "SUPPORTED", "basis_refs": refs,
+            }]})]
+        if turn == 5:
+            nodes = payload["context_pack"]["cognition_graph"]["nodes"]
+            [hypothesis] = [node for node in nodes if node["kind"] == "hypothesis"]
+            [claim] = [node for node in nodes if node["kind"] == "claim"]
+            return [("relate", {"relations": [{
+                "source_ref": claim["version_ref"], "target_ref": hypothesis["version_ref"],
+                "relation": "GROUNDS",
+                "reason": "The two local roles motivate investigation of the transport premise.",
+            }]})]
+        return [STOP]
+
+    def sdk(self):
+        import openai
+
+        constructor = openai.AsyncOpenAI
+
+        def client(**kwargs):
+            return constructor(**kwargs, http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(self.dispatch),
+            ))
+
+        return patch.object(openai, "AsyncOpenAI", client)
+
+    async def dispatch(self, request):
+        body = await request.aread()
+        wire = json.loads(body)
+        role = ROLES[wire["messages"][0]["content"].splitlines()[0]]
+        self.turns[role] += 1
+        menu = {row["function"]["name"] for row in wire.get("tools", ())}
+        sequence = request.extensions["ctbench_sdk_audit_sequence"]
+        record = {"sdk": sequence, "role": role, "turn": self.turns[role],
+                  "sha256": sha256(body).hexdigest(), "source": "rejected"}
+        self.requests.append(record)
+        try:
+            actions, source = self.controls(role, user_payload(wire), menu)
+            if actions is not None:
+                if not {name for name, _ in actions} <= menu:
+                    raise ValueError("A controlled action is unavailable on the SDK menu")
+                record["source"] = source
+                return response(request, actions, sequence)
+            return await self.forward(request, wire, role, len(body), record)
+        except (KeyError, ValueError) as exc:
+            record["error"] = str(exc)
+            return httpx.Response(432, request=request, json={"error": {"message": str(exc)}})
+        finally:
+            with (self.directory / "transport.jsonl").open("a", encoding="utf-8") as log:
+                log.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    async def forward(self, request, wire, role, body_bytes, record):
+        if not (self.live and self.remaining_paid(role) > 0
+                and str(request.url) == BASE_URL + "/chat/completions"
+                and wire["model"] == MODEL and wire["temperature"] == 0
+                and wire["thinking"] == {"type": "disabled"} and not wire.get("stream")
+                and 0 < wire["max_tokens"] <= MAX_PAID_OUTPUT_TOKENS
+                and body_bytes <= MAX_PAID_WIRE_BYTES):
+            raise ValueError("Request exceeds the frozen provider, role or SDK budget envelope")
+        # Estimate with one input token per byte plus protocol allowance and a cache miss.
+        reserve = (Decimal(body_bytes + 4096) * Decimal("0.30")
+                   + Decimal(wire["max_tokens"]) * Decimal("1.20")) / 1_000_000
+        if self.reserve + reserve > COST_LIMIT[self.phase]:
+            raise ValueError("Estimated peak-cost ceiling reached")
+        self.reserve += reserve
+        self.paid[role] += 1
+        record.update(source="provider", reserve_usd=str(reserve))
+        async with httpx.AsyncHTTPTransport(retries=0) as upstream:
+            reply = await upstream.handle_async_request(request)
+            await reply.aread()
+        record["http_status"] = reply.status_code
+        try:
+            provider_data = reply.json()
+        except ValueError:
+            provider_data = {}
+        record.update(usage=provider_data.get("usage"), model=provider_data.get("model"),
+                      system_fingerprint=provider_data.get("system_fingerprint"))
+        return reply
+
+
+async def run(phase, branch, directory, *, live=False):
+    baseline = runtime_source_identity()
+    if live and baseline["package_sha256"] != FROZEN_PACKAGE:
+        raise ValueError("The runtime package differs from the recorded acceptance freeze")
+    actions, stdout, replies = load_material()
+    feedback = load_archived_feedback(stdout)
+    manifest = input_manifest(actions, stdout, replies, feedback)
+    input_digest = sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+    if live and input_digest != FROZEN_INPUTS:
+        raise ValueError("The replay inputs differ from the recorded acceptance freeze")
+    case = CTBenchCase.load(QUESTION)
+    replay = StaticReplay(replies)
+    catalog = {device: tuple(command for owner, command in stdout if owner == device)
+               for device, _ in stdout}
+    config = load_pipeline_config(ROOT / ".env") if live else {"OPENAI_API_KEY": "p2-ca-offline"}
+    if not config.get("OPENAI_API_KEY"):
+        raise ValueError("Provider key is missing")
+    config.update(OPENAI_BASE_URL=BASE_URL, ANTHILL_DEEPSEEK_THINKING="false",
+                  ANTHILL_MODEL_CONTEXT_TOKENS="125000")
+    directory.mkdir(parents=True, exist_ok=False, mode=0o700)
+    (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    experiment = ExperimentTransport(phase, branch, live, actions, stdout, feedback, directory)
+    limits = ScopingLimits(max_reads=8)
+    limits = replace(limits, case_reserve=tuple(
+        (resource, amount) for resource, amount in limits.case_reserve
+        if resource is not BudgetResource.NETWORK_READ
+    ))
+    store = SQLiteDomainStore(directory / "state.sqlite3")
+    with experiment.sdk(), archive_sdk_http(directory, config["OPENAI_API_KEY"]):
+        result = await _diagnose(
+            argparse.Namespace(model=MODEL), case, store, config,
+            CTBenchEnvironment(replay, 1, catalog), f"case:p2-{phase}:",
+            scoping_limits=limits, quotas={BudgetResource.NETWORK_READ: 8},
+            wall_time_seconds=300, stage_transport=experiment,
+        )
+    (directory / "result.json").write_text(result.model_dump_json(indent=2) + "\n")
+    summary = audit(directory, store, result.case_id, experiment.requests)
+    summary.update(
+        phase=phase, branch=branch, runtime=baseline, live=live, status=result.status.value,
+        case_id=result.case_id, paid=dict(experiment.paid), reserve_usd=str(experiment.reserve),
+        input_sha256=input_digest,
+        source_report=feedback.source if phase == "ca2" and branch == "recorded" else None,
+    )
+    (directory / "audit.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+    print(json.dumps({key: summary[key] for key in (
+        "phase", "branch", "status", "paid", "assignment_launches", "report_deliveries",
+    )}, ensure_ascii=False), flush=True)
+    return summary
+
+
+def audit(directory, store, case, requests):
+    with store.transaction(write=False) as tx:
+        events = tx.diagnosis_events(case)
+        observations = tx.observations(case)
+    by_kind = {}
+    for event in events:
+        by_kind.setdefault(event["kind"], []).append(event["payload"])
+    if len(observations) != 8 or any(row.initiator != "diagnosis.scoping" for row in observations):
+        raise ValueError("The Case did not use the frozen observation budget")
+    acknowledged = {row["sdk_body_sha256"]: row["invocation"]
+                    for row in by_kind.get("model_response_acknowledged", ())}
+    wire = []
+    deliveries = []
+    report_events = {row["report_ref"]: row for row in by_kind.get("verification_report", ())
+                     if row.get("report_ref")}
+    confirmed = {row["invocation"]: row
+                 for row in by_kind.get("evidence_working_set_confirmed", ())}
+    dispatched = {row["invocation"]: row
+                  for row in by_kind.get("evidence_working_set_dispatched", ())}
+    for entry in requests:
+        number = entry["sdk"]
+        sent = sdk_record(directory, number, "request")
+        if sent["body_sha256"] != entry["sha256"]:
+            raise ValueError("The SDK archive and transport bytes disagree")
+        invocation = acknowledged.get(entry["sha256"])
+        try:
+            reply = sdk_record(directory, number, "response")
+        except FileNotFoundError:
+            if invocation:
+                raise
+            reply = {}
+        payload = user_payload(sent["body"])
+        row = {**entry, "invocation": invocation, "response_sha256": reply.get("body_sha256"),
+               "request_bytes": sent["body_bytes"],
+               "tools": [name for name, _ in tool_calls(reply.get("body", {}))]}
+        wire.append(row)
+        if invocation in confirmed:
+            check_receipts(payload, dispatched[invocation], confirmed[invocation])
+        if entry["role"] != "gda" or not invocation:
+            continue
+        for delivered in by_kind.get("verification_report_delivered", ()):
+            if delivered["invocation"] != invocation:
+                continue
+            ref = delivered["report_ref"]
+            expected = {key: value for key, value in delivered.items() if key != "invocation"}
+            if ref not in report_events or not report_on_wire(payload, expected):
+                raise ValueError("The saved and confirmed REPORT could not be matched to GDA Wire")
+            saved = report_events[ref]
+            if any(saved[key] != delivered[key] for key in (
+                "goal_id", "assignment_ref", "coverage", "rationale", "execution_outcome",
+            )) or (saved["conclusion"] != delivered["status"]
+                   or saved.get("basis_refs", []) != delivered["basis_refs"]
+                   or saved.get("unresolved_conditions", []) != delivered["unresolved"]):
+                raise ValueError("The GDA delivery does not match the persisted REPORT")
+            deliveries.append({"sdk": number, **delivered})
+    cognition = by_kind.get("cognition_committed", [])
+    assignments = by_kind.get("verification_assignment", [])
+    starts = by_kind.get("verification_started", [])
+    goals = by_kind.get("verification_requested", [])
+    first_h = next((row for row in cognition if row["hypotheses"]), None)
+    first_goal = next((row for row in by_kind.get("diagnosis_turn", ())
+                       if row.get("verification_goal")), None)
+    gda_rounds = {row["invocation"]: int(row["invocation"].split(":")[1]) + 1
+                  for row in wire if row["role"] == "gda" and row["invocation"]}
+    return {
+        "wire": wire, "observations": len(observations),
+        "first_h_round": gda_rounds.get(first_h["invocation"]) if first_h else None,
+        "first_goal_round": gda_rounds.get(first_goal["invocation"]) if first_goal else None,
+        "goals": goals, "assignments": assignments, "assignment_launches": len(starts),
+        "starts": starts, "cognition": cognition, "reports": list(report_events.values()),
+        "report_deliveries": len(deliveries), "deliveries": deliveries,
+        "confirmed_receipts": by_kind.get("evidence_working_set_confirmed", []),
+        "collaboration_budget": by_kind.get("collaboration_budget", []),
+        "gda_decisions": by_kind.get("diagnosis_turn", []),
+        "stops": by_kind.get("diagnosis_stopped", []),
+    }
+
+
+def report_on_wire(value, expected):
+    if isinstance(value, list):
+        return any(report_on_wire(item, expected) for item in value)
+    if not isinstance(value, dict):
+        return False
+    if value.get("report_ref") == expected["report_ref"]:
+        record = {key: item for key, item in value.items() if key != "applicable"}
+        if record == expected:
+            return True
+        try:
+            return report_wire(VerificationReport.model_validate(record)) == expected
+        except ValidationError:
+            pass  # A locator-only entry can accompany the full report elsewhere in this request.
+    return any(report_on_wire(item, expected) for item in value.values())
+
+
+def check_receipts(payload, dispatched, confirmed):
+    windows = {row["receipt_id"]: row for row in payload.get("evidence_working_set", ())}
+    stored = {row["receipt_id"]: row for row in dispatched["windows"]}
+    for receipt in confirmed["receipt_ids"]:
+        if any(windows[receipt][key] != stored[receipt][key] for key in (
+            "observation_id", "stream", "start_byte", "end_byte", "blob_digest", "slice_digest",
+        )):
+            raise ValueError("An SQLite Receipt does not match the actual SDK range")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=tuple(MAX_PAID_REQUESTS))
+    parser.add_argument("--branch", choices=("recorded", "unresolved"), default="recorded")
+    parser.add_argument("--run-dir", required=True, type=Path)
+    parser.add_argument("--live", action="store_true", help="Requires explicit Provider approval")
+    args = parser.parse_args()
+    if args.phase != "ca2" and args.branch != "recorded":
+        parser.error("--branch is only available for CA2")
+    result = asyncio.run(run(args.phase, args.branch, args.run_dir, live=args.live))
+    return 2 if (any(row.get("error") for row in result["wire"])
+                 or not args.live and result["report_deliveries"] != 1) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

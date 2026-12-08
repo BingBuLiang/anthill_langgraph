@@ -1,0 +1,162 @@
+"""Keep the P2 experiment inputs, authority and model boundaries reproducible."""
+
+import importlib
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+
+@pytest.fixture
+def acceptance(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    return importlib.import_module("run_p2_cognitive_acceptance")
+
+
+@pytest.mark.parametrize(("phase", "branch", "verdict"), [
+    ("ca1", "recorded", "UNDETERMINED"),
+    ("ca2", "recorded", "PROVISIONAL"),
+    ("ca2", "unresolved", "UNDETERMINED"),
+    ("ca3", "recorded", "UNDETERMINED"),
+])
+async def test_frozen_pipeline(acceptance, tmp_path, monkeypatch, phase, branch, verdict):
+    provenance = importlib.import_module("ctbench_p2_inputs")
+    if not (provenance.ARCHIVE / "state.sqlite3").is_file() or not (
+        provenance.ROOT / provenance.HISTORICAL_RUN.parent / "state.sqlite3"
+    ).is_file():
+        pytest.skip("Private Run03 and REPORT archives are required for the replay")
+
+    def network_disabled(**kwargs):
+        raise AssertionError("Free acceptance attempted real HTTP")
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", network_disabled)
+    audit = await acceptance.run(phase, branch, tmp_path / phase)
+    assert audit["status"] == "ABSTAINED"
+    assert audit["input_sha256"] == acceptance.FROZEN_INPUTS
+    assert audit["paid"] == {} and audit["reserve_usd"] == "0"
+    assert audit["observations"] == 8
+    assert audit["first_h_round"] == 1 and audit["first_goal_round"] == 2
+    assert all(row["invocation"] and row["response_sha256"] for row in audit["wire"])
+    [assignment], [launch], [goal] = audit["assignments"], audit["starts"], audit["goals"]
+    assert assignment["assignment_ref"] == launch["assignment_ref"]
+    assert assignment["goal"]["goal_id"] == launch["goal_id"] == goal["goal_id"]
+    assert assignment["goal"]["target_bindings"][0]["mechanism_version"] == 1
+    assert set(assignment["granted_scope"]["observation_targets"]) == {"CORE_SW_01", "CORE_SW_02"}
+    [report], [delivery] = audit["reports"], audit["deliveries"]
+    assert report["agent_reported"] and report["assignment_ref"] == launch["assignment_ref"]
+    assert report["conclusion"] == delivery["status"] == verdict
+    assert report["coverage"] == delivery["coverage"] == "PREMISE_ONLY"
+    assert report["execution_outcome"] == delivery["execution_outcome"] == "COMPLETED"
+    assert report["report_ref"] == delivery["report_ref"]
+    assert len(audit["collaboration_budget"]) == 1
+    for actor in ("diagnosis.general:", "assignment:"):
+        confirmations = [row for row in audit["confirmed_receipts"]
+                         if row["actor"].startswith(actor)]
+        assert len(confirmations[0]["receipt_ids"]) == 8
+        assert [row["committed_first_delivery_bytes"] for row in confirmations] == [
+            16102, *([0] * (len(confirmations) - 1)),
+        ]
+    gda_receipts = {ref for row in audit["confirmed_receipts"]
+                    if row["actor"].startswith("diagnosis.general:") for ref in row["receipt_ids"]}
+    hva_receipts = {ref for row in audit["confirmed_receipts"]
+                    if row["actor"].startswith("assignment:") for ref in row["receipt_ids"]}
+    assert gda_receipts.isdisjoint(hva_receipts)
+
+    if phase == "ca1":
+        assert [row["source"] for row in audit["wire"] if row["role"] == "hva"] == [
+            "ca1-execution-control",
+        ]
+        return
+
+    if phase == "ca3":
+        assert [row["tools"] for row in audit["wire"] if row["role"] == "hva"] == [
+            ["look"], ["report"],
+        ]
+    if phase == "ca2" and branch == "recorded":
+        source = audit["source_report"]
+        assert source["report_ref"] == provenance.SOURCE_REPORT != report["report_ref"]
+        assert len(report["basis_refs"]) == 8
+        assert len(report["rationale"]) == len(source["delivery"]["rationale"]) == 2279
+        assert report["unresolved_conditions"] == source["delivery"]["unresolved"]
+    assert all(ref.startswith("span:") for ref in report["basis_refs"])
+    after = [row for row in audit["cognition"] if row["revision"] >= 2]
+    assert [bool(row["hypotheses"]) for row in after] == [True, False, False]
+    assert after[0]["hypotheses"][0]["evidence_assessment"] is None
+    assert after[1]["claims"][0]["statement"].startswith("Both local VRRP snapshots")
+    assert after[2]["relations"][0]["relation"] == "GROUNDS"
+
+
+async def test_provider_envelope_and_joint_budget(acceptance, tmp_path, monkeypatch):
+    transport = acceptance.ExperimentTransport(
+        "ca3", "recorded", True, (), {}, None, tmp_path,
+    )
+    observed = []
+
+    def mock_upstream(**kwargs):
+        assert kwargs["retries"] == 0
+
+        def reply(request):
+            observed.append(str(request.url))
+            return httpx.Response(200, json={"model": "fixture-model", "usage": {}})
+
+        return httpx.MockTransport(reply)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", mock_upstream)
+    good = acceptance.BASE_URL + "/chat/completions"
+    body = {
+        "model": acceptance.MODEL, "temperature": 0, "thinking": {"type": "disabled"},
+        "max_tokens": acceptance.MAX_PAID_OUTPUT_TOKENS,
+    }
+    fixture_request = httpx.Request("POST", good)
+    with pytest.raises(ValueError, match="envelope"):
+        await transport.forward(httpx.Request("POST", "https://example.org"), body, "gda", 10, {})
+    with pytest.raises(ValueError, match="envelope"):
+        await transport.forward(fixture_request, body, "gda",
+                                acceptance.MAX_PAID_WIRE_BYTES + 1, {})
+    for role in ("gda", "gda", "hva", "hva", "hva", "gda"):
+        record = {}
+        await transport.forward(fixture_request, body, role, acceptance.MAX_PAID_WIRE_BYTES, record)
+        assert record["source"] == "provider" and record["model"] == "fixture-model"
+    assert len(observed) == 6 and set(observed) == {good}
+    assert transport.reserve <= acceptance.COST_LIMIT["ca3"]
+    assert transport.remaining_paid("gda") == transport.remaining_paid("hva") == 0
+    with pytest.raises(ValueError, match="envelope"):
+        await transport.forward(fixture_request, body, "gda", 10, {})
+
+
+@pytest.mark.parametrize("phase", ["ca1", "ca3"])
+def test_live_start_supplies_no_gda_hypothesis_or_goal(acceptance, tmp_path, monkeypatch, phase):
+    transport = acceptance.ExperimentTransport(
+        phase, "recorded", True, (), {}, None, tmp_path,
+    )
+    monkeypatch.setattr(transport, "check_first_gda", lambda _: None)
+    for round_number in (1, 2):
+        transport.turns["gda"] = round_number
+        assert transport.controls("gda", {}, set()) == (None, "provider")
+    transport.turns["hva"] = 1
+    actions, source = transport.controls("hva", {}, {"report"})
+    if phase == "ca3":
+        assert actions is None and source == "provider"
+    else:
+        assert actions[0][0] == "report" and source == "ca1-execution-control"
+
+
+def test_ca2_feedback_is_bound_to_the_fixed_goal(acceptance, tmp_path):
+    feedback = SimpleNamespace(
+        assignment={"goal": {"question": "Fixed proposition", "purpose": "CONFIRM_MECHANISM",
+                             "verification_scope": "PREMISE_ONLY"}},
+        prefix=(None, ("verify", {"focus_devices": ["CORE_SW_01"]})),
+    )
+    transport = acceptance.ExperimentTransport("ca2", "recorded", True, (), {}, feedback, tmp_path)
+    payload = {"goal": {"proposition": "Fixed proposition", "purpose": "CONFIRM_MECHANISM",
+                        "verification_scope": "PREMISE_ONLY"},
+               "exact_targets": [{"device": "CORE_SW_01"}]}
+    transport.check_ca2_goal(1, payload)
+    with pytest.raises(ValueError, match="original Goal"):
+        transport.check_ca2_goal(2, payload)
+    payload["goal"]["proposition"] = "Follow-up question"
+    with pytest.raises(ValueError, match="original Goal"):
+        transport.check_ca2_goal(1, payload)
+    transport.ca2_report = {"status": "PROVISIONAL"}
+    assert transport.role_call_limit("diagnosis.verifier") == 0
