@@ -415,8 +415,9 @@ async def investigate_structure(
                     if access:
                         windows = current.get("evidence_working_set", [])
                         refs = access.confirm_working_set(invocation, windows, fold_idle=True)
-                        if access.topology_progress(wire.get("topology") or {}, confirm=True):
-                            topology_confirmations += 1
+                        # A committed change already counted at execution. Remember
+                        # Workbench rows so an explore echo cannot count them again.
+                        access.topology_progress(wire.get("topology") or {}, confirm=True)
                         for ref in refs:
                             receipt = access.confirmed_stdout_receipt(ref)
                             if receipt is not None:

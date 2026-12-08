@@ -1,0 +1,233 @@
+"""Replay the recorded manual Q1 tool calls through the CTBench Host and an offline SDK."""
+
+import argparse
+import asyncio
+import json
+from collections import Counter
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import openai
+from ctbench_p2_inputs import StaticReplay, sdk_record
+from run_ctbench import _diagnose
+
+from anthill.case.application import VerificationCaseApplication
+from anthill.case.evidence_access import EvidenceAccess
+from anthill.case.orchestration.report_admission import delivered_report_refs
+from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.context_pack import ContextEpochs
+from anthill.ctbench import CTBenchCase
+from anthill.ctbench.session import CTBenchEnvironment
+from anthill.network.capabilities import CapabilityRegistry
+
+
+def dump(path, value):
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def observation_key(row):
+    return row.device, row.request.args.get("command"), tuple(
+        ref.digest for ref in row.raw_output_refs if ref.stream == "stdout"
+    )
+
+
+def span_key(row):
+    return tuple(row[key] for key in ("observation_id", "stream", "start_byte", "end_byte",
+                                      "blob_digest", "slice_digest"))
+
+
+def recorded_hypotheses(events):
+    return {row["ref"]: (row["mechanism"], tuple(row["fault_targets"]))
+            for event in events if event["kind"] == "cognition_committed"
+            for row in event["payload"]["hypotheses"]}
+
+
+def runtime_metrics(events):
+    queries = [row["payload"] for row in events if row["kind"] == "evidence_access"
+               and row["payload"]["operation"] in {"search", "query_topology"}
+               and row["payload"]["status"] != "REJECTED"]
+    return {
+        "queries": len(queries),
+        "query_backend_executions": sum(row.get("backend_executed", True) for row in queries),
+        "query_reuses": sum(row["status"] == "REUSED_QUERY" for row in queries),
+        "query_archive_scan_bytes": sum(row["usage"].get("ARCHIVE_SCAN_BYTES", 0) for row in queries),
+        "first_delivery_raw_bytes": sum(row["payload"]["raw_bytes"] for row in events
+                                        if row["kind"] == "evidence_window_delivered"),
+        "dispatched_raw_bytes": sum(row["payload"]["raw_bytes"] for row in events
+                                    if row["kind"] == "evidence_working_set_dispatched"),
+        "scoping_progress": [row["payload"] for row in events if row["kind"] == "scoping_turn"
+                             and "no_progress" in row["payload"]],
+        "response_errors": [issue["code"] for row in events if row["kind"] == "diagnosis_turn_rejected"
+                            for issue in row["payload"]["admission_issue"].get("errors", ())],
+    }
+
+
+async def replay(args):
+    archive = args.archive.resolve()
+    args.run_dir.mkdir(mode=0o700)
+    original = json.loads((archive / f"{archive.name}.json").read_text())
+    public = json.loads((archive / "public_question.json").read_text())
+    case = CTBenchCase(public["question_number"], public["scenario_id"], public["question"],
+                       tuple(public["excluded_fault_devices"]))
+    source = SQLiteDomainStore(archive / "state.sqlite3", read_only=True)
+    target = SQLiteDomainStore(args.run_dir / "state.sqlite3")
+    case_id = original["case_id"]
+    with source.transaction(write=False) as tx:
+        original_observations = {row.observation_id: row for row in tx.observations(case_id)}
+        original_topology = tx.topology(case_id)
+        original_events = tx.diagnosis_events(case_id)
+    archived_windows = {
+        row["evidence_ref"]: row for event in original_events
+        if event["kind"] == "evidence_window_delivered"
+        and (row := event["payload"]).get("evidence_ref")
+    }
+    source_archive = source.raw_outputs(case_id)
+    replies = {}
+    for row in original_observations.values():
+        metadata = row.payload["http_body_capture"]
+        original_reply = source_archive.read_capture(
+            metadata["digest"], metadata["captured_bytes"], account=lambda _: None,
+        )
+        body = json.loads(original_reply)
+        replies[body["device_name"], body["command_executed"]] = original_reply
+
+    replay_client = StaticReplay(replies)
+    archived_hypotheses = recorded_hypotheses(original_events)
+    trace = None
+    requests = []
+    errors = []
+    sdk = openai.AsyncOpenAI
+
+    class TraceBinding:
+        @staticmethod
+        def bind_trace(current):
+            nonlocal trace
+            trace = current
+
+        @staticmethod
+        def role_call_limit(_):
+            return None
+
+    def respond(request):
+        sequence = len(requests) + 1
+        try:
+            wire = json.loads(request.content)
+            recorded_wire = sdk_record(archive, sequence, "request")["body"]
+            role = wire["messages"][0]["content"].splitlines()[0]
+            if role != recorded_wire["messages"][0]["content"].splitlines()[0]:
+                raise ValueError(f"Request {sequence}: role order changed ({role})")
+            payload = json.loads(wire["messages"][-1]["content"])
+            response = sdk_record(archive, sequence, "response")["body"]
+            with target.transaction(write=False) as tx:
+                observations = {observation_key(row): row.observation_id
+                                for row in tx.observations(trace.case_id)}
+                topology = tx.topology(trace.case_id)
+            refs = {ref: observations[observation_key(row)] for ref, row in original_observations.items()
+                    if observation_key(row) in observations}
+            nodes = {row.object.model_dump_json(): row.id for row in topology.nodes.values()}
+            refs.update({row.id: nodes[row.object.model_dump_json()]
+                         for row in original_topology.nodes.values() if row.object.model_dump_json() in nodes})
+            windows = {
+                span_key(event["payload"]): event["payload"]["evidence_ref"]
+                for event in trace.events if event["kind"] == "evidence_window_delivered"
+                and event["payload"].get("evidence_ref")
+            }
+            windows.update({span_key(row): row["evidence_ref"]
+                            for row in payload.get("evidence_working_set", ()) if row.get("evidence_ref")})
+            for ref, row in archived_windows.items():
+                if current := refs.get(row["observation_id"]):
+                    if equivalent := windows.get(span_key({**row, "observation_id": current})):
+                        refs[ref] = equivalent
+            current_hypotheses = recorded_hypotheses(trace.events)
+            for old_ref, signature in archived_hypotheses.items():
+                matches = [ref for ref, current in current_hypotheses.items() if current == signature]
+                if len(matches) == 1:
+                    refs[old_ref] = matches[0]
+            saved = [event["payload"]["report_ref"] for event in trace.events
+                     if event["kind"] == "verification_report" and event["payload"].get("report_ref")]
+            if len(saved) == 1:
+                refs.update(dict.fromkeys(delivered_report_refs(original_events), saved[0]))
+
+            def rebind(value):
+                if isinstance(value, list):
+                    return [rebind(item) for item in value]
+                if isinstance(value, dict):
+                    return {key: rebind(item) for key, item in value.items()}
+                if isinstance(value, str):
+                    ref, separator, revision = value.partition("@")
+                    if ref in refs:
+                        return refs[ref] + separator + revision
+                return value
+
+            for action in response["choices"][0]["message"].get("tool_calls", ()):
+                function = action["function"]
+                function["arguments"] = json.dumps(rebind(json.loads(function["arguments"])), ensure_ascii=False)
+            requests.append(role)
+            dump(args.run_dir / f"{sequence:04d}-request.json", wire)
+            dump(args.run_dir / f"{sequence:04d}-response.json", response)
+            return httpx.Response(200, json=response)
+        except Exception as exc:
+            errors.append(exc)
+            raise
+
+    def client(**kwargs):
+        return sdk(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+
+    environment = CTBenchEnvironment(replay_client)
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(openai, "AsyncOpenAI", client))
+        if args.disable_query_reuse:
+            stack.enter_context(patch.object(EvidenceAccess, "_reused_query", lambda *_: None))
+        result = await _diagnose(args, case, target, {
+            "OPENAI_API_KEY": "offline-fixture", "OPENAI_BASE_URL": "https://fixture.invalid/v1",
+            "ANTHILL_DEEPSEEK_THINKING": "false",
+        }, environment, "case:stabilization-q1:", stage_transport=TraceBinding())
+    dump(args.run_dir / "result.json", result.model_dump(mode="json"))
+    with target.transaction(write=False) as tx:
+        first_observation = tx.observations(result.case_id)[0]
+    recovered = await VerificationCaseApplication(
+        environment=environment, domain_store=SQLiteDomainStore(target.path, read_only=True),
+        allow_model_raw_output=True, capabilities=CapabilityRegistry(()),
+    ).recover_diagnosis(result.case_id, current_epochs=ContextEpochs(
+        config_epoch=first_observation.payload["config_epoch"], state_epoch=first_observation.payload["state_epoch"],
+    ))
+    dump(args.run_dir / "recovered.json", recovered)
+    metrics = {**runtime_metrics(result.diagnosis_trace),
+               "sdk_requests": dict(Counter(requests)), "archive_reads": len(replay_client.reads),
+               "rendered_answer": result.rendered_answer, "budget": result.termination["verification_budget_used"],
+               "errors": [str(error) for error in errors]}
+    dump(args.run_dir / "metrics.json", metrics)
+    if errors:
+        raise errors[0]
+    assert len(requests) == len(tuple((archive / "sdk").glob("*-request.json")))
+    assert result.rendered_answer == original["rendered_answer"]
+    assert result.diagnostic_decision == "complete"
+    assert result.context_pack.prior_verification_reports == recovered["current_epistemic"]["verification_reports"]
+    [report] = result.context_pack.prior_verification_reports
+    assert report["delivered"] and report["applicable"] and report["eligible_for_rca"]
+    assert report["adopted_in_revise"] and report["adopted_in_response"]
+    [delivery] = [row["payload"] for row in result.diagnosis_trace
+                  if row["kind"] == "verification_report_delivered"]
+    [stop] = [row["payload"] for row in result.diagnosis_trace if row["kind"] == "diagnosis_stopped"]
+    assert delivery["report_ref"] == report["report_ref"]
+    assert stop["verification_reports"] == [report]
+    assert recovered["diagnosis_result"] == result.diagnosis_result.model_dump(mode="json")
+    receipts = {row["payload"]["receipt_id"]: row["payload"]["actor"] for row in result.diagnosis_trace
+                if row["kind"] == "evidence_window_delivered"}
+    bindings = [*result.diagnosis_result.anchor_bindings.values(),
+                *(source for bound in result.diagnosis_result.basis_bindings for source in bound.sources)]
+    assert all(bound.citation_receipt_ids and all(receipts[ref].startswith("diagnosis.general:")
+               for ref in bound.citation_receipt_ids) for bound in bindings if bound.span)
+    print(json.dumps({key: value for key, value in metrics.items() if key != "scoping_progress"},
+                     ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path, help="Read-only source of Q1 SDK and SQLite records")
+    parser.add_argument("--run-dir", type=Path, required=True, help="New output directory")
+    parser.add_argument("--model", default="deepseek-flash")
+    parser.add_argument("--disable-query-reuse", action="store_true", help="Run the same actions with reuse disabled")
+    asyncio.run(replay(parser.parse_args()))

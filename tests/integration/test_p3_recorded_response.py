@@ -82,10 +82,10 @@ def translated(arguments):
 async def test_recorded_response_uses_confirmed_historical_scope(
     sequence, through, record_property, monkeypatch,
 ):
-    if not ARCHIVE.is_dir():
-        pytest.skip("The private baseline-01 capture is required for historical replay.")
     manual = sequence >= 21
     archive = MANUAL_RUN if manual else ARCHIVE
+    if not manual and not archive.is_dir():
+        pytest.skip("The private baseline-01 capture is required for historical replay.")
     store = SQLiteDomainStore(archive / "state.sqlite3", read_only=True)
     result_path = archive / (f"{archive.name}.json" if manual else "result.json")
     case_id = json.loads(result_path.read_text())["case_id"]

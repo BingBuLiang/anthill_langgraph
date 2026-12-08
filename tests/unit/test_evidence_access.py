@@ -856,30 +856,30 @@ def test_wire_delivery_is_independent_by_capture_stream_actor_and_completeness(a
     pending = perform(sender, operation="restore", observation_ids=[source.observation_id],
                       stream="stderr", byte_range=(0, len(data)))["windows"]
     streams = wire(sender, source, pending)
-    assert (streams["stdout"]["delivery"], streams["stdout"]["visibility"]) == ("FULL", "FOLDED")
-    assert (streams["stderr"]["delivery"], streams["stderr"]["visibility"]) == ("NONE", "PRESENT")
+    assert (streams["stdout"]["seen"], streams["stdout"]["visibility"]) == ("FULL", "FOLDED")
+    assert (streams["stderr"]["seen"], streams["stderr"]["visibility"]) == ("UNSEEN", "PRESENT")
     assert streams["stderr"]["present_ranges"] == [[0, len(data)]]
-    assert all((row["delivery"], row["visibility"]) == ("NONE", "ABSENT")
+    assert all((row["seen"], row["visibility"]) == ("UNSEEN", "FOLDED")
                for row in wire(verifier, source).values())
-    assert wire(sender, truncated)["stdout"]["delivery"] == "NONE"
+    assert wire(sender, truncated)["stdout"]["seen"] == "UNSEEN"
     send(sender, "gda:truncated", read(sender, truncated.observation_id, 0, len(data)))
-    assert wire(sender, truncated)["stdout"]["delivery"] == "PARTIAL"
+    assert wire(sender, truncated)["stdout"]["seen"] == "PARTIAL"
 
     catalog = {"content_kind": "RAW_CAPTURE", "capture_ref": source.observation_id,
                "observation_id": source.observation_id}
     verifier.annotate_wire({"context": {"evidence_catalog": [catalog]}}, ())
-    assert catalog["captured_bytes"] == len(data) and catalog["delivery"] == "NONE"
+    assert catalog["captured_bytes"] == len(data) and catalog["seen"] == "UNSEEN"
     send(verifier, "hva:head", read(verifier, source.observation_id, 0, 1))
     verifier.annotate_wire({"context": {"evidence_catalog": [catalog]}}, ())
-    assert catalog["delivery"] == "PARTIAL" and catalog["confirmed_ranges"] == [[0, 1]]
+    assert catalog["seen"] == "PARTIAL" and catalog["confirmed_ranges"] == [[0, 1]]
     send(verifier, "hva:tail", read(verifier, source.observation_id, 1, len(data)))
     verifier.annotate_wire({"context": {"evidence_catalog": [catalog]}}, ())
-    assert catalog["delivery"] == "FULL" and catalog["confirmed_ranges"] == [[0, len(data)]]
+    assert catalog["seen"] == "FULL" and catalog["confirmed_ranges"] == [[0, len(data)]]
     verifier.permits_observation = lambda _: False
     denied = {"content_kind": "RAW_CAPTURE", "capture_ref": source.observation_id,
               "observation_id": source.observation_id}
     verifier.annotate_wire({"context": {"evidence_catalog": [denied]}}, ())
-    assert "capture_ref" not in denied and "delivery" not in denied
+    assert "capture_ref" not in denied and "seen" not in denied
 
 
 def _dispatched(session, invocation):

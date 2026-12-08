@@ -236,12 +236,17 @@ def recover_epistemic_projection(
             and isinstance(payload := event.get("payload"), dict)
             and payload.get("substantive") is True and isinstance(payload.get("receipt_id"), str)
         }
+        delivered_spans = {
+            payload["evidence_ref"]: payload for payload in delivered_windows.values()
+            if payload.get("stream") == "stdout" and isinstance(payload.get("evidence_ref"), str)
+        }
 
         def raw_material(ref: str) -> str | None:
             if not allow_raw:
                 return None
             span = all_spans.get(ref)
-            material = span.model_dump(mode="json") if span else delivered_windows.get(ref)
+            material = (span.model_dump(mode="json") if span else
+                        delivered_windows.get(ref) or delivered_spans.get(ref))
             if material is None:
                 record = evidence.get(ref)
                 return record.observation_id if record and (

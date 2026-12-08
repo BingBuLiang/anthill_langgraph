@@ -1742,8 +1742,8 @@ class EvidenceAccess:
             complete = (archived.capture_complete and not archived.truncated
                         and confirmed == [[0, archived.captured_bytes]])
             view = {
-                "delivery": "FULL" if complete else "PARTIAL" if confirmed else "NONE",
-                "visibility": "PRESENT" if present else "FOLDED" if confirmed else "ABSENT",
+                "seen": "FULL" if complete else "PARTIAL" if confirmed else "UNSEEN",
+                "visibility": "PRESENT" if present else "FOLDED",
                 "confirmed_ranges": confirmed,
                 "present_ranges": self.merge_ranges([(window["start_byte"], window["end_byte"])
                                                      for window in present]),
@@ -1770,7 +1770,7 @@ class EvidenceAccess:
                 continue
             source, archived, view = description
             if source.observation_id in described:
-                row.update(delivery=view["delivery"], visibility=view["visibility"])
+                row.update(seen=view["seen"], visibility=view["visibility"])
             else:
                 row.update(view, device=source.device, operation=source.operation,
                            stream="stdout", captured_bytes=archived.captured_bytes,

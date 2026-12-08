@@ -144,7 +144,7 @@ async def test_full_restore_distinguishes_folded_and_visible_on_wire(tmp_path, m
             row = next(row for row in payload["context_pack"]["observation_summary"]
                        if row["observation_id"] == first_id)
             stdout = next(raw for raw in row["raw_output_refs"] if raw["stream"] == "stdout")
-            assert stdout["delivery"] == "FULL" and stdout["visibility"] == "FOLDED"
+            assert stdout["seen"] == "FULL" and stdout["visibility"] == "FOLDED"
             assert stdout["confirmed_ranges"] == [[0, 4785]] and stdout["present_ranges"] == []
             return tools_reply("look", restore(first_id))
         feedback = payload["context_pack"]["evidence_access_feedback"]
@@ -197,10 +197,10 @@ async def test_hva_discovers_and_restores_a_capture_outside_the_goal_cues(tmp_pa
             locator = gda_windows[INTERFACES]["capture_ref"]
             [row] = [row for row in context["observation_summary"] if row["capture_ref"] == locator]
             [stream] = [raw for raw in row["raw_output_refs"] if raw["stream"] == "stdout"]
-            assert stream["delivery"] == "NONE" and stream["confirmed_ranges"] == []
+            assert stream["seen"] == "UNSEEN" and stream["confirmed_ranges"] == []
             assert row["command"] == INTERFACES
             if len(verifier) == 1:
-                assert stream["visibility"] == "ABSENT" and stream["present_ranges"] == []
+                assert stream["visibility"] == "FOLDED" and stream["present_ranges"] == []
                 assert locator not in payload["goal"]["reference_cues"]
                 return tools_reply("look", restore(locator))
             assert stream["visibility"] == "PRESENT" and stream["present_ranges"] == [[0, 11]]
