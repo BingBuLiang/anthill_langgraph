@@ -6,13 +6,17 @@ from json import dumps
 
 
 from anthill.case.policies.fault_targets import ensure_decision_fault_target, ensure_hypothesis_fault_targets
-from anthill.case.references import ReferenceIssue, resolve_evidence
+from anthill.case.orchestration.cognition import topology_ref
+from anthill.case.presentation import scoring_line
+from anthill.case.references import ReferenceIssue, canonical_ref, resolve_evidence
 from anthill.contracts.case import CaseRecord
+from anthill.contracts.cognition import BoundRef
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
 )
 from anthill.contracts.diagnosis import (
+    DiagnosisBasisBinding,
     DiagnosisDecisionProposal,
     DiagnosisResult,
     FaultAnchor,
@@ -67,16 +71,17 @@ def bind_fault_anchor(
     | None = None,
 ) -> FaultAnchorBinding:
     """Bind source identity from Evidence already resolved for this diagnosis."""
+    if source.device.casefold() != anchor.device.casefold():
+        raise ReferenceIssue(
+            "CONFIGURATION_ANCHOR", "DEVICE_MISMATCH",
+            f"{field}.device", row.evidence_id,
+            guidance="Use evidence from the device named in this anchor.",
+        )
     if anchor.kind == "CONFIGURATION":
         replay_config = (
             source.operation == READ_CLI
             and source.payload.get("command_family") == STATIC_REPLAY_CONFIGURATION
         )
-        if source.device.casefold() != anchor.device.casefold():
-            raise ReferenceIssue(
-                "CONFIGURATION_ANCHOR", "DEVICE_MISMATCH",
-                f"{field}.device", row.evidence_id,
-            )
         if not (
             (row.origin is EvidenceOrigin.EXPLICIT_CONFIG and row.source_span is not None)
             or source.operation == READ_DEVICE_CONFIG
@@ -108,6 +113,12 @@ def bind_fault_anchor(
         span, origin = resolve_span(anchor.span_ref, span_field)
         if origin.observation_id != source.observation_id or span.stream != "stdout":
             raise ReferenceIssue("EVIDENCE_SPAN", "RANGE_MISMATCH", span_field, reference)
+    return bind_source(row, source, span)
+
+
+def bind_source(
+    row: EvidenceRecord, source: ObservationRecord, span: EvidenceSpan | None = None,
+) -> FaultAnchorBinding:
     return FaultAnchorBinding(
         evidence_id=row.evidence_id,
         observation_id=source.observation_id,
@@ -123,6 +134,68 @@ def bind_fault_anchor(
     )
 
 
+def bind_decision_basis(
+    projector, reference: str, field: str, *, allow_claim: bool = True,
+) -> DiagnosisBasisBinding:
+    """Bind direct citations through the same material and version gates as cognition."""
+    session = projector.session
+    state = session.epistemic
+    pending = [(reference, None)]
+    claims: dict[str, BoundRef] = {}
+    sources: dict[str, FaultAnchorBinding] = {}
+    observations = {row.observation_id: row for row in session.committed_observations}
+    while pending:
+        ref, version = pending.pop()
+        direct = version is None
+        key = canonical_ref(ref)
+        if allow_claim and (claim := state.claims.get(key)) is not None:
+            if direct:
+                session.bind_cognition_version(ref, field, claim.version, "CLAIM")
+            elif version != claim.version:
+                raise ReferenceIssue("CLAIM", "STALE", field, reference)
+            if key in claims:
+                continue
+            pin = claims[key] = BoundRef(ref=key, version=claim.version)
+            pending.extend((row.source.ref, row.source.version)
+                           for row in state.relations.values() if row.target == pin)
+            pending.extend((source.ref, source.version)
+                           for row in state.claim_evaluations.values() if row.subject == pin
+                           for source in row.basis)
+            continue
+        if not direct and topology_ref(ref):
+            if projector.cognition_material(ref, field) != version:
+                raise ReferenceIssue("STRUCTURE", "STALE", field, reference)
+            continue
+        if ref.startswith("span:") and session.access is not None:
+            span, source = session.access.resolve_span(ref, field, delivered=direct)
+            if not session.permits_general_source(source):
+                raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
+            if not direct and version != span.span_id:
+                raise ReferenceIssue("EVIDENCE_SPAN", "STALE", field, ref)
+            row = session.resolve_general_evidence(
+                f"ev:{source.observation_id}:raw-cli", field, require_delivery=False,
+            )
+            sources[ref] = bind_source(row, source, span)
+        elif ref.startswith("ev:"):
+            pin = projector.cognition_material(ref, field, delivered=direct)
+            if not direct and pin != version:
+                raise ReferenceIssue("EVIDENCE", "STALE", field, ref)
+            row = session.resolve_general_evidence(ref, field, require_delivery=direct)
+            if not row.fact:
+                raise ReferenceIssue("EVIDENCE", "WRONG_TYPE", field, ref)
+            sources[ref] = bind_source(row, observations[row.observation_id])
+        else:
+            raise ReferenceIssue("DIAGNOSIS_BASIS", "WRONG_TYPE", field, ref)
+    if not sources:
+        raise ReferenceIssue(
+            "CLAIM", "NO_EVIDENCE_BASIS", field, reference,
+            guidance="Cite a current Claim grounded in substantive evidence.",
+        )
+    return DiagnosisBasisBinding(
+        reference=reference, claims=tuple(claims.values()), sources=tuple(sources.values()),
+    )
+
+
 def admit_conclusion(
     case: CaseRecord,
     turn: DiagnosisTurn,
@@ -135,6 +208,7 @@ def admit_conclusion(
     delivered: Callable[[str], bool] = lambda _: True,
     resolve_span: Callable[[str | EvidenceQuote, str], tuple[EvidenceSpan, ObservationRecord]]
     | None = None,
+    resolve_basis: Callable[[str, str], DiagnosisBasisBinding] | None = None,
 ) -> DiagnosisResult:
     """Accept current evidence references without judging the agent's causal interpretation."""
     proposal = turn.decision_proposal
@@ -176,15 +250,26 @@ def admit_conclusion(
         *((f"contradictions[{i}]", row) for i, row in enumerate(proposal.contradictions)),
     ]
     cited_evidence = set()
+    basis_bindings = []
+
+    def cite(ref: str, field: str) -> None:
+        if resolve_basis is None:
+            resolve(ref, field)
+            cited_evidence.add(ref)
+            return
+        binding = resolve_basis(ref, field)
+        basis_bindings.append(binding)
+        for source in binding.sources:
+            current[source.evidence_id] = evidence[source.evidence_id]
+            cited_evidence.add(source.evidence_id)
+
     for field, judgment in judgments:
         if judgment is not None:
-            for ref in judgment.evidence_refs:
-                resolve(ref, f"action.{field}.evidence_refs")
-                cited_evidence.add(ref)
+            for index, ref in enumerate(judgment.evidence_refs):
+                cite(ref, f"action.{field}.evidence_refs[{index}]")
     for index, alternative in enumerate(proposal.alternatives):
         if alternative.anchor_evidence_ref:
-            resolve(alternative.anchor_evidence_ref, f"action.alternatives[{index}].anchor_evidence_ref")
-            cited_evidence.add(alternative.anchor_evidence_ref)
+            cite(alternative.anchor_evidence_ref, f"action.alternatives[{index}].anchor_evidence_ref")
     anchors = {anchor.hypothesis_ref: anchor for anchor in proposal.anchors}
     anchor_counts: dict[str, int] = {}
     for anchor in proposal.anchors:
@@ -227,6 +312,8 @@ def admit_conclusion(
             anchor.device.upper() in {device.upper() for device in subject.fault_targets},
             "RCA_ANCHOR_OUTSIDE_MECHANISM_FAULT_TARGETS", f"action.anchors[{index}].device",
         )
+        if case.task.output_spec is not None and case.task.output_spec.fault_reasons_by_locator:
+            scoring_line(anchor, case.task.output_spec, f"action.anchors[{index}]")
     used_evidence = cited_evidence | anchor_evidence
     return DiagnosisResult(
         case_id=case.case_id,
@@ -258,5 +345,6 @@ def admit_conclusion(
         },
         evidence_versions={ref: current[ref].version for ref in sorted(used_evidence)},
         evidence_ids=tuple(sorted(used_evidence)),
+        basis_bindings=tuple(basis_bindings),
         config_epoch=context.target_epochs.config_epoch,
     )

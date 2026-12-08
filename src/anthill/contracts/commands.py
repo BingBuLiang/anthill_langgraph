@@ -16,6 +16,7 @@ r"""应用命令与运行结果（入口与 Case Application 之间的边界模�
 from pydantic import Field, JsonValue
 
 from anthill.contracts.base import StrictModel
+from anthill.contracts.case import OutputSpec
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import CaseStatus
@@ -52,6 +53,7 @@ class StartDiagnosisCommand(StrictModel):
     requested_read_devices: set[str] = Field(default_factory=set)
     excluded_fault_targets: set[str] = Field(default_factory=set)
     protocol_domains: frozenset[str] = Field(default_factory=frozenset)
+    output_spec: OutputSpec | None = None
 
 
 class CaseRunResult(StrictModel):

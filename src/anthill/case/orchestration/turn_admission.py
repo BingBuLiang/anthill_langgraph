@@ -18,6 +18,7 @@ from anthill.case.orchestration.context_projector import (
 )
 from anthill.case.orchestration.decision_admission import (
     admit_conclusion,
+    bind_decision_basis,
     evidence_version,
 )
 from anthill.case.orchestration.diagnosis_read import (
@@ -558,6 +559,7 @@ class TurnAdmissionService:
                         permitted=session.permits_general_source,
                         delivered=session.delivered_material_refs.__contains__,
                         resolve_span=session.access.resolve_anchor_span if session.access else None,
+                        resolve_basis=partial(bind_decision_basis, self.projector),
                     )
                     require_independent_reports(
                         session, proposal.selected_hypotheses, proposal.report_refs,

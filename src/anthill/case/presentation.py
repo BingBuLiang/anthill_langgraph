@@ -23,9 +23,10 @@ from ipaddress import ip_address
 from pydantic import JsonValue
 
 from anthill.case.intent import derive_network_intents
+from anthill.case.references import ReferenceIssue
 from anthill.contracts.case import OutputSpec, TaskContract
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.diagnosis import DiagnosisResult
+from anthill.contracts.diagnosis import DiagnosisResult, FaultAnchor, ResponseAnchor
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scopes import InvestigationScope
@@ -285,11 +286,52 @@ def _requested_destination(task: TaskContract | None) -> str | None:
     return next(iter(addresses)) if len(addresses) == 1 else None
 
 
+def scoring_line(anchor: FaultAnchor | ResponseAnchor, output: OutputSpec, field: str) -> str:
+    """Validate and render one explicit product scoring row."""
+    def issue(key: str, message: str) -> ReferenceIssue:
+        return ReferenceIssue("CTBENCH", "ANSWER_FIELDS", f"{field}.{key}", "", guidance=message)
+
+    labels = {
+        locator: label for locator, categories in output.fault_reasons_by_locator.items()
+        for label in categories if anchor.fault_reason and label.casefold() == anchor.fault_reason.casefold()
+    }
+    if not labels:
+        message = (
+            "fault_reason is required for a scoring row."
+            if not anchor.fault_reason else "Use a listed fault_reason supported by the diagnosis."
+        )
+        raise issue("fault_reason", message)
+    values = {"destination-IP": anchor.destination, "fault-port": anchor.fault_port}
+    if len(labels) > 1:
+        labels = {key: label for key, label in labels.items() if values[key]}
+        if len(labels) != 1:
+            raise issue("fault_reason", "For this fault_reason supply exactly one matching locator.")
+    locator, label = next(iter(labels.items()))
+    value = values[locator]
+    key = "destination" if locator == "destination-IP" else "fault_port"
+    if not value:
+        raise issue(key, f"{key} is required for the selected fault_reason.")
+    if locator == "destination-IP":
+        try:
+            ip_address(value)
+        except ValueError as exc:
+            raise issue(key, "Supply a valid destination IP address.") from exc
+    for key, token in (("device", anchor.device), (key, value)):
+        if not token.isascii() or any(c == ";" or c.isspace() or not c.isprintable() for c in token):
+            raise issue(key, "Supply one printable ASCII field with no delimiter or whitespace.")
+    return (output.delimiter or ";").join((anchor.device, value, label))
+
+
 def render_diagnosis_result(
     result: DiagnosisResult, output: OutputSpec | None, task: TaskContract | None = None,
 ) -> str:
     """Project committed fields and explicit task assignments without changing the result."""
     anchors = result.proposal.anchors
+    if output is not None and output.fault_reasons_by_locator:
+        return "\n".join(
+            scoring_line(anchor, output, f"selected[{index}].anchor")
+            for index, anchor in enumerate(anchors)
+        )
     requested_destination = _requested_destination(task)
     if output is not None and output.format == "LINE_RECORDS" and output.delimiter:
         lines: list[str] = []

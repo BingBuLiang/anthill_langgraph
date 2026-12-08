@@ -6,6 +6,7 @@ from pydantic import Field, JsonValue, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
+from anthill.contracts.cognition import BoundRef
 from anthill.contracts.enums import DiagnosisDecision, EvidenceOrigin
 from anthill.contracts.evidence import ConfigPath, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceQuote, EvidenceSpan
@@ -51,6 +52,37 @@ class FaultAnchorBinding(StrictModel):
     source_config_digest: str | None = None
     stdout_digest: str | None = None
     span: EvidenceSpan | None = None
+
+
+class DiagnosisBasisBinding(StrictModel):
+    """Source bindings for one explicitly adopted reference."""
+
+    reference: str
+    claims: tuple[BoundRef, ...] = ()
+    sources: tuple[FaultAnchorBinding, ...]
+
+
+class ResponseAnchor(StrictModel):
+    device: Text
+    object: Text = Field(description="Configuration object or observed-state subject on device.")
+    entry: Text = Field(description="Specific entry or state. For a raw span, quote the exact line.")
+    evidence: Text = Field(description="One delivered Span or substantive Evidence ID covering the entry.")
+    kind: Literal["CONFIGURATION", "NON_CONFIGURATION"] = "CONFIGURATION"
+    destination: Text | None = None
+    fault_port: Text | None = None
+    fault_reason: Text | None = None
+
+
+class SelectedMechanism(StrictModel):
+    hypothesis: Text
+    reports: tuple[Text, ...] = Field(max_length=16)
+    anchor: ResponseAnchor
+
+
+class SymptomExplanation(StrictModel):
+    symptom: Text
+    explanation: Text
+    hypotheses: tuple[Text, ...] = Field(default=(), max_length=16)
 
 
 class DecisionBasis(StrictModel):
@@ -165,6 +197,7 @@ class DiagnosisResult(StrictModel):
     fault_reasons: dict[str, str] = {}
     evidence_versions: dict[str, VersionAnchor]
     evidence_ids: tuple[str, ...] = ()
+    basis_bindings: tuple[DiagnosisBasisBinding, ...] = ()
     config_epoch: str | None = None
     semantic_profile_digests: tuple[str, ...] = ()
     host_admission: Literal["ACCEPTED_GROUNDED_AGENT_JUDGMENT"] = "ACCEPTED_GROUNDED_AGENT_JUDGMENT"

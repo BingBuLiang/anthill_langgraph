@@ -717,6 +717,13 @@ class DiagnosisContextProjector:
                     row.pop("rationale", None)
                     row["visibility"] = "FOLDED"
         view["conclusion_readiness"] = {}
+        if output := session.case.task.output_spec:
+            view["output_spec"] = output.model_dump(mode="json", exclude_defaults=True)
+            if output.fault_reasons_by_locator:
+                view["output_spec"]["complete_requires"] = (
+                    "Each selected anchor needs an exact listed fault_reason and its associated "
+                    "destination (IP address) or fault_port. Partial and abstain require no scoring line."
+                )
         delivered = delivered_report_refs(session.trace.events)
         explicit_reports = set()
         if context.epistemic_state.hypotheses:

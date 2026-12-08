@@ -6,7 +6,6 @@ import re
 import sys
 from datetime import datetime
 from contextlib import ExitStack
-from ipaddress import ip_address
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from tempfile import mkdtemp
@@ -19,14 +18,15 @@ from anthill.case.agent_trajectory import export_agent_trajectory
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.orchestration.decision_admission import validate_conclusion_selection
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.case.presentation import render_diagnosis_result
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.case import OutputSpec
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import CaseStatus
-from anthill.contracts.errors import ContractViolation, DomainError
+from anthill.contracts.errors import DomainError
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
 from anthill.ctbench.sdk_audit import archive_sdk_http
@@ -127,59 +127,20 @@ def _reason_labels(question: str, family: str) -> dict[str, str]:
     return {label.casefold(): label for label in labels}
 
 
+def _ctbench_output_spec(question: str) -> OutputSpec:
+    return OutputSpec(
+        format="LINE_RECORDS", delimiter=";", one_fault_per_line=True,
+        fields=("fault-node", "destination-IP", "fault-reason"),
+        alternate_field_sets=(("fault-node", "fault-port", "fault-reason"),),
+        fault_reasons_by_locator={
+            "destination-IP": tuple(_reason_labels(question, "Route").values()),
+            "fault-port": tuple(_reason_labels(question, "Port").values()),
+        },
+    )
+
+
 def _ctbench_answer(result: DiagnosisResult, question: str) -> str:
-    """Validate and render the public benchmark record fields deterministically."""
-    validate_conclusion_selection(result.proposal)
-    route_reasons = _reason_labels(question, "Route")
-    port_reasons = _reason_labels(question, "Port")
-
-    def fail(ref: str, detail: str) -> ContractViolation:
-        return ContractViolation(
-            f"CTBENCH_ANSWER_FIELDS: {ref}: {detail}. "
-            "Supply the supported anchor fields or use ABSTAIN if they remain unknown."
-        )
-
-    def token(value: str) -> bool:
-        return bool(value) and value.isascii() and ";" not in value and not any(
-            char.isspace() or not char.isprintable() for char in value
-        )
-
-    lines = []
-    for anchor in result.proposal.anchors:
-        ref = anchor.hypothesis_ref
-        reason = anchor.fault_reason
-        if reason is None:
-            raise fail(ref, "fault_reason is required")
-        route_label = route_reasons.get(reason.casefold())
-        port_label = port_reasons.get(reason.casefold())
-        if not (route_label or port_label):
-            raise fail(ref, "fault_reason must be a listed CTBench category")
-        if route_label and port_label:
-            if bool(anchor.destination) == bool(anchor.fault_port):
-                raise fail(ref, "this category requires exactly one of destination and fault_port")
-            if anchor.destination:
-                port_label = None
-            else:
-                route_label = None
-
-        if route_label is not None:
-            if anchor.destination is None:
-                raise fail(ref, "destination is required for a route fault")
-            try:
-                ip_address(anchor.destination)
-            except ValueError as exc:
-                raise fail(ref, "destination must be an IP address") from exc
-            locator, label = anchor.destination, route_label
-        else:
-            if anchor.fault_port is None or port_label is None:
-                raise fail(ref, "fault_port is required for a port fault")
-            locator, label = anchor.fault_port, port_label
-        if not token(anchor.device) or not token(locator):
-            raise fail(ref, "device and locator must be single ASCII fields")
-        lines.append(";".join((anchor.device, locator, label)))
-    if not lines:
-        raise fail("RCA", "at least one fault anchor is required")
-    return "\n".join(lines)
+    return render_diagnosis_result(result, _ctbench_output_spec(question))
 
 
 def _replay_environment(args: argparse.Namespace, case: CTBenchCase) -> CTBenchEnvironment:
@@ -241,9 +202,6 @@ async def _diagnose(
             gda_instructions=gda_instructions,
         )
 
-    def validate_answer(result: DiagnosisResult) -> None:
-        _ctbench_answer(result, case.question)
-
     app = VerificationCaseApplication(
         environment=environment, capabilities=CapabilityRegistry(()),
         host_policy=HostPolicy(
@@ -254,12 +212,12 @@ async def _diagnose(
         allow_model_raw_output=True, model_factory=backend,
         scoping_only=scoping_only, scoping_limits=scoping_limits,
         quotas=quotas, wall_time_seconds=wall_time_seconds,
-        validate_conclusion=validate_answer,
         trace_action_tags=trace_action_tags_enabled(config),
     )
     return await app.start(StartDiagnosisCommand(
         case_id=case_prefix + uuid4().hex, scenario_id=case.scenario_id, question=case.question,
         requested_read_devices=set(readable_devices),
+        output_spec=_ctbench_output_spec(case.question),
     ))
 
 
@@ -307,12 +265,7 @@ async def run(
         args, case, SQLiteDomainStore(db_path), config, environment, case_prefix,
         **({"stage_transport": stage_transport} if stage_transport is not None else {}),
     )
-    answer = (
-        _ctbench_answer(result.diagnosis_result, case.question)
-        if result.status is CaseStatus.COMPLETED and result.diagnosis_result is not None
-        else None
-    )
-    result = result.model_copy(update={"rendered_answer": answer})
+    answer = result.rendered_answer
     (directory / f"{directory.name}.json").write_text(
         result.model_dump_json(indent=2) + "\n", encoding="utf-8",
     )

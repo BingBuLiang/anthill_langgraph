@@ -241,6 +241,10 @@ class OutputSpec(StrictModel):
     one_fault_per_line: bool = False
     formatting_constraints: tuple[Identifier, ...] = ()
     alternate_field_sets: tuple[tuple[Identifier, ...], ...] = ()
+    fault_reasons_by_locator: dict[Literal["destination-IP", "fault-port"], tuple[Identifier, ...]] = Field(
+        default_factory=dict,
+        description="When supplied by a scoring adapter, complete requires a listed reason and its matching locator.",
+    )
 
     @model_validator(mode="after")
     def unique_fields(self) -> Self:

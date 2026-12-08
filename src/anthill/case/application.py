@@ -524,7 +524,7 @@ class VerificationCaseApplication:
             allowed_operations=policy.allowed_operations,
             denied_operations=policy.denied_operations,
             allowed_config_sections=policy.allowed_config_sections,
-            output_spec=interpretation.output_spec,
+            output_spec=command.output_spec or interpretation.output_spec,
             reported_context=interpretation.reported_context,
             scope_seeds=tuple(dict.fromkeys((
                 *extract_seeds(goal=interpretation.goal, reported_context=interpretation.reported_context),

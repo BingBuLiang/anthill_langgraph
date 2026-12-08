@@ -153,6 +153,9 @@ async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
     class MissingFieldsFirst(IndependentRouteModel):
         def conclusion(self, payload, report_ref=None):
             decision = super().conclusion(payload, report_ref)
+            [window] = [row for row in payload["evidence_working_set"]
+                        if row["observation_id"] == self.observation_id and self.prefix in row["text"]]
+            decision["causal_adequacy"]["evidence_refs"] = [window["evidence_ref"]]
             if self.calls == 7:
                 feedback = payload["admission_feedback"]
                 assert feedback["code"] == "CTBENCH_ANSWER_FIELDS"
