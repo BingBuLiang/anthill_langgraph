@@ -86,6 +86,10 @@ def report_assignment_started(
 
 def report_fingerprint(report: VerificationReport) -> str:
     # The action precedes the terminal transaction that publishes the report ID.
+    report = report.model_copy(update={
+        "claim_sources": dict(sorted(report.claim_sources.items())),
+        "material_receipts": dict(sorted(report.material_receipts.items())),
+    })
     return sha256(report.model_dump_json(exclude={
         "report_ref", "investigation",
     }).encode()).hexdigest()

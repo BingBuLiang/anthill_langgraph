@@ -55,7 +55,8 @@ class FaultAnchorBinding(StrictModel):
     source_config_digest: str | None = None
     stdout_digest: str | None = None
     span: EvidenceSpan | None = None  # Content identity and the recorded source of this Span.
-    citation_receipt_ids: tuple[str, ...] = ()  # GDA's substantive delivery for a direct Span.
+    citation_receipt_ids: tuple[str, ...] = ()  # Confirmed delivery to the producer of this citation.
+    claims: tuple[BoundRef, ...] = Field(default=(), exclude_if=lambda value: not value)
     anchor_object: str | None = None
     anchor_entry: str | None = None
 

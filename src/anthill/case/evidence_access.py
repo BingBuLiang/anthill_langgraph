@@ -625,6 +625,15 @@ class EvidenceAccess:
             return tuple(identity for _, _, identity in coverage)
         return ()
 
+    def citation_receipts(self, ref: str, field: str) -> tuple[str, ...]:
+        """Capture this actor's receipt at citation time, after the material gate."""
+        if ref.startswith("receipt:"):
+            return (ref.removeprefix("receipt:"),)
+        if ref.startswith("span:"):
+            span, row = self.resolve_span(ref, field, delivered=True)
+            return self.span_citation_receipts(span, row)
+        return ()
+
     def _current_receipt_source(self, receipt: Receipt) -> tuple[ObservationRecord, RawOutputRef]:
         if (
             not self.allow_text or receipt.case_id != self.case().case_id

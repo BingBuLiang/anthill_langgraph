@@ -439,6 +439,8 @@ class VerificationReport(StrictModel):
     basis_refs: tuple[Ref, ...] = ()
     material: tuple[BoundRef, ...] = ()
     claims: tuple[BoundRef, ...] = ()
+    claim_sources: dict[str, tuple[str, ...]] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    material_receipts: dict[str, tuple[str, ...]] = Field(default_factory=dict, exclude_if=lambda value: not value)
     reviewed_report_refs: tuple[Ref, ...] = ()
     answer: str = Field(min_length=1)
     evidence_refs: tuple[Ref, ...] = ()

@@ -124,6 +124,10 @@ async def test_s5_t2_claim_update_uses_the_new_observation(s5, tmp_path, scenari
             subject = claims[s5.CONDITION]
             assert subject["version"] == 1
             assert subject["evaluations"][0]["basis"] == [{"ref": new_basis, "version": new_basis}]
+            [edge] = [edge for edge in payload["context"]["cognition_graph"]["relations"]
+                      if edge["target"]["ref"] == subject["ref"]]
+            assert edge["source"]["ref"] == new_basis and edge["relation"] == "GROUNDS"
+            assert edge["evaluation_producers"] == [subject["producer"]]
             # A different wording makes the endpoint and proposition version explicit.
             superseded = subject["version_ref"]
             return [("claim", {"claims": [{
@@ -186,6 +190,7 @@ async def test_s5_t2_claim_update_uses_the_new_observation(s5, tmp_path, scenari
         scope = tx.scope(result.case_id)
         observations = tx.observations(result.case_id)
     owns = [commit for commit in history if commit.producer.assignment_ref == identity]
+    assert any(new_basis in evaluation.basis_receipts for commit in owns for evaluation in commit.evaluations)
     assert [eval.status for commit in owns for eval in commit.evaluations
             if eval.subject.ref == superseded.partition("@")[0]] == ["UNDETERMINED", status, status]
     assert [row.statement for commit in owns for row in commit.claims
@@ -234,6 +239,11 @@ async def test_s5_t2_claim_update_uses_the_new_observation(s5, tmp_path, scenari
     assert any(row["relation"] == ("SUPPORTS" if scenario == "support" else "REFUTES")
                and row["source"]["ref"] == new_basis and row["target"]["version"] == 2
                for row in graph["relations"])
+    assert any(row["relation"] == "GROUNDS" and row["source"]["ref"] == new_basis
+               and row["target"]["ref"] == superseded.partition("@")[0] and row["target"]["version"] == 2
+               for row in graph["relations"])
+    assert not any(row["target"]["ref"] == superseded.partition("@")[0] and row["target"]["version"] == 1
+                   for row in graph["relations"])
     [audited] = recovered["current_epistemic"]["verification_reports"]
     assert audited["delivered"] and audited["applicable"] and audited["status"] == status
     assert len(tuple(sdk_role(directory, "# Hypothesis Verification Agent"))) == 7
@@ -361,6 +371,8 @@ async def test_s5_t1_t3_q1_investigation_and_missing_causal_link(s5, tmp_path):
             ]
         claims = claim_rows(payload)
         assert claims[premises["causal"]]["status"] == "UNASSESSED"
+        assert not any(row["target"]["ref"] == claims[premises["causal"]]["ref"]
+                       for row in payload["context"]["cognition_graph"]["relations"])
         if turn == 3:
             config = working_windows(payload, s5.SCOPED_CONFIG)
             assert len(config) == 2 and all("ip address 10.1.120.253 " in row["text"] for row in config)

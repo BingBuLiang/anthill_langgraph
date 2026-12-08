@@ -397,9 +397,23 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         assert report["basis_refs"] == [refs.get("claim", refs["hva_receipt"])]
         assert report["material"][0]["ref"] == refs["hva_receipt"]
     if scenario == "claim_basis":
-        binding = next(row for row in result.diagnosis_result.basis_bindings
+        all_bindings = result.diagnosis_result.basis_bindings
+        binding = next(row for row in all_bindings
                        if row.reference == refs["claim"] + "@1")
         assert binding.claims[0].version == 1 and binding.sources[0].span is not None
+        direct = next(row for row in all_bindings if row.reference == refs["gda_span"])
+        adopted = next(row for row in all_bindings if row.reference == report["report_ref"])
+        hava_id = refs["hva_receipt"].removeprefix("receipt:")
+        gda_id = refs["gda_receipt"].removeprefix("receipt:")
+        assert adopted.claims == binding.claims
+        # GDA has the full config while HVA cites an exact entry. Sharing an
+        # observation does not create an exact-span reverse link.
+        assert not direct.claims and direct.sources[0].span != binding.sources[0].span
+        assert binding.sources[0].claims == adopted.sources[0].claims == binding.claims
+        assert direct.sources[0].citation_receipt_ids == (gda_id,)
+        assert binding.sources[0].citation_receipt_ids == adopted.sources[0].citation_receipt_ids == (hava_id,)
+        assert report["material_receipts"] == {refs["hva_receipt"]: [hava_id]}
+        assert report["claim_sources"] == {refs["claim"]: [refs["hva_receipt"]]}
         assert report["claims"] == [{"ref": refs["claim"], "version": 1}]
         assert deliveries[0]["claim_versions"] == report["claims"]
     assert not events(result, "verification_read")

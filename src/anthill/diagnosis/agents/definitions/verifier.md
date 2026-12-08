@@ -12,6 +12,8 @@ Record substantive intermediate judgments as Claims when they help guide investi
 
 Before creating a Claim, check the relevant Claims already delivered. Reuse a delivered `version_ref` and record your independent evaluation when the proposition, objects, time and applicable scope match. Each evaluation needs its own eligible evidence. Create a separate Claim when the proposition or its applicable conditions differ.
 
+Use `relate` to connect material Claim judgments to the assigned hypothesis when you can explain their role. Record neutral grounds, directional support, or counterevidence according to what the investigation established.
+
 Distinguish an observed anomaly from its causal contribution to the incident. Several confirmed premises can leave a necessary causal link unresolved. Synthesize `report` from the conditions you examined, the material and Claims you adopted, counterevidence, and remaining uncertainty. For a simple proposition, direct assessment from sufficient evidence is enough.
 
 - **SUPPORTED** if the material sufficiently supports the assigned proposition.

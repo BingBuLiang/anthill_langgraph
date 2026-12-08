@@ -126,6 +126,30 @@ def _valid_relations(state: EpistemicState, material: Material) -> tuple[Relatio
     )
 
 
+def _with_evaluation_grounds(
+    relations: tuple[Relation, ...], evaluations: Collection[ClaimEvaluation],
+) -> tuple[Relation, ...]:
+    """Show one neutral edge per source and subject, retaining evaluation provenance."""
+    grounds = {}
+    for evaluation in evaluations:
+        for source in evaluation.basis:
+            if source.ref.startswith(("ev:", "span:", "receipt:")):
+                grounds.setdefault((source, evaluation.subject), []).append(evaluation)
+    result = []
+    for relation in relations:
+        matches = grounds.pop((relation.source, relation.target), ()) if relation.relation == "GROUNDS" else ()
+        result.append(relation.model_copy(update={
+            "evaluation_producers": tuple(dict.fromkeys(row.producer for row in matches)),
+        }) if matches else relation)
+    for (source, target), matches in grounds.items():
+        producers = tuple(dict.fromkeys(row.producer for row in matches))
+        result.append(Relation(
+            source=source, target=target, relation="GROUNDS", producer=producers[0],
+            evaluation_producers=producers,
+        ))
+    return tuple(result)
+
+
 def cognition_view(
     state: EpistemicState,
     material: Material,
@@ -207,11 +231,14 @@ def cognition_view(
         if row.target.ref in visible
         and (row.source.ref not in state.claims or row.source.ref in claims)
     )
+    relations = _with_evaluation_grounds(relations, evaluations)
     if bounded:
         relations = _project_relations(relations)
     by_claim = {}
     for row in evaluations:
-        by_claim.setdefault(row.subject.ref, []).append(row.model_dump(mode="json"))
+        by_claim.setdefault(row.subject.ref, []).append(
+            row.model_dump(mode="json", exclude={"basis_receipts"} if bounded else None)
+        )
     evidence = {
         pin.ref
         for pin in (
@@ -284,7 +311,13 @@ def cognition_view(
         neighbors = focus | {pin.ref for row in focused for pin in (row.source, row.target)}
         nodes = [node for node in nodes if node["ref"] in neighbors]
         relations = focused
-    return {"nodes": nodes, "relations": [row.model_dump(mode="json") for row in relations]}
+    return {
+        "nodes": nodes,
+        "relations": [
+            row.model_dump(mode="json", exclude={"citation_receipt_ids"} if bounded else None)
+            for row in relations
+        ],
+    }
 
 
 def stage_cognition(
@@ -301,6 +334,7 @@ def stage_cognition(
     bind_version: Callable[[str, str, int, str], str],
     assigned_hypotheses: Mapping[str, int] | None = None,
     resolve_report: HypothesisReport | None = None,
+    citation_receipts: Callable[[str, str], tuple[str, ...]] | None = None,
 ) -> tuple[CognitionCommit, EpistemicState]:
     if producer.assignment_ref and not isinstance(action, SubmitClaims):
         raise ContractViolation("HYPOTHESIS_WRITE_FORBIDDEN")
@@ -369,7 +403,10 @@ def stage_cognition(
 
     def grounds(basis: tuple[BoundRef, ...], subject: BoundRef) -> None:
         relations.extend(
-            Relation(source=row, target=subject, relation="GROUNDS", producer=producer)
+            Relation(
+                source=row, target=subject, relation="GROUNDS", producer=producer,
+                citation_receipt_ids=citation_receipts(row.ref, "basis_refs") if citation_receipts else (),
+            )
             for row in basis
         )
 
@@ -483,33 +520,50 @@ def stage_cognition(
             if "status" in item.model_fields_set:
                 if item.status is not None and not item.rationale:
                     raise ContractViolation(f"CLAIM_RATIONALE_REQUIRED: claims[{i}].rationale")
-                evaluations.append(
-                    ClaimEvaluation(
-                        subject=subject,
-                        producer=producer,
-                        status=item.status,
-                        rationale=item.rationale,
-                        basis=basis,
-                    )
+                evaluation = ClaimEvaluation(
+                    subject=subject, producer=producer, status=item.status,
+                    rationale=item.rationale, basis=basis,
                 )
+                prior = state.claim_evaluations.get((subject.ref, producer.role, producer.assignment_ref))
+                if prior is not None and prior.model_copy(update={"basis_receipts": {}}) == evaluation:
+                    evaluation = prior
+                elif citation_receipts is not None:
+                    receipts = {
+                        pin.ref: ids for pin in basis
+                        if (ids := citation_receipts(pin.ref, f"claims[{i}].basis_refs"))
+                    }
+                    evaluation = evaluation.model_copy(update={"basis_receipts": receipts})
+                evaluations.append(evaluation)
             else:
                 grounds(basis, subject)
         for i, row in enumerate(action.relations):
             if row.relation != "GROUNDS" and row.reason is None:
                 raise ContractViolation(f"RELATION_REASON_REQUIRED: relations[{i}].reason")
+            source_pin = source(
+                row.source_ref, f"relations[{i}].source_ref", neutral=row.relation == "GROUNDS",
+            )
             relations.append(
                 Relation(
-                    source=source(
-                        row.source_ref,
-                        f"relations[{i}].source_ref",
-                        neutral=row.relation == "GROUNDS",
-                    ),
+                    source=source_pin,
                     target=target(row.target_ref, f"relations[{i}].target_ref"),
                     relation=row.relation,
                     reason=row.reason,
                     producer=producer,
+                    citation_receipt_ids=(
+                        citation_receipts(source_pin.ref, f"relations[{i}].source_ref")
+                        if citation_receipts else ()
+                    ),
                 )
             )
+    for index, relation in enumerate(relations):
+        prior = state.relations.get((
+            relation.source.ref, relation.target.ref, relation.relation,
+            relation.producer.role, relation.producer.assignment_ref,
+        ))
+        if prior is not None and prior.model_copy(update={"citation_receipt_ids": ()}) == (
+            relation.model_copy(update={"citation_receipt_ids": ()})
+        ):
+            relations[index] = prior
     commit = CognitionCommit(
         case_id=state.case_id,
         producer=producer,
@@ -583,6 +637,7 @@ def commit_cognition(
         bind_version=bind_version,
         assigned_hypotheses=assigned_hypotheses,
         resolve_report=resolve_report,
+        citation_receipts=evidence_access.citation_receipts if evidence_access else None,
     )
     if (
         all(

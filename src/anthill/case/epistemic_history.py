@@ -104,6 +104,15 @@ class EpistemicCommit(StrictModel):
             and event["payload"].get("actor") == report.assignment_ref
             and event["payload"].get("substantive") is True
         }
+        material_refs = {pin.ref for pin in report.material}
+        if not (
+            report.claim_sources.keys() <= {pin.ref for pin in report.claims}
+            and all(set(refs) <= material_refs for refs in report.claim_sources.values())
+            and report.material_receipts.keys() <= material_refs
+            and all(f"receipt:{identity}" in receipts for ids in report.material_receipts.values()
+                    for identity in ids)
+        ):
+            raise ContractViolation("EPISTEMIC_REPORT_PROVENANCE_MISMATCH")
         evidence = {row.evidence_id: row for row in tx.evidence(case_id)}
         for material in report.material:
             ref = material.ref

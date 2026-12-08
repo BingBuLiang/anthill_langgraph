@@ -822,6 +822,8 @@ class _VerificationAssignmentSession:
             )
         claims: dict[str, BoundRef] = {}
         material: dict[str, BoundRef] = {}
+        claim_sources: dict[str, dict[str, None]] = {}
+        material_receipts: dict[str, tuple[str, ...]] = {}
         receipts = {
             f"receipt:{row['receipt_id']}": row
             for event in session.trace.events
@@ -832,9 +834,9 @@ class _VerificationAssignmentSession:
             EvidenceAccess.window_key(row) + (row["slice_digest"],): ref
             for ref, row in receipts.items() if row["actor"] == self.assignment.assignment_ref
         }
-        pending = [(ref, None, f"basis_refs[{index}]") for index, ref in enumerate(action.basis_refs)]
+        pending = [(ref, None, f"basis_refs[{index}]", None) for index, ref in enumerate(action.basis_refs)]
         while pending:
-            ref, version, field = pending.pop(0)
+            ref, version, field, source_claim = pending.pop(0)
             if claim := session.epistemic.claims.get(canonical_ref(ref)):
                 if version is None:
                     ref = self.bind_cognition_version(ref, field, claim.version, "CLAIM")
@@ -853,7 +855,7 @@ class _VerificationAssignmentSession:
                 )
                 for basis in self.report_claim_basis.get((ref, claim.version), ()):
                     if basis in current_bases:
-                        pending.extend((pin.ref, pin.version, field) for pin in basis)
+                        pending.extend((pin.ref, pin.version, field, subject.ref) for pin in basis)
                 continue
             # A Claim may point to a window originally delivered to its producer.
             # The new verifier must have received the identical authorized bytes.
@@ -867,6 +869,10 @@ class _VerificationAssignmentSession:
                 raise ReferenceIssue("EVIDENCE", "STALE", field, ref)
             canonical = canonical_ref(ref) if topology_ref(ref) else ref
             material[canonical] = BoundRef(ref=canonical, version=current)
+            if self.verifier_access is not None and (ids := self.verifier_access.citation_receipts(ref, field)):
+                material_receipts[canonical] = ids
+            if source_claim is not None:
+                claim_sources.setdefault(source_claim, {})[canonical] = None
         if action.status in {"SUPPORTED", "REFUTED", "PROVISIONAL"} and not any(
             not topology_ref(ref) for ref in material
         ):
@@ -918,6 +924,8 @@ class _VerificationAssignmentSession:
             basis_refs=action.basis_refs,
             material=tuple(material.values()),
             claims=tuple(claims.values()),
+            claim_sources={claim: tuple(refs) for claim, refs in claim_sources.items()},
+            material_receipts=material_receipts,
             evidence_refs=tuple(ref for ref in material if ref.startswith("ev:")),
             observation_refs=tuple(dict.fromkeys(observations)),
             span_refs=tuple(ref for ref in material if ref.startswith("span:")),

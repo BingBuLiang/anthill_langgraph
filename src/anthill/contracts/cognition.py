@@ -138,6 +138,7 @@ class ClaimEvaluation(StrictModel):
     status: EvidenceAssessment | None
     rationale: str | None = None
     basis: tuple[BoundRef, ...] = ()
+    basis_receipts: dict[str, tuple[str, ...]] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
 
 class Relation(StrictModel):
@@ -146,6 +147,8 @@ class Relation(StrictModel):
     relation: RelationKind
     reason: str | None = None
     producer: Producer
+    citation_receipt_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    evaluation_producers: tuple[Producer, ...] = Field(default=(), exclude_if=lambda value: not value)
 
 
 class Hypothesis(StrictModel):
