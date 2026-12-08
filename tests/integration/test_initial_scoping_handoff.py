@@ -606,9 +606,10 @@ async def test_initial_scoping_handoff_without_automatic_probe(
             assert budget.used.get(BudgetResource.NETWORK_READ, 0) == 0
             assert budget.used[BudgetResource.LLM_CALL] >= 1
             assert len(budget.reservations) == 2
-            assert {tuple(row.items()) for row in budget.reservations.values()} == {
-                ((BudgetResource.LLM_CALL, 1),), ((BudgetResource.LLM_CALL, 2),),
-            }
+            reserved = {tuple(sorted((key.value, value) for key, value in row.items()))
+                        for row in budget.reservations.values()}
+            assert ((BudgetResource.LLM_CALL.value, 1),) in reserved
+            assert any(item == (BudgetResource.LLM_CALL.value, 2) for row in reserved for item in row)
             assert tx.get("case:initial").status is CaseStatus.RUNNING
             assert len(tx.inventories("case:initial")) == 1
         return {"read_network": BGP_READ}

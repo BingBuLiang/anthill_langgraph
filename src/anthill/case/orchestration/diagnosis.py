@@ -217,6 +217,7 @@ async def run_diagnosis(
                 evidence_delivered=admission.note_general_delivery,
                 evidence_prepare=admission.prepare_general_evidence,
                 evidence_dispatch=admission.dispatch_general_evidence,
+                evidence_release=getattr(session.access, "release_working_set", None),
                 authorize_wire=admission.authorize_general_wire,
                 annotate_wire=session.access.annotate_wire if session.access else None,
                 authorize_wire_material=session.access.authorize_wire if session.access else None,

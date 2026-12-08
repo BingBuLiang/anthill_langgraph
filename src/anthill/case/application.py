@@ -61,7 +61,7 @@ from anthill.case.diagnosis_trace import (
     runtime_source_identity,
 )
 from anthill.case.epistemic_recovery import recover_epistemic_projection
-from anthill.case.evidence_access import ACCESS_LIMITS
+from anthill.case.evidence_access import ACCESS_LIMITS, VERIFICATION_RAW_PROTECTION
 from anthill.case.interpretation import (
     TaskInterpretation,
     TaskInterpretationDraft,
@@ -235,7 +235,10 @@ class VerificationCaseApplication:
         self._trace_action_tags = trace_action_tags
         self._first_action_batch = first_action_batch
         self._verification_protection = dict(
-            {BudgetResource.LLM_CALL: 2} if verification_protection is None else verification_protection
+            {
+                BudgetResource.LLM_CALL: 2,
+                BudgetResource.MODEL_RAW_BYTES: VERIFICATION_RAW_PROTECTION,
+            } if verification_protection is None else verification_protection
         )
         self._settlement_protection = dict(
             {BudgetResource.LLM_CALL: 1} if settlement_protection is None else settlement_protection
@@ -593,13 +596,20 @@ class VerificationCaseApplication:
         if model is not None and not self._scoping_only:
             verification, settlement = self._verification_protection, self._settlement_protection
             protects_resources = all(
-                verification.get(resource, 0) + settlement.get(resource, 0)
+                resource not in budget.limits
+                or verification.get(resource, 0) + settlement.get(resource, 0)
                 + int(resource == BudgetResource.LLM_CALL) <= budget.available(resource)
                 for resource in verification.keys() | settlement.keys()
             )
             if protects_resources:
-                set_protected_resources(budget, "verification", verification)
-                set_protected_resources(budget, "settlement", settlement)
+                set_protected_resources(budget, "verification", {
+                    resource: amount for resource, amount in verification.items()
+                    if resource in budget.limits and amount
+                })
+                set_protected_resources(budget, "settlement", {
+                    resource: amount for resource, amount in settlement.items()
+                    if resource in budget.limits and amount
+                })
         inventory = attested_inventory(
             lab_name=session.topology.lab_name,
             devices=session.topology.devices,
@@ -768,6 +778,11 @@ class VerificationCaseApplication:
         combined_calls = calls + settlement.get(BudgetResource.LLM_CALL, 0)
         if not calls or combined_calls < 2:
             raise BudgetExceeded("VERIFICATION_REQUIRES_REPORT_AND_PARENT_FOLLOW_UP")
+        if (
+            BudgetResource.MODEL_RAW_BYTES in budget.limits
+            and not local_quotas.get(BudgetResource.MODEL_RAW_BYTES, 0)
+        ):
+            raise BudgetExceeded("MODEL_RAW_BYTES")
         # Two calls can fund a report using existing material and a parent decision.
         # A third call adds one investigation or independent evaluation opportunity.
         parent_calls = 2 if combined_calls >= 4 else 1

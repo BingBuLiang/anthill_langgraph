@@ -450,7 +450,7 @@ async def test_topology_transport_boundaries(tmp_path, monkeypatch, fault):
         [handoff] = events(result, "scoping_result")
         assert handoff["model_calls"] == 3 and handoff["physical_reads"] == 1
         width = len(retry_window["text"].encode())
-        assert handoff["budget_used"]["MODEL_RAW_BYTES"] == 2 * width
+        assert handoff["budget_used"]["MODEL_RAW_BYTES"] == width
         windows = events(result, "evidence_window_delivered")
         [confirmation] = [row for row in windows if row["actor"].startswith("diagnosis.scoping:")]
         assert confirmation["receipt_id"] == retry_window["receipt_id"]

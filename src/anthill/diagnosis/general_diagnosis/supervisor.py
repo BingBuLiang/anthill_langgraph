@@ -404,6 +404,7 @@ class GeneralDiagnosisAgent:
         evidence_delivered: Callable[[dict, str, tuple[dict, ...]], None] = lambda *_: None,
         evidence_prepare: Callable[[dict, str, Callable[[dict], bool], list[dict]], dict] | None = None,
         evidence_dispatch: Callable[[dict, str, tuple[dict, ...]], None] = lambda *_: None,
+        evidence_release: Callable[[], None] | None = None,
         execute_pool_batch: Callable[
             [tuple[tuple[str, str, InspectEvidenceDiagnosisAction | LoadSkillDiagnosisAction], ...],
              int, str, bool], list[dict]
@@ -701,6 +702,7 @@ class GeneralDiagnosisAgent:
                     retry_available=lambda: remaining_calls() != 0,
                     prepare=prepare if evidence_prepare is not None else None,
                     on_dispatch=lambda current, results, call_id: evidence_dispatch(current, call_id, results),
+                    on_release=evidence_release,
                     recent=recent, known_tools=known_tools, authorize_wire=authorize_wire,
                     annotate=annotate_wire, validate_material=authorize_wire_material,
                     actor=delivery_actor,
@@ -817,8 +819,7 @@ class GeneralDiagnosisAgent:
                         and execute_observe_batch is not None
                         and stop_code is None
                         and reasoning_call is None
-                        and not pool
-                        and len(observes) == len(valid_indices)
+                        and (not pool or delivery.allow_pool_batch)
                     ):
                         selected = []
                         for call_id, name, action in observes:
@@ -830,9 +831,16 @@ class GeneralDiagnosisAgent:
                                     "executed": False, "code": "OBSERVE_BATCH_LIMIT",
                                 }
                         observe_calls = tuple(selected)
-                    elif pool and delivery.allow_pool_batch and (
-                        len(pool) == len(valid_indices) and len(actions) > 1
-                        or reasoning_call is not None and len(pool) + 1 == len(valid_indices)
+                    if (
+                        pool and delivery.allow_pool_batch
+                        and (
+                            (reasoning_call is None and (len(pool) > 1 or observe_calls))
+                            or (
+                                reasoning_call is not None
+                                and not observes
+                                and len(pool) + 1 == len(valid_indices)
+                            )
+                        )
                     ):
                         selected = []
                         available = {"look": POOL_BATCH_LIMIT, "learn": 1}
@@ -847,6 +855,10 @@ class GeneralDiagnosisAgent:
                                     "executed": False, "code": "POOL_BATCH_LIMIT",
                                 }
                         pool_calls = tuple(selected)
+                    if pool_calls or observe_calls:
+                        if reasoning_call is not None:
+                            selected_index = reasoning_call[0]
+                            turn = actions[selected_index]
                     elif reasoning_call is not None:
                         selected_index = reasoning_call[0]
                         turn = actions[selected_index]

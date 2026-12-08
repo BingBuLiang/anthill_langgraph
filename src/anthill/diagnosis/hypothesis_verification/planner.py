@@ -96,6 +96,7 @@ class ModelVerificationPlanner:
             [dict, dict[str, dict], str, Callable[[dict], bool]], list[dict]
         ] | None = None,
         evidence_dispatch: Callable[[dict, tuple[dict, ...], str], None] = lambda *_: None,
+        evidence_release: Callable[[], None] | None = None,
         evidence_cleanup: Callable[[], None] = lambda: None,
         structured_retries: int = 2,
         refresh_context: Callable[[], ContextPack] | None = None,
@@ -144,6 +145,7 @@ class ModelVerificationPlanner:
         self._evidence_delivered = evidence_delivered
         self._evidence_prepare = evidence_prepare
         self._evidence_dispatch = evidence_dispatch
+        self._evidence_release = evidence_release
         self._evidence_cleanup = evidence_cleanup
         self._structured_retries = structured_retries
         self._exchange: list[dict] = []
@@ -339,6 +341,7 @@ class ModelVerificationPlanner:
                 delivery = ModelDelivery(
                     "diagnosis.verifier", call.call_id, confirm,
                     on_dispatch=self._evidence_dispatch,
+                    on_release=self._evidence_release,
                     prepare=project_evidence if self._evidence_prepare is not None else None,
                     recent=self._recent, known_tools=self._known_tools,
                     authorize_wire=self._check_dispatch, annotate=self._annotate_wire,

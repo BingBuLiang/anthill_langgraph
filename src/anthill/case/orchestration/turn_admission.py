@@ -1253,9 +1253,10 @@ class TurnAdmissionService:
                 self.settle_unconfirmed_progress()
                 progress = self.projector.investigation_progress()
                 payload["context_pack"]["investigation_progress"] = progress
-        raw_cost = sum(access.projection_bytes(row) for row in all_feedback) + access.raw_bytes({"windows": windows})
         remaining.update({key: value for key, value in access.remaining().items() if isinstance(value, int)})
-        remaining["MODEL_RAW_BYTES"] -= raw_cost
+        remaining["MODEL_RAW_BYTES"] = access.preview_first_delivery_remaining(
+            windows, feedbacks=all_feedback,
+        )
         if isinstance(access_options, dict):
             access_options["raw_window_available_after_dispatch"] = (
                 not terminal and session.allow_model_raw_output and all(

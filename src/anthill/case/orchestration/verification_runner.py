@@ -516,6 +516,7 @@ class _VerificationAssignmentSession:
             evidence_delivered=self.note_verifier_delivery,
             evidence_prepare=self.prepare_verifier_evidence if self.verifier_access else None,
             evidence_dispatch=self.dispatch_verifier_evidence,
+            evidence_release=getattr(self.verifier_access, "release_working_set", None),
             evidence_cleanup=self.clear_verifier_feedback,
             refresh_context=self.verifier_pack,
             scope_expansion_available=lambda: self.host.can_expand(self.assignment),
@@ -665,9 +666,6 @@ class _VerificationAssignmentSession:
             payload["evidence_working_set"] = windows
         else:
             payload.pop("evidence_working_set", None)
-        raw_cost = access.raw_bytes({"windows": windows}) + sum(
-            access.projection_bytes(row) for row in feedbacks
-        )
         remaining = access.remaining()
         assignment_budget = payload["progress"]["remaining_budget"]
         case_budget = payload.get("remaining_case_resources", {})
@@ -677,9 +675,10 @@ class _VerificationAssignmentSession:
                     assignment_budget[resource] = remaining[resource]
                 if resource in case_budget:
                     case_budget[resource] = self.remaining_case_resources().get(resource, 0)
+        preview = access.preview_first_delivery_remaining(windows, feedbacks=feedbacks)
         for budget in (assignment_budget, case_budget):
             if BudgetResource.MODEL_RAW_BYTES.value in budget:
-                budget[BudgetResource.MODEL_RAW_BYTES.value] -= raw_cost
+                budget[BudgetResource.MODEL_RAW_BYTES.value] = preview
         return windows
 
     def dispatch_verifier_evidence(

@@ -5,6 +5,7 @@ import pytest
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.general_diagnosis.native_tools import (
     diagnosis_native_action,
+    diagnosis_native_actions,
     diagnosis_native_tools,
 )
 
@@ -254,3 +255,32 @@ async def test_native_turn_uses_host_admission_before_dispatch():
     receipt = conversations[1][2]
     assert receipt["tool_call_id"] == "call-1"
     assert json.loads(receipt["content"])["status"] == "rejected"
+
+
+def test_learn_and_look_are_an_independent_read_batch():
+    tools = diagnosis_native_tools({})
+    message = call("learn", {"query": "OSPF"})
+    extra = call("look", {
+        "request": {
+            "operation": "search", "query": "bgp", "stream": "stdout",
+            "observation_ids": ["obs:fixture"],
+        },
+    })["tool_calls"][0]
+    extra["id"] = "call-2"
+    message["tool_calls"].append(extra)
+    actions = diagnosis_native_actions(
+        message["tool_calls"], tools, first_action=True, allow_pool_queries=True,
+    )
+    assert None not in actions
+    assert len(actions) == 2
+
+
+def test_look_restore_stays_search_or_restore():
+    tools = diagnosis_native_tools({})
+    restore = diagnosis_native_action(call("look", {
+        "request": {
+            "operation": "restore", "observation_ids": ["obs:1"],
+            "stream": "stdout", "byte_range": [0, 32],
+        },
+    }), tools)
+    assert restore.request.root.operation == "restore"

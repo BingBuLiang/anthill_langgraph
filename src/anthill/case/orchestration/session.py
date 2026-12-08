@@ -10,7 +10,7 @@ from pydantic import JsonValue
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.epistemic_history import KnowledgeProjection
-from anthill.case.evidence_access import EvidenceAccess, ROLE_RAW_TURN_BYTES
+from anthill.case.evidence_access import EvidenceAccess, ROLE_RAW_TURN_BYTES, coverage_principal
 from anthill.case.inventory import AttestedInventory
 from anthill.case.orchestration.diagnosis_read import (
     AdmittedDiagnosisRead,
@@ -128,6 +128,7 @@ class DiagnosisSession:
     # Fresh observe captures Host must pin on the next workbench. Not a Pool query queue.
     observe_window_pins: list[str] = field(default_factory=list)
     completed_reports: dict[str, VerificationReport] = field(default_factory=dict)
+    principal_coverage: dict[str, dict] = field(default_factory=dict)
     def read_seconds(self) -> float:
         remaining = self.read_deadline - monotonic()
         seconds = self.model_seconds()
@@ -195,6 +196,9 @@ class DiagnosisSession:
             observation_is_fresh=observation_is_fresh,
             publish_evidence=self.ledger.append_once if project_route_captures else None,
             persist_budget=self.persist_budget,
+            principal_confirmed_coverage=self.principal_coverage.setdefault(
+                coverage_principal(actor), {},
+            ),
             relations=relations if permits_observation is None else None,
             path_query=(
                 (lambda requested: query_path(requested, seconds=seconds()))

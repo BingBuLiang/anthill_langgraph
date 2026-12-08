@@ -510,6 +510,7 @@ async def investigate_structure(
                 delivery = ModelDelivery(
                     SCOPING_ROLE, invocation, confirm, retry=retry, max_retries=1,
                     charge=charge_model_call, prepare=prepare, on_dispatch=dispatch,
+                    on_release=(getattr(access, "release_working_set", None) if access else None),
                     recent=recent, known_tools=known_tools,
                     authorize_wire=check_retry, annotate=getattr(access, "annotate_wire", None),
                     validate_material=getattr(access, "authorize_wire", None),

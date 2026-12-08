@@ -72,6 +72,13 @@ def independent_lookup(action: DiagnosisAction) -> bool:
     return isinstance(action, LoadSkillDiagnosisAction) or independent_pool_query(action)
 
 
+def independent_investigation(action: DiagnosisAction) -> bool:
+    """Pool lookup or a physical observe. Does not change FIRST_ACTION_ONLY naming."""
+    return independent_lookup(action) or isinstance(
+        action, (ReadCliDiagnosisAction, ReadNetworkDiagnosisAction),
+    )
+
+
 class Verify(StrictModel):
     """Ask an independent verifier a decision-relevant question. Archive cues can be used before reading them."""
 
@@ -210,7 +217,7 @@ def _check_reasoning_batch(
         if isinstance(action, (ProposeHypotheses, ReviseHypothesis, SubmitClaims))
     ]
     companions = [action for action in actions if not isinstance(action, (ProposeHypotheses, ReviseHypothesis, SubmitClaims))]
-    if not cognition and allow_pool_queries and all(independent_lookup(action) for action in companions):
+    if not cognition and allow_pool_queries and all(independent_investigation(action) for action in companions):
         return
     if len(cognition) == 1:
         if allow_pool_queries and 1 <= len(companions) <= POOL_BATCH_LIMIT and all(

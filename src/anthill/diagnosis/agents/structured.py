@@ -223,6 +223,7 @@ class ModelDelivery:
     allow_pool_batch: bool = False
     prepare: Callable[[object, Callable[[object], bool]], object] | None = None
     on_dispatch: Callable[[dict, tuple[dict, ...], str], None] | None = None
+    on_release: Callable[[], None] | None = None
     recent: list[dict] | None = None
     known_tools: set[str] | None = None
     authorize_wire: Callable[[], None] | None = None
@@ -245,6 +246,10 @@ class ModelDelivery:
     def dispatch(self, messages: Sequence[dict]) -> None:
         if self.on_dispatch is not None:
             self.on_dispatch(*request_material(messages), self.invocation)
+
+    def release(self) -> None:
+        if self.on_release is not None and not self.confirmed:
+            self.on_release()
 
     def acknowledge(self, messages: Sequence[dict]) -> None:
         if not self.confirmed:
@@ -271,6 +276,9 @@ async def invoke_with_delivery[T](
             messages = payload if native else [{"role": "user", "content": to_json(payload)}]
             delivery.acknowledge(messages)
         return response
+    except Exception:
+        delivery.release()
+        raise
     finally:
         model_delivery.reset(token)
 

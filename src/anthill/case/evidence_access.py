@@ -54,6 +54,22 @@ ACCESS_LIMITS = {
     BudgetResource.MODEL_RAW_BYTES: 128 * 1024,
 }
 ROLE_RAW_TURN_BYTES = {"scoping": 8192, "general": 16384, "verifier": 12288}
+# Two verifier first-delivery turns. Does not raise the Case total.
+VERIFICATION_RAW_PROTECTION = ROLE_RAW_TURN_BYTES["verifier"] * 2
+
+
+def coverage_principal(actor: str) -> str:
+    """Stable first-delivery principal: role, or one HVA Assignment."""
+    if actor.startswith("assignment:"):
+        return actor
+    if actor.startswith("diagnosis.general"):
+        return "diagnosis:general"
+    if actor.startswith("diagnosis.scoping"):
+        return actor
+    parts = actor.split(":")
+    if len(parts) >= 2 and parts[0] == "diagnosis":
+        return f"{parts[0]}:{parts[1]}"
+    return actor
 
 _TEXT_OPERATIONS = {"search", "restore"}
 _ACCESS_ERRORS = (BudgetExceeded, PermissionDenied, ContractViolation, UnsupportedCapability)
@@ -233,6 +249,7 @@ class EvidenceAccess:
         observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
         cognition_graph: Callable[[tuple[str, ...]], dict | None] | None = None,
         publish_evidence: Callable[[EvidenceRecord], None] | None = None,
+        principal_confirmed_coverage: dict | None = None,
     ) -> None:
         self.store = store
         self.case = case
@@ -266,6 +283,12 @@ class EvidenceAccess:
         self.used_spans: set[str] = set()
         self.receipts: dict[str, Receipt] = {}
         self._pending: dict[str, Receipt] = {}
+        self._pending_raw: dict[str, int] = {}
+        self._principal_coverage = (
+            principal_confirmed_coverage if principal_confirmed_coverage is not None else {}
+        )
+        self._principal_coverage.setdefault("ranges", {})
+        self._principal_coverage.setdefault("projections", set())
         self._staged_spans: dict[str, EvidenceSpan] = {}
         self._cursors: dict[str, tuple[str, int, int, tuple[str, ...]]] = {}
         self._presented: set[tuple[object, ...]] = set()
@@ -970,7 +993,8 @@ class EvidenceAccess:
         ))
 
     def raw_turn_capacity(self) -> int:
-        return min(self.raw_turn_bytes, self.available(BudgetResource.MODEL_RAW_BYTES))
+        """Single-turn send cap. First-delivery remaining is a separate ledger debit."""
+        return self.raw_turn_bytes
 
     def _active_window(self, identity: str) -> dict:
         receipt = self.receipts[identity]
@@ -1043,8 +1067,7 @@ class EvidenceAccess:
         if self.seconds() <= 0:
             raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
         capacity = self.raw_turn_capacity()
-        byte_limit = ("MODEL_RAW_BYTES_EXHAUSTED"
-                      if capacity < self.raw_turn_bytes else "WORKING_SET_CAPACITY")
+        fresh_quota = self.available(BudgetResource.MODEL_RAW_BYTES)
         candidates = []
         requested = []
         active = self._working_set if not terminal else {}
@@ -1077,13 +1100,30 @@ class EvidenceAccess:
                         demand.append(piece)
             projection = self.projection_bytes(feedback)
             if projection:
-                if projection <= capacity and fits([]):
+                fact = self._projected_feedback(feedback)
+                novel = (
+                    fact is not None
+                    and ("route_projection", self.case().task.revision, fact["evidence_id"])
+                    not in self._presented
+                    and ("route_projection", self.case().task.revision, fact["evidence_id"])
+                    not in self._principal_coverage["projections"]
+                )
+                if (
+                    projection <= capacity and (not novel or projection <= fresh_quota)
+                    and fits([])
+                ):
                     capacity -= projection
+                    if novel:
+                        fresh_quota -= projection
                 else:
                     operation = feedback.get("operation")
+                    exhausted = projection > capacity or novel and projection > fresh_quota
                     feedback.clear()
-                    feedback.update(operation=operation, status="REJECTED",
-                                    code=byte_limit if projection > capacity else "MODEL_INPUT_CAPACITY")
+                    feedback.update(
+                        operation=operation, status="REJECTED",
+                        code=("MODEL_RAW_BYTES_EXHAUSTED" if exhausted and novel
+                              else "WORKING_SET_CAPACITY" if exhausted else "MODEL_INPUT_CAPACITY"),
+                    )
             requests = []
             for window in demand:
                 try:
@@ -1094,7 +1134,7 @@ class EvidenceAccess:
                 kind = window.get("projection_source", source)
                 if kind in {"HANDOFF", "TOOL_RESULT"}:
                     self._pinned_captures.add(receipt.observation_id)
-                historical = self._historical_ranges(receipt)
+                historical = self._charge_ranges(receipt)
                 gaps = self._range_gaps((receipt.start, receipt.end), historical)
                 if terminal and not gaps:
                     continue
@@ -1143,7 +1183,7 @@ class EvidenceAccess:
                         prefix = left
                     selected_end = prefix
                     omitted.append({**receipt.audit(""), "start_byte": selected_end, "end_byte": right,
-                                    "code": byte_limit})
+                                    "code": "WORKING_SET_CAPACITY"})
                     if selected_end == left:
                         continue
                 right = selected_end
@@ -1159,8 +1199,42 @@ class EvidenceAccess:
                 size = len(piece["text"].encode())
                 if size > capacity:
                     omitted.append({**receipt.audit(""), "start_byte": left, "end_byte": right,
-                                    "code": byte_limit})
+                                    "code": "WORKING_SET_CAPACITY"})
                     continue
+                fresh = 0
+                if not piece.get("text_lossy"):
+                    fresh = sum(
+                        gap_right - gap_left
+                        for gap_left, gap_right in self._range_gaps(
+                            (left, right), self._charge_ranges(receipt),
+                        )
+                    )
+                if fresh > fresh_quota:
+                    prefix = left
+                    if (
+                        priority == 0 and fresh_quota > 0
+                        and isinstance(candidate, dict) and not candidate.get("text_lossy")
+                    ):
+                        data = candidate["text"].encode()
+                        offset = candidate["start_byte"]
+                        prefix = min(right, left + fresh_quota)
+                        while prefix > left and data[prefix - offset] & 0xC0 == 0x80:
+                            prefix -= 1
+                    omitted.append({**receipt.audit(""), "start_byte": prefix, "end_byte": right,
+                                    "code": "MODEL_RAW_BYTES_EXHAUSTED"})
+                    if prefix <= left:
+                        continue
+                    right = prefix
+                    piece = self._working_piece(window if isinstance(candidate, str) else candidate, left, right)
+                    if piece is None:
+                        continue
+                    size = len(piece["text"].encode())
+                    fresh = 0 if piece.get("text_lossy") else sum(
+                        gap_right - gap_left
+                        for gap_left, gap_right in self._range_gaps(
+                            (left, right), self._charge_ranges(receipt),
+                        )
+                    )
                 overlaps = [
                     (access, order) for identity, (access, order) in active.items()
                     if (old := self.receipts[identity]).source == receipt.source
@@ -1193,6 +1267,7 @@ class EvidenceAccess:
                 selection_order.append((receipt.source, piece))
                 ranges.append((left, right, piece.get("receipt_id") or ""))
                 capacity -= size
+                fresh_quota -= fresh
 
         self._annotate_window_delivery(requested, coverage, omitted, terminal=terminal)
         while selected and not fits([entry[2] for entry in selected]):
@@ -1274,8 +1349,20 @@ class EvidenceAccess:
                     feedback.pop("code")
 
     def _historical_ranges(self, receipt: Receipt) -> list[tuple[int, int, str]]:
-        return [(other.start, other.end, identity) for identity, other in self.receipts.items()
-                if other.source == receipt.source]
+        ranges = [(other.start, other.end, identity) for identity, other in self.receipts.items()
+                  if other.source == receipt.source]
+        ranges.extend(self._principal_coverage["ranges"].get(receipt.source, ()))
+        return ranges
+
+    def _charge_ranges(self, receipt: Receipt) -> list[tuple[int, int, str]]:
+        """Confirmed first-delivery coverage for this principal, including durable store."""
+        return self._historical_ranges(receipt)
+
+    def _record_principal_coverage(self, receipt: Receipt) -> None:
+        bucket = self._principal_coverage["ranges"].setdefault(receipt.source, [])
+        if any(left <= receipt.start and receipt.end <= right for left, right, _ in bucket):
+            return
+        bucket.append((receipt.start, receipt.end, receipt.slice_digest))
 
     def fold_committed_windows(self, refs: Collection[str]) -> None:
         """Stop carrying cited excerpts after a commit. Keep their delivery and locators."""
@@ -1288,45 +1375,98 @@ class EvidenceAccess:
                         self._working_set.pop(identity, None)
 
     def release_working_set(self) -> None:
+        for invocation in tuple(self._pending_raw):
+            self.release_raw_dispatch(invocation)
         self._working_set.clear()
         self._working_plan.clear()
         self._pinned_captures.clear()
         self._visible_receipts = ()
+
+    def _raw_reservation_key(self, invocation: str) -> str:
+        return f"{self.actor}:{invocation}:raw"
+
+    def first_delivery_charge(
+        self, windows: list[dict], *, feedbacks: Collection[dict] = (),
+    ) -> tuple[int, int, int, int]:
+        """Split send bytes, already-confirmed overlap, and first-delivery debit."""
+        raw_bytes = self.raw_bytes({"windows": windows})
+        reprojected = 0
+        unconfirmed = 0
+        coverage: dict[tuple, list[tuple[int, int, str]]] = {}
+        for window in windows:
+            receipt = self._window_receipt(window)
+            identity = window.get("receipt_id")
+            if identity:
+                planned = self._working_plan.get(identity)
+                if planned is not None:
+                    if planned[0] != receipt:
+                        raise ContractViolation("EVIDENCE_WORKING_SET_CHANGED")
+                elif identity not in self.receipts:
+                    raise ContractViolation("EVIDENCE_WORKING_SET_CHANGED")
+            ranges = coverage.setdefault(receipt.source, [])
+            if any(left < receipt.end and receipt.start < right for left, right, _ in ranges):
+                raise ContractViolation("DUPLICATE_MODEL_WINDOW")
+            ranges.append((receipt.start, receipt.end, ""))
+            if window.get("text_lossy"):
+                continue
+            historical = self._charge_ranges(receipt)
+            width = receipt.end - receipt.start
+            fresh = sum(
+                right - left for left, right in self._range_gaps((receipt.start, receipt.end), historical)
+            )
+            unconfirmed += fresh
+            reprojected += width - fresh
+        projection_extra = 0
+        for row in feedbacks:
+            fact = self._projected_feedback(row)
+            if fact is None:
+                continue
+            marker = ("route_projection", self.case().task.revision, fact["evidence_id"])
+            if marker in self._presented or marker in self._principal_coverage["projections"]:
+                continue
+            projection_extra += self._projection_size(row)
+        return raw_bytes, reprojected, unconfirmed, unconfirmed + projection_extra
+
+    def preview_first_delivery_remaining(
+        self, windows: list[dict], *, feedbacks: Collection[dict] = (),
+    ) -> int:
+        """MODEL_RAW_BYTES remaining after the planned first-delivery debit."""
+        _, _, _, charged = self.first_delivery_charge(windows, feedbacks=feedbacks)
+        return max(0, self.available(BudgetResource.MODEL_RAW_BYTES) - charged)
+
+    def release_raw_dispatch(self, invocation: str) -> None:
+        charged = self._pending_raw.pop(invocation, None)
+        if not charged:
+            return
+        self.budget.release(self._raw_reservation_key(invocation))
+        self.trace.append("evidence_working_set_released", {
+            "actor": self.actor, "invocation": invocation, "released_bytes": charged,
+            "remaining": self.remaining(),
+        }, commit=self.persist_budget)
 
     def dispatch_working_set(
         self, invocation: str, windows: list[dict], *, feedbacks: Collection[dict] = (),
     ) -> None:
         if self.seconds() <= 0:
             raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
-        raw_bytes = self.raw_bytes({"windows": windows})
-        charged = raw_bytes + sum(self.projection_bytes(row) for row in feedbacks)
-        if not charged:
-            return
-        if charged > self.raw_turn_capacity():
+        for other in tuple(self._pending_raw):
+            if other != invocation:
+                self.release_raw_dispatch(other)
+        raw_bytes, reprojected, unconfirmed, charged = self.first_delivery_charge(
+            windows, feedbacks=feedbacks,
+        )
+        if raw_bytes > self.raw_turn_bytes or charged > self.available(BudgetResource.MODEL_RAW_BYTES):
             raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")
-        coverage: dict[tuple, list[tuple[int, int, str]]] = {}
-        reprojected = 0
-        for window in windows:
-            receipt = self._window_receipt(window)
-            if window["receipt_id"] and self._working_plan.get(window["receipt_id"], (None,))[0] != receipt:
-                raise ContractViolation("EVIDENCE_WORKING_SET_CHANGED")
-            ranges = coverage.setdefault(receipt.source, [])
-            if any(left < receipt.end and receipt.start < right for left, right, _ in ranges):
-                raise ContractViolation("DUPLICATE_MODEL_WINDOW")
-            ranges.append((receipt.start, receipt.end, ""))
-            if not window.get("text_lossy"):
-                historical = self._historical_ranges(receipt)
-                reprojected += receipt.end - receipt.start - sum(
-                    right - left for left, right in self._range_gaps((receipt.start, receipt.end), historical)
-                )
-        quota = {BudgetResource.MODEL_RAW_BYTES: charged}
-        call = f"{self.actor}:{invocation}:raw"
-        self.budget.reserve(call, quota)
-        self.budget.commit(call, quota)
+        if charged:
+            quota = {BudgetResource.MODEL_RAW_BYTES: charged}
+            self.budget.reserve(self._raw_reservation_key(invocation), quota)
+            self._pending_raw[invocation] = charged
+        else:
+            self.release_raw_dispatch(invocation)
         self.trace.append("evidence_working_set_dispatched", {
             "actor": self.actor, "invocation": invocation, "raw_bytes": raw_bytes,
             "charged_bytes": charged, "reprojected_bytes": reprojected,
-            "unconfirmed_at_dispatch_bytes": raw_bytes - reprojected,
+            "unconfirmed_at_dispatch_bytes": unconfirmed,
             "windows": [
                 {**{key: window.get(key) for key in (
                     "receipt_id", "observation_id", "stream", "start_byte", "end_byte",
@@ -1337,7 +1477,7 @@ class EvidenceAccess:
             ],
             "omitted_windows": self._working_set_omissions,
             "remaining": self.remaining(),
-        }, commit=self.persist_budget)
+        }, commit=self.persist_budget if charged else None)
 
     def planned_new_handoff(self, windows: list[dict]) -> bool:
         """Check the receiver's selected, unconfirmed portion of the final request."""
@@ -1376,11 +1516,22 @@ class EvidenceAccess:
                 if row.source == receipt.source
             ])
         )
+        charged = self._pending_raw.pop(invocation, None)
+        if charged:
+            self.budget.commit(
+                self._raw_reservation_key(invocation),
+                {BudgetResource.MODEL_RAW_BYTES: charged},
+            )
+        for identity, receipt in self.receipts.items():
+            if identity in before:
+                continue
+            self._record_principal_coverage(receipt)
         if windows:
             self.trace.append("evidence_working_set_confirmed", {
                 "actor": self.actor, "invocation": invocation,
                 "receipt_ids": list(visible), "new_confirmed_bytes": newly_confirmed,
-            })
+                "committed_first_delivery_bytes": charged or 0,
+            }, commit=self.persist_budget)
         elif self._working_set_omissions:
             self.trace.append("evidence_working_set_omitted", {
                 "actor": self.actor, "invocation": invocation, "windows": self._working_set_omissions,
@@ -1874,6 +2025,7 @@ class EvidenceAccess:
                 "new_coverage": new_coverage,
             })
             self._presented.add(marker)
+            self._principal_coverage["projections"].add(marker)
             if new_coverage:
                 new_refs.append(fact["evidence_id"])
         windows = feedback.get("windows")
@@ -1938,10 +2090,9 @@ class EvidenceAccess:
 
     def _new_coverage_bytes(self, receipt: Receipt) -> int:
         covered = sorted(
-            (max(other.start, receipt.start), min(other.end, receipt.end))
-            for identity in self._substantive_receipts
-            if (other := self.receipts[identity]).source == receipt.source
-            and other.start < receipt.end and receipt.start < other.end
+            (max(other_start, receipt.start), min(other_end, receipt.end))
+            for other_start, other_end, _ in self._charge_ranges(receipt)
+            if other_start < receipt.end and receipt.start < other_end
         )
         new_bytes = receipt.end - receipt.start
         end = receipt.start
@@ -2190,8 +2341,19 @@ class EvidenceAccess:
                     raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED")
                 if ref.captured_bytes:
                     quota[BudgetResource.ARCHIVE_SCAN_BYTES] = ref.captured_bytes
-                capacity = min(
-                    capacity_limit, self.available(BudgetResource.MODEL_RAW_BYTES),
+                first_delivery = self.available(BudgetResource.MODEL_RAW_BYTES)
+                unconfirmed = 0
+                if bounds:
+                    epoch, epochs = self._epoch_snapshot(source)
+                    probe = Receipt(
+                        self.case().case_id, source.observation_id, ref.stream,
+                        bounds[0], bounds[1], ref.digest, "",
+                        ref, epoch, epochs, self.case().task.revision,
+                    )
+                    unconfirmed = self._new_coverage_bytes(probe)
+                capacity = (
+                    capacity_limit if unconfirmed == 0 and bounds
+                    else min(capacity_limit, first_delivery)
                 )
                 if not capacity:
                     raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")

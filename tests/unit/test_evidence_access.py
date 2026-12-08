@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
+from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess, coverage_principal
 from anthill.case.references import ReferenceIssue
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
@@ -19,6 +19,7 @@ from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
+from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 
 
 @pytest.fixture
@@ -58,12 +59,13 @@ def archive(tmp_path):
 
     trace = DiagnosisTrace(case.case_id, store)
 
-    def access(allowed=True, *, limits=None, remaining=60, actor="diagnosis"):
+    def access(allowed=True, *, limits=None, remaining=60, actor="diagnosis", coverage=None, budget=None):
         return EvidenceAccess(
             store=store, case=lambda: case, actor=actor, allow_text=allowed, trace=trace,
-            budget=BudgetLedger(dict(ACCESS_LIMITS) if limits is None else limits),
+            budget=budget if budget is not None else BudgetLedger(dict(ACCESS_LIMITS) if limits is None else limits),
             epochs=ContextEpochs(config_epoch="new"), remaining_seconds=lambda: remaining,
             persist_budget=lambda _: None,
+            principal_confirmed_coverage=coverage,
         )
 
     return record, access, store, case
@@ -79,6 +81,16 @@ def perform(session, **params):
 def read(session, oid, start, end):
     return perform(session, operation="restore", observation_ids=[oid], stream="stdout",
                    byte_range=(start, end))
+
+
+def restore_span(session, oid, total):
+    start = 0
+    feedbacks = []
+    while start < total:
+        end = min(start + MAX_WINDOW_BYTES, total)
+        feedbacks.append(read(session, oid, start, end))
+        start = end
+    return feedbacks
 
 
 def send(session, invocation, *feedbacks, terminal=False):
@@ -491,10 +503,11 @@ def test_historical_redelivery_and_cleanup_leave_existing_authority_intact(archi
     redelivery = session.prepare_delivery(feedback, "llm:success")
     second_sent = session.select_working_set([dict(redelivery)])
     session.dispatch_working_set("llm:success", second_sent)
-    assert session.budget.used[BudgetResource.MODEL_RAW_BYTES] == 2 * len(b"valid historical bytes")
+    assert session.budget.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
     assert redelivery["windows"] == first["windows"]
     assert session.budget.used[BudgetResource.EVIDENCE_ACCESS] == used
     session.confirm_working_set("llm:success", second_sent)
+    assert session.budget.used[BudgetResource.MODEL_RAW_BYTES] == len(b"valid historical bytes")
     session.budget.limits[BudgetResource.EVIDENCE_ACCESS] = ACCESS_LIMITS[
         BudgetResource.EVIDENCE_ACCESS
     ]
@@ -771,3 +784,126 @@ def test_wire_seen_is_independent_by_capture_stream_actor_and_completeness(archi
     assert wire(sender, truncated)["stdout"]["seen"] == "UNSEEN"
     send(sender, "gda:truncated", read(sender, truncated.observation_id, 0, len(data)))
     assert wire(sender, truncated)["stdout"]["seen"] == "PARTIAL"
+
+
+def _dispatched(session, invocation):
+    return next(
+        event["payload"] for event in reversed(session.trace.events)
+        if event["kind"] == "evidence_working_set_dispatched" and event["payload"]["invocation"] == invocation
+    )
+
+
+def test_coverage_principal_is_role_or_assignment():
+    assert coverage_principal("diagnosis.general:aaaa") == "diagnosis:general"
+    assert coverage_principal("diagnosis.general:bbbb") == "diagnosis:general"
+    assert coverage_principal("assignment:one") != coverage_principal("assignment:two")
+    assert coverage_principal("diagnosis.scoping:d1") != coverage_principal("diagnosis.scoping:d2")
+
+
+def test_confirmed_13396_handoff_reproject_does_not_recharge(archive):
+    record, open_access, _, _ = archive
+    data = b"H" * 13396
+    source = record("obs:handoff", data)
+    stores = {}
+    first = open_access(
+        actor="diagnosis.general:0",
+        coverage=stores.setdefault(coverage_principal("diagnosis.general:0"), {}),
+    )
+    send(first, "diagnosis:0", *restore_span(first, source.observation_id, len(data)))
+    billed = _dispatched(first, "diagnosis:0")
+    assert billed["charged_bytes"] == 13396
+    assert billed["reprojected_bytes"] == 0
+    replay = open_access(
+        actor="diagnosis.general:1",
+        coverage=stores.setdefault(coverage_principal("diagnosis.general:1"), {}),
+        budget=first.budget,
+    )
+    send(replay, "diagnosis:1", *restore_span(replay, source.observation_id, len(data)))
+    follow = _dispatched(replay, "diagnosis:1")
+    assert follow["raw_bytes"] == 13396
+    assert follow["reprojected_bytes"] == 13396
+    assert follow["unconfirmed_at_dispatch_bytes"] == 0
+    assert follow["charged_bytes"] == 0
+    assert replay.budget.used[BudgetResource.MODEL_RAW_BYTES] == 13396
+
+
+def test_confirmed_range_is_not_recharged_across_same_principal_instances(archive):
+    record, open_access, _, _ = archive
+    data = b"0123456789abcdefghij"
+    source = record("obs:first-delivery", data)
+    coverage = {}
+    first = open_access(actor="diagnosis.general:one", coverage=coverage)
+    windows = send(first, "gda:0", read(first, source.observation_id, 0, 10))
+    billed = _dispatched(first, "gda:0")
+    assert billed["charged_bytes"] == 10
+    assert billed["reprojected_bytes"] == 0
+    assert first.budget.used[BudgetResource.MODEL_RAW_BYTES] == 10
+
+    replay = open_access(actor="diagnosis.general:two", coverage=coverage, budget=first.budget)
+    again = send(replay, "gda:1", read(replay, source.observation_id, 0, 10))
+    follow = _dispatched(replay, "gda:1")
+    assert [window["text"] for window in again] == [window["text"] for window in windows]
+    assert follow["raw_bytes"] == 10
+    assert follow["reprojected_bytes"] == 10
+    assert follow["charged_bytes"] == 0
+    assert follow["unconfirmed_at_dispatch_bytes"] == 0
+    assert replay.budget.used[BudgetResource.MODEL_RAW_BYTES] == 10
+    preview = replay.preview_first_delivery_remaining(again)
+    assert preview == replay.budget.available(BudgetResource.MODEL_RAW_BYTES)
+
+
+def test_overlap_charges_only_the_new_range(archive):
+    record, open_access, _, _ = archive
+    data = b"0123456789abcdefghij"
+    oid = record("obs:overlap", data).observation_id
+    session = open_access()
+    send(session, "first", read(session, oid, 0, 10))
+    send(session, "overlap", read(session, oid, 5, 15))
+    billed = _dispatched(session, "overlap")
+    assert billed["raw_bytes"] == 10
+    assert billed["reprojected_bytes"] == 5
+    assert billed["charged_bytes"] == 5
+    assert session.budget.used[BudgetResource.MODEL_RAW_BYTES] == 15
+
+
+def test_coverage_is_not_inherited_across_roles_or_assignments(archive):
+    record, open_access, _, _ = archive
+    data = b"independent principal bytes"
+    oid = record("obs:cross-principal", data).observation_id
+    stores = {}
+    gda = open_access(actor="diagnosis.general:a", coverage=stores.setdefault("diagnosis:general", {}))
+    send(gda, "gda", read(gda, oid, 0, len(data)))
+    hva = open_access(
+        actor="assignment:one", coverage=stores.setdefault("assignment:one", {}),
+        budget=gda.budget,
+    )
+    send(hva, "hva", read(hva, oid, 0, len(data)))
+    other = open_access(
+        actor="assignment:two", coverage=stores.setdefault("assignment:two", {}),
+        budget=gda.budget,
+    )
+    send(other, "hva-2", read(other, oid, 0, len(data)))
+    assert gda.budget.used[BudgetResource.MODEL_RAW_BYTES] == 3 * len(data)
+    assert _dispatched(hva, "hva")["charged_bytes"] == len(data)
+    assert _dispatched(other, "hva-2")["charged_bytes"] == len(data)
+
+
+def test_unconfirmed_retry_and_release_settle_first_delivery_once(archive):
+    record, open_access, _, _ = archive
+    data = b"retry this exact window"
+    oid = record("obs:retry", data).observation_id
+    session = open_access()
+    prepared = read(session, oid, 0, len(data))
+    first = session.select_working_set([dict(prepared)])
+    session.dispatch_working_set("llm:failed", first)
+    assert session.budget.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
+    session.release_working_set()
+    assert session.budget.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
+    second = session.select_working_set([dict(prepared)])
+    session.dispatch_working_set("llm:success", second)
+    session.confirm_working_set("llm:success", second)
+    assert session.budget.used[BudgetResource.MODEL_RAW_BYTES] == len(data)
+    session.dispatch_working_set("llm:repeat", second)
+    session.confirm_working_set("llm:repeat", second)
+    assert session.budget.used[BudgetResource.MODEL_RAW_BYTES] == len(data)
+    assert _dispatched(session, "llm:repeat")["charged_bytes"] == 0
