@@ -660,6 +660,8 @@ Host 从真实 assignment 绑定身份、目标版本、执行记录、资源状
 
 ## 8. Diagnostic Response Primitive：respond 与独立 gate
 
+**P3 生产补记。** Native SDK 始终使用一个独占 `respond`，提供 `complete`、`partial` 和 `abstain`。完整响应显式采用 `selected[].reports`，每个选中 H 的 `anchor` 只填写一个 `evidence`。直接依据接受已交付的 Span、实质 Evidence 和有合法闭包的当前 Claim。Host 绑定来源和版本。单症状可以只提交一段因果解释，多症状需要明确 Task ID，多个 H 与多个症状有歧义时显式关联。聚合反馈沿用准入和纠偏包络，使用精确路径及 `unchecked`。终端视图仅提示现有响应分支。评分格式按实际 `OutputSpec` 显示，只有评分入口的 complete 需要评分行。
+
 `respond` 是 GDA 的唯一目标诊断出口。它表达认识产物，而非停止原因编码。业务准入由 05 细化，不削弱 00 §9.2。当前 `conclude` / `abstain` 的合法内部业务能力可以复用，但目标对外不并行保留三个同义终态工具。
 
 ### 8.1 Partial Diagnosis（一等产物）
@@ -675,7 +677,7 @@ respond:
     - "Advertisement arrival versus processing failure remains unresolved."
   limitations:
     - "Current observations do not establish the discriminator."
-  next_investigation: "Seek evidence of advertisement arrival or the relevant operational L2 path if available."
+  follow_up: "Seek evidence of advertisement arrival or the relevant operational L2 path if available."
 ```
 
 `decision=partial`、`summary`（有实质诊断价值的当前支持认识）、实际依据 `basis` 或合法 `reports` 为基本语义。`hypotheses` 可选：已有配置级/局部有效认识即使尚未形成正式 H，也不应仅因缺 H 丢失；若选择候选，要明确其不确定性。`unresolved`、`limitations` 根据实际实质缺口表达，不能只填空模板；`next_investigation` 在有意义时表达必要后续调查，不要求凭空猜命令。`reports` 表示真实消费的独立反馈，局部/PROVISIONAL/UNDETERMINED 可用于部分诊断；不能借此视为完整机制获得独立支持。直接依据与报告闭包不要求重复复制所有底层 Evidence。
@@ -692,8 +694,7 @@ respond:
   selected:
     - hypothesis: H1
       reports: [R2]
-      anchors:
-        - {object: CORE_SW_01::Vlanif120, entry: "<实际证据支持的配置条目>"}
+      anchor: {device: CORE_SW_01, object: Vlanif120, entry: "<原文中的条目>", evidence: E03}
   basis: [E03, C1]
   explained_symptoms:
     - "<明确说明任务症状如何由所选机制解释>"

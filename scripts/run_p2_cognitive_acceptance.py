@@ -339,13 +339,19 @@ class ExperimentTransport:
         return reply
 
 
-async def run(phase, branch, directory, *, live=False, ca3_budget=None, gda_prompt="revised"):
+async def run(
+    phase, branch, directory, *, live=False, ca3_budget=None, gda_prompt="revised",
+    expected_runtime_sha256=None,
+):
     if gda_prompt not in {"baseline", "revised"}:
         raise ValueError("Select the baseline or revised GDA Prompt")
     if phase != "ca3" and (ca3_budget is not None or gda_prompt != "revised"):
         raise ValueError("GDA Prompt comparisons and call overrides are only available for CA3")
     baseline = runtime_source_identity()
-    if live and baseline["package_sha256"] != FROZEN_PACKAGE:
+    if expected_runtime_sha256 is not None and (phase != "ca3" or gda_prompt != "baseline"):
+        raise ValueError("An explicit runtime freeze is available for the CA3 baseline arm.")
+    runtime_freeze = expected_runtime_sha256 or FROZEN_PACKAGE
+    if live and baseline["package_sha256"] != runtime_freeze:
         raise ValueError("The runtime package differs from the recorded acceptance freeze")
     actions, stdout, replies = load_material()
     feedback = load_archived_feedback(stdout)
@@ -523,6 +529,7 @@ def main():
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--live", action="store_true", help="Requires explicit Provider approval")
     parser.add_argument("--gda-prompt", choices=("baseline", "revised"), default="revised")
+    parser.add_argument("--expected-runtime-sha256", help="Explicit source freeze for a later CA3 run")
     parser.add_argument("--ca3-total-calls", type=int, help="CA3 combined cap (default: 14)")
     parser.add_argument("--ca3-gda-calls", type=int, help="CA3 GDA cap (default: 8)")
     parser.add_argument("--ca3-hva-calls", type=int, help="CA3 HVA cap (default: 6)")
@@ -537,7 +544,8 @@ def main():
     try:
         budget = CA3Budget(**overrides) if overrides else None
         result = asyncio.run(run(args.phase, args.branch, args.run_dir, live=args.live,
-                                 ca3_budget=budget, gda_prompt=args.gda_prompt))
+                                 ca3_budget=budget, gda_prompt=args.gda_prompt,
+                                 expected_runtime_sha256=args.expected_runtime_sha256))
     except ValueError as exc:
         parser.error(str(exc))
     return 2 if (any(row.get("error") for row in result["wire"])

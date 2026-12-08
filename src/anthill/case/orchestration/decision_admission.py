@@ -4,11 +4,16 @@ from collections.abc import Callable, Iterable
 from hashlib import sha256
 from json import dumps
 
-
-from anthill.case.policies.fault_targets import ensure_decision_fault_target, ensure_hypothesis_fault_targets
-from anthill.case.orchestration.cognition import topology_ref
+from anthill.case.orchestration.cognition import evidence_pin, topology_ref
 from anthill.case.orchestration.report_admission import (
-    delivered_report_refs, report_fingerprint, report_is_current, require_independent_reports,
+    delivered_report_refs,
+    report_fingerprint,
+    report_is_current,
+    require_independent_reports,
+)
+from anthill.case.policies.fault_targets import (
+    ensure_decision_fault_target,
+    ensure_hypothesis_fault_targets,
 )
 from anthill.case.presentation import scoring_line
 from anthill.case.references import ReferenceIssue, canonical_ref
@@ -29,7 +34,12 @@ from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.network import STATIC_REPLAY_CONFIGURATION
 from anthill.contracts.observations import ObservationRecord
-from anthill.diagnosis.general_diagnosis.supervisor import AbstainAction, ConcludeAction, DiagnosisTurn, PartialAction
+from anthill.diagnosis.general_diagnosis.supervisor import (
+    AbstainAction,
+    ConcludeAction,
+    DiagnosisTurn,
+    PartialAction,
+)
 from anthill.network.capabilities import READ_DEVICE_CONFIG
 from anthill.network.raw_outputs import RawOutputError
 
@@ -116,12 +126,14 @@ def bind_decision_basis(
             )
             sources[ref] = bind_source(row, source, span)
         elif ref.startswith("ev:"):
-            pin = projector.cognition_material(ref, field, delivered=direct)
-            if not direct and pin != version:
-                raise ReferenceIssue("EVIDENCE", "STALE", field, ref)
             row = session.resolve_general_evidence(ref, field, strict_epochs=True, require_delivery=direct)
+            if row.fact.get("kind") == "raw_cli":
+                projector.cognition_material(ref, field, delivered=direct)
+                raise ReferenceIssue("EVIDENCE", "QUOTE_REQUIRED", field, ref)
             if not row.fact:
                 raise ReferenceIssue("EVIDENCE", "WRONG_TYPE", field, ref)
+            if not direct and evidence_pin(row) != version:
+                raise ReferenceIssue("EVIDENCE", "STALE", field, ref)
             sources[ref] = bind_source(row, observations[row.observation_id])
         else:
             raise ReferenceIssue("DIAGNOSIS_BASIS", "WRONG_TYPE", field, ref)
@@ -133,6 +145,14 @@ def bind_decision_basis(
     return DiagnosisBasisBinding(
         reference=reference, claims=tuple(claims.values()), sources=tuple(sources.values()),
     )
+
+
+def config_object_matches(name: str, header: str) -> bool:
+    """Accept the exact block locator and existing interface or route-map identifiers."""
+    if name == header:
+        return True
+    family, _, identifier = header.partition(" ")
+    return family in {"interface", "route-map"} and bool(identifier) and name == identifier.split()[0]
 
 
 def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, field: str):
@@ -204,7 +224,7 @@ def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, fie
             if line and not line[0].isspace():
                 block = line.strip().casefold()
             if line.strip() == anchor.entry and (
-                not config or scoped or block and name in {block, *block.split()[1:]}
+                not config or scoped or block and config_object_matches(name, block)
             ):
                 matches += 1
         if matches != 1:
@@ -215,7 +235,7 @@ def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, fie
     elif config and (
         binding.config_path is None
         or anchor.entry not in binding.config_path.blocks
-        or not any(anchor.object.casefold() in {block.casefold(), *block.casefold().split()[1:]}
+        or not any(config_object_matches(anchor.object.casefold(), block.casefold())
                    for block in binding.config_path.blocks)
     ):
         raise ReferenceIssue(

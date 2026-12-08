@@ -1,0 +1,236 @@
+"""Read-only contract replay of the four frozen baseline-01 responses."""
+
+import json
+from hashlib import sha256
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import openai
+import pytest
+
+from anthill.case.budget import BudgetLedger
+from anthill.case.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
+from anthill.case.evidence_access import EvidenceAccess, Receipt
+from anthill.case.orchestration.cognition import evidence_pin, note_cognition_delivery
+from anthill.case.orchestration.decision_admission import evidence_version
+from anthill.case.orchestration.epistemic_state import EpistemicState
+from anthill.case.orchestration.turn_admission import TurnAdmissionService
+from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
+from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.case import OutputSpec
+from anthill.contracts.cognition import CognitionCommit
+from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.goals import VerificationReport
+from anthill.diagnosis.general_diagnosis.native_tools import (
+    diagnosis_native_action,
+    diagnosis_native_tools,
+)
+from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+
+ARCHIVE = (Path(__file__).resolve().parents[2] /
+           ".anthill/ctbench/20261208-p2-ca3-strategy-live/baseline-01")
+
+
+def body(sequence, direction):
+    return json.loads((ARCHIVE / "sdk" / f"{sequence:04d}-{direction}.json").read_text())["body"]
+
+
+def translated(arguments):
+    """Map field roles from the immutable call, without upgrading claims or findings."""
+    [anchor] = arguments["anchors"]
+    [hypothesis] = arguments["selected_hypotheses"]
+    [symptom] = arguments["explained_symptoms"]
+    span = anchor["span_ref"] if isinstance(anchor["span_ref"], str) else anchor["evidence_ref"]
+    quote = (
+        anchor["span_ref"]["quote"].splitlines()
+        if isinstance(anchor["span_ref"], dict) else []
+    )
+    if not quote:
+        earlier = json.loads(body(15, "response")["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+        quote = earlier["anchors"][0]["span_ref"]["quote"].splitlines()
+    return {
+        "decision": "complete",
+        "summary": arguments["causal_adequacy"]["rationale"],
+        "selected": [{
+            "hypothesis": hypothesis, "reports": arguments["report_refs"],
+            "anchor": {
+                "device": anchor["device"], "kind": anchor["kind"], "object": quote[0],
+                "entry": quote[1].strip(), "evidence": span,
+            },
+        }],
+        "basis": arguments["causal_adequacy"]["evidence_refs"],
+        # The historical contract requested an ID; in the new single-symptom contract,
+        # reuse the agent's own explicit causal contribution when it only supplied an ID.
+        "explained_symptoms": [
+            anchor["contribution"] if symptom == "symptom-1"
+            else symptom + ". " + anchor["contribution"]
+        ],
+        "alternatives": arguments["alternatives"],
+    }
+
+
+@pytest.mark.parametrize(("sequence", "through"), [(14, 369), (15, 404), (16, 439), (17, 450)])
+async def test_recorded_response_uses_confirmed_historical_scope(
+    sequence, through, record_property, monkeypatch,
+):
+    if not ARCHIVE.is_dir():
+        pytest.skip("The private baseline-01 capture is required for historical replay.")
+    store = SQLiteDomainStore(ARCHIVE / "state.sqlite3", read_only=True)
+    case_id = json.loads((ARCHIVE / "result.json").read_text())["case_id"]
+    with store.transaction(write=False) as tx:
+        archived = tx.get(case_id)
+        scope = tx.scope(case_id)
+        history = tx.diagnosis_events(case_id)[:through]
+        evidence = {row.evidence_id: row for row in tx.evidence(case_id)}
+        observations = {row.observation_id: row for row in tx.observations(case_id)}
+    trace = DiagnosisTrace(case_id, None)
+    trace.events[:] = history
+    epochs = ContextEpochs(**{
+        key: next(iter(evidence.values())).version.model_dump()[key]
+        for key in ContextEpochs.model_fields
+    })
+    policy = ReadPermissionPolicy.for_task(archived.task)
+
+    def permitted(row):
+        if not scope.observes(row.device):
+            return False
+        policy.check(archived.task, row.request)
+        return True
+
+    scope_receipts = [
+        event["payload"] for event in history
+        if event["kind"] == "evidence_window_delivered"
+        and event["payload"].get("substantive") and event["payload"].get("evidence_ref")
+        and event["payload"]["actor"].startswith("diagnosis.general:")
+    ]
+    [actor] = {row["actor"] for row in scope_receipts}
+    access = EvidenceAccess(
+        store=store, case=lambda: archived, actor=actor, allow_text=True, budget=BudgetLedger({}),
+        epochs=epochs, trace=trace, remaining_seconds=lambda: 10, persist_budget=lambda _: None,
+        permits_observation=permitted,
+    )
+    for row in scope_receipts:
+        source, raw = store.authorized_raw_ref(archived, row["observation_id"], row["stream"])
+        assert raw.digest == row["blob_digest"] and source.case_id == case_id
+        receipt = Receipt(
+            case_id, source.observation_id, row["stream"], row["start_byte"], row["end_byte"],
+            row["blob_digest"], row["slice_digest"], raw, row["epoch_match"],
+            access._epoch_snapshot(source)[1], archived.task.revision,
+        )
+        assert access._span_identity(receipt) == row["evidence_ref"]
+        access.receipts[row["receipt_id"]] = receipt
+        access._substantive_receipts.add(row["receipt_id"])
+
+    state = EpistemicState(case_id=case_id)
+    reports = {}
+    for event in history:
+        if event["kind"] == "cognition_committed":
+            state.record_cognition(CognitionCommit.model_validate(event["payload"]))
+        elif event["kind"] == "verification_report":
+            report = VerificationReport.model_validate(event["payload"])
+            reports[report.goal_id] = report
+
+    request = body(sequence, "request")
+    workbench = json.loads(request["messages"][-1]["content"])["context_pack"]
+    versions = {}
+    note_cognition_delivery(versions, workbench.get("cognition_graph"),
+                            workbench.get("epistemic_state", {}).get("hypotheses", ()))
+    delivered_facts = {row["evidence_id"] for row in workbench.get("evidence_summary", ())}
+
+    def resolve(ref, field, *, strict_epochs=False, require_delivery=True):
+        row = evidence.get(ref)
+        return resolve_evidence(
+            case_id, field, ref, row, observations.get(row.observation_id) if row else None,
+            active=True, epochs=epochs, strict_epochs=strict_epochs, permitted=permitted,
+            delivered=not require_delivery or ref in delivered_facts,
+        )[0]
+
+    def material(ref, field, *, delivered=False):
+        if ref.startswith("receipt:"):
+            assert not delivered
+            return ref if access.topology_raw_observation(ref) else None
+        if ref.startswith("span:"):
+            _, source = access.resolve_span(ref, field, delivered=delivered)
+            if not permitted(source):
+                raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
+            return ref
+        return evidence_pin(resolve(ref, field, require_delivery=delivered))
+
+    def bind(ref, field, version, kind):
+        return bind_delivered_version(ref, field, current=version, delivered=versions,
+                                      request=versions, kind=kind)
+
+    # Product requirements attach to the mapped response. Raw reads still use the
+    # original frozen Task and its archived bytes.
+    from scripts.run_ctbench import _ctbench_output_spec
+
+    output: OutputSpec = _ctbench_output_spec(archived.task.question)
+    case = archived.model_copy(update={"task": archived.task.model_copy(update={"output_spec": output})})
+    session = SimpleNamespace(
+        case=case, scope=scope, trace=trace, epistemic=state, epochs=epochs, access=access,
+        store=SimpleNamespace(read_raw_output=lambda _, *args, **kwargs:
+                              store.read_raw_output(archived, *args, **kwargs)),
+        committed_observations=list(observations.values()), completed_reports=reports,
+        permits_general_source=permitted, resolve_general_evidence=resolve,
+        bind_cognition_version=bind,
+        refresh_projection_evidence=lambda: None,
+        require_current_model_context=lambda: None,
+        ledger=SimpleNamespace(active_for_case=lambda _: tuple(evidence.values())),
+    )
+    projector = SimpleNamespace(
+        session=session, model_snapshot=(case.revision, scope.revision, evidence_version(epochs, evidence.values())),
+        cognition_material=material,
+    )
+    response = body(sequence, "response")
+    message = response["choices"][0]["message"]
+    [call] = message["tool_calls"]
+    args = translated(json.loads(call["function"]["arguments"]))
+    call["function"]["arguments"] = json.dumps(args)
+    tools = diagnosis_native_tools({"final_turn": sequence == 17})
+    captured = []
+
+    def provider(sdk_request):
+        wire = json.loads(sdk_request.content)
+        captured.append(wire)
+        assert wire["messages"][-1]["content"] == request["messages"][-1]["content"]
+        return httpx.Response(200, json=response)
+
+    sdk = openai.AsyncOpenAI
+
+    def offline_client(**kwargs):
+        return sdk(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)))
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", offline_client)
+    model = OpenAIStructuredModel(
+        trace, api_key="fixture", base_url="https://fixture.invalid/v1", model="fixture",
+    )
+    returned = await model.propose_tools(
+        "diagnosis.general", request["messages"][0]["content"], request["messages"][1:], tools,
+    )
+    [wire] = captured
+    tool = next(item["function"] for item in wire["tools"] if item["function"]["name"] == "respond")
+    record_property("wire_respond_sha256", sha256(json.dumps(
+        tool, sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest())
+    action = diagnosis_native_action(returned, tools)
+    review = TurnAdmissionService(session, projector, None, None, None, lambda: 0, set(), None)
+    issue = review.review_native_decision(
+        action, sequence, "LLM_LAST_CALL" if sequence == 17 else None,
+        ("historical-contract-replay", call["id"]),
+    )
+    assert session.case.diagnosis_result is None
+    record_property("historical_sdk", sequence)
+    record_property("mapped_admission", json.dumps(issue, ensure_ascii=False, sort_keys=True))
+    if sequence in {15, 17}:
+        assert len(args["basis"]) == 6 and all(ref.startswith("span:") for ref in args["basis"])
+    assert "CTBENCH_ANSWER_FIELDS" in {row["code"] for row in issue["errors"]}
+    assert not any(row["field"] == "selected[0].reports" for row in issue["errors"])
+    assert not any(row["field"].startswith("basis[") for row in issue["errors"])
+    assert not any(row["field"].startswith("explained_symptoms") for row in issue["errors"])
+    assert any(row["code"] == (
+        "HYPOTHESIS_WRONG_TYPE" if sequence == 16 else "SELECTED_HYPOTHESIS_IS_ALTERNATIVE"
+    ) for row in issue["errors"])
+    historical = recover_diagnosis_trace(store, case_id)
+    assert historical["diagnostic_decision"] is None and historical["execution_status"] == "STOPPED"

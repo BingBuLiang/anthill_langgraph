@@ -165,7 +165,16 @@ async def run_diagnosis(
         elif scoping_only:
             stop = DiagnosisStop("SCOPING_ONLY", "Scoping handoff saved.")
         elif session.read_seconds() <= 0 or model_calls_remaining() == 0 and not settlement_calls():
-            stop = DiagnosisStop(scoping.stop_reason, scoping.stop_reason)
+            stop_code = (
+                scoping.stop_reason if scoping.stop_reason in {"SCOPING_DEADLINE", "LLM_CASE_DEADLINE"}
+                else "LLM_CASE_DEADLINE" if session.read_seconds() <= 0
+                else "LLM_CALL_BUDGET_EXHAUSTED"
+            )
+            stop = DiagnosisStop(
+                stop_code, "Diagnosis could not start after the scoping handoff.",
+                trigger=stop_code, terminal_response="unavailable",
+                secondary_causes=(scoping.stop_reason,) if scoping.stop_reason != stop_code else (),
+            )
         elif scoping.stop_reason == "MODEL_TOOLS_UNSUPPORTED":
             stop = DiagnosisStop(scoping.stop_reason, scoping.stop_reason, failure_stage="MODEL")
         else:

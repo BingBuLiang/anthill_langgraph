@@ -482,6 +482,9 @@ class GeneralDiagnosisAgent:
             nonlocal consecutive_rejections, correction, admission_feedback, closing_after_rejection
             remaining = remaining_calls()
             responding = action_kind in {"CONCLUDE", "PARTIAL", "ABSTAIN"}
+            interaction_error = str(
+                details[0].get("code") or details[0].get("error_type") or "TERMINAL_ACTION_REJECTED"
+            )
             if stop_code is not None and (
                 not responding or remaining == 0 or remaining_seconds() == 0
                 or revision + 1 >= self._max_turns
@@ -493,8 +496,7 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop(
                     exhausted_calls() if stop_code == "LLM_LAST_CALL" and remaining == 0
                     else stop_code, reason, trigger=stop_code, terminal_response="rejected",
-                    interaction_error=str(details[0].get("code") or details[0].get("error_type")
-                                          or "TERMINAL_ACTION_REJECTED"),
+                    interaction_error=interaction_error,
                 )
             consecutive_rejections += 1
             if stop_code is not None:
@@ -529,7 +531,7 @@ class GeneralDiagnosisAgent:
                          or consecutive_rejections >= MAX_CONSECUTIVE_REJECTIONS)
             recovery_call = replanning or settle_delivery
             closing = (
-                native and (exhausted or recovery_call)
+                stop_code is None and native and (exhausted or recovery_call)
                 and remaining is not None
                 and remaining > 0 and revision + 1 < self._max_turns
             )
@@ -582,7 +584,9 @@ class GeneralDiagnosisAgent:
                 return None
             if exhausted:
                 return DiagnosisStop("DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED", reason,
-                                     trigger=stop_code, terminal_response="rejected" if responding else "not_attempted")
+                                     trigger=stop_code,
+                                     terminal_response="rejected" if responding else "not_attempted",
+                                     interaction_error=interaction_error)
             if remaining == 0:
                 return DiagnosisStop(exhausted_calls(), reason,
                                      trigger=stop_code, terminal_response="rejected" if responding else "unavailable")

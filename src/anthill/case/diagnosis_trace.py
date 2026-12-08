@@ -13,6 +13,7 @@ from anthill.case.presentation import render_diagnosis_result, render_diagnosis_
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import CaseRecord
+from anthill.contracts.diagnosis import DiagnosisDecisionProposal
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation
 
@@ -291,7 +292,7 @@ def recover_diagnosis_trace(
             formal_event is None
             or result.action_identity != (formal_event.get("invocation"), formal_event.get("tool_call_id"))
             or result.action_digest != formal_event.get("action_digest")
-            or result.proposal.model_dump(mode="json") != formal_event.get("proposal")
+            or DiagnosisDecisionProposal.model_validate(formal_event.get("proposal")) != result.proposal
         ):
             raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
         status = case.status if case else None

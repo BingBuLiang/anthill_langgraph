@@ -7,8 +7,6 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import CONFIG, LOCALIZATION, SCOPING, completion, events, run_case, tools_reply
 
-from gda_fixtures import material_index
-
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
@@ -23,7 +21,7 @@ from anthill.network.environment import LabEnvironment
 @pytest.mark.parametrize("scenario", [
     "supported", "refuted", "undetermined", "premise", "revised", "stale", "forged", "commit_failed",
     "claim_basis", "wrong_target", "forged_citation", "id_only", "scope_revised", "relation_only", "scoping_history", "unexplained",
-    "delivery_retry", "delivery_interrupted", "aggregated",
+    "delivery_retry", "delivery_interrupted", "aggregated", "partial_report",
 ])
 async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenario):
     refs = {}
@@ -32,7 +30,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
     errors = []
     report_attempts = []
     independent_status = {
-        "refuted": "REFUTED", "undetermined": "UNDETERMINED", "relation_only": None,
+        "refuted": "REFUTED", "undetermined": "UNDETERMINED", "partial_report": "PROVISIONAL", "relation_only": None,
     }.get(scenario, "SUPPORTED")
     use_claim = scenario in {"claim_basis", "commit_failed", "scoping_history"}
     action = "permit" if scenario == "refuted" else "deny"
@@ -195,7 +193,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             goal = (
                 {"mode": "premise", "question": "Check the policy action.",
                  "related_hypotheses": [node["ref"]]}
-                if scenario == "premise"
+                if scenario in {"premise", "partial_report"}
                 else {"mode": "full_mechanism", "hypothesis": node["ref"],
                       "investigation_focus": "Compare the hypothesis with the actual policy."}
             )
@@ -217,7 +215,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             assert report["status"] == independent_status and report["rationale"] == rationale
             assert report["basis_refs"] == [refs.get("claim", refs["hva_receipt"])]
             assert report["execution_outcome"] == "COMPLETED"
-            assert report["coverage"] == ("PREMISE_ONLY" if scenario == "premise" else "FULL_MECHANISM")
+            assert report["coverage"] == ("PREMISE_ONLY" if scenario in {"premise", "partial_report"} else "FULL_MECHANISM")
             refs["report"] = report["report_ref"]
             revise = {"ref": refs["hypothesis"], "status": independent_status, "rationale": rationale,
                       "basis_refs": [refs["gda_receipt"]]}
@@ -228,6 +226,12 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             return tools_reply("revise_scope", {
                 "proposed_targets": [{"device": "ISP"}],
                 "rationale": "Inspect the upstream comparison device.",
+            })
+        if turn == 6 and scenario == "partial_report":
+            return tools_reply("respond", {
+                "decision": "partial", "summary": "The BGP configuration contains a matching deny sequence.",
+                "basis": [refs["gda_span"]], "reports": [refs["report"]],
+                "unresolved": ["The selected prefix on the relevant peer was not independently established."],
             })
         if turn == 6 and scenario == "aggregated":
             assert pack["output_spec"]["fault_reasons_by_locator"] == {"destination-IP": ["import-policy"]}
@@ -275,7 +279,12 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                     **({"fault_reason": "import-policy", "destination": "10.10.10.1"}
                        if scenario == "aggregated" else {}),
                 }],
-                "causal_adequacy": {"rationale": rationale, "evidence_refs": [refs["gda_span"]]},
+                "causal_adequacy": {
+                    "rationale": rationale,
+                    "evidence_refs": [refs["gda_span"], *(
+                        [refs["claim"] + "@1"] if scenario == "claim_basis" else []
+                    )],
+                },
                 "explained_symptoms": ["symptom-1"],
             })
         assert turn == (8 if scenario == "scope_revised" else 7)
@@ -366,6 +375,9 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         assert report["basis_refs"] == [refs.get("claim", refs["hva_receipt"])]
         assert report["material"][0]["ref"] == refs["hva_receipt"]
     if scenario == "claim_basis":
+        binding = next(row for row in result.diagnosis_result.basis_bindings
+                       if row.reference == refs["claim"] + "@1")
+        assert binding.claims[0].version == 1 and binding.sources[0].span is not None
         assert report["claims"] == [{"ref": refs["claim"], "version": 1}]
         assert deliveries[0]["claim_versions"] == report["claims"]
     assert not events(result, "verification_read")
@@ -398,7 +410,11 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         assert not projection["delivered"] and not projection["eligible_for_rca"]
         assert recovered["current_epistemic"]["metrics"]["llm_calls"] == 0
         return
-    if scenario in {"supported", "forged", "claim_basis", "scoping_history", "delivery_retry", "aggregated"}:
+    if scenario == "partial_report":
+        assert result.status == CaseStatus.COMPLETED and result.diagnostic_decision == "partial"
+        assert result.diagnosis_result.proposal.report_refs == (refs["report"],)
+        assert not result.diagnosis_result.proposal.anchors
+    elif scenario in {"supported", "forged", "claim_basis", "scoping_history", "delivery_retry", "aggregated"}:
         assert result.status == CaseStatus.COMPLETED, result.rendered_answer
         assert result.diagnosis_result.proposal.report_refs == (refs["report"],)
         assert result.diagnosis_result.anchor_bindings[refs["hypothesis"]].span is not None
@@ -674,7 +690,7 @@ async def test_accepted_open_goal_with_no_read_budget_is_blocked_without_handoff
 async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_path, monkeypatch):
     mechanisms = {
         "Ingress policy denies the target prefix.": "route-map FROM-ISP deny 5",
-        "The peer applies FROM-ISP as its import policy.": "neighbor 192.0.2.6 route-map FROM-ISP in",
+        "The CE peer is administratively shut down.": "neighbor 192.0.2.7 shutdown",
     }
     observations, reports, hypotheses = {}, {}, {}
     verifier_turns = {}
@@ -685,20 +701,23 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
             "goal": {"mode": "full_mechanism", "hypothesis": ref}, "targets": [{"device": "CE"}],
         })
 
-    def conclude(report_refs):
-        return tools_reply("conclude", {
-            "selected_hypotheses": list(hypotheses.values()), "report_refs": report_refs,
-            "anchors": [{
-                "hypothesis_ref": ref, "kind": "CONFIGURATION", "device": "CE",
-                "localization": line, "evidence_ref": observations["raw"],
-                "span_ref": observations["span"], "entry": line, "object": ("FROM-ISP" if line.startswith("route-map") else "router bgp 65000"),
-                "contribution": mechanism,
+    def conclude():
+        return tools_reply("respond", {
+            "decision": "complete", "summary": "The two configured mechanisms explain the two test symptoms.",
+            "selected": [{
+                "hypothesis": ref,
+                "reports": [reports[ref]] if ref in reports else [],
+                "anchor": {
+                    "device": "CE",
+                    "object": "FROM-ISP" if line.startswith("route-map") else "router bgp 65000",
+                    "entry": line, "evidence": observations["span"],
+                },
             } for mechanism, ref in hypotheses.items() for line in [mechanisms[mechanism]]],
-            "causal_adequacy": {
-                "rationale": "The configured peer binding and matching policy jointly explain the symptom.",
-                "evidence_refs": [observations["span"]],
-            },
-            "explained_symptoms": ["symptom-1"],
+            "basis": [observations["span"]],
+            "explained_symptoms": [{
+                "symptom": symptom["symptom_id"], "explanation": mechanism,
+                "hypotheses": [hypotheses[mechanism]],
+            } for symptom, mechanism in zip(observations["symptoms"], mechanisms, strict=True)],
         })
 
     general = 0
@@ -707,7 +726,12 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
         nonlocal general
         wire = json.loads(request.content)
         if "tools" not in wire:
-            return completion(content=SCOPING)
+            return completion(content=SCOPING | {"goal": {"symptoms": [
+                {"symptom_id": "s1", "description": "The destination route on CE is missing.",
+                 "object_hints": ["CE"], "symptom_type": "UNCLASSIFIED"},
+                {"symptom_id": "s2", "description": "The BGP session on CE is down.",
+                 "object_hints": ["CE"], "symptom_type": "NEIGHBORSHIP_FAILURE"},
+            ]}})
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
@@ -739,6 +763,7 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
                 "request": inspect_stdout(raw["observation_id"], "FROM-ISP")["request"],
             })
         if general == 3:
+            observations["symptoms"] = pack["diagnosis_goal"]["symptoms"]
             observations["span"] = next(
                 row["evidence_ref"] for row in payload["evidence_working_set"]
                 if all(line in row["text"] for line in mechanisms.values())
@@ -754,7 +779,7 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
             verdict = payload["feedback"]
             assert verdict["status"] == "SUPPORTED" and verdict["coverage"] == "FULL_MECHANISM"
             reports[verdict["target_ref"]] = verdict["report_ref"]
-            return conclude(list(reports.values()))
+            return conclude()
         assert general == 6
         assert payload["admission_feedback"]["code"] == "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"
         return verify(next(ref for ref in hypotheses.values() if ref not in reports))
@@ -766,11 +791,18 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
             errors.append(exc)
             raise
 
-    result, store = await run_case(tmp_path, monkeypatch, provider)
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider,
+        question="The destination route on CE is missing. The BGP session on CE is down.",
+        config=CONFIG.replace("router bgp 65000\n", "router bgp 65000\n neighbor 192.0.2.7 shutdown\n"),
+    )
     if errors:
         raise errors[0]
     assert result.status == CaseStatus.COMPLETED, result.diagnosis_trace[-6:]
     assert len(result.diagnosis_result.anchor_bindings) == 2
+    explanations = result.diagnosis_result.proposal.symptom_explanations
+    assert len(explanations) == 2 and all(len(row.hypotheses) == 1 for row in explanations)
+    assert {row.hypotheses[0] for row in explanations} == set(hypotheses.values())
     assert set(result.diagnosis_result.proposal.report_refs) == set(reports.values())
     assert not events(result, "verification_read")
     with store.transaction(write=False) as tx:

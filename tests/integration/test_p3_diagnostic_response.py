@@ -1,8 +1,8 @@
 """Formal terminal decisions through OpenAI SDK MockTransport and SQLite."""
 
+import json
 from asyncio import CancelledError
 from contextlib import contextmanager
-import json
 
 import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
@@ -147,6 +147,49 @@ async def test_partial_without_hypothesis_has_authoritative_span(tmp_path, monke
     recovered = recover_diagnosis_trace(store, result.case_id)
     assert recovered["diagnosis_result"] == result.diagnosis_result.model_dump(mode="json")
     assert recovered["rendered_answer"] == result.rendered_answer
+
+
+async def test_joint_attribution_can_remain_partial(tmp_path, monkeypatch):
+    material_ref = None
+
+    def provider(request):
+        nonlocal material_ref
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        payload = json.loads(wire["messages"][-1]["content"])
+        if not payload.get("evidence_working_set"):
+            return tools_reply("observe", {
+                "device": "CE", "operation": "READ_DEVICE_CONFIG",
+                "args": {"section": "bgp"}, "purpose": "Read the peer and policy together.",
+            })
+        [hypothesis] = payload["context_pack"].get("epistemic_state", {}).get("hypotheses", ()) or [None]
+        if hypothesis is None:
+            window = next(row for row in payload["evidence_working_set"] if
+                          "neighbor 192.0.2.6 route-map FROM-ISP in" in row["text"] and
+                          "route-map FROM-ISP deny 5" in row["text"])
+            material_ref = window["evidence_ref"]
+            return tools_reply("hypothesize", {"hypotheses": [{
+                "mechanism": "The interaction of the CE import binding and the applied deny entry filters the route.",
+                "rationale": "Either configuration element alone is insufficient to identify the fault.",
+                "fault_targets": ["CE"],
+            }]})
+        return reply(request, {
+            "decision": "partial",
+            "summary": "The peer uses FROM-ISP and the policy contains the matching deny entry.",
+            "basis": [material_ref], "hypotheses": [hypothesis["version_ref"]],
+            "unresolved": ["Whether the two configuration elements jointly explain the incident."],
+            "limitations": ["The current evidence does not justify selecting one main configuration anchor."],
+        })
+
+    result, store = await run_case(tmp_path, monkeypatch, provider)
+    assert result.diagnostic_decision == "partial"
+    assert len(result.diagnosis_result.proposal.hypothesis_bindings) == 1
+    assert not result.diagnosis_result.anchor_bindings
+    persisted = recover_diagnosis_trace(store, result.case_id)
+    assert persisted["diagnosis_result"]["proposal"]["limitations"] == [
+        "The current evidence does not justify selecting one main configuration anchor.",
+    ]
 
 
 @pytest.mark.parametrize("timing", ["undelivered", "after_gate"])
@@ -294,3 +337,71 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
         assert supported[0]["reviewed_report_refs"] == [refuted["report_ref"]]
     recovered = recover_diagnosis_trace(store, result.case_id)
     assert recovered["diagnostic_decision"] == "abstain"
+
+
+@pytest.mark.parametrize(("mode", "code"), [
+    ("budget", "LLM_CALL_BUDGET_EXHAUSTED"),
+    ("network_knowledge", "INVESTIGATION_BUDGET_EXHAUSTED"),
+    ("no_progress", "NO_PROGRESS"),
+    ("role", "GDA_ROLE_CALL_LIMIT"),
+    ("provider", "MODEL_AUTHENTICATION_FAILED"),
+    ("mechanical", "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"),
+])
+async def test_execution_end_without_formal_response(tmp_path, monkeypatch, mode, code):
+    import httpx
+
+    from anthill.case.orchestration.progress import ProgressAndStallTracker
+    from anthill.case.orchestration.session import DiagnosisSession
+    from anthill.contracts.enums import BudgetResource
+    from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+
+    if mode == "no_progress":
+        monkeypatch.setattr(ProgressAndStallTracker, "required_stop", lambda _: "NO_PROGRESS")
+    if mode == "network_knowledge":
+        start = DiagnosisSession.start
+
+        def start_with_pivots_spent(session):
+            start(session)
+            resource = BudgetResource.SCOPE_PIVOT
+            quota = {resource: session.budget.available(resource)}
+            session.budget.reserve("p3-test-pivots", quota)
+            session.budget.commit("p3-test-pivots", quota)
+            session.trace.append("p3_test_scope_pivots_spent", {}, commit=session.persist_budget)
+
+        monkeypatch.setattr(DiagnosisSession, "start", start_with_pivots_spent)
+    if mode == "role":
+        monkeypatch.setattr(OpenAIStructuredModel, "role_call_limit", lambda _, role: (
+            0 if role == "diagnosis.general" else None
+        ), raising=False)
+
+    def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        if mode == "provider":
+            return httpx.Response(401, json={"error": {"message": "Controlled SDK failure."}})
+        if mode in {"no_progress", "network_knowledge", "mechanical"}:
+            return tools_reply("respond", {
+                "decision": "partial", "summary": "The cause is unknown.", "unresolved": ["Cause."],
+            })
+        return completion(content="No tool call.")
+
+    quotas = {
+        "budget": {BudgetResource.LLM_CALL: 2},
+        "network_knowledge": {resource: 0 for resource in (
+            BudgetResource.NETWORK_READ, BudgetResource.SCOPE_PIVOT, BudgetResource.EVIDENCE_ACCESS,
+        )},
+    }.get(mode)
+    result, store = await run_case(tmp_path, monkeypatch, provider, quotas=quotas)
+    assert result.diagnosis_result is None and result.diagnostic_decision is None
+    assert result.status.value == ("FAILED" if mode == "provider" else "STOPPED")
+    if mode in {"network_knowledge", "no_progress"}:
+        assert result.termination["trigger"] == code
+        assert result.termination["terminal_response"] == "rejected"
+        code = "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
+    assert result.termination["stop_code"] == code
+    assert "supporting_spans" not in result.investigation_snapshot
+    recovered = recover_diagnosis_trace(store, result.case_id)
+    assert recovered["diagnostic_decision"] is None
+    assert recovered["execution_status"] == result.status.value
+    assert recovered["termination"]["stop_code"] == code

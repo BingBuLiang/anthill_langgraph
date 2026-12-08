@@ -314,9 +314,11 @@ def scoring_line(anchor: FaultAnchor | ResponseAnchor, output: OutputSpec, field
             ip_address(value)
         except ValueError as exc:
             raise issue(key, "Supply a valid destination IP address.") from exc
-    for key, token in (("device", anchor.device), (key, value)):
-        if not token.isascii() or any(c == ";" or c.isspace() or not c.isprintable() for c in token):
-            raise issue(key, "Supply one printable ASCII field with no delimiter or whitespace.")
+    for field_name, token in (("device", anchor.device), (key, value)):
+        if not token.isascii() or any(
+            c == ";" or c.isspace() or not c.isprintable() for c in token
+        ):
+            raise issue(field_name, "Supply one printable ASCII field with no delimiter or whitespace.")
     return (output.delimiter or ";").join((anchor.device, value, label))
 
 

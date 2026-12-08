@@ -224,10 +224,10 @@ Host 区分稳定对象身份、认识版本、机制版本与普通认识修订
 - 局部 Claim 支持、普通 HVA 边、PARTIAL 报告、其他 H 的报告、旧机制报告、原始材料或 PROVISIONAL 均不替代完整机制独立支持。Host 只检查确定性合同，不声称数学证明因果正确。
 - 当前有效的同机制完整 REFUTED 不得因未交付 GDA 或存在旧 SUPPORTED 而被绕过。恢复完整支持须由独立 HVA 实际获得相关反证并明确复核，且最终 GDA 也获得相关反证评价和重要限制；当前授权、适用性及复核关系须可核查。不能合法披露时安全阻塞完整结案。04 负责统一报告资格，05 复用，不新增 Conflict Manager，不把所有局部反证作为全局锁。
 - GDA 明确表达所选机制、报告采用、因果解释、配置锚点、症状解释和实质缺口；Host 可绑定明确的身份、版本及唯一对象，但不能替 GDA 选择报告、推断锚点、补因果或声明症状已解释。未选 H 不等于 REFUTED，不强制 alternatives 试卷或历史 Goal/Lead/Need 核销。
-- 目标 `respond(complete | partial | abstain)`。partial 是具有实质诊断价值、真实依据、未解条件与限制的正式产物，可以没有正式 H，不要求完整 RCA gate；abstain 是 Agent 明确表达没有足够实质认识的正式决定。二者都不能伪造或由 Host 自动从失败 complete 转换。部分诊断不自动等于认知验收通过。
+- 生产公开 `respond(complete | partial | abstain)`。partial 是具有实质诊断价值、真实依据、未解条件与限制的正式产物，可以没有正式 H，不要求完整 RCA gate；abstain 是 Agent 明确表达没有足够实质认识的正式决定。二者都不能伪造或由 Host 自动从失败 complete 转换。部分诊断不自动等于认知验收通过。
 - Host 强制停止而无合法响应时，只保存已有权威认识、实际错误及限制的停止快照，不自动挑选 H，不生成虚假 partial 或主动 abstain。诊断决定、工具 outcome、REPORT outcome、认识状态、运行状态和实际停止原因分开。终态唯一原子提交；再次收到旧动作不得重复执行。提交成功但回执/展示失败时恢复同一结果。
-- 05 的目标映射：正式 complete/partial 均为 COMPLETED；主动 abstain 为 ABSTAINED；无正式响应的受限停止为 STOPPED、不可恢复异常为 FAILED，decision 为 null。完整 RCA 成功只依据已提交的 complete 及合法完整结果，不凭 CaseStatus 字符串。物理 DTO/枚举/恢复/评测迁移须核查消费者（C10），现有生产语义在授权切换前不变。05 当前单 H 单主锚点属于暂定输出表达限制，不是诊断理论；共同机制不能人为拆分，C09 未确认前不得扩展或偷偷改变消费者。
-- 现行 `verify_open`、`conclude` / `abstain` 生产入口及结案保护保持至获授权替换。不得以目标文档提前放松保护，不恢复 C4.1 退出的内部 Formal Checker、AtomicClaim 或 Finding。外部实际注册的只读分析工具可提供证据，不能直接决定 RCA。
+- 正式 complete/partial 均为 COMPLETED，正式主动 abstain 为 ABSTAINED。受限停止为 STOPPED，不可恢复异常为 FAILED，两者没有正式决定。CLI、恢复和评测依照权威响应区分完整成功和局部诊断。首版 C09 保留每个选中 H 恰好一个主锚点。不可分解的联合机制若无法诚实定位，使用有据 partial 说明限制。
+- 现行公开工具为 `verify` 和 `respond`。完整响应显式选择每个 H、相应 REPORT 和一个带单一来源的锚点。Host 保存原引用及其来源闭包，自动绑定唯一症状的身份，多症状由 GDA 明确关联。Host 在同一快照上聚合独立准入错误，并在 SQLite 提交临界区验证 Case、Scope、Evidence 与 REPORT 权威仍一致。不得以目标文档提前放松保护，不恢复 C4.1 退出的内部 Formal Checker、AtomicClaim 或 Finding。外部实际注册的只读分析工具可提供证据，不能直接决定 RCA。
 
 ### 5.5 首交接 Read Gate：目标退出，生产迁移另行授权
 
