@@ -4,10 +4,11 @@ import argparse
 import asyncio
 import json
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
+from subprocess import check_output
 from unittest.mock import patch
 
 import httpx
@@ -40,10 +41,13 @@ from anthill.entrypoints.pipeline import load_pipeline_config
 
 MODEL = "deepseek-flash"
 BASE_URL = "https://api.deepseek.com"
-MAX_PAID_REQUESTS = {"ca1": 6, "ca2": 4, "ca3": 6}
-COST_LIMIT = {"ca1": Decimal("0.30"), "ca2": Decimal("0.20"), "ca3": Decimal("0.30")}
-FROZEN_PACKAGE = "cbb9a46821c9cebdba5fcd364b58c9807b88963899e78aa66973eeabab233d94"
+PHASES = ("ca1", "ca2", "ca3")
+MAX_PAID_REQUESTS = {"ca1": 6, "ca2": 4}
+COST_LIMIT = {"ca1": Decimal("0.30"), "ca2": Decimal("0.20")}
+FROZEN_PACKAGE = "e59d0f4aa11c8162d653e9857ecf05fce5b0ae9a9b6e91dcfe2ede00d7c32da7"
 FROZEN_INPUTS = "e045fa56a504b2d50ee5587d65f2ecc24a30c6a1a5712c26f0bdb4374612f4a0"
+BASELINE_GDA_COMMIT = "8e71eeb447d91feb682aa938450cbd8fb22f2398"
+GDA_PROMPT = Path("src/anthill/diagnosis/agents/definitions/diagnosis.md")
 ROLES = {
     "# Scoping Agent": "scoping",
     "# General Diagnosis Agent": "gda",
@@ -55,10 +59,37 @@ UNRESOLVED = [
 ]
 
 
+def peak_reserve(body_bytes: int, output_tokens: int) -> Decimal:
+    # Reserve one input token per byte plus protocol allowance, at a cache miss.
+    return (Decimal(body_bytes + 4096) * Decimal("0.30")
+            + Decimal(output_tokens) * Decimal("1.20")) / 1_000_000
+
+
+@dataclass(frozen=True)
+class CA3Budget:
+    total: int = 14
+    gda: int = 8
+    hva: int = 6
+    feedback: int = 2
+
+    def __post_init__(self):
+        if not (1 <= self.hva <= min(6, self.total)
+                and 2 <= self.feedback < self.gda <= min(8, self.total)
+                and self.feedback < self.total <= 14):
+            raise ValueError("CA3 calls must fit total <= 14, GDA <= 8, HVA <= 6 "
+                             "and reserve at least two GDA calls for REPORT feedback")
+
+    @property
+    def cost_limit(self) -> Decimal:
+        return self.total * peak_reserve(MAX_PAID_WIRE_BYTES, MAX_PAID_OUTPUT_TOKENS)
+
+
 class ExperimentTransport:
     """Serve controlled SDK turns locally and meter eligible real requests."""
 
-    def __init__(self, phase, branch, live, actions, stdout, feedback, directory):
+    def __init__(
+        self, phase, branch, live, actions, stdout, feedback, directory, *, ca3_budget=None,
+    ):
         self.phase = phase
         self.branch = branch
         self.live = live
@@ -68,26 +99,43 @@ class ExperimentTransport:
         self.directory = directory
         self.turns = Counter()
         self.paid = Counter()
+        self.calls = self.paid if live else Counter()
+        self.ca3_budget = (ca3_budget or CA3Budget()) if phase == "ca3" else None
+        self.trace = None
+        self.gda_calls_before_report = None
         self.requests = []
         self.reserve = Decimal(0)
         self.ca2_report = None
         self.ca2_ready = False
 
+    def bind_trace(self, trace):
+        self.trace = trace
+
     def remaining_paid(self, role):
-        remaining = MAX_PAID_REQUESTS[self.phase] - self.paid.total()
-        if self.phase == "ca3":
-            if role == "hva":
-                # Protect one subsequent GDA request even if HVA uses its allowance.
-                return max(0, min(3 - self.paid[role], remaining - 1))
-            return max(0, min(4 - self.paid[role], remaining))
-        return remaining
+        budget = self.ca3_budget
+        if budget is None:
+            return MAX_PAID_REQUESTS[self.phase] - self.paid.total()
+        if self.gda_calls_before_report is None and self.trace is not None and any(
+            event["kind"] == "verification_report"
+            and event["payload"].get("report_ref") and event["payload"].get("agent_reported")
+            for event in self.trace.events
+        ):
+            self.gda_calls_before_report = self.calls["gda"]
+        remaining = budget.total - self.calls.total()
+        if role == "hva":
+            feedback_calls_used = (self.calls["gda"] - self.gda_calls_before_report
+                                   if self.gda_calls_before_report is not None else 0)
+            hold = max(0, budget.feedback - feedback_calls_used)
+            return max(0, min(budget.hva - self.calls["hva"], remaining - hold))
+        hold = budget.feedback if self.gda_calls_before_report is None else 0
+        return max(0, min(budget.gda - self.calls["gda"], remaining) - hold)
 
     def role_call_limit(self, role):
         if role == "diagnosis.verifier":
             if self.phase == "ca2" and self.ca2_report is not None:
                 return 0  # Later Goals are measurable without replaying the fixed REPORT onto them.
-            return self.remaining_paid("hva") if self.live and self.phase == "ca3" else None
-        if role == "diagnosis.general" and self.live:
+            return self.remaining_paid("hva") if self.ca3_budget else None
+        if role == "diagnosis.general" and (self.live or self.ca3_budget):
             if self.phase == "ca1" and self.turns["hva"]:
                 return None  # Controlled settlement after the measured Assignment launch.
             return self.remaining_paid("gda")
@@ -140,6 +188,8 @@ class ExperimentTransport:
                 return [("look", {"request": {"operation": "restore",
                                              "observation_ids": [windows[0]["observation_id"]],
                                              "stream": "stdout"}})], "mock-joint"
+            if not windows:
+                windows = payload["context"]["evidence_access_options"]["delivered_windows"]
             report = {
                 "status": "UNDETERMINED",
                 "rationale": "The archived VRRP output describes local roles and the VLAN output "
@@ -160,6 +210,8 @@ class ExperimentTransport:
             self.check_first_gda(payload)
         if self.phase == "ca1" and self.turns["hva"]:
             return [STOP], "ca1-settlement"
+        if self.ca3_budget and not self.live and menu == {"respond"}:
+            return [STOP], "mock-gda"
         if self.phase == "ca2" or not self.live:
             if turn == 1:
                 source = "frozen-candidate" if self.phase == "ca2" else "mock-gda"
@@ -245,6 +297,10 @@ class ExperimentTransport:
             if actions is not None:
                 if not {name for name, _ in actions} <= menu:
                     raise ValueError("A controlled action is unavailable on the SDK menu")
+                if self.ca3_budget and role in {"gda", "hva"}:
+                    if self.remaining_paid(role) <= 0:
+                        raise ValueError("Mock CA3 turn exceeds the configured role allowance")
+                    self.calls[role] += 1
                 record["source"] = source
                 return response(request, actions, sequence)
             return await self.forward(request, wire, role, len(body), record)
@@ -263,10 +319,9 @@ class ExperimentTransport:
                 and 0 < wire["max_tokens"] <= MAX_PAID_OUTPUT_TOKENS
                 and body_bytes <= MAX_PAID_WIRE_BYTES):
             raise ValueError("Request exceeds the frozen provider, role or SDK budget envelope")
-        # Estimate with one input token per byte plus protocol allowance and a cache miss.
-        reserve = (Decimal(body_bytes + 4096) * Decimal("0.30")
-                   + Decimal(wire["max_tokens"]) * Decimal("1.20")) / 1_000_000
-        if self.reserve + reserve > COST_LIMIT[self.phase]:
+        reserve = peak_reserve(body_bytes, wire["max_tokens"])
+        limit = self.ca3_budget.cost_limit if self.ca3_budget else COST_LIMIT[self.phase]
+        if self.reserve + reserve > limit:
             raise ValueError("Estimated peak-cost ceiling reached")
         self.reserve += reserve
         self.paid[role] += 1
@@ -284,7 +339,11 @@ class ExperimentTransport:
         return reply
 
 
-async def run(phase, branch, directory, *, live=False):
+async def run(phase, branch, directory, *, live=False, ca3_budget=None, gda_prompt="revised"):
+    if gda_prompt not in {"baseline", "revised"}:
+        raise ValueError("Select the baseline or revised GDA Prompt")
+    if phase != "ca3" and (ca3_budget is not None or gda_prompt != "revised"):
+        raise ValueError("GDA Prompt comparisons and call overrides are only available for CA3")
     baseline = runtime_source_identity()
     if live and baseline["package_sha256"] != FROZEN_PACKAGE:
         raise ValueError("The runtime package differs from the recorded acceptance freeze")
@@ -294,6 +353,11 @@ async def run(phase, branch, directory, *, live=False):
     input_digest = sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
     if live and input_digest != FROZEN_INPUTS:
         raise ValueError("The replay inputs differ from the recorded acceptance freeze")
+    prompt_override = (
+        check_output(["git", "show", f"{BASELINE_GDA_COMMIT}:{GDA_PROMPT.as_posix()}"],
+                     cwd=ROOT, encoding="utf-8")
+        if gda_prompt == "baseline" else None
+    )
     case = CTBenchCase.load(QUESTION)
     replay = StaticReplay(replies)
     catalog = {device: tuple(command for owner, command in stdout if owner == device)
@@ -305,7 +369,9 @@ async def run(phase, branch, directory, *, live=False):
                   ANTHILL_MODEL_CONTEXT_TOKENS="125000")
     directory.mkdir(parents=True, exist_ok=False, mode=0o700)
     (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    experiment = ExperimentTransport(phase, branch, live, actions, stdout, feedback, directory)
+    experiment = ExperimentTransport(
+        phase, branch, live, actions, stdout, feedback, directory, ca3_budget=ca3_budget,
+    )
     limits = ScopingLimits(max_reads=8)
     limits = replace(limits, case_reserve=tuple(
         (resource, amount) for resource, amount in limits.case_reserve
@@ -318,6 +384,7 @@ async def run(phase, branch, directory, *, live=False):
             CTBenchEnvironment(replay, 1, catalog), f"case:p2-{phase}:",
             scoping_limits=limits, quotas={BudgetResource.NETWORK_READ: 8},
             wall_time_seconds=300, stage_transport=experiment,
+            gda_instructions=prompt_override,
         )
     (directory / "result.json").write_text(result.model_dump_json(indent=2) + "\n")
     summary = audit(directory, store, result.case_id, experiment.requests)
@@ -327,6 +394,15 @@ async def run(phase, branch, directory, *, live=False):
         input_sha256=input_digest,
         source_report=feedback.source if phase == "ca2" and branch == "recorded" else None,
     )
+    if experiment.ca3_budget:
+        opening = next(row["sdk"] for row in summary["wire"] if row["role"] == "gda")
+        system = sdk_record(directory, opening, "request")["body"]["messages"][0]["content"]
+        summary.update(
+            gda_prompt=gda_prompt, gda_system_sha256=sha256(system.encode()).hexdigest(),
+            ca3_budget=asdict(experiment.ca3_budget),
+            gda_calls_before_report=experiment.gda_calls_before_report,
+            mock_calls=dict(experiment.calls) if not live else {},
+        )
     (directory / "audit.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
     print(json.dumps({key: summary[key] for key in (
         "phase", "branch", "status", "paid", "assignment_launches", "report_deliveries",
@@ -440,14 +516,28 @@ def check_receipts(payload, dispatched, confirmed):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=tuple(MAX_PAID_REQUESTS))
+    parser.add_argument("phase", choices=PHASES)
     parser.add_argument("--branch", choices=("recorded", "unresolved"), default="recorded")
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--live", action="store_true", help="Requires explicit Provider approval")
+    parser.add_argument("--gda-prompt", choices=("baseline", "revised"), default="revised")
+    parser.add_argument("--ca3-total-calls", type=int, help="CA3 combined cap (default: 14)")
+    parser.add_argument("--ca3-gda-calls", type=int, help="CA3 GDA cap (default: 8)")
+    parser.add_argument("--ca3-hva-calls", type=int, help="CA3 HVA cap (default: 6)")
+    parser.add_argument("--ca3-feedback-calls", type=int, help="CA3 report reserve (default: 2)")
     args = parser.parse_args()
     if args.phase != "ca2" and args.branch != "recorded":
         parser.error("--branch is only available for CA2")
-    result = asyncio.run(run(args.phase, args.branch, args.run_dir, live=args.live))
+    overrides = {key: value for key, value in (
+        ("total", args.ca3_total_calls), ("gda", args.ca3_gda_calls), ("hva", args.ca3_hva_calls),
+        ("feedback", args.ca3_feedback_calls),
+    ) if value is not None}
+    try:
+        budget = CA3Budget(**overrides) if overrides else None
+        result = asyncio.run(run(args.phase, args.branch, args.run_dir, live=args.live,
+                                 ca3_budget=budget, gda_prompt=args.gda_prompt))
+    except ValueError as exc:
+        parser.error(str(exc))
     return 2 if (any(row.get("error") for row in result["wire"])
                  or not args.live and result["report_deliveries"] != 1) else 0
 

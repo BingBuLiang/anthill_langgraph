@@ -66,6 +66,7 @@ class CTBenchModel(OpenAIStructuredModel):
         self, trace: DiagnosisTrace, *, api_key: str, base_url: str | None,
         model: str | None, deepseek_thinking: bool, replay_guidance: str,
         context_limit_tokens: int | None = None, stage_transport=None,
+        gda_instructions: str | None = None,
     ) -> None:
         super().__init__(
             trace, api_key=api_key, base_url=base_url, model=model,
@@ -73,6 +74,7 @@ class CTBenchModel(OpenAIStructuredModel):
         )
         self._replay_guidance = replay_guidance
         self._stage_transport = stage_transport
+        self._gda_instructions = gda_instructions
 
     def role_call_limit(self, role: str) -> int | None:
         return self._stage_transport.role_call_limit(role) if self._stage_transport else None
@@ -95,6 +97,8 @@ class CTBenchModel(OpenAIStructuredModel):
             guidance = self._replay_guidance
             if role == "diagnosis.general":
                 guidance += CONCLUDE_GUIDANCE
+                if self._gda_instructions is not None:
+                    instructions = self._gda_instructions
             return await super().propose_tools(
                 role, instructions + guidance, messages, tools,
             )
@@ -215,6 +219,7 @@ async def _diagnose(
     config: dict[str, str | None], environment: CTBenchEnvironment, case_prefix: str,
     *, scoping_only: bool = False, scoping_limits: ScopingLimits = ScopingLimits(),
     quotas=DEFAULT_QUOTAS, wall_time_seconds: int = 600, stage_transport=None,
+    gda_instructions: str | None = None,
 ) -> CaseRunResult:
     api_key = config.get("OPENAI_API_KEY")
     if not api_key:
@@ -226,11 +231,14 @@ async def _diagnose(
     context_limit = config.get("ANTHILL_MODEL_CONTEXT_TOKENS")
 
     def backend(trace: DiagnosisTrace) -> OpenAIStructuredModel:
+        if bind_trace := getattr(stage_transport, "bind_trace", None):
+            bind_trace(trace)
         return CTBenchModel(
             trace, api_key=api_key, base_url=base_url, model=args.model, deepseek_thinking=thinking,
             replay_guidance=guidance,
             context_limit_tokens=int(context_limit) if context_limit else None,
             stage_transport=stage_transport,
+            gda_instructions=gda_instructions,
         )
 
     def validate_answer(result: DiagnosisResult) -> None:

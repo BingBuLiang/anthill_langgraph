@@ -1,7 +1,9 @@
 """Keep the P2 experiment inputs, authority and model boundaries reproducible."""
 
 import importlib
+from hashlib import sha256
 from pathlib import Path
+from subprocess import check_output
 from types import SimpleNamespace
 
 import httpx
@@ -14,13 +16,8 @@ def acceptance(monkeypatch):
     return importlib.import_module("run_p2_cognitive_acceptance")
 
 
-@pytest.mark.parametrize(("phase", "branch", "verdict"), [
-    ("ca1", "recorded", "UNDETERMINED"),
-    ("ca2", "recorded", "PROVISIONAL"),
-    ("ca2", "unresolved", "UNDETERMINED"),
-    ("ca3", "recorded", "UNDETERMINED"),
-])
-async def test_frozen_pipeline(acceptance, tmp_path, monkeypatch, phase, branch, verdict):
+@pytest.fixture
+def private_inputs(acceptance, monkeypatch):
     provenance = importlib.import_module("ctbench_p2_inputs")
     if not (provenance.ARCHIVE / "state.sqlite3").is_file() or not (
         provenance.ROOT / provenance.HISTORICAL_RUN.parent / "state.sqlite3"
@@ -31,7 +28,21 @@ async def test_frozen_pipeline(acceptance, tmp_path, monkeypatch, phase, branch,
         raise AssertionError("Free acceptance attempted real HTTP")
 
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", network_disabled)
-    audit = await acceptance.run(phase, branch, tmp_path / phase)
+    return provenance
+
+
+@pytest.mark.parametrize(("phase", "branch", "verdict", "prompt"), [
+    ("ca1", "recorded", "UNDETERMINED", "revised"),
+    ("ca2", "recorded", "PROVISIONAL", "revised"),
+    ("ca2", "unresolved", "UNDETERMINED", "revised"),
+    ("ca3", "recorded", "UNDETERMINED", "baseline"),
+    ("ca3", "recorded", "UNDETERMINED", "revised"),
+])
+async def test_frozen_pipeline(
+    acceptance, private_inputs, tmp_path, phase, branch, verdict, prompt,
+):
+    directory = tmp_path / phase
+    audit = await acceptance.run(phase, branch, directory, gda_prompt=prompt)
     assert audit["status"] == "ABSTAINED"
     assert audit["input_sha256"] == acceptance.FROZEN_INPUTS
     assert audit["paid"] == {} and audit["reserve_usd"] == "0"
@@ -73,9 +84,34 @@ async def test_frozen_pipeline(acceptance, tmp_path, monkeypatch, phase, branch,
         assert [row["tools"] for row in audit["wire"] if row["role"] == "hva"] == [
             ["look"], ["report"],
         ]
+        assert audit["gda_prompt"] == prompt
+        assert audit["ca3_budget"] == {"total": 14, "gda": 8, "hva": 6, "feedback": 2}
+        assert audit["gda_calls_before_report"] == 2
+        runner = importlib.import_module("run_ctbench")
+        if prompt == "baseline":
+            instructions = check_output(
+                ["git", "show", f"{acceptance.BASELINE_GDA_COMMIT}:{acceptance.GDA_PROMPT}"],
+                cwd=acceptance.ROOT, encoding="utf-8",
+            )
+        else:
+            instructions = (acceptance.ROOT / acceptance.GDA_PROMPT).read_text()
+            assert "`hypothesize` and `claim` require separate responses" in instructions
+            assert "what would distinguish an alternative" in instructions
+        expected = instructions + runner._replay_guidance() + runner.CONCLUDE_GUIDANCE
+        assert audit["gda_system_sha256"] == sha256(expected.encode()).hexdigest()
+        for row in audit["wire"]:
+            wire = private_inputs.sdk_record(directory, row["sdk"], "request")["body"]
+            if row["role"] == "gda":
+                assert wire["messages"][0]["content"] == expected
+            if row["role"] == "hva":
+                verifier = acceptance.GDA_PROMPT.with_name("verifier.md")
+                assert wire["messages"][0]["content"] == (
+                    (acceptance.ROOT / verifier).read_text().rstrip() + runner._replay_guidance()
+                )
+                assert "observe" not in {tool["function"]["name"] for tool in wire["tools"]}
     if phase == "ca2" and branch == "recorded":
         source = audit["source_report"]
-        assert source["report_ref"] == provenance.SOURCE_REPORT != report["report_ref"]
+        assert source["report_ref"] == private_inputs.SOURCE_REPORT != report["report_ref"]
         assert len(report["basis_refs"]) == 8
         assert len(report["rationale"]) == len(source["delivery"]["rationale"]) == 2279
         assert report["unresolved_conditions"] == source["delivery"]["unresolved"]
@@ -114,15 +150,55 @@ async def test_provider_envelope_and_joint_budget(acceptance, tmp_path, monkeypa
     with pytest.raises(ValueError, match="envelope"):
         await transport.forward(fixture_request, body, "gda",
                                 acceptance.MAX_PAID_WIRE_BYTES + 1, {})
-    for role in ("gda", "gda", "hva", "hva", "hva", "gda"):
+    async def attempt(role):
         record = {}
         await transport.forward(fixture_request, body, role, acceptance.MAX_PAID_WIRE_BYTES, record)
         assert record["source"] == "provider" and record["model"] == "fixture-model"
-    assert len(observed) == 6 and set(observed) == {good}
-    assert transport.reserve <= acceptance.COST_LIMIT["ca3"]
+
+    trace = SimpleNamespace(events=[])
+    transport.bind_trace(trace)
+    for _ in range(6):
+        await attempt("gda")
+    assert transport.remaining_paid("gda") == 0
+    for _ in range(6):
+        await attempt("hva")
+    trace.events.append({"kind": "verification_report", "payload": {"agent_reported": False}})
+    assert transport.remaining_paid("gda") == 0
+    trace.events.append({"kind": "verification_report", "payload": {
+        "agent_reported": True, "report_ref": "REPORT:persisted",
+    }})
+    assert transport.remaining_paid("gda") == 2
+    await attempt("gda")
+    await attempt("gda")
+    assert len(observed) == 14 and set(observed) == {good}
+    assert transport.reserve == acceptance.CA3Budget().cost_limit
     assert transport.remaining_paid("gda") == transport.remaining_paid("hva") == 0
     with pytest.raises(ValueError, match="envelope"):
         await transport.forward(fixture_request, body, "gda", 10, {})
+
+
+async def test_ca3_protects_two_gda_wires_after_report(acceptance, private_inputs, tmp_path):
+    directory = tmp_path / "feedback-budget"
+    budget = acceptance.CA3Budget(total=6, gda=5, hva=2, feedback=2)
+    audit = await acceptance.run("ca3", "recorded", directory, ca3_budget=budget)
+    assert audit["status"] == "ABSTAINED"
+    assert audit["paid"] == {} and audit["mock_calls"] == {"gda": 4, "hva": 2}
+    [delivery] = audit["deliveries"]
+    wires = [row for row in audit["wire"] if row["role"] == "gda" and row["sdk"] >= delivery["sdk"]]
+    assert [row["tools"] for row in wires] == [["revise"], ["respond"]]
+    wire = private_inputs.sdk_record(directory, wires[0]["sdk"], "request")["body"]
+    payload = private_inputs.user_payload(wire)
+    assert payload["remaining_llm_calls"] == 2
+    assert payload["execution_phase"] == "INVESTIGATION"
+    assert payload["feedback"]["report_ref"] == delivery["report_ref"]
+
+
+@pytest.mark.parametrize("limits", [
+    {"total": 15}, {"gda": 9}, {"hva": 7}, {"feedback": 1}, {"gda": 2}, {"total": 7},
+])
+def test_ca3_rejects_invalid_limits(acceptance, limits):
+    with pytest.raises(ValueError, match="reserve at least two"):
+        acceptance.CA3Budget(**limits)
 
 
 @pytest.mark.parametrize("phase", ["ca1", "ca3"])
