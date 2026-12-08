@@ -1,6 +1,6 @@
 # Anthill P3 诊断响应与终止实施及验收报告
 
-2026-12-08 · 免费工程验收。真实 Provider 请求 0 次，费用 USD 0。
+2026-12-08 · 免费工程验收 1305 passed、1 skipped。Q1 三轮真实模型验收中，2 轮收到独立 HVA 报告，1 轮正式结案，0 轮匹配 CTBench 标准答案。真实 Provider 请求共发起 33 次，已记录用量的估算费用为 USD 0.0887。
 
 ## 1. 实际基线
 
@@ -98,23 +98,53 @@ CLI 输出 `diagnostic_decision` 和 `termination`，恢复及图导出继续读
 
 发布回归使用 `OPENAI_API_KEY=anthill-free-regression .venv/bin/python -m pytest -q --tb=short`（临时 `--basetemp`），1305 passed、1 skipped，用时 260.43 秒。唯一跳过项是已有的真实 Containerlab 发现测试。最后一次定向回归 31 passed，四轮历史回放全部执行。前一次全量出现两条停止契约失败，分别修复关闭触发保持和资源耗尽夹具后，重新运行发布全量。相关文件的 Ruff `F,B020`、Python 编译和 Git whitespace 检查通过。完整项目 Ruff 规则仍报告行宽、导入排序等问题，本轮没有做全仓格式化。 [发布全量日志](../.anthill/ctbench/20261208-p3-free-acceptance/release-free-regression.log) · [最后定向日志](../.anthill/ctbench/20261208-p3-free-acceptance/final-directed.log)
 
-## 9. 后续真实验收配置
+## 9. Q1 三轮真实模型验收
 
-**Q1 固定归档。** 使用现有 CA3 路径，固定输入摘要 `e045fa56a504b2d50ee5587d65f2ecc24a30c6a1a5712c26f0bdb4374612f4a0`。拟定 `deepseek-flash`、温度 0、thinking 关闭、300 秒。单次组合上限 14 次，GDA 8 次、HVA 6 次并留 2 次 GDA 报告反馈机会，费用上限由同一入口按冻结请求包计算。以下命令仅作为后续经独立授权的实验配置。
+### 9.1 实际运行配置
+
+2026-12-08 依次运行三个独立 Case。每轮使用相同的固定 Q1 归档，初始 Scoping 沿用冻结动作及 PARTIAL 交接，网络读取来自八份只读归档材料。GDA 与实际派发的 HVA 调用真实 DeepSeek API，按生产 Host、SDK 和 SQLite 路径运行。每轮使用 `deepseek-flash`、温度 0、thinking 关闭、300 秒期限。请求组合上限 14 次，GDA 上限 8 次、HVA 上限 6 次，并保护 2 次 GDA 报告反馈机会。
+
+| 冻结项 | 三轮共同值 |
+| --- | --- |
+| Q1 固定输入 SHA256 | `e045fa56a504b2d50ee5587d65f2ecc24a30c6a1a5712c26f0bdb4374612f4a0` |
+| 运行包 SHA256 | `279a3b4b45180356fc05161672e69f596f9bdb3c6d02884262e0d8ecbbd4028c` |
+| Git HEAD | `d3ddbd69027dd76242a3050429938261be3830e1`。三轮均记录 `dirty=true`、`environment_reproducible=false`，复核时以实际包与 Wire 指纹为准。 |
+| GDA SDK System SHA256 | `81994cd8bd1b76ff6c3dfef2f835eee5b7562563f470b156d1b8d4c87973df5c` |
+| Provider 返回的模型指纹 | `bc19ba97cbe016479903222bb1578db6` |
+
+三轮均使用以下命令，仅将 `--run-dir` 依次换成同一实验目录的 `run-01`、`run-02`、`run-03`。
 
 ```sh
 .venv/bin/python scripts/run_p2_cognitive_acceptance.py ca3 \
-  --gda-prompt baseline --expected-runtime-sha256 "<已核准运行包指纹>" \
-  --run-dir .anthill/ctbench/p3-live-q1-01 \
+  --gda-prompt baseline \
+  --expected-runtime-sha256 279a3b4b45180356fc05161672e69f596f9bdb3c6d02884262e0d8ecbbd4028c \
+  --run-dir .anthill/ctbench/20261208-p3-ca3-live.m55RcP/run-01 \
   --ca3-total-calls 14 --ca3-gda-calls 8 --ca3-hva-calls 6 --ca3-feedback-calls 2 --live
 ```
 
-审核 Agent 自主 H、verify、独立报告、反馈采用、因果解释、分类、纠偏次数和实际结果。Q1 应允许事实充分而机制未决时提交 partial。
+### 9.2 Agent 行为、结案与停止
 
-**独立真实正例。** 暂无已核准、具备完整可核查因果链的固定真实材料。本轮合成配置用例只验证软件链。取得新的已授权固定输入后使用现有 `scripts/run_ctbench.py <已核准题目 JSON> --archive-sdk --model <已核准模型>` 入口。实验须事先冻结只读材料、有效反证、地面真值、模型与预算，逐项核对实际结案及恢复。
+三轮 GDA 均在第 3 轮提交假设。第 1、3 轮均在 GDA 第 4 轮发起 `verify`，各实际启动一次 HVA Assignment。HVA 各提交一份覆盖完整机制的独立报告，执行结果为 `COMPLETED`，评价为 `SUPPORTED`。两份报告分别保存并实际交付各自 GDA。GDA 各在 `revise` 中采用已收到的 REPORT，将假设综合评价修订为 `SUPPORTED`。
+
+| 运行 | 真实请求（GDA / HVA） | GDA 正式响应尝试及结果 | Case 终态 |
+| --- | ---: | --- | --- |
+| [run-01](../.anthill/ctbench/20261208-p3-ca3-live.m55RcP/run-01/audit.json) | 13（7 / 6） | SDK 0015 将 REPORT 放入 `basis`，并用症状叙述填写症状 ID，Host 聚合返回三项错误。SDK 0016 修正引用和 `symptom-1` 绑定后获准提交 `complete`。 | `COMPLETED`，持久化正式完整响应 |
+| [run-02](../.anthill/ctbench/20261208-p3-ca3-live.m55RcP/run-02/audit.json) | 6（6 / 0） | GDA 通过自身调查将假设修订为 `SUPPORTED`。SDK 提供过 `verify`，GDA 未派发 HVA。SDK 0009 的 `complete` 因配置锚点来源错误、缺少独立 HVA 报告和症状绑定错误被拒。 | `STOPPED`，`GDA_ROLE_CALL_LIMIT`，无正式响应 |
+| [run-03](../.anthill/ctbench/20261208-p3-ca3-live.m55RcP/run-03/audit.json) | 14（8 / 6） | SDK 0015 同时提交了错误的直接依据类型与症状 ID。0016 改用 `interface IP error`，但缺 `fault_port`。0017 补齐 `Vlanif120`，同时再次将 REPORT 填进 `basis` 并用症状叙述填写 ID。三次 `complete` 均被拒。 | `STOPPED`，`GDA_ROLE_CALL_LIMIT`，无正式响应 |
+
+第 1、3 轮反复出现的结案错误为 `DIAGNOSIS_BASIS_WRONG_TYPE`、`RCA_INVALID_SYMPTOM`、`RCA_UNEXPLAINED_SYMPTOMS`。第 2 轮同时触发 `CONFIGURATION_ANCHOR_WRONG_SOURCE` 和 `RCA_INDEPENDENT_HVA_REPORT_REQUIRED`。第 3 轮的缺端口错误为 `CTBENCH_ANSWER_FIELDS`，路径是 `selected[0].anchor.fault_port`。两轮停止均保留 `LLM_LAST_CALL` 触发与实际停止原因。三轮均未提交正式 `partial` 或 `abstain`。逐轮 `result.json` 的 Case 状态及正式响应与 SQLite 回读一致。
+
+### 9.3 诊断质量与费用
+
+- **完整响应链路 1/3。** 第 1 轮实际走通自主假设、委派、独立报告交付、GDA 修订、结案纠偏与正式结果持久化。第 3 轮复现到报告采用和认识修订，正式响应仍受字段错误阻塞。
+- **CTBench 答案匹配 0/3。** 第 1 轮的配置锚点指向 `CORE_SW_01` 的 `interface Vlanif120 / ip address 10.1.120.253 255.255.255.0`，正式输出为 `CORE_SW_01;10.1.120.253;loopback IP configuration conflict`。预期是 `Core_SW_01;Vlanif120;interface IP error`。按本地标准答案对评分字段去首尾空白、忽略大小写后逐项比对，设备匹配，定位字段与故障类别均不匹配。第 2、3 轮无评分行。 [第 1 轮正式结果](../.anthill/ctbench/20261208-p3-ca3-live.m55RcP/run-01/result.json) · [Q1 标准答案](../CTBench_question/q1_full_question_information.json)
+- **因果覆盖。** 归档配置与状态支持两台设备的 Vlanif120 实地址均为 `10.1.120.253/24`，且 VRID 6 均为 Master。第 1、3 轮 HVA 都记录了缺少报文级证据，无法直接确认 VRRP 通告是未到达还是到达后未被接受。第 3 轮 HVA 另将其他 VLAN 实地址的完整对照列为未决。第 1 轮获准的 GDA 响应未在 `unresolved` 或 `limitations` 保留报文级缺口。正式准入、CTBench 匹配和因果证据覆盖应分别核验。
+- **实际用量。** 三轮共发起 33 次 Provider 请求，32 次返回 HTTP 200。第 3 轮有一次发起后未记到 HTTP 状态和用量。按已记用量及 DeepSeek Flash 闲时单价估算，三轮分别为 USD 0.036520、0.017563、0.034571，合计 USD 0.088654。 [三轮汇总及用量](../.anthill/ctbench/20261208-p3-ca3-live.m55RcP/stability-summary.json) · [DeepSeek 定价](https://api-docs.deepseek.com/quick_start/pricing/)
 
 ## 10. 最终登记与仍待验证
 
-- **最终工作树运行包 SHA256** `279a3b4b45180356fc05161672e69f596f9bdb3c6d02884262e0d8ecbbd4028c`。包含开工已有工作区恢复与删除，Git HEAD 与工作树不是同一个源包指纹。
-- **最终全量回归** 1305 passed、1 skipped。真实 Provider 请求 0 次。
-- 未闭合项包括从 Case 初始化完整重演 baseline-01 的所有历史动作，以及用当前实现做真实模型自主 RCA。故障注入覆盖一次核验读取失败，永久数据库失联时仍需底层恢复之后才能确认正式结果。现有通过项仅对应日志与测试所覆盖的事实。
+- **最终工作树运行包 SHA256** `279a3b4b45180356fc05161672e69f596f9bdb3c6d02884262e0d8ecbbd4028c`。包含开工已有工作区恢复与删除。Git HEAD 与工作区包分别记录。
+- **免费工程回归** 1305 passed、1 skipped。该批回归真实 Provider 请求 0 次。
+- **真实模型验收** Q1 三轮已执行，实测正式 `complete` 1/3、CTBench 答案匹配 0/3。稳定的正确完整 RCA，以及真实模型在因果依据不足时提交合法 `partial` 的行为，仍待验证。
+- **独立真实正例。** 仍缺具备完整可核查因果链、已核准的固定真实材料。取得已授权输入后使用现有 `scripts/run_ctbench.py <已核准题目 JSON> --archive-sdk --model <已核准模型>` 入口。实验须事先冻结只读材料、有效反证、地面真值、模型与预算，逐项核对结案及恢复。
+- **其他未闭合项。** 尚未从 Case 初始化完整重演 baseline-01 的全部历史动作。故障注入覆盖一次核验读取失败，永久数据库失联时须在底层恢复后才能确认正式结果。

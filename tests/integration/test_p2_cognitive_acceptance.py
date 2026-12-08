@@ -32,9 +32,9 @@ def private_inputs(acceptance, monkeypatch):
 
 
 @pytest.mark.parametrize(("phase", "branch", "verdict", "prompt"), [
-    ("ca1", "recorded", "UNDETERMINED", "revised"),
-    ("ca2", "recorded", "PROVISIONAL", "revised"),
-    ("ca2", "unresolved", "UNDETERMINED", "revised"),
+    ("ca1", "recorded", "UNDETERMINED", "baseline"),
+    ("ca2", "recorded", "PROVISIONAL", "baseline"),
+    ("ca2", "unresolved", "UNDETERMINED", "baseline"),
     ("ca3", "recorded", "UNDETERMINED", "baseline"),
     ("ca3", "recorded", "UNDETERMINED", "revised"),
 ])
@@ -88,13 +88,17 @@ async def test_frozen_pipeline(
         assert audit["ca3_budget"] == {"total": 14, "gda": 8, "hva": 6, "feedback": 2}
         assert audit["gda_calls_before_report"] == 2
         runner = importlib.import_module("run_ctbench")
+        revision = {
+            "baseline": "8e71eeb447d91feb682aa938450cbd8fb22f2398",
+            "revised": acceptance.REVISED_GDA_COMMIT,
+        }[prompt]
+        instructions = check_output(
+            ["git", "show", f"{revision}:{acceptance.GDA_PROMPT}"],
+            cwd=acceptance.ROOT, encoding="utf-8",
+        )
         if prompt == "baseline":
-            instructions = check_output(
-                ["git", "show", f"{acceptance.BASELINE_GDA_COMMIT}:{acceptance.GDA_PROMPT}"],
-                cwd=acceptance.ROOT, encoding="utf-8",
-            )
+            assert instructions == (acceptance.ROOT / acceptance.GDA_PROMPT).read_text()
         else:
-            instructions = (acceptance.ROOT / acceptance.GDA_PROMPT).read_text()
             assert "`hypothesize` and `claim` require separate responses" in instructions
             assert "what would distinguish an alternative" in instructions
         expected = instructions + runner._replay_guidance() + runner.CONCLUDE_GUIDANCE

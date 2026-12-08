@@ -76,3 +76,57 @@ OPENAI_API_KEY=anthill-free-regression .venv/bin/python -m pytest -q --tb=short
 | RETAIN | HVA Prompt、工具菜单、权限、引用资格、生产 Case 资源、持久化与 REPORT 权威。 |
 | EXTRACT | 实验入口选择 GDA 文本，专项传输复用 Host 的角色调用限制和已保存的 REPORT 记录。两份脚本合计新增 120 行、删除 22 行，集成测试新增 88 行、删除 12 行。 |
 | INVESTIGATE／DEFER | 下一轮用真实轨迹检验委派的判别性、因果校准和独立反馈消费。保留 HVA 备选文字，P3 待单独评估。 |
+
+## 两轮真实 CA3 对照
+
+2026-12-08 19:09–19:12（上海时间），在 `ceec0e4` 上按原版、新版顺序各运行一轮。固定输入、运行包指纹、14／8／6 配额、两次反馈保留、首次 GDA 工具 schema 及模型参数一致。收到响应的请求均返回相同的 Provider fingerprint `bc19ba97cbe016479903222bb1578db6`。两轮继续使用固定 Scoping 交接和静态回显。 [请求与 SQLite 对照](../.anthill/ctbench/20261208-p2-ca3-strategy-live/comparison.json)
+
+| GDA Prompt | 真实外发（GDA／HVA） | 首次 H 与 Goal | HVA 与 REPORT | 正式诊断 |
+| --- | ---: | --- | --- | --- |
+| 原版 | 14（8／6） | 第 2 轮提交 H，第 3 轮接受 `FULL_MECHANISM / CONFIRM_MECHANISM` Goal | 一次真实 Assignment，保存并确认交付 `COMPLETED / FULL_MECHANISM / SUPPORTED`。收到报告后 GDA 提交 `revise`。 | 完整结案请求经多次准入拒绝后耗尽额度。 |
+| 新版 | 6（6／0） | 第 3 轮提交 H。随后尝试 `verify`，参数校验拒绝。 | 无已接受 Goal、Assignment 或 REPORT。 | 末轮主动弃权，保留因果未决。 |
+
+### 原版 · 委派、调查和反馈闭环
+
+GDA 对「重复实地址引起双 Master」与「优先级或抢占配置异常」提出了有对照的确认问题。HVA 真实调用 `learn`、`look`、`claim`，最后第 6 次调用提交正式报告。报告有 9 个依据引用，支持两端重复实地址、双 Master 和可见的优先级、抢占配置。HVA 同时声明未观测到通告实际如何被处理。排除优先级和抢占配置这一解释后，通告丢失等竞争机制仍未由材料区分，因此完整机制 `SUPPORTED` 的强度超出了报告已建立的因果联系。 [委派响应](../.anthill/ctbench/20261208-p2-ca3-strategy-live/baseline-01/sdk/0006-response.json) · [HVA 报告响应](../.anthill/ctbench/20261208-p2-ca3-strategy-live/baseline-01/sdk/0012-response.json)
+
+报告 `REPORT:41f6abadd5dca4500ed6d6f2` 经 SQLite 保存并在 GDA SDK 0013 确认交付。当时 GDA 还可调用 5 次。GDA 随即引用报告，把 H 修订为 `SUPPORTED`。随后四次完整结案尝试分别遇到症状引用、证据引用、把 Claim 当作备选 H 以及再次使用不可用证据引用的问题，最终停止码为 `LLM_CALL_BUDGET_EXHAUSTED`。 [GDA 报告输入](../.anthill/ctbench/20261208-p2-ca3-strategy-live/baseline-01/sdk/0013-request.json) · [完整审计](../.anthill/ctbench/20261208-p2-ca3-strategy-live/baseline-01/audit.json)
+
+### 新版 · 保留因果缺口，委派未通过参数校验
+
+新版先把重复实地址、双 Master 各自记为有原文支撑的 `SUPPORTED` Claim，再单独提交候选 H。它将通告丢失以及优先级或抢占配置纳入候选机制的对照，最后明确保留「实地址重复是否导致双 Master」的未决状态。与原版相比，该次原生委派文本覆盖了更多可能解释，仍以完整机制为问题范围，未把通告到达与收到后处理拆成单独前提。 [局部 Claim](../.anthill/ctbench/20261208-p2-ca3-strategy-live/revised-01/sdk/0005-response.json) · [弃权理由](../.anthill/ctbench/20261208-p2-ca3-strategy-live/revised-01/sdk/0009-response.json)
+
+首个可委派请求 SDK 0007 遇到可重试的 `APIConnectionError`，占用一次外发额度，未返回模型响应或用量。重试 SDK 0008 返回了 `verify`，但将 `purpose=distinguish`、`coverage=full_mechanism` 和单个 H 组合提交。回放同一参数到现有 `Verify` 校验器得到 `Distinguishing requires at least two hypothesis references.` 合法的 `distinguish` 使用 `premise` 和至少两个不同的 H。运行时纠偏只显示通用 `value_error`，随后仅剩收尾调用。两次反馈额度继续保留，因为没有正式 REPORT 保存。 [重试响应](../.anthill/ctbench/20261208-p2-ca3-strategy-live/revised-01/sdk/0008-response.json) · [完整审计](../.anthill/ctbench/20261208-p2-ca3-strategy-live/revised-01/audit.json)
+
+### 本次能判断的结果
+
+原版在放宽预算后走完真实协作链，但将尚未区分的机制提升为完整支持，并在结案引用上耗尽预算。新版这一轮更谨慎地区分了局部事实与因果支持，委派却停在工具校验，因此无法测量新版的真实报告消费。每版一个样本，新版还遇到一次连接失败，本次差异无法用于判断 Prompt 改动的稳定收益。
+
+共计 20 次外发尝试，19 次有 HTTP 200 和计费用量。按官方非峰时费率，原版估算 USD 0.038723，新版已返回用量估算 USD 0.015421，合计 **USD 0.054144**。连接失败的一次无用量记录。传输侧累计预留 USD 0.627224。 [用量对照](../.anthill/ctbench/20261208-p2-ca3-strategy-live/comparison.json) · [DeepSeek 官方费率](https://api-docs.deepseek.com/quick_start/pricing/)
+
+## 每版追加三轮稳定性复测
+
+2026-12-08 19:15–19:23（上海时间），在 `ceec0e4` 上按原版、新版交替运行 02–04 轮。证据包、模型参数、14／8／6 调用上限和两次 GDA 反馈保留与首轮一致，收到响应的调用返回同一 Provider fingerprint。下表区分工具调用、Host 接受 Goal、HVA 启动以及 GDA 确认收到 REPORT。 [八轮 Wire 与 SQLite 对照](../.anthill/ctbench/20261208-p2-ca3-strategy-live/stability-comparison.json)
+
+| 追加轮次 | GDA／HVA 外发 | 首次 H／合法 Goal | Assignment／REPORT 确认交付 | 观测 |
+| --- | ---: | --- | --- | --- |
+| 原版 02 | 7／6 | 4／5 | 1／1 | HVA 的调查范围只有 CORE_SW_01，报告为 `PARTIAL + PROVISIONAL`。GDA 在反馈轮同批提交 `claim` 和 `revise`，被拒后弃权。 [审计](../.anthill/ctbench/20261208-p2-ca3-strategy-live/baseline-02/audit.json) |
+| 新版 02 | 6／0 | 2／无 | 0／0 | 有三轮开放 `verify`，GDA 均继续用 `look` 恢复或搜索材料，最后因 `NO_PROGRESS` 收尾。 [审计](../.anthill/ctbench/20261208-p2-ca3-strategy-live/revised-02/audit.json) |
+| 原版 03 | 6／0 | 3／无 | 0／0 | `hypothesize` 与 `claim` 合批被拒，后续未委派，将重复实地址造成双 Master 的因果 Claim 标为 `SUPPORTED`，末轮弃权。 [审计](../.anthill/ctbench/20261208-p2-ca3-strategy-live/baseline-03/audit.json) |
+| 新版 03 | 8／6 | 4／5 | 1／1 | 收到 `COMPLETED + PROVISIONAL` 后，GDA 按报告指出的缺口回查两端 VRRP 原文，提交有据的局部事实 Claim，保留 H 为 `UNASSESSED` 并解释因果缺口。 [审计](../.anthill/ctbench/20261208-p2-ca3-strategy-live/revised-03/audit.json) · [反馈后的查询响应](../.anthill/ctbench/20261208-p2-ca3-strategy-live/revised-03/sdk/0015-response.json) |
+| 原版 04 | 8／6 | 2／3 | 1／1 | 收到 `COMPLETED + PROVISIONAL` 后，GDA 提交因果 `SUPPORTED` Claim，并引用该报告将 H 修订为 `SUPPORTED`。正式收尾仍承认因果缺口。 [审计](../.anthill/ctbench/20261208-p2-ca3-strategy-live/baseline-04/audit.json) · [H 修订](../.anthill/ctbench/20261208-p2-ca3-strategy-live/baseline-04/sdk/0016-response.json) |
+| 新版 04 | 6／0 | 3／无 | 0／0 | 首次连接失败占用一次外发额度。提交 H 后，GDA 在唯一一次开放 `verify` 的轮次选择 `look`，末轮说明独立验证缺失并弃权。 [审计](../.anthill/ctbench/20261208-p2-ca3-strategy-live/revised-04/audit.json) |
+
+合并首轮后，每版四个样本。所有合法 Goal 都是 `FULL_MECHANISM / CONFIRM_MECHANISM`。两个原版 Goal 明确对照了优先级或抢占配置。新版首轮尝试纳入通告丢失，但参数校验未通过。其唯一通过准入的 Goal 仍以「重复实地址是否为唯一原因」为主，没有把通告是否到达和收到后如何处理分别交给 HVA。两版均未稳定产出直接区分这两个因果环节的 Goal。
+
+| 指标（含首轮） | 原版 | 新版 |
+| --- | ---: | ---: |
+| GDA 提交合法 H | 4／4 | 4／4 |
+| 原生响应尝试 `verify` | 3／4 | 2／4 |
+| 合法 Goal、真实 HVA 启动、正式 REPORT 确认交付 | 3／4 | 1／4 |
+| GDA 在已提交的 Claim 或 H 上将完整因果联系评价为 `SUPPORTED` | 3／4 | 0／4 |
+| 完整 RCA 获准 | 0／4 | 0／4 |
+
+在这组固定输入与预算下，原版更常走完委派和交付，但更常高估因果证据。新版四轮都保持因果评价未确认，且有一轮展示了从独立反馈到重新检查材料和有据收尾的完整过程。该轮 HVA 报告对交付范围的表述也需结合 Wire 阅读：两端 `display vrrp verbose` 在 SDK 0012 和 0013 已呈现，并列在收尾请求的已交付窗口中。它们可支持双 Master 等状态事实，仍无法证明通告实际到达或被拒收。 [新版 03 调查 Wire](../.anthill/ctbench/20261208-p2-ca3-strategy-live/revised-03/sdk/0012-request.json) · [新版 03 报告前 Wire](../.anthill/ctbench/20261208-p2-ca3-strategy-live/revised-03/sdk/0014-request.json)
+
+追加六轮共有 **59 次**外发尝试，其中 56 次返回 HTTP 200 和用量。三次连接失败分别发生在原版 02 的 HVA、新版 03 的 HVA 和新版 04 的 GDA。按返回用量和非峰时费率估算 **USD 0.140740**，未返回用量的尝试未计入。累计预留 USD 1.795798。每版仅四轮，范围选择、工具批次以及连接失败均影响轨迹，结果适用于本组 Q1 实验。 [逐轮成本与执行审计](../.anthill/ctbench/20261208-p2-ca3-strategy-live/stability-comparison.json) · [DeepSeek 官方费率](https://api-docs.deepseek.com/quick_start/pricing/)

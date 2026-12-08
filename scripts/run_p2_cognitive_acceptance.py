@@ -44,9 +44,9 @@ BASE_URL = "https://api.deepseek.com"
 PHASES = ("ca1", "ca2", "ca3")
 MAX_PAID_REQUESTS = {"ca1": 6, "ca2": 4}
 COST_LIMIT = {"ca1": Decimal("0.30"), "ca2": Decimal("0.20")}
-FROZEN_PACKAGE = "e59d0f4aa11c8162d653e9857ecf05fce5b0ae9a9b6e91dcfe2ede00d7c32da7"
+FROZEN_PACKAGE = "cbb9a46821c9cebdba5fcd364b58c9807b88963899e78aa66973eeabab233d94"
 FROZEN_INPUTS = "e045fa56a504b2d50ee5587d65f2ecc24a30c6a1a5712c26f0bdb4374612f4a0"
-BASELINE_GDA_COMMIT = "8e71eeb447d91feb682aa938450cbd8fb22f2398"
+REVISED_GDA_COMMIT = "ceec0e4ed7afc1f7727a171d08802f7fd2e600a1"
 GDA_PROMPT = Path("src/anthill/diagnosis/agents/definitions/diagnosis.md")
 ROLES = {
     "# Scoping Agent": "scoping",
@@ -340,12 +340,12 @@ class ExperimentTransport:
 
 
 async def run(
-    phase, branch, directory, *, live=False, ca3_budget=None, gda_prompt="revised",
+    phase, branch, directory, *, live=False, ca3_budget=None, gda_prompt="baseline",
     expected_runtime_sha256=None,
 ):
     if gda_prompt not in {"baseline", "revised"}:
         raise ValueError("Select the baseline or revised GDA Prompt")
-    if phase != "ca3" and (ca3_budget is not None or gda_prompt != "revised"):
+    if phase != "ca3" and (ca3_budget is not None or gda_prompt != "baseline"):
         raise ValueError("GDA Prompt comparisons and call overrides are only available for CA3")
     baseline = runtime_source_identity()
     if expected_runtime_sha256 is not None and (phase != "ca3" or gda_prompt != "baseline"):
@@ -360,9 +360,9 @@ async def run(
     if live and input_digest != FROZEN_INPUTS:
         raise ValueError("The replay inputs differ from the recorded acceptance freeze")
     prompt_override = (
-        check_output(["git", "show", f"{BASELINE_GDA_COMMIT}:{GDA_PROMPT.as_posix()}"],
+        check_output(["git", "show", f"{REVISED_GDA_COMMIT}:{GDA_PROMPT.as_posix()}"],
                      cwd=ROOT, encoding="utf-8")
-        if gda_prompt == "baseline" else None
+        if gda_prompt == "revised" else None
     )
     case = CTBenchCase.load(QUESTION)
     replay = StaticReplay(replies)
@@ -528,7 +528,7 @@ def main():
     parser.add_argument("--branch", choices=("recorded", "unresolved"), default="recorded")
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--live", action="store_true", help="Requires explicit Provider approval")
-    parser.add_argument("--gda-prompt", choices=("baseline", "revised"), default="revised")
+    parser.add_argument("--gda-prompt", choices=("baseline", "revised"), default="baseline")
     parser.add_argument("--expected-runtime-sha256", help="Explicit source freeze for a later CA3 run")
     parser.add_argument("--ca3-total-calls", type=int, help="CA3 combined cap (default: 14)")
     parser.add_argument("--ca3-gda-calls", type=int, help="CA3 GDA cap (default: 8)")

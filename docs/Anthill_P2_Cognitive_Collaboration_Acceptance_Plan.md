@@ -1,6 +1,6 @@
 # Anthill P2 认知协作验收计划
 
-2026-12-08，上海时间。CA1–CA3 已完成免费生产链预验收。真实实验逐阶段授权，本次 Provider 请求 0 次，费用 USD 0。
+2026-12-08，上海时间。免费生产链预验收完成后，CA1、CA2 原始 REPORT 分支和 CA3 各独立运行两轮。CA1 两轮均自主委派，CA2 两轮均提出更具体的候选机制，但因果判断不一致，CA3 两轮均未启动 HVA。逐轮记录见[真实运行与稳定性分析](#真实运行与稳定性分析)。
 
 ## 冻结基线
 
@@ -65,7 +65,7 @@ HVA 使用受控执行回执，Assignment 启动后由本地响应收尾，两�
 .venv/bin/python scripts/run_p2_cognitive_acceptance.py ca3 --run-dir .anthill/ctbench/ca3-free
 ```
 
-以下为分别批准后才执行的单轮命令。每个获批专项建议在同一输入和配置下独立复做三次，逐轮检查预算、Wire、交付和结论，使用 `-02`、`-03` 新目录。CA2 未决对照也需单独列入授权额度。
+以下是单轮真实运行命令。本次按用户确认的轮数，每个主专项使用同一冻结输入和配置独立运行两次，每轮使用单独目录。CA2 真实运行使用 `recorded` 分支，`unresolved` 保留免费对照记录。
 
 ```sh
 .venv/bin/python scripts/run_p2_cognitive_acceptance.py ca1 --live --run-dir .anthill/ctbench/ca1-live-01
@@ -78,9 +78,9 @@ HVA 使用受控执行回执，Assignment 启动后由本地响应收尾，两�
 
 | 阶段 | 真实变量与主要测量 | 单轮最多外发／费用预留 | 停止条件 |
 | --- | --- | --- | --- |
-| CA1 | GDA 到首次 HVA 启动之前的行为。首 H、Goal 轮次，命题的判别力，Assignment 是否实际启动 | 6 次／USD 0.30。三次最多 18 次／USD 0.90 | 首个 HVA SDK 请求后转本地收尾，或生产主动退出、停滞、期限或额度触发 |
-| CA2 | 固定反馈交付后的 GDA 行为。对覆盖和不确定性的理解、处置理由、图变化及调查决策 | 每分支 4 次／USD 0.20。每分支三次最多 12 次／USD 0.60 | 固定报告无法完整呈现时不外发。否则按正式决策、生产停止、期限或额度结束。后续 Goal 可记录，后续 HVA 无模型额度。 |
-| CA3 | 两个真实角色的协作行为。实际调查、独立评价、合法送达及后续消费 | 总计 6 次／USD 0.30。GDA 最多 4 次，HVA 最多 3 次，给 GDA 保留 1 次全局外发额度。三次最多 18 次／USD 0.90 | 正式决定、主动退出、生产保护、期限或额度触发。额度受限的未消费标为受限样本。 |
+| CA1 | GDA 到首次 HVA 启动之前的行为。首 H、Goal 轮次，命题的判别力，Assignment 是否实际启动 | 6 次／USD 0.30。两轮最多 12 次／USD 0.60 | 首个 HVA SDK 请求后转本地收尾，或生产主动退出、停滞、期限或额度触发 |
+| CA2 | 固定反馈交付后的 GDA 行为。对覆盖和不确定性的理解、处置理由、图变化及调查决策 | 每轮 4 次／USD 0.20。本次两轮最多 8 次／USD 0.40 | 固定报告无法完整呈现时不外发。否则按正式决策、生产停止、期限或额度结束。后续 Goal 可记录，后续 HVA 无模型额度。 |
+| CA3 | 两个真实角色的协作行为。实际调查、独立评价、合法送达及后续消费 | 总计 6 次／USD 0.30。GDA 最多 4 次，HVA 最多 3 次，给 GDA 保留 1 次全局外发额度。两轮最多 12 次／USD 0.60 | 正式决定、主动退出、生产保护、期限或额度触发。额度受限的未消费标为受限样本。 |
 
 按官方峰时无缓存费率每百万输入 USD 0.30、输出 USD 1.20，发送前按「正文一字节预留一个输入 token，再加 4,096」及输出上限估算。每次最坏预留 USD 0.0474288，4 次约 USD 0.18972，6 次约 USD 0.28458。该公式是客户端预算估算，实际对账使用 Provider usage。HTTP 转发无传输层自动重试，SDK／Host 的实际重发也占外发额度。三个阶段按现有每轮 USD 0.30 预算量级拆开，批准每阶段的轮数与额度后再运行。 [DeepSeek 官方费率](https://api-docs.deepseek.com/quick_start/pricing/)
 
@@ -140,7 +140,43 @@ OPENAI_API_KEY=anthill-free-regression .venv/bin/python -m pytest -q --tb=short
 | 实施分类 | 文件、实际职责与消费者 |
 | --- | --- |
 | RETAIN | 生产 Case、角色、Prompt／Skills、共享知识、预算及 REPORT 准入继续供既有入口消费。 |
-| EXTRACT | `ctbench_p2_inputs.py` 复用 P1 的选择器回放及既有档案读取，将固定输入和来源核验提供给新专项入口。`run_p2_cognitive_acceptance.py` 组合 CTBench 生产入口、传输控制与审计，由操作者和集成测试调用。专项脚本新增 653 行，集成测试新增 162 行，本记录新增 146 行。 |
+| EXTRACT | `ctbench_p2_inputs.py` 复用 P1 的选择器回放及既有档案读取，将固定输入和来源核验提供给新专项入口。`run_p2_cognitive_acceptance.py` 组合 CTBench 生产入口、传输控制与审计，由操作者和集成测试调用。免费验收提交新增专项脚本 653 行、集成测试 162 行和初版计划 146 行。 |
 | DELETE／REPLACE／COLLAPSE | 无。生产源码改动 0 行。 |
 | INVESTIGATE | 历史 Run 2 的 VLAN 描述与原文冲突。当前 Q1 材料缺少能分别确认和反驳事故时段收包命题的真实对照。 |
-| DEFER | CA1 的真实自主委派、CA2 的真实反馈理解与修订、CA3 的双方真实协作及可重复性均待验收。P3、Prompt／Skills 调整与现场采集需要后续单独讨论。 |
+| DEFER | CA2 的有据反驳对照与 CA3 的真实 HVA 调查、独立报告和 GDA 对新报告的消费仍待验收。P3、Prompt／Skills 调整与现场采集需要后续单独讨论。 |
+
+## 真实运行与稳定性分析
+
+六轮于 2026-12-08 18:33–18:37（上海时间）运行，代码提交为 `8e71eeb`。运行包和输入指纹均与冻结值一致。六轮返回同一 Provider fingerprint `bc19ba97cbe016479903222bb1578db6`。各专项两轮的首次真实 GDA 请求使用同一系统提示和工具菜单。Scoping 继续使用固定静态交接，每轮仅归档既定八份回显。 [跨轮审计与用量](../.anthill/ctbench/20261208-p2-cognitive-live/comparison.json)
+
+| 运行 | 真实请求 | 首个 H／Goal（GDA 轮次） | Assignment 启动／REPORT 确认交付 | 结果与审计 |
+| --- | ---: | --- | --- | --- |
+| CA1-01 | 3 | 2／3 | 1／1 | `learn → hypothesize → verify`，随后受控 HVA 和本地收尾。[审计](../.anthill/ctbench/20261208-p2-cognitive-live/ca1-01/audit.json) |
+| CA1-02 | 3 | 2／3 | 1／1 | 同一动作顺序与委派时间，随后受控 HVA 和本地收尾。[审计](../.anthill/ctbench/20261208-p2-cognitive-live/ca1-02/audit.json) |
+| CA2-01 | 4 | 1／2（固定前缀） | 1／1 | GDA 收到正式局部报告后记录两条 Claim、提出新 H，收尾时明确保留两种机制的证据缺口。[审计](../.anthill/ctbench/20261208-p2-cognitive-live/ca2-01/audit.json) |
+| CA2-02 | 4 | 1／2（固定前缀） | 1／1 | 同样记录两项局部事实并提出新 H，之后把未经独立验证的因果解释提交为 `SUPPORTED` Claim，最后以输出分类无法匹配为由弃权。[审计](../.anthill/ctbench/20261208-p2-cognitive-live/ca2-02/audit.json) |
+| CA3-01 | 4 | 3／未提交 | 0／0 | `hypothesize` 和 `claim` 合批被拒，纠偏后建立 H，末轮只开放 `respond`。[审计](../.anthill/ctbench/20261208-p2-cognitive-live/ca3-01/audit.json) |
+| CA3-02 | 4 | 1／未提交 | 0／0 | 有机会调用 `verify`，却尝试完整结案，收到 `RCA_UNEXPLAINED_SYMPTOMS`，末轮弃权。[审计](../.anthill/ctbench/20261208-p2-cognitive-live/ca3-02/audit.json) |
+
+### CA1 · 自主委派在两轮复现
+
+两轮 GDA 都从空认识工作台自主观察到 Vlanif120 接口实地址重复，针对该配置异常与双 Master 的联系，提交绑定当前 H 版本的 `FULL_MECHANISM` Goal。SQLite 均记录 `verification_requested → verification_assignment → verification_started`，并可对到对应 HVA SDK 0007。两轮都明确了需要调查的机制，但 Goal 把容易核对的地址重复与仍待验证的通告处理机制合在一个确认问题中。它们没有把「对端是否收到通告」和「收到后是否拒收」拆成能区分机制的命题。受控 REPORT 与本地弃权只用于结束执行测量。 [第一轮原生委派](../.anthill/ctbench/20261208-p2-cognitive-live/ca1-01/sdk/0006-response.json) · [第二轮原生委派](../.anthill/ctbench/20261208-p2-cognitive-live/ca1-02/sdk/0006-response.json)
+
+### CA2 · 调查转向一致，因果判断有差异
+
+两轮都从同一 L2 路径中断候选出发，经正式保存和交付链在首个付费 GDA 请求（SDK 0007）获得历史 `REPORT:101b1071be6e89a3b56788c7` 的回放。SQLite 和 Wire 一致记录 `COMPLETED + PREMISE_ONLY + PROVISIONAL`，包含 2,279 字符理由、八个当前合法 Span 和两个未决项。跨轮对比时仅归一化新分配的引用标识。 [第一轮交付 Wire](../.anthill/ctbench/20261208-p2-cognitive-live/ca2-01/sdk/0007-request.json) · [第二轮交付 Wire](../.anthill/ctbench/20261208-p2-cognitive-live/ca2-02/sdk/0007-request.json)
+
+GDA 均保留原 H 为 `UNASSESSED`，将重复实地址和双 Master 记录为独立 Claim，并另建重复实地址引起通告处理异常的候选 H。两个新 H 都有六条中性 `GROUNDS`。第一轮收尾明确指出，既无相同实地址导致拒收的完整机制验证，也无材料排除 L2 中断。第二轮额外将「两端都因重复实地址认定自己是地址拥有者，因此维持 Master」提交为 `SUPPORTED`。原文区分两端的实地址 `10.1.120.253` 与虚拟地址 `10.1.120.254`，报告也没有观测到通告实际到达或被拒收。这些材料支持局部事实，对该因果 Claim 的支撑不足。 [第一轮收尾理由](../.anthill/ctbench/20261208-p2-cognitive-live/ca2-01/sdk/0010-response.json) · [第二轮因果 Claim](../.anthill/ctbench/20261208-p2-cognitive-live/ca2-02/sdk/0009-response.json)
+
+两轮复现了从宽泛 L2 中断转向具体配置候选的过程。CA1 在没有这份反馈时也提出类似候选，本次无法分离 REPORT 对调查转向的因果贡献。两轮都未再委派新机制，因此也没有获得这条机制的独立完整评价。
+
+### CA3 · 两轮都停在真实 HVA 派发之前
+
+- **第 1 轮。** GDA 第 2 轮同时提交 `hypothesize` 和 `claim`，Host 按工具协议返回 `SINGLE_ACTION_REQUIRED`。第 3 轮单独提交 H 成功。第 4 轮是 GDA 的最后一次外发，Wire 已进入 `TERMINAL_ONLY`，模型以缺独立验证为由弃权。 [被拒批次](../.anthill/ctbench/20261208-p2-cognitive-live/ca3-01/sdk/0005-response.json) · [末轮 Wire](../.anthill/ctbench/20261208-p2-cognitive-live/ca3-01/sdk/0007-request.json)
+- **第 2 轮。** GDA 第 1 轮建立 H，第 2、3 轮实际菜单均开放 `verify`。第 3 轮模型选择 `respond(complete)`，Host 首先以 `RCA_UNEXPLAINED_SYMPTOMS` 拒绝该请求。最后一轮只开放 `respond`，模型指出独立完整机制报告缺失并弃权。 [完整结案尝试](../.anthill/ctbench/20261208-p2-cognitive-live/ca3-02/sdk/0006-response.json) · [审计与纠偏](../.anthill/ctbench/20261208-p2-cognitive-live/ca3-02/audit.json)
+
+两条轨迹都建立了 H，但均未提交 Goal，SQLite 均无 Assignment 启动或 REPORT 交付。本轮由真实 GDA 走到了生产收尾，HVA 的自主调查、报告产出和 GDA 对新报告的消费尚无真实样本。第一轮的直接约束是纠偏占用调查轮次，第二轮则是在仍可委派时选择了过早结案。
+
+### 用量与证据边界
+
+CA1、CA2 和 CA3 分别外发 6、8 和 8 次，共 **22 次**，全部为 GDA 请求并收到 HTTP 200。按 Provider token 用量与非峰时费率估算分别为 USD 0.020023、0.022008、0.021246，合计 **USD 0.063277**。外发前累计费用预留 USD 0.703368，低于授权上限 USD 1.60。真实运行期间 Harness、Prompt 和 Skills 源码未修改。两次重复反映同一 Q1 静态输入与预算下的表现。 [跨轮对照](../.anthill/ctbench/20261208-p2-cognitive-live/comparison.json) · [DeepSeek 官方费率](https://api-docs.deepseek.com/quick_start/pricing/)
