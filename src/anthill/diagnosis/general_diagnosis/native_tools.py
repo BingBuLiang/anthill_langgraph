@@ -17,7 +17,6 @@ from anthill.contracts.scopes import InvestigationTarget
 from anthill.diagnosis.agents.native_tools import (
     ClaimAction,
     Hypothesize,
-    OBSERVE_BATCH_LIMIT,
     RelateAction,
     base_native_request,
     base_native_tool,
@@ -80,17 +79,25 @@ def independent_investigation(action: DiagnosisAction) -> bool:
 
 
 class Verify(StrictModel):
-    """Ask an independent verifier a decision-relevant question. Archive cues can be used before reading them."""
+    """Delegate a decision-relevant question. The verifier chooses its own authorized reads and archive material."""
 
-    question: ProposalText = Field(max_length=600)
-    rationale: ProposalText = Field(max_length=600)
-    coverage: Literal["premise", "full_mechanism"] = "premise"
-    purpose: Literal["confirm", "challenge", "distinguish"] = "confirm"
-    target_hypotheses: tuple[ProposalText, ...] = Field(min_length=1, max_length=4)
+    question: ProposalText = Field(max_length=600, description="Proposition to evaluate.")
+    rationale: ProposalText = Field(max_length=600, description="How the answer would change your assessment.")
+    coverage: Literal["premise", "full_mechanism"] = Field(
+        default="premise", description="A local condition, or one candidate's entire mechanism.",
+    )
+    purpose: Literal["confirm", "challenge", "distinguish"] = Field(
+        default="confirm", description="Use distinguish with two or more candidates and premise coverage.",
+    )
+    target_hypotheses: tuple[ProposalText, ...] = Field(
+        min_length=1, max_length=4, description="Use current Hypothesis version_ref values from the Workbench.",
+    )
     focus_devices: tuple[ProposalText | InvestigationTarget, ...] = Field(
         default=(), max_length=4, description="Optional authorized starting points for the investigation.",
     )
-    reference_cues: tuple[ProposalText, ...] = Field(default=(), max_length=12)
+    reference_cues: tuple[ProposalText, ...] = Field(
+        default=(), max_length=12, description="Optional capture_ref leads. The verifier receives its own material.",
+    )
 
     @model_validator(mode="after")
     def check_coverage(self):

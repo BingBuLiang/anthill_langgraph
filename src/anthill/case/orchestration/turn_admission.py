@@ -51,19 +51,16 @@ from anthill.contracts.diagnosis import (
     DiagnosisResult,
 )
 from anthill.contracts.enums import (
-    ObservationStatus,
     BudgetResource,
     CaseStatus,
     DiagnosisDecision,
+    ObservationStatus,
 )
 from anthill.contracts.errors import (
     BudgetExceeded,
     ContractViolation,
     PermissionDenied,
     UnsupportedCapability,
-)
-from anthill.contracts.evidence_access import (
-    SearchEvidenceAction,
 )
 from anthill.contracts.goals import (
     VerificationGoalProposal,
@@ -90,7 +87,6 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     VerifyOpenAction,
 )
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 
 
 @dataclass(frozen=True)
@@ -441,11 +437,6 @@ class TurnAdmissionService:
         activity = None
         if isinstance(action, (ReadCliDiagnosisAction, ReadNetworkDiagnosisAction)):
             activity = self.read_coordinator.read_identity(action.request)
-        elif isinstance(action, InspectEvidenceDiagnosisAction) and isinstance(
-            action.request.root,
-            SearchEvidenceAction,
-        ):
-            activity = action.request.root.model_dump(mode="json", exclude_none=True)
         if (
             verdict is None
             and isinstance(action, InspectEvidenceDiagnosisAction)
@@ -690,7 +681,7 @@ class TurnAdmissionService:
                 if reason.startswith(("CASE_REVISION_CONFLICT", "MODEL_CASE_CONTEXT_CHANGED", "TOPOLOGY_CONTEXT_CHANGED")):
                     session.decision_conflict = True
                 feedback: dict[str, JsonValue] = {
-                    "stage": "HOST_ADMISSION",
+                    "stage": "RESOURCE" if isinstance(exc, BudgetExceeded) else "HOST_ADMISSION",
                     "code": reason.partition(":")[0],
                     "reason": reason,
                     "selected_hypotheses": list(proposal.selected_hypotheses) if proposal else [],
@@ -710,9 +701,8 @@ class TurnAdmissionService:
                         can_omit_hypothesis_refs=exploratory,
                         next_step=(
                             "Local aliases belong to their reasoning transaction. "
-                            "A permitted exploratory read may omit hypothesis_refs. Committing an "
-                            "active hypothesis can restrict reads until a valid HVA handoff. "
-                            "Use its persisted refs in a separate verify call if appropriate."
+                            "An exploratory read may omit hypothesis_refs. To reference a "
+                            "hypothesis, use its persisted Workbench reference."
                             if exploratory else
                             "Use persisted hypothesis refs. Local aliases belong to their transaction."
                         ),
@@ -934,9 +924,10 @@ class TurnAdmissionService:
             else:
                 await self.read_coordinator.execute_read(action.request)
             feedback = session.read_feedback
+            status = "OK" if feedback and feedback.status is ObservationStatus.SUCCEEDED else "FAILED"
             results.append({
                 **item,
-                "status": "OK",
+                "status": status,
                 "executed": bool(feedback is not None and not feedback.reused),
                 **self.action_receipt(action),
             })
@@ -1130,7 +1121,8 @@ class TurnAdmissionService:
             feedback = self.take_general_evidence() or {}
             status = feedback.get("status", "UNAVAILABLE")
             return {"execution_status": status, "executed": status != "REJECTED",
-                    "code": feedback.get("code")}
+                    "code": feedback.get("code"),
+                    **({"stage": feedback["stage"]} if feedback.get("stage") else {})}
         if isinstance(action, (ReadNetworkDiagnosisAction, ReadCliDiagnosisAction)):
             feedback = self.session.read_feedback
             if feedback is not None:
@@ -1182,7 +1174,7 @@ class TurnAdmissionService:
         access_options = wire.get("evidence_access_options")
         if isinstance(access_options, dict):
             wire["evidence_access_options"] = access_options = {
-                **access_options, "raw_window_available_after_dispatch": False,
+                **access_options, "new_raw_coverage_available_after_dispatch": False,
             }
 
         feedback = wire.get("evidence_access_feedback")
@@ -1258,7 +1250,7 @@ class TurnAdmissionService:
             windows, feedbacks=all_feedback,
         )
         if isinstance(access_options, dict):
-            access_options["raw_window_available_after_dispatch"] = (
+            access_options["new_raw_coverage_available_after_dispatch"] = (
                 not terminal and session.allow_model_raw_output and all(
                     remaining[resource.value] > 0 for resource in (
                         BudgetResource.MODEL_RAW_BYTES, BudgetResource.ARCHIVE_SCAN_BYTES,
@@ -1330,12 +1322,11 @@ class TurnAdmissionService:
                 continue
             if (hint := access.archived_stdout_hint(observation_id, include_incomplete=True)) is None:
                 continue
-            if end is None:
-                end = min(hint["captured_bytes"], MAX_WINDOW_BYTES)
+            requested_end = end if end is not None else hint["captured_bytes"]
             if digest := self.session.verification_handoff_windows.get(locator):
                 coverage = access.stdout_coverage(observation_id, expected_digest=digest)
                 if coverage is None or not any(
-                    left < end and start < right for left, right in coverage["unread_ranges"]
+                    left < requested_end and start < right for left, right in coverage["unread_ranges"]
                 ):
                     self.session.verification_handoff_windows.pop(locator, None)
                     continue
@@ -1344,7 +1335,7 @@ class TurnAdmissionService:
                 feedback = access.revalidate_detached(state, f"{invocation}:handoff:{index}")[0]
                 feedbacks.append({**feedback, "_projection_source": source})
                 if locator in self.session.verification_handoff_windows:
-                    staged[locator] = start, end
+                    staged[locator] = start, requested_end
         return feedbacks, staged
 
     def authorize_general_wire(self) -> None:

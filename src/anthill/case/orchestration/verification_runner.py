@@ -9,7 +9,6 @@ from json import dumps
 from sqlite3 import Error as SQLiteError
 from time import monotonic
 from typing import Literal
-from uuid import uuid4
 
 
 from anthill.case.assembly import AssembleDelegation, Assembly
@@ -110,7 +109,6 @@ from anthill.network.capabilities import (
 )
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
-from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 from anthill.network.topology_query import TopologySelection
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 
@@ -578,6 +576,7 @@ class _VerificationAssignmentSession:
 
     def stage_verifier_handoff(
         self, references: Sequence[str], span_refs: Sequence[str] = (),
+        *, projection_source: str = "HANDOFF",
     ) -> None:
         access = self.verifier_access
         if access is None:
@@ -585,15 +584,15 @@ class _VerificationAssignmentSession:
         locators = dict.fromkeys((observation_id, 0, None) for observation_id in references)
         for ref in span_refs:
             if (span := access.visible_span(ref)) is not None and span.stream == "stdout":
-                if (span.observation_id, 0, None) not in locators or span.end_byte > MAX_WINDOW_BYTES:
-                    locators[span.observation_id, span.start_byte, span.end_byte] = None
+                locators[span.observation_id, span.start_byte, span.end_byte] = None
         for observation_id, start, end in locators:
-            if (hint := access.archived_stdout_hint(observation_id, include_incomplete=True)) is None:
+            if access.archived_stdout_hint(observation_id, include_incomplete=True) is None:
                 continue
-            size = min(hint["captured_bytes"], MAX_WINDOW_BYTES)
-            state = access.prepare_handoff(observation_id, size if end is None else end, start=start)
+            state = access.prepare_handoff(observation_id, end, start=start)
             if state is not None and state[0].get("windows"):
-                self.handoff_states.append(state)
+                self.handoff_states.append((
+                    {**state[0], "_projection_source": projection_source}, *state[1:],
+                ))
 
     def start_verification(self) -> None:
         session = self.runner.session
@@ -650,7 +649,7 @@ class _VerificationAssignmentSession:
             feedbacks.append(feedback)
         for index, state in enumerate(self.handoff_states):
             prepared = access.revalidate_detached(state, f"{invocation}:handoff:{index}")[0]
-            feedbacks.append({**prepared, "_projection_source": "HANDOFF"})
+            feedbacks.append(prepared)
 
         def fits_windows(windows: list[dict]) -> bool:
             if windows:
@@ -1483,6 +1482,10 @@ class _VerificationAssignmentSession:
                         }
                     )
                     self.stage_loc_rib_projection(self.verifier_feedback)
+                    if op == READ_CLI:
+                        self.stage_verifier_handoff(
+                            (self.verifier_feedback.observation_id,), projection_source="TOOL_RESULT",
+                        )
                     return self.verifier_feedback
                 if key in self.refreshed_queries:
                     raise ContractViolation("INVESTIGATION_REFRESH_ALREADY_ATTEMPTED")
@@ -1535,6 +1538,10 @@ class _VerificationAssignmentSession:
         assert session.read_feedback is not None
         self.verifier_feedback = session.read_feedback
         self.stage_loc_rib_projection(self.verifier_feedback)
+        if op == READ_CLI and self.verifier_feedback.status is ObservationStatus.SUCCEEDED:
+            self.stage_verifier_handoff(
+                (self.verifier_feedback.observation_id,), projection_source="TOOL_RESULT",
+            )
         return self.verifier_feedback
 
     def stage_loc_rib_projection(self, feedback: ReadFeedback) -> None:
@@ -1565,7 +1572,9 @@ class _VerificationAssignmentSession:
             return "REUSED"
         changed = progress or self.verifier_access.used_spans != prior_spans
         if feedback.get("status") in {"OK", "PARTIAL"} and feedback.get("windows"):
-            return True if changed else "REUSED"
+            if not changed and action.root.operation == "restore":
+                return "RESTORED_FOLDED"
+            return changed or "REUSED"
         return rejection or changed
 
 

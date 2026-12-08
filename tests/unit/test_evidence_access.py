@@ -743,7 +743,9 @@ def test_default_first_read_and_explicit_stream_selection(archive):
     oid = record("obs:bounded", b"x" * 4300).observation_id
     access = open_access()
     first = perform(access, operation="restore", observation_ids=[oid])
-    assert first["windows"][0]["end_byte"] == 4096
+    assert [(row["start_byte"], row["end_byte"]) for row in first["windows"]] == [
+        (0, 4096), (4096, 4300),
+    ]
     assert read(access, oid, 0, 4097)["code"] == "RAW_OUTPUT_INVALID_RANGE"
     other = record("obs:streams", b"output", stderr=b"error").observation_id
     assert (

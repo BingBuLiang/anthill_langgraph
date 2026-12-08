@@ -8,11 +8,11 @@ The observation and evidence catalogs are locators. Use `look` to retrieve an au
 
 Use direct Evidence or save useful local Claims and their GROUNDS, SUPPORTS, or REFUTES relations as the investigation warrants. Claim and relation writes can survive independently of your final report. Restore archived excerpts when you need to see them again. Preserve counterevidence and important unresolved conditions.
 
-Report your independent assessment of the assigned scope using the actual basis and your reason.
+When further authorized investigation cannot resolve a material gap, use `report` with your assessment of the assigned scope, the evidence actually considered, and the unresolved conditions. Limited read coverage leaves uncertainty about anything outside that coverage.
 
 - **SUPPORTED** if the material sufficiently supports the assigned proposition.
 - **REFUTED** if it contradicts the proposition or an indispensable condition fails.
 - **PROVISIONAL** if some evidence supports it and a material gap prevents confirmation.
-- **UNDETERMINED** if there is no reliable directional judgment. Use null when no assessment was formed.
+- **UNDETERMINED** if you assessed the proposition and reached no reliable directional judgment. This can be a completed report. Use null when you formed no assessment.
 
 When supporting a full mechanism with a current counter-report, cite the reports you actually addressed in `reviewed_report_refs` and explain the response to their evidence. Use authorized read-only investigation. The Host binds report identity, assignment, target and scope.

@@ -53,9 +53,9 @@ ACCESS_LIMITS = {
     BudgetResource.ARCHIVE_SCAN_BYTES: 64 * 1024 * 1024,
     BudgetResource.MODEL_RAW_BYTES: 128 * 1024,
 }
-ROLE_RAW_TURN_BYTES = {"scoping": 8192, "general": 16384, "verifier": 12288}
-# Two verifier first-delivery turns. Does not raise the Case total.
-VERIFICATION_RAW_PROTECTION = ROLE_RAW_TURN_BYTES["verifier"] * 2
+ROLE_RAW_TURN_BYTES = dict.fromkeys(("scoping", "general", "verifier"), 32 * 1024)
+# Preserve the existing first-delivery reservation independently of the send cap.
+VERIFICATION_RAW_PROTECTION = 24 * 1024
 
 
 def coverage_principal(actor: str) -> str:
@@ -1006,6 +1006,9 @@ class EvidenceAccess:
             return {
                 **receipt.audit(identity), "text": data.decode(), "device": row.device,
                 "operation": row.operation, "captured_bytes": ref.captured_bytes,
+                **({"command": row.request.args["command"]}
+                   if row.request is not None and "command" in row.request.args else {}),
+                "truncated": ref.truncated,
                 "capture_complete": ref.capture_complete, "epoch_match": receipt.epoch_match,
                 "task_revision": receipt.task_revision, "projection_source": "REPROJECT",
             }
@@ -1025,6 +1028,7 @@ class EvidenceAccess:
         start, end = window["start_byte"], window["end_byte"]
         if (
             ref.digest != window["blob_digest"] or not 0 <= start < end <= ref.captured_bytes
+            or end - start > MAX_WINDOW_BYTES
             or window.get("epoch_match", self._epoch(row)) != self._epoch(row)
             or window.get("task_revision", self.case().task.revision) != self.case().task.revision
         ):
@@ -1091,13 +1095,10 @@ class EvidenceAccess:
                     ) or not prior.start < bounds[1] or not bounds[0] < prior.end:
                         continue
                     try:
-                        piece = self._working_piece(
-                            active_window(identity), max(prior.start, bounds[0]), min(prior.end, bounds[1]),
-                        )
+                        piece = active_window(identity)
                     except _ACCESS_ERRORS:
                         continue
-                    if piece is not None:
-                        demand.append(piece)
+                    demand.append(piece)
             projection = self.projection_bytes(feedback)
             if projection:
                 fact = self._projected_feedback(feedback)
@@ -1141,21 +1142,25 @@ class EvidenceAccess:
                 if terminal or kind == "HANDOFF":
                     for left, right in gaps:
                         if (piece := self._working_piece(window, left, right)) is not None:
-                            candidates.append((1 if kind == "HANDOFF" else 2, len(candidates), receipt,
+                            candidates.append((2 if kind == "HANDOFF" else 3, len(candidates), receipt,
                                                {**piece, "projection_source": kind}))
                     if terminal:
                         requests.append(receipt)
                         continue
-                priority = 0 if kind == "TOOL_RESULT" else (1 if kind == "HANDOFF" else 2)
+                priority = (
+                    0 if kind == "TOOL_RESULT" else 1 if (
+                        kind in {"ACCESS", "REPROJECT"} and feedback.get("operation") == "restore"
+                    ) else 2 if kind == "HANDOFF" else 3
+                )
                 candidates.append((priority, len(candidates), receipt,
                                    {**window, "projection_source": kind}))
                 requests.append(receipt)
             requested.append((feedback, requests, feedback.copy()))
 
-        # Historical order is LRU. Pinned scene stays ahead of idle ACCESS restores.
+        # Historical order is LRU. Active pins outrank incidental search excerpts.
         for identity, (_, order) in sorted(active.items(), key=lambda item: (-item[1][0], item[1][1])):
             receipt = self.receipts[identity]
-            priority = 1 if receipt.observation_id in self._pinned_captures else 3
+            priority = 2 if receipt.observation_id in self._pinned_captures else 4
             candidates.append((priority, order, receipt, identity))
 
         confirmed_locators = {receipt.locator: (identity, receipt.slice_digest)
@@ -1165,7 +1170,7 @@ class EvidenceAccess:
         selection_order = []
         omitted = []
         for priority, index, receipt, candidate in sorted(
-            candidates, key=lambda item: (item[0], 0 if item[0] == 3 else item[1]),
+            candidates, key=lambda item: (item[0], 0 if item[0] == 4 else item[1]),
         ):
             ranges = coverage.setdefault(receipt.source, [])
             bounds = ((receipt.start, receipt.end) if isinstance(candidate, str)
@@ -1173,7 +1178,7 @@ class EvidenceAccess:
             for left, right in self._range_gaps(bounds, ranges):
                 selected_end = right
                 if right - left > capacity:
-                    prefix = left + capacity if priority == 0 else left
+                    prefix = left + capacity if priority <= 1 else left
                     if prefix > left and isinstance(candidate, dict) and not candidate.get("text_lossy"):
                         data = candidate["text"].encode()
                         offset = candidate["start_byte"]
@@ -1212,7 +1217,7 @@ class EvidenceAccess:
                 if fresh > fresh_quota:
                     prefix = left
                     if (
-                        priority == 0 and fresh_quota > 0
+                        priority <= 1 and fresh_quota > 0
                         and isinstance(candidate, dict) and not candidate.get("text_lossy")
                     ):
                         data = candidate["text"].encode()
@@ -1241,7 +1246,7 @@ class EvidenceAccess:
                     and old.start < right and left < old.end
                 ]
                 display = min((order for _, order in overlaps), default=len(active) + index)
-                touched = (self._access_sequence + 1 if priority < 3 else
+                touched = (self._access_sequence + 1 if priority < 4 else
                            active[candidate][0])
                 prior = confirmed_locators.get((*receipt.source, left, right))
                 if piece.get("receipt_id") and receipt.stream == "stdout" and _substantive_text(piece["text"]):
@@ -1293,7 +1298,7 @@ class EvidenceAccess:
             feedback.update(original_feedback)
             if not receipts:
                 if feedback.get("status") == "ALREADY_IN_CONTEXT" and not terminal:
-                    feedback.update(delivery_code="EVIDENCE_WORKING_SET_UNAVAILABLE",
+                    feedback.update(status="OMITTED", code="EVIDENCE_WORKING_SET_UNAVAILABLE",
                                     ranges_in_this_request=[], undelivered_ranges=[feedback["requested_range"]])
                 elif terminal and feedback.get("requested_range"):
                     feedback.update(status="OMITTED", code="TERMINAL_NO_NEW_COVERAGE")
@@ -1310,7 +1315,13 @@ class EvidenceAccess:
                             if ref and left < receipt.end and receipt.start < right)
                 missing.extend(self._range_gaps((receipt.start, receipt.end), ranges))
             if (bounds := feedback.get("requested_range")) and len({r.source for r in receipts}) == 1:
-                missing = self._range_gaps(tuple(bounds), coverage[receipts[0].source])
+                start, end = bounds
+                ranges = coverage[receipts[0].source]
+                missing = self._range_gaps((start, end), ranges)
+                visible = [(max(left, start), min(right, end))
+                           for left, right, _ in ranges if left < end and start < right]
+                refs = ["receipt:" + ref for left, right, ref in ranges
+                        if ref and left < end and start < right]
             if len({r.source for r in receipts}) == 1:
                 receipt = receipts[0]
                 archive = (0, receipt.raw_ref.captured_bytes)
@@ -1338,15 +1349,14 @@ class EvidenceAccess:
                     and any(row["start_byte"] < end and start < row["end_byte"] for start, end in missing)
                 ), "RAW_RANGE_INCOMPLETE")
                 feedback["undelivered_ranges"] = self.merge_ranges(missing)
-                if feedback.get("status") == "ALREADY_IN_CONTEXT":
-                    feedback["delivery_code"] = reason
-                else:
-                    feedback.update(status="PARTIAL" if visible else "REJECTED", code=reason)
+                feedback.update(status="PARTIAL" if visible else "OMITTED", code=reason)
             else:
                 feedback.pop("undelivered_ranges", None)
                 if feedback.get("code") == "RAW_RANGE_INCOMPLETE":
                     feedback.update(status="OK")
                     feedback.pop("code")
+                if feedback.get("status") == "ALREADY_IN_CONTEXT":
+                    feedback["meaning"] = "The requested text is in evidence_working_set at these receipt references."
 
     def _historical_ranges(self, receipt: Receipt) -> list[tuple[int, int, str]]:
         ranges = [(other.start, other.end, identity) for identity, other in self.receipts.items()
@@ -1798,12 +1808,13 @@ class EvidenceAccess:
         self._feedback_epoch = None
         return state
 
-    def prepare_handoff(self, observation_id: str, end: int, *, start: int = 0):
-        """Stage a receiver-owned window without replacing its active tool result."""
+    def prepare_handoff(self, observation_id: str, end: int | None, *, start: int = 0):
+        """Stage a receiver-owned capture or exact window without replacing its active tool result."""
         staged = self.detach_feedback()
         try:
             self.execute(EvidenceAction(root=ReadEvidenceAction(
-                observation_ids=(observation_id,), stream="stdout", byte_range=(start, end),
+                observation_ids=(observation_id,), stream="stdout",
+                byte_range=(start, end) if end is not None else None,
             )), automatic=True)
             return self.detach_feedback()
         finally:
@@ -2154,6 +2165,7 @@ class EvidenceAccess:
             "blob_digest": ref.digest, "slice_digest": sha256(data).hexdigest(),
             "task_revision": self.case().task.revision,
             "truncated": ref.truncated, "capture_complete": ref.capture_complete,
+            "captured_bytes": ref.captured_bytes,
             "epoch_match": self._epoch(row),
             "next_byte": end if end < ref.captured_bytes else None,
             "window_limited": len(data) < len(window.data) or len(data) == MAX_WINDOW_BYTES,
@@ -2311,17 +2323,24 @@ class EvidenceAccess:
             visible_range = None
             bounds = None
             gaps = []
-            capacity_limit = MAX_WINDOW_BYTES if raw_capacity is None else min(MAX_WINDOW_BYTES, raw_capacity)
+            whole_capture = (
+                isinstance(inner, ReadEvidenceAction) and inner.byte_range is None and inner.line is None
+            )
+            capacity_limit = self.raw_turn_capacity() if raw_capacity is None else raw_capacity
+            if not whole_capture:
+                capacity_limit = min(MAX_WINDOW_BYTES, capacity_limit)
             if sources:
                 source, ref = sources[index]
                 requested_source = source, ref
                 if isinstance(inner, ReadEvidenceAction):
                     bounds = inner.byte_range
-                    if bounds is None and inner.line is None:
-                        bounds = (0, min(ref.captured_bytes, MAX_WINDOW_BYTES))
+                    if whole_capture:
+                        if not ref.captured_bytes:
+                            raise ContractViolation("EVIDENCE_ARCHIVE_STREAM_EMPTY")
+                        bounds = (0, ref.captured_bytes)
                 if bounds and (
                     not 0 <= bounds[0] < bounds[1] <= ref.captured_bytes
-                    or bounds[1] - bounds[0] > MAX_WINDOW_BYTES
+                    or (not whole_capture and bounds[1] - bounds[0] > MAX_WINDOW_BYTES)
                 ):
                     raise ContractViolation("RAW_OUTPUT_INVALID_RANGE")
                 if bounds and not automatic:
@@ -2352,7 +2371,9 @@ class EvidenceAccess:
                     )
                     unconfirmed = self._new_coverage_bytes(probe)
                 capacity = (
-                    capacity_limit if unconfirmed == 0 and bounds
+                    capacity_limit if bounds and (
+                        unconfirmed == 0 or whole_capture and unconfirmed < bounds[1] - bounds[0]
+                    )
                     else min(capacity_limit, first_delivery)
                 )
                 if not capacity:
@@ -2364,7 +2385,31 @@ class EvidenceAccess:
                         if count:
                             spent[BudgetResource.ARCHIVE_SCAN_BYTES] = count
 
-                    if gaps and visible_range["visible_ranges"]:
+                    if whole_capture:
+                        capture = self.store.raw_outputs(source.case_id).read_capture(
+                            ref.digest, ref.captured_bytes, account=account,
+                        )
+                        windows = []
+                        remaining = capacity
+                        for left, right in gaps if visible_range is not None else [bounds]:
+                            while left < right and remaining:
+                                end = min(right, left + min(MAX_WINDOW_BYTES, remaining))
+                                if end < right:
+                                    while end > left and capture[end] & 0xC0 == 0x80:
+                                        end -= 1
+                                if end == left:
+                                    break
+                                piece, used = self._window(
+                                    source, ref,
+                                    RawOutputWindow(left, capture[left:end], ref.captured_bytes),
+                                    remaining,
+                                )
+                                if used:
+                                    windows.append(piece)
+                                remaining -= used
+                                left = end
+                        details.update(windows=windows, verified_bytes=ref.captured_bytes)
+                    elif gaps and visible_range["visible_ranges"]:
                         original = self.store.read_raw_output(
                             self.case(), source.observation_id, ref.stream,
                             byte_range=(gaps[0][0], gaps[-1][1]), account=account,
@@ -2462,7 +2507,14 @@ class EvidenceAccess:
             code = _access_code(exc)
             self._feedback = {
                 "operation": op, "status": "REJECTED", "code": code,
-                "stage": "EVIDENCE_ADMISSION", "committed": False,
+                "stage": (
+                    "RESOURCE" if isinstance(exc, BudgetExceeded) or code == "EVIDENCE_ACCESS_DEADLINE"
+                    else "EVIDENCE_EXECUTION" if code in {
+                        "RAW_OUTPUT_READ_FAILED", "RAW_OUTPUT_DIGEST_MISMATCH",
+                        "RAW_OUTPUT_UNSAFE_DIRECTORY", "RAW_OUTPUT_UNSAFE_FILE",
+                    } else "EVIDENCE_ADMISSION"
+                ),
+                "committed": False,
                 "remaining": self.remaining(),
                 **(exc.feedback() if isinstance(exc, ReferenceIssue) else {}),
             }
@@ -2477,7 +2529,6 @@ class EvidenceAccess:
                     "observation_id": source.observation_id, "stream": ref.stream,
                     "captured_bytes": ref.captured_bytes, "available_range": [0, ref.captured_bytes],
                     "max_window_bytes": MAX_WINDOW_BYTES,
-                    "default_restore_range": [0, min(ref.captured_bytes, MAX_WINDOW_BYTES)],
                 }
             if code in {"RAW_CAPTURE_OUTSIDE_ASSIGNMENT", "PEER_VIEW_PROJECTION_UNAVAILABLE",
                         "LOC_RIB_PROJECTION_UNAVAILABLE",

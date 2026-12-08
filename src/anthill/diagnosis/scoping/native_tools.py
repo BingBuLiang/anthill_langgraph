@@ -188,7 +188,7 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
             parameters["required"] = ["operation", *parameters.get("required", [])]
         definitions_tool = {"type": "function", "function": {
             "name": "look",
-            "description": "Search archived captures or restore a Host-folded window.",
+            "description": "Search archived material or restore missing text. Omit range selectors to restore a capture.",
             "parameters": compact_schema(schema),
         }}
         definitions.append(definitions_tool)

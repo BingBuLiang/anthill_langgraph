@@ -468,6 +468,18 @@ class GeneralDiagnosisAgent:
             candidate_key: str | None = None,
         ) -> DiagnosisStop | None:
             nonlocal consecutive_rejections, correction, admission_feedback, closing_after_rejection
+            remaining = remaining_calls()
+            if stop_code is not None:
+                record_correction({
+                    "diagnosis_revision": revision, "phase": "TERMINAL",
+                    "retryable": False, "remaining_llm_calls": remaining, "detail": list(details),
+                })
+                return DiagnosisStop(
+                    "LLM_CALL_BUDGET_EXHAUSTED" if stop_code == "LLM_LAST_CALL" and remaining == 0
+                    else stop_code, reason,
+                    interaction_error=str(details[0].get("code") or details[0].get("error_type")
+                                          or "TERMINAL_ACTION_REJECTED"),
+                )
             consecutive_rejections += 1
             signature = frozenset(
                 dumps([action_kind, candidate_key, *(item.get(key) for key in (
@@ -492,7 +504,6 @@ class GeneralDiagnosisAgent:
                 else 1
             )
             repeated = prior_repeats >= max_repeats
-            remaining = remaining_calls()
             reference_retry = action_kind == CognitionRecorded.kind and any(
                 item.get("invalid_refs") and item.get("stage") == "HOST_ADMISSION" for item in details
             )
@@ -500,14 +511,14 @@ class GeneralDiagnosisAgent:
                          or consecutive_rejections >= MAX_CONSECUTIVE_REJECTIONS)
             recovery_call = replanning or settle_delivery
             closing = (
-                native and (exhausted or recovery_call) and stop_code is None
+                native and (exhausted or recovery_call)
                 and remaining is not None
                 and remaining > 0 and revision + 1 < self._max_turns
             )
             retryable = (
                 not recovery_call and (not repeated or reference_retry)
                 and consecutive_rejections < MAX_CONSECUTIVE_REJECTIONS
-                and stop_code is None and remaining != 0
+                and remaining != 0
                 and all(item.get("retryable", True) is not False for item in details)
             )
             action_blocked = retryable and max_repeats > 1 and prior_repeats >= 1
@@ -551,18 +562,11 @@ class GeneralDiagnosisAgent:
             if closing:
                 closing_after_rejection = str(correction["closing_reason"])
                 return None
-            if stop_code is not None:
-                return DiagnosisStop(
-                    "LLM_CALL_BUDGET_EXHAUSTED" if stop_code == "LLM_LAST_CALL" and remaining == 0
-                    else stop_code, reason,
-                    interaction_error=str(details[0].get("code") or details[0].get("error_type")
-                                          or "TERMINAL_ACTION_REJECTED"),
-                )
             if exhausted:
                 return DiagnosisStop("DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED", reason)
             if remaining == 0:
                 return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", reason)
-            return DiagnosisStop(stop_code or (
+            return DiagnosisStop((
                 "DIAGNOSIS_HOST_ADMISSION_FAILED"
                 if any(item.get("responsibility") == "HOST" for item in details)
                 else "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
@@ -658,11 +662,8 @@ class GeneralDiagnosisAgent:
                                 replanning = current["replanning"] = True
                                 stop_code = None
                             if stop_code:
+                                begin_settlement()
                                 current.update(final_turn=True, required_stop=stop_code)
-                                omitted = current.pop("evidence_working_set", ())
-                                current["remaining_after_planned_dispatch"]["MODEL_RAW_BYTES"] += (
-                                    sum(len(row["text"].encode()) for row in omitted)
-                                )
                             _expose_native_actions(
                                 current,
                                 delivery,
@@ -771,23 +772,10 @@ class GeneralDiagnosisAgent:
                         rejected_exchange,
                         skipped_native_calls,
                         tool_calls,
-                        tool_failure,
                         tool_result,
                     )
                     calls = tool_calls(message)
                     try:
-                        if awaiting_material and not replanning and (
-                            delivery_stop := required_stop()
-                        ) is not None:
-                            if any(
-                                call["function"]["name"] != "respond"
-                                for call in calls
-                            ):
-                                raise tool_failure(
-                                    delivery_stop, "tool_calls",
-                                    "Delivery did not restore the investigation.",
-                                )
-                            stop_code = delivery_stop
                         actions = diagnosis_native_actions(
                             calls, tools,
                             audit=lambda data, dispatch=delivery: record_tool_arguments({
@@ -800,6 +788,31 @@ class GeneralDiagnosisAgent:
                     except ModelCallFailed as exc:
                         native_exchange = rejected_exchange("Previous diagnosis action.", message, calls, exc)
                         raise
+                    if stop_code is None and awaiting_material and not replanning and (
+                        delivery_stop := required_stop()
+                    ) is not None:
+                        # Confirmation can settle pending progress after the model has
+                        # already seen the investigation menu. Preserve that distinction.
+                        if any(action is not None and not isinstance(action, (ConcludeAction, AbstainAction))
+                               for action in actions):
+                            results = [
+                                receipts.get(call["id"]) or {
+                                    "call_id": call["id"], "tool": call["function"]["name"],
+                                    "status": "SKIPPED", "executed": False, "code": delivery_stop,
+                                }
+                                for call in calls
+                            ]
+                            record_tool_batch({
+                                "role": "diagnosis.general", "invocation": delivery.invocation,
+                                "response_calls": len(calls), "executed": 0, "results": results,
+                            })
+                            native_exchange = [
+                                {"role": "user", "content": "Previous diagnosis action."}, message,
+                                *(tool_result(row["call_id"], row) for row in results),
+                            ]
+                            admission_feedback = correction = None
+                            continue
+                        stop_code = delivery_stop
                     pool = []
                     observes = []
                     valid_indices = [index for index, action in enumerate(actions) if action is not None]
@@ -890,17 +903,6 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", "LLM call budget exhausted.")
             except ModelCallFailed as exc:
                 if str(exc).startswith("INVALID_MODEL_OUTPUT:"):
-                    if stop_code is not None and remaining_calls() == 0:
-                        record_correction({
-                            "diagnosis_revision": revision, "retryable": False,
-                            "remaining_llm_calls": 0, "detail": list(exc.detail),
-                        })
-                        return DiagnosisStop(
-                            ("LLM_CALL_BUDGET_EXHAUSTED"
-                             if stop_code == "LLM_LAST_CALL" else stop_code),
-                            "The terminal response failed admission on the last model call.",
-                            interaction_error=exc.code,
-                        )
                     admission_feedback = None if native_exchange else f"Correct the previous action. {exc}"
                     details = exc.detail or ({
                         "stage": "MODEL_SCHEMA_VALIDATION", "error_type": "INVALID_MODEL_OUTPUT",
@@ -1031,6 +1033,9 @@ class GeneralDiagnosisAgent:
                 issue = admission_feedback if isinstance(admission_feedback, dict) else {}
                 reason = str(issue.get("reason", admission_feedback))
                 code = str(issue.get("code", reason.partition(":")[0]))
+                if issue.get("stage") == "RESOURCE" and stop_code is None:
+                    correction = None
+                    continue
                 admission_feedback = {
                     **issue, "code": code, "reason": reason, "committed": False,
                     "committed_hypothesis_refs": committed_hypothesis_refs(),

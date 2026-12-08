@@ -238,6 +238,11 @@ class ModelVerificationPlanner:
                 payload["available_tools"] = sorted(exposed)
                 if "observe" not in exposed:
                     payload.pop("executable_read_targets", None)
+                elif "READ_CLI" in payload["executable_read_targets"]:
+                    payload["cli_read_examples"] = (
+                        "Listed CLI commands are examples. You may choose other work within your "
+                        "Assignment's read-only scope. Each command is checked when submitted."
+                    )
                 if "observe" not in exposed:
                     for capability in payload["context"].get("available_capabilities", ()):
                         capability.pop("parameters", None)
@@ -562,7 +567,8 @@ class ModelVerificationPlanner:
         if progress.closing_reason:
             payload["closing_reason"] = progress.closing_reason
             payload["action_contract"] = (
-                "Conclude with the available tools in this response and use delivered evidence."
+                "Use report with the available evidence and unresolved conditions. "
+                "Use UNDETERMINED when the evidence supports no reliable directional judgment."
             )
         return payload
 

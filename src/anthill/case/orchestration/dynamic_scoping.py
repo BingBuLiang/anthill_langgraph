@@ -45,7 +45,6 @@ from anthill.diagnosis.scoping.native_tools import (
 )
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.frr import READ_LLDP_NEIGHBORS
-from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 
@@ -821,12 +820,9 @@ async def investigate_structure(
                     if hint is not None:
                         evidence_feedback = {"status": "AVAILABLE", "archive": hint}
                         if raw_room and accesses_left > 0:
-                            archived_size = hint["captured_bytes"]
-                            assert isinstance(archived_size, int)
-                            size = min(archived_size, MAX_WINDOW_BYTES)
                             request = EvidenceAction.model_validate({
                                 "operation": "restore", "observation_ids": [observation_id],
-                                "stream": "stdout", "byte_range": [0, size],
+                                "stream": "stdout",
                             })
                             access.execute(
                                 request, raw_capacity=raw_room,

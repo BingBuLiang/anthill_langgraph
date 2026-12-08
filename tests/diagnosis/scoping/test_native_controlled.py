@@ -264,9 +264,10 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
             return {"observation_ids": [oid], "stream": "stdout", "captured_bytes": 6000}
         def execute(self, action, **_):
             row = action.root
+            assert row.byte_range is None and row.line is None
             self.pending = {"status": "OK", "windows": [{
-                "text": "x" * row.byte_range[1], "observation_id": row.observation_ids[0],
-                "stream": "stdout", "start_byte": 0, "end_byte": row.byte_range[1],
+                "text": "x" * 4096, "observation_id": row.observation_ids[0],
+                "stream": "stdout", "start_byte": 0, "end_byte": 4096,
             }]}
         def detach_feedback(self): return self.pending, {}, None
         def raw_turn_capacity(self): return 8192

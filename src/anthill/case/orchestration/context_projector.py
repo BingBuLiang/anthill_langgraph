@@ -735,6 +735,8 @@ class DiagnosisContextProjector:
                 view["conclusion_readiness"][hypothesis_ref] = {
                     "eligible_hva_report_refs": sorted(refs),
                     "full_mechanism_refutation_refs": sorted(refutations),
+                    **({"independent_full_mechanism": "NO_APPLICABLE_REPORT_DELIVERED"}
+                       if latest is None else {}),
                     "e_gate": (
                         "SATISFIED" if refs else "CONTESTED" if refutations
                         else "REQUIRES_INDEPENDENT_HVA_REPORT"
@@ -812,7 +814,9 @@ class DiagnosisContextProjector:
                     and self.verification_calls() > 2
                     and bool(state.hypotheses)
                 ),
-                "target_devices": list[JsonValue](verification_devices),
+                "authorized_focus_devices": list[JsonValue](verification_devices),
+                "potential_observation_operations": list[JsonValue](sorted(allowed_reads))
+                if read_unavailable is None else [],
             },
             "authorized_network_operations": list[JsonValue](sorted(allowed_reads))
             if read_unavailable is None else [],

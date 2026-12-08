@@ -59,7 +59,7 @@ class SearchEvidenceAction(StrictModel):
 
 
 class ReadEvidenceAction(StrictModel):
-    """Restore a Host-folded capture window, optionally narrowed by bytes or line."""
+    """Restore a capture. Omit byte and line selectors to let the Host deliver it in windows."""
 
     model_config = {"json_schema_extra": {
         "not": {"required": ["line", "byte_range"],
@@ -71,7 +71,7 @@ class ReadEvidenceAction(StrictModel):
     stream: OutputStream | None = None
     byte_range: tuple[Offset, Offset] | None = Field(
         default=None,
-        description="Nonempty half-open byte interval within the displayed max_window_bytes. Omit when using line.",
+        description="Optional half-open byte interval of at most 4096 bytes for an exact excerpt.",
     )
     line: int | None = Field(default=None, ge=1, description="One-based location. Omit when using byte_range.")
     before: int = Field(default=0, ge=0, le=100)

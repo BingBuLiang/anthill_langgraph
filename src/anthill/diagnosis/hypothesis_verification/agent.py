@@ -130,6 +130,8 @@ class HypothesisVerificationAgent:
                 result = self._inspect_evidence(action.request)
                 if result == "REUSED":
                     return None, None, True, False
+                if result == "RESTORED_FOLDED":
+                    return result, None, False, False
                 if isinstance(result, str):
                     resource = result.endswith("_EXHAUSTED")
                     return None, result, False, resource
@@ -189,6 +191,8 @@ class HypothesisVerificationAgent:
             feedback, issue, repeated, resource = await self._investigation_action(
                 assignment, action,
             )
+            if feedback == "RESTORED_FOLDED":
+                return "EXECUTED", None, None, None
             if issue:
                 gaps.add(issue)
             if isinstance(feedback, ReadFeedback):

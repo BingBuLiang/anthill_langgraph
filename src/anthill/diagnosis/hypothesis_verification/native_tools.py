@@ -34,15 +34,16 @@ from anthill.diagnosis.agents.native_tools import (
 _ACTIONS = {
     "claim": (ClaimAction, ClaimAction.__doc__),
     "relate": (RelateAction, RelateAction.__doc__),
-    "look": (InspectEvidenceAction, "Search archived captures or restore a Host-folded window."),
+    "look": (InspectEvidenceAction, ""),
     "learn": (LoadSkillAction, "Use newly loaded guidance in a later response."),
     "request_discovery": (RequestDiscoveryAction, "Request scoped discovery of missing structure."),
     "request_scope": (RequestVerificationScope, "Request additional devices within the parent Case authority."),
     "report": (
         ReportVerification,
-        "Evaluate the assigned proposition. State the judgment and its key evidence in a short rationale "
-        "(maximum 1200 characters). List gaps separately in unresolved. Cite delivered evidence or "
-        "eligible claims in basis_refs. Use null when you have no evaluation.",
+        "Report your independent assessment when further authorized investigation cannot resolve the gap. "
+        "Cite delivered evidence or eligible claims in basis_refs and list gaps in unresolved. "
+        "A completed assessment may be PROVISIONAL or UNDETERMINED. "
+        "Use null when you have no evaluation.",
     ),
 }
 _KINDS = {"report": "REPORT_VERIFICATION", "request_scope": "REQUEST_VERIFICATION_SCOPE",
@@ -51,9 +52,7 @@ _KINDS = {"report": "REPORT_VERIFICATION", "request_scope": "REQUEST_VERIFICATIO
 
 def _action_tool(name: str, model: type, description: str) -> dict:
     if name in {"learn", "look"}:
-        tool = base_native_tool(name, diagnosis=True)
-        tool["function"]["description"] += " " + description
-        return tool
+        return base_native_tool(name, diagnosis=True)
     tool = function_tool(name, model, description, "kind")
     tool["function"]["parameters"] = compact_schema(
         tool["function"]["parameters"],

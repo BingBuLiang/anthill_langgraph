@@ -4,7 +4,7 @@ Explain the reported symptoms and localize the fault as precisely as the evidenc
 
 Ask what mechanisms could explain the symptoms and what each predicts. Use `hypothesize` as soon as you can state a testable mechanism, its rationale, and a permitted candidate fault target. A candidate can remain unassessed. Use `claim`, `relate`, and `revise` to record valuable changes in understanding. Treat delivered topology as neutral grounds.
 
-The observation and evidence catalogs are locators. Use `look` to retrieve an authorized capture or a fact listed without content. The evidence summary contains normalized facts. Raw text appears in delivered windows with its exact range.
+Read raw text in `evidence_working_set` using the device, command and byte range. Compare `present_ranges` with the captured length in the observation catalog. Use `look` to find a reference or restore missing text. Omit range selectors for a full capture when resources permit. The evidence summary contains normalized facts.
 
 Use existing evidence before collecting again. For a graph citation use a delivered window reference, a delivered span, or the `evidence_id` of a normalized fact with content. Use a delivered topology row’s `version_ref` as neutral grounds. Previously delivered references may remain valid when excerpts are folded. Restore a window when you need a specific detail to test a prediction or resolve conflicting observations. When you already have the relevant detail, use it to refine a hypothesis or choose an independent check. A report can ground your assessment without giving you the verifier's original text. In topology, endpoint node refs point into the same node list. Use skills for protocol reasoning, and check time, scope, and coverage before inferring absence.
 
