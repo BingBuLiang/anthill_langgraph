@@ -40,6 +40,15 @@ class DiagnosisActionExecutor:
         if defer_progress:
             # The caller settles progress after all independent items have run.
             return new_material
+        feedback = session.access.take_feedback(consume=False) or {}
+        status = feedback.get("status")
+        restored_folded = (
+            action.root.operation == "restore"
+            and status in {"OK", "PARTIAL"}
+            and bool(feedback.get("windows"))
+            and not new_material
+        )
+        mechanical = status == "REJECTED"
         if isinstance(action.root, SearchEvidenceAction) and session.access.exhausted_empty_search:
             self.progress.note_stall(
                 action.root.model_dump(mode="json", exclude_none=True), "EMPTY_ARCHIVE_SEARCH"
@@ -49,7 +58,9 @@ class DiagnosisActionExecutor:
             self.progress.pending_evidence_progress = True
             self.progress.pending_metadata_delivery = not session.access.has_pending_raw
             return new_material
-        self.progress.record_progress(outcome="EVIDENCE_ACCESS")
+        self.progress.record_progress(
+            outcome="EVIDENCE_ACCESS", freeze=restored_folded or mechanical, had_error=mechanical,
+        )
         return new_material
 
     def execute_load_skill(self, proposal: SkillLoadProposal, *, defer_progress: bool = False) -> str:

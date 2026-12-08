@@ -73,10 +73,8 @@ from anthill.contracts.errors import (
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import (
     EvidenceAction,
-    InspectMaterialAction,
     ReadEvidenceAction,
     SearchEvidenceAction,
-    SelectStructureAction,
 )
 from anthill.contracts.goals import (
     ReportVerification,
@@ -996,15 +994,9 @@ class _VerificationAssignmentSession:
             if not observes:
                 return
             observations = {row.observation_id for row in self.visible_rows()}
-            if isinstance(query, (ReadEvidenceAction, SearchEvidenceAction, SelectStructureAction)):
+            if isinstance(query, (ReadEvidenceAction, SearchEvidenceAction)):
                 if not set(query.observation_ids) <= observations:
                     raise PermissionDenied("VERIFICATION_BATCH_OBSERVATION_NOT_VISIBLE")
-            elif isinstance(query, InspectMaterialAction):
-                visible = observations | {row.evidence_id for row in self.visible_evidence()}
-                if self.verifier_access is not None:
-                    visible.update(row.span_id for row in self.verifier_access.spans(limit=None))
-                if query.ref not in visible:
-                    raise PermissionDenied("VERIFICATION_BATCH_REFERENCE_NOT_VISIBLE")
             return
         if isinstance(action, ReadCliAction):
             proposal = action.request
@@ -1345,7 +1337,6 @@ class _VerificationAssignmentSession:
                             and row.fact.get("kind") in ROUTE_PROJECTION_KINDS
                         ][-12:],
                         "remaining": self.verifier_access.remaining(),
-                        "get_cognition_graph": True,
                         "query_topology": True,
                     }
                     if self.verifier_access
@@ -1555,9 +1546,7 @@ class _VerificationAssignmentSession:
             and capture.get("capture") == "PREFIX_AND_MORE_SPECIFICS"
             and capture.get("requested_semantics") == "exact_prefix"
         ):
-            self.inspect_verifier(EvidenceAction(root=InspectMaterialAction(
-                ref=feedback.observation_id,
-            )))
+            self.verifier_access.publish_route_projection(feedback.observation_id)
 
     def inspect_verifier(self, action: EvidenceAction) -> bool | str:
         assert self.verifier_access is not None

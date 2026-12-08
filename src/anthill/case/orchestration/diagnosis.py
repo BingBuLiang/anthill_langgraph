@@ -224,6 +224,9 @@ async def run_diagnosis(
                 execute_pool_batch=lambda calls, revision, invocation, rejected: admission.execute_pool_batch(
                     actions, calls, revision, invocation, had_rejection=rejected,
                 ),
+                execute_observe_batch=lambda calls, revision, invocation, rejected: admission.execute_observe_batch(
+                    calls, revision, invocation, had_rejection=rejected,
+                ),
                 review_turn=admission.review_turn,
                 review_native_action=admission.review_native_action,
                 review_reasoning=lambda delta, revision, stop, call, defer: admission.review_reasoning(

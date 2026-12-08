@@ -77,7 +77,7 @@ def perform(session, **params):
 
 
 def read(session, oid, start, end):
-    return perform(session, operation="read", observation_ids=[oid], stream="stdout",
+    return perform(session, operation="restore", observation_ids=[oid], stream="stdout",
                    byte_range=(start, end))
 
 
@@ -116,54 +116,6 @@ def test_rejected_read_audits_target_without_raw_content(archive):
     assert "obs:restricted" not in str(event)
     assert "private raw content" not in str(event)
     assert "observation_id_sha256" not in feedback
-
-
-def test_working_set_refreshes_only_explicit_ranges_and_retains_display_order(archive):
-    record, open_access, _, _ = archive
-    session = open_access()
-    session.epochs = ContextEpochs(config_epoch="old")
-    for index, device in enumerate(("CE", "CE2", "CE3")):
-        record(f"obs:{index}", b"0123456789", device=device)
-        send(session, f"collect:{index}", read(session, f"obs:{index}", 0, 10))
-    feedback = read(session, "obs:0", 0, 10)
-    assert feedback["status"] == "ALREADY_IN_CONTEXT" and not feedback.get("windows")
-    for index in range(5):
-        windows = send(session, f"followup:{index}", *([feedback] if not index else []))
-        assert [row["observation_id"] for row in windows] == ["obs:0", "obs:1", "obs:2"]
-    session.raw_turn_bytes = 20
-    windows = send(session, "pressure")
-    assert [row["observation_id"] for row in windows] == ["obs:0", "obs:2"]
-    session.raw_turn_bytes = 30
-    assert [row["observation_id"] for row in session.select_working_set([])] == ["obs:0", "obs:2"]
-    assert session.delivered_answer_receipts("obs:1")
-    recalled = read(session, "obs:1", 0, 10)
-    assert recalled["status"] == "OK"
-    windows = send(session, "recall", recalled)
-    assert [row["observation_id"] for row in windows] == ["obs:0", "obs:2", "obs:1"]
-
-
-@pytest.mark.parametrize("capacity, count", [(8192, 2), (16384, 4), (32768, 6)])
-def test_working_set_byte_capacity_and_utf8(archive, capacity, count):
-    record, open_access, _, _ = archive
-    session = open_access()
-    session.epochs = ContextEpochs(config_epoch="old")
-    session.raw_turn_bytes = capacity
-    for index in range(6):
-        data = (f"{index}é" + "a").encode() * 1024
-        oid = f"obs:{index}"
-        record(oid, data)
-        send(session, f"diag:{index}", read(session, oid, 0, len(data)))
-    windows = session.select_working_set([])
-    assert [row["observation_id"] for row in windows] == [
-        f"obs:{index}" for index in range(6 - count, 6)
-    ]
-    assert sum(len(row["text"].encode()) for row in windows) == 4096 * count
-    quota = BudgetResource.MODEL_RAW_BYTES
-    before = session.budget.used[quota]
-    session.budget.limits[quota] = before + count * 4096
-    session.dispatch_working_set("dispatch", windows)
-    assert session.select_working_set([]) == []
-    assert session.budget.used[quota] - before == count * 4096
 
 
 @pytest.mark.parametrize("length", [2048, 2049, 2832, 4096])
@@ -267,7 +219,7 @@ def test_detached_feedback_preserves_each_window_until_delivery(archive):
     session = open_access()
     states = []
     for oid in ("obs:first", "obs:second"):
-        assert session.execute(EvidenceAction.model_validate({"operation": "read", "observation_ids": [oid],
+        assert session.execute(EvidenceAction.model_validate({"operation": "restore", "observation_ids": [oid],
             "stream": "stdout", "byte_range": [0, 5]}))
         states.append(session.detach_feedback())
     ids = [state[0]["windows"][0]["receipt_id"] for state in states]
@@ -284,7 +236,7 @@ def test_detached_feedback_rechecks_revoked_raw_permission(archive):
     record, open_access, _, _ = archive
     record("obs:first", b"first substantive result")
     session = open_access()
-    session.execute(EvidenceAction.model_validate({"operation": "read", "observation_ids": ["obs:first"],
+    session.execute(EvidenceAction.model_validate({"operation": "restore", "observation_ids": ["obs:first"],
         "stream": "stdout", "byte_range": [0, 5]}))
     state = session.detach_feedback()
     session.permits_raw = lambda *_: False
@@ -299,32 +251,16 @@ def test_detached_feedback_is_not_acknowledged_by_later_rejection(archive):
     record, open_access, _, _ = archive
     record("obs:first", b"first substantive result")
     session = open_access()
-    assert session.execute(EvidenceAction.model_validate({"operation": "read", "observation_ids": ["obs:first"],
+    assert session.execute(EvidenceAction.model_validate({"operation": "restore", "observation_ids": ["obs:first"],
         "stream": "stdout", "byte_range": [0, 5]}))
     state = session.detach_feedback()
     identity = state[0]["windows"][0]["receipt_id"]
-    assert not session.execute(EvidenceAction.model_validate({"operation": "read", "observation_ids": ["obs:missing"],
+    assert not session.execute(EvidenceAction.model_validate({"operation": "restore", "observation_ids": ["obs:missing"],
         "stream": "stdout", "byte_range": [0, 5]}))
     assert session.rejection_code is not None
     assert identity not in session.receipts
     send(session, "scoping:2", session.revalidate_detached(state)[0])
     assert identity in session.receipts
-
-
-def test_inventory_paginates_committed_historical_sources(archive):
-    record, open_access, _, _ = archive
-    for index in range(14):
-        record(f"obs:{index}", b"valid stream")
-    session = open_access(False)
-    filters = {"operation": "list_observations", "device": "ce", "stream": "stdout",
-               "capability": "READ_DEVICE_CONFIG"}
-    first = perform(session, **filters)
-    second = perform(session, **filters, cursor=first["next_cursor"])
-    assert len(first["observations"]) == 12 and len(second["observations"]) == 2
-    assert second["observations"][-1]["epoch_match"] == "HISTORICAL"
-    assert second["next_cursor"] is None
-    assert perform(session, **(filters | {"device": "ISP"}),
-                   cursor=first["next_cursor"])["code"] == "EVIDENCE_CURSOR_MISMATCH"
 
 
 def test_search_overlap_cursor_and_actual_read_budget(archive):
@@ -393,30 +329,6 @@ def test_cross_agent_span_identity_and_overlap_preserve_receipt_scope(archive):
     assert not original.overlaps(original.model_copy(update={"start_byte": 16, "end_byte": 24}))
 
 
-def test_invalid_utf8_structure_pages_do_not_skip_or_grant_receipts(archive):
-    record, open_access, _, _ = archive
-    data = b"router bgp 65000\n description " + b"\xff" * 9000 + b"\n!\n"
-    record("obs:invalid", data)
-    session = open_access()
-    query = dict(operation="select_structure", observation_ids=["obs:invalid"], stream="stdout",
-                 kind="config_block", anchor_byte=0)
-    cursor, position = None, 0
-    while True:
-        response = perform(session, **query, cursor=cursor)
-        assert response["status"] == "OK"
-        window = response["windows"][0]
-        assert window["start_byte"] == position
-        position = window["end_byte"]
-        assert position > window["start_byte"]
-        assert window["receipt_id"] is None and window["text_lossy"] is True
-        session.delivered(response, "test")
-        assert not session.receipts
-        cursor = response["next_cursor"]
-        if cursor is None:
-            break
-    assert position == data.index(b"!\n")
-
-
 def test_legacy_span_identity_reused_only_after_authorized_delivery(archive):
     from hashlib import sha256
     from json import dumps
@@ -451,7 +363,6 @@ def test_legacy_span_identity_reused_only_after_authorized_delivery(archive):
         assert len(tx.spans(case.case_id)) == 1
     denied = open_access(actor="denied")
     denied.permits_raw = lambda *_: False
-    assert perform(denied, operation="inspect", ref=legacy_id)["status"] == "REJECTED"
     with pytest.raises(ContractViolation, match="EVIDENCE_WINDOW_NOT_DELIVERED"):
         cite(denied, receipt)
 
@@ -480,60 +391,6 @@ def test_conflicting_legacy_span_source_is_rejected(archive):
     session.delivered(feedback, "test")
     with pytest.raises(ContractViolation, match="EVIDENCE_LEGACY_SPAN_CONFLICT"):
         cite(session, feedback["windows"][0]["receipt_id"])
-
-
-def test_large_structure_selection_is_contiguous_and_delivered(archive):
-    record, open_access, store, case = archive
-    prefix = b"hostname CE\n!\n"
-    block = b"router bgp 65000\n" + b" neighbor 192.0.2.1 description \xe6\x8e\xa5\xe5\x8f\xa3\n" * 1200
-    suffix = b"!\ninterface eth0\n description other\n!\n"
-    data = prefix + block + suffix
-    record("obs:large", data)
-    session = open_access()
-    session.epochs = ContextEpochs(config_epoch="old")
-    query = dict(operation="select_structure", observation_ids=["obs:large"], stream="stdout",
-                 kind="config_block", anchor_byte=len(prefix) + 30)
-    pages = []
-    cursor = None
-    while True:
-        response = perform(session, **query, cursor=cursor)
-        assert response["status"] == "OK"
-        assert response["structure_range"] == [len(prefix), len(prefix) + len(block)]
-        window = response["windows"][0]
-        assert window["text"].encode() == data[window["start_byte"]:window["end_byte"]]
-        session.delivered(response, "test")
-        pages.append(window)
-        cursor = response["next_cursor"]
-        if cursor is None:
-            break
-    assert b"".join(page["text"].encode() for page in pages) == block
-    assert all(a["end_byte"] == b["start_byte"] for a, b in zip(pages, pages[1:]))
-    receipt = pages[0]["receipt_id"]
-    with pytest.raises(ContractViolation, match="EVIDENCE_WINDOW_TOO_WIDE"):
-        cite(session, receipt, (pages[0]["start_byte"], pages[1]["end_byte"]))
-    span = cite(session, receipt, (len(prefix), len(prefix) + 16))
-    other = open_access(actor="verifier")
-    other.store = SQLiteDomainStore(store.path)
-    selected = perform(other, operation="inspect", ref=span.span_id)
-    assert selected["windows"][0]["text"].encode() == data[len(prefix):len(prefix) + 16]
-    assert store.path.exists() and case.case_id
-
-
-def test_json_structure_uses_exact_byte_offsets_and_rejects_invalid(archive):
-    record, open_access, _, _ = archive
-    data = ('{"outer": [{"name": "接口", "value": "}\\\"{"}, {"n": 2}]}').encode()
-    record("obs:json", data)
-    session = open_access()
-    anchor = data.index("接口".encode())
-    response = perform(session, operation="select_structure", observation_ids=["obs:json"],
-                       stream="stdout", kind="json_object", anchor_byte=anchor)
-    start, end = response["structure_range"]
-    assert data[start:end].startswith(b'{"name"')
-    assert response["windows"][0]["text"].encode() == data[start:end]
-    record("obs:bad", b'{"name": 1')
-    rejected = perform(session, operation="select_structure", observation_ids=["obs:bad"],
-                       stream="stdout", kind="json_object", anchor_byte=2)
-    assert rejected["code"] == "RAW_OUTPUT_JSON_INVALID"
 
 
 def test_retention_requires_delivery_contiguous_range_and_matching_bytes(archive, monkeypatch):
@@ -572,11 +429,17 @@ def test_retention_requires_delivery_contiguous_range_and_matching_bytes(archive
     retained = cite(session, receipt, (1, 7))
     assert cite(session, receipt, (1, 7)) == retained
     other = open_access(actor="verifier")
-    selected = perform(other, operation="inspect", ref=retained.span_id)
+    selected = perform(
+        other, operation="restore", observation_ids=[observation.observation_id],
+        stream="stdout", byte_range=(1, 7),
+    )
     assert selected["windows"][0]["text"] == "ine on"
     (blob,) = Path(store.path.parent).rglob(retained.blob_digest)
     blob.write_bytes(b"x" * observation.raw_output_refs[0].captured_bytes)
-    rejected = perform(other, operation="inspect", ref=retained.span_id)
+    rejected = perform(
+        other, operation="restore", observation_ids=[observation.observation_id],
+        stream="stdout", byte_range=(1, 7),
+    )
     assert rejected["code"] == "RAW_OUTPUT_DIGEST_MISMATCH"
     with pytest.raises(ContractViolation, match="RAW_OUTPUT_DIGEST_MISMATCH"):
         cite(session, receipt)
@@ -605,7 +468,7 @@ def test_action_schema_rejects_agent_authority_fields():
     for key in ("case_id", "digest", "path", "actor"):
         with pytest.raises(ValidationError):
             EvidenceAction.model_validate({
-                "operation": "read", "observation_ids": ["obs:1"], "stream": "stdout",
+                "operation": "restore", "observation_ids": ["obs:1"], "stream": "stdout",
                 "byte_range": [0, 1], key: "fake",
             })
 
@@ -658,7 +521,7 @@ def test_identical_window_bytes_are_new_for_each_observation_until_delivered(arc
 
     def stage(observation):
         action = EvidenceAction.model_validate({
-            "operation": "read", "observation_ids": [observation.observation_id],
+            "operation": "restore", "observation_ids": [observation.observation_id],
             "stream": "stdout", "byte_range": [0, len(data)],
         })
         novel = session.execute(action)
@@ -718,43 +581,12 @@ def test_working_set_preserves_each_authorized_stream_without_granting_answer_ba
     access = open_access()
     access.epochs = ContextEpochs(config_epoch="old")
     for stream in ("stdout", "stderr"):
-        feedback = perform(access, operation="read", observation_ids=[row.observation_id],
+        feedback = perform(access, operation="restore", observation_ids=[row.observation_id],
                            stream=stream, byte_range=(0, 12))
         send(access, stream, feedback)
     windows = access.select_working_set([])
     assert [window["stream"] for window in windows] == ["stdout", "stderr"]
     assert access.delivered_answer_receipts(row.observation_id) == (f"receipt:{windows[0]['receipt_id']}",)
-
-
-def test_visibility_partitions_capacity_closure_and_subrange(archive):
-    record, open_access, _, _ = archive
-    source = record("obs:visible", b"x" * 4785)
-    session = open_access()
-    session.epochs = ContextEpochs(config_epoch="old")
-    first = send(session, "first", read(session, source.observation_id, 0, 2048))
-    send(session, "second", read(session, source.observation_id, 2048, 4096))
-    assert read(session, source.observation_id, 2048, 4096)["status"] == "ALREADY_IN_CONTEXT"
-    session.raw_turn_bytes = 2048
-    feedback = read(session, source.observation_id, 2048, 4096)
-    windows = session.select_working_set([feedback])
-    assert feedback["archive_visibility"] == {
-        "captured_bytes": 4785, "max_window_bytes": 4096, "in_context": [[2048, 4096]],
-        "evicted": [[0, 2048]], "unread": [[4096, 4785]],
-    }
-    session.dispatch_working_set("smaller", windows)
-    session.confirm_working_set("smaller", windows)
-    receipt = first[0]["receipt_id"]
-    assert cite(session, receipt, (640, 980)).end_byte == 980
-    assert cite(session, receipt, (2000, 2050)).end_byte == 2050
-    with pytest.raises(ContractViolation, match="EVIDENCE_WINDOW_NOT_DELIVERED"):
-        cite(session, windows[0]["receipt_id"], (4000, 4200))
-    recalled = read(session, source.observation_id, 0, 2048)
-    assert recalled["status"] == "OK"
-    tail = read(session, source.observation_id, 4096, 4785)
-    sent = send(session, "terminal", recalled, tail, terminal=True)
-    assert [(row["start_byte"], row["end_byte"]) for row in sent] == [(4096, 4785)]
-    session.permits_observation = lambda _: False
-    assert read(session, source.observation_id, 0, 2048)["code"] == "OBSERVATION_OUTSIDE_ASSIGNMENT"
 
 
 @pytest.mark.parametrize("capacity", [12, 25])
@@ -897,16 +729,16 @@ def test_default_first_read_and_explicit_stream_selection(archive):
     record, open_access, _, _ = archive
     oid = record("obs:bounded", b"x" * 4300).observation_id
     access = open_access()
-    first = perform(access, operation="read", observation_ids=[oid])
+    first = perform(access, operation="restore", observation_ids=[oid])
     assert first["windows"][0]["end_byte"] == 4096
     assert read(access, oid, 0, 4097)["code"] == "RAW_OUTPUT_INVALID_RANGE"
     other = record("obs:streams", b"output", stderr=b"error").observation_id
     assert (
-        perform(access, operation="read", observation_ids=[other])["code"]
+        perform(access, operation="restore", observation_ids=[other])["code"]
         == "EVIDENCE_STREAM_AMBIGUOUS"
     )
     assert (
-        perform(access, operation="read", observation_ids=[other], stream="stderr")["windows"][0][
+        perform(access, operation="restore", observation_ids=[other], stream="stderr")["windows"][0][
             "text"
         ]
         == "error"
@@ -929,7 +761,7 @@ def test_wire_seen_is_independent_by_capture_stream_actor_and_completeness(archi
                 payload["context_pack"]["observation_summary"][0]["raw_output_refs"]}
 
     send(sender, "gda:stdout", read(sender, source.observation_id, 0, len(data)))
-    pending = perform(sender, operation="read", observation_ids=[source.observation_id],
+    pending = perform(sender, operation="restore", observation_ids=[source.observation_id],
                       stream="stderr", byte_range=(0, len(data)))["windows"]
     streams = wire(sender, source, pending)
     assert (streams["stdout"]["seen"], streams["stdout"]["visibility"]) == ("FULL", "FOLDED")

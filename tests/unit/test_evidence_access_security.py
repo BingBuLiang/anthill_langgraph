@@ -126,7 +126,7 @@ def test_detached_feedback_rejects_changed_complete_epoch_with_same_match(archiv
     record, access, store, _ = archive
     observation = record("obs:detached-epoch", b"alpha beta")
     session = access()
-    session.execute(EvidenceAction.model_validate({"operation": "read", "observation_ids": [observation.observation_id],
+    session.execute(EvidenceAction.model_validate({"operation": "restore", "observation_ids": [observation.observation_id],
                                                    "stream": "stdout", "byte_range": [0, 5]}))
     state = session.detach_feedback()
     assert state[0]["status"] == "OK" and state[1]
@@ -147,7 +147,7 @@ def test_feedback_without_receipt_rejects_changed_epoch(archive, operation, deta
     session = access()
     params = {"observation_ids": [observation.observation_id], "stream": "stdout"}
     if operation == "read":
-        params.update(operation="read", byte_range=[0, 12])
+        params.update(operation="restore", byte_range=[0, 12])
     else:
         query = "missing" if operation == "empty_search" else "alpha"
         params.update(operation="search", query=query)
@@ -217,7 +217,7 @@ def test_ordinary_raw_basis_requires_actual_delivery_to_the_same_actor(archive) 
     observation = record("obs:ordinary-basis", b"physical interface is up")
     session = access()
     response = perform(
-        session, operation="read", observation_ids=[observation.observation_id],
+        session, operation="restore", observation_ids=[observation.observation_id],
         stream="stdout", line=1,
     )
     receipt_id = response["windows"][0]["receipt_id"]
@@ -239,7 +239,7 @@ def perform(session, **params):
 def delivered_window(session, observation_id: str, start: int, end: int, invocation: str):
     """Read a window and acknowledge real delivery; return the promoted receipt id."""
     response = perform(
-        session, operation="read", observation_ids=[observation_id], stream="stdout",
+        session, operation="restore", observation_ids=[observation_id], stream="stdout",
         byte_range=(start, end),
     )
     (window,) = response["windows"]
@@ -304,7 +304,7 @@ def test_unread_window_cannot_be_retained(archive) -> None:
     observation = record("obs:unread", b"alpha beta gamma")
     session = access()
     response = perform(
-        session, operation="read", observation_ids=[observation.observation_id],
+        session, operation="restore", observation_ids=[observation.observation_id],
         stream="stdout", byte_range=(0, 5),
     )
     # 只“看过”没有“投递进模型上下文” → 回执不转正，不能留证。
@@ -318,7 +318,7 @@ def test_receipt_with_altered_text_is_not_promoted(archive) -> None:
     observation = record("obs:altered", b"alpha beta gamma")
     session = access()
     response = perform(
-        session, operation="read", observation_ids=[observation.observation_id],
+        session, operation="restore", observation_ids=[observation.observation_id],
         stream="stdout", byte_range=(0, 5),
     )
     receipt_id = response["windows"][0]["receipt_id"]
@@ -375,23 +375,13 @@ def test_receipt_content_change_is_rejected(archive, monkeypatch) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Span 的伪造 / 来源变更 / 摘要变更 / UTF-8 边界
+# 来源变更 / 摘要变更 / UTF-8 边界
 # --------------------------------------------------------------------------- #
-def test_forged_span_id_is_rejected(archive) -> None:
-    record, access, _, _ = archive
-    record("obs:forged", b"alpha beta gamma")
-    session = access()
-    assert perform(session, operation="inspect", ref="span:" + "0" * 64)["code"] == (
-        "EVIDENCE_SPAN_NOT_FOUND"
-    )
-
-
-def test_span_source_change_is_rejected(archive, monkeypatch) -> None:
+def test_restore_source_change_is_rejected(archive, monkeypatch) -> None:
     record, access, store, _ = archive
     observation = record("obs:span-source", b"alpha beta gamma")
     session = access()
-    window = delivered_window(session, observation.observation_id, 0, 5, "diag:1")
-    span = cite(session, window["receipt_id"])["span"]
+    delivered_window(session, observation.observation_id, 0, 5, "diag:1")
 
     original = store.authorized_raw_ref
 
@@ -400,26 +390,11 @@ def test_span_source_change_is_rejected(archive, monkeypatch) -> None:
         return row, ref.model_copy(update={"digest": "1" * 64})
 
     monkeypatch.setattr(store, "authorized_raw_ref", drifted)
-    # 来源引用已不是当初留证的那份归档 → 旧 Span 不得被静默消费。
-    assert perform(session, operation="inspect", ref=span["span_id"])["code"] == (
-        "EVIDENCE_SPAN_RANGE_MISMATCH"
+    rejected = perform(
+        session, operation="restore", observation_ids=[observation.observation_id],
+        stream="stdout", byte_range=(0, 5),
     )
-
-
-def test_span_digest_change_is_rejected(archive, monkeypatch) -> None:
-    record, access, store, _ = archive
-    observation = record("obs:span-digest", b"alpha beta gamma")
-    session = access()
-    window = delivered_window(session, observation.observation_id, 0, 5, "diag:1")
-    span = cite(session, window["receipt_id"])["span"]
-
-    def swapped(*_args, **_kwargs):
-        return RawOutputWindow(0, b"ALPHA", len(b"alpha beta gamma"))
-
-    monkeypatch.setattr(store, "read_raw_output", swapped)
-    assert perform(session, operation="inspect", ref=span["span_id"])["code"] == (
-        "EVIDENCE_SPAN_DIGEST_MISMATCH"
-    )
+    assert rejected["status"] == "REJECTED"
 
 
 def test_retain_rejects_non_utf8_boundary(archive) -> None:
@@ -477,18 +452,18 @@ def test_span_access_is_case_local(archive) -> None:
     span = cite(session, window["receipt_id"])["span"]
 
     cross = access(case_record=other)
-    assert perform(cross, operation="inspect", ref=span["span_id"])["code"] == (
-        "EVIDENCE_SPAN_NOT_FOUND"
-    )
     cross_read = perform(
-        cross, operation="read", observation_ids=[observation.observation_id],
+        cross, operation="restore", observation_ids=[observation.observation_id],
         stream="stdout", byte_range=(0, 5),
     )
     assert cross_read["status"] == "REJECTED"
     assert cross_read["code"] == "RAW_OUTPUT_OBSERVATION_NOT_COMMITTED"
     assert cross.delivered_answer_receipts(observation.observation_id) == ()
-    # 原 Case 内仍可访问（证明拒绝来自 Case 隔离本身）。
-    assert perform(session, operation="inspect", ref=span["span_id"])["status"] == "OK"
+    restored = perform(
+        session, operation="restore", observation_ids=[observation.observation_id],
+        stream="stdout", byte_range=(0, 5),
+    )
+    assert restored["status"] in {"OK", "ALREADY_IN_CONTEXT"}
 
 
 def test_uncommitted_observation_is_not_accessible(archive) -> None:
@@ -496,7 +471,7 @@ def test_uncommitted_observation_is_not_accessible(archive) -> None:
     record("obs:pending", b"alpha beta gamma", committed=False)
     session = access()
     response = perform(
-        session, operation="read", observation_ids=["obs:pending"], stream="stdout",
+        session, operation="restore", observation_ids=["obs:pending"], stream="stdout",
         byte_range=(0, 5),
     )
     assert response["status"] == "REJECTED"
@@ -544,14 +519,20 @@ def test_restored_material_is_reauthorized_and_reverified(tmp_path, archive) -> 
         )
 
     restored = reopened_session(case)
-    assert perform(restored, operation="inspect", ref=span["span_id"])["status"] == "OK"
+    assert perform(
+        restored, operation="restore", observation_ids=[observation.observation_id],
+        stream="stdout", byte_range=(0, 5),
+    )["status"] == "OK"
 
     # 调用方自带一份被改写过的 TaskContract：存储中的冻结契约才是权威。
     widened = case.model_copy(
         update={"task": case.task.model_copy(update={"readable_devices": {"CE", "ISP"}})}
     )
     forged = reopened_session(widened)
-    response = perform(forged, operation="inspect", ref=span["span_id"])
+    response = perform(
+        forged, operation="restore", observation_ids=[observation.observation_id],
+        stream="stdout", byte_range=(0, 5),
+    )
     assert response["status"] == "REJECTED"
     assert response["code"] == "RAW_OUTPUT_CASE_CONTEXT_MISMATCH"
 
@@ -567,7 +548,10 @@ def test_archived_blob_tampering_is_not_consumable(archive) -> None:
 
     (blob,) = Path(store.path.parent).rglob(span["blob_digest"])
     blob.write_bytes(b"ALPHA" + b" " * (len(b"alpha beta gamma") - 5))
-    rejected = perform(session, operation="inspect", ref=span["span_id"])
+    rejected = perform(
+        session, operation="restore", observation_ids=[observation.observation_id],
+        stream="stdout", byte_range=(0, 5),
+    )
     assert rejected["status"] == "REJECTED"
     assert rejected["code"] == "RAW_OUTPUT_DIGEST_MISMATCH"
 
@@ -577,7 +561,7 @@ def test_evidence_action_schema_has_no_digest_or_case_fields() -> None:
     for field in ("case_id", "digest", "path", "actor", "blob_digest"):
         try:
             EvidenceAction.model_validate({
-                "operation": "read", "observation_ids": ["obs:1"], "stream": "stdout",
+                "operation": "restore", "observation_ids": ["obs:1"], "stream": "stdout",
                 "byte_range": [0, 1], field: "x",
             })
         except ValueError:

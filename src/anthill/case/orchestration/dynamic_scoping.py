@@ -16,7 +16,7 @@ from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
-from anthill.contracts.evidence_access import EvidenceAction, InspectMaterialAction
+from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.scoping import (
     ScopingTopologyUpdate,
     ScopingGoal,
@@ -651,9 +651,7 @@ async def investigate_structure(
                 if isinstance(turn, ScopingInspectEvidence):
                     request = turn.request.root
                     refs = tuple(getattr(request, "observation_ids", ()))
-                    if isinstance(request, InspectMaterialAction):
-                        refs += (request.ref,)
-                    raw_only = request.operation in {"search", "read", "select_structure"}
+                    raw_only = request.operation in {"search", "restore"}
                     if (
                         name == "look" and reference_snapshot is not None and access is not None
                         and (access.allow_text or not raw_only)
@@ -699,7 +697,7 @@ async def investigate_structure(
                 unavailable_resource = BudgetResource.EVIDENCE_ACCESS
             elif raw_room == 0 and access and access.allow_text and (
                 isinstance(turn, ScopingInspectEvidence)
-                and turn.request.operation in {"read", "search", "select_structure"}
+                and turn.request.operation in {"restore", "search"}
             ):
                 unavailable_resource = BudgetResource.MODEL_RAW_BYTES
             if unavailable_resource is not None:
@@ -826,7 +824,7 @@ async def investigate_structure(
                             assert isinstance(archived_size, int)
                             size = min(archived_size, MAX_WINDOW_BYTES)
                             request = EvidenceAction.model_validate({
-                                "operation": "read", "observation_ids": [observation_id],
+                                "operation": "restore", "observation_ids": [observation_id],
                                 "stream": "stdout", "byte_range": [0, size],
                             })
                             access.execute(

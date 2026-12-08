@@ -125,6 +125,8 @@ class DiagnosisSession:
     verification_handoff_windows: dict[tuple[str, int, int | None], str] = field(
         default_factory=dict
     )
+    # Fresh observe captures Host must pin on the next workbench. Not a Pool query queue.
+    observe_window_pins: list[str] = field(default_factory=list)
     completed_reports: dict[str, VerificationReport] = field(default_factory=dict)
     def read_seconds(self) -> float:
         remaining = self.read_deadline - monotonic()

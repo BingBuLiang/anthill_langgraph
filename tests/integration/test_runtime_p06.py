@@ -12,57 +12,6 @@ from anthill.contracts.enums import BudgetResource, CaseStatus
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 
-@pytest.mark.parametrize("strict", [False, True])
-async def test_reasoning_then_delegation_requires_separate_responses(tmp_path, monkeypatch, strict):
-    gda = hva = 0
-    hypothesis = {
-        "ref": "local:H", "mechanism": "A BGP policy filters the prefix.",
-        "rationale": "The scoped report is compatible with filtering.",
-    }
-    goal = {
-        "goal": {
-            "mode": "premise",
-            "question": "Does the inbound policy filter the prefix?",
-            "related_hypotheses": ["H"],
-        },
-        "targets": [{"device": "CE"}],
-    }
-
-    def provider(request):
-        nonlocal gda, hva
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        messages = wire["messages"]
-        payload = json.loads(messages[-1]["content"])
-        if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
-            hva += 1
-            return tools_reply("report", {"status": None, "rationale": "No tested policy evidence."})
-        gda += 1
-        if gda == 1:
-            assert "parallel_tool_calls" not in wire
-            return tools_reply("propose_hypotheses", {"hypotheses": [hypothesis]}, ("verify_open", goal))
-        if gda == 2:
-            receipts = list(sdk_feedback(messages).items())
-            assert [call_id for call_id, _ in receipts] == ["call-0", "call-1"]
-            assert [row["code"] for _, row in receipts] == ["SINGLE_ACTION_REQUIRED"] * 2
-            assert not payload["committed_hypothesis_refs"]
-            assert hva == 0
-            return tools_reply("propose_hypotheses", {"hypotheses": [hypothesis]})
-        if gda == 3:
-            assert payload["committed_hypothesis_refs"] == ["H"]
-            return tools_reply("verify_open", goal)
-        assert payload["feedback"]["stop_reason"] == "AGENT_STOPPED"
-        return tools_reply("abstain", {"reason": "No grounded mechanism."})
-
-    result, store = await run_case(tmp_path, monkeypatch, provider, first_action_batch=not strict)
-    assert result.status is CaseStatus.ABSTAINED
-    assert len(events(result, "verification_requested")) == 1
-    assert not [row for row in events(result, "native_tool_batch") if row["role"] == "diagnosis.general"]
-    budget = recover_diagnosis_trace(store, result.case_id)["budgets"]["VERIFICATION"]
-    assert budget["used"]["LLM_CALL"] == 1 + gda + hva
-    assert not budget["pending_leases"]
-
 
 @pytest.mark.parametrize("with_prior", [False, True])
 async def test_report_rejects_inline_judgments_and_preserves_committed_work(

@@ -560,6 +560,8 @@ class DiagnosisReadCoordinator:
         fresh_raw = await self.commit_read(pending[1], "diagnosis.general", session.read_seconds())
         feedback = session.read_feedback
         assert feedback is not None
+        if fresh_raw and (oid := getattr(feedback, "observation_id", None)):
+            session.observe_window_pins.append(oid)
         if feedback.status is ObservationStatus.PERMISSION_DENIED:
             self.progress.note_stall(self.read_identity(proposal), "PERMISSION_DENIED")
         else:

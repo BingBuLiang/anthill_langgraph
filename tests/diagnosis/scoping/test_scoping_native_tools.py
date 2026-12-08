@@ -76,9 +76,14 @@ def test_action_rechecks_device_operation_pair_and_stale_availability():
 def test_evidence_and_return_keep_existing_contract_validation():
     state = ScopingToolAvailability({}, evidence_available=True)
     action = scoping_native_action(
-        "look", {"request": {"operation": "list_observations"}}, state
+        "look", {"request": {"operation": "search", "observation_ids": ["obs:1"], "query": "vrrp"}},
+        state,
     )
-    assert action.request.root.operation == "list_observations"
+    assert action.request.root.operation == "search"
+    with pytest.raises((ValueError, ValidationError)):
+        scoping_native_action(
+            "look", {"request": {"operation": "list_observations"}}, state,
+        )
     with pytest.raises(ValidationError):
         scoping_native_action("handoff", {"answered": True}, state)
     result = scoping_native_action("handoff", {"unresolved": ["unknown path"]}, state)

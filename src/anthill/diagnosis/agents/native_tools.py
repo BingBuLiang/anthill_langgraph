@@ -257,7 +257,19 @@ def cognition_action(name: str, arguments: dict) -> SubmitClaims:
 
 
 _BATCH_READ_TOOLS = {"observe", "learn", "look", "explore"}
-_BATCH_EVIDENCE_QUERIES = {"inspect", "list_observations", "search", "read", "get_cognition_graph"}
+_BATCH_EVIDENCE_QUERIES = {"search", "restore"}
+_LOOK_OPERATIONS = frozenset({"search", "restore"})
+OBSERVE_BATCH_LIMIT = 5
+
+
+def restrict_look_request(definitions: dict, request_name: str) -> None:
+    """look is search + restore. Topology stays on explore."""
+    request = definitions[request_name]
+    mapping = request["discriminator"]["mapping"]
+    keep = {op: mapping[op] for op in _LOOK_OPERATIONS if op in mapping}
+    request["discriminator"]["mapping"] = keep
+    refs = set(keep.values())
+    request["oneOf"] = [row for row in request["oneOf"] if row.get("$ref") in refs]
 
 
 def validate_native_actions[T](
@@ -283,9 +295,11 @@ def validate_native_actions[T](
     rejection = f"Received {', '.join(names)}. Choose one {role} tool and wait for its result."
     if split_hint:
         rejection += " " + split_hint
-    if not first_action or (check_batch is None and not all(
-        name in _BATCH_READ_TOOLS or name not in exposed for name in names
-    )):
+    observe_only = all(name == "observe" or name not in exposed for name in names)
+    read_only_batch = all(name in _BATCH_READ_TOOLS or name not in exposed for name in names)
+    if observe_only:
+        pass
+    elif not read_only_batch and (not first_action or check_batch is None):
         raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", rejection)
 
     def bind_item(index: int, call: dict) -> T:
@@ -347,7 +361,7 @@ def skipped_native_calls(calls: list[dict]) -> list[dict]:
     return [
         {
             "call_id": call["id"], "tool": call["function"]["name"],
-            "status": "SKIPPED", "executed": False, "code": "FIRST_ACTION_ONLY",
+            "status": "SKIPPED", "executed": False, "code": "FOLLOWUP_REQUIRED",
             "next_step": "Review the first result and submit this action separately if still needed.",
         }
         for call in calls[1:]
@@ -398,9 +412,7 @@ def function_tool(name: str, model: type[BaseModel], description: str, *bound_fi
     schema = model.model_json_schema()
     if name == "look":
         definitions = schema.pop("$defs")
-        request = definitions["EvidenceAction"]
-        variant = request["discriminator"]["mapping"].pop("query_topology")
-        request["oneOf"] = [row for row in request["oneOf"] if row.get("$ref") != variant]
+        restrict_look_request(definitions, "EvidenceAction")
         schema["$defs"] = referenced_definitions(schema, definitions)
     for field in bound_fields:
         schema["properties"].pop(field, None)
@@ -561,7 +573,7 @@ def suppress_delivered_fact_duplicates(view: dict, *feedbacks: object) -> dict:
 
 _BASE_TOOLS = {
     "learn": (SkillLoadProposal, "Discover or load a relevant skill."),
-    "look": (InspectEvidenceAction, "Inspect authorized evidence or query the reasoning graph."),
+    "look": (InspectEvidenceAction, "Search archived captures or restore a Host-folded window."),
     "explore": (QueryTopologyAction, QueryTopologyAction.__doc__ or ""),
 }
 
@@ -621,6 +633,11 @@ def base_native_request(name: str, arguments: dict):
         action = validate_arguments(InspectEvidenceAction, arguments, kind="INSPECT_EVIDENCE")
         if action.request.operation == "query_topology":
             raise tool_failure("USE_TOPOLOGY_TOOL", "request.operation", "Use explore for topology.")
+        if action.request.operation not in _LOOK_OPERATIONS:
+            raise tool_failure(
+                "LOOK_OPERATION_UNAVAILABLE", "request.operation",
+                "look only searches or restores archived capture windows.",
+            )
         return action.request
     return validate_arguments(model, arguments)
 

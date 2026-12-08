@@ -34,7 +34,7 @@ from anthill.diagnosis.agents.native_tools import (
 _ACTIONS = {
     "claim": (ClaimAction, ClaimAction.__doc__),
     "relate": (RelateAction, RelateAction.__doc__),
-    "look": (InspectEvidenceAction, "Use returned locators to find relevant excerpts."),
+    "look": (InspectEvidenceAction, "Search archived captures or restore a Host-folded window."),
     "learn": (LoadSkillAction, "Use newly loaded guidance in a later response."),
     "request_discovery": (RequestDiscoveryAction, "Request scoped discovery of missing structure."),
     "request_scope": (RequestVerificationScope, "Request additional devices within the parent Case authority."),
@@ -122,10 +122,10 @@ def check_verification_batch(actions: tuple[VerificationAction, ...]) -> None:
     if len(updates) > 1 or len(reports) > 1 or (
         reports and len(actions) != 1
     ) or (len(actions) > 1 and not reports and (
-        len(reads) > 4 or len(updates) + len(reads) != len(actions)
+        len(reads) > 5 or len(updates) + len(reads) != len(actions)
     )):
         raise tool_failure(
             "INVALID_VERIFICATION_BATCH", "tool_calls",
-            "Use up to four independent investigations and at most one cognition update. "
+            "Use up to five independent investigations and at most one cognition update. "
             "Submit REPORT and authorization requests separately.",
         )

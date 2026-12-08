@@ -594,7 +594,6 @@ class DiagnosisContextProjector:
                         "raw_text_authorized": session.allow_model_raw_output,
                         "remaining": projection_access.remaining(),
                         "query_topology": True,
-                        "get_cognition_graph": goal is None,
                     }
                     if projection_access
                     else {}
@@ -811,6 +810,7 @@ class DiagnosisContextProjector:
                     verification_devices
                     and not session.archive_failed
                     and self.verification_calls() > 2
+                    and bool(state.hypotheses)
                 ),
                 "target_devices": list[JsonValue](verification_devices),
             },
@@ -854,7 +854,7 @@ class DiagnosisContextProjector:
                     continue
                 archive = True
                 if coverage["unread_ranges"]:
-                    paths.append("Inspect a relevant uncovered range of an authorized archive.")
+                    paths.append("Restore a Host-folded window of an authorized archive.")
                     break
         collection = self._recovery_can_collect(context)
         if collection:
@@ -862,6 +862,7 @@ class DiagnosisContextProjector:
         if (
             (material or archive or collection)
             and self.verification_calls() > 2
+            and bool(context.epistemic_state.hypotheses)
             and set(context.investigation_scope.observation_targets)
             & session.case.task.readable_devices - session.case.task.denied_read_devices
         ):

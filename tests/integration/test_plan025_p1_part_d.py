@@ -80,7 +80,11 @@ async def test_repeated_invalid_evidence_and_unauthorized_read_remain_blocked(tm
     ))
     outcome = await app.start(command("case:partd:terminal"))
     assert outcome.status is CaseStatus.ABSTAINED, outcome.rendered_answer
-    assert any(row.get("code") == "READ_NOT_AUTHORIZED" for row in model.feedback)
+    assert any(
+        (row.get("payload") or {}).get("admission_issue", {}).get("code") == "READ_NOT_AUTHORIZED"
+        for row in outcome.diagnosis_trace
+        if row.get("kind") == "diagnosis_turn_rejected"
+    )
     assert model.attempts == 3
     assert outcome.diagnosis_trace[-1]["payload"]["stop_code"] == (
         "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"

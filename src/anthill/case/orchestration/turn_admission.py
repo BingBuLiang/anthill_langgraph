@@ -137,6 +137,7 @@ class TurnAdmissionService:
     pending_pool_metadata: set[str] = dataclass_field(default_factory=set, init=False)
     reasoning_receipt: dict[str, JsonValue] = dataclass_field(default_factory=dict, init=False)
     processed_pool_batches: set[str] = dataclass_field(default_factory=set, init=False)
+    processed_observe_batches: set[str] = dataclass_field(default_factory=set, init=False)
 
     def _require_response_snapshot(
         self, tx: DomainTransaction | None = None, *, check_evidence: bool = True,
@@ -746,8 +747,8 @@ class TurnAdmissionService:
                     ]
                     feedback["new_observation"] = False
                     feedback["next_step"] = (
-                        "Use look to inspect the existing archived observation, "
-                        "or investigate a different material gap."
+                        "The capture is already archived. Use the workbench window, "
+                        "or look restore if Host folded it."
                     )
                 verdict = _AdmissionVerdict(reason=reason, feedback=feedback)
         if verdict is not None:
@@ -803,6 +804,7 @@ class TurnAdmissionService:
         has_pending_coverage = False
         empty_search = None
         ran_query = False
+        restored_folded = False
         results: list[dict] = []
         for (call_id, name, action), known_cursor in zip(calls, known_cursors, strict=True):
             item = {"call_id": call_id, "tool": name, "executed": False}
@@ -867,6 +869,13 @@ class TurnAdmissionService:
             assert state is not None
             self.pool_feedback[call_id] = invocation, state, new_material
             status = state[0]["status"]
+            if (
+                getattr(action.request.root, "operation", None) == "restore"
+                and status in {"OK", "PARTIAL"}
+                and bool(state[0].get("windows"))
+                and not new_material
+            ):
+                restored_folded = True
             results.append({
                 **item, "status": status, "executed": status != "REJECTED",
                 "access_attempted": True,
@@ -877,6 +886,7 @@ class TurnAdmissionService:
         knowledge = (self.pool_reasoning_progress.pop(invocation, None) or set()) | (
             session.skill_state.knowledge_refs() - previous_skills
         )
+        had_error = had_rejection or any(row["status"] in {"SKIPPED", "REJECTED"} for row in results)
         if has_pending_coverage:
             self.pending_pool_knowledge = knowledge or set()
             self.progress.pending_evidence_progress = True
@@ -884,8 +894,52 @@ class TurnAdmissionService:
             self.progress.record_progress(
                 outcome="EVIDENCE_ACCESS" if ran_query else "COGNITION_COMMITTED",
                 committed_knowledge=knowledge,
-                had_error=had_rejection or any(row["status"] in {"SKIPPED", "REJECTED"} for row in results),
+                freeze=restored_folded or had_error,
+                had_error=had_error,
             )
+        return results
+
+    async def execute_observe_batch(
+        self,
+        calls: tuple[tuple[str, str, ReadNetworkDiagnosisAction | ReadCliDiagnosisAction], ...],
+        revision: int,
+        invocation: str,
+        had_rejection: bool = False,
+    ) -> list[dict]:
+        if invocation in self.processed_observe_batches:
+            raise ContractViolation("OBSERVE_BATCH_ALREADY_PROCESSED")
+        if not calls:
+            raise ContractViolation("OBSERVE_BATCH_REQUIRES_READS")
+        self.processed_observe_batches.add(invocation)
+        session = self.session
+        results: list[dict] = []
+        hard_stop = None
+        for call_id, name, action in calls:
+            item = {"call_id": call_id, "tool": name, "executed": False}
+            hard_stop = hard_stop or self.progress.hard_stop()
+            if session.read_seconds() <= 0:
+                hard_stop = "LLM_CASE_DEADLINE"
+            if hard_stop is not None:
+                results.append({**item, "status": "SKIPPED", "code": hard_stop})
+                continue
+            issue = self.review_turn(action, revision, None, tool_call=(invocation, call_id))
+            if issue is not None:
+                code = issue.get("code") if isinstance(issue, dict) else str(issue).partition(":")[0]
+                results.append({**item, "status": "REJECTED", "code": code, "issue": issue})
+                if code in {"CASE_REVISION_CONFLICT", "DIAGNOSIS_READ_SCOPE_CHANGED"}:
+                    hard_stop = "OBSERVE_BATCH_CONTEXT_CHANGED"
+                continue
+            if isinstance(action, ReadCliDiagnosisAction):
+                await self.read_coordinator.execute_cli_read(action.request)
+            else:
+                await self.read_coordinator.execute_read(action.request)
+            feedback = session.read_feedback
+            results.append({
+                **item,
+                "status": "OK",
+                "executed": bool(feedback is not None and not feedback.reused),
+                **self.action_receipt(action),
+            })
         return results
 
     def note_general_delivery(
@@ -926,7 +980,7 @@ class TurnAdmissionService:
                 session.require_current_model_context()
             first_event = len(session.trace.events)
             windows = payload.get("evidence_working_set", [])
-            new_refs = list(session.access.confirm_working_set(invocation, windows, fold_idle=True))
+            new_refs = list(session.access.confirm_working_set(invocation, windows, fold_idle=False))
             new_refs.extend(session.access.delivered(feedback, invocation))
             metadata_delivered = (
                 self.progress.pending_metadata_delivery and isinstance(feedback, dict)
@@ -947,24 +1001,35 @@ class TurnAdmissionService:
             if self.progress.pending_evidence_progress:
                 self.progress.pending_evidence_progress = False
                 self.progress.pending_metadata_delivery = False
-                if new_refs or metadata_delivered:
-                    self.progress.consecutive_stalls = 0
                 settle = self.progress.verification_settlement
                 self.progress.verification_settlement = None
                 settle = settle or partial(
                     self.progress.record_progress, outcome="EVIDENCE_ACCESS",
                     committed_knowledge=self.pending_pool_knowledge,
                 )
+                window_events = [
+                    event["payload"] for event in session.trace.events[first_event:]
+                    if event["kind"] == "evidence_window_delivered"
+                    and isinstance(event.get("payload"), dict)
+                ]
+                new_bytes = sum(
+                    amount for row in window_events
+                    if row.get("epoch_match") == "MATCH"
+                    and isinstance(amount := row.get("new_coverage_bytes"), int)
+                )
+                restored_folded = any(
+                    row.get("epoch_match") == "MATCH"
+                    and row.get("new_coverage_bytes") == 0
+                    and row.get("projection_source") == "ACCESS"
+                    for row in window_events
+                )
+                substantive = metadata_delivered or new_bytes > 0
+                if substantive:
+                    self.progress.consecutive_stalls = 0
                 settle(
-                    new_material=bool(new_refs) or metadata_delivered,
-                    confirmed_coverage_bytes=sum(
-                        amount
-                        for event in session.trace.events[first_event:]
-                        if event["kind"] == "evidence_window_delivered"
-                        and isinstance(row := event["payload"], dict)
-                        and row.get("epoch_match") == "MATCH"
-                        and isinstance(amount := row.get("new_coverage_bytes"), int)
-                    ),
+                    new_material=substantive,
+                    confirmed_coverage_bytes=new_bytes,
+                    freeze=restored_folded and not substantive,
                 )
                 self.pending_pool_knowledge.clear()
             if ref := session.access.delivered_inspected_evidence(feedback):
@@ -1223,33 +1288,42 @@ class TurnAdmissionService:
     ) -> tuple[list[dict], dict[tuple[str, int, int | None], tuple[int, int]]]:
         access = self.session.access
         assert access is not None
-        locators = dict.fromkeys(self.session.verification_handoff_windows)
+        locators: dict[tuple[str, int, int | None], str] = {
+            key: "HANDOFF" for key in self.session.verification_handoff_windows
+        }
         sources = {row.observation_id: row for row in self.session.committed_observations}
-        # The handoff already includes structured facts and archive locators.
-        # Give the recipient one fresh sample under its own authorization.
-        if (
-            scoping_preview and access.raw_turn_capacity()
-            and (handoff := self.projector.general_scoping) is not None
-            and handoff.delegation_id != self.scoping.delivered_scoping_id
+        raw_observations = {
+            row.observation_id for row in self.session.ledger.active_for_case(self.session.case.case_id)
+            if row.fact.get("kind") == "raw_cli"
+        }
+        excluded = self.session.case.task.excluded_fault_targets
+
+        def pin_capture(observation_id: str, source: str) -> None:
+            locators.setdefault((observation_id, 0, None), source)
+
+        if scoping_preview and access.raw_turn_capacity() and (
+            (handoff := self.projector.general_scoping) is not None
         ):
-            raw_observations = {
-                row.observation_id for row in self.session.ledger.active_for_case(self.session.case.case_id)
-                if row.fact.get("kind") == "raw_cli"
-            }
-            for row in reversed(self.session.committed_observations):
+            for row in self.session.committed_observations:
                 if (
-                    row.observation_id in handoff.observation_refs
-                    and row.observation_id in raw_observations
+                    row.observation_id in raw_observations
                     and row.status is ObservationStatus.SUCCEEDED
                     and self.session.permits_general_source(row)
                     and access.archived_stdout_hint(row.observation_id)
+                    and (
+                        row.observation_id in handoff.observation_refs
+                        or row.device in excluded
+                    )
                 ):
-                    locators.setdefault((row.observation_id, 0, None), None)
-                    break
+                    pin_capture(row.observation_id, "HANDOFF")
+        for observation_id in dict.fromkeys(self.session.observe_window_pins):
+            pin_capture(observation_id, "TOOL_RESULT")
+        self.session.observe_window_pins.clear()
         feedbacks = []
         staged = {}
         for index, locator in enumerate(locators):
             observation_id, start, end = locator
+            source = locators[locator]
             row = sources.get(observation_id)
             if row is None or not self.session.permits_general_source(row):
                 continue
@@ -1267,7 +1341,7 @@ class TurnAdmissionService:
             state = access.prepare_handoff(observation_id, end, start=start)
             if state is not None:
                 feedback = access.revalidate_detached(state, f"{invocation}:handoff:{index}")[0]
-                feedbacks.append({**feedback, "_projection_source": "HANDOFF"})
+                feedbacks.append({**feedback, "_projection_source": source})
                 if locator in self.session.verification_handoff_windows:
                     staged[locator] = start, end
         return feedbacks, staged

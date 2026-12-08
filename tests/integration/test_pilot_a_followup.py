@@ -81,13 +81,13 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
     assert "oneOf" in ea_def
     assert ea_def["discriminator"]["propertyName"] == "operation"
 
-    # Mutually exclusive byte_range + line in read
+    # Mutually exclusive byte_range + line in restore
     with pytest.raises(ValidationError) as exc_info:
         DiagnosisTurn.model_validate({
             "action": {
                 "kind": "INSPECT_EVIDENCE",
                 "request": {
-                    "operation": "read",
+                    "operation": "restore",
                     "observation_ids": ["obs:1"],
                     "stream": "stdout",
                     "byte_range": [0, 800],
@@ -97,16 +97,16 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
         })
     details = _validation_detail(exc_info.value)
     assert details[0]["error_type"] == "evidence_read_window_conflict"
-    assert details[0]["field_path"] == "action.INSPECT_EVIDENCE.request.read.byte_range"
+    assert details[0]["field_path"] == "action.INSPECT_EVIDENCE.request.restore.byte_range"
     assert "byte_range or line" in str(details[0]["message"])
 
-    # Foreign field (receipt_id) on read
+    # Foreign field (receipt_id) on restore
     with pytest.raises(ValidationError) as exc_foreign:
         DiagnosisTurn.model_validate({
             "action": {
                 "kind": "INSPECT_EVIDENCE",
                 "request": {
-                    "operation": "read",
+                    "operation": "restore",
                     "observation_ids": ["obs:1"],
                     "stream": "stdout",
                     "byte_range": [0, 800],
@@ -119,16 +119,21 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
     assert "receipt_id" in str(foreign_details[0]["field_path"])
     assert "Allowed fields" in str(foreign_details[0]["message"])
 
-    # Valid actions across all 9 operations
     for payload in (
-        {"operation": "list_observations", "device": "CE"},
         {"operation": "search", "observation_ids": ["obs:1"], "stream": "stdout", "query": "FROM-ISP"},
-        {"operation": "read", "observation_ids": ["obs:1"], "stream": "stdout", "byte_range": [0, 800]},
-        {"operation": "inspect", "ref": "span:1"},
-        {"operation": "inspect", "ref": "ev:1"},
+        {"operation": "restore", "observation_ids": ["obs:1"], "stream": "stdout", "byte_range": [0, 800]},
         {"operation": "query_topology", "mode": "GET_RELATION_DETAIL", "relation_ref": "rel:1"},
         {"operation": "query_topology", "mode": "GET_RELATIONS", "device": "CE"},
         {"operation": "query_topology", "mode": "FIND_PATH", "path_query": {"kind": "TOPOLOGICAL", "start": {"object_type": "DEVICE", "identity": {"device": "CE"}}, "target": {"object_type": "DEVICE", "identity": {"device": "ORIGIN"}}}},
     ):
         action = EvidenceAction.model_validate(payload)
         assert action.operation == payload["operation"]
+    for payload in (
+        {"operation": "inspect", "ref": "span:1"},
+        {"operation": "inspect", "ref": "ev:1"},
+        {"operation": "list_observations"},
+        {"operation": "select_structure"},
+        {"operation": "get_cognition_graph"},
+    ):
+        with pytest.raises(ValidationError):
+            EvidenceAction.model_validate(payload)

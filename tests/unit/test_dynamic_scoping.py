@@ -75,7 +75,7 @@ def test_diagnosis_delegation_is_an_exclusive_continue_action():
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         DiagnosisTurn.model_validate(turn | {"action": {
             "kind": "DELEGATE_SCOPING", "goal": proposal,
-            "request": {"operation": "list_observations"},
+            "request": {"operation": "search", "observation_ids": ["obs:1"], "query": "vrrp"},
         }})
 
 

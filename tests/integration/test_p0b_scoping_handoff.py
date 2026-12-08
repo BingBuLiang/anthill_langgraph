@@ -8,66 +8,6 @@ from gda_fixtures import material_index
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 
 
-async def test_origin_loc_rib_handoff_delivers_general_receipt(tmp_path, monkeypatch, fake_docker):
-    from test_diagnose_entry import inspect_row, scenario, write_dotenv
-
-    from anthill.case.application import VerificationCaseApplication
-    from anthill.case.policies.resolution import HostPolicy
-    from anthill.case.sqlite_store import SQLiteDomainStore
-    from anthill.contracts.commands import StartDiagnosisCommand
-    from anthill.contracts.enums import CaseStatus
-    from anthill.network.capabilities import READ_BGP_ROUTE
-    from anthill.network.environment import LabEnvironment
-
-    raw = '{"prefix":"203.0.113.0/24","paths":[{"valid":true,"bestpath":true}]}'
-
-    class OriginModel(Model):
-        async def propose(self, role, instructions, payload, schema):
-            if role == "diagnosis.scoping":
-                from gda_fixtures import validate_scripted_turn
-                return validate_scripted_turn(schema, payload, {
-                    "goal": {"symptoms": [{"symptom_id": "sym-1", "description": "Route", "object_hints": ["ORIGIN"]}]},
-                    "seed_hints": ["ORIGIN"],
-                })
-            return await super().propose(role, instructions, payload, schema)
-
-    def inspect_origin(payload):
-        assert any(row["text"] == raw for row in payload["evidence_working_set"])
-        observation = payload["context_pack"]["scoping_result"]["observation_refs"][0]
-        return EMPTY_TURN | {"action": {"kind": "INSPECT_EVIDENCE", "request": {
-            "operation": "read", "observation_ids": [observation], "stream": "stdout", "line": 1,
-        }}}
-
-    def finish_general(payload):
-        assert payload["evidence_working_set"][0]["text"] == raw
-        return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "Further investigation needed."}}
-
-    def finish(payload):
-        assert material_index(payload["context_pack"])
-        return {"return_result": {"summary": "Origin Loc-RIB observed.", "sufficiency": "SUFFICIENT"}}
-
-    model = OriginModel([{"read_network": {"device": "ORIGIN", "operation": READ_BGP_ROUTE,
-        "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
-        "args": {"prefix": "203.0.113.0/24"}, "purpose": "Inspect Loc-RIB"}}, finish],
-        [inspect_origin, finish_general])
-    data = scenario(present=False)
-    data["inspect"] = {"stdout": inspect_row("origin")}
-    data["exec"] = {"stdout": raw}
-    fake_docker.configure(data)
-    env = LabEnvironment.from_env(dotenv_path=write_dotenv(tmp_path, monkeypatch, fake_docker.binary))
-    app = VerificationCaseApplication(environment=env, domain_store=SQLiteDomainStore(tmp_path / "origin.db"),
-        model_factory=lambda _: model, host_policy=HostPolicy(readable_devices=frozenset({"ORIGIN"}),
-        allowed_operations=frozenset({READ_BGP_ROUTE})), scoping_limits=ScopingLimits(case_reserve=()),
-        allow_model_raw_output=True)
-    result = await app.start(StartDiagnosisCommand(case_id="case:origin", scenario_id="origin-test",
-        question="Is 203.0.113.0/24 in the ORIGIN Loc-RIB?", requested_read_devices=("ORIGIN",)))
-    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
-    deliveries = event_rows(result, "evidence_window_delivered")
-    scoping = [row for row in deliveries if row["actor"].startswith("diagnosis.scoping:")]
-    general = [row for row in deliveries if row["actor"].startswith("diagnosis.general:")]
-    assert scoping and general and scoping[0]["receipt_id"] != general[0]["receipt_id"]
-    assert not event_rows(result, "diagnosis_turn_rejected")
-
 
 async def test_handoff_carries_canonical_node_references(tmp_path, monkeypatch, fake_docker):
     def finish(payload):

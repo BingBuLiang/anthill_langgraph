@@ -97,7 +97,7 @@ def test_host_access_reuses_current_exact_capture_without_broadening_scope(tmp_p
         epochs=ContextEpochs(config_epoch="v1"), remaining_seconds=lambda: 60,
         persist_budget=lambda _: None, permits_observation=work.permits_observation,
         permits_raw=work.permits_raw)
-    action = EvidenceAction.model_validate({"operation": "read", "observation_ids": ["obs:old"],
+    action = EvidenceAction.model_validate({"operation": "restore", "observation_ids": ["obs:old"],
         "stream": "stdout", "byte_range": [0, len(data)]})
     access.execute(action)
     assert access.rejection_code is None
@@ -156,7 +156,7 @@ def test_explicit_goal_handoff_resolves_observation_and_keeps_guards(tmp_path, k
         epochs=session.epochs, remaining_seconds=lambda: 60, persist_budget=lambda _: None,
         permits_observation=work.permits_observation, permits_raw=work.permits_raw,
         observation_is_fresh=work.observation_is_fresh)
-    action = EvidenceAction.model_validate({"operation": "read", "observation_ids": [row.observation_id],
+    action = EvidenceAction.model_validate({"operation": "restore", "observation_ids": [row.observation_id],
         "stream": "stdout", "byte_range": [0, len(data)]})
     access.execute(action)
     assert access.rejection_code == "EVIDENCE_ARCHIVE_STALE"

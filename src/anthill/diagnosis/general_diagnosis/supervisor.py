@@ -85,9 +85,11 @@ def _expose_native_actions(
         current["required_next_action"] = TERMINAL_TOOL_GUIDANCE
         return
     current["call_combinations"] = (
-        "Up to four independent look or explore calls and one learn call may accompany one cognition update. "
+        "Up to five independent observe calls may share one response. "
+        "Up to five independent look or explore calls and one learn call may accompany one cognition update. "
         "Send respond separately and wait for new references before using them."
-        if delivery.allow_pool_batch else "Use one tool call per response."
+        if delivery.allow_pool_batch else
+        "Up to five independent observe calls may share one response. Other tools stay one per response."
     )
     current["call_combinations"] += " " + PROPOSAL_CALL_ORDER
     if replanning:
@@ -406,6 +408,10 @@ class GeneralDiagnosisAgent:
             [tuple[tuple[str, str, InspectEvidenceDiagnosisAction | LoadSkillDiagnosisAction], ...],
              int, str, bool], list[dict]
         ] | None = None,
+        execute_observe_batch: Callable[
+            [tuple[tuple[str, str, ReadNetworkDiagnosisAction | ReadCliDiagnosisAction], ...],
+             int, str, bool], Awaitable[list[dict]]
+        ] | None = None,
         review_reasoning: Callable[
             [ProposeHypotheses | ReviseHypothesis | SubmitClaims,
              int, str | None, tuple[str, str], bool],
@@ -681,6 +687,7 @@ class GeneralDiagnosisAgent:
                             feedback = None
 
                 pool_calls = ()
+                observe_calls = ()
                 reasoning_call = None
                 receipts = {}
                 calls: list[dict] = []
@@ -729,6 +736,7 @@ class GeneralDiagnosisAgent:
                 if evidence_prepare is not None:
                     delivery.retry = retry
                 if native:
+                    from anthill.diagnosis.agents.native_tools import OBSERVE_BATCH_LIMIT
                     from anthill.diagnosis.general_diagnosis.native_tools import (
                         POOL_BATCH_LIMIT,
                         diagnosis_native_actions,
@@ -791,6 +799,7 @@ class GeneralDiagnosisAgent:
                         native_exchange = rejected_exchange("Previous diagnosis action.", message, calls, exc)
                         raise
                     pool = []
+                    observes = []
                     valid_indices = [index for index, action in enumerate(actions) if action is not None]
                     for index, (call, action) in enumerate(zip(calls, actions, strict=True)):
                         if action is None:
@@ -800,7 +809,28 @@ class GeneralDiagnosisAgent:
                             reasoning_call = index, call_id, action
                         elif independent_lookup(action):
                             pool.append((call_id, name, action))
-                    if pool and delivery.allow_pool_batch and (
+                        elif isinstance(action, (ReadCliDiagnosisAction, ReadNetworkDiagnosisAction)):
+                            observes.append((call_id, name, action))
+                    observe_calls = ()
+                    if (
+                        observes
+                        and execute_observe_batch is not None
+                        and stop_code is None
+                        and reasoning_call is None
+                        and not pool
+                        and len(observes) == len(valid_indices)
+                    ):
+                        selected = []
+                        for call_id, name, action in observes:
+                            if len(selected) < OBSERVE_BATCH_LIMIT:
+                                selected.append((call_id, name, action))
+                            else:
+                                receipts[call_id] = {
+                                    "call_id": call_id, "tool": name, "status": "SKIPPED",
+                                    "executed": False, "code": "OBSERVE_BATCH_LIMIT",
+                                }
+                        observe_calls = tuple(selected)
+                    elif pool and delivery.allow_pool_batch and (
                         len(pool) == len(valid_indices) and len(actions) > 1
                         or reasoning_call is not None and len(pool) + 1 == len(valid_indices)
                     ):
@@ -908,24 +938,35 @@ class GeneralDiagnosisAgent:
                     any(row["status"] == "REJECTED" for row in receipts.values()),
                 )
                 receipts.update({row["call_id"]: row for row in results})
+            if observe_calls:
+                assert execute_observe_batch is not None
+                results = await execute_observe_batch(
+                    observe_calls, revision, delivery.invocation,
+                    any(row["status"] == "REJECTED" for row in receipts.values()),
+                )
+                receipts.update({row["call_id"]: row for row in results})
 
-            if pool_calls or reasoning_call is not None:
+            if pool_calls or observe_calls or reasoning_call is not None:
                 for index, call in enumerate(calls):
                     if call["id"] in receipts:
                         native_exchange[index + 2] = tool_result(call["id"], receipts[call["id"]])
 
-            if pool_calls or reasoning_call is not None and len(calls) > 1:
-                if pool_calls or reasoning_issue is not None:
+            if pool_calls or observe_calls or reasoning_call is not None and len(calls) > 1:
+                if pool_calls or observe_calls or reasoning_issue is not None:
                     results = [receipts[call["id"]] for call in calls]
                     record_tool_batch({
                         "role": "diagnosis.general", "invocation": delivery.invocation,
-                        "policy": "HOST_ORDERED_POOL_BATCH" if reasoning_call is None else "COGNITION_FIRST",
+                        "policy": (
+                            "HOST_ORDERED_OBSERVE_BATCH" if observe_calls
+                            else "HOST_ORDERED_POOL_BATCH" if reasoning_call is None
+                            else "COGNITION_FIRST"
+                        ),
                         "response_calls": len(calls), "executed": sum(row["executed"] for row in results),
                         "rejected": sum(row["status"] == "REJECTED" for row in results),
                         "skipped": [row for row in results if row["status"] == "SKIPPED"],
                         "results": results,
                     })
-            if pool_calls and reasoning_issue is None:
+            if (pool_calls or observe_calls) and reasoning_issue is None:
                 feedback = admission_feedback = correction = None
                 if consecutive_rejections:
                     record_correction({

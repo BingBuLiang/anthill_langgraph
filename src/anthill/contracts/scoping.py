@@ -9,12 +9,9 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.relations import TopologySource
 from anthill.contracts.evidence_access import (
-    InspectMaterialAction,
-    ListObservationsAction,
     QueryTopologyAction,
     ReadEvidenceAction,
     SearchEvidenceAction,
-    SelectStructureAction,
 )
 from anthill.contracts.goals import ProposalText
 from anthill.contracts.network import ReadScope
@@ -87,8 +84,7 @@ class ScopingLoadSkill(StrictModel):
 
 
 class ScopingEvidenceRequest(RootModel[Annotated[
-    ListObservationsAction | SearchEvidenceAction | ReadEvidenceAction | SelectStructureAction
-    | InspectMaterialAction | QueryTopologyAction,
+    SearchEvidenceAction | ReadEvidenceAction | QueryTopologyAction,
     Field(discriminator="operation"),
 ]]):
     @property

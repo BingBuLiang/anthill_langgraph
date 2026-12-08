@@ -30,19 +30,6 @@ def _validate_byte_range(byte_range: tuple[int, int] | None) -> None:
         )
 
 
-class ListObservationsAction(StrictModel):
-    operation: Literal["list_observations"] = "list_observations"
-    device: str | None = Field(default=None, max_length=120)
-    capability: str | None = Field(default=None, max_length=120)
-    vrf: str | None = Field(default=None, max_length=120)
-    afi_safi: str | None = Field(default=None, max_length=120)
-    table: str | None = Field(default=None, max_length=120)
-    section: str | None = Field(default=None, max_length=120)
-    archive_status: str | None = Field(default=None, max_length=30)
-    stream: OutputStream | None = None
-    cursor: str | None = Field(default=None, max_length=80)
-
-
 class SearchEvidenceAction(StrictModel):
     """Find matching bounded windows in the Evidence Pool without reading a device."""
 
@@ -72,14 +59,14 @@ class SearchEvidenceAction(StrictModel):
 
 
 class ReadEvidenceAction(StrictModel):
-    """Read a location or the first bounded archive window."""
+    """Restore a Host-folded capture window, optionally narrowed by bytes or line."""
 
     model_config = {"json_schema_extra": {
         "not": {"required": ["line", "byte_range"],
                 "properties": {"line": {"type": "integer"}, "byte_range": {"type": "array"}}},
     }}
 
-    operation: Literal["read"] = "read"
+    operation: Literal["restore"] = "restore"
     observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=1)
     stream: OutputStream | None = None
     byte_range: tuple[Offset, Offset] | None = Field(
@@ -104,31 +91,6 @@ class ReadEvidenceAction(StrictModel):
                 "before/after context lines are only allowed with line, not byte_range.",
                 {"field": "before" if self.before else "after"},
             )
-        return self
-
-
-class SelectStructureAction(StrictModel):
-    """Select the configuration block or JSON object containing a byte offset."""
-
-    operation: Literal["select_structure"] = "select_structure"
-    observation_ids: tuple[ObservationId, ...] = Field(min_length=1, max_length=1)
-    stream: OutputStream | None = None
-    kind: Literal["config_block", "json_object"]
-    anchor_byte: Offset
-    cursor: str | None = Field(default=None, max_length=80)
-
-
-class InspectMaterialAction(StrictModel):
-    """View a Case reference. For raw material optionally select a stream or byte range."""
-
-    operation: Literal["inspect"] = "inspect"
-    ref: str = Field(min_length=1, max_length=400, description="Evidence, Observation, or Span reference.")
-    stream: OutputStream | None = None
-    byte_range: tuple[Offset, Offset] | None = None
-
-    @model_validator(mode="after")
-    def check_range(self) -> Self:
-        _validate_byte_range(self.byte_range)
         return self
 
 
@@ -189,22 +151,9 @@ class QueryTopologyAction(StrictModel):
         return self
 
 
-class GetCognitionGraphAction(StrictModel):
-    operation: Literal["get_cognition_graph"] = "get_cognition_graph"
-    refs: tuple[ObservationId, ...] = Field(
-        min_length=1, max_length=4,
-        description="Select Evidence, Claim or Hypothesis refs in scope. GDA can open delivered REPORT refs "
-        "and current full refutations listed in conclusion readiness.",
-    )
-
-
 EvidenceActionUnion = Annotated[
-    GetCognitionGraphAction
-    | ListObservationsAction
-    | SearchEvidenceAction
+    SearchEvidenceAction
     | ReadEvidenceAction
-    | SelectStructureAction
-    | InspectMaterialAction
     | QueryTopologyAction,
     Field(discriminator="operation"),
 ]

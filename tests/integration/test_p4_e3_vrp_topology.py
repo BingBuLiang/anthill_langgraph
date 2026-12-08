@@ -17,7 +17,7 @@ from anthill.contracts.context_pack import ContextEpochs, ContextPack
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment, SCOPED_CONFIG, _interface_capture
-from anthill.network.vrp_topology import FACT, parse_vrp_topology
+from anthill.network.vrp_topology import parse_vrp_topology
 
 ROOT = Path(__file__).resolve().parents[2]
 CAPTURES = ROOT / "CTBench_question" / "1"
@@ -183,7 +183,6 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
         evidence = tx.evidence(result.case_id)
         assert sum(row.fact["kind"] == "raw_cli" for row in evidence) == 1
         assert all(row.capability == READ_CLI for row in evidence)
-        assert any(row.fact["kind"] == FACT and row.fact["ranges"] for row in evidence)
         node = next(row for row in graph.nodes.values() if row.object.identity.get("vrid") == "6")
         assert {source.origin.value for source in node.attribute_sources["state"]} == {
             "AGENT_PROPOSED", "OBSERVATION_DERIVED",

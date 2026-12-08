@@ -17,6 +17,7 @@ from anthill.contracts.scopes import InvestigationTarget
 from anthill.diagnosis.agents.native_tools import (
     ClaimAction,
     Hypothesize,
+    OBSERVE_BATCH_LIMIT,
     RelateAction,
     base_native_request,
     base_native_tool,
@@ -50,9 +51,9 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
 if TYPE_CHECKING:
     from anthill.network.capabilities import CapabilityRegistry
 
-POOL_BATCH_LIMIT = 4
+POOL_BATCH_LIMIT = 5
 PROPOSAL_CALL_ORDER = "Use returned hypothesis references in a later call to verify, revise or relate."
-_POOL_EVIDENCE_OPERATIONS = {"inspect", "list_observations", "search", "read", "get_cognition_graph"}
+_POOL_EVIDENCE_OPERATIONS = {"search", "restore"}
 _POOL_TOPOLOGY_MODES = {
     "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES", "GET_RELATION_DETAIL",
 }
@@ -266,7 +267,7 @@ def diagnosis_native_actions(
             lambda actions: _check_reasoning_batch(
                 actions, allow_pool_queries=allow_pool_queries, names=names, split_hint=split_hint,
             )
-        ) if first_action and special.intersection(names) else None,
+        ) if special.intersection(names) else None,
         split_hint=split_hint,
         rejected=rejected,
     )

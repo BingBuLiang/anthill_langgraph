@@ -40,6 +40,7 @@ from anthill.diagnosis.agents.native_tools import (
     function_tool,
     tool_failure,
     referenced_definitions,
+    restrict_look_request,
 )
 from anthill.network.objects import ObjectSchemaRegistry
 
@@ -180,18 +181,14 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
         schema["properties"].pop("kind")
         schema["required"] = ["request"]
         request = schema_definitions["ScopingEvidenceRequest"]
-        variant = request["discriminator"]["mapping"].pop("query_topology")
-        request["oneOf"] = [row for row in request["oneOf"] if row.get("$ref") != variant]
+        restrict_look_request(schema_definitions, "ScopingEvidenceRequest")
         schema["$defs"] = referenced_definitions(schema, schema_definitions)
         for variant in request["oneOf"]:
             parameters = schema["$defs"][variant["$ref"].rsplit("/", 1)[-1]]
             parameters["required"] = ["operation", *parameters.get("required", [])]
-        schema["$defs"]["InspectMaterialAction"]["properties"]["ref"]["description"] = (
-            "Evidence, Observation or Span reference."
-        )
         definitions_tool = {"type": "function", "function": {
             "name": "look",
-            "description": "Inspect authorized archived network materials.",
+            "description": "Search archived captures or restore a Host-folded window.",
             "parameters": compact_schema(schema),
         }}
         definitions.append(definitions_tool)
@@ -227,6 +224,8 @@ def scoping_native_action(
         action = ScopingInspectEvidence.model_validate({**arguments, "kind": "INSPECT_EVIDENCE"})
         if action.request.operation == "query_topology":
             raise ValueError("Use explore for topology")
+        if action.request.operation not in {"search", "restore"}:
+            raise ValueError("look only searches or restores archived capture windows")
         return action
     kind, model, _ = _TOOLS[name]
     if name == "structure_update":

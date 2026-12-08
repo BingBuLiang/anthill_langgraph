@@ -25,8 +25,6 @@ HYPOTHESIS = {
     "mechanism": "Possible import filtering",
     "rationale": "A bounded candidate",
 }
-LIST = {"request": {"operation": "list_observations"}}
-
 
 def request_turn(request):
     request = json.loads(request.content)
@@ -35,103 +33,6 @@ def request_turn(request):
     messages = request["messages"]
     return json.loads(messages[-1]["content"]), sdk_feedback(messages)
 
-
-@pytest.mark.parametrize("mode", [
-    "pool", "invalid_source", "local_query", "partial_pool", "write_failure",
-    "replay", "duplicate", "terminal", "mixed_terminal",
-])
-async def test_cognition_commit_and_independent_companions(tmp_path, monkeypatch, mode):
-    rounds = 0
-    obs = None
-    if mode == "write_failure":
-        append = DomainTransaction.append_diagnosis_event
-
-        def fail_write(self, case, sequence, entry):
-            if entry["kind"] == "cognition_committed":
-                raise RuntimeError("injected journal write failure")
-            return append(self, case, sequence, entry)
-
-        monkeypatch.setattr(DomainTransaction, "append_diagnosis_event", fail_write)
-    if mode == "replay":
-        review = TurnAdmissionService.review_reasoning
-
-        def replay(self, delta, revision, stop, key, *, defer_progress):
-            first = review(self, delta, revision, stop, key, defer_progress=defer_progress)
-            if first[1] is None:
-                case_revision = self.session.case.revision
-                assert review(self, delta, revision, stop, key, defer_progress=defer_progress) == first
-                assert self.session.case.revision == case_revision
-            return first
-
-        monkeypatch.setattr(TurnAdmissionService, "review_reasoning", replay)
-
-    def handle(request):
-        nonlocal rounds, obs
-        payload, receipts = request_turn(request)
-        if payload is None:
-            return completion(content=SCOPING)
-        rounds += 1
-        if rounds == 1:
-            return tools_reply("read_network", READ_ROUTE)
-        if rounds == 2:
-            [evidence] = material_index(payload["context_pack"])
-            obs = evidence["observation_id"]
-            return tools_reply("inspect_evidence", {"request": inspect_stdout(obs, PREFIX)["request"]})
-        if rounds == 3:
-            [window] = payload["evidence_working_set"]
-            source = "ev:missing" if mode == "invalid_source" else "receipt:" + window["receipt_id"]
-            claim = {"statement": "The local RIB selects a route to this prefix.", "basis_refs": [source]}
-            claims = [claim]
-            if mode == "duplicate":
-                claims += [{"ref": "local:unissued", "statement": "An invalid sibling."}]
-            write = ("claim", {"claims": claims})
-            if mode == "terminal":
-                return tools_reply("abstain", {"reason": "More path information is required."}, write)
-            if mode == "mixed_terminal":
-                return tools_reply("abstain", {"reason": "Unknown path"}, write, ("inspect_evidence", LIST))
-            ref = {"local_query": "local:c", "partial_pool": "span:unknown"}.get(mode, obs)
-            return tools_reply("inspect_evidence", {"request": {"operation": "inspect", "ref": ref}},
-                               write, ("inspect_evidence", LIST))
-        if rounds == 4 and mode in {"pool", "partial_pool", "replay"}:
-            assert receipts["call-1"]["committed"]
-            claim_ref = receipts["call-1"]["created_refs"][0]
-            assert receipts["call-2"]["status"] == "OK"
-            assert receipts["call-0"]["status"] == ("REJECTED" if mode == "partial_pool" else "OK")
-            return tools_reply("inspect_evidence", {"request": {"operation": "get_cognition_graph",
-                                                               "refs": [claim_ref]}})
-        if rounds == 5:
-            graph = payload["context_pack"]["evidence_access_feedback"]["cognition_graph"]
-            assert {node["kind"] for node in graph["nodes"]} == {"claim", "evidence"}
-            [relation] = graph["relations"]
-            assert relation["relation"] == "GROUNDS"
-        if rounds == 4 and mode == "invalid_source":
-            assert receipts["call-1"]["status"] == "REJECTED"
-            assert receipts["call-0"]["status"] == receipts["call-2"]["status"] == "OK"
-        return tools_reply("abstain", {"reason": "Fixture complete."})
-
-    errors = []
-
-    def provider(request):
-        try:
-            return handle(request)
-        except Exception as error:
-            errors.append(error)
-            raise
-
-    result, store = await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
-    if errors:
-        raise errors[0]
-    assert result.status is (CaseStatus.FAILED if mode == "write_failure" else CaseStatus.ABSTAINED)
-    with store.transaction(write=False) as tx:
-        commits = [row["payload"] for row in tx.diagnosis_events(result.case_id)
-                   if row["kind"] == "cognition_committed"]
-    if mode in {"pool", "partial_pool", "replay"}:
-        [commit] = commits
-        assert commit["tool_call_id"] == "call-1"
-        assert commit["local_refs"]["local:c1"].startswith("claim:")
-    else:
-        assert not commits
-        assert not result.context_pack.cognition_graph["nodes"]
 
 
 @pytest.mark.parametrize(("changed", "error"), [
@@ -179,37 +80,6 @@ async def test_cognition_rejects_external_revision_then_uses_fresh_snapshot(
     [hypothesis] = result.context_pack.epistemic_state.hypotheses
     assert len(hypothesis.revisions) == 1
 
-
-async def test_raw_budget_zero_allows_reasoning_and_metadata(tmp_path, monkeypatch):
-    from anthill.contracts.enums import BudgetResource
-
-    rounds = 0
-
-    def provider(request):
-        nonlocal rounds
-        payload, receipts = request_turn(request)
-        if payload is None:
-            return completion(content=SCOPING)
-        rounds += 1
-        if rounds == 1:
-            assert not payload["required_stop"]
-            return tools_reply(
-                "propose_hypotheses", {"hypotheses": [HYPOTHESIS]},
-                ("inspect_evidence", LIST),
-            )
-        assert rounds == 2 and receipts["call-0"]["committed"]
-        assert receipts["call-1"]["status"] == "OK"
-        return tools_reply("abstain", {"reason": "Fixture complete"})
-
-    result, store = await run_case(
-        tmp_path, monkeypatch, provider, first_action_batch=True,
-        quotas={BudgetResource.MODEL_RAW_BYTES: 0},
-    )
-    assert result.status is CaseStatus.ABSTAINED
-    assert not events(result, "evidence_working_set_dispatched")
-    with store.transaction(write=False) as tx:
-        _, budget = tx.budget(result.case_id, "VERIFICATION")
-    assert budget.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
 
 
 async def test_read_commit_rechecks_scope_after_dispatch(tmp_path, monkeypatch):

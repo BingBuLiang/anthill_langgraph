@@ -130,7 +130,7 @@ from anthill.network.capabilities import (
 )
 from anthill.network.config_slicer import json_domain
 from anthill.network.context import ObservedAttributes
-from anthill.network.vrp_topology import vrp_evidence_fact, vrp_facts
+from anthill.network.vrp_topology import vrp_facts
 
 ADJACENCY_PAYLOAD_KEY = "adjacencies"
 r"""假观测载荷中邻接条目的键名；缺这个键说明载荷不是邻接格式。"""
@@ -535,13 +535,15 @@ def _derive_vrp_topology(
     facts = vrp_facts(observation)
     if not facts:
         return None
+    raw_id = next(
+        (row.evidence_id for row in evidence
+         if row.observation_id == observation.observation_id and row.fact.get("kind") == "raw_cli"),
+        f"ev:{observation.observation_id}:raw-cli",
+    )
+    source = TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=(raw_id,))
     relations = []
     attributes: list[ObservedAttributes] = []
-    for record in evidence:
-        fact = vrp_evidence_fact(record, observation, facts)
-        if fact is None:
-            continue
-        source = TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=(record.evidence_id,))
+    for fact in facts.values():
         target = fact.object
         if fact.interface is not None and fact.binding == "vrrp_interface":
             relations.append(_vrrp_interface_binding(observation.case_id, target, fact.interface, source))

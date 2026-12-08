@@ -187,6 +187,7 @@ class ProgressAndStallTracker:
         new_skill_context: bool = False,
         outcome: str = "SCOPE_REVIEW",
         had_error: bool = False,
+        freeze: bool = False,
     ) -> None:
         session = self.session
         trusted = self.trusted_context()
@@ -210,7 +211,9 @@ class ProgressAndStallTracker:
         if outcome != "INVALID_REFERENCE":
             if changes or scope_changed:
                 self.no_progress = 0
-            elif not had_error:
+            elif freeze or had_error:
+                pass
+            else:
                 self.no_progress += 1
         self.known_context.update(trusted)
         self.known_knowledge.update(knowledge)

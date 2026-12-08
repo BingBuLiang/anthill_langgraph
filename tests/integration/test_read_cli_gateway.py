@@ -205,7 +205,7 @@ async def test_read_cli_executes_without_capability_and_produces_raw_evidence(
     assert access.execute(
         EvidenceAction(
             ReadEvidenceAction(
-                operation="read",
+                operation="restore",
                 observation_ids=(obs.observation_id,),
                 stream="stdout",
                 line=1,
