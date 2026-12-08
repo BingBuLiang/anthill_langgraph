@@ -842,9 +842,18 @@ class _VerificationAssignmentSession:
                     raise ReferenceIssue("CLAIM", "NOT_DELIVERED", field, ref)
                 if ref in claims:
                     continue
-                claims[ref] = BoundRef(ref=ref, version=claim.version)
+                subject = BoundRef(ref=ref, version=claim.version)
+                claims[ref] = subject
+                current_bases = {
+                    row.basis for row in session.epistemic.claim_evaluations.values()
+                    if row.subject == subject and row.status is not None
+                }
+                current_bases.update(
+                    (row.source,) for row in session.epistemic.relations.values() if row.target == subject
+                )
                 for basis in self.report_claim_basis.get((ref, claim.version), ()):
-                    pending.extend((pin.ref, pin.version, field) for pin in basis)
+                    if basis in current_bases:
+                        pending.extend((pin.ref, pin.version, field) for pin in basis)
                 continue
             # A Claim may point to a window originally delivered to its producer.
             # The new verifier must have received the identical authorized bytes.

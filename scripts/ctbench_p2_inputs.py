@@ -70,8 +70,9 @@ def load_material() -> tuple[tuple[dict, ...], dict, dict]:
 class StaticReplay:
     """Return the archived HTTP envelopes to the ordinary CTBench read gateway."""
 
-    def __init__(self, replies: dict) -> None:
+    def __init__(self, replies: dict, *, devices: tuple[str, ...] = tuple(DEVICES.values())) -> None:
         self.replies = replies
+        self.devices = devices
         self.reads = []
 
     async def request(self, path, payload=None):
@@ -79,8 +80,8 @@ class StaticReplay:
             return HTTPReply(200, b'{"status":"ok"}')
         if path == "/ip/api/agent/get_devices_list":
             return HTTPReply(200, json.dumps({
-                "status": "success", "devices": list(DEVICES.values()),
-                "question_id": 1, "device_count": len(DEVICES),
+                "status": "success", "devices": list(self.devices),
+                "question_id": 1, "device_count": len(self.devices),
             }).encode())
         if path != "/ip/api/agent/execute" or not payload or payload["question_number"] != 1:
             raise ValueError("Unexpected replay request")

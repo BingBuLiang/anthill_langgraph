@@ -462,6 +462,11 @@ def stage_cognition(
                     previous.statement.split()
                 ):
                     continue
+                if previous.producer != producer:
+                    raise ReferenceIssue(
+                        "CLAIM", "STATEMENT_EDIT_FORBIDDEN", f"claims[{i}].statement", item.ref,
+                        guidance="Omit statement to record your own evaluation of the delivered Claim.",
+                    )
                 row = previous.model_copy(
                     update={
                         "statement": item.statement,
