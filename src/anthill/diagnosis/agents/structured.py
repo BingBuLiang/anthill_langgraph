@@ -342,6 +342,10 @@ class MeteredStructuredModel:
         backend = getattr(self._model, "remaining_calls", lambda: None)()
         return local if backend is None else min(local, backend)
 
+    def role_call_limit(self, role: str) -> int | None:
+        limit = getattr(self._model, "role_call_limit", None)
+        return limit(role) if limit is not None else None
+
     @property
     def manages_verification_dispatch(self) -> bool:
         return getattr(self._model, "manages_verification_dispatch", False)

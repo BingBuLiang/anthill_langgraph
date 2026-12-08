@@ -95,6 +95,7 @@ from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.scopes import InvestigationTarget
+from anthill.diagnosis.agents.native_tools import project_topology_material
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
     DiagnosisTurn,
@@ -574,7 +575,7 @@ class _VerificationAssignmentSession:
                 self.verifier_access.authorize_wire if self.verifier_access else None
             ),
             before_model_call=self.charge_verifier_model_call,
-            remaining_assignment_resources=lambda: self.host.remaining_budget(self.assignment),
+            remaining_assignment_resources=self.remaining_assignment_resources,
             remaining_seconds=self.verifier_seconds,
             remaining_case_resources=self.remaining_case_resources,
             read_targets=self.executable_read_targets,
@@ -677,12 +678,16 @@ class _VerificationAssignmentSession:
         feedbacks = []
         if direct := access.take_feedback(consume=False):
             prepared = access.prepare_delivery(direct, invocation)
+            if prepared.get("operation") == "query_topology":
+                project_topology_material(prepared)
             payload["evidence_access_feedback"] = prepared
             feedbacks.append(prepared)
         for call_id, result in results.items():
             if (state := self.verifier_pool_feedback.get(call_id)) is None:
                 continue
             feedback = access.revalidate_detached(state, f"{invocation}:{call_id}")[0]
+            if feedback.get("operation") == "query_topology":
+                project_topology_material(feedback)
             if feedback.get("windows"):
                 feedback = {**feedback, "windows": [
                     {**window, "tool_call_id": call_id} for window in feedback["windows"]
@@ -1640,6 +1645,14 @@ class _VerificationAssignmentSession:
             for resource in session.budget.limits
         }
 
+    def remaining_assignment_resources(self) -> dict[str, int]:
+        remaining = self.host.remaining_budget(self.assignment)
+        limit = getattr(self.runner.model, "role_call_limit", lambda _: None)("diagnosis.verifier")
+        if limit is not None:
+            calls = BudgetResource.LLM_CALL.value
+            remaining[calls] = min(remaining.get(calls, 0), limit)
+        return remaining
+
     def check_verifier_dispatch(self) -> None:
         self.host.authorize_turn(self.assignment)
         self.check_verifier_context()
@@ -1649,7 +1662,7 @@ class _VerificationAssignmentSession:
     def authorize_verifier_model_call(self) -> None:
         self.check_verifier_dispatch()
         self.runner.session.refresh_projection_evidence()
-        if self.host.remaining_budget(self.assignment).get(BudgetResource.LLM_CALL.value, 0) <= 0:
+        if self.remaining_assignment_resources().get(BudgetResource.LLM_CALL.value, 0) <= 0:
             raise BudgetExceeded(BudgetResource.LLM_CALL.value)
 
     def charge_verifier_model_call(self) -> None:

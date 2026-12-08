@@ -339,7 +339,7 @@ async def test_http_model_collaboration_reads_and_explicitly_stops(tmp_path, mon
         if system.startswith("# General Diagnosis Agent"):
             general += 1
             if general == 1:
-                assert payload["context_pack"]["action_availability"]["VERIFY_OPEN"] == {
+                assert payload["context_pack"]["action_availability"]["verify"] == {
                     "available": True, "target_devices": ["CE"],
                 }
                 return reply("propose_hypotheses", {"hypotheses": [

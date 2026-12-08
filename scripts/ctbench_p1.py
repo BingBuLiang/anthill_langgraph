@@ -56,12 +56,25 @@ class StageTransport(httpx.AsyncBaseTransport):
         self.observations = observations
         self.max_paid_requests = max_paid_requests
         self.paid_requests = 0
-        self.verifier_requests = 0
         self.paid_audit = paid_audit
         self.scoping_round = 0
         self.request_index = 0
         self.seeded = False
         self.dispatched = False
+
+    def role_call_limit(self, role: str) -> int | None:
+        """The provider allowance for the measured phase, before the next request."""
+        if not self.max_paid_requests:
+            return None
+        remaining = self.max_paid_requests - self.paid_requests
+        if role == "diagnosis.verifier" and self.stage in {"hva", "joint"}:
+            return max(0, remaining - (2 if self.stage == "joint" else 0))
+        if role == "diagnosis.general":
+            if self.stage == "hypothesize" or self.stage == "verify" and self.seeded and not self.dispatched:
+                return remaining
+            if self.stage == "joint" and self.seeded and self.dispatched:
+                return remaining
+        return None
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         body = await request.aread()
@@ -76,10 +89,8 @@ class StageTransport(httpx.AsyncBaseTransport):
                 raise ValueError("A controlled action is unavailable on the current SDK menu.")
             return response(request, actions, self.request_index)
         verifying = role.startswith("# Hypothesis Verification Agent")
-        reserved_parent_calls = 2 if self.stage == "joint" else 0
-        if self.paid_requests >= self.max_paid_requests or (
-            verifying and self.verifier_requests >= self.max_paid_requests - reserved_parent_calls
-        ):
+        model_role = "diagnosis.verifier" if verifying else "diagnosis.general"
+        if self.role_call_limit(model_role) == 0 or self.paid_requests >= self.max_paid_requests:
             return httpx.Response(432, request=request, json={
                 "error": {"message": "P1 paid request allowance reached.", "type": "p1_request_limit"},
             })
@@ -93,7 +104,6 @@ class StageTransport(httpx.AsyncBaseTransport):
                           "type": "p1_request_envelope"},
             })
         self.paid_requests += 1
-        self.verifier_requests += verifying
         attempt = {"attempt": self.paid_requests, "sdk_index": self.request_index,
                    "sent_at": datetime.now(UTC).isoformat(), "role": role, "request_bytes": len(body)}
         self.record_paid({**attempt, "event": "sent"})

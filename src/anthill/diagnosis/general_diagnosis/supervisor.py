@@ -86,7 +86,7 @@ def _expose_native_actions(
         current["required_next_action"] = TERMINAL_TOOL_GUIDANCE
         return
     current["call_combinations"] = (
-        "Up to four independent look or explore calls may accompany one cognition update. "
+        "Up to four independent look or explore calls and one learn call may accompany one cognition update. "
         "Send respond separately and wait for new references before using them."
         if delivery.allow_pool_batch else "Use one tool call per response."
     )
@@ -137,19 +137,6 @@ def _compact_topology_view(topology: dict) -> None:
                 if len(to_json({ref_key: node_ref})) < len(to_json({key: edge[key]})):
                     edge[ref_key] = node_ref
                     edge.pop(key)
-    for row in (*nodes, *edges):
-        sources = row.get("attribute_sources", {})
-        first_by_source = {}
-        shared_with = {}
-        for attribute, entries in sources.items():
-            first = first_by_source.setdefault(to_json(entries), attribute)
-            if first != attribute:
-                shared_with[attribute] = first
-        if shared_with:
-            reduced = {attribute: entries for attribute, entries in sources.items() if attribute not in shared_with}
-            candidate = {"attribute_sources": reduced, "same_attribute_sources_as": shared_with}
-            if len(to_json(candidate)) < len(to_json({"attribute_sources": sources})):
-                row.update(candidate)
 
 
 class ReadNetworkDiagnosisAction(StrictModel):
@@ -416,7 +403,8 @@ class GeneralDiagnosisAgent:
         evidence_prepare: Callable[[dict, str, Callable[[dict], bool], list[dict]], dict] | None = None,
         evidence_dispatch: Callable[[dict, str, tuple[dict, ...]], None] = lambda *_: None,
         execute_pool_batch: Callable[
-            [tuple[tuple[str, str, InspectEvidenceDiagnosisAction], ...], int, str, bool], list[dict]
+            [tuple[tuple[str, str, InspectEvidenceDiagnosisAction | LoadSkillDiagnosisAction], ...],
+             int, str, bool], list[dict]
         ] | None = None,
         review_reasoning: Callable[
             [ProposeHypotheses | ReviseHypothesis | SubmitClaims,
@@ -454,7 +442,14 @@ class GeneralDiagnosisAgent:
         repeat_counts: Counter[tuple[str | None, frozenset[str]]] = Counter()
         consecutive_rejections = 0
         closing_after_rejection: str | None = None
-        remaining_calls = getattr(self._model, "remaining_calls", lambda: None)
+        case_calls = getattr(self._model, "remaining_calls", lambda: None)
+        role_call_limit = getattr(self._model, "role_call_limit", lambda _: None)
+
+        def remaining_calls() -> int | None:
+            local, limit = case_calls(), role_call_limit("diagnosis.general")
+            if local is None:
+                return limit
+            return local if limit is None else min(local, limit)
         remaining_seconds = getattr(self._model, "remaining_seconds", lambda: None)
         replanning = False
         settle_delivery = False
@@ -715,8 +710,8 @@ class GeneralDiagnosisAgent:
                     availability = current["context_pack"].get(
                         "action_availability", {},
                     )
-                    if calls_left is not None and calls_left <= 2 and "VERIFY_OPEN" in availability:
-                        availability["VERIFY_OPEN"]["available"] = False
+                    if case_calls() is not None and case_calls() <= 2 and "verify" in availability:
+                        availability["verify"]["available"] = False
                     if calls_left == 1 and stop_code is None:
                         stop_code = "LLM_LAST_CALL"
                         dispatch.allow_pool_batch = False
@@ -737,7 +732,7 @@ class GeneralDiagnosisAgent:
                     from anthill.diagnosis.general_diagnosis.native_tools import (
                         POOL_BATCH_LIMIT,
                         diagnosis_native_actions,
-                        independent_pool_query,
+                        independent_lookup,
                     )
                     _compact_topology_view(payload["context_pack"].get("topology", {}))
                     payload["feedback"] = _compact_verification_feedback(payload["feedback"])
@@ -803,20 +798,25 @@ class GeneralDiagnosisAgent:
                         call_id, name = call["id"], call["function"]["name"]
                         if isinstance(action, (ProposeHypotheses, ReviseHypothesis, SubmitClaims)):
                             reasoning_call = index, call_id, action
-                        elif independent_pool_query(action):
+                        elif independent_lookup(action):
                             pool.append((call_id, name, action))
                     if pool and delivery.allow_pool_batch and (
                         len(pool) == len(valid_indices) and len(actions) > 1
                         or reasoning_call is not None and len(pool) + 1 == len(valid_indices)
                     ):
-                        pool_calls = tuple(pool[:POOL_BATCH_LIMIT])
-                        receipts.update({
-                            call_id: {
-                                "call_id": call_id, "tool": name, "status": "SKIPPED",
-                                "executed": False, "code": "POOL_BATCH_LIMIT",
-                            }
-                            for call_id, name, _ in pool[POOL_BATCH_LIMIT:]
-                        })
+                        selected = []
+                        available = {"look": POOL_BATCH_LIMIT, "learn": 1}
+                        for call_id, name, action in pool:
+                            limit = "learn" if isinstance(action, LoadSkillDiagnosisAction) else "look"
+                            if available[limit]:
+                                available[limit] -= 1
+                                selected.append((call_id, name, action))
+                            else:
+                                receipts[call_id] = {
+                                    "call_id": call_id, "tool": name, "status": "SKIPPED",
+                                    "executed": False, "code": "POOL_BATCH_LIMIT",
+                                }
+                        pool_calls = tuple(selected)
                     elif reasoning_call is not None:
                         selected_index = reasoning_call[0]
                         turn = actions[selected_index]

@@ -1689,7 +1689,7 @@ async def test_p1a_gda_pool_batch_sdk(tmp_path, monkeypatch, mode):
         ),
         (
             ("load_skill", {"skill_id": "diagnostic.bgp", "purpose": "Read the mechanism guide"}),
-            "FIRST_ACTION_ONLY",
+            "SKILL_NOT_FOUND",
         ),
         (("propose_hypotheses", {"hypotheses": []}), "INVALID_TOOL_ARGUMENTS"),
         (
@@ -1773,6 +1773,10 @@ async def test_p1a_pool_batch_protocol_and_mixed_roles(tmp_path, monkeypatch, ta
         if expected == "FIRST_ACTION_ONLY":
             assert captured[0]["status"] == "admitted"
             assert len(accesses) == 1
+        elif expected == "SKILL_NOT_FOUND":
+            assert [row["status"] for row in captured] == ["OK", "REJECTED"]
+            assert all(row["executed"] for row in captured)
+            assert len(accesses) == 1
         elif expected == "EVIDENCE_SPAN_NOT_FOUND":
             assert captured[0]["status"] == "OK"
             assert captured[1]["status"] == "REJECTED"
@@ -1786,7 +1790,7 @@ async def test_p1a_pool_batch_protocol_and_mixed_roles(tmp_path, monkeypatch, ta
             assert len(accesses) == 1
     assert not events(result, "diagnosis_cli_read_admitted")
     assert not events(result, "verification_requested")
-    assert not events(result, "skill_loaded")
+    assert bool(events(result, "skill_loaded")) == (expected == "SKILL_NOT_FOUND")
 
 
 @pytest.mark.parametrize("mode", ["scope", "epoch", "cancel", "timeout"])

@@ -68,7 +68,7 @@ from anthill.contracts.goals import (
 from anthill.contracts.scoping import (
     ScopingGoal,
 )
-from anthill.diagnosis.agents.native_tools import suppress_delivered_fact_duplicates
+from anthill.diagnosis.agents.native_tools import project_topology_material, suppress_delivered_fact_duplicates
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.general_diagnosis.supervisor import (
     AbstainAction,
@@ -705,7 +705,7 @@ class TurnAdmissionService:
                             "Local aliases belong to their reasoning transaction. "
                             "A permitted exploratory read may omit hypothesis_refs. Committing an "
                             "active hypothesis can restrict reads until a valid HVA handoff. "
-                            "Use its persisted refs in a separate verify_open request if appropriate."
+                            "Use its persisted refs in a separate verify call if appropriate."
                             if exploratory else
                             "Use persisted hypothesis refs. Local aliases belong to their transaction."
                         ),
@@ -740,7 +740,7 @@ class TurnAdmissionService:
                     ]
                     feedback["new_observation"] = False
                     feedback["next_step"] = (
-                        "Use the existing Evidence Pool observation through INSPECT_EVIDENCE, "
+                        "Use look to inspect the existing archived observation, "
                         "or investigate a different material gap."
                     )
                 verdict = _AdmissionVerdict(reason=reason, feedback=feedback)
@@ -764,16 +764,16 @@ class TurnAdmissionService:
     def execute_pool_batch(
         self,
         executor: DiagnosisActionExecutor,
-        calls: tuple[tuple[str, str, InspectEvidenceDiagnosisAction], ...],
+        calls: tuple[tuple[str, str, InspectEvidenceDiagnosisAction | LoadSkillDiagnosisAction], ...],
         revision: int,
         invocation: str,
         had_rejection: bool = False,
     ) -> list[dict]:
-        from anthill.diagnosis.general_diagnosis.native_tools import independent_pool_query
+        from anthill.diagnosis.general_diagnosis.native_tools import independent_lookup
 
         if invocation in self.processed_pool_batches:
             raise ContractViolation("POOL_BATCH_ALREADY_PROCESSED")
-        if not all(independent_pool_query(action) for _, _, action in calls):
+        if not all(independent_lookup(action) for _, _, action in calls):
             raise ContractViolation("POOL_BATCH_REQUIRES_INDEPENDENT_QUERIES")
         self.processed_pool_batches.add(invocation)
         session = self.session
@@ -781,7 +781,12 @@ class TurnAdmissionService:
         start = self.projector.model_snapshot
         expected_revision = session.case.revision
         fixed_epochs = session.epochs.model_copy()
-        known_cursors = [access is None or access.knows_cursor(action.request) for _, _, action in calls]
+        known_cursors = [
+            not isinstance(action, InspectEvidenceDiagnosisAction)
+            or access is None or access.knows_cursor(action.request)
+            for _, _, action in calls
+        ]
+        previous_skills = session.skill_state.knowledge_refs()
         new_refs = {
             ref
             for event in session.trace.events if event["kind"] == "cognition_committed"
@@ -817,7 +822,10 @@ class TurnAdmissionService:
             if hard_stop is not None:
                 results.append({**item, "status": "SKIPPED", "code": hard_stop})
                 continue
-            selectors = getattr(action.request.root, "refs", ())
+            selectors = (
+                getattr(action.request.root, "refs", ())
+                if isinstance(action, InspectEvidenceDiagnosisAction) else ()
+            )
             if new_refs.intersection(canonical_ref(ref) for ref in selectors):
                 results.append({**item, "status": "REJECTED", "code": "POOL_BATCH_FUTURE_REFERENCE"})
                 continue
@@ -827,13 +835,19 @@ class TurnAdmissionService:
             issue = self.review_turn(action, revision, None, tool_call=(invocation, call_id))
             if issue is not None:
                 code = issue.get("code") if isinstance(issue, dict) else str(issue).partition(":")[0]
-                results.append({**item, "status": "REJECTED", "code": code})
+                results.append({**item, "status": "REJECTED", "code": code, "issue": issue})
                 if code in {"CASE_REVISION_CONFLICT", "DIAGNOSIS_READ_SCOPE_CHANGED"}:
                     hard_stop = "POOL_BATCH_CONTEXT_CHANGED"
                 continue
             # The synchronous read-only admission above owns this administrative revision.
             expected_revision += 1
             ran_query = True
+            if isinstance(action, LoadSkillDiagnosisAction):
+                result = executor.execute_load_skill(action.request, defer_progress=True)
+                ok = result in {"LOADED", "REUSED"}
+                results.append({**item, "status": "OK" if ok else "REJECTED",
+                                "executed": True, "code": f"SKILL_{result}"})
+                continue
             assert access is not None
             new_material = executor.inspect_evidence(action.request, defer_progress=True)
             if access.exhausted_empty_search:
@@ -854,11 +868,13 @@ class TurnAdmissionService:
             })
         if not has_pending_coverage and empty_search is not None:
             self.progress.note_stall(empty_search, "EMPTY_ARCHIVE_SEARCH")
-        knowledge = self.pool_reasoning_progress.pop(invocation, None)
+        knowledge = (self.pool_reasoning_progress.pop(invocation, None) or set()) | (
+            session.skill_state.knowledge_refs() - previous_skills
+        )
         if has_pending_coverage:
             self.pending_pool_knowledge = knowledge or set()
             self.progress.pending_evidence_progress = True
-        elif ran_query or knowledge is not None:
+        elif ran_query or knowledge:
             self.progress.record_progress(
                 outcome="EVIDENCE_ACCESS" if ran_query else "COGNITION_COMMITTED",
                 committed_knowledge=knowledge,
@@ -1096,6 +1112,8 @@ class TurnAdmissionService:
                 continue
             original_invocation, state, _ = binding
             checked = access.revalidate_detached(state, f"{invocation}:pool:{index}")[0]
+            if checked.get("operation") == "query_topology":
+                project_topology_material(checked)
             if checked.get("windows"):
                 checked = {**checked, "windows": [
                     {**window, "tool_call_id": result["call_id"], "query_invocation": original_invocation}

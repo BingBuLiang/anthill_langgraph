@@ -802,7 +802,7 @@ class DiagnosisContextProjector:
             else None
         )
         availability: dict[str, JsonValue] = {
-            "VERIFY_OPEN": {
+            "verify": {
                 "available": bool(
                     verification_devices
                     and not session.archive_failed
@@ -822,7 +822,7 @@ class DiagnosisContextProjector:
                 ],
                 "next_step": (
                     "GDA physical reads, including delegated Scoping reads, await a valid HVA "
-                    "handoff. Propose verify_open with a concrete target and authorized material "
+                    "handoff. Propose verify with a concrete target and authorized material "
                     "or collection needs. Pool queries, "
                     "reasoning revisions and abstain remain available."
                 ),
@@ -867,7 +867,7 @@ class DiagnosisContextProjector:
             and set(context.investigation_scope.observation_targets)
             & session.case.task.readable_devices - session.case.task.denied_read_devices
         ):
-            paths.append("Propose a scoped verify_open goal if an authorized HVA path applies.")
+            paths.append("Use verify to propose a concrete independent check if it applies.")
         return paths
 
     def _recovery_can_collect(self, context: ContextPack) -> bool:

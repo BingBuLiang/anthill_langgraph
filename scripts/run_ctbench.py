@@ -65,13 +65,17 @@ class CTBenchModel(OpenAIStructuredModel):
     def __init__(
         self, trace: DiagnosisTrace, *, api_key: str, base_url: str | None,
         model: str | None, deepseek_thinking: bool, replay_guidance: str,
-        context_limit_tokens: int | None = None,
+        context_limit_tokens: int | None = None, stage_transport=None,
     ) -> None:
         super().__init__(
             trace, api_key=api_key, base_url=base_url, model=model,
             deepseek_thinking=deepseek_thinking, context_limit_tokens=context_limit_tokens,
         )
         self._replay_guidance = replay_guidance
+        self._stage_transport = stage_transport
+
+    def role_call_limit(self, role: str) -> int | None:
+        return self._stage_transport.role_call_limit(role) if self._stage_transport else None
 
     async def propose[T: BaseModel](
         self, role: str, instructions: str, payload: object, schema: type[T],
@@ -210,7 +214,7 @@ async def _diagnose(
     args: argparse.Namespace, case: CTBenchCase, store: SQLiteDomainStore,
     config: dict[str, str | None], environment: CTBenchEnvironment, case_prefix: str,
     *, scoping_only: bool = False, scoping_limits: ScopingLimits = ScopingLimits(),
-    quotas=DEFAULT_QUOTAS, wall_time_seconds: int = 600,
+    quotas=DEFAULT_QUOTAS, wall_time_seconds: int = 600, stage_transport=None,
 ) -> CaseRunResult:
     api_key = config.get("OPENAI_API_KEY")
     if not api_key:
@@ -226,6 +230,7 @@ async def _diagnose(
             trace, api_key=api_key, base_url=base_url, model=args.model, deepseek_thinking=thinking,
             replay_guidance=guidance,
             context_limit_tokens=int(context_limit) if context_limit else None,
+            stage_transport=stage_transport,
         )
 
     def validate_answer(result: DiagnosisResult) -> None:
@@ -277,6 +282,7 @@ def _export_trajectory(
 
 async def run(
     args: argparse.Namespace, case: CTBenchCase, directory: Path, config: dict[str, str | None],
+    *, stage_transport=None,
 ) -> int:
     case_prefix = f"case:ctbench-q{case.question_number}:"
     environment = _replay_environment(args, case)
@@ -291,6 +297,7 @@ async def run(
     db_path = directory / "state.sqlite3"
     result = await _diagnose(
         args, case, SQLiteDomainStore(db_path), config, environment, case_prefix,
+        **({"stage_transport": stage_transport} if stage_transport is not None else {}),
     )
     answer = (
         _ctbench_answer(result.diagnosis_result, case.question)
@@ -369,6 +376,7 @@ def _run_in_directory(
         ))
     print(f"ctbench_run_dir={directory.resolve()}", flush=True)
     with ExitStack() as stack:
+        stage = None
         if args.p1_stage:
             from ctbench_p1 import HISTORICAL_RUN, StageTransport, frozen_observations
 
@@ -383,7 +391,10 @@ def _run_in_directory(
                 config = {**config, "OPENAI_API_KEY": "ctbench-p1-offline"}
         if (args.archive_sdk or args.p1_stage) and not args.probe:
             stack.enter_context(archive_sdk_http(directory, config.get("OPENAI_API_KEY")))
-        result = asyncio.run(run(args, case, directory, config))
+        result = asyncio.run(run(
+            args, case, directory, config,
+            **({"stage_transport": stage} if stage is not None else {}),
+        ))
         if args.p1_stage:
             print(f"p1_stage={args.p1_stage} paid_requests={stage.paid_requests}", flush=True)
         return result

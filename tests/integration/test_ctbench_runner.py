@@ -15,7 +15,7 @@ import httpx
 import openai
 import pytest
 from test_p4_a_1_vertical_slices import IndependentRouteModel, _app
-from test_runtime_p01 import completion, tools_reply
+from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
 from test_runtime_p2a import verification_report
 
 from gda_fixtures import material_index, sdk_feedback
@@ -33,6 +33,51 @@ SPEC = spec_from_file_location("ctbench_runner", ROOT / "scripts/run_ctbench.py"
 assert SPEC is not None and SPEC.loader is not None
 runner = module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
+
+
+async def test_verify_stage_uses_effective_remaining_provider_calls(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from ctbench_p1 import StageTransport
+
+    stage = StageTransport("verify", (), 4, tmp_path / "mock-paid.jsonl")
+    stage.seeded = True
+    remaining = []
+
+    def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        payload = json.loads(wire["messages"][-1]["content"])
+        remaining.append((payload["remaining_llm_calls"], payload["final_turn"]))
+        if payload["final_turn"]:
+            assert payload["available_tools"] == ["respond"]
+            return tools_reply("abstain", {"reason": "Fixture reached its final request."})
+        return tools_reply("propose_hypotheses", {"hypotheses": [{
+            "mechanism": f"An independent configuration cause {len(remaining)} could explain the symptom.",
+            "rationale": "Evaluate the available configuration evidence.", "fault_targets": ["CE"],
+        }]})
+
+    async def mock_upstream(request):
+        response = provider(request)
+        if "tools" in json.loads(request.content):
+            stage.paid_requests += 1
+        return response
+
+    sdk = openai.AsyncOpenAI
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: sdk(
+        **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(mock_upstream)),
+    ))
+    result, store = await run_case(
+        tmp_path, monkeypatch, model_factory=lambda trace: runner.CTBenchModel(
+            trace, api_key="fixture", base_url="https://fixture.invalid/v1", model="fixture",
+            deepseek_thinking=False, replay_guidance="", stage_transport=stage,
+        ),
+    )
+    assert remaining == [(4, False), (3, False), (2, False), (1, True)]
+    assert result.status is CaseStatus.ABSTAINED
+    with store.transaction(write=False) as tx:
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+    assert budget.used[BudgetResource.LLM_CALL] == 5
 
 
 @pytest.mark.parametrize("mode", ["full", "premise", "recover", "runtime_source"])

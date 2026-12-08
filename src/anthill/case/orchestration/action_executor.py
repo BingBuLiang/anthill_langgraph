@@ -52,7 +52,7 @@ class DiagnosisActionExecutor:
         self.progress.record_progress(outcome="EVIDENCE_ACCESS")
         return new_material
 
-    def execute_load_skill(self, proposal: SkillLoadProposal) -> None:
+    def execute_load_skill(self, proposal: SkillLoadProposal, *, defer_progress: bool = False) -> str:
         session = self.session
         approved, session.pending_skill_load = session.pending_skill_load, None
         if approved != proposal:
@@ -62,7 +62,9 @@ class DiagnosisActionExecutor:
             proposal, session.skill_state, session.known_hypotheses, "diagnosis.general"
         )
         after = session.skill_state.knowledge_refs()
-        self.progress.record_progress(outcome=f"SKILL_{status}", new_skill_context=bool(after - before))
+        if not defer_progress:
+            self.progress.record_progress(outcome=f"SKILL_{status}", new_skill_context=bool(after - before))
+        return status
 
     async def review_scope(self, request: ScopeExpansionRequest) -> str:
         session = self.session

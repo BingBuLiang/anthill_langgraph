@@ -67,6 +67,10 @@ def independent_pool_query(action: DiagnosisAction) -> bool:
     return request.operation in _POOL_EVIDENCE_OPERATIONS
 
 
+def independent_lookup(action: DiagnosisAction) -> bool:
+    return isinstance(action, LoadSkillDiagnosisAction) or independent_pool_query(action)
+
+
 class Verify(StrictModel):
     """Ask an independent verifier a decision-relevant question. Archive cues can be used before reading them."""
 
@@ -142,7 +146,7 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
             for row in readiness.values()
         ):
             decisions = {"abstain": AbstainAction}
-    if availability.get("VERIFY_OPEN", {}).get("available") is False:
+    if availability.get("verify", {}).get("available") is False:
         names.discard("verify")
     operations = view.get("task_constraints", {}).get("allowed_operations", ())
     pool = view.get("evidence_access_options", {})
@@ -207,14 +211,15 @@ def _check_reasoning_batch(
         if isinstance(action, (ProposeHypotheses, ReviseHypothesis, SubmitClaims))
     ]
     companions = [action for action in actions if not isinstance(action, (ProposeHypotheses, ReviseHypothesis, SubmitClaims))]
-    if not cognition and allow_pool_queries and all(independent_pool_query(action) for action in companions):
+    if not cognition and allow_pool_queries and all(independent_lookup(action) for action in companions):
         return
     if len(cognition) == 1:
         if allow_pool_queries and 1 <= len(companions) <= POOL_BATCH_LIMIT and all(
-            independent_pool_query(action) for action in companions
+            independent_lookup(action) for action in companions
         ):
             for action in companions:
-                assert isinstance(action, InspectEvidenceDiagnosisAction)
+                if isinstance(action, LoadSkillDiagnosisAction):
+                    continue
                 request = action.request.root
                 selectors = (
                     *getattr(request, "observation_ids", ()), *getattr(request, "refs", ()),

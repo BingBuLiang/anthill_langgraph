@@ -136,17 +136,10 @@ async def test_delivered_evidence_outside_projection_can_ground_hypothesis(tmp_p
         assert len(pack["evidence_catalog"]) == 24
         assert all("fact" not in row for row in pack["evidence_catalog"])
         if stage == 1:
-            sources = {
-                ref
-                for node in pack["topology"]["nodes"]
-                for origin in node.get("attribute_sources", {}).get(
-                    node.get("same_attribute_sources_as", {}).get("reported_ip_prefix", "reported_ip_prefix"), []
-                )
-                for ref in origin["refs"]
-            }
-            locators = {row["evidence_id"] for row in pack["evidence_catalog"]
-                        if row["content_kind"] == "FACT_LOCATOR"}
-            refs["e25"] = min(sources & locators)
+            assert all("attribute_sources" not in row for row in pack["topology"]["nodes"])
+            assert all(row["version_ref"] for row in pack["topology"]["nodes"])
+            refs["e25"] = min(row["evidence_id"] for row in pack["evidence_catalog"]
+                              if row["content_kind"] == "FACT_LOCATOR")
             return submit(proposal("local:undelivered", refs["e25"]))
         evidence = refs["e25"]
         assert evidence not in projected

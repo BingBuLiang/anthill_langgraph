@@ -492,6 +492,7 @@ class ModelVerificationPlanner:
                 "target_epochs",
                 "remaining_budget",
                 "budget_stage",
+                "evidence_lineage",
             },
         )
         if scope := context.get("investigation_scope"):

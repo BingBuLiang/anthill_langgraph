@@ -439,11 +439,12 @@ def compact_schema(
 
 def project_workbench(context: dict) -> dict:
     """Separate projected facts from locators on all three model views."""
+    context.pop("evidence_lineage", None)
     facts, catalog = [], []
     for row in context.get("evidence_summary", ()):
         fact = row.get("fact")
         if fact and fact.get("kind") != "raw_cli":
-            facts.append({**row, "evidence_ref": row["evidence_id"]})
+            facts.append(row)
         else:
             catalog.append({
                 "evidence_id": row["evidence_id"],
@@ -455,8 +456,15 @@ def project_workbench(context: dict) -> dict:
                 "epoch_match": row.get("epoch_match"),
                 "content_kind": "RAW_CAPTURE" if fact else "FACT_LOCATOR",
             })
-    for row in context.get("observation_summary", ()):
+    observations = context.get("observation_summary", ())
+    for row in observations:
         row["capture_ref"] = row["observation_id"]
+        row.pop("epochs", None)
+    described_captures = {row["observation_id"] for row in observations}
+    for row in catalog:
+        if row.get("capture_ref") in described_captures:
+            row.pop("subject_key", None)
+            row.pop("origin", None)
     if "evidence_summary" in context:
         context["evidence_summary"] = facts
     if catalog:
@@ -493,15 +501,9 @@ def project_workbench(context: dict) -> dict:
     for row in context.get("evidence_summary", ()):
         if row.get("semantic_model_version") is None:
             row.pop("semantic_model_version", None)
-    lineage = context.get("evidence_lineage") or {}
-    groups = lineage.get("known_shared_sources", ())
-    visible = {row.get("evidence_id") for row in context.get("evidence_summary", ())}
-    for group in groups:
-        if set(group.get("evidence_ids", ())) <= visible:
-            group.pop("evidence_ids", None)
-    if groups:
-        # The grouped records already share their Observation ID.
-        lineage.pop("deduplication_note", None)
+    project_topology_material(context.get("topology") or {})
+    if (context.get("evidence_access_feedback") or {}).get("operation") == "query_topology":
+        project_topology_material(context["evidence_access_feedback"])
     if constraints.get("allowed_operations") and (
         transparency := context.get("capability_transparency")
     ):
@@ -514,6 +516,20 @@ def project_workbench(context: dict) -> dict:
             for item in capabilities
         ]
     return context
+
+
+def project_topology_material(view: dict) -> None:
+    """Expose delivered topology versions and capture locators, without source fact IDs."""
+    rows = (*view.get("nodes", ()), *view.get("edges", ()), view.get("node"))
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        sources = row.pop("sources", ())
+        row.pop("attribute_sources", None)
+        row.pop("same_attribute_sources_as", None)
+        captures = sorted({ref for source in sources for ref in source.get("observation_refs", ())})
+        if captures:
+            row["source_captures"] = captures
 
 
 def suppress_delivered_fact_duplicates(view: dict, *feedbacks: object) -> dict:

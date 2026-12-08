@@ -180,19 +180,12 @@ async def test_unified_cognition_from_actual_material_and_assignment(tmp_path, m
         assert all("fact" not in row for row in pack["evidence_catalog"])
         if turn == 1:
             assert "status" not in json.dumps(menu["hypothesize"]["parameters"])
-            sources = {
-                ref: node["id"]
-                for node in pack["topology"]["nodes"]
-                for origin in node.get("attribute_sources", {}).get(
-                    node.get("same_attribute_sources_as", {}).get("reported_ip_prefix", "reported_ip_prefix"), []
-                )
-                for ref in origin["refs"]
-            }
-            refs["e25"] = sorted(set(sources) - projected)[0]
-            refs["topology"] = sources[refs["e25"]]
-            refs["other_topology"] = next(
-                node for ref, node in sources.items() if ref != refs["e25"]
-            )
+            refs["e25"] = min(row["evidence_id"] for row in pack["evidence_catalog"]
+                              if row["content_kind"] == "FACT_LOCATOR")
+            interface_nodes = [row for row in pack["topology"]["nodes"]
+                               if "reported_ip_prefix" in row.get("attributes", {})]
+            refs["topology"] = interface_nodes[0]["id"]
+            refs["other_topology"] = interface_nodes[1]["id"]
             return tools_reply(
                 "propose_hypotheses",
                 {
