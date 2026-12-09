@@ -8,6 +8,7 @@ topics:
   - routing
   - forwarding
   - nat
+related_capabilities: []
 references: []
 ---
 
@@ -26,23 +27,13 @@ A covering-prefix observation can return routes that contain an address without
 being an exact prefix match. An exact-prefix observation answers a different
 question. Do not treat one as the other.
 
-Identify the source interface, its address context and the reported gateway.
-Existing topology can provide local interface addresses and route or neighbor
-clues. An exact address lookup can return several candidate interfaces. Check
-their routing contexts and source observations before associating a next hop.
-A structural path can expose an unresolved interface or relationship.
-Forwarding still requires evidence about the packet's route and processing.
-
-When a raw response is only partly represented, Scoping can use delivered
-text to add a relevant interface, attribute or reported relationship through
-`structure_update`. For an unresolved next hop, investigate a missing mapping,
-routing context or neighbor observation that could distinguish the candidates.
-
 A management address is not, by itself, the flow gateway. An L2 device on the
 path does not perform the L3 lookup; the lookup continues at the actual gateway.
 VLAN, trunk, policy, NAT, and return-path conditions matter only when they can
 affect the flow under investigation.
 
-A local drop can hide an independent downstream or failover blocker. An unexamined
-branch is a coverage gap, not proof that the branch is healthy. Skill knowledge
-explains possible mechanisms; it does not replace current-case observations.
+An installed route is not a data-plane success. Load
+`diagnostic.observation_planes` for config versus forwarding,
+`diagnostic.interface_address` for connected prefixes and address roles,
+`diagnostic.arp_nd` for next-hop resolution, and `diagnostic.scope_and_time`
+when a hop, backup, or return path is unexamined.

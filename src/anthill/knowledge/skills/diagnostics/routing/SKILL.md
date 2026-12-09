@@ -1,6 +1,6 @@
 ---
 skill_id: diagnostic.routing
-version: 1.0.0
+version: 1.1.0
 kind: diagnostic
 summary: Prefix containment, RIB views, and routing-policy evaluation semantics.
 topics:
@@ -9,6 +9,7 @@ topics:
   - rib
   - policy
   - bgp
+related_capabilities: []
 references: []
 ---
 
@@ -32,4 +33,6 @@ on a particular input. Configured policy is not observed forwarding.
 
 Do not infer a selected NLRI from a covering set when more than one covering
 prefix exists. Observe the relevant route before attributing policy or
-forwarding behavior to it.
+forwarding behavior to it. Load `diagnostic.observation_planes` when session
+state, RIB presence, and forwarding could be collapsed, and
+`diagnostic.l3_reachability` for hop lookup and covering versus exact match.

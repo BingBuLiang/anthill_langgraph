@@ -1,6 +1,6 @@
 ---
 skill_id: diagnostic.ospf.adjacency.ref
-version: 1.2.0
+version: 1.3.0
 kind: diagnostic
 summary: OSPF neighbor state meanings and what each state can and cannot establish.
 applicability:
@@ -31,4 +31,5 @@ topics:
 
 A sampled neighbor state is valid for its time and scope. Distinguish
 configuration mismatch from transport or daemon failure. A local condition does
-not establish the peer's corresponding condition.
+not establish the peer's corresponding condition. Load
+`diagnostic.scope_and_time` when only one side is visible.
