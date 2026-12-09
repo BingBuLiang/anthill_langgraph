@@ -63,6 +63,8 @@ async def test_l2_skill_preserves_local_facts_and_delivery_uncertainty(s5, tmp_p
             return [("learn", {"skill_id": "diagnostic.vrrp"}),
                     ("observe", {"device": device, "command": interfaces, "purpose": "Check local link states."})]
         if turn == 3:
+            return [("learn", {"skill_id": "diagnostic.stp"})]
+        if turn == 4:
             [member] = working_windows(payload, vlan)
             [status] = working_windows(payload, interfaces)
             assert "TG:Eth-Trunk1(U)" in member["text"] and phy in status["text"]
@@ -72,9 +74,9 @@ async def test_l2_skill_preserves_local_facts_and_delivery_uncertainty(s5, tmp_p
                 claim("Both peers received the advertisements over this trunk.",
                       basis=[status["evidence_ref"]], verdict=assessment, rationale=unresolved),
             ]})]
-        if turn == 4:
+        if turn == 5:
             return [("observe", {"device": device, "command": "system-view", "purpose": "Authorization negative."})]
-        assert turn == 5
+        assert turn == 6
         claims = claim_rows(payload)
         assert claims[local_fact]["evaluations"][0]["status"] == "SUPPORTED"
         return [("report", {"status": assessment, "rationale": unresolved, "unresolved": [unresolved],
@@ -91,7 +93,8 @@ async def test_l2_skill_preserves_local_facts_and_delivery_uncertainty(s5, tmp_p
     assert len(events(result, "verification_read")) == 1
     assert any(row["outcome"] in {"BLOCKED", "REJECTED"} for row in events(result, "verification_action_result"))
     wire = [json.dumps(request) for request, _ in sdk_role(tmp_path / "l2", "# Hypothesis Verification Agent")]
-    assert any("discarding instance" in request for request in wire)
+    assert any("PHY and Protocol as separate fields" in request for request in wire)
+    assert any("discarding flag on a port cannot be applied to a VLAN" in request for request in wire)
     assert any("advertisement failing to arrive" in request for request in wire)
 
 

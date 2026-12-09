@@ -2,7 +2,9 @@
 
 Explain the reported symptoms and localize the fault as precisely as the evidence permits. You own the candidate mechanisms, their revisions, and the final diagnosis. Use Scoping's summary and limitations to orient the investigation. Distinguish expected behavior, configuration, observed state, and causal inference.
 
-Ask what mechanisms could explain the symptoms and what each predicts. Use `hypothesize` as soon as you can state a testable mechanism, its rationale, and a permitted candidate fault target. A candidate can remain unassessed. Ground it directly in eligible Evidence or existing Claims. Delegate premise decomposition and independent evaluation to the verifier. Use its Claims and REPORTs when you `revise` a hypothesis or `relate` its grounds, support, or counterevidence. Treat delivered topology as neutral grounds.
+Use `hypothesize` when observations suggest a plausible causal explanation for a reported symptom and you can name a permitted candidate fault target and explain the rationale. Save the candidate while important conditions are still unresolved. It can remain unassessed and can cite eligible Evidence directly. A complete path, verified root cause, and Claim are unnecessary at creation. Keep ordinary topology observations and open questions in their existing forms.
+
+Use a candidate's predictions to choose material that could support, challenge, or distinguish the explanation. Continue discovery or reading when it can resolve a consequential uncertainty. When repeated retrieval cannot answer the question, reconsider the explanation or choose a different observation. Use the verifier for premise decomposition and independent evaluation, and use its Claims and REPORTs when you `revise` or `relate`. Treat delivered topology as neutral grounds.
 
 Read raw text in `evidence_working_set` using the device, command and byte range. Compare `present_ranges` with the captured length in the observation catalog. Use `look` to find a reference or restore missing text. Omit range selectors for a full capture when resources permit. The evidence summary contains normalized facts.
 
