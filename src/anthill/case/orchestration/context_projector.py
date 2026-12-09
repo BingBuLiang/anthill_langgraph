@@ -112,18 +112,13 @@ class DiagnosisContextProjector:
             capabilities=session.capabilities,
             inventories=inventories,
             permits=permitted or session.permits_relation_source,
-            devices=devices if devices is not None else frozenset(
-                name for name in session.scope.observation_targets if session.case.task.can_read(name)
-            ),
+            devices=session.readable_devices() if devices is None else devices & session.readable_devices(),
             invalidations=session.ledger.invalidations,
             raw_material=raw_material or self.topology_sources(permitted, role_access),
         )
 
     def read_relation_projection(self) -> TopologySelection:
-        session = self.session
-        return self.structural_projection(
-            devices=frozenset(device for device in session.scope.observation_targets if session.case.task.can_read(device)),
-        )
+        return self.structural_projection()
 
     def topology_query_stamp(
         self, access: EvidenceAccess, permits: Callable[[ObservationRecord], bool],
@@ -214,7 +209,7 @@ class DiagnosisContextProjector:
                 raise ReferenceIssue("EVIDENCE_RECEIPT", "NOT_DELIVERED", field, ref)
             observation = session.access.topology_raw_observation(ref)
             if observation is None or not any(
-                row.observation_id == observation and session.permits_general_source(row)
+                row.observation_id == observation and session.permits_relation_source(row)
                 for row in session.committed_observations
             ):
                 raise ReferenceIssue("EVIDENCE_RECEIPT", "STALE", field, ref)
@@ -223,7 +218,7 @@ class DiagnosisContextProjector:
             if session.access is None:
                 raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
             _, source = session.access.resolve_span(ref, field, delivered=delivered)
-            if not session.permits_general_source(source):
+            if not session.permits_relation_source(source):
                 raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
             return ref
         # Resolve authority first. A raw-cli record locates a capture, and can never
@@ -378,8 +373,7 @@ class DiagnosisContextProjector:
         allowed_observations = {row.observation_id for row in observations}
         handoff = self.scoping.result if goal is None else None
         if handoff is not None and (
-            any(not session.case.task.can_read(device) or not session.scope.observes(device)
-                for device in handoff.goal.boundary_devices)
+            any(not session.case.task.can_read(device) for device in handoff.goal.boundary_devices)
             or not set(handoff.observation_refs) <= allowed_observations
             or not session.allow_model_raw_output and bool(
                 handoff.span_refs or handoff.scoping_raw_coverage
@@ -463,7 +457,7 @@ class DiagnosisContextProjector:
             ),
         )
         feedback = session.read_feedback
-        if permitted is not None and feedback is not None and feedback.observation_id not in allowed_observations:
+        if feedback is not None and feedback.observation_id not in allowed_observations:
             feedback = None
         if feedback is not None and projection_access is not None:
             feedback = feedback.model_copy(
@@ -503,7 +497,7 @@ class DiagnosisContextProjector:
         focused_devices = (scope or session.scope).observation_targets
         visible_devices = (
             sorted(boundary) if goal else sorted(
-                session.inventory.devices, key=lambda name: (name not in focused_devices, name),
+                session.readable_devices(), key=lambda name: (name not in focused_devices, name),
             )[:focus.max_items]
         )
         per_device_platform = getattr(self.probe_gw, "_device_platforms", {})
@@ -518,7 +512,7 @@ class DiagnosisContextProjector:
             supported = frozenset(supported)
             allowed = supported & (session.case.task.allowed_operations - session.case.task.denied_operations)
             replay = self.replay_commands(
-                set(visible_devices) & set((scope or session.scope).observation_targets),
+                set(visible_devices),
                 cli_allowed=READ_CLI in allowed,
             )
             summaries = tuple(row for row in result.available_capabilities if row.operation in allowed)
@@ -537,7 +531,7 @@ class DiagnosisContextProjector:
             update={
                 "question": session.case.task.question,
                 "inventory_devices": tuple(visible_devices) if goal is None else (),
-                "omitted_inventory_devices": len(session.inventory.devices) - len(visible_devices) if goal is None else 0,
+                "omitted_inventory_devices": len(session.readable_devices()) - len(visible_devices) if goal is None else 0,
                 "device_platforms": {
                     name: per_device_platform[name]
                     for name in visible_devices
@@ -568,8 +562,11 @@ class DiagnosisContextProjector:
                         (session.case.task.readable_devices - session.case.task.denied_read_devices)
                         & session.case.task.excluded_fault_targets
                     ),
-                    "scope_observation_targets": sorted(session.scope.observation_targets),
-                    "scope_fault_search_targets": sorted(session.scope.fault_search_targets),
+                    "investigation_focus_devices": sorted(session.scope.observation_targets & session.readable_devices()),
+                    "attribution_candidate_devices": sorted(
+                        device for device in session.readable_devices()
+                        if session.case.task.allows_fault_target(device)
+                    ),
                     "allowed_operations": sorted(
                         session.case.task.allowed_operations - session.case.task.denied_operations
                     ),
@@ -835,8 +832,7 @@ class DiagnosisContextProjector:
         if (supported := getattr(adapter, "supported_operations", None)) is not None:
             allowed_reads &= supported
         verification_devices = sorted(
-            set(context.investigation_scope.observation_targets)
-            & session.case.task.readable_devices - session.case.task.denied_read_devices
+            session.delegation_authority().observation_targets & session.readable_devices()
         )
         read_unavailable = (
             "RAW_OUTPUT_ARCHIVE_FAILED"
@@ -908,8 +904,7 @@ class DiagnosisContextProjector:
             (material or archive or collection)
             and self.verification_calls() > 2
             and bool(context.epistemic_state.hypotheses)
-            and set(context.investigation_scope.observation_targets)
-            & session.case.task.readable_devices - session.case.task.denied_read_devices
+            and session.delegation_authority().observation_targets & session.readable_devices()
         ):
             paths.append("Use verify to propose a concrete independent check if it applies.")
         return paths
@@ -919,8 +914,7 @@ class DiagnosisContextProjector:
         task = session.case.task
         if session.budget.available(BudgetResource.NETWORK_READ) == 0:
             return False
-        devices = (session.scope.observation_targets & task.readable_devices
-                   & session.inventory.devices) - task.denied_read_devices
+        devices = session.readable_devices()
         if alternatives := self.progress.stall_alternatives():
             devices &= set(alternatives)
         allowed = task.allowed_operations - task.denied_operations

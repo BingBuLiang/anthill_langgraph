@@ -97,7 +97,7 @@ class ProgressAndStallTracker:
         if self.consecutive_stalls < 2 or not self.stalled_devices:
             return []
         return sorted(
-            (session.case.task.readable_devices & session.scope.observation_targets)
+            session.readable_devices()
             - set(self.stalled_devices),
         )
 
@@ -110,8 +110,7 @@ class ProgressAndStallTracker:
             )
         return (
             "Do not retry the listed actions. Use a different authorized device or a new read, "
-            "search term, or archive window that can answer the remaining question. "
-            "If evidence identifies a next hop outside the current scope, propose a scope revision."
+            "search term, or archive window that can answer the remaining question."
         )
 
     def trusted_context(
@@ -122,8 +121,7 @@ class ProgressAndStallTracker:
         session = self.session
         observations = {
             row.observation_id: row for row in session.committed_observations
-            if session.scope.observes(row.device)
-            and row.status is ObservationStatus.SUCCEEDED
+            if row.status is ObservationStatus.SUCCEEDED
             and (permitted or session.permits_relation_source)(row)
         }
         projection = self.relation_projection() if relations is None else relations

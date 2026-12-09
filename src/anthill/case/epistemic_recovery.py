@@ -168,8 +168,6 @@ def recover_epistemic_projection(
             return "OBSERVATION_NOT_COMMITTED"
         if source.request is None or not source.matches_request(source.request):
             return "OBSERVATION_REQUEST_UNAVAILABLE"
-        if not scope.observes(source.device):
-            return "OBSERVATION_OUTSIDE_SCOPE"
         if host_policy is not None and (
             source.device not in host_policy.readable_devices
             or source.request.operation not in host_policy.allowed_operations
@@ -271,7 +269,9 @@ def recover_epistemic_projection(
         current_structure = select_topology(
             topology=tx.topology(case_id), observations=tuple(observations.values()),
             ledger=ledger, capabilities=capabilities, epochs=epochs,
-            inventories=tx.inventories(case_id), devices=scope.observation_targets,
+            inventories=tx.inventories(case_id), devices=(
+                case.task.readable_devices - case.task.denied_read_devices
+            ) & (host_policy.readable_devices if host_policy is not None else case.task.readable_devices),
             permits=lambda row: observation_issue(row.observation_id, freshness_seconds) is None,
             invalidations=ledger.invalidations, raw_material=raw_material,
         ).citation_basis()

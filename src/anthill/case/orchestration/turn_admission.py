@@ -1290,7 +1290,7 @@ class TurnAdmissionService:
                 if (
                     row.observation_id in raw_observations
                     and row.status is ObservationStatus.SUCCEEDED
-                    and self.session.permits_general_source(row)
+                    and self.session.permits_relation_source(row)
                     and access.archived_stdout_hint(row.observation_id)
                     and (
                         row.observation_id in handoff.observation_refs
@@ -1307,7 +1307,7 @@ class TurnAdmissionService:
             observation_id, start, end = locator
             source = locators[locator]
             row = sources.get(observation_id)
-            if row is None or not self.session.permits_general_source(row):
+            if row is None or not self.session.permits_relation_source(row):
                 continue
             if (hint := access.archived_stdout_hint(observation_id, include_incomplete=True)) is None:
                 continue

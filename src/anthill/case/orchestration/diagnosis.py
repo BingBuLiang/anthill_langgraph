@@ -124,6 +124,7 @@ async def run_diagnosis(
         read_deadline=read_deadline,
         model_seconds=getattr(model, "remaining_seconds", lambda: None),
         allow_model_raw_output=allow_model_raw_output,
+        validate_read_request=probe_gw.validate_request,
     )
     model_calls_remaining = getattr(model, "remaining_calls", lambda: None)
 
@@ -183,13 +184,8 @@ async def run_diagnosis(
                 relations=projector.read_relation_projection, query_path=projector.query_path,
             )
             if session.access is not None:
-                session.access.topology_devices = lambda: frozenset(
-                    device for device in session.scope.observation_targets if session.case.task.can_read(device)
-                )
-                session.access.permits_observation = lambda row: (
-                    session.permits_relation_source(row)
-                    and (not session.scope.observation_targets or session.scope.observes(row.device))
-                )
+                session.access.topology_devices = session.readable_devices
+                session.access.permits_observation = session.permits_relation_source
                 session.access.cognition_graph = projector.cognition_query
                 session.access.topology_query_stamp = lambda: projector.topology_query_stamp(
                     session.access, session.permits_relation_source,

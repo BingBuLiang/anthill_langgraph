@@ -180,10 +180,11 @@ class VerificationRunner:
     scoping_runner: ScopingRunner | None = None
     def initial_targets(self, goal: VerificationGoal, call: VerificationGoalProposal) -> tuple[InvestigationTarget, ...]:
         session = self.session
+        authority = session.delegation_authority()
         selected = []
         for index, focus in enumerate(call.targets):
             focus = focus.model_copy(update={"device": focus.device.upper()})
-            admitted = session.case.task.can_read(focus.device) and session.scope.admits(focus)
+            admitted = session.case.task.can_read(focus.device) and authority.admits(focus)
             if admitted and focus.peer is not None:
                 try:
                     ip_address(focus.peer)
@@ -200,9 +201,9 @@ class VerificationRunner:
         for device in sorted({d for target in goal.target_bindings for d in target.fault_targets}):
             if not session.case.task.can_read(device) or any(item.device == device for item in selected):
                 continue
-            if session.scope.targets:
-                selected.extend(item for item in session.scope.targets if item.device == device)
-            elif session.scope.observes(device):
+            if authority.targets:
+                selected.extend(item for item in authority.targets if item.device == device)
+            elif authority.observes(device):
                 selected.append(InvestigationTarget(device=device))
         return tuple(selected)
 
@@ -319,7 +320,7 @@ class VerificationRunner:
                 return blocked("NO_AUTHORIZED_VERIFICATION_PATH",
                                "No Goal seed has authorized access in the current parent scope.")
             goal = goal.model_copy(update={"reference_cues": self.locate_cues(call.reference_cues, targets)})
-            assembly = self.assemble(session.scope, goal, targets, session.budget)
+            assembly = self.assemble(session.delegation_authority(), goal, targets, session.budget)
         except UnsupportedCapability as exc:
             return blocked("UNSUPPORTED", str(exc))
         except BudgetExceeded as exc:

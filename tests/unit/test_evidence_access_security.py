@@ -29,7 +29,7 @@ from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
@@ -588,3 +588,20 @@ def test_span_retention_cannot_exceed_service_limits(archive) -> None:
     assert kept == 8
     with store.transaction(write=False) as tx:
         assert len(tx.spans(case.case_id)) == 8
+
+
+def test_wire_rechecks_revoked_observation_authority(archive):
+    record, access, store, case = archive
+    observation = record("obs:wire-revocation", b"archived config")
+    session = access()
+    payload = {"context_pack": {"observation_summary": [{
+        "observation_id": observation.observation_id,
+        "raw_output_refs": [ref.model_dump() for ref in observation.raw_output_refs],
+    }]}}
+    session.authorize_wire(payload, ())
+    session.permits_observation = lambda _: False
+    with pytest.raises(PermissionDenied, match="MODEL_WIRE_OBSERVATION_UNAUTHORIZED"):
+        session.authorize_wire(payload, ())
+    assert not session.receipts
+    with store.transaction(write=False) as tx:
+        assert tx.observation(case.case_id, observation.observation_id) == observation

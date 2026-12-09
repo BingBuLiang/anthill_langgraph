@@ -133,7 +133,7 @@ def bind_decision_basis(
             ref = version = span_ref
         if ref.startswith("span:") and session.access is not None:
             span, source = session.access.resolve_span(ref, field, delivered=direct)
-            if not session.permits_general_source(source):
+            if not session.permits_relation_source(source):
                 raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
             if not direct and version != span.span_id:
                 raise ReferenceIssue("EVIDENCE_SPAN", "STALE", field, ref)

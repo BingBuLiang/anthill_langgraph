@@ -1714,7 +1714,10 @@ class EvidenceAccess:
                 ref = row["observation_id"]
                 if ref not in seen:
                     source = tx.observation(case.case_id, ref)
-                    if source is None or source.request is None or not self._admits(source):
+                    if (
+                        source is None or source.request is None or not source.matches_request(source.request)
+                        or not self._admits(source)
+                    ):
                         raise PermissionDenied("MODEL_WIRE_OBSERVATION_UNAUTHORIZED")
                     policy.check(case.task, source.request)
                     seen.add(ref)

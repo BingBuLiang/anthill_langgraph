@@ -215,8 +215,11 @@ class _ScopingPass:
         self.deadline = monotonic() + self.limits.seconds
         self.initial_budget = dict(session.budget.used)
         self.initial_parent_usage = self.parent[1].resource_usage(self.parent[0]) if self.parent else {}
-        authorized = session.inventory.devices & session.case.task.readable_devices
-        authority = self.parent[1].investigation_scope(self.parent[0]) if self.parent else session.scope
+        authorized = session.readable_devices()
+        authority = (
+            self.parent[1].investigation_scope(self.parent[0]) if self.parent
+            else session.delegation_authority()
+        )
         self.boundary_devices = authorized if self.initial else (
             authorized & authority.observation_targets
             & {device.upper() for device in self.goal.boundary_devices}
@@ -660,9 +663,9 @@ class _ScopingPass:
     def permits_scope_request(self, request: ReadRequest) -> bool:
         if self.parent is not None:
             return True  # The parent Host independently checks its scope and read authority.
-        scope = self.runner.session.scope
-        if self.initial and not scope.targets:
-            return True
+        scope = self.runner.session.delegation_authority()
+        if not scope.targets:
+            return request.device in self.boundary_devices
         target = observation_target(request)
         return target is not None and scope.admits(target)
 

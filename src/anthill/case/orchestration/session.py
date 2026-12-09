@@ -21,6 +21,7 @@ from anthill.case.orchestration.epistemic_state import (
 from anthill.case.orchestration.verification_host import (
     VerificationHost,
 )
+from anthill.case.policies.fault_targets import fault_search_targets
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
@@ -53,7 +54,7 @@ from anthill.contracts.goals import (
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.contracts.paths import PathQuery, PathResult
-from anthill.contracts.scopes import InvestigationScope
+from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
 from anthill.contracts.scoping import (
     ScopingGoal,
 )
@@ -98,6 +99,7 @@ class DiagnosisSession:
     read_deadline: float
     model_seconds: Callable[[], float | None]
     allow_model_raw_output: bool
+    validate_read_request: Callable[[ReadRequest], None]
     epistemic: EpistemicState = field(init=False)
     budget_revision: int = 0
     case_skill_loads: int = 0
@@ -211,17 +213,35 @@ class DiagnosisSession:
             item.evidence_id for item in self.ledger.active_for_case(self.case.case_id)
         )
 
+    def readable_devices(self) -> frozenset[str]:
+        task = self.case.task
+        return self.inventory.devices & (task.readable_devices - task.denied_read_devices)
+
+    def delegation_authority(self) -> InvestigationScope:
+        """Resolve the root authority for a child grant without changing focus."""
+        devices = self.readable_devices()
+        if self.scope.targets or not devices:
+            return self.scope
+        return self.scope.model_copy(update={
+            "observation_targets": devices,
+            "fault_search_targets": fault_search_targets(self.case.task, devices),
+            "frontier_targets": self.scope.frontier_targets - devices,
+            "readiness": ScopeReadiness.READY,
+            "readiness_detail": "",
+        })
+
     def permits_relation_source(self, observation: ObservationRecord) -> bool:
-        if observation.request is None:
+        if (
+            observation.case_id != self.case.case_id or observation.request is None
+            or not observation.matches_request(observation.request)
+        ):
             return False
         try:
             ReadPermissionPolicy.for_task(self.case.task).check(self.case.task, observation.request)
+            self.validate_read_request(observation.request)
         except (PermissionDenied, UnsupportedCapability, ContractViolation):
             return False
         return True
-
-    def permits_general_source(self, observation: ObservationRecord) -> bool:
-        return self.scope.observes(observation.device) and self.permits_relation_source(observation)
 
     def bind_cognition_version(self, ref: str, field: str, version: int | str, kind: str) -> str:
         return bind_delivered_version(
@@ -241,7 +261,7 @@ class DiagnosisSession:
         record, _ = resolve_evidence(
             self.case.case_id, field, ref, record, source, epochs=self.epochs,
             active=not self.ledger.invalidations(ref), strict_epochs=strict_epochs,
-            permitted=self.permits_general_source,
+            permitted=self.permits_relation_source,
             delivered=not require_delivery or ref in self.delivered_material_refs,
         )
         if (

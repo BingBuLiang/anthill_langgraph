@@ -183,7 +183,7 @@ async def test_recorded_response_uses_confirmed_historical_scope(
         store=SimpleNamespace(read_raw_output=lambda _, *args, **kwargs:
                               store.read_raw_output(archived, *args, **kwargs)),
         committed_observations=list(observations.values()), completed_reports=reports,
-        permits_general_source=permitted, resolve_general_evidence=resolve,
+        permits_relation_source=permitted, resolve_general_evidence=resolve,
         bind_cognition_version=bind,
         refresh_projection_evidence=lambda: None,
         require_current_model_context=lambda: None,

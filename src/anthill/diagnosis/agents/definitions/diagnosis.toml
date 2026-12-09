@@ -1,5 +1,5 @@
 id = "diagnosis.general"
-version = 40
+version = 41
 name = "General Diagnosis Agent"
 description = "Generate and refine fault hypotheses through evidence-grounded causal reasoning and progressive fault localization"
 model = "deepseek-flash"

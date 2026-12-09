@@ -1,4 +1,4 @@
-"""Replay the recorded manual Q1 tool calls through the CTBench Host and an offline SDK."""
+"""Replay recorded tool calls through the CTBench Host and an offline SDK."""
 
 import argparse
 import asyncio
@@ -20,7 +20,7 @@ from anthill.case.orchestration.report_admission import delivered_report_refs
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.ctbench import CTBenchCase
-from anthill.ctbench.session import CTBenchEnvironment
+from anthill.ctbench.session import CTBenchEnvironment, capture_commands
 from anthill.network.capabilities import CapabilityRegistry
 
 
@@ -79,6 +79,7 @@ async def replay(args):
         original_observations = {row.observation_id: row for row in tx.observations(case_id)}
         original_topology = tx.topology(case_id)
         original_events = tx.diagnosis_events(case_id)
+        original_case = tx.get(case_id)
     archived_windows = {
         row["evidence_ref"]: row for event in original_events
         if event["kind"] == "evidence_window_delivered"
@@ -95,6 +96,17 @@ async def replay(args):
         replies[body["device_name"], body["command_executed"]] = original_reply
 
     replay_client = StaticReplay(replies)
+    environment = CTBenchEnvironment(replay_client)
+    if case.question_number != 1:
+        catalog = capture_commands(args.capture_root)
+        if original_case.task.readable_devices != catalog.keys():
+            raise ValueError("Replay command catalog differs from recorded Task read authorization")
+        aliases = {device.upper(): device for device, _ in replies}
+        replay_client = StaticReplay(
+            replies, question_number=case.question_number,
+            devices=tuple(aliases.get(device, device) for device in sorted(catalog)),
+        )
+        environment = CTBenchEnvironment(replay_client, case.question_number, catalog)
     archived_hypotheses = recorded_hypotheses(original_events)
     trace = None
     requests = []
@@ -187,7 +199,6 @@ async def replay(args):
     def client(**kwargs):
         return sdk(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
 
-    environment = CTBenchEnvironment(replay_client)
     with ExitStack() as stack:
         stack.enter_context(patch.object(openai, "AsyncOpenAI", client))
         if args.disable_query_reuse:
@@ -195,7 +206,7 @@ async def replay(args):
         result = await _diagnose(args, case, target, {
             "OPENAI_API_KEY": "offline-fixture", "OPENAI_BASE_URL": "https://fixture.invalid/v1",
             "ANTHILL_DEEPSEEK_THINKING": "false",
-        }, environment, "case:stabilization-q1:", stage_transport=TraceBinding())
+        }, environment, f"case:stabilization-q{case.question_number}:", stage_transport=TraceBinding())
     dump(args.run_dir / "result.json", result.model_dump(mode="json"))
     with target.transaction(write=False) as tx:
         first_observation = tx.observations(result.case_id)[0]
@@ -242,10 +253,11 @@ async def replay(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", type=Path, help="Read-only source of Q1 SDK and SQLite records")
+    parser.add_argument("archive", type=Path, help="Read-only source of SDK and SQLite records")
     parser.add_argument("--run-dir", type=Path, required=True, help="New output directory")
     parser.add_argument("--model", default="deepseek-flash")
     parser.add_argument("--disable-query-reuse", action="store_true", help="Run the same actions with reuse disabled")
+    parser.add_argument("--capture-root", type=Path, help="Replay command catalog for a non-Q1 archive")
     parser.add_argument("--stop-after", type=int,
                         help="Replay this many historical replies, then submit a controlled GDA abstention")
     asyncio.run(replay(parser.parse_args()))
