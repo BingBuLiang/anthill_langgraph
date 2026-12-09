@@ -108,11 +108,18 @@ def test_initial_bundles_include_two_hop_relation_and_never_split():
     assert select(set(reversed(sorted(all_refs)))) == result
 
 
-def exact_run01_captures():
-    if not (ARCHIVE / "state.sqlite3").is_file():
+RETEST_ARCHIVE = ROOT / ".anthill/ctbench/k5-a-retest-live-20261209/run-01"
+RETEST_READS = (
+    (CLIENT, "ip addr"), (CLIENT, "ip route"), (SERVER, "ip addr"), (SERVER, "ip route"),
+    (CLIENT, NEIGHBOR), (SERVER, NEIGHBOR), (CORE, VRRP), (CORE, "display ip routing-table"),
+)
+
+
+def exact_run01_captures(archive=ARCHIVE, reads=READS):
+    if not (archive / "state.sqlite3").is_file():
         pytest.skip("K5-A Run 01 original read-only archive not installed")
     with sqlite3.connect(
-        (ARCHIVE / "state.sqlite3").as_uri() + "?mode=ro&immutable=1", uri=True
+        (archive / "state.sqlite3").as_uri() + "?mode=ro&immutable=1", uri=True
     ) as db:
         records = [json.loads(blob) for (blob,) in db.execute("select payload from observations")]
     digests = {row["case_id"] for row in records}
@@ -123,26 +130,31 @@ def exact_run01_captures():
         [stream] = [o for o in row["raw_output_refs"] if o["stream"] == "stdout"]
         command = row["request"]["args"]["command"]
         sources[row["device"], command] = FrozenCapture(
-            ARCHIVE,
+            archive,
             case_digest,
             row["payload"]["http_body_sha256"],
             stream["digest"],
             stream["captured_bytes"],
         )
-    assert set(sources) == set(READS)
-    return {key: sources[key].body() for key in READS}
+    assert set(sources) == set(reads)
+    return {key: sources[key].body() for key in reads}
 
 
-@pytest.mark.parametrize("receiver", ("authorized", "revoked", "expired"))
-async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, receiver):
+@pytest.mark.parametrize("generation,receiver", [
+    *(("original", receiver) for receiver in ("authorized", "revoked", "expired")),
+    *(("k5b", receiver) for receiver in ("authorized", "revoked", "expired", "endpoint_denied")),
+])
+async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, generation, receiver):
     """Real frozen output bytes, new legitimate receipt refs, no live provider or device."""
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     from run_ctbench import _diagnose
 
+    reads = RETEST_READS if generation == "k5b" else READS
+    archive = RETEST_ARCHIVE if generation == "k5b" else ARCHIVE
     replay = ReplayOnly(
         question=37,
         devices=tuple(p.name for p in Q37.iterdir() if p.is_dir()),
-        envelopes=exact_run01_captures(),
+        envelopes=exact_run01_captures(archive, reads),
     )
     environment = CTBenchEnvironment.from_captures(replay, 37, Q37)
     case = CTBenchCase.load(Q37.parent / "q37_full_question_information.json")
@@ -163,6 +175,8 @@ async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, receiver):
                 if receiver == "revoked":
                     permits = kwargs["permits"]
                     kwargs["permits"] = lambda row: row.device != CORE and permits(row)
+                elif receiver == "endpoint_denied":
+                    kwargs["devices"] = kwargs["devices"] - {CORE}
                 else:
                     kwargs["epochs"] = kwargs["epochs"].model_copy(
                         update={"state_epoch": "test-receiver-advanced"}
@@ -211,7 +225,7 @@ async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, receiver):
         assert role == "scoping"
         collect_windows(wire, windows)
         if turn in (1, 2):
-            return [observe(*key) for key in READS[(turn - 1) * 4 : turn * 4]]
+            return [observe(*key) for key in reads[(turn - 1) * 4 : turn * 4]]
         if turn == 3:
             wanted = ((CLIENT, "ip route"), (CLIENT, NEIGHBOR), (CORE, VRRP))
             assert "default via 10.1.110.254 dev eth0" in windows[(*wanted[0], 0)]["text"]
@@ -225,8 +239,9 @@ async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, receiver):
                         "assertions": [
                             open_relation(
                                 locus(CLIENT, "interface", "eth0"),
-                                GATEWAY,
-                                locus(CORE, "interface", "Vlanif110"),
+                                "default_gateway_via" if generation == "k5b" else GATEWAY,
+                                (locus(CORE, "vrrp_instance", "Vlanif110/VRID5") if generation == "k5b"
+                                 else locus(CORE, "interface", "Vlanif110")),
                                 refs,
                                 "Client gateway VIP and CORE VRRP Master vMAC match.",
                             )
@@ -246,7 +261,8 @@ async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, receiver):
         assert len(actual.nodes) >= RESULT_RELATION_LIMIT
         assert edge_ref in actual.edges
         form = sorted(actual.nodes.keys() | actual.edges.keys(), key=actual.semantic_key)
-        assert form.index(edge_ref) >= RESULT_RELATION_LIMIT  # old ordering still loses it
+        if generation == "original":
+            assert form.index(edge_ref) >= RESULT_RELATION_LIMIT  # old ordering still loses it
         # Capture actual formal ScopingResult inside first GDA via independent store read.
         return [
             ("handoff", {"sufficiency": "PARTIAL", "unresolved": ["Remote gateway not observed."]})
@@ -298,12 +314,21 @@ async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, receiver):
     provider.require_transport_evidence(result)
     assert provider.turns == {"scoping": 4, "gda": 2}
     assert result.diagnostic_decision == "abstain", result.termination
-    assert replay.calls == list(READS)
+    assert replay.calls == list(reads)
     assert_committed_reads(result, store, replay)
     with store.transaction(write=False) as tx:
         graph = tx.topology(result.case_id)
     [edge] = [e for e in graph.edges.values() if e.relation_label == f"open:{GATEWAY}"]
     assert {edge.id, edge.source, edge.target} <= set(result_refs)
+    if generation == "k5b":
+        assert set(edge.sources[0].refs) == set(refs)
+        assert edge.attributes["open:via_vip"] == "10.1.110.254"
+        assert set(edge.attribute_sources["open:vrid"][0].refs) == {refs[2]}
+        assert graph.nodes[edge.target].object.object_type == "VRRP_INSTANCE"
+        assert graph.nodes[edge.target].attributes["virtual_ip"] == "10.1.110.254"
+        assert edge.relation_type == "OPEN"
+        assert edge.sources[0].validation.rule == "cli_default_gateway_is:v1"
+        assert len(edge.sources[0].validation.locators) == 3
     assert len(result_refs) <= RESULT_RELATION_LIMIT
     print(
         json.dumps(
@@ -313,6 +338,7 @@ async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, receiver):
                 "actual_handoff_count": len(result_refs),
                 "replayed_read_count": len(replay.calls),
                 "receiver": receiver,
+                "generation": generation,
                 "gda_queried_relation": bool(gda_wire),
             }
         )

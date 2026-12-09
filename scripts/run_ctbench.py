@@ -10,8 +10,10 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from tempfile import mkdtemp
 from urllib.parse import urlsplit
+from unittest.mock import patch
 from uuid import uuid4
 
+import httpx
 from pydantic import BaseModel, JsonValue
 
 from anthill.case.agent_trajectory import export_agent_trajectory
@@ -27,9 +29,10 @@ from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import DomainError
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
-from anthill.ctbench.sdk_audit import archive_sdk_http
+from anthill.ctbench.sdk_audit import CTBenchSDKArchive, archive_sdk_http
 from anthill.ctbench.session import CTBenchEnvironment
-from anthill.diagnosis.agents.structured import verification_model_call
+from anthill.diagnosis.agents.registry import AgentRoleRegistry
+from anthill.diagnosis.agents.structured import model_delivery, verification_model_call
 from anthill.entrypoints.pipeline import (
     deepseek_thinking_enabled,
     load_pipeline_config,
@@ -50,6 +53,49 @@ REPLAY_GUIDANCE = (
 CONCLUDE_GUIDANCE = (
     " For respond with complete, fill each anchor with the fields required by the public question."
 )
+SCOPING_REQUEST_LIMIT = 8
+
+
+def _scoping_sdk_guard(args: argparse.Namespace, config: dict[str, str | None], directory: Path):
+    """Archive and bound provider sends after the production Host admits each request."""
+    from openai import _base_client
+
+    # OpenAI SDK versions use either HTTPX or HTTPX2 for the default transport.
+    http = getattr(_base_client, "httpx2", httpx)
+    base_url = config.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
+    endpoint = http.URL(base_url.rstrip("/") + "/chat/completions")
+    if endpoint.scheme != "https" or not endpoint.host or endpoint.userinfo or endpoint.query:
+        raise ValueError("Scoping-only requires an explicit HTTPS provider endpoint.")
+    role = "diagnosis.scoping"
+    model = AgentRoleRegistry.from_package().blueprint(role, model=args.model).model
+    archive = CTBenchSDKArchive(directory, config.get("OPENAI_API_KEY"))
+    send = http.AsyncHTTPTransport.handle_async_request
+
+    async def guarded_send(transport, request):
+        delivery = model_delivery.get()
+        if (
+            request.method != "POST" or request.url != endpoint
+            or delivery is None or delivery.role != role
+            or archive.count >= SCOPING_REQUEST_LIMIT
+        ):
+            with (directory / "scoping-blocked.jsonl").open("a", encoding="utf-8") as log:
+                log.write(json.dumps({"role": delivery.role if delivery else None,
+                                      "reserved_requests": archive.count}) + "\n")
+            raise http.ProtocolError("Request outside the authorized Scoping-only experiment")
+        wire = json.loads(request.content)
+        if wire.get("model") != model or not wire.get("tools"):
+            raise http.ProtocolError("Unexpected model or empty Scoping tool menu")
+
+        await archive.on_request(request)
+        number = request.extensions["ctbench_sdk_audit_sequence"]
+        if not (archive.directory / f"{number:04d}-request.json").is_file():
+            raise http.ProtocolError("Scoping-only HTTP audit failed before dispatch")
+        response = await send(transport, request)
+        response.request = request
+        await archive.on_response(response)
+        return response
+
+    return patch.object(http.AsyncHTTPTransport, "handle_async_request", guarded_send)
 
 
 def _replay_guidance() -> str:
@@ -257,6 +303,7 @@ async def run(
     db_path = directory / "state.sqlite3"
     result = await _diagnose(
         args, case, SQLiteDomainStore(db_path), config, environment, case_prefix,
+        scoping_only=getattr(args, "scoping_only", False),
         **({"stage_transport": stage_transport} if stage_transport is not None else {}),
     )
     answer = result.rendered_answer if result.diagnostic_decision == "complete" else None
@@ -287,6 +334,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--archive-sdk", action="store_true",
                         help="Keep private, redacted SDK HTTP samples in the fresh run directory")
+    parser.add_argument("--scoping-only", action="store_true",
+                        help="Save the production Scoping handoff and SDK audit, then stop")
     parser.add_argument("--model")
     parser.add_argument("--p1-stage", choices=("hypothesize", "verify", "hva", "joint"))
     parser.add_argument("--p1-max-paid-requests", type=int, default=0)
@@ -296,6 +345,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--search", help="Search the archived stdout in probe mode")
     args = parser.parse_args(argv)
     try:
+        if args.scoping_only and (args.probe or args.p1_stage):
+            raise ValueError("Scoping-only cannot be combined with probe or controlled P1 stages.")
         if args.p1_max_paid_requests < 0 or args.p1_max_paid_requests and not args.p1_stage:
             raise ValueError("A nonnegative paid request limit is only available in a controlled P1 stage.")
         config = load_pipeline_config(args.dotenv)
@@ -347,7 +398,9 @@ def _run_in_directory(
             stack.enter_context(stage.sdk())
             if not args.p1_max_paid_requests:
                 config = {**config, "OPENAI_API_KEY": "ctbench-p1-offline"}
-        if (args.archive_sdk or args.p1_stage) and not args.probe:
+        if args.scoping_only:
+            stack.enter_context(_scoping_sdk_guard(args, config, directory))
+        elif (args.archive_sdk or args.p1_stage) and not args.probe:
             stack.enter_context(archive_sdk_http(directory, config.get("OPENAI_API_KEY")))
         result = asyncio.run(run(
             args, case, directory, config,

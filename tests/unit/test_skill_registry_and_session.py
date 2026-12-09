@@ -62,6 +62,14 @@ def test_builtin_skills_index_and_metadata() -> None:
     assert "diagnostic.ospf" in metas
     assert "diagnostic.routing" in metas
     assert "diagnostic.l2_adjacency" in metas
+    assert "diagnostic.observation_planes" in metas
+    assert "diagnostic.object_identity" in metas
+    assert "diagnostic.scope_and_time" in metas
+    assert "diagnostic.stp" in metas
+    assert "diagnostic.link_aggregation" in metas
+    assert "diagnostic.mac_learning" in metas
+    assert "diagnostic.arp_nd" in metas
+    assert "diagnostic.interface_address" in metas
     assert metas["vendor.frr"].references == ("ospf",)
     assert metas["diagnostic.ospf"].references == ("adjacency",)
 
