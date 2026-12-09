@@ -232,9 +232,12 @@ async def run_diagnosis(
                 evidence_delivered=admission.note_general_delivery,
                 evidence_prepare=admission.prepare_general_evidence,
                 evidence_dispatch=admission.dispatch_general_evidence,
-                evidence_release=getattr(session.access, "release_working_set", None),
+                evidence_release=(
+                    lambda: session.access.release_working_set(retain_unconfirmed=True)
+                ) if session.access else None,
+                evidence_transport_rejected=getattr(session.access, "release_raw_dispatch", None),
                 authorize_wire=admission.authorize_general_wire,
-                annotate_wire=session.access.annotate_wire if session.access else None,
+                annotate_wire=admission.annotate_general_wire if session.access else None,
                 authorize_wire_material=admission.authorize_general_material,
                 delivery_actor=session.access.actor if session.access else None,
                 execute_pool_batch=lambda calls, revision, invocation, rejected: admission.execute_pool_batch(

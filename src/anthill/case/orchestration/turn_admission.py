@@ -129,6 +129,7 @@ class TurnAdmissionService:
         init=False,
     )
     dispatched_handoffs: set[tuple[str, int, int | None]] = dataclass_field(default_factory=set, init=False)
+    observe_preparation: dict[str, dict] = dataclass_field(default_factory=dict, init=False)
     pool_feedback: dict[str, tuple[str, object, bool]] = dataclass_field(
         default_factory=dict, init=False,
     )
@@ -1127,6 +1128,21 @@ class TurnAdmissionService:
             session.delivered_cognition_versions.setdefault(ref, set()).update(versions)
         if session.access is not None:
             session.access.discard_feedback()
+            # Neither planning nor provider dispatch settles first presentation.
+            # At this point actual Receipt writes and the trusted feedback have succeeded.
+            presented = {
+                window["observation_id"] for window in payload.get("evidence_working_set", ())
+                if window.get("receipt_id") in session.access.receipts
+            }
+            presented.update(
+                result["observation_id"] for result in tool_results
+                if "observation_id" in result and isinstance(result.get("raw_delivery"), dict)
+                and (result["raw_delivery"].get("code")
+                     or result["raw_delivery"].get("ranges_in_this_request"))
+            )
+            session.observe_window_pins[:] = [
+                ref for ref in session.observe_window_pins if ref not in presented
+            ]
 
     def take_general_evidence(self) -> dict[str, JsonValue] | None:
         access = self.session.access
@@ -1145,7 +1161,8 @@ class TurnAdmissionService:
             feedback = self.session.read_feedback
             if feedback is not None:
                 return {"execution_status": feedback.status.value, "executed": not feedback.reused,
-                        "observation_id": feedback.observation_id}
+                        "observation_id": feedback.observation_id, "reused": feedback.reused,
+                        **({"code": feedback.error_code} if feedback.error_code else {})}
         return {}
 
     def prepare_general_evidence(
@@ -1188,6 +1205,7 @@ class TurnAdmissionService:
             payload["remaining_llm_calls"] = calls
             remaining["LLM_CALL"] = max(0, calls - 1)
         terminal = payload.get("final_turn") is True
+        self.observe_preparation.clear()
         payload["remaining_after_planned_dispatch"] = remaining
         access_options = wire.get("evidence_access_options")
         if isinstance(access_options, dict):
@@ -1244,7 +1262,9 @@ class TurnAdmissionService:
                 payload.pop("evidence_working_set", None)
             return fits(payload)
 
-        windows = access.select_working_set(all_feedback, fits=fits_windows, confirmed_only=terminal)
+        windows = access.select_working_set(
+            all_feedback, fits=fits_windows, confirmed_only=terminal, retain_unconfirmed=True,
+        )
         if windows:
             payload["evidence_working_set"] = windows
         else:
@@ -1305,9 +1325,12 @@ class TurnAdmissionService:
     ) -> tuple[list[dict], dict[tuple[str, int, int | None], tuple[int, int]]]:
         access = self.session.access
         assert access is not None
+        pending = access.unconfirmed_dispatch_windows()
         locators: dict[tuple[str, int, int | None], str] = {
-            key: "HANDOFF" for key in self.session.verification_handoff_windows
+            (ref, 0, None): "TOOL_RESULT" for ref in self.session.observe_window_pins
         }
+        for key in self.session.verification_handoff_windows:
+            locators.setdefault(key, "HANDOFF")
         sources = {row.observation_id: row for row in self.session.committed_observations}
         raw_observations = {
             row.observation_id for row in self.session.ledger.active_for_case(self.session.case.case_id)
@@ -1343,9 +1366,6 @@ class TurnAdmissionService:
                 }
             for observation_id in scoping_order:
                 pin_capture(observation_id, "HANDOFF")
-        for observation_id in dict.fromkeys(self.session.observe_window_pins):
-            pin_capture(observation_id, "TOOL_RESULT")
-        self.session.observe_window_pins.clear()
         feedbacks = []
         staged = {}
         for index, locator in enumerate(locators):
@@ -1354,7 +1374,9 @@ class TurnAdmissionService:
             row = sources.get(observation_id)
             if row is None or not self.session.permits_relation_source(row):
                 continue
-            if (hint := access.archived_stdout_hint(observation_id, include_incomplete=True)) is None:
+            if (hint := access.archived_stdout_hint(
+                observation_id, include_incomplete=True, current_only=source == "TOOL_RESULT",
+            )) is None:
                 continue
             requested_end = end if end is not None else hint["captured_bytes"]
             if digest := self.session.verification_handoff_windows.get(locator):
@@ -1375,18 +1397,65 @@ class TurnAdmissionService:
                     left < raw_capacity for left, _ in coverage["unread_ranges"]
                 ):
                     continue
-            state = access.prepare_handoff(observation_id, end, start=start, raw_capacity=raw_capacity)
+            request_end = end
+            if source == "TOOL_RESULT":
+                stdout = next(ref for ref in row.raw_output_refs if ref.stream == "stdout")
+                ranges = access.merge_ranges(pending.get((observation_id, "stdout", stdout.digest), ()))
+                if ranges:
+                    # Do not re-read a fully unresolved capture. For a partial
+                    # unknown use the next lawful interval, within look limits.
+                    request_end = requested_end
+                    for left, right in ranges:
+                        if start < left:
+                            request_end = min(request_end, left)
+                            break
+                        start = max(start, right)
+                    if start >= request_end:
+                        continue
+                    request_end = min(request_end, start + MAX_WINDOW_BYTES)
+                elif not hint["capture_complete"]:
+                    request_end = min(requested_end, start + MAX_WINDOW_BYTES)
+            state = access.prepare_handoff(observation_id, request_end, start=start, raw_capacity=raw_capacity)
             if state is not None:
-                feedback = access.revalidate_detached(state, f"{invocation}:handoff:{index}")[0]
-                feedbacks.append({**feedback, "_projection_source": source})
+                feedback = {
+                    **access.revalidate_detached(
+                        state, f"{invocation}:handoff:{index}", current_only=source == "TOOL_RESULT",
+                    )[0],
+                    "_projection_source": source,
+                }
+                feedbacks.append(feedback)
+                if source == "TOOL_RESULT":
+                    self.observe_preparation[observation_id] = feedback
                 if locator in self.session.verification_handoff_windows:
                     staged[locator] = start, requested_end
         return feedbacks, staged
+
+    def annotate_general_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
+        access = self.session.access
+        if access is None:
+            return
+        access.annotate_wire(payload, results)
+        coverage = {}
+        for result in results:
+            if (result.get("execution_status") != ObservationStatus.SUCCEEDED
+                    or not isinstance(ref := result.get("observation_id"), str)):
+                continue
+            if ref not in coverage:
+                preparation = self.observe_preparation.get(ref, {})
+                coverage[ref] = access.observe_stdout_delivery(
+                    ref, payload.get("evidence_working_set", []),
+                    terminal=payload.get("final_turn") is True,
+                    preparation_code=preparation.get("code"),
+                )
+            result["raw_delivery"] = coverage[ref]
+        if coverage and (scoping := payload.get("context_pack", {}).get("scoping_result")):
+            scoping["coverage_scope"] = "AT_SCOPING_HANDOFF"
 
     def authorize_general_material(self, payload: dict, results: tuple[dict, ...]) -> None:
         self.projector.authorize_report_wire(payload, results)
         if self.session.access is not None:
             self.session.access.authorize_wire(payload, results)
+            self.session.access.authorize_observe_stdout(results)
 
     def authorize_general_wire(self) -> None:
         access = self.session.access
@@ -1407,6 +1476,7 @@ class TurnAdmissionService:
                     payload["context_pack"].get("evidence_access_feedback"),
                     *(result.get("evidence_access_feedback") for result in tool_results),
                 ) if isinstance(row, dict)],
+                retain_unconfirmed=True,
             )
         self.session.trace.append("diagnosis_action_space_dispatched", {
             "invocation": invocation,

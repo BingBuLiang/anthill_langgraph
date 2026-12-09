@@ -663,6 +663,15 @@ class OpenAIStructuredModel:
                 raise wire_block from None
             status = exc.status_code if isinstance(exc, APIStatusError) else None
             provider_http_status = status
+            # A definite service refusal confirms no delivery. Return only this
+            # attempt's raw lease before the next request is prepared; a timeout
+            # or disconnect is not proof of refusal. The LLM debit is unchanged.
+            if (
+                dispatched and not confirming and status in {429, 503}
+                and delivery is not None and delivery.role == role
+                and delivery.on_transport_rejection is not None
+            ):
+                delivery.on_transport_rejection(delivery.invocation)
             retryable = dispatched and (
                 isinstance(exc, (APIConnectionError, TimeoutError))
                 or status in {408, 429} or (status is not None and 500 <= status < 600)

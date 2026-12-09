@@ -551,13 +551,16 @@ class EvidenceAccess:
         return True
 
     def archived_stdout_hint(
-        self, observation_id: str, *, include_incomplete: bool = False,
+        self, observation_id: str, *, include_incomplete: bool = False, current_only: bool = False,
     ) -> dict[str, JsonValue] | None:
         """Describe a reusable stream through the same authorization as a window read."""
         if not self.allow_text:
             return None
         try:
-            row, ref = self._raw_ref(observation_id, "stdout")
+            row, ref = (
+                self._require_current_stdout(observation_id) if current_only
+                else self._raw_ref(observation_id, "stdout")
+            )
             if (not ref.capture_complete and not include_incomplete) or not ref.captured_bytes:
                 return None
             self.store.raw_outputs(row.case_id).assert_archived(ref.digest, ref.captured_bytes)
@@ -1245,6 +1248,7 @@ class EvidenceAccess:
         terminal: bool = False,
         confirmed_only: bool = False,
         handoff: bool = False,
+        retain_unconfirmed: bool = False,
     ) -> list[dict]:
         """Select one request's locators and remove inline text from tool results."""
         self._working_plan = {}
@@ -1365,13 +1369,25 @@ class EvidenceAccess:
         coverage: dict[tuple, list[tuple[int, int, str]]] = {}
         selection_order = []
         omitted = []
+        pending = self.unconfirmed_dispatch_windows() if retain_unconfirmed else {}
         for priority, index, receipt, candidate in sorted(
             candidates, key=lambda item: (item[0], 0 if item[0] == 4 else item[1]),
         ):
             ranges = coverage.setdefault(receipt.source, [])
             bounds = ((receipt.start, receipt.end) if isinstance(candidate, str)
                       else (candidate["start_byte"], candidate["end_byte"]))
-            for left, right in self._range_gaps(bounds, ranges):
+            blocked = [
+                (max(left, bounds[0]), min(right, bounds[1]), "")
+                for left, right in pending.get((receipt.observation_id, receipt.stream, receipt.blob_digest), ())
+                if left < bounds[1] and bounds[0] < right
+            ]
+            for left, right, _ in blocked:
+                omitted.append({**receipt.audit(""), "start_byte": left, "end_byte": right,
+                                "code": "PREVIOUS_DELIVERY_UNCONFIRMED"})
+            for left, right in [
+                gap for permitted in self._range_gaps(bounds, blocked)
+                for gap in self._range_gaps(permitted, ranges)
+            ]:
                 selected_end = right
                 room = capacity
                 if handoff:
@@ -1595,9 +1611,10 @@ class EvidenceAccess:
                     if self._window_evidence_ref(self.receipts[identity]).get("evidence_ref") == ref:
                         self._working_set.pop(identity, None)
 
-    def release_working_set(self) -> None:
-        for invocation in tuple(self._pending_raw):
-            self.release_raw_dispatch(invocation)
+    def release_working_set(self, *, retain_unconfirmed: bool = False) -> None:
+        if not retain_unconfirmed:
+            for invocation in tuple(self._pending_raw):
+                self.release_raw_dispatch(invocation)
         self._working_set.clear()
         self._working_plan.clear()
         self._pinned_captures.clear()
@@ -1605,6 +1622,25 @@ class EvidenceAccess:
 
     def _raw_reservation_key(self, invocation: str) -> str:
         return f"{self.actor}:{invocation}:raw"
+
+    def unconfirmed_dispatch_windows(self) -> dict[tuple, list[tuple[int, int]]]:
+        """Locators already sent with an unresolved first-delivery reservation."""
+        pending = set(self._pending_raw)
+        windows: dict[tuple, list[tuple[int, int]]] = {}
+        for event in reversed(self.trace.events):
+            if not pending:
+                break
+            if event["kind"] != "evidence_working_set_dispatched":
+                continue
+            row = event["payload"]
+            invocation = row["invocation"]
+            if row["actor"] != self.actor or invocation not in pending:
+                continue
+            pending.remove(invocation)
+            for window in row.get("unconfirmed_ranges", ()):
+                source = self.window_key(window)[:3]
+                windows.setdefault(source, []).append((window["start_byte"], window["end_byte"]))
+        return windows
 
     def first_delivery_charge(
         self, windows: list[dict], *, feedbacks: Collection[dict] = (),
@@ -1667,15 +1703,27 @@ class EvidenceAccess:
 
     def dispatch_working_set(
         self, invocation: str, windows: list[dict], *, feedbacks: Collection[dict] = (),
+        retain_unconfirmed: bool = False,
     ) -> None:
         if self.seconds() <= 0:
             raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
-        for other in tuple(self._pending_raw):
-            if other != invocation:
-                self.release_raw_dispatch(other)
+        if not retain_unconfirmed:
+            for other in tuple(self._pending_raw):
+                if other != invocation:
+                    self.release_raw_dispatch(other)
         raw_bytes, reprojected, unconfirmed, charged = self.first_delivery_charge(
             windows, feedbacks=feedbacks,
         )
+        outstanding = []
+        if retain_unconfirmed and unconfirmed:
+            for window in windows:
+                if window.get("text_lossy"):
+                    continue
+                receipt = self._window_receipt(window)
+                for left, right in self._range_gaps(
+                    (receipt.start, receipt.end), self._charge_ranges(receipt),
+                ):
+                    outstanding.append({**receipt.audit(""), "start_byte": left, "end_byte": right})
         if raw_bytes > self.raw_turn_bytes or charged > self.available(BudgetResource.MODEL_RAW_BYTES):
             raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")
         if charged:
@@ -1697,6 +1745,7 @@ class EvidenceAccess:
                 for window in windows
             ],
             "omitted_windows": self._working_set_omissions,
+            **({"unconfirmed_ranges": outstanding} if outstanding else {}),
             "remaining": self.remaining(),
         }, commit=self.persist_budget if charged else None)
 
@@ -1897,6 +1946,111 @@ class EvidenceAccess:
             observations.extend(feedback.get("observations", ()))
             windows.extend(feedback.get("windows", ()))
         return workbench, observations, windows
+
+    def observe_stdout_delivery(
+        self, observation_id: str, windows: list[dict], *,
+        terminal: bool, preparation_code: str | None,
+    ) -> dict:
+        """Describe the checked capture and exact ranges in this request, not an acknowledgement."""
+        empty = {"stream": "stdout", "status": "OMITTED", "ranges_in_this_request": [],
+                 "undelivered_ranges": [], "restore_available": False}
+        if not self.allow_text:
+            return {**empty, "code": "MODEL_RAW_OUTPUT_NOT_AUTHORIZED"}
+        try:
+            row, raw = self._require_current_stdout(observation_id)
+            self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
+        except _ACCESS_ERRORS:
+            return {**empty, "code": "STDOUT_CAPTURE_UNAVAILABLE_OR_UNAUTHORIZED"}
+        if not raw.captured_bytes:
+            return {**empty, "code": "STDOUT_CAPTURE_EMPTY"}
+        source = observation_id, "stdout", raw.digest
+        visible = [
+            (window["start_byte"], window["end_byte"], "")
+            for window in windows if self.window_key(window)[:3] == source
+            and window.get("receipt_id") and not window.get("text_lossy")
+        ]
+        ranges = self.merge_ranges([(left, right) for left, right, _ in visible])
+        missing = self._range_gaps((0, raw.captured_bytes), visible)
+        incomplete = raw.truncated or not raw.capture_complete
+        outstanding = self.unconfirmed_dispatch_windows().get(source, ())
+        pending = [(left, right, "") for left, right in outstanding]
+        unconfirmed = self.merge_ranges([
+            (max(left, gap_start), min(right, gap_end))
+            for gap_start, gap_end in missing for left, right in outstanding
+            if left < gap_end and gap_start < right
+        ])
+        recoverable = [list(gap) for bounds in missing for gap in self._range_gaps(bounds, pending)]
+        raw_available = self.available(BudgetResource.MODEL_RAW_BYTES)
+        if unconfirmed and recoverable:
+            # Do not advertise current-request bytes again or promise a fresh tail
+            # after this request takes the remaining allowance. A known Receipt
+            # can still be restored at zero first-delivery cost.
+            try:
+                raw_available -= sum(
+                    right - left
+                    for window in windows if not window.get("text_lossy")
+                    for receipt in (self._window_receipt(window),)
+                    for left, right in self._range_gaps(
+                        (receipt.start, receipt.end), self._charge_ranges(receipt),
+                    )
+                )
+                if raw_available <= 0:
+                    recoverable = self.merge_ranges([
+                        (left, right) for start, end in recoverable
+                        for left, right, _ in self._receipt_coverage(row, raw, (start, end))[0]
+                    ])
+            except _ACCESS_ERRORS:
+                recoverable = []
+        can_restore = (
+            not terminal and self.raw_turn_bytes > 0
+            and self.available(BudgetResource.EVIDENCE_ACCESS) > 0
+            and self.available(BudgetResource.ARCHIVE_SCAN_BYTES) >= 2 * raw.captured_bytes
+            and (not missing or bool(recoverable) and (bool(unconfirmed) or raw_available > 0))
+        )
+        code = None
+        if missing:
+            code = (
+                "PREVIOUS_DELIVERY_UNCONFIRMED" if unconfirmed
+                else "TERMINAL_NO_NEW_COVERAGE" if terminal
+                else next((entry["code"] for entry in self._working_set_omissions
+                           if self.window_key(entry)[:3] == source
+                           and any(entry["start_byte"] < right and left < entry["end_byte"]
+                                   for left, right in missing)), None)
+            )
+            if code is None:
+                code = (
+                    "WORKING_SET_CAPACITY" if self.raw_bytes({"windows": windows}) >= self.raw_turn_bytes
+                    else preparation_code or "RAW_RANGE_NOT_PRESENTED"
+                )
+        elif incomplete:
+            code = "CAPTURE_TRUNCATED" if raw.truncated else "CAPTURE_INCOMPLETE"
+        return {
+            **empty, "capture_ref": observation_id,
+            "captured_bytes": raw.captured_bytes, "capture_complete": raw.capture_complete,
+            "truncated": raw.truncated, "ranges_in_this_request": ranges,
+            "undelivered_ranges": [list(bounds) for bounds in missing],
+            "restore_available": can_restore,
+            **({"unconfirmed_ranges": unconfirmed, "recoverable_ranges": recoverable if can_restore else []}
+               if unconfirmed else {}),
+            "status": ("PARTIAL" if ranges else "OMITTED") if missing else
+                      ("PARTIAL" if incomplete else "OK"),
+            **({"code": code} if code else {}),
+        }
+
+    def authorize_observe_stdout(self, results: tuple[dict, ...]) -> None:
+        """A projected restore locator grants no authority beyond its current source."""
+        for result in results:
+            view = result.get("raw_delivery")
+            if not isinstance(view, dict) or not (capture := view.get("capture_ref")):
+                continue
+            if capture != result.get("observation_id"):
+                raise PermissionDenied("MODEL_WIRE_OBSERVE_CAPTURE_CHANGED")
+            row, raw = self._require_current_stdout(capture)
+            self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
+            if (view.get("captured_bytes"), view.get("capture_complete"), view.get("truncated")) != (
+                raw.captured_bytes, raw.capture_complete, raw.truncated,
+            ):
+                raise PermissionDenied("MODEL_WIRE_OBSERVE_CAPTURE_CHANGED")
 
     def authorize_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
         """Check the actual raw windows and archive locators against live role authority."""

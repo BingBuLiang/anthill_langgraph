@@ -445,6 +445,7 @@ class GeneralDiagnosisAgent:
         evidence_prepare: Callable[[dict, str, Callable[[dict], bool], list[dict]], dict] | None = None,
         evidence_dispatch: Callable[[dict, str, tuple[dict, ...]], None] = lambda *_: None,
         evidence_release: Callable[[], None] | None = None,
+        evidence_transport_rejected: Callable[[str], None] | None = None,
         execute_pool_batch: Callable[
             [tuple[tuple[str, str, InspectEvidenceDiagnosisAction | LoadSkillDiagnosisAction], ...],
              int, str, bool], list[dict]
@@ -803,6 +804,7 @@ class GeneralDiagnosisAgent:
                     prepare=prepare if evidence_prepare is not None else None,
                     on_dispatch=lambda current, results, call_id: evidence_dispatch(current, call_id, results),
                     on_release=evidence_release,
+                    on_transport_rejection=evidence_transport_rejected,
                     recent=recent, known_tools=known_tools, authorize_wire=authorize_wire,
                     annotate=annotate_wire, validate_material=authorize_wire_material,
                     actor=delivery_actor,

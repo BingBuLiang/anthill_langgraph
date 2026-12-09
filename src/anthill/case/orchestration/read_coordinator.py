@@ -569,8 +569,15 @@ class DiagnosisReadCoordinator:
         fresh_raw = await self.commit_read(pending[1], "diagnosis.general", session.read_seconds())
         feedback = session.read_feedback
         assert feedback is not None
-        if fresh_raw and (oid := getattr(feedback, "observation_id", None)):
-            session.observe_window_pins.append(oid)
+        if (
+            session.committed_observations and not feedback.reused
+            and session.allow_model_raw_output and feedback.status is ObservationStatus.SUCCEEDED
+            and (source := session.committed_observations[-1]).observation_id == feedback.observation_id
+            and any(ref.stream == "stdout" and ref.captured_bytes for ref in source.raw_output_refs)
+        ):
+            # A committed prefix is still a first presentation candidate. The
+            # full-output digest remains the separate novelty/progress signal.
+            session.observe_window_pins.append(source.observation_id)
         if feedback.status is ObservationStatus.PERMISSION_DENIED:
             self.progress.note_stall(self.read_identity(proposal), "PERMISSION_DENIED")
         else:

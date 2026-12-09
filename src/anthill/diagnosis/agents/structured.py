@@ -285,6 +285,7 @@ class ModelDelivery:
     prepare: Callable[[object, Callable[[object], bool]], object] | None = None
     on_dispatch: Callable[[dict, tuple[dict, ...], str], None] | None = None
     on_release: Callable[[], None] | None = None
+    on_transport_rejection: Callable[[str], None] | None = None
     recent: list[dict] | None = None
     known_tools: set[str] | None = None
     authorize_wire: Callable[[], None] | None = None
