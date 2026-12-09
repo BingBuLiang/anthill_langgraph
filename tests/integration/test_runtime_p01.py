@@ -107,7 +107,7 @@ async def run_case(
 
         def model_factory(trace):
             return OpenAIStructuredModel(
-                trace, api_key="fixture", base_url=base_url, model="fixture",
+                trace, api_key="offline-credential-regression-6dba9f40", base_url=base_url, model="fixture",
             )
     store = SQLiteDomainStore(tmp_path / "p01.db")
     app = VerificationCaseApplication(
@@ -168,22 +168,21 @@ async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp
                 for _ in range(2)
             ]
             return completion(calls=calls)
-        assert scoping == 3
-        assert all(msg.get("role") != "tool" or PREFIX not in msg["content"] for msg in messages)
-        return tools_reply("return_result", {"unresolved": ["No further structural evidence"]})
+        pytest.fail("Malformed duplicate IDs must not enter a new Initial request")
 
     result, _ = await run_case(
         tmp_path, monkeypatch, provider,
         scoping_limits=ScopingLimits(max_calls=4, case_reserve=()),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
-    assert scoping == 3, result.rendered_answer
+    assert scoping == 2, result.rendered_answer
     [delivered] = [row for row in events(result, "evidence_window_delivered")
                    if row["actor"].startswith("diagnosis.scoping:")]
     assert delivered["receipt_id"] == receipt
-    assert any(row["reason"]["code"] == "SCOPING_INVALID_MODEL_OUTPUT"
-               for row in events(result, "scoping_turn")
-               if row.get("status") == "REJECTED")
+    [stopped] = events(result, "scoping_interaction_stopped")
+    assert stopped["code"] == "INVALID_TOOL_CALL_ID" and stopped["assistant_received"]
+    assert not any(row["invocation"] == stopped["invocation"]
+                   for row in events(result, "scoping_tool_result"))
     assert any(row.get("invocation") == delivered["invocation"]
                for row in events(result, "llm_finished"))
 

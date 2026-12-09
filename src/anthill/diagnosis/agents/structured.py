@@ -3,9 +3,11 @@
 from asyncio import timeout
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 from json import JSONDecodeError, dumps, loads
+from pathlib import Path
 from time import monotonic
 from typing import Any, Protocol
 
@@ -14,8 +16,9 @@ from pydantic_core import to_json
 
 from anthill.case.budget import BudgetLedger
 from anthill.contracts.enums import BudgetResource
-from anthill.contracts.errors import DomainError
+from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
 
 CASE_MODEL_CALL_LIMIT = 36
 CASE_MODEL_SECONDS = 480
@@ -23,25 +26,62 @@ RECENT_INTERACTION_LIMIT = 3
 
 
 
-def request_material(messages: Sequence[dict]) -> tuple[dict, tuple[dict, ...]]:
-    """Read only the current Host user payload and Host tool results from the wire."""
-    current = {}
+def _wire_object(message: dict) -> dict | None:
+    try:
+        data = loads(message["content"])
+    except (KeyError, TypeError, JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _current_tool_positions(
+    messages: Sequence[dict], assistant_index: int | None, call_ids: tuple[str, ...],
+) -> tuple[int, ...]:
+    if not call_ids:
+        return ()
+    if assistant_index is None or not messages:
+        raise ContractViolation("MODEL_WIRE_CURRENT_BATCH_INVALID")
+    start = assistant_index + int(messages[0].get("role") == "system")
+    if not 0 <= start < len(messages) or messages[start].get("role") != "assistant":
+        raise ContractViolation("MODEL_WIRE_CURRENT_BATCH_INVALID")
+    positions = []
+    for index in range(start + 1, len(messages)):
+        if messages[index].get("role") != "tool":
+            break
+        positions.append(index)
+    if (
+        len(set(call_ids)) != len(call_ids)
+        or tuple(messages[index].get("tool_call_id") for index in positions) != call_ids
+    ):
+        raise ContractViolation("MODEL_WIRE_CURRENT_BATCH_INVALID")
+    return tuple(positions)
+
+
+def request_material(
+    messages: Sequence[dict], *, current_tool_ids: tuple[str, ...] | None,
+    current_assistant_index: int | None = None,
+) -> tuple[dict, tuple[dict, ...]]:
+    """Read current delivery, not all material disclosed by native Initial history."""
+    if current_tool_ids is not None:
+        positions = _current_tool_positions(messages, current_assistant_index, current_tool_ids)
+        current = (
+            _wire_object(messages[-1]) if messages and messages[-1].get("role") == "user" else None
+        )
+        selected = tuple(_wire_object(messages[index]) for index in positions)
+        if current is None or any(result is None for result in selected):
+            raise ContractViolation("MODEL_WIRE_MATERIAL_INVALID")
+        return current, tuple(result for result in selected if result is not None)
+    current: dict = {}
     results = []
     for message in messages:
         role = message.get("role")
         if role not in {"user", "tool"}:
             continue
+        data = _wire_object(message)
         if role == "user":
-            current = {}
-        try:
-            data = loads(message["content"])
-        except (KeyError, TypeError, JSONDecodeError):
-            continue
-        if isinstance(data, dict):
-            if role == "user":
-                current = data
-            else:
-                results.append(data)
+            current = data if data is not None else {}
+        elif data is not None:
+            results.append(data)
     recent = current.get("recent_interactions", ())
     if recent and (latest := recent[-1]).get("current_feedback") is True:
         results.extend(
@@ -50,15 +90,40 @@ def request_material(messages: Sequence[dict]) -> tuple[dict, tuple[dict, ...]]:
     return current, tuple(results)
 
 
-def delivered_reference_identities(messages: Sequence[dict]) -> list[dict]:
-    """Index authored reference bodies from the actual wire without retaining their text."""
-    current, results = request_material(messages)
+def disclosed_materials(messages: Sequence[dict]) -> tuple[tuple[dict, ...], tuple[dict, ...]]:
+    """Parse the Host-authored disclosure areas of native Initial wire."""
+    users, results = [], []
+    for message in messages:
+        if message.get("role") in {"user", "tool"}:
+            if (data := _wire_object(message)) is None:
+                raise ContractViolation("MODEL_WIRE_MATERIAL_INVALID")
+            (users if message["role"] == "user" else results).append(data)
+    if not users:
+        raise ContractViolation("MODEL_WIRE_MATERIAL_INVALID")
+    return tuple(users), tuple(results)
+
+
+def delivered_reference_identities(
+    messages: Sequence[dict], *, initial_native: bool,
+) -> list[dict]:
+    """Index references on the actual wire; this index grants no delivery rights."""
+    if initial_native:
+        users, results = disclosed_materials(messages)
+    else:
+        current, results = request_material(messages, current_tool_ids=None)
+        users = (current,)
+    identities = {}
+    for current in users:
+        _index_reference_identities(current, results if current is users[-1] else (), identities)
+    return list(identities.values())
+
+
+def _index_reference_identities(current: dict, results: tuple[dict, ...], identities: dict) -> None:
     view = current.get("context_pack", current.get("context", {}))
     feedbacks = [
         feedback for item in (current, view, *results)
         if isinstance(feedback := item.get("evidence_access_feedback"), dict)
     ]
-    identities = {}
 
     def record(layer: str, ref: str, row: dict) -> None:
         digest = sha256(dumps(row, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -91,16 +156,14 @@ def delivered_reference_identities(messages: Sequence[dict]) -> list[dict]:
                     projection.get("node"), projection.get("edge")):
             if isinstance(row, dict) and row.get("id"):
                 record("topology", row["id"], row)
-    return list(identities.values())
 
 
 def compact_interactions(
     messages: Sequence[dict], recent: list[dict], known_tools: set[str], *,
-    annotate: Callable[[dict, tuple[dict, ...]], None] | None = None,
     limit: int = RECENT_INTERACTION_LIMIT,
 ) -> list[dict]:
     """Render the current real batch as data and retain bounded outcome records."""
-    current, _ = request_material(messages)
+    current, _ = request_material(messages, current_tool_ids=None)
     names = {
         call["id"]: call["function"]["name"]
         for message in messages if message["role"] == "assistant"
@@ -138,8 +201,6 @@ def compact_interactions(
             for field in ("mechanism", "rationale", "statement"):
                 if field in dedicated and node.get(field) == dedicated[field]:
                     node.pop(field, None)
-    if annotate is not None:
-        annotate(current, tuple(action["result"] for action in actions))
     authorized_refs = {
         row["ref"] for row in (workbench.get("cognition_graph") or {}).get("nodes", ())
         if row.get("kind") != "evidence"
@@ -230,22 +291,96 @@ class ModelDelivery:
     annotate: Callable[[dict, tuple[dict, ...]], None] | None = None
     validate_material: Callable[[dict, tuple[dict, ...]], None] | None = None
     actor: str | None = None
+    current_tool_ids: tuple[str, ...] | None = None
+    current_assistant_index: int | None = None
+    validate_history: Callable[[Sequence[dict]], None] | None = None
+    on_response: Callable[[dict], None] | None = None
+    on_sent: Callable[[Sequence[dict]], None] | None = None
+
+    @property
+    def initial_native(self) -> bool:
+        return self.current_tool_ids is not None
+
+    def current_material(self, messages: Sequence[dict]) -> tuple[dict, tuple[dict, ...]]:
+        return request_material(
+            messages, current_tool_ids=self.current_tool_ids,
+            current_assistant_index=self.current_assistant_index,
+        )
+
+    def render(
+        self, messages: Sequence[dict], *, known_tools: set[str] | None = None,
+        limit: int = RECENT_INTERACTION_LIMIT,
+    ) -> list[dict]:
+        """Annotate the selected, encoded delivery regardless of its message layout."""
+        projected = list(messages)
+        if self.recent is not None:
+            projected = compact_interactions(
+                messages, self.recent, (self.known_tools or set()) | (known_tools or set()),
+                limit=limit,
+            )
+        elif not self.initial_native:
+            return projected
+        if self.annotate is None:
+            return projected
+        try:
+            current, results = self.current_material(projected)
+        except DomainError as exc:
+            reason = str(exc).partition(":")[0]
+            raise ModelCallFailed(reason, code=reason, stage="HOST_DISPATCH") from exc
+        self.annotate(current, results)
+        if self.current_tool_ids:
+            positions = _current_tool_positions(
+                projected, self.current_assistant_index, self.current_tool_ids,
+            )
+            for index, data in zip(positions, results, strict=True):
+                message = projected[index]
+                if data != _wire_object(message):
+                    projected[index] = {**message, "content": to_json(data).decode()}
+        projected[-1] = {**projected[-1], "content": to_json(current).decode()}
+        return projected
 
     def check_wire_authority(self, messages: Sequence[dict]) -> None:
         try:
             if self.authorize_wire is not None:
                 self.authorize_wire()
-            if self.validate_material is not None:
-                self.validate_material(*request_material(messages))
+            if self.initial_native:
+                # Also validate the actual identity of the explicit delivery batch.
+                self.current_material(messages)
+                users, results = disclosed_materials(messages)
+                if self.validate_material is not None:
+                    for current in users:
+                        self.validate_material(current, results if current is users[-1] else ())
+                if self.validate_history is not None:
+                    self.validate_history(messages)
+                elif any(row.get("role") in {"assistant", "tool"} for row in messages):
+                    raise ContractViolation("MODEL_WIRE_HISTORY_AUTHORITY_REQUIRED")
+            elif self.validate_material is not None:
+                self.validate_material(*self.current_material(messages))
         except DomainError as exc:
             reason = str(exc).partition(":")[0]
             raise ModelCallFailed(reason, code=reason, stage="HOST_DISPATCH") from exc
         except TimeoutError as exc:
-            raise ModelCallFailed("LLM_CASE_DEADLINE", code="LLM_CASE_DEADLINE", stage="HOST_DISPATCH") from exc
+            raise ModelCallFailed(
+                "LLM_CASE_DEADLINE", code="LLM_CASE_DEADLINE", stage="HOST_DISPATCH",
+            ) from exc
+
+    def record_wire(self, messages: Sequence[dict]) -> None:
+        """Record finalized disclosure before transport/debit; this is not confirmation."""
+        if self.on_sent is not None:
+            self.on_sent(deepcopy(messages))
 
     def dispatch(self, messages: Sequence[dict]) -> None:
         if self.on_dispatch is not None:
-            self.on_dispatch(*request_material(messages), self.invocation)
+            self.on_dispatch(*self.current_material(messages), self.invocation)
+
+    def record_response(self, response: dict) -> None:
+        if self.on_response is not None:
+            # Include application-level content and preserve the exact argument strings.
+            # Provider extensions such as reasoning_content are not public history.
+            self.on_response(deepcopy({key: value for key, value in response.items() if key in {
+                "role", "content", "tool_calls", "refusal", "name", "annotations", "audio",
+                "function_call",
+            }}))
 
     def release(self) -> None:
         if self.on_release is not None and not self.confirmed:
@@ -253,7 +388,7 @@ class ModelDelivery:
 
     def acknowledge(self, messages: Sequence[dict]) -> None:
         if not self.confirmed:
-            current, results = request_material(messages)
+            current, results = self.current_material(messages)
             self.confirm(current, results, self.invocation)
             if self.recent is not None:
                 remember_interaction(current, self.recent, self.invocation)
@@ -274,6 +409,8 @@ async def invoke_with_delivery[T](
             # In-process model doubles have no Provider envelope. Only a returned
             # response acknowledges the exact projected input supplied to the double.
             messages = payload if native else [{"role": "user", "content": to_json(payload)}]
+            if isinstance(response, dict):
+                delivery.record_response(response)
             delivery.acknowledge(messages)
         return response
     except Exception:
@@ -313,16 +450,32 @@ class StructuredModel(Protocol):
     ) -> T: ...
 
 
+def scoping_interaction_archive(
+    trace: object, api_key: str | None, *, max_records: int,
+) -> LocalModelDebugArchive | None:
+    database = getattr(getattr(trace, "store", None), "path", None)
+    case_id = getattr(trace, "case_id", None)
+    if database is None or not isinstance(case_id, str):
+        return None
+    database = Path(database)
+    return LocalModelDebugArchive(
+        database.with_name(f"{database.name}.model_debug"), case_id, api_key, max_records=max_records,
+    )
+
+
 class MeteredStructuredModel:
     """Bind model dispatch to the Case budget, deadline and visible deployment identity."""
 
     def __init__(
         self, model: StructuredModel, budget: BudgetLedger, deadline: float, lab_name: str | None,
+        *, trace: object | None = None,
     ) -> None:
         self._model = model
         self._budget = budget
         self._deadline = deadline
         self._deployment_label = None if lab_name is None else f"clab:{lab_name}"
+        self._trace = trace
+        self._scoping_archive: LocalModelDebugArchive | None = None
         self._native_budget = getattr(model, "bind_case_budget", None)
         if self._native_budget is not None:
             self._native_budget(budget, deadline)
@@ -345,6 +498,20 @@ class MeteredStructuredModel:
 
     def project_payload(self, value: Any) -> Any:
         return self._model_payload(value)
+
+    def store_scoping_interaction(
+        self, kind: str, binding: dict, payload: dict, *, max_records: int,
+    ) -> dict:
+        store = getattr(self._model, "store_scoping_interaction", None)
+        if store is not None:
+            return store(kind, binding, payload, max_records=max_records)
+        if self._scoping_archive is None:
+            self._scoping_archive = scoping_interaction_archive(
+                self._trace, None, max_records=max_records,
+            )
+        if self._scoping_archive is None:
+            return {"status": "ARCHIVE_UNAVAILABLE"}
+        return self._scoping_archive.write_scoping_interaction(kind, binding, payload)
 
     def remaining_calls(self) -> int:
         local = self._budget.available(BudgetResource.LLM_CALL)

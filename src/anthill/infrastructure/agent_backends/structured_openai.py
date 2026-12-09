@@ -27,14 +27,19 @@ from anthill.diagnosis.agents.structured import (
     CASE_MODEL_CALL_LIMIT,
     CASE_MODEL_SECONDS,
     RECENT_INTERACTION_LIMIT,
-    model_delivery,
-    compact_interactions, request_material,
     delivered_reference_identities,
+    disclosed_materials,
+    model_delivery,
+    request_material,
+    scoping_interaction_archive,
     verification_model_call,
 )
 from anthill.diagnosis.agents.validation import invalid_output, schema_issue
 from anthill.diagnosis.agents.validation import validation_detail as _validation_detail
-from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
+from anthill.infrastructure.agent_backends.model_debug import (
+    LocalModelDebugArchive,
+    _unsafe_interaction_value,
+)
 
 if TYPE_CHECKING:
     from openai.types.completion_usage import CompletionUsage
@@ -193,11 +198,24 @@ class OpenAIStructuredModel:
             LocalModelDebugArchive(local_debug_dir, trace.case_id, api_key)
             if local_debug_dir is not None else None
         )
+        self._scoping_archive: LocalModelDebugArchive | None = None
         self._roles = roles if roles is not None else AgentRoleRegistry.from_package()
         self.budget = BudgetLedger({BudgetResource.LLM_CALL: CASE_MODEL_CALL_LIMIT})
         self._deadline = monotonic() + MAX_CASE_SECONDS
         self._case_budget_bound = False
         self._call_count = 0
+
+    def store_scoping_interaction(
+        self, kind: str, binding: dict, payload: dict, *, max_records: int,
+    ) -> dict:
+        """Write scoped public exchange data to the existing private archive boundary."""
+        if self._scoping_archive is None:
+            self._scoping_archive = scoping_interaction_archive(
+                self._trace, self._api_key, max_records=max_records,
+            )
+        if self._scoping_archive is None:
+            return {"status": "ARCHIVE_UNAVAILABLE"}
+        return self._scoping_archive.write_scoping_interaction(kind, binding, payload)
 
     def bind_case_budget(self, budget: BudgetLedger, deadline: float) -> None:
         self.budget = budget
@@ -355,20 +373,18 @@ class OpenAIStructuredModel:
                         return [system_message, *candidate]
                     return [system_message, {"role": "user", "content": serialized.decode()}]
 
+                active_delivery = delivery if delivery is not None and delivery.role == role else None
+
                 def rendered(candidate: object, limit: int) -> object:
-                    if (
-                        isinstance(candidate, list) and delivery is not None and delivery.role == role
-                        and delivery.recent is not None
-                    ):
-                        return compact_interactions(
-                            candidate, delivery.recent, (delivery.known_tools or set()) | {
-                                item["function"]["name"] for item in tools or ()
-                            }, annotate=delivery.annotate, limit=limit,
-                        )
+                    if isinstance(candidate, list) and active_delivery is not None:
+                        return active_delivery.render(candidate, known_tools={
+                            item["function"]["name"] for item in tools or ()
+                        }, limit=limit)
                     return candidate
 
                 def fit_rendered(candidate: object) -> tuple[object, bytes] | None:
-                    compact = isinstance(candidate, list) and delivery is not None and delivery.recent is not None
+                    compact = (isinstance(candidate, list) and active_delivery is not None
+                               and active_delivery.recent is not None)
                     limits = range(RECENT_INTERACTION_LIMIT, 0, -1) if compact else (0,)
                     for limit in limits:
                         final = rendered(candidate, limit)
@@ -422,8 +438,24 @@ class OpenAIStructuredModel:
                 messages = messages_for(final_payload, content)
                 if tools is not None:
                     validate_tool_history(messages)
-                if delivery is not None and delivery.role == role and delivery.authorize_wire is not None:
-                    delivery.check_wire_authority(messages)
+
+                def check_authority(actual: list[dict]) -> None:
+                    assert active_delivery is not None
+                    active_delivery.check_wire_authority(actual)
+                    if active_delivery.initial_native and any(
+                        item.get("role") == "assistant"
+                        and _unsafe_interaction_value(item, self._api_key)
+                        for item in actual
+                    ):
+                        raise ModelCallFailed(
+                            "MODEL_WIRE_HISTORY_UNSAFE", code="MODEL_WIRE_HISTORY_UNSAFE",
+                            stage="HOST_DISPATCH",
+                        )
+
+                if active_delivery is not None and (
+                    active_delivery.authorize_wire is not None or active_delivery.initial_native
+                ):
+                    check_authority(messages)
                 async def authorize_http(request: httpx.Request) -> None:
                     nonlocal dispatched, wire_block, sent_messages
                     if delivery is not None and delivery.role == role:
@@ -434,7 +466,8 @@ class OpenAIStructuredModel:
                                     "SDK_WIRE_CONTENT_CHANGED", code="SDK_WIRE_CONTENT_CHANGED",
                                     stage="HOST_DISPATCH",
                                 )
-                            delivery.check_wire_authority(actual["messages"])
+                            check_authority(actual["messages"])
+                            delivery.record_wire(actual["messages"])
                             sent_messages = actual["messages"]
                         except ModelCallFailed as exc:
                             wire_block = exc
@@ -455,17 +488,30 @@ class OpenAIStructuredModel:
                     if sent_messages is not None:
                         delivery.dispatch(sent_messages)
                     binding["sdk_body_sha256"] = sha256(request.content).hexdigest()
-                    current_input, paired_results = request_material(messages)
-                    evidence_feedback = [
-                        feedback for item in (current_input, *paired_results)
-                        for node in (item, item.get("context_pack") or {})
-                        if isinstance(feedback := node.get("evidence_access_feedback"), dict)
-                    ]
-                    raw_bytes = sum(EvidenceAccess.raw_bytes(row) for row in evidence_feedback)
-                    raw_bytes += sum(
-                        EvidenceAccess.raw_bytes({"windows": node.get("evidence_working_set", [])})
-                        for node in (current_input, *paired_results)
+                    actual_messages = sent_messages if sent_messages is not None else messages
+                    current_input, paired_results = (
+                        active_delivery.current_material(actual_messages) if active_delivery is not None
+                        else request_material(actual_messages, current_tool_ids=None)
                     )
+                    current_feedback_bytes, current_raw_bytes = _wire_material_sizes(
+                        (current_input, *paired_results),
+                    )
+                    evidence_feedback_bytes, raw_bytes = current_feedback_bytes, current_raw_bytes
+                    native_sizes: dict[str, JsonValue] = {}
+                    if active_delivery is not None and active_delivery.initial_native:
+                        users, history_results = disclosed_materials(actual_messages)
+                        evidence_feedback_bytes, raw_bytes = _wire_material_sizes((*users, *history_results))
+                        native_sizes = {
+                            "native_history": len(to_json([
+                                msg for msg in actual_messages if msg.get("role") in {"assistant", "tool"}
+                            ])),
+                            "current_evidence_feedback": current_feedback_bytes,
+                            "historical_evidence_feedback": evidence_feedback_bytes - current_feedback_bytes,
+                            "current_model_raw_bytes": current_raw_bytes,
+                            "historical_model_raw_bytes": raw_bytes - current_raw_bytes,
+                            "disclosed_tool_results": len(history_results),
+                            "current_tool_results": len(paired_results),
+                        }
                     admission_correction = {
                         name: current_input[name] for name in (
                             "admission_feedback", "admission_correction", "admission_correction_history"
@@ -481,8 +527,9 @@ class OpenAIStructuredModel:
                         "system": len(system_bytes), "instructions": len(instructions.encode()),
                         "schema": len(schema_json.encode()), "payload": len(content),
                         "correction": corrections + (call.correction_bytes if call else 0),
-                        "evidence_feedback": sum(len(to_json(row)) for row in evidence_feedback),
+                        "evidence_feedback": evidence_feedback_bytes,
                         "model_raw_bytes": raw_bytes,
+                        **native_sizes,
                     }
                     self._trace.append("llm_started", {
                         **binding, "role": role, "model": definition.model,
@@ -556,12 +603,16 @@ class OpenAIStructuredModel:
                         "INCOMPLETE_MODEL_RESPONSE", stage="MODEL_TRANSPORT", retryable=True,
                     )
                 confirming = True
+                if delivery.on_response is not None:
+                    delivery.record_response(message.model_dump(exclude_unset=True))
                 # Persist the successful attempt before any content-specific receipts
                 # or actions. A crash during confirmation leaves only committed facts.
                 self._trace.append("model_response_acknowledged", {
                     **binding, "role": role, "request_id_sha256": request_id,
                     "response_id_sha256": response_id, "finish_reason": finish_reason,
-                    "reference_identities": delivered_reference_identities(sent_messages),
+                    "reference_identities": delivered_reference_identities(
+                        sent_messages, initial_native=delivery.initial_native,
+                    ),
                 })
                 delivery.acknowledge(sent_messages)
                 confirming = False
@@ -657,6 +708,19 @@ class OpenAIStructuredModel:
                     **({"detail": list(failure.detail)} if failure and failure.detail else {}),
                     **debug,
                 })
+
+
+def _wire_material_sizes(payloads: tuple[dict, ...]) -> tuple[int, int]:
+    evidence_feedback = [
+        feedback for item in payloads for node in (item, item.get("context_pack") or {})
+        if isinstance(feedback := node.get("evidence_access_feedback"), dict)
+    ]
+    raw_bytes = sum(EvidenceAccess.raw_bytes(row) for row in evidence_feedback)
+    raw_bytes += sum(
+        EvidenceAccess.raw_bytes({"windows": node.get("evidence_working_set", [])})
+        for node in payloads
+    )
+    return sum(len(to_json(row)) for row in evidence_feedback), raw_bytes
 
 
 def _provider_id_digest(value: str | None) -> str | None:

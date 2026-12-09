@@ -265,13 +265,19 @@ async def test_native_scoping_handoff_replays_tool_results(tmp_path, monkeypatch
                     "summary": "A peer was observed.",
                     "unresolved": ["Peer path remains unknown."],
                 }
-            return {"role": "assistant", "content": None, "reasoning_content": "reasoning",
+            return {"role": "assistant", "content": "Public scoping note.",
+                    "reasoning_content": "Private reasoning fixture.",
                     "tool_calls": [{"id": f"call-{len(self.messages)}", "type": "function",
                                     "function": {"name": name, "arguments": dumps(args)}}]}
 
     model = NativeModel()
     _, _, result = await run(tmp_path, monkeypatch, fake_docker, model)
-    assert model.messages[1][0][-3]["reasoning_content"] == "reasoning"
+    first, second = (item[0] for item in model.messages)
+    assert [row["role"] for row in first] == ["user", "user"]
+    assert [row["role"] for row in second] == ["user", "assistant", "tool", "user"]
+    assert first[0] == second[0]
+    assert second[-3]["content"] == "Public scoping note."
+    assert "reasoning_content" not in second[-3]
     assert model.first_gda["context_pack"]["scoping_result"]["summary"] == "A peer was observed."
     assert event_rows(result, "scoping_result")[0]["physical_reads"] == 1
 

@@ -6,7 +6,7 @@ from asyncio import CancelledError
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from hashlib import sha256
-from json import dumps
+from json import dumps, loads
 from time import monotonic
 
 from pydantic import JsonValue
@@ -16,6 +16,7 @@ from anthill.case.evidence_access import ACCESS_LIMITS
 from anthill.case.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.topology_update import commit_topology_update
+from anthill.case.references import topology_version
 from anthill.case.orchestration.dynamic_scoping import (
     SCOPING_ROLE,
     ScopingLimits,
@@ -75,7 +76,9 @@ from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import OutputStream
 from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
-from anthill.knowledge.skills import SkillSessionState
+from anthill.evidence.ledger import InvalidationKind
+from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
+from anthill.network.cli_topology import source_locator
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.topology_query import TopologySelection, object_within_devices
@@ -296,6 +299,7 @@ class _ScopingPass:
                     knowledge_delivered=self.child_skills.confirm_delivery,
                     semantic_state=self.semantic_state,
                     material_identity=self.material_identity,
+                    bind_history_authority=self.bind_history_authority if self.initial else None,
                 )
         except CancelledError:
             if self.child_access is not None:
@@ -457,6 +461,248 @@ class _ScopingPass:
         if self.parent is not None:
             assignment, host = self.parent
             host.authorize_turn(assignment)
+
+    def bind_history_authority(self, messages: list[dict]) -> Callable[[], None]:
+        """Bind actual disclosures to current source identities, not old delivery grants."""
+        session = self.runner.session
+        task = session.case.task
+        epochs = session.epochs
+        scope = session.delegation_authority()
+        access = self.child_access
+        inventory = session.inventory
+        policy = session.allow_model_raw_output
+        observations: set[str] = set()
+        evidence: set[str] = set()
+        topology: dict[str, list[dict]] = {}
+        skills: set[tuple[str, str, str]] = set()
+        raw: set[tuple[str, str, str]] = set()
+        referenced_archives: set[tuple[str, str, str]] = set()
+        topology_raw_sources: set[str] = set()
+        topology_observations: set[str] = set()
+        path_sources: set[str] = set()
+        inventory_bound = False
+        verified_raw: dict[tuple[str, str, str], tuple[int, ...]] = {}
+
+        def scan(obj: object, structure: bool = False) -> None:
+            if isinstance(obj, list):
+                for member in obj:
+                    scan(member, structure)
+            elif isinstance(obj, dict):
+                if isinstance(ref := obj.get("observation_id"), str):
+                    observations.add(ref)
+                    for row in (obj, *obj.get("raw_output_refs", ())):
+                        digest = row.get("blob_digest", row.get("digest"))
+                        if isinstance(digest, str) and row.get("stream") in ("stdout", "stderr"):
+                            raw.add((ref, row["stream"], digest))
+                if isinstance(ref := obj.get("evidence_id"), str) and obj.get("fact"):
+                    evidence.add(ref)
+                if isinstance(ref := obj.get("id"), str) and structure:
+                    topology.setdefault(ref, []).append(obj)
+                if obj.get("operation") == "query_topology" and isinstance(path := obj.get("path_result"), dict):
+                    # Gap references are not positive support. Bind the
+                    # actual committed sources asserted by disclosed hops.
+                    for candidate in path.get("paths", ()):
+                        for hop in candidate.get("hops", ()):
+                            path_sources.update(
+                                ref for field in ("material_refs", "observation_refs",
+                                                  "evidence_refs", "span_refs", "alias_refs")
+                                for ref in hop.get(field, ())
+                            )
+                if all(isinstance(obj.get(key), str)
+                       for key in ("skill_id", "section_id", "content_digest")):
+                    skills.add((obj["skill_id"], obj["section_id"], obj["content_digest"]))
+                for key, value in obj.items():
+                    if key != "text":
+                        scan(value, structure or key == "topology"
+                             or obj.get("operation") == "query_topology" and key in {
+                                 "node", "edge", "nodes", "edges", "devices"
+                             })
+
+        for message in messages:
+            scan(loads(message["content"]))
+
+        def current_material() -> tuple[dict, dict, dict, set]:
+            if session.store is not None:
+                with session.store.transaction(write=False) as tx:
+                    observation_rows = {ref: tx.observation(session.case.case_id, ref) for ref in observations}
+                    records = tx.evidence(session.case.case_id, include_invalid=True) if evidence else ()
+                    facts = {}
+                    for row in records:
+                        if row.evidence_id not in evidence:
+                            continue
+                        if any(event.kind is not InvalidationKind.SUPERSEDED
+                               for event in tx.invalidations(session.case.case_id, row.evidence_id)):
+                            continue
+                        origin = tx.observation(session.case.case_id, row.observation_id)
+                        if origin is None or not self.permits_observation(origin):
+                            continue
+                        # Projected normalized facts must still resolve to the
+                        # same original archive, even if a newer fact is current.
+                        digest = row.fact.get("stdout_digest") or row.fact.get("archive_digest")
+                        if digest is not None:
+                            referenced_archives.add((origin.observation_id, "stdout", digest))
+                        facts[row.evidence_id] = (row, origin)
+            else:
+                observation_rows = {row.observation_id: row for row in session.committed_observations}
+                facts = {
+                    row.evidence_id: (row, origin)
+                    for row in session.ledger.active_for_case(session.case.case_id)
+                    if row.evidence_id in evidence
+                    and (origin := observation_rows.get(row.observation_id)) is not None
+                    and self.permits_observation(origin)
+                }
+            basis = self.relation_projection().citation_basis() if topology else {}
+            skill_keys = set()
+            for item in self.child_skills.historical_slices() if skills else ():
+                key = (item.skill_id, item.section_id, item.content_digest)
+                doc = self.child_skills.registry.get(item.skill_id)
+                if key not in skills or doc is None or doc.metadata.version != item.skill_version:
+                    continue
+                digest = (doc.metadata.content_digest if item.section_id == "SKILL"
+                          else doc.reference_bodies.get(item.section_id, ("", "", ""))[1])
+                status, _ = evaluate_applicability(
+                    doc.metadata, platforms=self.child_skills.platforms,
+                    platform_versions=self.child_skills.platform_versions,
+                    protocol_domains=session.scope.protocol_domains,
+                )
+                if digest == item.content_digest and status not in {
+                    "PLATFORM_MISMATCH", "PLATFORM_MATCH_VERSION_MISMATCH", "PROTOCOL_UNSCOPED",
+                }:
+                    skill_keys.add(key)
+            return ({
+                ref: row for ref, row in observation_rows.items()
+                if row is not None and self.permits_observation(row)
+            }, facts, basis, skill_keys)
+
+        def contains(new: object, old: object) -> bool:
+            # Additive, still-authorized graph members do not revoke old facts.
+            if isinstance(old, dict):
+                return isinstance(new, dict) and all(
+                    key in new and contains(new[key], value) for key, value in old.items()
+                )
+            if isinstance(old, (list, tuple)):
+                return isinstance(new, (list, tuple)) and all(
+                    any(contains(candidate, value) for candidate in new) for value in old
+                )
+            return new == old
+
+        def bind_source(ref: str) -> bool:
+            nonlocal inventory_bound
+            if ref == inventory.source_ref:
+                inventory_bound = True
+            elif (locator := source_locator(ref)) is not None:
+                observations.add(locator[0])
+                topology_raw_sources.add(ref)
+            elif ref.startswith(("span:", "receipt:")):
+                topology_raw_sources.add(ref)
+            elif ref.startswith(("observation:", "obs:")):
+                observation_id = ref.removeprefix("observation:")
+                observations.add(observation_id)
+                topology_observations.add(observation_id)
+            elif ref.startswith("ev:"):
+                evidence.add(ref)
+            else:
+                return False
+            return True
+
+        if not all(bind_source(ref) for ref in path_sources):
+            raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
+        _, _, basis, _ = current_material()
+        selected = {}
+        for key, disclosed_rows in topology.items():
+            row = basis.get(key)
+            if row is None:
+                raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
+            # Trust the actual Host version at the disclosure boundary. Do not
+            # look up today's version when replaying an older assistant turn.
+            for disclosed in disclosed_rows:
+                if (
+                    ("version_ref" in disclosed
+                     and disclosed["version_ref"] != f"{key}@{topology_version(row)}")
+                    or any(name in disclosed and name in row and not contains(row[name], disclosed[name])
+                           for name in ("object", "source_object", "target_object",
+                                        "attributes", "attribute_sources"))
+                ):
+                    raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
+            # Independently bind each known historical source. Only cells
+            # supported by those proofs may differ from today's Workbench.
+            # If the provenance cannot be checked independently, retain the
+            # exact source/value proof in the live check, not merely the ID.
+            attr_sources = row.get("attribute_sources", {})
+            fixed = {}
+            versioned = set()
+            for name, support in attr_sources.items():
+                refs = [ref for item in support for ref in item["refs"]]
+                bound = [bind_source(ref) for ref in refs]
+                if bound and all(bound):
+                    versioned.add(name)
+                else:
+                    fixed[name] = support
+            selected[key] = {
+                **{name: value for name, value in row.items() if name not in (
+                    "attribute_sources", "attributes",
+                )},
+                **({"attribute_sources": fixed} if fixed else {}),
+                **({"attributes": {name: value for name, value in row["attributes"].items()
+                                  if name not in versioned}} if "attributes" in row else {}),
+            }
+        previous_observations, previous_facts, _, _ = current_material()
+
+        def validate() -> None:
+            self.check_action_context()
+            live_scope = session.delegation_authority()
+            if (
+                task != session.case.task or epochs != session.epochs
+                or policy != session.allow_model_raw_output or scope.targets != live_scope.targets
+                or not scope.observation_targets <= live_scope.observation_targets
+                or inventory_bound and inventory != session.inventory
+            ):
+                raise PermissionDenied("SCOPING_HISTORY_AUTHORITY_CHANGED")
+            live_observations, live_facts, live_basis, live_skills = current_material()
+            if (
+                not observations <= live_observations.keys()
+                or any(live_observations[key] != row for key, row in previous_observations.items())
+                or not evidence <= live_facts.keys()
+                or any(live_facts[key] != row for key, row in previous_facts.items())
+                or any(live_observations[ref].status is not ObservationStatus.SUCCEEDED
+                       for ref in topology_observations)
+                or any(key not in live_basis or not contains(live_basis[key], row)
+                       for key, row in selected.items())
+                or not skills <= live_skills
+            ):
+                raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
+            if topology_raw_sources:
+                if access is None:
+                    raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
+                resolve = access.topology_sources()
+                if any(resolve(ref) is None for ref in topology_raw_sources):
+                    raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
+            if raw and not policy:
+                raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
+            archives = raw | referenced_archives
+            if archives:
+                if access is None:
+                    raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
+                with access.store.transaction(write=False) as tx:
+                    if any(tx.invalidations(session.case.case_id, f"ev:{ref}:raw-cli")
+                           for ref, _, _ in archives):
+                        raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
+                for ref, stream, digest in archives:
+                    row, locator = access._raw_ref(ref, stream)
+                    if locator.digest != digest:
+                        raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
+                    archive = access.store.raw_outputs(row.case_id)
+                    stamp = archive.archive_stamp(digest, locator.captured_bytes)
+                    key = (ref, stream, digest)
+                    if verified_raw.get(key) != stamp:
+                        if locator.captured_bytes:
+                            archive.read_capture(digest, locator.captured_bytes, account=lambda _: None)
+                        elif digest != sha256(b"").hexdigest():
+                            raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
+                        verified_raw[key] = stamp
+
+        validate()
+        return validate
 
     def submit_topology(
         self, update: ScopingTopologyUpdate, delivered: Collection[str],
@@ -781,7 +1027,7 @@ class _ScopingPass:
         self,
         read: DiagnosisReadProposal | CliReadProposal,
         allow_new_read: bool,
-    ) -> tuple[bool, JsonValue | None] | tuple[bool, None, str, dict[str, JsonValue]]:
+    ) -> tuple[bool, JsonValue | None] | tuple[bool, None, str, dict[str, JsonValue], bool]:
         session = self.runner.session
         context = self.child_pack()
         evidence_refs = read.evidence_refs if isinstance(read, DiagnosisReadProposal) else ()
@@ -933,6 +1179,7 @@ class _ScopingPass:
             None,
             observation.observation_id,
             updates,
+            admitted.reused_from is not None,
         )
 
     def child_load(self, proposal: SkillLoadProposal) -> tuple[bool, str | None]:

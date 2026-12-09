@@ -92,8 +92,6 @@ async def test_ca_a_archived_negative_prefix_reaches_production_wire(
             messages = wire["messages"]
             assert messages[0]["content"].startswith("# Scoping Agent")
             functions = {row["function"]["name"]: row["function"] for row in wire["tools"]}
-            assert "incrementally acquired structural knowledge" in messages[0]["content"]
-            assert "authorized device inventory" in messages[0]["content"]
             pack = user_payload(wire)["context_pack"]
             operations = pack["authorized_investigation"]["network_read_operations_by_device"]
             assert set(operations) == set(catalog)

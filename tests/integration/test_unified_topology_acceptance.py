@@ -1,6 +1,7 @@
 """P2 acceptance through the native SDK, Case Host, archive and SQLite."""
 
 import json
+from hashlib import sha256
 
 import pytest
 import test_runtime_p01 as runtime
@@ -8,6 +9,7 @@ import test_runtime_p01 as runtime
 from gda_fixtures import sdk_feedback
 from native_tool_fixture import primitive_call
 
+from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -82,7 +84,10 @@ async def diagnose(tmp_path, monkeypatch, provide, *, max_turns=12, max_reads=6)
             role = "scoping" if messages[0]["content"].startswith("# Scoping Agent") else "diagnosis"
             name, args, *extra = provide(role, payload, prior)
             assert primitive_call(name, args)[0] in {row["function"]["name"] for row in wire["tools"]}
-            replies.append({"role": role, "tool": name, "arguments": args, "prior": prior})
+            replies.append({
+                "role": role, "tool": name, "arguments": args, "prior": prior,
+                "wire": wire, "body_sha256": sha256(request.content).hexdigest(),
+            })
             return runtime.tools_reply(name, args, *extra)
         except Exception as exc:
             errors.append(exc)
@@ -137,12 +142,22 @@ async def test_p2_t05_unconfirmed_selector_is_handed_off_without_an_edge(tmp_pat
 
 async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path, monkeypatch):
     old, new, other = "display interface brief", "display interface eth0", "display interface eth1"
-    calls = mock_network(monkeypatch, {
+    captures = {
         ("CE", old): "eth0 is UP. Description: uplink. Cable connects to ISP eth0.",
         ("CE", new): "eth0 is DOWN. Competing port annotations describe a cable to ISP eth0 or ISP eth1.",
         ("ISP", other): "eth0 and eth1 are interfaces. Current patching is ambiguous.",
-    })
-    step, raw, ids = 0, {}, {}
+    }
+    calls = mock_network(monkeypatch, captures)
+    step, raw, source_refs, ids = 0, {}, {}, {}
+    confirmed_nodes = []
+    delivered = EvidenceAccess.delivered
+
+    def track_confirmed_node(access, feedback, invocation):
+        if isinstance(feedback, dict) and feedback.get("mode") == "GET_NODE":
+            confirmed_nodes.append((invocation, feedback["node"], feedback.get("delivery_context")))
+        return delivered(access, feedback, invocation)
+
+    monkeypatch.setattr(EvidenceAccess, "delivered", track_confirmed_node)
 
     def submit_node(status, command, **attrs):
         return {
@@ -158,10 +173,13 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
         for window in payload.get("evidence_working_set", ()):
             if window["text"].startswith("eth0 is UP"):
                 raw[old] = window["observation_id"]
+                source_refs[old] = window["source_ref"]
             elif window["text"].startswith("eth0 is DOWN"):
                 raw[new] = window["observation_id"]
+                source_refs[new] = window["source_ref"]
             elif "patching is ambiguous" in window["text"]:
                 raw[other] = window["observation_id"]
+                source_refs[other] = window["source_ref"]
         step += 1
         if step == 1:
             return read("CE", old)
@@ -181,7 +199,10 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
         if step == 4:
             assert prior[-1]["status"] == "COMMITTED"
             ids.update(prior[-1]["refs"])
-            return read("CE", new)
+            # Intentional live read-only query of the old value before the
+            # update; it shares the SDK response with the already planned CLI
+            # read, so the test does not introduce another HTTP request.
+            return ("query_topology", {"mode": "GET_NODE", "node_ref": ids["ce"]}, read("CE", new))
         if step == 5:
             return "submit_topology_update", {"objects": [{
                 "node_ref": ids["ce"], "attributes": {"oper_status": "DOWN"},
@@ -206,13 +227,83 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
         assert any(gap.reason == "CONFLICT_GAP" for gap in path.gaps)
         return "return_result", {"unresolved": ["Current interface status and physical endpoint"]}
 
-    result, store, _ = await diagnose(tmp_path, monkeypatch, provide)
+    result, store, replies = await diagnose(tmp_path, monkeypatch, provide)
     assert calls == [("CE", old), ("ISP", other), ("CE", new)]
+    scoped = [reply for reply in replies if reply["role"] == "scoping"]
+    starts = [event for event in runtime.events(result, "llm_started")
+              if event.get("invocation", "").startswith("scoping:")]
+    assert len(scoped) == len(starts) == 9
+    assert [row["body_sha256"] for row in scoped] == [event["sdk_body_sha256"] for event in starts]
+
+    # Read the actual old and current tool payloads, not a recreated graph.
+    prior_up = next(row["evidence_access_feedback"] for row in scoped[4]["prior"]
+                    if row.get("evidence_access_feedback", {}).get("mode") == "GET_NODE")
+    current_down = scoped[6]["prior"][-1]["evidence_access_feedback"]
+    [historical_up] = [
+        json.loads(message["content"])["evidence_access_feedback"]
+        for message in scoped[6]["wire"]["messages"] if message["role"] == "tool"
+        and json.loads(message["content"]).get("evidence_access_feedback", {}).get("mode") == "GET_NODE"
+        and json.loads(message["content"])["evidence_access_feedback"].get("delivery_context")
+        == "HISTORICAL_REQUEST"
+    ]
+    assert historical_up == {**prior_up, "delivery_context": "HISTORICAL_REQUEST"}
+    assert current_down.get("delivery_context") != "HISTORICAL_REQUEST"
+    assert prior_up["node"]["id"] == current_down["node"]["id"] == ids["ce"]
+    assert prior_up["node"]["version_ref"] != current_down["node"]["version_ref"]
+    for feedback, value, command in ((historical_up, "UP", old), (current_down, "DOWN", new)):
+        actual = feedback["node"]
+        assert actual["attributes"]["oper_status"] == value
+        refs = {ref for source in actual["attribute_sources"]["oper_status"] for ref in source["refs"]}
+        assert refs == {source_refs[command]}
+    actual_workbench = json.loads(scoped[6]["wire"]["messages"][-1]["content"])
+    [current_node] = [row for row in actual_workbench["context_pack"]["topology"]["nodes"]
+                      if row["id"] == ids["ce"]]
+    assert current_node["attributes"]["oper_status"] == "DOWN"
+
+    # The original UP response as first sent remains privately intact even
+    # though only its later wire projection carries past-tense context.
+    [record] = [event for event in runtime.events(result, "scoping_interaction_tools_sent")
+                if event["round"] == 5]
+    [old_file] = list((tmp_path / "p01.db.model_debug").glob(record["record"]["ref"]))
+    assert sha256(old_file.read_bytes()).hexdigest() == record["record"]["record_sha256"]
+    old_response = [json.loads(message["content"]) for message in
+                    json.loads(old_file.read_bytes())["payload"]["messages"]]
+    assert any(row.get("evidence_access_feedback") == prior_up for row in old_response)
+
+    # Both intended GET_NODE submissions were confirmed once. Replaying old
+    # results never reruns the query, recounts growth or spends raw coverage.
+    assert confirmed_nodes == [
+        (starts[4]["invocation"], prior_up["node"], None),
+        (starts[6]["invocation"], current_down["node"], None),
+    ]
+    [stale_round] = [row for row in runtime.events(result, "scoping_turn")
+                     if row["round"] == 6 and "progress_effect" in row]
+    assert stale_round["progress_effect"] == "INCREMENT" and stale_round["progress"] is False
+    scoping_ids = {event["invocation"] for event in starts}
+    receipts = [row for row in runtime.events(result, "evidence_window_delivered")
+                if row["invocation"] in scoping_ids]
+    assert {row["observation_id"] for row in receipts} == set(raw.values())
+    assert len({row["receipt_id"] for row in receipts}) == len(receipts) == 3
+    charges = {row["invocation"]: row["committed_first_delivery_bytes"]
+               for row in runtime.events(result, "evidence_working_set_confirmed")
+               if row["invocation"] in scoping_ids}
+    assert [charges.get(row["invocation"], 0) for row in starts] == [
+        0, len(captures["CE", old].encode()), len(captures["ISP", other].encode()), 0,
+        len(captures["CE", new].encode()), 0, 0, 0, 0,
+    ]
+    [handoff] = runtime.events(result, "scoping_result")
+    assert handoff["model_calls"] == 9 and handoff["physical_reads"] == 3
+    # Three automatic restores and three intentional topology queries (the
+    # two GET_NODE calls plus the final path query), and no history debit.
+    assert handoff["budget_used"]["EVIDENCE_ACCESS"] == 6
     with store.transaction(write=False) as tx:
         graph = tx.topology(result.case_id)
         node = graph.nodes[ids["ce"]]
         assert node.attributes == {"description": "uplink"}
         assert ids["initial"] in graph.edges and len(graph.edges) == 2
+        assert len(tx.observations(result.case_id)) == 3
+        _, budget = tx.budget(result.case_id, "VERIFICATION")
+        assert budget.used[BudgetResource.NETWORK_READ] == 3 and not budget.reservations
 
 
 @pytest.mark.parametrize("target_kind", ["wire", "CE"])

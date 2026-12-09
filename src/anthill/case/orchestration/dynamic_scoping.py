@@ -2,6 +2,7 @@
 
 from asyncio import timeout
 from collections.abc import Awaitable, Callable, Collection
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from json import dumps, loads
 from math import isfinite
@@ -52,6 +53,10 @@ from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 SCOPING_ROLE = "diagnosis.scoping"
 MAX_NO_PROGRESS = 2
+_SCOPING_BATCH_UPDATES = 1
+_SCOPING_BATCH_HANDOFFS = 1
+_SCOPING_BATCH_INDEPENDENT_ACTIONS = 4
+_SCOPING_MAX_RETRIES = 1
 RESULT_RELATION_LIMIT = 16
 _EVIDENCE_BUDGET_ERRORS = {
     f"{resource.value}_EXHAUSTED": resource
@@ -125,6 +130,20 @@ DELEGATED_SCOPING_LIMITS = ScopingLimits(
     max_reads=4, max_calls=12, max_accesses=12, seconds=60,
     case_reserve=((BudgetResource.LLM_CALL, 1),),
 )
+
+
+def scoping_archive_record_limit(attempts: int) -> int:
+    """Bound private records from the Initial pass's fixed call allowance.
+
+    Each charged attempt can yield one trusted assistant. An admitted batch
+    contributes up to six outcomes, including individual rejected/skipped calls.
+    Feedback wire is recorded once per later attempt, including retries; there
+    is no prior feedback on the first attempt. Reserve its unused slot for a
+    final eligible wire captured before a debit that fails. Terminal handoff
+    uses a batch slot; the Case termination event resides in ordinary Trace.
+    """
+    outcomes = _SCOPING_BATCH_UPDATES + _SCOPING_BATCH_HANDOFFS + _SCOPING_BATCH_INDEPENDENT_ACTIONS
+    return attempts * (1 + outcomes + 1)
 
 
 def scoping_goal_key(goal: ScopingGoal) -> str:
@@ -210,7 +229,7 @@ async def investigate_structure(
     project: Callable[[ContextPack], dict],
     read: Callable[[DiagnosisReadProposal | CliReadProposal, bool], Awaitable[
         tuple[bool, JsonValue | None] | tuple[bool, JsonValue | None, str]
-        | tuple[bool, None, str, dict[str, JsonValue]]
+        | tuple[bool, None, str, dict[str, JsonValue], bool]
     ]],
     load_skill: Callable[[SkillLoadProposal], tuple[bool, str | None]],
     access: EvidenceAccess | None,
@@ -227,10 +246,19 @@ async def investigate_structure(
     knowledge_delivered: Callable[[Collection[str]], None] = lambda _: None,
     semantic_state: Callable[[], object] = lambda: None,
     material_identity: Callable[[str], object] = lambda ref: ref,
+    bind_history_authority: Callable[[list[dict]], Callable[[], None]] | None = None,
 ) -> tuple[ScopingReturnResult | None, str, int, ScopingReturnTrigger | None]:
     """Execute one serial assignment against the remaining global budget."""
     no_progress = calls = 0
+    initial = goal.mode == "INITIAL_SCOPE"
+    max_archive_records = scoping_archive_record_limit(available(BudgetResource.LLM_CALL)) if initial else 0
     messages: list[dict] = []
+    # 'messages' is the current exchange's disposable projection. Confirmed
+    # historical tool content comes from the actual wire, not its pending plan.
+    history: list[dict] = []
+    history_authority: list[Callable[[], None]] = []
+    producing_invocation = None
+    task_message = None
     retrieved: set[str] = set()
     confirmed_material: set[tuple] = set()
     confirmed_knowledge: set[str] = set()
@@ -240,9 +268,10 @@ async def investigate_structure(
     pending_tool_deliveries = []
     pending_hints = []
     correction = None
-    recent: list[dict] = []
-    known_tools: set[str] = set()
+    recent: list[dict] | None = None if initial else []
+    known_tools: set[str] | None = None if initial else set()
     committed_knowledge = False
+    record_failure = False
 
     def remaining_resources() -> dict:
         return {
@@ -252,10 +281,47 @@ async def investigate_structure(
                              BudgetResource.MODEL_RAW_BYTES)
         } | {"seconds": max(0, seconds())}
 
+    def record(kind: str, message: dict, invocation: str, **origin: JsonValue) -> dict:
+        binding = {
+            "delegation_id": delegation_id, "invocation": invocation,
+            "round": calls, **origin,
+        }
+        try:
+            meta = agent.store_scoping_interaction(
+                kind, binding, message, max_records=max_archive_records,
+            )
+        except OSError:
+            # Never put an OS path or private record contents on ordinary Trace.
+            meta = {"status": "UNAVAILABLE"}
+        audit("scoping_interaction_" + kind, {
+            **binding, "role": message.get("role"),
+            **({"tool_call_id": message["tool_call_id"]} if "tool_call_id" in message else {}),
+            "record": meta,
+        })
+        return meta
+
+    def record_result(message: dict, invocation: str, detached: dict | None = None) -> None:
+        nonlocal record_failure
+        item = message
+        if detached is not None:
+            sources = [{key: item for key, item in window.items() if key != "text"}
+                       for window in detached.get("windows", ())]
+            item = {**message, "detached_feedback": {
+                **{key: value for key, value in detached.items() if key != "windows"},
+                **({"window_source_refs": sources} if sources else {}),
+            }}
+        record_failure |= record("tool_outcome", item, invocation).get("status") != "SAVED"
+
+    def add_result(message: dict, invocation: str, detached: dict | None = None, *,
+                   recorded: bool = False) -> None:
+        if initial and not recorded:
+            record_result(message, invocation, detached)
+        messages.append(message)
+
     def skip_budget(invocation: str, tool_id: str, resource: BudgetResource) -> dict[str, JsonValue]:
         code = "SKIPPED_BUDGET_EXHAUSTED"
         skipped = {"status": "SKIPPED", "code": code, "resource": resource.value}
-        messages.append(tool_result(tool_id, skipped))
+        add_result(tool_result(tool_id, skipped), invocation)
         audit("scoping_tool_result", {"invocation": invocation, "tool_call_id": tool_id, **skipped})
         return _scoping_issue(code, resource=resource.value)
 
@@ -295,6 +361,7 @@ async def investigate_structure(
         audit("scoping_input", {
             "round": calls,
             "invocation_id": f"{delegation_id}:{calls}",
+            **({"private_interaction_record_limit": max_archive_records} if initial and calls == 1 else {}),
             "scope_revision": context.investigation_scope.revision,
             "observation_refs": [row.observation_id for row in context.observation_summary],
             "evidence_refs": [row.evidence_id for row in context.evidence_summary],
@@ -303,6 +370,7 @@ async def investigate_structure(
         })
         calls_in_response = []
         batch_issue = None
+        received: dict | None = None
         try:
             async with timeout(max(0, seconds())):
                 payload = {
@@ -349,15 +417,80 @@ async def investigate_structure(
                     availability, network_reads_available=False, topology_update_available=False,
                     evidence_available=False, skills_available=False, relations_available=False,
                 )
-                # Preserve the complete latest tool exchange, including parallel calls.
-                last_assistant = next(
-                    (index for index in range(len(messages) - 1, -1, -1)
-                     if messages[index].get("role") == "assistant"),
-                    None,
-                )
-                messages = messages[last_assistant:] if last_assistant is not None else []
-                messages.append({"role": "user", "content": dumps(agent.project_payload(payload), ensure_ascii=False)})
+                current_ids = None
+                current_assistant_index = None
+                sent_batch: list[dict] = []
+                sent_authority: Callable[[], None] | None = None
+                if initial:
+                    if task_message is None:
+                        task_message = {
+                            "role": "user", "content": dumps(agent.project_payload({
+                                key: payload[key] for key in ("mode", "scoping_goal")
+                            }), ensure_ascii=False),
+                        }
+                    del payload["mode"], payload["scoping_goal"]
+                    current_ids = tuple(item["tool_call_id"] for item in messages if item["role"] == "tool")
+                    wire = [task_message, *history, *messages]
+                    if messages:
+                        current_assistant_index = 1 + len(history)
+                else:
+                    last_assistant = next(
+                        (index for index in range(len(messages) - 1, -1, -1)
+                         if messages[index].get("role") == "assistant"),
+                        None,
+                    )
+                    messages = messages[last_assistant:] if last_assistant is not None else []
+                    wire = messages
+                wire.append({"role": "user", "content": dumps(agent.project_payload(payload), ensure_ascii=False)})
                 invocation = f"{delegation_id}:{calls}"
+
+                def receive_response(response: dict) -> None:
+                    nonlocal received
+                    received = deepcopy(response)
+                    meta = record("assistant_received", received, invocation)
+                    if meta.get("status") not in {"SAVED", "SAVED_WITH_OMISSION"}:
+                        raise ModelCallFailed(
+                            "SCOPING_INTERACTION_RECORD_FAILED",
+                            code="SCOPING_INTERACTION_RECORD_FAILED", stage="HOST_RECORD",
+                        )
+                    # Optional unsafe public prose is not made visible by the
+                    # fact that the complete action was retained.
+                    for field in meta.get("omitted_fields", ()):
+                        if field in {"content", "refusal"}:
+                            received.pop(field, None)
+
+                def validate_history(actual: list[dict]) -> None:
+                    for require_valid in history_authority:
+                        require_valid()
+                    if bind_history_authority is not None:
+                        # Audit and check the new disclosure ahead of physical dispatch.
+                        current_results = current_wire_results(actual)
+                        current_view = next(row for row in reversed(actual) if row["role"] == "user")
+                        bind_history_authority([*current_results, current_view])
+
+                def current_wire_results(actual: list[dict]) -> list[dict]:
+                    if current_assistant_index is None:
+                        return []
+                    offset = int(actual[0].get("role") == "system")
+                    start = current_assistant_index + offset + 1
+                    return list(actual[start:start + len(current_ids or ())])
+
+                def on_sent(actual: list[dict]) -> None:
+                    nonlocal sent_batch, sent_authority
+                    sent_batch = deepcopy(current_wire_results(actual))
+                    if sent_batch:
+                        meta = record("tools_sent", {"messages": sent_batch}, invocation,
+                                      producing_invocation=producing_invocation,
+                                      disclosure_stage="FINAL_WIRE_BEFORE_TRANSPORT",
+                                      tool_call_ids=list(current_ids or ()))
+                        if meta.get("status") != "SAVED":
+                            raise ModelCallFailed(
+                                "SCOPING_INTERACTION_RECORD_FAILED",
+                                code="SCOPING_INTERACTION_RECORD_FAILED", stage="HOST_RECORD",
+                            )
+                    if bind_history_authority is not None:
+                        current_view = next(row for row in reversed(actual) if row["role"] == "user")
+                        sent_authority = bind_history_authority([*sent_batch, current_view])
 
                 def prepare(wire: object, fits: Callable[[object], bool]) -> object:
                     assert isinstance(wire, list)
@@ -366,7 +499,8 @@ async def investigate_structure(
                     except ContractViolation as exc:
                         raise ModelCallFailed("SCOPING_RETRY_CONTEXT_CHANGED") from exc
                     projected = [dict(message) for message in wire]
-                    by_call = {message["tool_call_id"]: message for message in projected
+                    current_projection = current_wire_results(projected) if initial else projected
+                    by_call = {message["tool_call_id"]: message for message in current_projection
                                if message["role"] == "tool"}
                     entries = []
 
@@ -551,26 +685,59 @@ async def investigate_structure(
                     return [*wire[:-1], {**wire[-1], "content": dumps(user_message, ensure_ascii=False)}]
 
                 delivery = ModelDelivery(
-                    SCOPING_ROLE, invocation, confirm, retry=retry, max_retries=1,
+                    SCOPING_ROLE, invocation, confirm, retry=retry, max_retries=_SCOPING_MAX_RETRIES,
                     charge=charge_model_call, prepare=prepare, on_dispatch=dispatch,
                     on_release=(getattr(access, "release_working_set", None) if access else None),
                     recent=recent, known_tools=known_tools,
                     authorize_wire=check_retry, annotate=getattr(access, "annotate_wire", None),
                     validate_material=getattr(access, "authorize_wire", None),
                     actor=f"{SCOPING_ROLE}:{delegation_id}",
+                    current_tool_ids=current_ids,
+                    current_assistant_index=current_assistant_index,
+                    on_response=receive_response if initial else None,
+                    on_sent=on_sent if initial else None,
+                    validate_history=validate_history if initial else None,
                 )
                 tools = scoping_native_tools(terminal_availability if terminal else availability)
-                known_tools.update(tool["function"]["name"] for tool in tools)
+                if known_tools is not None:
+                    known_tools.update(tool["function"]["name"] for tool in tools)
                 managed = agent.manages_model_delivery
                 if not managed:
-                    messages = prepare(messages, lambda _: True)
-                    delivery.dispatch(messages)
+                    wire = prepare(wire, lambda _: True)
+                    if initial:
+                        wire = delivery.render(wire)
+                        delivery.check_wire_authority(wire)
+                        delivery.record_wire(wire)
+                    delivery.dispatch(wire)
+                    if not initial:
+                        messages = wire
                 assistant = await invoke_with_delivery(
-                    agent.propose_tools(messages, tools),
-                    delivery, messages, managed=managed, native=True,
+                    agent.propose_tools(wire, tools), delivery, wire, managed=managed, native=True,
                 )
                 pending_tool_deliveries = []
                 pending_hints = []
+                if initial:
+                    if messages:
+                        prior_assistant, *_ = messages
+                        history.append(prior_assistant)
+                        for sent in sent_batch:
+                            previous = loads(sent["content"])
+                            feedback = previous.get("evidence_access_feedback")
+                            if isinstance(feedback, dict) and (
+                                "next_delivery" in feedback or feedback.get("operation") == "query_topology"
+                            ):
+                                # Actual initial send is retained in the private audit.
+                                # Keep its factual outcome, but label delivery details as past.
+                                feedback["delivery_context"] = "HISTORICAL_REQUEST"
+                                sent = {**sent, "content": dumps(previous, ensure_ascii=False)}
+                            history.append(sent)
+                    if sent_authority is not None:
+                        history_authority.append(sent_authority)
+                    if received is None:
+                        receive_response(assistant)
+                    assistant = deepcopy(received)
+                    messages = []
+                    producing_invocation = invocation
                 calls_in_response = tool_calls(assistant)
                 messages.append(assistant)
                 exposed = exposed_tools(tools)
@@ -584,16 +751,28 @@ async def investigate_structure(
                             "SCOPING_RETURN_ONLY", "tool_calls",
                             "Call handoff once with committed knowledge and remaining gaps.",
                         )
-                    if updates > 1 or endings > 1 or actions > 4:
+                    if (updates > _SCOPING_BATCH_UPDATES or endings > _SCOPING_BATCH_HANDOFFS
+                            or actions > _SCOPING_BATCH_INDEPENDENT_ACTIONS):
                         raise tool_failure(
                             "SCOPING_BATCH_CONFLICT", "tool_calls",
                             "Use one knowledge write and up to four independent actions, "
                             "or one end decision with an optional knowledge write.",
                         )
                 except ModelCallFailed as exc:
-                    messages[-1:] = rejected_exchange(
+                    rejection = rejected_exchange(
                         "Previous Scoping actions.", assistant, calls_in_response, exc,
                     )[1:]
+                    if initial:
+                        originals = {call["id"]: call for call in calls_in_response}
+                        for projected, result in zip(rejection[0]["tool_calls"], rejection[1:], strict=True):
+                            if projected["function"]["arguments"] != originals[projected["id"]]["function"]["arguments"]:
+                                result["content"] = dumps({
+                                    **loads(result["content"]), "arguments_projection": "SIZE_LIMIT",
+                                })
+                            add_result(result, invocation)
+                        assistant["tool_calls"] = rejection[0]["tool_calls"]
+                    else:
+                        messages[-1:] = rejection
                     batch_issue = error_result(exc)
                     if any(name == "structure_update" for name in names):
                         batch_issue["knowledge_committed"] = False
@@ -604,7 +783,7 @@ async def investigate_structure(
                             "status": "REJECTED", "code": exc.code,
                         })
                     calls_in_response = []
-        except (TimeoutError, ContractViolation) as exc:
+        except (TimeoutError, ContractViolation, PermissionDenied) as exc:
             code = str(exc).partition(":")[0]
             return None, (
                 "SCOPING_DEADLINE" if isinstance(exc, TimeoutError) or code == "EVIDENCE_ACCESS_DEADLINE"
@@ -615,6 +794,12 @@ async def investigate_structure(
         except ModelCallFailed as exc:
             if str(exc) == "LLM_CASE_DEADLINE":
                 return None, "SCOPING_DEADLINE", calls, trigger
+            if initial:
+                audit("scoping_interaction_stopped", {
+                    "invocation": invocation, "round": calls, "code": exc.code,
+                    "stage": exc.stage, "assistant_received": received is not None,
+                })
+                return None, exc.code, calls, trigger
             if not str(exc).startswith("INVALID_MODEL_OUTPUT:"):
                 return None, exc.code, calls, trigger
             # The request may have reached the model even if its response was malformed.
@@ -632,6 +817,8 @@ async def investigate_structure(
                 detail=list(exc.detail) if exc.detail else [],
             )
             audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": batch_issue})
+        if record_failure:
+            return None, "SCOPING_INTERACTION_RECORD_FAILED", calls, trigger
         hard_stop = None
         update_issue = None
         correction = batch_issue
@@ -645,6 +832,8 @@ async def investigate_structure(
                 else 2 if call["function"]["name"] == "handoff" else 1
             ),
         ):
+            if record_failure:
+                break
             name = tool_call["function"]["name"]
             tool_id = tool_call["id"]
             if hard_stop is None:
@@ -658,7 +847,7 @@ async def investigate_structure(
                 ending and name not in {"structure_update", "handoff"}
             ):
                 code = hard_stop or "SCOPING_RETURN_BATCH_ACTION_REJECTED"
-                messages.append(tool_result(tool_id, {"status": "REJECTED", "code": code}))
+                add_result(tool_result(tool_id, {"status": "REJECTED", "code": code}), invocation)
                 audit("scoping_tool_result", {
                     "invocation": invocation, "tool_call_id": tool_id,
                     "status": "REJECTED", "code": code,
@@ -685,6 +874,7 @@ async def investigate_structure(
             evidence_feedback = None
             auto_state = None
             observation_id = None
+            read_recorded = False
             try:
                 _, arguments = tool_arguments(
                     tool_call, exposed, allow_trailing_comma=False,
@@ -728,7 +918,9 @@ async def investigate_structure(
                 if failure.code == "TOOL_ARGUMENTS_TOO_LARGE":
                     # Retain the provider's call ID without replaying the rejected oversized arguments.
                     tool_call["function"] = {**tool_call["function"], "arguments": "{}"}
-                messages.append(tool_result(tool_id, feedback))
+                    if initial:
+                        feedback["arguments_projection"] = "SIZE_LIMIT"
+                add_result(tool_result(tool_id, feedback), invocation)
                 audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": feedback})
                 audit("scoping_tool_result", {
                     "invocation": invocation, "tool_call_id": tool_id,
@@ -781,7 +973,7 @@ async def investigate_structure(
                         hard_stop = "TOPOLOGY_COMMIT_REJECTED"
                 else:
                     committed_knowledge |= receipt["status"] == "COMMITTED"
-                    messages.append(tool_result(tool_id, receipt))
+                    add_result(tool_result(tool_id, receipt), invocation)
                     audit("scoping_tool_result", {
                         "invocation": invocation, "tool_call_id": tool_id, "status": receipt["status"],
                     })
@@ -795,7 +987,7 @@ async def investigate_structure(
                         reason="The update was not saved. For a partial handoff, set use_committed_only=true "
                                "and put remaining gaps in unresolved or limitations instead of summary.",
                     )
-                    messages.append(tool_result(tool_id, {"status": "REJECTED", **feedback}))
+                    add_result(tool_result(tool_id, {"status": "REJECTED", **feedback}), invocation)
                     audit("scoping_tool_result", {
                         "invocation": invocation, "tool_call_id": tool_id, "status": "REJECTED",
                         "code": feedback["code"],
@@ -805,7 +997,9 @@ async def investigate_structure(
                     turn = turn.model_copy(update={
                         "limitations": (*turn.limitations, "SAME_BATCH_TOPOLOGY_UPDATE_REJECTED"),
                     })
-                messages.append(tool_result(tool_id, {"status": "ACCEPTED"}))
+                add_result(tool_result(tool_id, {"status": "ACCEPTED"}), invocation)
+                if record_failure:
+                    return None, "SCOPING_INTERACTION_RECORD_FAILED", calls, trigger
                 audit("scoping_tool_result", {
                     "invocation": invocation, "tool_call_id": tool_id, "status": "ACCEPTED",
                 })
@@ -844,11 +1038,13 @@ async def investigate_structure(
             else:
                 proposal_type = CliReadProposal if action == "READ_CLI" else DiagnosisReadProposal
                 proposal = proposal_type.model_validate(turn.model_dump(exclude={"kind"}))
+                reused_read = None
                 try:
                     read_result = await read(proposal, reads_left > 0)
                     progress, feedback = read_result[:2]
                     observation_id = read_result[2] if len(read_result) > 2 else None
                     parser_updates = read_result[3] if len(read_result) > 3 else None
+                    reused_read = read_result[4] if len(read_result) > 4 else None
                     new_observation |= progress and feedback is None and observation_id is not None
                 except TimeoutError:
                     hard_stop = "SCOPING_DEADLINE"
@@ -862,6 +1058,19 @@ async def investigate_structure(
                     feedback = _scoping_issue(code)
                 if _issue_code(feedback) == "RAW_OUTPUT_ARCHIVE_FAILED":
                     hard_stop = "RAW_OUTPUT_ARCHIVE_FAILED"
+                if initial:
+                    # The network transaction is done. Record its own outcome
+                    # before prepare/auto-restore can fail or change visibility.
+                    record_result(tool_result(tool_id, {
+                        "status": "rejected" if feedback else "executed",
+                        "feedback": feedback,
+                        **({"observation_id": observation_id} if observation_id else {}),
+                        **({"read_reused": reused_read} if reused_read is not None else {}),
+                        **({"committed_parser_updates": parser_updates} if parser_updates else {}),
+                    }), invocation)
+                    read_recorded = True
+                    if record_failure:
+                        break
                 evidence_feedback = None
                 if feedback is None and access is not None and observation_id:
                     hint = access.archived_stdout_hint(observation_id, include_incomplete=True)
@@ -903,7 +1112,8 @@ async def investigate_structure(
                                   **({"evidence_access_feedback": evidence_feedback}
                                      if evidence_feedback is not None and auto_state is None else {})}), ensure_ascii=False),
             }
-            messages.append(message)
+            add_result(message, invocation, auto_state[0] if auto_state is not None else None,
+                       recorded=read_recorded)
             if auto_state is not None:
                 pending_tool_deliveries.append((tool_id, auto_state))
             elif evidence_feedback is not None and observation_id:
@@ -916,8 +1126,19 @@ async def investigate_structure(
                 "invocation": invocation, "tool_call_id": tool_id,
                 "status": "REJECTED" if feedback else "EXECUTED", "code": _issue_code(feedback),
             })
+        if record_failure:
+            return None, "SCOPING_INTERACTION_RECORD_FAILED", calls, trigger
         if hard_stop:
             return None, hard_stop, calls, trigger
+        if initial and messages:
+            # Terminal feedback is ordered by the response, not the execution scheduler.
+            # Repeated IDs were refused before execution; do not invent missing results.
+            source = messages[0]
+            results = {item["tool_call_id"]: item for item in messages[1:]}
+            ids = [call["id"] for call in source["tool_calls"]]
+            if set(ids) != results.keys():
+                return None, "TOOL_RESULT_CORRELATION_INVALID", calls, trigger
+            messages = [source, *(results[call_id] for call_id in ids)]
         sources = [name for name, changed in (
             ("DELIVERED_FACT", len(confirmed_material) != material_count),
             ("DELIVERED_RAW", coverage_changes != coverage_before),

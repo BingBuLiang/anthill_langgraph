@@ -296,7 +296,7 @@ class VerificationCaseApplication:
             })
             model = MeteredStructuredModel(
                 model, case_budget, deadline,
-                session.topology.lab_name,
+                session.topology.lab_name, trace=trace,
             )
             trace.append("diagnosis_started", {
                 "case_id": command.case_id,

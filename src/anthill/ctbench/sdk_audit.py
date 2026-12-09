@@ -2,23 +2,18 @@
 
 import json
 import os
-import re
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
-_SECRET_KEYS = re.compile(
-    r"^(?:(?:proxy-)?authorization|api[-_ ]?key|(?:access[-_ ]?)?token|"
-    r"secret|password|passwd|cookie|set-cookie|client[-_ ]?secret|"
-    r"private[-_ ]?key|community)$", re.I,
+from anthill.infrastructure.agent_backends.model_debug import (
+    PRIVATE_KEY_BLOCK,
+    SECRET_ASSIGNMENT,
+    SECRET_KEY_FIELD,
+    SECRET_TOKEN,
 )
-_SECRET_LINE = re.compile(
-    r"(?i)(?:\b(?:password|passwd|cipher|secret|community|authentication-key|"
-    r"api[-_ ]?key|access[-_ ]?token|authorization)\b\s*(?:[:=]\s*|\s+))[^\r\n]+"
-)
-_SECRET_VALUE = re.compile(r"(?i)\b(?:sk-[a-z0-9_-]{12,}|bearer\s+[a-z0-9._~-]{12,})")
-_PRIVATE_KEY = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----", re.S)
+
 _ROLES = {
     "# Scoping Agent": "scoping",
     "# General Diagnosis Agent": "gda",
@@ -45,21 +40,40 @@ def _raw_bytes(value) -> int:
 def _request_sizes(payload: dict) -> dict:
     messages = payload.get("messages", ())
     system = next((row["content"] for row in messages if row["role"] == "system"), "")
-    current = next((row["content"] for row in reversed(messages) if row["role"] == "user"), "{}")
-    user = json.loads(current)
+    role = next(
+        (role for prefix, role in _ROLES.items() if system.startswith(prefix)), "initialization",
+    )
+    users = [row["content"] for row in messages if row["role"] == "user"]
+    user = json.loads(users[-1] if users else "{}")
     workbench = user.get("context_pack", user.get("context", {}))
     raw_bytes = _raw_bytes(user)
     recent = user.pop("recent_interactions", [])
     static = {key: user.pop(key) for key in _STATIC_USER_KEYS if key in user}
     static.update({key: workbench.pop(key) for key in _STATIC_WORKBENCH_KEYS if key in workbench})
+    task_bytes = 0
+    native = {}
+    if role == "scoping" and len(users) == 2:
+        task = json.loads(users[0])
+        task_bytes = len(users[0].encode())
+        history = [row for row in messages if row["role"] in {"assistant", "tool"}]
+        tool_results = [json.loads(row["content"]) for row in history if row["role"] == "tool"]
+        history_raw_bytes = _raw_bytes(tool_results)
+        native = {
+            "task_bytes": task_bytes,
+            "native_history_bytes": len(_json_bytes(history)) if history else 0,
+            "native_tool_results": len(tool_results),
+            "tool_result_raw_window_bytes": history_raw_bytes,
+            "wire_raw_window_bytes": _raw_bytes(task) + raw_bytes + history_raw_bytes,
+        }
     return {
-        "role": next((role for prefix, role in _ROLES.items() if system.startswith(prefix)), "initialization"),
+        "role": role,
         "system_bytes": len(system.encode()),
         "tool_bytes": len(_json_bytes(payload.get("tools", []))) if "tools" in payload else 0,
-        "static_bytes": len(_json_bytes(static)) if static else 0,
+        "static_bytes": task_bytes + (len(_json_bytes(static)) if static else 0),
         "recent_bytes": len(_json_bytes(recent)) if recent else 0,
         "workbench_bytes": len(_json_bytes(user)),
         "raw_window_bytes": raw_bytes,
+        **native,
     }
 
 
@@ -75,7 +89,7 @@ class CTBenchSDKArchive:
             return [self._redact(row) for row in value]
         if isinstance(value, dict):
             return {
-                key: "<redacted>" if _SECRET_KEYS.fullmatch(key) else self._redact(row)
+                key: "<redacted>" if SECRET_KEY_FIELD.fullmatch(key) else self._redact(row)
                 for key, row in value.items()
             }
         if not isinstance(value, str):
@@ -89,8 +103,8 @@ class CTBenchSDKArchive:
                 return _json_bytes(self._redact(nested)).decode()
         if self.secret:
             value = value.replace(self.secret, "<redacted>")
-        value = _PRIVATE_KEY.sub("<redacted>", value)
-        return _SECRET_VALUE.sub("<redacted>", _SECRET_LINE.sub("<redacted>", value))
+        value = PRIVATE_KEY_BLOCK.sub("<redacted>", value)
+        return SECRET_TOKEN.sub("<redacted>", SECRET_ASSIGNMENT.sub("<redacted>", value))
 
     def _save(self, number: int, stage: str, raw: bytes, **extra) -> None:
         record = {"body_bytes": len(raw), "body_sha256": sha256(raw).hexdigest(), **extra}

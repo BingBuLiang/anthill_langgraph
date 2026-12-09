@@ -163,6 +163,15 @@ async def run_diagnosis(
         }
         if integrity_failure:
             stop = DiagnosisStop(scoping.stop_reason, scoping.stop_reason, failure_stage="HOST_EXECUTION")
+        elif scoping.stop_reason == "SCOPING_INTERACTION_RECORD_FAILED":
+            # A usable observation can already be committed, but this is not a
+            # successful handoff or permission to start more investigation.
+            stop = DiagnosisStop(
+                scoping.stop_reason,
+                "Initial Scoping stopped because its required interaction record could not be saved. "
+                "Committed observations and budget state were retained.",
+                trigger=scoping.stop_reason, terminal_response="unavailable",
+            )
         elif scoping_only:
             stop = DiagnosisStop("SCOPING_ONLY", "Scoping handoff saved.")
         elif session.read_seconds() <= 0 or model_calls_remaining() == 0 and not settlement_calls():

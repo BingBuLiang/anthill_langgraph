@@ -53,7 +53,7 @@ async def test_initial_scoping_bounded_handoff_preserves_small_captures_and_fold
                     assert {key: remaining[key] for key in ("LLM_CALL", "NETWORK_READ", "MODEL_RAW_BYTES")} == {
                         "LLM_CALL": 8, "NETWORK_READ": 8, "MODEL_RAW_BYTES": 24576,
                     }
-                    assert "narrowest available read" in wire["messages"][0]["content"]
+                    assert json.loads(wire["messages"][1]["content"])["mode"] == "INITIAL_SCOPE"
                     return tools_reply(*_observe(SEED))
                 if scoping == 2:
                     assert sum(len(window["text"].encode()) for window in windows) == 24576

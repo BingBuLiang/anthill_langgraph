@@ -12,10 +12,16 @@ def sdk_feedback(messages):
     for row in reversed(payload.get("recent_interactions", ())):
         if row.get("current_feedback"):
             return {item["call_id"]: item["result"] for item in row["actions"]}
-    # In-process doubles still receive their Host-side tool correlation input.
+    # Current native feedback is the exchange immediately before the Workbench.
+    # Do not let archived tool messages satisfy these current-delivery assertions.
+    last_assistant = next(
+        (index for index in range(len(messages) - 1, -1, -1)
+         if messages[index].get("role") == "assistant"),
+        len(messages),
+    )
     return {
         message["tool_call_id"]: loads(message["content"])
-        for message in messages if message.get("role") == "tool"
+        for message in messages[last_assistant + 1:] if message.get("role") == "tool"
     }
 
 

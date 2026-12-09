@@ -24,6 +24,13 @@ class ModelScopingAgent:
         project = getattr(self._model, "project_payload", None)
         return project(payload) if project is not None else payload
 
+    def store_scoping_interaction(
+        self, kind: str, binding: dict, payload: dict, *, max_records: int,
+    ) -> dict:
+        archive = getattr(self._model, "store_scoping_interaction", None)
+        return (archive(kind, binding, payload, max_records=max_records)
+                if archive is not None else {"status": "UNAVAILABLE"})
+
     async def propose_tools(self, messages: list[dict], tools: list[dict]) -> dict:
         method = getattr(self._model, "propose_tools", None)
         if method is None:
