@@ -79,7 +79,7 @@ def independent_investigation(action: DiagnosisAction) -> bool:
 
 
 class Verify(StrictModel):
-    """Delegate a decision-relevant question. The verifier chooses its own authorized reads and archive material."""
+    """Delegate a decision-relevant question about a registered candidate, including an unresolved condition of an unassessed mechanism. The verifier chooses its own authorized reads and archive material."""
 
     question: ProposalText = Field(max_length=600, description="Proposition to evaluate.")
     rationale: ProposalText = Field(max_length=600, description="How the answer would change your assessment.")
@@ -220,6 +220,8 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         description = model.__doc__ or f"Submit {name.replace('_', ' ')} for Host review."
         bound = ("kind",) if "kind" in model.model_fields else ()
         action_schema = function_tool(name, model, description, *bound)["function"]["parameters"]
+        if name in {"hypothesize", "verify"}:
+            action_schema.pop("description", None)
         definitions = action_schema.pop("$defs", {})
         action_schema["$defs"] = referenced_definitions(action_schema, definitions)
         parameters = compact_schema(

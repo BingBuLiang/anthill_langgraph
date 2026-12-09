@@ -196,7 +196,7 @@ class Candidate(StrictModel):
 
 
 class Hypothesize(StrictModel):
-    """Save candidates with a mechanism, rationale and permitted fault targets. Evidence is optional."""
+    """Register a tentative causal explanation for the symptoms while important conditions are still unresolved. Use the returned reference to guide investigation or request independent verification."""
 
     hypotheses: tuple[Candidate, ...] = Field(min_length=1, max_length=8)
 

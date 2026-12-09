@@ -1,5 +1,8 @@
-"""Exercise one tentative mechanism from its first SDK turn to formal adoption."""
+"""Exercise tentative mechanism admission and independent revision on the SDK wire."""
 
+import json
+
+import pytest
 import test_runtime_p01 as runtime_fixture
 from test_p3_s5_verification import claim, claim_rows, working_windows
 from test_r1_multihop_integration import CAPTURES, COMMAND, SEED, TRANSIT, _checked_wire, _environment, _observe
@@ -57,7 +60,8 @@ async def test_tentative_hypothesis_guides_follow_up_and_independent_revision(tm
             })
 
         general += 1
-        assert "Save the candidate while important conditions are still unresolved." in prompt
+        assert "Register the candidate while important causal conditions remain unresolved." in prompt
+        assert "Reserve the evidence standards for verification and final diagnosis" in prompt
         assert "Use a candidate's predictions to choose material" in prompt
         names = payload["available_tools"]
         assert "claim" not in names and "relate" in names
@@ -66,6 +70,8 @@ async def test_tentative_hypothesis_guides_follow_up_and_independent_revision(tm
         candidates = pack.get("epistemic_state", {}).get("hypotheses", ())
         if general == 1:
             assert not candidates and "verify" not in names
+            assert not pack.get("prior_verification_reports")
+            assert not pack.get("cognition_graph", {}).get("nodes")
             assert [row["device"] for row in working_windows(payload, COMMAND)] == [SEED]
             return tools_reply("hypothesize", {"hypotheses": [
                 {"mechanism": mechanism, "rationale": "The symptom allows a transit disposition problem.",
@@ -117,6 +123,19 @@ async def test_tentative_hypothesis_guides_follow_up_and_independent_revision(tm
     if errors:
         raise errors[0]
     assert (general, verifier, result.diagnostic_decision) == (5, 4, "partial")
+    gda_requests = [
+        wire for path in sorted(tmp_path.glob("sdk-*.json"))
+        if (wire := json.loads(path.read_text()))["messages"][0]["content"].startswith("# General Diagnosis Agent")
+    ]
+    tools = {row["function"]["name"]: row["function"] for row in gda_requests[0]["tools"]}
+    definition = tools["hypothesize"]
+    assert "tentative causal explanation" in definition["description"]
+    assert "conditions are still unresolved" in definition["description"]
+    parameters = definition["parameters"]
+    assert parameters["required"] == ["hypotheses"]
+    assert parameters["$defs"]["Candidate"]["required"] == ["mechanism", "rationale", "fault_targets"]
+    verifier = next(row["function"] for row in gda_requests[1]["tools"] if row["function"]["name"] == "verify")
+    assert "unresolved condition of an unassessed mechanism" in verifier["description"]
     [prior] = result.context_pack.prior_verification_reports
     assert prior["adopted_in_revise"] and prior["adopted_in_response"] and prior["delivered"]
     assert not prior["eligible_for_rca"]
@@ -132,3 +151,46 @@ async def test_tentative_hypothesis_guides_follow_up_and_independent_revision(tm
     graph = recovered["current_epistemic"]["cognition_graph"]
     assert any(row["relation"] == "SUPPORTS" and row["source"]["ref"].startswith("claim:")
                for row in graph["relations"])
+
+
+@pytest.mark.parametrize("invalid", ["unknown-target", "excluded-target", "archive-locator", "foreign-span"])
+async def test_tentative_hypothesis_rejects_invalid_target_or_supplied_source(tmp_path, monkeypatch, invalid):
+    monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: _environment(CAPTURES))
+    turns = 0
+
+    def provider(_, payload):
+        nonlocal turns
+        turns += 1
+        if turns == 1:
+            return tools_reply(*_observe(SEED))
+        if turns == 2:
+            [window] = working_windows(payload, COMMAND)
+            candidate = {
+                "mechanism": "The transit route may discard the affected traffic.",
+                "rationale": "This would explain the reachability symptom.",
+                "fault_targets": [TRANSIT[0]],
+            }
+            if invalid == "unknown-target":
+                candidate["fault_targets"] = ["absent-device"]
+            elif invalid == "excluded-target":
+                candidate["fault_targets"] = [SEED]
+            elif invalid == "archive-locator":
+                candidate["grounds"] = [window["observation_id"]]
+            else:
+                candidate["grounds"] = ["span:foreign-case-reference"]
+            return tools_reply("hypothesize", {"hypotheses": [candidate]})
+        assert payload["admission_feedback"]["committed"] is False
+        assert not payload.get("committed_hypothesis_refs")
+        assert "verify" not in payload["available_tools"]
+        return tools_reply("respond", {"decision": "abstain", "summary": "The cause remains unresolved."})
+
+    dispatch, errors = _checked_wire(provider, tmp_path)
+    result, _ = await run_case(
+        tmp_path, monkeypatch, dispatch, operations={READ_CLI}, devices=(SEED, TRANSIT[0]),
+        question=f"{SEED} cannot reach channel A.", excluded_fault_targets=(SEED,),
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), first_action_batch=True,
+    )
+    if errors:
+        raise errors[0]
+    assert turns == 3 and result.diagnostic_decision == "abstain"
+    assert not result.context_pack.epistemic_state.hypotheses
