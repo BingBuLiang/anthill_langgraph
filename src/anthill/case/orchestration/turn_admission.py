@@ -39,7 +39,7 @@ from anthill.case.orchestration.read_coordinator import (
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.budget import protected_resources
 from anthill.case.orchestration.report_admission import (
-    delivered_report_refs, report_matches_delivery, report_wire,
+    delivered_report_refs, report_matches_delivery, report_wire, require_independent_reports,
 )
 from anthill.case.references import ReferenceIssue, canonical_ref, note_topology_delivery
 from anthill.case.sqlite_store import DomainTransaction
@@ -273,6 +273,17 @@ class TurnAdmissionService:
             if tuple(row for row in tx.diagnosis_events(session.case.case_id)
                      if row["kind"] in authority_kinds) != authority:
                 raise ContractViolation("DECISION_REPORT_OR_COGNITION_AUTHORITY_CHANGED")
+            if isinstance(action, ConcludeAction):
+                # Re-evaluate independent support under the same snapshot as the commit.
+                # Do not forward private authority errors through terminal correction.
+                try:
+                    for hypothesis_ref, refs in candidate.proposal.reports_by_hypothesis.items():
+                        require_independent_reports(
+                            session, (hypothesis_ref,), refs, self.projector.cognition_material,
+                            state=session.epistemic, tx=tx,
+                        )
+                except ContractViolation as exc:
+                    raise ContractViolation("DECISION_REPORT_OR_COGNITION_AUTHORITY_CHANGED") from exc
             session.persist_budget(tx)
 
         payload = {
@@ -1371,6 +1382,11 @@ class TurnAdmissionService:
                 if locator in self.session.verification_handoff_windows:
                     staged[locator] = start, requested_end
         return feedbacks, staged
+
+    def authorize_general_material(self, payload: dict, results: tuple[dict, ...]) -> None:
+        self.projector.authorize_report_wire(payload, results)
+        if self.session.access is not None:
+            self.session.access.authorize_wire(payload, results)
 
     def authorize_general_wire(self) -> None:
         access = self.session.access

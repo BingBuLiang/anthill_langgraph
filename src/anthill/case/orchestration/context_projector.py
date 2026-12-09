@@ -17,7 +17,13 @@ from anthill.case.orchestration.decision_admission import (
 from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.report_admission import (
-    applicable_reports, delivered_report_refs, hypothesis_report_pin, proven_support, report_wire, report_is_current,
+    applicable_reports,
+    delivered_report_refs,
+    hypothesis_report_pin,
+    independent_report_gate,
+    report_disclosable,
+    report_is_current,
+    report_wire,
 )
 from anthill.case.references import ReferenceIssue, canonical_ref, present_topology_versions, topology_version
 from anthill.case.orchestration.cognition import (
@@ -41,6 +47,7 @@ from anthill.contracts.errors import (
 )
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.explanation import DiagnosisDecisionInput
+from anthill.contracts.goals import VerificationReport
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathQuery, PathResult
@@ -58,6 +65,46 @@ from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.topology_query import TopologySelection, select_topology
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
+
+
+def require_shareable_report_wire(
+    session: DiagnosisSession, material: Callable, payload: dict, results: tuple[dict, ...],
+) -> None:
+    """Recheck only Host-authored REPORT deliveries/indices in the selected payload."""
+    refs: set[str] = set()
+
+    def include(row: object) -> None:
+        if isinstance(row, dict) and isinstance(ref := row.get("report_ref"), str):
+            refs.add(ref)
+
+    def include_feedback(item: object) -> None:
+        include(item)
+        if isinstance(item, dict) and isinstance(lookup := item.get("evidence_access_feedback"), dict):
+            for graph in (lookup, lookup.get("cognition_graph") or {}):
+                for row in graph.get("verification_reports", ()):
+                    include(row)
+
+    view = payload.get("context_pack", payload.get("context", {}))
+    include(payload.get("feedback"))
+    if isinstance(view, dict):
+        for key in ("verification_reports", "prior_verification_reports"):
+            for row in view.get(key, ()):
+                include(row)
+        for readiness in view.get("conclusion_readiness", {}).values():
+            for key in ("eligible_hva_report_refs", "full_mechanism_refutation_refs"):
+                refs.update(readiness.get(key, ()))
+    for item in (payload, view, *results):
+        include_feedback(item)
+    # Check both actual compact tool results and retained structured identities.
+    for exchange in payload.get("recent_interactions", ()):
+        for action in exchange.get("actions", ()):
+            include_feedback(action.get("result"))
+            refs.update(ref for ref in action.get("refs", ()) if ref.startswith("REPORT:"))
+    if refs:
+        known = {report.report_ref: report for report in session.completed_reports.values()}
+        if any(ref not in known or not report_disclosable(session, known[ref], material)
+               for ref in refs):
+            raise PermissionDenied("MODEL_WIRE_REPORT_UNAUTHORIZED")
 
 
 @dataclass
@@ -236,12 +283,20 @@ class DiagnosisContextProjector:
     def hypothesis_report(self, ref, subject, directional):
         session = self.session
         report = next((row for row in session.completed_reports.values() if row.report_ref == ref), None)
+        if report is not None and not self.can_disclose_report(report):
+            report = None
         return hypothesis_report_pin(
             report, ref, subject, case_id=session.case.case_id, state=session.epistemic,
             scope_revision=session.scope.revision, task_revision=session.case.task.revision,
             material=self.cognition_material,
             delivered=ref in delivered_report_refs(session.trace.events), directional=directional,
         )
+
+    def can_disclose_report(self, report: VerificationReport) -> bool:
+        return report_disclosable(self.session, report, self.cognition_material)
+
+    def authorize_report_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
+        require_shareable_report_wire(self.session, self.cognition_material, payload, results)
 
     def cognition_graph(self, refs: tuple[str, ...] = (), *, bounded: bool = True) -> dict | None:
         if not self.session.epistemic.has_cognition:
@@ -302,6 +357,7 @@ class DiagnosisContextProjector:
             )}
             for report in session.completed_reports.values()
             if report.report_ref in refs and report.report_ref in delivered | counterevidence
+            and self.can_disclose_report(report)
         ]
         return {**graph, **({"verification_reports": reports} if reports else {})}
 
@@ -775,7 +831,11 @@ class DiagnosisContextProjector:
                 current = applicable_reports(
                     session, hypothesis_ref, self.cognition_material, delivered=False,
                 )
-                refs, refutations = proven_support(current, delivered)
+                refs, refutations, blocked_private = independent_report_gate(
+                    session, hypothesis_ref, self.cognition_material,
+                )
+                if blocked_private:
+                    refs = set()
                 explicit_reports.update(refutations & delivered)
                 latest = next((row.report_ref for row in reversed(current) if row.report_ref in delivered), None)
                 if latest:
@@ -801,7 +861,8 @@ class DiagnosisContextProjector:
                 "target_version": report.target_version, "coverage": report.coverage,
                 "status": report.conclusion, "indexed": True,
             }
-            for report in reports if report.report_ref in recent_refs
+            for report in reports
+            if report.report_ref in recent_refs and self.can_disclose_report(report)
         ]
         current_stalls = [
             record
@@ -915,6 +976,7 @@ class DiagnosisContextProjector:
             report.report_ref in confirmed and report.agent_reported and report.conclusion is not None
             and report.case_id == session.case.case_id and report.interaction_error is None
             and report.execution_outcome in {"COMPLETED", "PARTIAL"}
+            and self.can_disclose_report(report)
             and report_is_current(
                 report, session.epistemic, session.scope.revision, session.case.task.revision,
                 self.cognition_material,

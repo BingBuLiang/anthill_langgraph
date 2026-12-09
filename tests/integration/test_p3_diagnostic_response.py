@@ -192,10 +192,11 @@ async def test_joint_attribution_can_remain_partial(tmp_path, monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("timing", ["undelivered", "after_gate"])
+@pytest.mark.parametrize("timing", ["undelivered", "after_gate", "evidence_after_gate", "scope_after_gate"])
 async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeypatch, timing):
-    """C07 through two real Assignments, including an interrupted handoff or delayed commit."""
+    """C07 through two real Assignments and the existing SQLite authority fences."""
     from anthill.case.orchestration import turn_admission, verification_runner
+    from anthill.contracts.enums import BudgetResource
     from anthill.diagnosis.general_diagnosis import supervisor
 
     collected = {}
@@ -208,7 +209,7 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
 
     def delay_refutation(worker, report, interruption):
         nonlocal delayed
-        if report is not None and report.conclusion == "REFUTED" and timing == "after_gate":
+        if report is not None and report.conclusion == "REFUTED" and timing != "undelivered":
             delayed = worker, report, interruption
         else:
             commit(worker, report, interruption)
@@ -218,11 +219,27 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
         candidate, issue = admit(*args, **kwargs)
         if candidate and candidate.diagnostic_decision == "complete" and delayed:
             work, delayed = delayed, None
-            commit(*work)
+            if timing == "after_gate":
+                commit(*work)
+            else:
+                session = work[0].runner.session
+                case_id = session.case.case_id
+                with session.store.transaction() as tx:
+                    _, ledger = tx.budget(case_id, "VERIFICATION")
+                    collected["budget_before_conflict"] = dict(ledger.used)
+                    if timing == "evidence_after_gate":
+                        [evidence_ref] = candidate.evidence_versions
+                        tx.mark_evidence_invalid(case_id, evidence_ref, "C07 controlled concurrent invalidation")
+                        collected["invalidated"] = evidence_ref
+                    else:
+                        scope = tx.scope(case_id)
+                        successor = scope.model_copy(update={"revision": scope.revision + 1})
+                        tx.replace_scope(successor, scope.revision)
+                        collected["scope_revision"] = successor.revision
         return candidate, issue
 
-    def withhold(feedback, *args):
-        payload = compact(feedback, *args)
+    def withhold(feedback, *args, **kwargs):
+        payload = compact(feedback, *args, **kwargs)
         if isinstance(payload, dict) and payload.get("status") == "REFUTED":
             return {"report_ref": payload["report_ref"]}
         return payload
@@ -294,8 +311,8 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
                 "rationale": "Resolve whether the configuration explains the reported missing route.",
             })
         if gda_turn == 5:
-            if payload["feedback"].get("status") == "SUPPORTED":
-                collected["support"] = payload["feedback"]["report_ref"]
+            if (feedback := payload.get("feedback") or {}).get("status") == "SUPPORTED":
+                collected["support"] = feedback["report_ref"]
             return tools_reply("respond", {
                 "decision": "complete", "summary": "The import policy denies the incoming route.",
                 "selected": [{
@@ -324,19 +341,48 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
     result, store = await run_case(tmp_path, monkeypatch, provider)
     if errors:
         raise errors[0]
-    assert result.diagnostic_decision == "abstain", result.rendered_answer
-    assert collected["rejection"] == (
-        "RCA_CONTESTED_MECHANISM" if timing == "undelivered"
-        else "DECISION_REPORT_OR_COGNITION_AUTHORITY_CHANGED"
-    )
+    if timing == "scope_after_gate":
+        assert result.diagnostic_decision is None and result.status.value == "FAILED"
+        assert any(row["reason"] == "DIAGNOSIS_READ_SCOPE_CHANGED"
+                   for row in events(result, "diagnosis_turn_rejected"))
+        assert gda_turn == 5  # The stale retry was blocked before MockTransport dispatch.
+    else:
+        assert result.diagnostic_decision == "abstain", result.rendered_answer
+        assert collected["rejection"] == {
+            "undelivered": "RCA_CONTESTED_MECHANISM",
+            "after_gate": "DECISION_REPORT_OR_COGNITION_AUTHORITY_CHANGED",
+            "evidence_after_gate": "REASONING_CONTEXT_CHANGED",
+        }[timing]
     supported = [row for row in events(result, "verification_report") if row["conclusion"] == "SUPPORTED"]
-    [refuted] = [row for row in events(result, "verification_report") if row["conclusion"] == "REFUTED"]
-    assert refuted["report_ref"] not in {row["report_ref"] for row in events(result, "verification_report_delivered")}
+    refutations = [row for row in events(result, "verification_report") if row["conclusion"] == "REFUTED"]
     assert len(supported) == 1 and len(events(result, "verification_started")) == 2
-    if timing == "undelivered":
-        assert supported[0]["reviewed_report_refs"] == [refuted["report_ref"]]
+    if timing in {"undelivered", "after_gate"}:
+        [refuted] = refutations
+        assert refuted["report_ref"] not in {
+            row["report_ref"] for row in events(result, "verification_report_delivered")
+        }
+        if timing == "undelivered":
+            assert supported[0]["reviewed_report_refs"] == [refuted["report_ref"]]
+    else:
+        assert not refutations
+        with store.transaction(write=False) as tx:
+            _, ledger = tx.budget(result.case_id, "VERIFICATION")
+            before = collected["budget_before_conflict"]
+            if timing == "scope_after_gate":
+                assert tx.scope(result.case_id).revision == collected["scope_revision"]
+                assert ledger.used == before
+            else:
+                assert tx.invalidations(result.case_id, collected["invalidated"])
+                for resource in (BudgetResource.NETWORK_READ, BudgetResource.MODEL_RAW_BYTES,
+                                 BudgetResource.EVIDENCE_ACCESS):
+                    assert ledger.used.get(resource, 0) == before.get(resource, 0)
+                # The only additional call was the Agent's independent abstain request.
+                assert ledger.used[BudgetResource.LLM_CALL] == before[BudgetResource.LLM_CALL] + 1
+            decisions = [row["payload"]["diagnostic_decision"] for row in tx.diagnosis_events(result.case_id)
+                         if row["kind"] == "diagnosis_turn" and row["payload"].get("diagnostic_decision")]
+            assert decisions == ([] if timing == "scope_after_gate" else ["abstain"])
     recovered = recover_diagnosis_trace(store, result.case_id)
-    assert recovered["diagnostic_decision"] == "abstain"
+    assert recovered["diagnostic_decision"] == (None if timing == "scope_after_gate" else "abstain")
 
 
 @pytest.mark.parametrize(("mode", "code"), [

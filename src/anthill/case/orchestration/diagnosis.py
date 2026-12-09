@@ -219,6 +219,7 @@ async def run_diagnosis(
             ).run(
                 context_pack=prepare_diagnosis_input,
                 verify_hypothesis=verification.execute_verification,
+                can_disclose_report=projector.can_disclose_report,
                 revise_scope=actions.review_scope,
                 read_network=read_coordinator.execute_read,
                 read_cli=read_coordinator.execute_cli_read,
@@ -234,7 +235,7 @@ async def run_diagnosis(
                 evidence_release=getattr(session.access, "release_working_set", None),
                 authorize_wire=admission.authorize_general_wire,
                 annotate_wire=session.access.annotate_wire if session.access else None,
-                authorize_wire_material=session.access.authorize_wire if session.access else None,
+                authorize_wire_material=admission.authorize_general_material,
                 delivery_actor=session.access.actor if session.access else None,
                 execute_pool_batch=lambda calls, revision, invocation, rejected: admission.execute_pool_batch(
                     actions, calls, revision, invocation, had_rejection=rejected,

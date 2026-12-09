@@ -15,7 +15,10 @@ from anthill.case.assembly import AssembleDelegation, Assembly
 from anthill.case.context_pack import build_context_pack
 from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
 from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
-from anthill.case.orchestration.context_projector import DiagnosisContextProjector
+from anthill.case.orchestration.context_projector import (
+    DiagnosisContextProjector,
+    require_shareable_report_wire,
+)
 from anthill.case.orchestration.diagnosis_read import (
     admit_cli_read,
     admit_diagnosis_read,
@@ -529,9 +532,7 @@ class _VerificationAssignmentSession:
             authorize_model_call=self.authorize_verifier_model_call,
             check_dispatch=self.check_verifier_dispatch,
             annotate_wire=self.verifier_access.annotate_wire if self.verifier_access else None,
-            authorize_wire_material=(
-                self.verifier_access.authorize_wire if self.verifier_access else None
-            ),
+            authorize_wire_material=self.authorize_verifier_material,
             before_model_call=self.charge_verifier_model_call,
             remaining_assignment_resources=self.remaining_assignment_resources,
             remaining_seconds=self.verifier_seconds,
@@ -1160,6 +1161,13 @@ class _VerificationAssignmentSession:
         ):
             self.knowledge_deliveries.append(delivered_knowledge)
             self.verifier_skills.confirm_delivery(delivered_knowledge)
+
+    def authorize_verifier_material(self, payload: dict, results: tuple[dict, ...]) -> None:
+        require_shareable_report_wire(
+            self.runner.session, self.cognition_material, payload, results,
+        )
+        if self.verifier_access is not None:
+            self.verifier_access.authorize_wire(payload, results)
 
     def note_new_material(self, refs: tuple[str, ...], invocation: str) -> None:
         if not refs:

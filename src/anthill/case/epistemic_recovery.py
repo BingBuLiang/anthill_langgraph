@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from time import perf_counter
+from types import SimpleNamespace
 from typing import Any
 
 from pydantic import JsonValue, ValidationError
@@ -16,7 +17,8 @@ from anthill.case.orchestration.epistemic_state import (
     EpistemicState,
 )
 from anthill.case.orchestration.report_admission import (
-    hypothesis_report_pin, matches_assignment, native_report_action, report_assignment_started,
+    hypothesis_report_pin, independent_report_gate, matches_assignment, native_report_action,
+    report_assignment_started,
     report_audit, report_is_current, report_wire,
 )
 from anthill.case.orchestration.verification_admission import read_option_key
@@ -315,6 +317,25 @@ def recover_epistemic_projection(
         if history_valid and report_is_current(report, state, scope.revision,
                                                case.task.revision, cognition_material)
     }
+    eligible = set()
+    if history_valid and epochs_known and epochs is not None and independent_reports:
+        # Recover the same eligibility, not a second gate over recipient-filtered reports.
+        # The updated recovery HostPolicy belongs to cognition_material (the viewer), not
+        # to the original producer authority. No continuation or action is dispatched.
+        devices = frozenset(device for item in tx.inventories(case_id) for device in item.devices)
+        original_readable = devices & (case.task.readable_devices - case.task.denied_read_devices)
+        authority_context = SimpleNamespace(
+            store=store, case=case, scope=scope, epochs=epochs, epistemic=state,
+            completed_reports=independent_reports, trace=SimpleNamespace(events=events),
+            capabilities=capabilities, inventory=SimpleNamespace(devices=devices),
+            readable_devices=lambda: original_readable,
+        )
+        for target in {report.target_ref for report in independent_reports.values()
+                       if report.coverage == "FULL_MECHANISM"}:
+            support, _, _ = independent_report_gate(
+                authority_context, target, cognition_material, tx=tx,
+            )
+            eligible.update(support)
     return {
         "epistemic_state": {"hypotheses": [
             row.model_dump(mode="json") | {
@@ -328,7 +349,7 @@ def recover_epistemic_projection(
         ],
         "verification_reports": report_audit(
             tuple(independent_reports.values()), events, case.diagnosis_result,
-            delivered=delivered_reports, current=current_reports,
+            delivered=delivered_reports, current=current_reports, eligible=eligible,
         ),
         "history_limitations": limitations,
         "cognition_graph": graph,

@@ -6,7 +6,7 @@ from pydantic import JsonValue
 
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.report_admission import (
-    delivered_report_refs, report_audit, report_is_current,
+    delivered_report_refs, independent_report_gate, report_audit, report_is_current,
 )
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.presentation import render_diagnosis_result, render_diagnosis_stop
@@ -50,7 +50,14 @@ def finalize_diagnosis(
             projector.cognition_material,
         )
     }
-    reports = report_audit(saved_reports, session.trace.events, result, delivered=delivered, current=current)
+    eligible = set().union(*(
+        independent_report_gate(session, ref, projector.cognition_material)[0]
+        for ref in {report.target_ref for report in saved_reports if report.coverage == "FULL_MECHANISM"}
+    ))
+    reports = report_audit(
+        saved_reports, session.trace.events, result,
+        delivered=delivered, current=current, eligible=eligible,
+    )
     final_pack = final_pack.model_copy(update={
         "cognition_graph": cognition,
         "prior_verification_reports": [row for row in reports if row["delivered"]],

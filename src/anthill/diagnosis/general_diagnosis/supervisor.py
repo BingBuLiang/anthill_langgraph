@@ -427,6 +427,7 @@ class GeneralDiagnosisAgent:
         *,
         context_pack: Callable[[], ContextPack],
         verify_hypothesis: Callable[[object], Awaitable[object]] | None = None,
+        can_disclose_report: Callable[[VerificationReport], bool] = lambda _: True,
         revise_scope: ReviewScope,
         review_turn: ReviewTurn,
         required_stop: Callable[[], str | None],
@@ -670,6 +671,20 @@ class GeneralDiagnosisAgent:
             if evidence_feedback is not None:
                 pack = pack.model_copy(update={"evidence_access_feedback": evidence_feedback})
             try:
+                hidden_report = (
+                    isinstance(feedback, VerificationReport) and feedback.report_ref is not None
+                    and not can_disclose_report(feedback)
+                )
+                if hidden_report:
+                    # The previous native verify receipt must not bypass filtering
+                    # the current report body. Keep only its action acknowledgement.
+                    for index, message in enumerate(native_exchange):
+                        if message["role"] == "tool" and (
+                            loads(message["content"]).get("report_ref") == feedback.report_ref
+                        ):
+                            native_exchange[index] = {**message, "content": to_json({
+                                "status": "admitted", "executed": True, "committed": True,
+                            }).decode()}
                 payload = {
                         "remaining_llm_calls": remaining,
                         "remaining_case_seconds": seconds,
@@ -684,7 +699,7 @@ class GeneralDiagnosisAgent:
                         "final_turn": stop_code is not None,
                         **({"replanning": True} if replanning else {}),
                         "required_stop": stop_code,
-                        "feedback": feedback,
+                        "feedback": None if hidden_report else feedback,
                         "admission_feedback": admission_feedback,
                         "admission_correction": correction,
                         "committed_hypothesis_refs": committed_hypothesis_refs(),
