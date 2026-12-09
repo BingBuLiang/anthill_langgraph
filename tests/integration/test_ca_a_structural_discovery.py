@@ -156,6 +156,15 @@ async def test_ca_a_archived_negative_prefix_reaches_production_wire(
     assert set(replay.reads) - set(replies) == (set(extra) if run == "run-01" else set())
     assert not runtime.events(result, "scope_pivot")
     assert result.diagnostic_decision is None
+    with store.transaction(write=False) as tx:
+        topology = tx.topology(result.case_id)
+    assert not topology.edges
+    if run == "run-01":
+        [loopback] = [
+            row for row in topology.nodes.values()
+            if row.object.identity == {"device": AGG, "name": "InLoop0"}
+        ]
+        assert loopback.attributes["route_hints:default"]
 
 
 async def test_scoping_refines_an_address_from_delivered_material_after_empty_query(

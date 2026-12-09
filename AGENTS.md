@@ -64,6 +64,7 @@ Function Calling 是 Agent 与 Host 的交互接口，不是认知角色或第�
 - TaskConstraints 定义硬读取授权。初始种子与调查足迹用于定位、选材和交接。初始 Scoping 与 GDA 可直接读取 Task 和角色规则允许的相关中间设备，无需消耗 Scope Pivot。HVA 按实际 Assignment 执行，定向 Scoping 继承父级权限及适用精确选择器。新邻居的未解析身份保留来源与不确定性。读取权限与故障归因分别核定。
 - 任务解释属于 Case 初始化，只能提出任务及种子候选，由 Host 依据用户约束和可信清单核定。正常模型 Case 执行一次初始 Scoping；独立 Scoping 使用同一生产执行、持久化和交接链，交接后结束。
 - 区分结构信息、运行状态、候选关系与因果推断。接口 DOWN 是状态；接口 DOWN 导致当前业务故障是待验证的因果解释。
+- 交接分别表达实际报送属性、带理由的候选解释、已有来源的结构和未决边界。已报下一跳、缓存映射、同网段和虚拟 MAC 都可作为调查线索，远端身份、实际物理连接及转发仍各需适用材料。
 - 初始 Scoping 通过 `ScopingResult.summary`、`unresolved`、`limitations` 交接环境认识、未解问题及调查限制；不恢复 `record_lead`、`record_unknown` 新建入口，不写 Claim、Hypothesis 或 Relation。
 - `ScopingResult` 是交接时的历史认识，不是 GDA 必须逐项完成的任务表。符合现有材料与完整性判据的 `PARTIAL` 可进入 GDA。纯自由文本、未交付或失效材料不能冒充合法交接依据。保留既有完成条件及 `AUTONOMOUS_RETURN`、`HOST_ASSISTED_RETURN`、`HOST_FORCED_STOP` 三种退出审计。
 - Scoping 的只交接请求只开放 `handoff`。Host 投影触发器、原因及本次请求扣费前的余额，保留当前合法的有界原文和查询反馈。交接摘要和 Host 记录的停止事实各自保存，Receipt 仍以确认发送的内容为准。
@@ -378,6 +379,7 @@ RESET 清零停滞计数；FREEZE 不增加也不清零；INCREMENT 按现行停
 | R1 跨域鲁棒性与混合拓扑 | 已完成根级 Task 授权接线、Skill 检索及共享、有限 CLI 拓扑辅助、Scoping 补图与调查收敛。Q37 历史前缀通过 SDK 请求 13 的离线续演，最新 Q1 历史成功轨迹保留完整结案。受保护全量为 1345 passed、1 skipped、真实 Provider 请求 0。真实 Agent 混合构建和 Q37 端到端表现仍待另行实验。 |
 | R2 认识进展与有界结案 | 已将合法结案、字面检索零结果复用、暂定候选调查及初始 Scoping 局部配置接入生产。两份 Q37 历史前缀使用归档 SDK、原文和 SQLite 离线回放，并分别验证受控 PARTIAL 与 ABSTAIN。工程证据见 R2 综合报告。真实 Agent 候选质量、资源分配效果和端到端诊断仍待另行实验。 |
 | R2-Closure 候选与独立验证 | 已调整候选生成及 HVA 证据尺度，现有一次 Replanning 按当前认识和实际菜单向 SDK 提供可行动提示。最新 Q1/Q37 历史前缀经生产 Host 免费重建，受控续演验证独立报告、认识修订和合法终止。真实决策专项入口已准备，真实认知验收仍待授权实验。 |
+| CA-A-Fix 结构发现与知识构建 | 已完成局部拓扑查询语义、只交接投影、可信 VRP 接线、接口宽表和有依据交接的生产链离线验收。Skill 停滞计数调整经回放暂缓。三次 Q37 Scoping-only 复验配置已准备，真实模型表现仍待授权验收。 |
 
 ### 8.2 七阶段推进顺序
 

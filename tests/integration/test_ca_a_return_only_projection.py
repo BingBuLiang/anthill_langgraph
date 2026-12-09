@@ -105,10 +105,15 @@ async def test_archived_scoping_closing_request(
                     [restored] = [row for row in projected if row.get("operation") == "restore"]
                     assert restored["status"] == "ALREADY_IN_CONTEXT"
                     assert restored["projected_receipt_refs"]
+            summary = (
+                "The investigation budget was exhausted." if archive_id.endswith("run-02")
+                else "The endpoint tables report local addresses. Gateway ownership remains open."
+            )
             return tools_reply("handoff", {
                 "sufficiency": "PARTIAL",
-                "summary": "The investigation budget was exhausted.",
+                "summary": summary,
                 "unresolved": ["Current structural observations leave the gateway unknown."],
+                "limitations": [payload["termination"]["reason"]],
             })
         except Exception as exc:
             errors.append(exc)

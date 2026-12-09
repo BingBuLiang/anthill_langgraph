@@ -183,7 +183,7 @@ def test_closing_workbench_rechecks_current_authority_and_applicability(archive)
     session.observation_is_fresh = lambda row: row.device != "CE3"
     stale_search, *_ = session.revalidate_detached(state, current_only=True)
     assert stale_search["status"] == "REJECTED" and "matches" not in stale_search
-    [retained] = session.select_working_set([stale_search], terminal=True)
+    [retained] = session.select_working_set([stale_search], handoff=True)
     assert retained["observation_id"] == "obs:CE"
     assert len(session.receipts) == 3
 

@@ -22,6 +22,7 @@ CORE = "CORE_SW_01"
 AGG = ("AGG_SW_01", "AGG_SW_02")
 IP_TABLE = "display ip interface brief"
 VRRP = "display vrrp verbose"
+FIND_ADDRESS = ("explore", {"mode": "FIND_ADDRESS", "address": "10.1.110.253"})
 
 
 def observe(device, command):
@@ -60,17 +61,25 @@ async def test_q37_attested_vrp_and_wide_tables_with_exact_sources(
         try:
             wire = json.loads(request.content)
             requests.append(wire)
+            prompt = wire["messages"][0]["content"]
+            assert "reported attributes, candidate interpretations" in prompt
+            assert "report the Host's termination reason" in prompt
             payload = user_payload(wire)
             pack = payload["context_pack"]
             assert pack["device_platforms"][CORE] == PLATFORM
             assert all(pack["device_platforms"][device] == "ctbench-display" for device in AGG)
             turn = len(requests)
             if turn == 1:
+                return tools_reply(*FIND_ADDRESS)
+            if turn == 2:
+                empty = sdk_feedback(wire["messages"])["call-0"]["evidence_access_feedback"]
+                assert empty["nodes"] == [] and not empty["new_knowledge"]
+                assert "currently accessible topology" in empty["interpretation"]
                 return tools_reply(*observe(CORE, IP_TABLE), observe(CORE, VRRP), *(
                     observe(device, IP_TABLE) for device in AGG
                 ))
             windows = payload["evidence_working_set"]
-            if turn == 2:
+            if turn == 3:
                 for device in AGG:
                     [preview] = [
                         row for row in windows
@@ -83,12 +92,11 @@ async def test_q37_attested_vrp_and_wide_tables_with_exact_sources(
                 raw = json.loads(replies[spellings[AGG[0]], IP_TABLE])["result"].encode()
                 tail = raw.splitlines(keepends=True)[-1]
                 tail_ref = (capture, len(raw) - len(tail), len(raw), tail)
-                return tools_reply("explore", {"mode": "FIND_ADDRESS", "address": "10.1.110.253"},
-                                   ("look", {"request": {
+                return tools_reply(*FIND_ADDRESS, ("look", {"request": {
                                        "operation": "restore", "observation_ids": [capture],
                                        "stream": "stdout", "byte_range": list(tail_ref[1:3]),
                                    }}))
-            if turn == 3:
+            if turn == 4:
                 evidence = sdk_feedback(wire["messages"])["call-0"]["evidence_access_feedback"]
                 [match] = evidence["nodes"]
                 assert match["object"]["identity"] == {"device": CORE, "name": "Vlanif110"}
@@ -101,10 +109,11 @@ async def test_q37_attested_vrp_and_wide_tables_with_exact_sources(
                 assert tail["text"].encode() == tail_ref[3]
                 assert tail["source_ref"].startswith("receipt:")
                 return tools_reply(*observe(AGG[0], VRRP))
-            assert turn == 4
+            assert turn == 5
             assert any(row["device"] == AGG[0] and row["command"] == VRRP for row in windows)
             return tools_reply("handoff", {
-                "summary": "Confirmed a core address and sampled aggregation interfaces.",
+                "summary": "The CORE_SW_01 table reports 10.1.110.253/24 on Vlanif110. "
+                           "The AGG tables report port state. Gateway ownership remains open.",
                 "unresolved": ["Gateway ownership and actual forwarding remain open."],
             })
         except Exception as exc:
@@ -162,3 +171,11 @@ async def test_q37_attested_vrp_and_wide_tables_with_exact_sources(
         (0, MAX_WINDOW_BYTES), tail_ref[1:3],
     }
     assert len(replay.reads) == 5
+    first, recheck = [
+        event for event in events(result, "evidence_access")
+        if event["operation"] == "query_topology"
+    ]
+    assert first["parameters_sha256"] == recheck["parameters_sha256"]
+    assert recheck["backend_executed"] and recheck["status"] == "OK"
+    [handoff] = events(result, "scoping_result")
+    assert handoff["outcome"] == "PARTIAL" and handoff["unresolved"] and handoff["model_calls"] == 5

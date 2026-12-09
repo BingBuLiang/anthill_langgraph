@@ -416,7 +416,7 @@ async def investigate_structure(
                         return encode([])
                     windows = access.select_working_set(
                         [result for _, _, result in entries],
-                        fits=lambda windows: fits(encode(windows)), terminal=terminal,
+                        fits=lambda windows: fits(encode(windows)), handoff=terminal,
                     )
                     return encode(windows)
 
