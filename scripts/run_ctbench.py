@@ -28,7 +28,7 @@ from anthill.contracts.errors import DomainError
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
 from anthill.ctbench.sdk_audit import archive_sdk_http
-from anthill.ctbench.session import CTBenchEnvironment, capture_commands
+from anthill.ctbench.session import CTBenchEnvironment
 from anthill.diagnosis.agents.structured import verification_model_call
 from anthill.entrypoints.pipeline import (
     deepseek_thinking_enabled,
@@ -145,7 +145,7 @@ def _replay_environment(args: argparse.Namespace, case: CTBenchCase) -> CTBenchE
     if case.question_number == 1:
         return CTBenchEnvironment(client)
     capture_root = args.input.parent / str(case.question_number)
-    return CTBenchEnvironment(client, case.question_number, capture_commands(capture_root))
+    return CTBenchEnvironment.from_captures(client, case.question_number, capture_root)
 
 
 async def _probe(

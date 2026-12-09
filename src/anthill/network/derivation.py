@@ -128,9 +128,10 @@ from anthill.network.capabilities import (
     ConfigSnapshotResponse,
     VrrpStatusResponse,
 )
+from anthill.network.cli_topology import archived_cli_source
 from anthill.network.config_slicer import json_domain
 from anthill.network.context import ObservedAttributes
-from anthill.network.vrp_topology import vrp_facts
+from anthill.network.vrp_topology import vrp_facts, vrp_stdout
 
 ADJACENCY_PAYLOAD_KEY = "adjacencies"
 r"""假观测载荷中邻接条目的键名；缺这个键说明载荷不是邻接格式。"""
@@ -529,21 +530,17 @@ def _vrrp_interface_binding(
     )
 
 
-def _derive_vrp_topology(
-    observation: ObservationRecord, evidence: Sequence[EvidenceRecord],
-) -> RelationDerivation | None:
+def _derive_vrp_topology(observation: ObservationRecord) -> RelationDerivation | None:
+    raw = vrp_stdout(observation)
+    if raw is None:
+        return None
     facts = vrp_facts(observation)
     if not facts:
         return None
-    raw_id = next(
-        (row.evidence_id for row in evidence
-         if row.observation_id == observation.observation_id and row.fact.get("kind") == "raw_cli"),
-        f"ev:{observation.observation_id}:raw-cli",
-    )
-    source = TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=(raw_id,))
     relations = []
     attributes: list[ObservedAttributes] = []
     for fact in facts.values():
+        source = archived_cli_source(observation.observation_id, raw.digest, fact.ranges)
         target = fact.object
         if fact.interface is not None and fact.binding == "vrrp_interface":
             relations.append(_vrrp_interface_binding(observation.case_id, target, fact.interface, source))
@@ -947,7 +944,7 @@ def relations_from_observation_evidence(
         )
     if observation.operation == READ_BGP_PEER_STATUS:
         return relations_from_bgp_peer_evidence(observation, evidence)
-    if observation.operation == READ_CLI and (derived := _derive_vrp_topology(observation, evidence)) is not None:
+    if observation.operation == READ_CLI and (derived := _derive_vrp_topology(observation)) is not None:
         return derived
     if ADJACENCY_PAYLOAD_KEY in observation.payload:
         return relations_from_observation(observation, source_refs=refs)

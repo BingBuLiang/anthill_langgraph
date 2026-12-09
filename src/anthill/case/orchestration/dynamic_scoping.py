@@ -46,6 +46,7 @@ from anthill.diagnosis.scoping.native_tools import (
 )
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.frr import READ_LLDP_NEIGHBORS
+from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 
@@ -872,7 +873,9 @@ async def investigate_structure(
                                 "stream": "stdout",
                             })
                             access.execute(
-                                request, raw_capacity=raw_room,
+                                request, raw_capacity=(
+                                    min(raw_room, MAX_WINDOW_BYTES) if parser_updates else raw_room
+                                ),
                             )
                             state = access.detach_feedback()
                             if state is not None:

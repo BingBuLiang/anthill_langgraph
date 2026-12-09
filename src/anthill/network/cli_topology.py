@@ -2,7 +2,7 @@
 
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from ipaddress import ip_address, ip_interface, ip_network
 from typing import NamedTuple
 
@@ -15,6 +15,7 @@ from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import RelationOrigin, TopologySource
 from anthill.network.context import ObservedAttributes
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
+from anthill.network.vrp_topology import PLATFORM as VRP_REPLAY_PLATFORM
 
 SOURCE_PREFIX = "cli-topology-v1:"
 _SOURCE = re.compile(r"^cli-topology-v1:(obs:[^:]+):([a-f0-9]{64}):(\d{1,8}):(\d{1,8})$")
@@ -26,6 +27,14 @@ _LINUX_ROUTE = re.compile(r"ip (?:-([46]) )?route(?: show(?: table ([\w.-]+))?)?
 _TABLE = re.compile(r"(?:Routing Table|VPN-Instance)\s*:\s*([\w.-]+)", re.IGNORECASE)
 _HUAWEI_TAIL = re.compile(rf"(\S+)\s+\d+\s+\d+\s+(?:([A-Z]+)\s+)?([\d.]+)\s+({_INTERFACE})")
 _IOS_ROUTE = re.compile(r"^[A-Z][A-Z0-9*+%]*(?:\s+(?:IA|EX|[EN][12]))?\s+([\d.]+/\d+)\s+(.+)")
+_WIDE_INTERFACE_HEADER = re.compile(
+    r"Interface\s+Physical\s+Protocol\s+IP address/Mask\s+VPN instance\s+Description",
+    re.IGNORECASE,
+)
+_WIDE_STATE = r"(?:\*?(?:up|down)(?:\([sl]\))?|--)"
+_WIDE_INTERFACE_ROW = re.compile(
+    rf"({_INTERFACE})\s+({_WIDE_STATE})\s+({_WIDE_STATE})\s+(\S+)\s+(\S+)(?:\s+.*)?",
+)
 _MAX_INPUT_BYTES = 256 * 1024
 _MAX_ROUTE_HINTS = 32
 _MAX_NEIGHBORS = 24
@@ -47,6 +56,16 @@ def source_locator(ref: str) -> tuple[str, str, int, int] | None:
     if match is None:
         return None
     return match[1], match[2], int(match[3]), int(match[4])
+
+
+def archived_cli_source(
+    observation_id: str, digest: str, ranges: Iterable[tuple[int, int]],
+) -> TopologySource:
+    """Point to the exact archived stdout rows supporting a derived topology fact."""
+    return TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=tuple(
+        f"{SOURCE_PREFIX}{observation_id}:{digest}:{start}:{end}"
+        for start, end in dict.fromkeys(ranges)
+    ))
 
 
 def _lines(data: bytes, *, complete: bool) -> Iterator[Line]:
@@ -260,6 +279,41 @@ def _selected_routes(rows: Iterator[SourcedRow]) -> Iterator[tuple[str | None, s
         yield interface, f"route_hints:{table}", entries
 
 
+def _wide_interfaces(
+    lines: Iterator[Line],
+) -> Iterator[tuple[str, str, JsonValue, tuple[Line, ...]]]:
+    """Interpret this table shape without inferring the device's platform."""
+    in_table = False
+    addresses: dict[str, list[SourcedRow]] = defaultdict(list)
+    for line in lines:
+        if _WIDE_INTERFACE_HEADER.fullmatch(line.text):
+            in_table = True
+            continue
+        if line.text.startswith(("<", "Interface ")):
+            in_table = False
+        if not in_table or not (match := _WIDE_INTERFACE_ROW.fullmatch(line.text)):
+            continue
+        name, physical, protocol, address, vpn = match.groups()
+        yield name, "", None, (line,)
+        for field, value in (("physical_state", physical), ("protocol_state", protocol)):
+            if value != "--":
+                yield name, field, value.lstrip("*").partition("(")[0], (line,)
+        if "/" not in address or "%" in address:
+            continue
+        try:
+            interface = ip_interface(address)
+        except ValueError:
+            continue
+        if interface.ip.is_unspecified:
+            continue
+        entry = {"address": str(interface), "family": f"ipv{interface.version}"}
+        if vpn != "--":
+            entry["routing_context"] = vpn
+        addresses[name].append((entry, (line,)))
+    for name, entries in addresses.items():
+        yield name, "ip_addresses", *_aggregate(entries)
+
+
 def extract_cli_topology(
     observation: ObservationRecord, archive: RawOutputStore,
 ) -> tuple[ObservedAttributes, ...]:
@@ -277,15 +331,20 @@ def extract_cli_topology(
         return ()
     linux = platform in {"ctbench-ip", "linux"}
     addr = linux and command in {"ip addr", "ip addr show", "ip -4 addr", "ip -6 addr"}
+    wide_interfaces = (
+        observation.payload.get("source") == "CTBENCH_STATIC_REPLAY"
+        and platform in {"ctbench-display", VRP_REPLAY_PLATFORM}
+        and command == "display ip interface brief"
+    )
     neigh = _NEIGHBOR_COMMAND.fullmatch(command) if linux else None
     linux_route = _LINUX_ROUTE.fullmatch(command) if linux else None
     vrp = re.fullmatch(r"display ip routing-table(?: vpn-instance ([\w.-]+))?", command) if (
-        platform in {"ctbench-display", "vrp"}
+        platform in {"ctbench-display", VRP_REPLAY_PLATFORM, "vrp"}
     ) else None
     ios = re.fullmatch(r"show ip route(?: vrf ([\w.-]+))?", command) if (
         platform in {"ctbench-show", "ios", "ios-xe"}
     ) else None
-    if not (addr or neigh or linux_route or vrp or ios):
+    if not (addr or wide_interfaces or neigh or linux_route or vrp or ios):
         return ()
     stdout = next((ref for ref in observation.raw_output_refs if ref.stream == "stdout"), None)
     if stdout is None or not 0 < stdout.captured_bytes <= _MAX_INPUT_BYTES:
@@ -299,10 +358,9 @@ def extract_cli_topology(
     device = ObjectRef(object_type=ObjectType.DEVICE, identity={"device": observation.device})
 
     def append(name: str | None, field: str, value: JsonValue, origins: tuple[Line, ...]) -> None:
-        source = TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=tuple(
-            f"{SOURCE_PREFIX}{observation.observation_id}:{stdout.digest}:{line.start}:{line.end}"
-            for line in dict.fromkeys(origins)
-        ))
+        source = archived_cli_source(
+            observation.observation_id, stdout.digest, ((line.start, line.end) for line in origins),
+        )
         if not writes:
             writes.append((device, {}, source))
         entity = device if name is None else ObjectRef(
@@ -312,6 +370,9 @@ def extract_cli_topology(
 
     if addr:
         for name, field, value, origins in _linux_addresses(lines):
+            append(name, field, value, origins)
+    elif wide_interfaces:
+        for name, field, value, origins in _wide_interfaces(lines):
             append(name, field, value, origins)
     elif neigh:
         by_interface: dict[str, list[SourcedRow]] = defaultdict(list)

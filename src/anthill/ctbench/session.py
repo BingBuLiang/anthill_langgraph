@@ -131,6 +131,7 @@ class CTBenchSession:
     question_number: int
     command_catalog: dict[str, tuple[str, ...]]
     raw_outputs: RawOutputStore | None = None
+    replay_platforms: dict[str, str] = field(default_factory=dict)
 
     @property
     def supported_operations(self) -> frozenset[str]:
@@ -147,7 +148,9 @@ class CTBenchSession:
     @property
     def device_platforms(self) -> dict[str, str]:
         return {
-            device: PLATFORM if self.question_number == 1 else f"ctbench-{commands[0].split()[0]}"
+            device: self.replay_platforms.get(
+                device, PLATFORM if self.question_number == 1 else f"ctbench-{commands[0].split()[0]}",
+            )
             for device, commands in self.command_catalog.items()
         }
 
@@ -291,6 +294,20 @@ class CTBenchEnvironment:
     command_catalog: dict[str, tuple[str, ...]] = field(
         default_factory=lambda: dict.fromkeys(Q1_DEVICES, Q1_COMMANDS),
     )
+    replay_platforms: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def from_captures(
+        cls, client: CTBenchClient, number: int, directory: Path,
+    ) -> "CTBenchEnvironment":
+        catalog = capture_commands(directory)
+        manifest = directory / "platforms.json"
+        platforms = json.loads(manifest.read_bytes()) if manifest.is_file() else {}
+        if not isinstance(platforms, dict) or any(
+            device not in catalog or platform != PLATFORM for device, platform in platforms.items()
+        ):
+            raise ValueError(f"Invalid platform metadata in {manifest}")
+        return cls(client, number, catalog, replay_platforms=platforms)
 
     @property
     def command_examples(self) -> tuple[str, ...]:
@@ -326,4 +343,5 @@ class CTBenchEnvironment:
                 f"ctbench-q{number}", frozenset(names),
                 {name: {READ_CLI: "SUPPORTED"} for name in self.command_catalog},
             ), names, LabSnapshot(source, source), number, self.command_catalog,
+            replay_platforms=self.replay_platforms,
         )

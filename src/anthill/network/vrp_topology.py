@@ -65,7 +65,7 @@ def _interface_table(device: str, lines: Sequence[Line], *, ip_table: bool) -> I
     )
     row = re.compile(
         rf"({_INTERFACE})\s+" + (r"(\S+)\s+" if ip_table else "")
-        + rf"({_STATE})\s+({_STATE})\s+" + (r"\S+" if ip_table else r"\S+\s+\S+\s+\d+\s+\d+")
+        + rf"({_STATE})\s+({_STATE})\s+" + (r"(\S+)" if ip_table else r"\S+\s+\S+\s+\d+\s+\d+")
     )
     in_table = False
     for text, start, end in lines:
@@ -73,16 +73,25 @@ def _interface_table(device: str, lines: Sequence[Line], *, ip_table: bool) -> I
             in_table = True
         elif in_table and (match := row.fullmatch(text)):
             name, *columns = match.groups()
-            values = _states(*columns[-2:])
+            physical, protocol = columns[1:3] if ip_table else columns
+            values = _states(physical, protocol)
             if ip_table:
-                address = columns[0]
+                address, vpn = columns[0], columns[-1]
                 if address == "unassigned":
                     values["reported_ip_prefix"] = None
                 elif "/" in address:
                     try:
-                        values["reported_ip_prefix"] = str(ip_interface(address))
+                        interface = ip_interface(address)
                     except ValueError:
                         pass
+                    else:
+                        if vpn == "--":
+                            values["reported_ip_prefix"] = str(interface)
+                        else:
+                            values["ip_addresses"] = [{
+                                "address": str(interface), "family": f"ipv{interface.version}",
+                                "routing_context": vpn,
+                            }]
             yield VrpFact(object=_object(device, ObjectType.INTERFACE, name=name),
                           ranges=((start, end),), attributes=values)
 

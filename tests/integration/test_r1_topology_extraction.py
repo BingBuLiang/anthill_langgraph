@@ -18,7 +18,7 @@ from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_topology import extract_cli_topology, source_locator
 from anthill.network.context import TopologyPool
-from anthill.network.topology_query import material_anchor, select_topology
+from anthill.network.topology_query import TopologySelection, material_anchor, select_topology
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -28,7 +28,9 @@ def make_capture(tmp_path):
     store = SQLiteDomainStore(tmp_path / "capture.sqlite")
     archive = store.raw_outputs("case:topology")
 
-    def capture(command, stdout, *, device="PEER", platform="linux", truncated=False):
+    def capture(
+        command, stdout, *, device="PEER", platform="linux", truncated=False, source=None,
+    ):
         ref = RawOutputRef(
             stream="stdout", digest=archive.put(stdout), captured_bytes=len(stdout),
             capture_complete=not truncated, truncated=truncated,
@@ -43,6 +45,7 @@ def make_capture(tmp_path):
             collected_at=datetime.now(UTC), raw_archive_status="AVAILABLE",
             raw_output_refs=(ref,), truncated=truncated, payload={
                 "platform": platform, "executed_command": command,
+                "source": source,
                 "config_epoch": "config:fixture", "state_epoch": "state:fixture",
             },
         )
@@ -89,6 +92,42 @@ def test_linux_addresses_preserve_scope_and_duplicate_identities_with_partial_ou
             assert stdout[start:end].endswith(b"\n")
     assert not make_capture("ip addr", stdout, platform="unrecognized")[1]
     assert not make_capture("ip new-format", stdout)[1]
+
+
+def test_wide_interface_rows_keep_vpn_and_address_families(make_capture):
+    command = "display ip interface brief"
+    raw = (
+        b"Interface Physical Protocol IP address/Mask VPN instance Description\n"
+        b"Vlan-interface1 up up 192.0.2.1/24 blue customer network\n"
+        b"Vlan-interface1 up up 192.0.2.2/24 blue secondary address\n"
+        b"Vlan-interface1 up up 2001:db8::1/64 blue IPv6\n"
+        b"Vlan-interface2 up up 192.0.2.1/24 red customer network\n"
+        b"HGE1/0/1 down down -- -- none\n"
+        b"HGE1/0/2 down down 0.0.0.0/0 -- none\n"
+        b"HGE1/0/3 down down bad/24 -- malformed\n"
+        b"unrecognized input\n"
+        b"HGE1/0/4 down down 198.51.100.1/24 -- incomplete"
+    )
+    row, writes = make_capture(
+        command, raw, platform="ctbench-display", source="CTBENCH_STATIC_REPLAY", truncated=True,
+    )
+    graph = TopologyPool(case_id=row.case_id).ingest(
+        (), attributes=writes, locate=lambda _: material_anchor(row),
+    )
+    view = TopologySelection((), tuple(graph.nodes.values()))
+    assert len(view.find_interface_address("192.0.2.1", None, None)) == 2
+    [blue] = view.find_interface_address("192.0.2.1", None, "blue")
+    assert blue["object"]["identity"]["name"] == "Vlan-interface1"
+    [v6] = view.find_interface_address("2001:db8::1", None, "blue")
+    assert v6["id"] == blue["id"] and view.find_interface_address("192.0.2.2", None, "blue")
+    assert not view.find_interface_address("2001:db8::1", None, "red")
+    assert not view.find_interface_address("0.0.0.0", None, None)
+    assert not view.find_interface_address("198.51.100.1", None, None)
+    assert not graph.edges
+    assert _attributes(writes, "HGE1/0/3") == {"physical_state": "down", "protocol_state": "down"}
+    assert not make_capture(command, raw, platform="unknown", source="CTBENCH_STATIC_REPLAY")[1]
+    assert not make_capture(command, raw.split(b"\n", 1)[1], platform="ctbench-display",
+                            source="CTBENCH_STATIC_REPLAY")[1]
 
 
 def test_linux_gateway_table_and_reported_neighbor_mappings_are_local_clues(make_capture):

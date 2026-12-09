@@ -145,6 +145,7 @@ Network → Host / Network Tools → Evidence Pool
 - 当前 Case 只维护一张拓扑属性图。根据症状和材料增量构建任务相关的局部结构，允许缺口。保存相关节点、边及必要属性，完整观测归 Evidence Pool。
 - Inventory 提供合法设备目录及可信元数据。Topology Pool 仅保存已建立的结构。`explore` 的空结果限于当前授权、适用的结构投影和所用过滤条件。路径查询只反映已记录的结构关系，实际转发仍需独立观测。
 - **通用 CLI 回显的确定性解释服务于 topology 推导。** Host 对已准入并归档的材料做轻量提取：明确对象及规范身份、有直接观测或配置支持的关系和必要属性，每项结果关联准确原始来源。既有 VRP 提取覆盖 `display interface brief`、`display ip interface brief`、`display vlan`、`display vrrp verbose` 和 `display current-configuration interface <接口>`。R1 增加 Linux `ip addr`、`ip route`、`ip neigh`、Huawei `display ip routing-table` 和 Cisco `show ip route` 的有界拓扑提取。提取限于对象身份、本地属性、报送邻居映射和有来源的路径线索。独立结构化读取沿用各自能力。
+- CTBench 由可信回放平台清单接入厂商专用提取。严格识别的接口宽表可提取通用本地属性并保留字节范围，平台身份仍由清单核定。Scoping 在大回显已产生结构更新时先获得有界原文预览，相关原文仍按工作台合同保留，其余范围可通过 `look` 恢复。
 - 有界推导与获授权 Agent 的 `structure_update` 复用统一的节点、边、来源、适用性及提交路径；Host 规范身份、去重、检查来源及持久化。
 - 从已交付的未知或部分覆盖原文补充有价值的局部结构。确定性提取和 Scoping 以同一规范身份更新 Topology Pool。已有对象可继续补充属性和来源。保留不同地址归属候选、路由上下文和未确认的邻居边界。
 - 允许部分提取、跳过不支持的回显。不将推导覆盖作为 Scoping 运行前提，不由推导程序派发读取、规划调查、定位根因。禁止引入全协议/全字段归一化、全量配置 AST、完整 RIB/FIB、设备状态镜像、数字孪生、额外数据池、通用 Parser Manager 或自动发现编排。
