@@ -107,7 +107,8 @@ async def replay(args):
         body = json.loads(original_reply)
         replies[body["device_name"], body["command_executed"]] = original_reply
 
-    replay_client = StaticReplay(replies)
+    unavailable_missing = getattr(args, "unavailable_missing", False)
+    replay_client = StaticReplay(replies, unavailable_missing=unavailable_missing)
     environment = CTBenchEnvironment(replay_client)
     if case.question_number != 1:
         catalog = capture_commands(args.capture_root)
@@ -117,6 +118,7 @@ async def replay(args):
         replay_client = StaticReplay(
             replies, question_number=case.question_number,
             devices=tuple(aliases.get(device, device) for device in sorted(catalog)),
+            unavailable_missing=unavailable_missing,
         )
         environment = CTBenchEnvironment(replay_client, case.question_number, catalog)
     archived_hypotheses = recorded_hypotheses(original_events)
@@ -126,6 +128,7 @@ async def replay(args):
     errors = []
     stop_after = getattr(args, "stop_after", None)
     continuation = getattr(args, "continuation", None)
+    continuation_transport = getattr(args, "continuation_transport", None)
     sdk = openai.AsyncOpenAI
 
     class TraceBinding:
@@ -138,12 +141,20 @@ async def replay(args):
         def role_call_limit(_):
             return None
 
-    def respond(request):
+    async def respond(request):
         sequence = len(requests) + 1
         try:
             wire = json.loads(request.content)
             role = wire["messages"][0]["content"].splitlines()[0]
             if stop_after is not None and sequence > stop_after:
+                if continuation_transport is not None:
+                    requests.append(role)
+                    dump(args.run_dir / f"{sequence:04d}-request.json", wire)
+                    reply = await continuation_transport(request, sequence, trace)
+                    await reply.aread()
+                    if reply.headers.get("content-type", "").startswith("application/json"):
+                        dump(args.run_dir / f"{sequence:04d}-continuation-response.json", reply.json())
+                    return reply
                 if role != "# General Diagnosis Agent":
                     raise ValueError("A controlled prefix must end before a GDA response.")
                 actions = continuation(wire, sequence - stop_after) if continuation else [("respond", {
@@ -223,12 +234,17 @@ async def replay(args):
         stack.enter_context(patch.object(openai, "AsyncOpenAI", client))
         if args.disable_query_reuse:
             stack.enter_context(patch.object(EvidenceAccess, "_reused_query", lambda *_: None))
-        result = await _diagnose(args, case, target, {
+        config = getattr(args, "provider_config", None) or {
             "OPENAI_API_KEY": "offline-fixture", "OPENAI_BASE_URL": "https://fixture.invalid/v1",
             "ANTHILL_DEEPSEEK_THINKING": "false",
-        }, environment, f"case:stabilization-q{case.question_number}:",
-            scoping_limits=ScopingLimits(max_reads=12, max_calls=18, max_raw_bytes=64 * 1024),
-            stage_transport=TraceBinding())
+        }
+        scoping_limits = getattr(args, "scoping_limits", None) or ScopingLimits(
+            max_reads=12, max_calls=18, max_raw_bytes=64 * 1024,
+        )
+        result = await _diagnose(
+            args, case, target, config, environment, f"case:stabilization-q{case.question_number}:",
+            scoping_limits=scoping_limits, stage_transport=TraceBinding(),
+        )
     dump(args.run_dir / "result.json", result.model_dump(mode="json"))
     with target.transaction(write=False) as tx:
         first_observation = tx.observations(result.case_id)[0]
@@ -247,7 +263,7 @@ async def replay(args):
     if errors:
         raise errors[0]
     if stop_after is not None:
-        if continuation is None:
+        if continuation is None and continuation_transport is None:
             assert len(requests) == stop_after + 1 and result.diagnostic_decision == "abstain"
         return result
     assert len(requests) == len(tuple((archive / "sdk").glob("*-request.json")))

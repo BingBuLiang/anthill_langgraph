@@ -510,6 +510,8 @@ Host 负责从真实 native invocation、call ID、assignment、合法启动及�
 
 ### 7.5 独立评价的实际依据
 
+HVA 可以综合直接观测、间接证据、适用协议语义和有判别价值的比较来评价指定命题。观测无法获得本身没有证据方向。把可能改变因果结论或归因的条件写进 REPORT 的 `unresolved`，把只降低精度的限制写进理由。局部前提支持只覆盖局部命题。完整机制仍须独立评价，Host 核定执行、覆盖、交付和来源约束。
+
 对 SUPPORTED、REFUTED、PROVISIONAL 等方向性评价，必须有真实且适用的材料依据，不能只用中性 Topology GROUNDS、Capture 目录、Hypothesis 文本、其他 Agent 的状态或无证据循环作为依据。现行 `prepare_report` 已要求方向性结论具有非 topology 的 material。02 进一步区分直接引用与历史闭包；目标保持该安全边界并明确完整机制独立评价必须有本次 HVA 主体合法取得的真实实质材料。
 
 - 直接 E 引用：HVA 自身实际交付、授权、适用；FOLDED 不影响引用。

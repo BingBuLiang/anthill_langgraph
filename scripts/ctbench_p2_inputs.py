@@ -72,11 +72,12 @@ class StaticReplay:
 
     def __init__(
         self, replies: dict, *, devices: tuple[str, ...] = tuple(DEVICES.values()),
-        question_number: int = 1,
+        question_number: int = 1, unavailable_missing: bool = False,
     ) -> None:
         self.replies = replies
         self.devices = devices
         self.question_number = question_number
+        self.unavailable_missing = unavailable_missing
         self.reads = []
 
     async def request(self, path, payload=None):
@@ -90,6 +91,8 @@ class StaticReplay:
         if path != "/ip/api/agent/execute" or not payload or payload["question_number"] != self.question_number:
             raise ValueError("Unexpected replay request")
         key = payload["device_name"], payload["command"]
+        if self.unavailable_missing and key not in self.replies:
+            return HTTPReply(422, b"", error="CTBENCH_CAPTURE_MISSING")
         reply = self.replies[key]
         self.reads.append(key)
         return HTTPReply(200, reply)

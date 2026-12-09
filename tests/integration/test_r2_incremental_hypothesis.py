@@ -157,6 +157,33 @@ async def test_tentative_hypothesis_guides_follow_up_and_independent_revision(tm
 async def test_tentative_hypothesis_rejects_invalid_target_or_supplied_source(tmp_path, monkeypatch, invalid):
     monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: _environment(CAPTURES))
     turns = 0
+    foreign_span = None
+
+    if invalid == "foreign-span":
+        origin = tmp_path / "origin"
+        origin.mkdir()
+
+        def foreign_provider(_, payload):
+            nonlocal foreign_span
+            if not (windows := working_windows(payload, COMMAND)):
+                return tools_reply(*_observe(SEED))
+            [window] = windows
+            foreign_span = window["evidence_ref"]
+            return tools_reply("respond", {
+                "decision": "partial", "summary": "The seed reports loss of service channels.",
+                "basis": [foreign_span], "unresolved": ["The location of the disruption."],
+            })
+
+        source, source_errors = _checked_wire(foreign_provider, origin)
+        with monkeypatch.context() as source_patch:
+            historical, _ = await run_case(
+                origin, source_patch, source, operations={READ_CLI}, devices=(SEED,),
+                case_id="case:other-diagnosis", first_action_batch=True,
+            )
+        if source_errors:
+            raise source_errors[0]
+        assert historical.diagnostic_decision == "partial"
+        assert foreign_span.startswith("span:")
 
     def provider(_, payload):
         nonlocal turns
@@ -177,7 +204,7 @@ async def test_tentative_hypothesis_rejects_invalid_target_or_supplied_source(tm
             elif invalid == "archive-locator":
                 candidate["grounds"] = [window["observation_id"]]
             else:
-                candidate["grounds"] = ["span:foreign-case-reference"]
+                candidate["grounds"] = [foreign_span]
             return tools_reply("hypothesize", {"hypotheses": [candidate]})
         assert payload["admission_feedback"]["committed"] is False
         assert not payload.get("committed_hypothesis_refs")

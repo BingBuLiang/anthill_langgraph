@@ -47,8 +47,10 @@ def calibration_fixture(scenario: str, *, coverage: str = "full_mechanism") -> F
     captures = dict(zip((CONFIG, NEIGHBORS, INTERFACE), CASES[scenario], strict=True))
     return Fixture(
         case=CTBenchCase(
-            1, f"scenario:verification-calibration-{scenario}",
-            f"The OSPF adjacency to 192.0.2.2 on {DEVICE} is down and the local peer never reaches Full.\n"
+            1,
+            f"scenario:verification-calibration-{scenario}",
+            f"The OSPF adjacency to 192.0.2.2 on {DEVICE} is down "
+            "and the local peer never reaches Full.\n"
             "Route fault output format: fault node;destination IP;fault root cause. "
             "Fault root causes include: (1) routing process error. "
             "If multiple faults exist, report each one.\n"
@@ -57,30 +59,48 @@ def calibration_fixture(scenario: str, *, coverage: str = "full_mechanism") -> F
             "If multiple faults exist, report each one.",
         ),
         actions=tuple(
-            {"device": DEVICE, "command": command, "purpose": "Collect local configuration and peer state."}
+            {
+                "device": DEVICE,
+                "command": command,
+                "purpose": "Collect local configuration and peer state.",
+            }
             for command in (CONFIG, NEIGHBORS)
         ),
         replies={
-            (DEVICE, command): json.dumps({
-                "status": "success", "device_name": DEVICE, "command_executed": command, "result": content,
-            }).encode()
+            (DEVICE, command): json.dumps(
+                {
+                    "status": "success",
+                    "device_name": DEVICE,
+                    "command_executed": command,
+                    "result": content,
+                }
+            ).encode()
             for command, content in captures.items()
         },
         catalog={DEVICE: tuple(captures)},
-        candidate={"hypotheses": [{
-            "mechanism": MECHANISM, "rationale": "Passive OSPF on a required interface can suppress Hellos.",
-            "fault_targets": [DEVICE],
-        }]},
+        candidate={
+            "hypotheses": [
+                {
+                    "mechanism": MECHANISM,
+                    "rationale": "Passive OSPF on a required interface can suppress Hellos.",
+                    "fault_targets": [DEVICE],
+                }
+            ]
+        },
         goal={
-            "coverage": coverage, "purpose": "challenge", "focus_devices": [DEVICE],
+            "coverage": coverage,
+            "purpose": "challenge",
+            "focus_devices": [DEVICE],
             "question": (
                 "Is passive-interface Ethernet1 present in any OSPF process configuration?"
-                if coverage == "premise" else MECHANISM
+                if coverage == "premise"
+                else MECHANISM
             ),
             "rationale": "Determine which conditions the evidence establishes for this candidate.",
         },
         handoff={
-            "sufficiency": "PARTIAL", "summary": "Local configuration and neighbor state were collected.",
+            "sufficiency": "PARTIAL",
+            "summary": "Local configuration and neighbor state were collected.",
             "unresolved": ["Which local configuration is effective for the reported adjacency."],
         },
         label=f"OSPF verification calibration {scenario} (synthetic)",
@@ -95,10 +115,15 @@ def main():
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--expected-runtime-sha256")
     args = parser.parse_args()
-    asyncio.run(run(
-        calibration_fixture(args.scenario), args.run_dir, calls=args.hva_calls, live=args.live,
-        expected_runtime=args.expected_runtime_sha256,
-    ))
+    asyncio.run(
+        run(
+            calibration_fixture(args.scenario),
+            args.run_dir,
+            calls=args.hva_calls,
+            live=args.live,
+            expected_runtime=args.expected_runtime_sha256,
+        )
+    )
 
 
 if __name__ == "__main__":
