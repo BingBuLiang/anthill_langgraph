@@ -51,6 +51,7 @@ from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind, sour
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.derivation import policy_binding_relation
 from anthill.network.frr import READ_DEVICE_CONFIG, READ_LLDP_NEIGHBORS
+from anthill.network.cli_topology import SOURCE_PREFIX, source_locator
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT, vrp_evidence_fact, vrp_facts
 
 if TYPE_CHECKING:
@@ -378,7 +379,15 @@ def select_topology(
         refs: list[str] = []
         observation_refs: list[str] = []
         for ref in material.refs:
-            if ref.startswith(("span:", "receipt:")):
+            if ref.startswith(SOURCE_PREFIX):
+                locator = source_locator(ref)
+                if (
+                    material.origin is not RelationOrigin.OBSERVATION_DERIVED or locator is None
+                    or raw_material is None or raw_material(ref) != locator[0]
+                ):
+                    return None
+                observation_refs.append(locator[0])
+            elif ref.startswith(("span:", "receipt:")):
                 if raw_material is None or not (root := raw_material(ref)):
                     return None
                 observation_refs.append(root)

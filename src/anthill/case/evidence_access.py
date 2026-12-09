@@ -46,6 +46,7 @@ from anthill.network.route_projection import (
     project_peer_route,
 )
 
+from anthill.network.cli_topology import source_locator
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 ACCESS_LIMITS = {
@@ -167,8 +168,11 @@ def topology_source_lookup(
         nonlocal evidence
         window = None
         event = None
-        structured = False
-        if ref.startswith("ev:"):
+        locator = source_locator(ref)
+        structured = locator is not None
+        if locator is not None:
+            observation_id, digest, start, end = locator
+        elif ref.startswith("ev:"):
             if evidence is None:
                 with store.transaction(write=False) as tx:
                     evidence = {item.evidence_id: item for item in tx.evidence(case.case_id)}
@@ -202,6 +206,8 @@ def topology_source_lookup(
         if raw.digest != digest or (event and any(
             key in event and event[key] != row.payload.get(key) for key in ContextEpochs.model_fields
         )):
+            return None
+        if locator is not None and not 0 <= start < end <= raw.captured_bytes:
             return None
         if not structured and any(
             new is not None and (old := row.payload.get(name)) is not None and new != old

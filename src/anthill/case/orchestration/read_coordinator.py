@@ -53,6 +53,7 @@ from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.observations import ObservationRecord
 from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
 from anthill.evidence.observations import InMemoryObservationStore
+from anthill.network.cli_topology import extract_cli_topology, source_locator
 from anthill.network.derivation import relations_from_observation_evidence
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.topology_query import material_anchor
@@ -414,16 +415,24 @@ class DiagnosisReadCoordinator:
             else ()
         )
         derivation = relations_from_observation_evidence(observation, result.records)
+        cli_attributes = (
+            extract_cli_topology(observation, session.store.raw_outputs(session.case.case_id))
+            if session.store is not None else ()
+        )
+        attributes = (*derivation.attributes, *cli_attributes)
         observations = {row.observation_id: row for row in session.committed_observations}
         delivered = {
             f"receipt:{event['payload']['receipt_id']}": event["payload"]["observation_id"]
             for event in session.trace.events if event.get("kind") == "evidence_window_delivered"
             and event["payload"].get("substantive")
-        } if derivation.attributes else {}
+        } if attributes else {}
 
         def locate(ref: str):
             if record := staged.get(ref):
                 return record.version
+            if (locator := source_locator(ref)) is not None:
+                root = observation if locator[0] == observation.observation_id else observations.get(locator[0])
+                return material_anchor(root) if root is not None else None
             origin = delivered.get(ref, ref.removeprefix("observation:"))
             if ref.startswith("span:") and session.store is not None:
                 with session.store.transaction(write=False) as tx:
@@ -433,7 +442,7 @@ class DiagnosisReadCoordinator:
             return material_anchor(row) if row else None
 
         before = session.network_context
-        topology = before.ingest(derivation.relations, attributes=derivation.attributes, locate=locate)
+        topology = before.ingest(derivation.relations, attributes=attributes, locate=locate)
         successor = session.case.advance(CaseStatus.RUNNING)
         physical_reads = (
             feedback.adapter_calls if feedback.physical_reads is None else feedback.physical_reads

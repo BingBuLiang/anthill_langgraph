@@ -35,6 +35,7 @@ from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.topology_query import select_topology
 from anthill.network.raw_outputs import RawOutputError
+from anthill.network.cli_topology import source_locator
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT, vrp_evidence_fact, vrp_facts
 
 
@@ -240,6 +241,15 @@ def recover_epistemic_projection(
         }
 
         def raw_material(ref: str) -> str | None:
+            if (locator := source_locator(ref)) is not None:
+                origin, digest, start, end = locator
+                if observation_issue(origin, freshness_seconds) or tx.invalidations(case_id, f"ev:{origin}:raw-cli"):
+                    return None
+                return origin if any(
+                    blob.stream == "stdout" and blob.digest == digest
+                    and 0 <= start < end <= blob.captured_bytes
+                    for blob in observations[origin].raw_output_refs
+                ) else None
             if not allow_raw:
                 return None
             span = all_spans.get(ref)
