@@ -21,6 +21,9 @@ from anthill.contracts.relations import RelationPremise as RelationPremise
 from anthill.contracts.topology_update import TopologyUpdate
 
 
+ScopingReturnTrigger = Literal["NO_PROGRESS", "MODEL_BUDGET"]
+
+
 class ScopingGoal(StrictModel):
     mode: Literal["INITIAL_SCOPE", "SCOPE_REVISIT", "SCOPE_PIVOT"] = "SCOPE_REVISIT"
     objective: ProposalText = Field(max_length=600)
@@ -114,6 +117,7 @@ class ScopingResult(StrictModel):
     goal: ScopingGoal
     outcome: Literal["ANSWERED", "PARTIAL", "BLOCKED"]
     stop_reason: str
+    return_trigger: ScopingReturnTrigger | None = None
     case_revision: int
     scope_revision: int
     model_calls: int

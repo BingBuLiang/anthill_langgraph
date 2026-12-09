@@ -23,6 +23,7 @@ from anthill.contracts.scoping import (
     ScopingInspectEvidence,
     ScopingResult,
     ScopingReturnResult,
+    ScopingReturnTrigger,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
@@ -166,8 +167,25 @@ def validate_scoping_goal(
 
 _FINAL_INTERACTION = (
     "Investigation has ended. Call handoff once using committed, currently visible knowledge. "
-    "Report gaps and limitations. No changes can be saved on this interaction."
+    "Report gaps and limitations."
 )
+
+_RETURN_REASONS = {
+    "NO_PROGRESS": "The investigation reached the consecutive no-progress limit.",
+    "MODEL_BUDGET": "The last available Scoping model call is reserved for handoff.",
+}
+
+
+def _return_only_input(trigger: ScopingReturnTrigger) -> dict:
+    return {
+        "phase": "RETURN_ONLY",
+        "termination": {"trigger": trigger, "reason": _RETURN_REASONS[trigger]},
+        "allowed_actions": ["handoff"],
+        "remaining_resources_basis": "BEFORE_THIS_REQUEST_CHARGE",
+        "final_instruction": _FINAL_INTERACTION,
+    }
+
+
 def _write_rejected(feedback: dict, tool: str) -> None:
     next_actions = "Correct this item if useful, or continue with committed knowledge."
     if tool == "structure_update":
@@ -208,7 +226,7 @@ async def investigate_structure(
     knowledge_delivered: Callable[[Collection[str]], None] = lambda _: None,
     semantic_state: Callable[[], object] = lambda: None,
     material_identity: Callable[[str], object] = lambda ref: ref,
-) -> tuple[ScopingReturnResult | None, str, int]:
+) -> tuple[ScopingReturnResult | None, str, int, ScopingReturnTrigger | None]:
     """Execute one serial assignment against the remaining global budget."""
     no_progress = calls = 0
     messages: list[dict] = []
@@ -242,19 +260,24 @@ async def investigate_structure(
 
     while True:
         if seconds() <= 0:
-            return None, "SCOPING_DEADLINE", calls
+            return None, "SCOPING_DEADLINE", calls, None
         remaining = available(BudgetResource.LLM_CALL)
         if remaining <= 0:
-            return None, "SCOPING_MODEL_BUDGET", calls
+            return None, "SCOPING_MODEL_BUDGET", calls, None
         if no_progress >= MAX_NO_PROGRESS and not (
             pending_tool_deliveries or confirmed_material or confirmed_coverage or committed_knowledge
         ):
-            return None, "SCOPING_NO_PROGRESS", calls
-        terminal = remaining == 1 or no_progress >= MAX_NO_PROGRESS
+            return None, "SCOPING_NO_PROGRESS", calls, None
+        trigger: ScopingReturnTrigger | None = None
+        if no_progress >= MAX_NO_PROGRESS:
+            trigger = "NO_PROGRESS"
+        elif remaining == 1:
+            trigger = "MODEL_BUDGET"
+        terminal = trigger is not None
         try:
             check_retry()
         except (ContractViolation, PermissionDenied, BudgetExceeded) as exc:
-            return None, str(exc), calls
+            return None, str(exc), calls, None
 
         context = pack()
         reference_snapshot = frozenset(material_refs()) if material_refs is not None else None
@@ -290,8 +313,8 @@ async def investigate_structure(
                     "context_pack": project(context),
                     "remaining_resources": remaining_resources(),
                 }
-                if terminal:
-                    payload["final_instruction"] = _FINAL_INTERACTION
+                if trigger is not None:
+                    payload.update(_return_only_input(trigger))
                 knowledge_refs = {
                     (item.skill_id, item.section_id, item.content_digest):
                     SkillSessionState.canonical_ref(item)
@@ -347,11 +370,9 @@ async def investigate_structure(
                     entries = []
 
                     for tool_id, state in pending_tool_deliveries:
-                        checked = (
-                            {"status": "NOT_DELIVERED_AT_HANDOFF"}
-                            if terminal and state[0].get("operation") != "query_topology" else
-                            access.revalidate_detached(state, f"{delivery.invocation}:{tool_id}")[0]
-                        )
+                        checked = access.revalidate_detached(
+                            state, f"{delivery.invocation}:{tool_id}", current_only=terminal,
+                        )[0]
                         if checked.get("windows"):
                             checked = {**checked, "windows": [
                                 {**window, "tool_call_id": tool_id} for window in checked["windows"]
@@ -363,10 +384,9 @@ async def investigate_structure(
                     for message, observation_id in pending_hints:
                         sent = by_call[message["tool_call_id"]]
                         content = loads(sent["content"])
-                        hint = None if terminal else access.archived_stdout_hint(observation_id, include_incomplete=True)
+                        hint = access.archived_stdout_hint(observation_id, include_incomplete=True)
                         content["evidence_access_feedback"] = (
                             {**content["evidence_access_feedback"], "archive": hint} if hint else
-                            {"status": "NOT_DELIVERED_AT_HANDOFF"} if terminal else
                             {"status": "REJECTED", "code": "EVIDENCE_NOT_AUTHORIZED"}
                         )
                         sent["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
@@ -376,6 +396,8 @@ async def investigate_structure(
                     )
 
                     def encode(windows: list[dict]) -> list[dict]:
+                        if terminal:
+                            current["remaining_resources"] = remaining_resources()
                         if windows:
                             current["evidence_working_set"] = windows
                         else:
@@ -398,10 +420,12 @@ async def investigate_structure(
                     return encode(windows)
 
                 def dispatch(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
-                    if terminal:
+                    if trigger is not None:
                         audit("scoping_return_only_dispatched", {
                             "invocation": invocation, "round": calls,
-                            "trigger": "MODEL_BUDGET" if no_progress < MAX_NO_PROGRESS else "NO_PROGRESS",
+                            **current["termination"],
+                            "remaining_resources": current["remaining_resources"],
+                            "remaining_resources_basis": current["remaining_resources_basis"],
                         })
                     if access:
                         access.dispatch_working_set(
@@ -498,7 +522,7 @@ async def investigate_structure(
                         knowledge_delivered(new_knowledge)
 
                 def retry(wire: object, attempt: int) -> object:
-                    nonlocal invocation, terminal
+                    nonlocal invocation, terminal, trigger
                     left = available(BudgetResource.LLM_CALL)
                     if left <= 0 or terminal or seconds() <= 0:
                         raise ModelCallFailed("SCOPING_MODEL_BUDGET")
@@ -520,8 +544,9 @@ async def investigate_structure(
                     user_message["remaining_resources"] = remaining_resources()
                     if left == 1:
                         terminal = True
+                        trigger = "MODEL_BUDGET"
                         tools[:] = scoping_native_tools(terminal_availability)
-                        user_message["final_instruction"] = _FINAL_INTERACTION
+                        user_message.update(_return_only_input(trigger))
                     return [*wire[:-1], {**wire[-1], "content": dumps(user_message, ensure_ascii=False)}]
 
                 delivery = ModelDelivery(
@@ -583,14 +608,14 @@ async def investigate_structure(
             return None, (
                 "SCOPING_DEADLINE" if isinstance(exc, TimeoutError) or code == "EVIDENCE_ACCESS_DEADLINE"
                 else code
-            ), calls
+            ), calls, trigger
         except BudgetExceeded:
-            return None, "SCOPING_MODEL_BUDGET", calls
+            return None, "SCOPING_MODEL_BUDGET", calls, trigger
         except ModelCallFailed as exc:
             if str(exc) == "LLM_CASE_DEADLINE":
-                return None, "SCOPING_DEADLINE", calls
+                return None, "SCOPING_DEADLINE", calls, trigger
             if not str(exc).startswith("INVALID_MODEL_OUTPUT:"):
-                return None, exc.code, calls
+                return None, exc.code, calls, trigger
             # The request may have reached the model even if its response was malformed.
             # Never replay sensitive tool content on a subsequent request.
             for message in messages:
@@ -789,7 +814,7 @@ async def investigate_structure(
                     "handoff_mode": "HOST_ASSISTED_RETURN" if terminal else "AUTONOMOUS_RETURN",
                     **({"rejected_update": update_issue["code"]} if update_issue is not None else {}),
                 })
-                return turn, "RETURN_RESULT_ASSISTED" if terminal else "RETURN_RESULT", calls
+                return turn, "RETURN_RESULT_ASSISTED" if terminal else "RETURN_RESULT", calls, trigger
             elif isinstance(turn, ScopingInspectEvidence):
                 if access is None:
                     feedback = _scoping_issue("EVIDENCE_ACCESS_UNAVAILABLE")
@@ -889,7 +914,7 @@ async def investigate_structure(
                 "status": "REJECTED" if feedback else "EXECUTED", "code": _issue_code(feedback),
             })
         if hard_stop:
-            return None, hard_stop, calls
+            return None, hard_stop, calls, trigger
         sources = [name for name, changed in (
             ("DELIVERED_FACT", len(confirmed_material) != material_count),
             ("DELIVERED_RAW", coverage_changes != coverage_before),
@@ -909,11 +934,8 @@ async def investigate_structure(
                 ("RESTORED_FOLDED_RAW", restored_folded), ("MECHANICAL_REJECTION", mechanical_error),
             ) if present],
         })
-        if terminal:
-            return None, (
-                "SCOPING_MODEL_BUDGET" if available(BudgetResource.LLM_CALL) <= 0
-                else "SCOPING_NO_PROGRESS"
-            ), calls
+        if trigger is not None:
+            return None, f"SCOPING_{trigger}", calls, trigger
 
 
 def build_scoping_result(
@@ -935,6 +957,7 @@ def build_scoping_result(
     read_limitations: tuple[str, ...] = (),
     relevant_topology: bool = False,
     delivered_material: bool = False,
+    return_trigger: ScopingReturnTrigger | None = None,
 ) -> ScopingResult:
     references = tuple(dict.fromkeys(topology_refs))
     spans = tuple(dict.fromkeys(new_spans))
@@ -954,7 +977,7 @@ def build_scoping_result(
             else "PARTIAL" if material
             else "BLOCKED"
         ),
-        stop_reason=stop_reason, case_revision=case_revision,
+        stop_reason=stop_reason, return_trigger=return_trigger, case_revision=case_revision,
         scope_revision=scope_revision,
         model_calls=model_calls,
         physical_reads=budget_used.get(BudgetResource.NETWORK_READ.value, 0),

@@ -1118,7 +1118,7 @@ class EvidenceAccess:
         fresh_quota = self.available(BudgetResource.MODEL_RAW_BYTES)
         candidates = []
         requested = []
-        active = self._working_set if not terminal else {}
+        active = self._working_set
         materialized: dict[str, dict] = {}
 
         def active_window(identity: str) -> dict:
@@ -1132,7 +1132,7 @@ class EvidenceAccess:
             source = feedback.pop("_projection_source", "ACCESS")
             if confirmed_only:
                 feedback.pop("normalized_evidence", None)
-            if not terminal and feedback.get("requested_range"):
+            if feedback.get("requested_range"):
                 bounds = tuple(feedback["requested_range"])
                 for identity in self._visible_receipts:
                     prior = self.receipts[identity]
@@ -1192,16 +1192,11 @@ class EvidenceAccess:
                     self._pinned_captures.add(receipt.observation_id)
                 historical = self._charge_ranges(receipt)
                 gaps = self._range_gaps((receipt.start, receipt.end), historical)
-                if terminal and not gaps:
-                    continue
-                if terminal or kind == "HANDOFF":
+                if kind == "HANDOFF":
                     for left, right in gaps:
                         if (piece := self._working_piece(window, left, right)) is not None:
-                            candidates.append((2 if kind == "HANDOFF" else 3, len(candidates), receipt,
+                            candidates.append((2, len(candidates), receipt,
                                                {**piece, "projection_source": kind}))
-                    if terminal:
-                        requests.append(receipt)
-                        continue
                 priority = (
                     0 if kind == "TOOL_RESULT" else 1 if (
                         kind in {"ACCESS", "REPROJECT"} and feedback.get("operation") == "restore"
@@ -1215,7 +1210,7 @@ class EvidenceAccess:
         # Historical order is LRU. Active pins outrank incidental search excerpts.
         for identity, (_, order) in sorted(active.items(), key=lambda item: (-item[1][0], item[1][1])):
             receipt = self.receipts[identity]
-            if confirmed_only:
+            if confirmed_only or terminal and receipt.stream == "stdout":
                 try:
                     self._require_current_stdout(receipt.observation_id)
                 except _ACCESS_ERRORS:
@@ -1237,8 +1232,13 @@ class EvidenceAccess:
                       else (candidate["start_byte"], candidate["end_byte"]))
             for left, right in self._range_gaps(bounds, ranges):
                 selected_end = right
-                if right - left > capacity:
-                    prefix = left + capacity if priority <= 1 else left
+                room = capacity
+                if terminal:
+                    # Carry a bounded preview per capture into the closing request.
+                    covered = sum(end - start for start, end, _ in ranges)
+                    room = min(room, MAX_WINDOW_BYTES - covered)
+                if right - left > room:
+                    prefix = left + room if priority <= 1 else left
                     if prefix > left and isinstance(candidate, dict) and not candidate.get("text_lossy"):
                         data = candidate["text"].encode()
                         offset = candidate["start_byte"]
@@ -1334,7 +1334,7 @@ class EvidenceAccess:
                 capacity -= size
                 fresh_quota -= fresh
 
-        self._annotate_window_delivery(requested, coverage, omitted, terminal=terminal)
+        self._annotate_window_delivery(requested, coverage, omitted)
         while selected and not fits([entry[2] for entry in selected]):
             source, removed = selection_order.pop()
             selected = [entry for entry in selected if entry[2] is not removed]
@@ -1343,7 +1343,7 @@ class EvidenceAccess:
             omitted.append({**{key: removed[key] for key in (
                 "observation_id", "stream", "blob_digest", "start_byte", "end_byte",
             )}, "code": "MODEL_INPUT_CAPACITY"})
-            self._annotate_window_delivery(requested, coverage, omitted, terminal=terminal)
+            self._annotate_window_delivery(requested, coverage, omitted)
 
         self._working_set_omissions = omitted
         return [entry[2] for entry in selected]
@@ -1351,7 +1351,7 @@ class EvidenceAccess:
     def _annotate_window_delivery(
         self, requested: list[tuple[dict, list[Receipt], dict]],
         coverage: dict[tuple, list[tuple[int, int, str]]],
-        omissions: list[dict], *, terminal: bool,
+        omissions: list[dict],
     ) -> None:
         for feedback, receipts, original_feedback in requested:
             feedback.clear()
@@ -1362,11 +1362,9 @@ class EvidenceAccess:
                         and not self._query_ranges_visible(query[1], coverage)):
                     feedback.update(status="OMITTED", code="QUERY_RESULT_FOLDED",
                                     meaning="Use look to recover the folded archive material as needed.")
-                if feedback.get("status") == "ALREADY_IN_CONTEXT" and not terminal:
+                if feedback.get("status") == "ALREADY_IN_CONTEXT":
                     feedback.update(status="OMITTED", code="EVIDENCE_WORKING_SET_UNAVAILABLE",
                                     ranges_in_this_request=[], undelivered_ranges=[feedback["requested_range"]])
-                elif terminal and feedback.get("requested_range"):
-                    feedback.update(status="OMITTED", code="TERMINAL_NO_NEW_COVERAGE")
                 continue
             visible = []
             missing = []
@@ -1948,7 +1946,7 @@ class EvidenceAccess:
                  self._feedback_epoch) = staged
 
     def revalidate_detached(
-        self, state, invocation: str = "scoping:dispatch",
+        self, state, invocation: str = "scoping:dispatch", *, current_only: bool = False,
     ):
         """Recheck authorization and archive identity immediately before tool dispatch."""
         feedback, pending, origin, original_ref, original_epoch = state
@@ -1978,6 +1976,11 @@ class EvidenceAccess:
                     for receipt in pending.values()
                 ):
                     raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
+                if current_only:
+                    if self._epoch(source[0]) == "HISTORICAL":
+                        raise ContractViolation("EVIDENCE_ARCHIVE_STALE")
+                    if original_ref.stream == "stdout":
+                        self._require_current_stdout(observation_id)
                 self._feedback_raw_ref = source[1]
             prepared = self.prepare_delivery(feedback, invocation)
             return prepared, dict(self._pending), origin, original_ref, original_epoch

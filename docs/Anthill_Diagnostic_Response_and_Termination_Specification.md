@@ -799,6 +799,8 @@ R2 生产收尾保留容量内的当前有效原文。GDA 可在 `respond` 中�
 
 ### 9.4 角色终止与 Case 终止的关系
 
+Scoping 只交接请求由 Host 投影实际触发器、原因和本次请求扣费前的余额，仅开放 `handoff`。交接所需的合法活跃窗口与查询反馈经原 Workbench 容量、权限和适用性检查后发送。Host 在 `ScopingResult.return_trigger` 保存进入只交接的触发器，`stop_reason` 继续记录退出结果，Agent 摘要独立保存。
+
 Scoping `handoff` 或其受限环境结束，按现有 ScopingResult 保留环境认识及 limitations。是否可以进入 GDA 由真实合法初始化和 Case 资源决定，不因 Scoping PARTIAL 直接表示诊断失败。
 
 HVA 的结束由 04 管理：真实 REPORT 或真实失败/阻塞状态与 checkpoint。局部预算、轮次、未决和执行异常不自动终止整个 Case；GDA 接收实际反馈后，只要合法普通调查或收尾仍可用即可继续。HVA 无合法 REPORT 时不能由 Host 创建 `REFUTED`、`UNDETERMINED` 或假 `PROVISIONAL` 代替。HVA 的已提交 Claim 仍可供合法复用。必须回收该次租约且保存其实际使用，不将 HVA 的局部停止当成全案资源耗尽。

@@ -94,10 +94,8 @@ def restore_span(session, oid, total):
     return feedbacks
 
 
-def send(session, invocation, *feedbacks, terminal=False):
-    windows = session.select_working_set(
-        [dict(feedback) for feedback in feedbacks], terminal=terminal,
-    )
+def send(session, invocation, *feedbacks):
+    windows = session.select_working_set([dict(feedback) for feedback in feedbacks])
     session.dispatch_working_set(invocation, windows)
     session.confirm_working_set(invocation, windows)
     return windows
@@ -146,7 +144,8 @@ def test_visible_search_reuses_only_confirmed_current_archive_windows(archive):
     assert perform(sibling, **args)["status"] == "OK"
     assert perform(session, byte_range=(0, len(raw) - 1), **args)["status"] == "OK"
     # A fresh SDK request can omit a query result. The earlier Receipt remains citable.
-    send(session, "fold", terminal=True)
+    session.fold_committed_windows(list(session.delivered_answer_receipts(oid)))
+    assert not send(session, "fold")
     assert perform(session, **args)["status"] == "OK"
     restored = perform(session, operation="restore", observation_ids=[oid], stream="stdout")
     assert restored["status"] == "OK" and restored["windows"]
@@ -164,6 +163,29 @@ def test_visible_search_reuses_only_confirmed_current_archive_windows(archive):
         tx.append_evidence(evidence)
         tx.mark_evidence_invalid(case.case_id, evidence.evidence_id, "superseded")
     assert perform(session, **args)["status"] != "REUSED_QUERY"
+
+
+def test_closing_workbench_rechecks_current_authority_and_applicability(archive):
+    record, access, _, _ = archive
+    raw = b"interface eth0 reported up\n"
+    for device in ("CE", "CE2", "CE3"):
+        record(f"obs:{device}", raw, device=device)
+    session = access()
+    session.epochs = ContextEpochs(config_epoch="old")
+    assert len(send(session, "open", *(
+        read(session, f"obs:{device}", 0, len(raw)) for device in ("CE", "CE2", "CE3")
+    ))) == 3
+    session.execute(EvidenceAction.model_validate({
+        "operation": "search", "observation_ids": ["obs:CE3"], "query": "nonexistent",
+    }))
+    state = session.detach_feedback()
+    session.permits_observation = lambda row: row.device != "CE2"
+    session.observation_is_fresh = lambda row: row.device != "CE3"
+    stale_search, *_ = session.revalidate_detached(state, current_only=True)
+    assert stale_search["status"] == "REJECTED" and "matches" not in stale_search
+    [retained] = session.select_working_set([stale_search], terminal=True)
+    assert retained["observation_id"] == "obs:CE"
+    assert len(session.receipts) == 3
 
 
 def test_topology_reuse_requires_same_authority_and_visible_result(archive):

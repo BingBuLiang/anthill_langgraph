@@ -66,6 +66,7 @@ Function Calling 是 Agent 与 Host 的交互接口，不是认知角色或第�
 - 区分结构信息、运行状态、候选关系与因果推断。接口 DOWN 是状态；接口 DOWN 导致当前业务故障是待验证的因果解释。
 - 初始 Scoping 通过 `ScopingResult.summary`、`unresolved`、`limitations` 交接环境认识、未解问题及调查限制；不恢复 `record_lead`、`record_unknown` 新建入口，不写 Claim、Hypothesis 或 Relation。
 - `ScopingResult` 是交接时的历史认识，不是 GDA 必须逐项完成的任务表。符合现有材料与完整性判据的 `PARTIAL` 可进入 GDA。纯自由文本、未交付或失效材料不能冒充合法交接依据。保留既有完成条件及 `AUTONOMOUS_RETURN`、`HOST_ASSISTED_RETURN`、`HOST_FORCED_STOP` 三种退出审计。
+- Scoping 的只交接请求只开放 `handoff`。Host 投影触发器、原因及本次请求扣费前的余额，保留当前合法的有界原文和查询反馈。交接摘要和 Host 记录的停止事实各自保存，Receipt 仍以确认发送的内容为准。
 - 不因读取成功、预算耗尽或一次图提交成功就宣称拓扑完整。并非所有 Case 都需要还原全网或端到端路径。
 - 旧规则驱动 Context Discovery 不得作为并行调查决策主体。启动阶段使用可信清单及静态能力；确需实际读取确认能力时，走现有授权、预算、归档及交付链。
 

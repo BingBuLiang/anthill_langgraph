@@ -828,7 +828,7 @@ async def test_handoff_rejects_evidence_changed_before_dispatch(tmp_path, monkey
     original = EvidenceAccess.revalidate_detached
     checked = []
 
-    def change_before_validation(access, state, *args):
+    def change_before_validation(access, state, *args, **kwargs):
         if access.actor.startswith("diagnosis.general:"):
             observation_id = state[2][1].root.observation_ids[0]
             with access.store.transaction(write=False) as tx:
@@ -838,10 +838,10 @@ async def test_handoff_rejects_evidence_changed_before_dispatch(tmp_path, monkey
             with sqlite3.connect(access.store.path) as db:
                 db.execute("UPDATE observations SET payload = ? WHERE case_id = ? AND observation_id = ?",
                            (changed.model_dump_json(), observation.case_id, observation_id))
-            result = original(access, state, *args)
+            result = original(access, state, *args, **kwargs)
             checked.append(result)
             return result
-        return original(access, state, *args)
+        return original(access, state, *args, **kwargs)
 
     monkeypatch.setattr(EvidenceAccess, "revalidate_detached", change_before_validation)
     def fail_closure(_):

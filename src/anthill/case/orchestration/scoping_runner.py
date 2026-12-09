@@ -272,9 +272,9 @@ class _ScopingPass:
         try:
             block = self.initial_block()
             if block:
-                returned, stop_reason, calls = None, block, 0
+                returned, stop_reason, calls, trigger = None, block, 0, None
             else:
-                returned, stop_reason, calls = await investigate_structure(
+                returned, stop_reason, calls, trigger = await investigate_structure(
                     agent=ModelScopingAgent(self.runner.model),
                     delegation_id=self.delegation_id,
                     goal=self.goal,
@@ -363,6 +363,7 @@ class _ScopingPass:
             goal=self.goal,
             returned=returned,
             stop_reason=stop_reason,
+            return_trigger=trigger,
             model_calls=used.get(BudgetResource.LLM_CALL.value, 0),
             case_revision=successor.revision,
             scope_revision=session.scope.revision,

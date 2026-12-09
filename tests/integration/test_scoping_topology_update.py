@@ -241,6 +241,7 @@ async def test_scoping_retry_consumes_the_last_model_call(tmp_path, monkeypatch)
         if scoping == 2:
             assert {row["function"]["name"] for row in wire["tools"]} == {"handoff"}
             assert "Call handoff once" in payload["final_instruction"]
+            assert payload["termination"]["trigger"] == "MODEL_BUDGET"
         assert scoping <= 2
         if scoping == 1:
             assert "final_instruction" not in payload
@@ -255,6 +256,7 @@ async def test_scoping_retry_consumes_the_last_model_call(tmp_path, monkeypatch)
     [handoff] = events(result, "scoping_result")
     assert scoping == handoff["model_calls"] == 2
     assert handoff["stop_reason"] == "RETURN_RESULT_ASSISTED" and handoff["physical_reads"] == 0
+    assert handoff["return_trigger"] == "MODEL_BUDGET"
     assert handoff["handoff_mode"] == "HOST_ASSISTED_RETURN"
 
 
