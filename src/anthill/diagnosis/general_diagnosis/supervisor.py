@@ -50,8 +50,9 @@ from anthill.diagnosis.agents.structured import ModelDelivery, StructuredModel, 
 from anthill.network.capabilities import CapabilityRegistry
 
 TERMINAL_TOOL_GUIDANCE = (
-    "Call respond alone. Use complete for an independently supported diagnosis, partial for "
-    "grounded findings with unresolved gaps, or abstain when no substantive finding can be submitted."
+    "Call respond alone. Cite a delivered raw window's span: evidence_ref or other current substantive "
+    "basis for partial. Use complete for an independently supported diagnosis. Use abstain to explain "
+    "what remains unresolved when you cannot establish a substantive finding; abstain needs no fault evidence."
 )
 
 
@@ -88,11 +89,17 @@ def _expose_native_actions(
         ):
             current["context_pack"].pop(key, None)
         current["required_next_action"] = TERMINAL_TOOL_GUIDANCE
+        if "look" in current["available_tools"]:
+            current["required_next_action"] += (
+                " If you need an exact excerpt, call look alone to restore a confirmed stdout byte range "
+                "shown in the Workbench, then cite its evidence_ref."
+            )
         if isinstance(issue := current.get("admission_feedback"), dict):
             current["admission_feedback"] = {
                 **{key: value for key, value in issue.items()
                    if key not in {"next_step", "resubmission", "next_step_guidance"}},
                 "available_responses": ["complete", "partial", "abstain"],
+                "resubmission": current["required_next_action"],
             }
         return
     current["call_combinations"] = (
@@ -475,7 +482,7 @@ class GeneralDiagnosisAgent:
         correction: dict[str, JsonValue] | None = None
         repeat_counts: Counter[tuple[str | None, frozenset[str]]] = Counter()
         consecutive_rejections = 0
-        closing_after_rejection: str | None = None
+        settlement_trigger: str | None = None
         case_calls = getattr(self._model, "remaining_calls", lambda: None)
         role_call_limit = getattr(self._model, "role_call_limit", lambda _: None)
 
@@ -494,14 +501,15 @@ class GeneralDiagnosisAgent:
             stop_code: str | None, *, action_kind: str | None = None,
             candidate_key: str | None = None,
         ) -> DiagnosisStop | None:
-            nonlocal consecutive_rejections, correction, admission_feedback, closing_after_rejection
+            nonlocal consecutive_rejections, correction, admission_feedback, settlement_trigger
             remaining = remaining_calls()
             responding = action_kind in {"CONCLUDE", "PARTIAL", "ABSTAIN"}
             interaction_error = str(
                 details[0].get("code") or details[0].get("error_type") or "TERMINAL_ACTION_REJECTED"
             )
             if stop_code is not None and (
-                not responding or remaining == 0 or remaining_seconds() == 0
+                (not responding and action_kind != "INSPECT_EVIDENCE")
+                or remaining == 0 or remaining_seconds() == 0
                 or revision + 1 >= self._max_turns
             ):
                 record_correction({
@@ -515,7 +523,7 @@ class GeneralDiagnosisAgent:
                 )
             consecutive_rejections += 1
             if stop_code is not None:
-                closing_after_rejection = stop_code
+                settlement_trigger = stop_code
             signature = frozenset(
                 dumps([action_kind, candidate_key, *(item.get(key) for key in (
                     "stage", "error_type", "constraint",
@@ -595,7 +603,7 @@ class GeneralDiagnosisAgent:
             if retryable:
                 return None
             if closing:
-                closing_after_rejection = str(correction["closing_reason"])
+                settlement_trigger = str(correction["closing_reason"])
                 return None
             if exhausted:
                 return DiagnosisStop("DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED", reason,
@@ -619,7 +627,7 @@ class GeneralDiagnosisAgent:
 
         for revision in range(self._max_turns):
             pack = context_pack()
-            stop_code = closing_after_rejection or required_stop()
+            stop_code = settlement_trigger or required_stop()
             if stop_code is None and revision == self._max_turns - 1:
                 stop_code = "SUPERVISOR_TURN_LIMIT"
             remaining = remaining_calls()
@@ -634,12 +642,12 @@ class GeneralDiagnosisAgent:
                 stop_code = "LLM_LAST_CALL"
             awaiting_material = awaiting_progress_delivery()
             settle_delivery = (
-                closing_after_rejection is None and stop_code == "NO_PROGRESS"
+                settlement_trigger is None and stop_code == "NO_PROGRESS"
                 and remaining is not None and remaining >= 2 and revision + 1 < self._max_turns
                 and awaiting_material
             )
             replanning = (
-                not settle_delivery and closing_after_rejection is None
+                not settle_delivery and settlement_trigger is None
                 and stop_code == "NO_PROGRESS"
                 and remaining is not None and remaining >= 2 and revision + 1 < self._max_turns
                 and try_replan(pack)
@@ -648,6 +656,7 @@ class GeneralDiagnosisAgent:
                 stop_code = None
             if stop_code is not None:
                 begin_settlement()
+                settlement_trigger = stop_code
             invocation = f"diagnosis:{revision}"
             evidence_feedback = evidence_input()
             if evidence_feedback is not None:
@@ -681,7 +690,7 @@ class GeneralDiagnosisAgent:
                     awaiting: bool = awaiting_material, request_pack: ContextPack = pack,
                     request_tools: list[dict] = tools,
                 ) -> object:
-                    nonlocal stop_code, replanning, settle_delivery
+                    nonlocal stop_code, replanning, settle_delivery, settlement_trigger
                     assert evidence_prepare is not None
                     if isinstance(wire, list):
                         tool_payloads = {
@@ -696,9 +705,15 @@ class GeneralDiagnosisAgent:
                             messages[-1] = {**wire[-1], "content": to_json(project(current)).decode()}
                             return messages
 
+                        def fits_current(candidate: dict) -> bool:
+                            if candidate["final_turn"]:
+                                _expose_native_actions(candidate, delivery, request_tools,
+                                                       replanning=False, settle_delivery=False)
+                            return fits(encode(candidate))
+
                         current = evidence_prepare(
                             loads(wire[-1]["content"]), delivery.invocation,
-                            lambda candidate: fits(encode(candidate)), list(tool_payloads.values()),
+                            fits_current, list(tool_payloads.values()),
                         )
                         if awaiting and not awaiting_progress_delivery() and not stop_code:
                             # The real selection found no deliverable Assignment material.
@@ -710,7 +725,16 @@ class GeneralDiagnosisAgent:
                                 stop_code = None
                             if stop_code:
                                 begin_settlement()
-                                current.update(final_turn=True, required_stop=stop_code)
+                                settlement_trigger = stop_code
+                                current = {
+                                    **loads(wire[-1]["content"]),
+                                    "final_turn": True, "required_stop": stop_code,
+                                }
+                                for index in tool_payloads:
+                                    tool_payloads[index] = loads(wire[index]["content"])
+                                current = evidence_prepare(
+                                    current, delivery.invocation, fits_current, list(tool_payloads.values()),
+                                )
                             _expose_native_actions(
                                 current,
                                 delivery,
@@ -718,6 +742,10 @@ class GeneralDiagnosisAgent:
                                 replanning=replanning,
                                 settle_delivery=settle_delivery,
                             )
+                        if current["final_turn"]:
+                            _expose_native_actions(current, delivery, request_tools,
+                                                   replanning=False, settle_delivery=False)
+                            known_tools.update(current["available_tools"])
                         return encode(current)
                     assert isinstance(wire, dict)
                     return project(evidence_prepare(
@@ -760,7 +788,7 @@ class GeneralDiagnosisAgent:
                     wire: object, attempt: int, dispatch: ModelDelivery = delivery,
                     base: str = invocation, request_tools: list[dict] = tools,
                 ) -> object:
-                    nonlocal stop_code
+                    nonlocal stop_code, settlement_trigger
                     dispatch.invocation = f"{base}:retry:{attempt}"
                     if not isinstance(wire, list):
                         return wire
@@ -770,6 +798,7 @@ class GeneralDiagnosisAgent:
                     current["remaining_case_seconds"] = remaining_seconds()
                     if (calls_left == 1 or case_calls() == 0) and stop_code is None:
                         stop_code = "LLM_LAST_CALL"
+                        settlement_trigger = stop_code
                         begin_settlement()
                         dispatch.allow_pool_batch = False
                         current.update(

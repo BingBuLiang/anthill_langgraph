@@ -1108,6 +1108,7 @@ class EvidenceAccess:
         self, feedbacks: Collection[dict], *,
         fits: Callable[[list[dict]], bool] = lambda _: True,
         terminal: bool = False,
+        confirmed_only: bool = False,
     ) -> list[dict]:
         """Select one request's locators and remove inline text from tool results."""
         self._working_plan = {}
@@ -1129,6 +1130,8 @@ class EvidenceAccess:
         for feedback, original in original_windows:
             demand = list(original)
             source = feedback.pop("_projection_source", "ACCESS")
+            if confirmed_only:
+                feedback.pop("normalized_evidence", None)
             if not terminal and feedback.get("requested_range"):
                 bounds = tuple(feedback["requested_range"])
                 for identity in self._visible_receipts:
@@ -1175,6 +1178,15 @@ class EvidenceAccess:
                 except _ACCESS_ERRORS as exc:
                     feedback.update(status="REJECTED", code=_access_code(exc))
                     continue
+                if confirmed_only:
+                    try:
+                        self.require_confirmed_restore(ReadEvidenceAction(
+                            observation_ids=(receipt.observation_id,), stream=receipt.stream,
+                            byte_range=(receipt.start, receipt.end),
+                        ))
+                    except _ACCESS_ERRORS as exc:
+                        feedback.update(status="REJECTED", code=_access_code(exc))
+                        continue
                 kind = window.get("projection_source", source)
                 if kind in {"HANDOFF", "TOOL_RESULT"}:
                     self._pinned_captures.add(receipt.observation_id)
@@ -1203,6 +1215,11 @@ class EvidenceAccess:
         # Historical order is LRU. Active pins outrank incidental search excerpts.
         for identity, (_, order) in sorted(active.items(), key=lambda item: (-item[1][0], item[1][1])):
             receipt = self.receipts[identity]
+            if confirmed_only:
+                try:
+                    self._require_current_stdout(receipt.observation_id)
+                except _ACCESS_ERRORS:
+                    continue
             priority = 2 if receipt.observation_id in self._pinned_captures else 4
             candidates.append((priority, order, receipt, identity))
 
@@ -1622,6 +1639,39 @@ class EvidenceAccess:
 
     def current_range(self, row: ObservationRecord, ref: RawOutputRef, bounds: tuple[int, int]) -> dict:
         return self._range_feedback(row, ref, bounds, current=True, verify_archive=True)
+
+    def _require_current_stdout(self, observation_id: str) -> tuple[ObservationRecord, RawOutputRef]:
+        row, raw = self._raw_ref(observation_id, "stdout")
+        with self.store.transaction(write=False) as tx:
+            active = not tx.invalidations(row.case_id, f"ev:{observation_id}:raw-cli")
+        if not self.allow_text or not active or self._epoch(row) == "HISTORICAL":
+            raise ContractViolation("SETTLEMENT_CAPTURE_UNAVAILABLE")
+        return row, raw
+
+    def require_confirmed_restore(self, request: object) -> None:
+        """Permit only a bounded range of currently usable stdout already delivered to this actor."""
+        if (
+            not isinstance(request, ReadEvidenceAction) or request.stream != "stdout"
+            or request.byte_range is None or request.byte_range[1] - request.byte_range[0] > MAX_WINDOW_BYTES
+        ):
+            raise ContractViolation("SETTLEMENT_RESTORE_REQUIRES_EXACT_RANGE")
+        row, raw = self._require_current_stdout(request.observation_ids[0])
+        if self._receipt_coverage(row, raw, request.byte_range)[1]:
+            raise ContractViolation("SETTLEMENT_RANGE_NOT_DELIVERED")
+
+    def settlement_restore_available(self) -> bool:
+        if self.available(BudgetResource.EVIDENCE_ACCESS) < 1 or not self.raw_turn_capacity():
+            return False
+        archive_bytes = self.available(BudgetResource.ARCHIVE_SCAN_BYTES)
+        for window in self.delivered_windows():
+            if 2 * window["captured_bytes"] > archive_bytes:
+                continue
+            try:
+                self._require_current_stdout(window["observation_id"])
+            except _ACCESS_ERRORS:
+                continue
+            return True
+        return False
 
     def _receipt_coverage(
         self, row: ObservationRecord, ref: RawOutputRef, bounds: tuple[int, int],

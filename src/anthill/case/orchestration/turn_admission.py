@@ -491,10 +491,20 @@ class TurnAdmissionService:
             )
             return feedback
         verdict = None
-        if required_stop is not None and turn.decision is DiagnosisDecision.CONTINUE:
-            reason = f"{required_stop}: further investigation is unavailable"
-            verdict = _AdmissionVerdict(reason=reason, feedback=reason)
         action = turn.action
+        if required_stop is not None and turn.decision is DiagnosisDecision.CONTINUE:
+            if isinstance(action, InspectEvidenceDiagnosisAction) and session.access is not None:
+                try:
+                    session.access.require_confirmed_restore(action.request.root)
+                except (ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
+                    reason = str(exc)
+                    verdict = _AdmissionVerdict(reason=reason, feedback={
+                        "code": reason, "reason": reason,
+                        "field_path": "request.byte_range",
+                    })
+            else:
+                reason = f"{required_stop}: further investigation is unavailable"
+                verdict = _AdmissionVerdict(reason=reason, feedback=reason)
         activity = None
         if isinstance(action, (ReadCliDiagnosisAction, ReadNetworkDiagnosisAction)):
             activity = self.read_coordinator.read_identity(action.request)
@@ -1197,8 +1207,16 @@ class TurnAdmissionService:
                 if report["report_ref"] not in restored_reports
             ]
         payload["context_pack"] = wire
-        handoffs, handoff_ranges = self._general_handoffs(invocation, scoping_preview=not terminal)
+        handoffs, handoff_ranges = ([], {}) if terminal else self._general_handoffs(
+            invocation, scoping_preview=True,
+        )
         all_feedback = [row for row in (feedback, *batch_feedback, *handoffs) if row is not None]
+        if terminal:
+            payload["settlement_restore_available"] = (
+                remaining.get("LLM_CALL", 0) > 0
+                and payload["remaining_supervisor_turns"] > 1
+                and access.settlement_restore_available()
+            )
 
         def fits_windows(windows: list[dict]) -> bool:
             if windows:
@@ -1207,7 +1225,7 @@ class TurnAdmissionService:
                 payload.pop("evidence_working_set", None)
             return fits(payload)
 
-        windows = access.select_working_set(all_feedback, fits=fits_windows, terminal=terminal)
+        windows = access.select_working_set(all_feedback, fits=fits_windows, confirmed_only=terminal)
         if windows:
             payload["evidence_working_set"] = windows
         else:

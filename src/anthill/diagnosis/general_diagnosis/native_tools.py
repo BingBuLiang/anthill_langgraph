@@ -181,6 +181,22 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
     if pool_exhausted:
         names.discard("look")
     result = []
+    if payload.get("final_turn") and payload.get("settlement_restore_available"):
+        restore = base_native_tool("look", diagnosis=True)
+        restore["function"]["description"] = (
+            "Restore one previously delivered stdout byte range to cite its evidence_ref in respond."
+        )
+        parameters = restore["function"]["parameters"]
+        request = parameters["$defs"]["ReadEvidenceAction"]
+        parameters["properties"]["request"] = request
+        parameters.pop("$defs")
+        request.pop("not", None)
+        request.pop("description", None)
+        fields = ("operation", "observation_ids", "stream", "byte_range")
+        request["properties"] = {key: request["properties"][key] for key in fields}
+        request["properties"]["stream"] = {"const": "stdout"}
+        request["required"] = list(fields)
+        result.append(restore)
     if not payload.get("final_turn"):
         authorized = availability.get("authorized_network_operations", operations)
         if not availability.get("network_read_unavailable_reason") and authorized:

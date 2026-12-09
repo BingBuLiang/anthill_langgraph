@@ -1006,3 +1006,51 @@ def test_unconfirmed_retry_and_release_settle_first_delivery_once(archive):
     session.confirm_working_set("llm:repeat", second)
     assert session.budget.used[BudgetResource.MODEL_RAW_BYTES] == len(data)
     assert _dispatched(session, "llm:repeat")["charged_bytes"] == 0
+
+
+def test_settlement_restore_requires_own_current_exact_coverage(archive):
+    record, access, store, case = archive
+    oid = "obs:settlement"
+    raw = b"Local route absent from the selected table.\nFurther capture details.\n"
+    record(oid, raw)
+    gda, scoping = access(), access(actor="diagnosis.scoping")
+    gda.epochs = scoping.epochs = ContextEpochs(config_epoch="old")
+    end = raw.index(b"\n") + 1
+    request = EvidenceAction.model_validate({
+        "operation": "restore", "observation_ids": [oid], "stream": "stdout",
+        "byte_range": [0, end],
+    })
+    send(scoping, "scoping", read(scoping, oid, 0, end))
+    with pytest.raises(ContractViolation, match="SETTLEMENT_RANGE_NOT_DELIVERED"):
+        gda.require_confirmed_restore(request.root)
+
+    [window] = send(gda, "received", read(gda, oid, 0, end))
+    gda.release_working_set()
+    gda.require_confirmed_restore(request.root)
+    assert gda.delivered_span(window["evidence_ref"], substantive=True)
+    broader = request.root.model_copy(update={"byte_range": (0, len(raw))})
+    with pytest.raises(ContractViolation, match="SETTLEMENT_RANGE_NOT_DELIVERED"):
+        gda.require_confirmed_restore(broader)
+
+    recovery = read(gda, oid, 0, end)
+    [restored] = gda.select_working_set([recovery], confirmed_only=True)
+    assert restored["evidence_ref"] == window["evidence_ref"]
+    assert restored["text"] == raw[:end].decode()
+    gda.permits_observation = lambda _: False
+    with pytest.raises(PermissionDenied):
+        gda.require_confirmed_restore(request.root)
+    assert not gda.select_working_set([read(gda, oid, 0, end)], confirmed_only=True)
+
+    gda.permits_observation = None
+    with store.transaction() as tx:
+        tx.append_evidence(EvidenceRecord(
+            evidence_id=f"ev:{oid}:raw-cli", case_id=case.case_id, observation_id=oid,
+            subject_key="CE", origin="EXPLICIT_CONFIG",
+            coverage=Coverage(domain=oid, completeness="PARTIAL", negative_proof="OPEN_WORLD"),
+            version=VersionAnchor(observed_at=datetime.now(UTC)), parser_version="fixture",
+            fact={"kind": "raw_cli"},
+        ))
+        tx.mark_evidence_invalid(case.case_id, f"ev:{oid}:raw-cli", "superseded")
+    with pytest.raises(ContractViolation, match="SETTLEMENT_CAPTURE_UNAVAILABLE"):
+        gda.require_confirmed_restore(request.root)
+    assert not gda.delivered_span(window["evidence_ref"], substantive=True)

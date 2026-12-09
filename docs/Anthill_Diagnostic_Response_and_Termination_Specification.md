@@ -722,6 +722,8 @@ ordinary execution
 
 03 已选择静态工具菜单优先；可以在 Workbench affordance 明确 `settlement_only` 的实际边界，Host 最终拒绝超出收尾用途的调用。只有真实停止阶段确有必要时才使用与实际 SDK 兼容的终态菜单，不为普通调查频繁切换 Schema。终态菜单不能只剩 `abstain`，使本来可以合法 partial 或 complete 的 GDA 被迫弃权。完整响应仍须经过同一最终 gate；即使 `respond_complete` 当前不具备必要条件，也可以清晰告知而非通过更长纠偏强行凑完整依据。
 
+R2 生产收尾保留容量内的当前有效原文。GDA 可在 `respond` 中直接引用自身已确认交付的原文窗口 `span:` 证据引用，包括仍适用的已折叠窗口。若仍有资源和后续响应轮次，现有 `look` 仅接受单份采集的已交付 stdout 字节范围。Host 按当前授权、来源、适用性和实际 Receipt 复核；目录项和其他角色的 Receipt 不赋权。这个操作不会开启新调查。PARTIAL 可不选 Hypothesis，但须有精确实质依据或适用的独立发现；ABSTAIN 可只表达调查局限和未决条件。
+
 ### 8.5 收尾资源可以用在哪里？
 
 | 行动 | 默认政策 |

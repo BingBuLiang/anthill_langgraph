@@ -124,6 +124,7 @@ async def replay(args):
     requests = []
     errors = []
     stop_after = getattr(args, "stop_after", None)
+    continuation = getattr(args, "continuation", None)
     sdk = openai.AsyncOpenAI
 
     class TraceBinding:
@@ -141,12 +142,13 @@ async def replay(args):
         try:
             wire = json.loads(request.content)
             role = wire["messages"][0]["content"].splitlines()[0]
-            if stop_after is not None and sequence == stop_after + 1:
+            if stop_after is not None and sequence > stop_after:
                 if role != "# General Diagnosis Agent":
                     raise ValueError("A controlled prefix must end before a GDA response.")
-                reply = controlled_response(request, [("respond", {
+                actions = continuation(wire, sequence - stop_after) if continuation else [("respond", {
                     "decision": "abstain", "summary": "Controlled stop after the recorded prefix.",
-                })], sequence)
+                })]
+                reply = controlled_response(request, actions, sequence)
                 requests.append(role)
                 dump(args.run_dir / f"{sequence:04d}-request.json", wire)
                 dump(args.run_dir / f"{sequence:04d}-controlled-response.json", reply.json())
@@ -242,7 +244,8 @@ async def replay(args):
     if errors:
         raise errors[0]
     if stop_after is not None:
-        assert len(requests) == stop_after + 1 and result.diagnostic_decision == "abstain"
+        if continuation is None:
+            assert len(requests) == stop_after + 1 and result.diagnostic_decision == "abstain"
         return result
     assert len(requests) == len(tuple((archive / "sdk").glob("*-request.json")))
     assert result.rendered_answer == original["rendered_answer"]
