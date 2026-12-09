@@ -9,7 +9,10 @@ from pathlib import Path
 import pytest
 
 from anthill.case.sqlite_store import SQLiteDomainStore
-from test_p3_s5_verification import events, recover, s5, working_windows
+import test_p3_s5_verification as s5_support
+from test_p3_s5_verification import events, recover, working_windows
+
+s5 = s5_support.s5
 
 ROOT = Path(__file__).resolve().parents[2]
 MID_HOPS = {

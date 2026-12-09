@@ -449,7 +449,7 @@ def test_span_access_is_case_local(archive) -> None:
     observation = record("obs:local", b"alpha beta gamma")
     session = access()
     window = delivered_window(session, observation.observation_id, 0, 5, "diag:1")
-    span = cite(session, window["receipt_id"])["span"]
+    assert cite(session, window["receipt_id"])["span"]
 
     cross = access(case_record=other)
     cross_read = perform(
@@ -501,7 +501,7 @@ def test_restored_material_is_reauthorized_and_reverified(tmp_path, archive) -> 
     observation = record("obs:restored", b"alpha beta gamma")
     session = access()
     window = delivered_window(session, observation.observation_id, 0, 5, "diag:1")
-    span = cite(session, window["receipt_id"])["span"]
+    assert cite(session, window["receipt_id"])["span"]
 
     # 重开同一个库 + 新会话：留证与归档必须仍然可用（不是靠内存缓存）。
     reopened = SQLiteDomainStore(store.path)
