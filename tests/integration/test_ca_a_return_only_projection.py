@@ -137,6 +137,14 @@ async def test_archived_scoping_closing_request(
     assert balances["LLM_CALL"] == 8 - handoff["model_calls"] + 1
     assert balances["NETWORK_READ"] == 8 - handoff["physical_reads"]
     assert balances["MODEL_RAW_BYTES"] == 24 * 1024 - handoff["budget_used"]["MODEL_RAW_BYTES"]
+    if archive_id in {"ca-a/run-01", "ca-a/run-03"}:
+        [skill] = closing["context_pack"]["knowledge_slices"]
+        assert skill["skill_id"] == "diagnostic.l3_reachability" and skill["content"]
+        [load] = events(result, "skill_loaded")
+        [delivery] = events(result, "scoping_knowledge_delivered")
+        assert load["status"] == "LOADED" and delivery["invocation"] == stop["invocation"]
+        progress = [row for row in events(result, "scoping_turn") if "progress_effect" in row]
+        assert [row["progress_effect"] for row in progress[-2:]] == ["INCREMENT", "INCREMENT"]
     [working_set] = [
         row for row in events(result, "evidence_working_set_dispatched")
         if row["invocation"] == stop["invocation"]
