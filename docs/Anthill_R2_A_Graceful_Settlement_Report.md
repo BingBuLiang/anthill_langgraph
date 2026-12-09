@@ -22,7 +22,7 @@ OPENAI_API_KEY=anthill-free-regression .venv/bin/python scripts/run_r1_guarded_r
   --basetemp=.anthill/ctbench/r2-free/r2-a
 ```
 
-原始 SDK 动作分别经生产 Host、CTBench 归档回显、MockTransport 和新 SQLite 回放到请求 15、20。每个前缀运行两种明确标记的受控续演。PARTIAL 先验证裸 raw-cli ID 被拒，再调用限定 restore，最后引用当时收到的客户端路由窗口。原文支持「采集时客户端已在 eth0 配置默认下一跳」，因而可以排除当时缺少客户端默认路由这一局部解释。两条续演均将网关实际转发列为未知。ABSTAIN 只说明当前材料不足以建立故障机制。两种决定都从 SQLite 恢复。定向测试另覆盖跨主体权限、未交付范围、折叠、失效、耗尽、原子提交和 COMPLETE 门槛。
+原始 SDK 动作分别经生产 Host、CTBench 归档回显、MockTransport 和新 SQLite 回放到请求 15、20。每个前缀运行两种明确标记的受控续演。PARTIAL 先验证裸 raw-cli ID 被拒，再调用限定 restore，最后引用当时收到的客户端路由窗口。原文支持「采集时客户端路由表列出 eth0 默认下一跳」，因而可以排除当时缺少客户端默认路由这一局部解释。两条续演均将网关实际转发列为未知。ABSTAIN 只说明当前材料不足以建立故障机制。两种决定都从 SQLite 恢复。定向测试另覆盖跨主体权限、未交付范围、折叠、失效、耗尽、原子提交和 COMPLETE 门槛。
 
 | 前缀 | PARTIAL 总调用 / 物理读 | ABSTAIN 总调用 / 物理读 |
 | --- | ---: | ---: |

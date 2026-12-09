@@ -60,8 +60,8 @@ async def test_q37_stalled_prefix_can_submit_a_grounded_response(
         assert "default via 10.1.110.254 dev eth0" in route["text"]
         fields = {
             "decision": "partial",
-            "summary": "The client has a configured default route via 10.1.110.254 on eth0. "
-                       "The capture rules out a missing client default route at collection time.",
+            "summary": "The captured client routing table lists a default route via 10.1.110.254 on eth0. "
+                       "A missing default entry in that table cannot explain its state at collection time.",
             "unresolved": ["Whether the gateway forwards this traffic remains unverified."],
             "basis": [route["evidence_ref"]],
         }
@@ -75,6 +75,7 @@ async def test_q37_stalled_prefix_can_submit_a_grounded_response(
             [look] = [tool["function"] for tool in wire["tools"] if tool["function"]["name"] == "look"]
             restore = look["parameters"]["properties"]["request"]
             assert restore["properties"]["operation"]["const"] == "restore"
+            assert restore["properties"]["byte_range"]["type"] == "array"
             assert set(restore["required"]) == {"operation", "observation_ids", "stream", "byte_range"}
             return [("look", {"request": {
                 "operation": "restore", "observation_ids": [route["observation_id"]], "stream": "stdout",

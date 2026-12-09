@@ -2008,7 +2008,8 @@ class EvidenceAccess:
         self, feedback: dict[str, JsonValue], invocation: str,
     ) -> dict[str, JsonValue]:
         """Refresh an acquired projection without executing its EvidenceAction again."""
-        if feedback.get("status") == "REUSED_QUERY" or (
+        reused_query = feedback.get("status") == "REUSED_QUERY"
+        if reused_query or (
             feedback.get("matches") == [] and feedback.get("query_ref")
         ):
             origin = self._feedback_origin
@@ -2017,8 +2018,14 @@ class EvidenceAccess:
                 cached = self._query_results.get(key)
                 if cached and self._query_stamp(action) == cached[0]:
                     return {**feedback, "remaining": self.remaining()}
+            code = "QUERY_CONTEXT_CHANGED" if reused_query else "EVIDENCE_FEEDBACK_ARCHIVE_CHANGED"
+            if not reused_query:
+                self.trace.append("evidence_feedback_revalidated", {
+                    "actor": self.actor, "invocation": invocation, "operation": "search",
+                    "status": "REJECTED", "code": code, "archive_scan_bytes": 0,
+                }, commit=self.persist_budget)
             return {"operation": feedback["operation"], "status": "REJECTED",
-                    "code": "QUERY_CONTEXT_CHANGED", "remaining": self.remaining()}
+                    "code": code, "remaining": self.remaining()}
         if feedback.get("status") not in {"OK", "PARTIAL"}:
             prepared = {**feedback, "remaining": self.remaining()}
             if feedback.get("status") == "ALREADY_IN_CONTEXT":

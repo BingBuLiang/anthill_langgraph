@@ -193,8 +193,13 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         request.pop("not", None)
         request.pop("description", None)
         fields = ("operation", "observation_ids", "stream", "byte_range")
-        request["properties"] = {key: request["properties"][key] for key in fields}
-        request["properties"]["stream"] = {"const": "stdout"}
+        properties = {key: request["properties"][key] for key in fields}
+        bounds = next(branch for branch in properties["byte_range"]["anyOf"] if branch["type"] == "array")
+        properties["byte_range"] = {
+            **bounds, "description": "Half-open stdout byte interval of at most 4096 bytes.",
+        }
+        properties["stream"] = {"type": "string", "const": "stdout"}
+        request["properties"] = properties
         request["required"] = list(fields)
         result.append(restore)
     if not payload.get("final_turn"):

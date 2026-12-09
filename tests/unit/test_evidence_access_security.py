@@ -490,7 +490,9 @@ def test_literal_search_absence_is_not_a_proof(archive) -> None:
     assert response["windows"] == []
     # 检索结果只能描述“检索到/没检索到”，不能表达覆盖或缺失证明。
     assert not {"coverage", "absence", "can_prove_absence", "present"} & response.keys()
-    assert response["meaning"] == "Literal matches in the reported archive range only."
+    assert response["matching"] == "literal" and response["matches"] == []
+    assert response["scanned_range"] == [0, observation.raw_output_refs[0].captured_bytes]
+    assert "does not exclude semantically applicable" in response["meaning"]
 
 
 # --------------------------------------------------------------------------- #
