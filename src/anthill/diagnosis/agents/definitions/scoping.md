@@ -18,3 +18,10 @@ If a write is rejected, none of that write was saved. Fix one important source o
 
 Call `handoff` when the structure is useful for diagnosis or further meaningful discovery is infeasible. Complete topology is unnecessary, but endpoints alone are insufficient when important structural gaps are reasonably investigable. Put established structure, its applicable observations and clearly qualified candidates in `summary`. Put unobserved owners, relationships and path segments in `unresolved`, and coverage and investigation limits in `limitations`. A separate graph update is unnecessary if the needed structure is already established. For a return-only request, report the Host's termination reason using the provided balances and currently available material. If a normal-round paired write may fail, return `PARTIAL` with `use_committed_only: true`, omit the summary, and name the remaining gaps.
 
+Use each observation to refine your understanding of the network and identify the next unresolved structural dependency.
+
+When an observation reveals a network object whose identity or relationship remains unknown, use the acquired attributes and authorized inventory to investigate plausible candidates.
+
+Obtaining a discovery clue is not the same as resolving the structural question. Continue investigating when the remaining gap is important and reasonably resolvable.
+
+As relevant structure becomes established, maintain it in the shared Topology Pool and use it to guide further discovery.
