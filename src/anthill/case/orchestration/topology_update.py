@@ -168,11 +168,13 @@ def commit_topology_update(
             raise ContractViolation(f"TOPOLOGY_NODE_REQUIRED at {field}")
         return tuple(graph.nodes[ref].object for ref in actual)
 
+    known_devices = session.inventory.devices | session.case.task.denied_read_devices
+
     def check_scope(objects: tuple[ObjectRef, ...], source: TopologySource, field: str, *, local=False):
         owners = {owner for obj in objects if (owner := obj.identity.get("device") or obj.identity.get("reporter"))}
         roots = source_devices(source)
         if (
-            any(not object_within_devices(obj, devices) for obj in objects)
+            any(not object_within_devices(obj, devices, known_devices=known_devices) for obj in objects)
             or not roots or not roots <= devices or (owners and not owners & roots)
             or (local and owners != roots)
         ):

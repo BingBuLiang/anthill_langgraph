@@ -74,7 +74,9 @@ def coverage_principal(actor: str) -> str:
 
 _TEXT_OPERATIONS = {"search", "restore"}
 _ACCESS_ERRORS = (BudgetExceeded, PermissionDenied, ContractViolation, UnsupportedCapability)
-_REUSABLE_TOPOLOGY_MODES = {"LIST_DEVICES", "GET_NODE", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES"}
+_REUSABLE_TOPOLOGY_MODES = {
+    "LIST_DEVICES", "GET_NODE", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES", "FIND_ADDRESS",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -2347,6 +2349,16 @@ class EvidenceAccess:
             return {
                 "mode": query.mode, "coverage": coverage, "devices": rows[offset:offset + 12],
                 "next_cursor": self._cursor(key, 0, offset + 12) if len(rows) > offset + 12 else None,
+            }
+        if query.mode == "FIND_ADDRESS":
+            assert query.address is not None
+            rows = selection.find_interface_address(query.address, device, query.routing_context)
+            return {
+                "mode": query.mode, "coverage": coverage,
+                "nodes": rows[offset:offset + 12],
+                "next_cursor": self._cursor(key, 0, offset + 12) if len(rows) > offset + 12 else None,
+                "gap": None if rows else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
+                "interpretation": "Reported local address candidates. Use GET_NODE for a citable topology view.",
             }
         if query.mode == "GET_NODE":
             node = next((item for item in selection.nodes if item.id == query.node_ref), None)

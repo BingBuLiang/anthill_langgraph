@@ -276,10 +276,12 @@ def recover_epistemic_projection(
             except RawOutputError:
                 return None
 
+        inventories = tx.inventories(case_id)
         current_structure = select_topology(
             topology=tx.topology(case_id), observations=tuple(observations.values()),
             ledger=ledger, capabilities=capabilities, epochs=epochs,
-            inventories=tx.inventories(case_id), devices=(
+            inventories=inventories, known_devices=case.task.readable_devices | case.task.denied_read_devices
+            | frozenset(device for inventory in inventories for device in inventory.devices), devices=(
                 case.task.readable_devices - case.task.denied_read_devices
             ) & (host_policy.readable_devices if host_policy is not None else case.task.readable_devices),
             permits=lambda row: observation_issue(row.observation_id, freshness_seconds) is None,

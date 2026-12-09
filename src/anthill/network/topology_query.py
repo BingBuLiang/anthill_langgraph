@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from ipaddress import ip_address, ip_interface
 from itertools import islice
 from typing import TYPE_CHECKING, Protocol
 
@@ -19,7 +21,7 @@ from anthill.contracts.enums import (
     ObjectType,
     ObservationStatus,
 )
-from anthill.contracts.errors import UnsupportedCapability
+from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.observations import ObservationRecord, observation_version_scope
 from anthill.contracts.relations import (
@@ -112,6 +114,51 @@ class TopologySelection:
                 )
         return basis
 
+    def find_interface_address(
+        self, address: str, device: str | None, routing_context: str | None,
+    ) -> list[dict]:
+        try:
+            wanted = str(ip_address(address))
+            fields = ("ip_addresses", "ip_address", "reported_ip_prefix", "configured_ip_prefixes")
+        except ValueError:
+            if not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", address):
+                raise ContractViolation("INVALID_TOPOLOGY_ADDRESS") from None
+            wanted, fields = address.lower(), ("mac_address",)
+        matches = []
+        for node in self.nodes:
+            if node.object.object_type is not ObjectType.INTERFACE or (
+                device is not None and node.object.identity.get("device") != device
+            ):
+                continue
+            attributes = {}
+            for name in fields:
+                value = node.attributes.get(name)
+                values = value if isinstance(value, list) else [value]
+                kept = []
+                for item in values:
+                    context = item.get("routing_context") if isinstance(item, dict) else None
+                    candidate = item.get("address") if isinstance(item, dict) else item
+                    if not isinstance(candidate, str) or (routing_context is not None and routing_context != context):
+                        continue
+                    try:
+                        comparable = candidate.lower() if name == "mac_address" else str(ip_interface(candidate).ip)
+                    except ValueError:
+                        continue
+                    if comparable == wanted:
+                        kept.append(item)
+                if kept:
+                    attributes[name] = kept if isinstance(value, list) else kept[0]
+            if attributes:
+                matches.append({
+                    "id": node.id, "object": node.object.model_dump(mode="json"),
+                    "attributes": attributes,
+                    "attribute_sources": {
+                        name: [source.model_dump(mode="json") for source in node.attribute_sources[name]]
+                        for name in attributes
+                    },
+                })
+        return matches
+
     def select_edges(
         self, *, mode: str, device: str | None, relation_type: str | None,
         offset: int, edge_ref: str | None,
@@ -156,9 +203,19 @@ class TopologySelection:
         )
 
 
-def object_within_devices(endpoint: ObjectRef, devices: frozenset[str]) -> bool:
+def object_within_devices(
+    endpoint: ObjectRef, devices: frozenset[str], *, known_devices: frozenset[str] | None = None,
+) -> bool:
+    # A reporter-scoped label can describe an unresolved external endpoint.
+    # A known device still requires device authority even when named in a local report.
+    external_label = (
+        known_devices is not None and endpoint.object_type is ObjectType.INTERFACE
+        and endpoint.identity.keys() == {"reporter", "reported_device", "name"}
+        and endpoint.identity["reported_device"].upper() not in known_devices
+    )
     return all(
-        value.upper() in devices for key, value in endpoint.identity.items()
+        value.upper() in devices or (key == "reported_device" and external_label)
+        for key, value in endpoint.identity.items()
         if key in {"device", "reported_device", "reporter", "source_device", "target_device"}
     )
 
@@ -173,6 +230,7 @@ def select_topology(
     inventories: Sequence[AttestedInventory] = (),
     permits: Callable[[ObservationRecord], bool] | None = None,
     devices: frozenset[str] | None = None,
+    known_devices: frozenset[str] | None = None,
     invalidations: Callable[[str], Sequence[EvidenceInvalidation]] | None = None,
     evaluated_at: datetime | None = None,
     raw_material: Callable[[str], str | None] | None = None,
@@ -465,7 +523,7 @@ def select_topology(
     if devices is not None:
         rows = [
             row for row in rows
-            if all(object_within_devices(endpoint, devices) for endpoint in (
+            if all(object_within_devices(endpoint, devices, known_devices=known_devices) for endpoint in (
                 row.left, row.right,
             ))
         ]
@@ -498,7 +556,7 @@ def select_topology(
             lldp_evidence[record.observation_id].append(record)
     nodes = []
     for node in topology.nodes.values():
-        if devices is not None and not object_within_devices(node.object, devices):
+        if devices is not None and not object_within_devices(node.object, devices, known_devices=known_devices):
             continue
         sources = tuple(
             source for source in node.sources

@@ -99,7 +99,7 @@ class QueryTopologyAction(StrictModel):
     operation: Literal["query_topology"] = "query_topology"
     mode: Literal[
         "LIST_DEVICES", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES",
-        "FIND_PATH", "GET_RELATION_DETAIL", "GET_NODE",
+        "FIND_PATH", "GET_RELATION_DETAIL", "GET_NODE", "FIND_ADDRESS",
     ]
     device: str | None = Field(default=None, max_length=120)
     relation_type: str | None = Field(default=None, max_length=100)
@@ -107,9 +107,15 @@ class QueryTopologyAction(StrictModel):
     path_query: PathQuery | None = None
     cursor: str | None = Field(default=None, max_length=80)
     node_ref: str | None = Field(default=None, max_length=400)
+    address: str | None = Field(default=None, max_length=80, description="Exact IP or colon-separated MAC.")
+    routing_context: str | None = Field(default=None, max_length=120, description="Match explicitly sourced context.")
 
     @model_validator(mode="after")
     def validate_query(self) -> "QueryTopologyAction":
+        if (self.mode == "FIND_ADDRESS") != bool(self.address) or (
+            self.routing_context is not None and self.mode != "FIND_ADDRESS"
+        ):
+            raise ValueError("Supply address for FIND_ADDRESS. Omit address and routing_context for other modes.")
         if (self.mode == "GET_NODE") != bool(self.node_ref):
             raise ValueError("Supply node_ref for GET_NODE. Omit it for other modes.")
         if (self.mode == "GET_RELATION_DETAIL") != bool(self.relation_ref):
@@ -142,10 +148,10 @@ class QueryTopologyAction(StrictModel):
                 "FIND_PATH searches current structural relationships. Omit cursor.",
                 {"field": "mode"},
             )
-        if self.mode == "LIST_DEVICES" and self.relation_type:
+        if self.mode in {"LIST_DEVICES", "FIND_ADDRESS"} and self.relation_type:
             raise PydanticCustomError(
                 "evidence_topology_inventory_filter",
-                "For LIST_DEVICES, omit other filters or choose GET_RELATIONS.",
+                "Use GET_RELATIONS to filter by relation_type.",
                 {"field": "mode"},
             )
         return self

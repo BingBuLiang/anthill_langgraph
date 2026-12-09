@@ -113,6 +113,7 @@ class DiagnosisContextProjector:
             inventories=inventories,
             permits=permitted or session.permits_relation_source,
             devices=session.readable_devices() if devices is None else devices & session.readable_devices(),
+            known_devices=session.inventory.devices | session.case.task.denied_read_devices,
             invalidations=session.ledger.invalidations,
             raw_material=raw_material or self.topology_sources(permitted, role_access),
         )

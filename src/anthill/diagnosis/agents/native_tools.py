@@ -536,7 +536,9 @@ def project_topology_material(view: dict) -> None:
         if not isinstance(row, dict):
             continue
         sources = row.pop("sources", ())
-        attributes = row.pop("attribute_sources", {})
+        # Address lookup returns only the matched attributes and their exact provenance.
+        attributes = (row.get("attribute_sources", {}) if view.get("mode") == "FIND_ADDRESS"
+                      else row.pop("attribute_sources", {}))
         proposed = sorted(name for name, entries in attributes.items()
                           if any(source.get("origin") == "AGENT_PROPOSED" for source in entries))
         if proposed:
@@ -587,6 +589,7 @@ _TOPOLOGY_SELECTORS = {
     "GET_RELATION_DETAIL": (("relation_ref", "cursor"), ("relation_ref",)),
     "FIND_PATH": (("path_query",), ("path_query",)),
     "GET_NODE": (("node_ref",), ("node_ref",)),
+    "FIND_ADDRESS": (("address", "routing_context", "device", "cursor"), ("address",)),
 }
 
 
