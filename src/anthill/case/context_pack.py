@@ -36,7 +36,9 @@ from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import RELATION_SPECS, RelationOrigin, object_fingerprint
+from anthill.contracts.relations import (
+    RELATION_SPECS, OpenTopologyObject, RelationOrigin, TopologyObjectRef, object_fingerprint,
+)
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import PremiseStatus, RelationApplicability, TopologySupport
 from anthill.evidence.ledger import source_observation_ids
@@ -276,7 +278,7 @@ def build_context_pack(
         observed_relation_types=tuple(
             sorted(
                 {
-                    row.key[0] for group in projection.edges for row in group.rows
+                    group.summary.relation_label for group in projection.edges for row in group.rows
                     if row.source.origin is RelationOrigin.OBSERVATION_DERIVED
                 }
             )
@@ -408,11 +410,14 @@ def _has_relation_conflict(group: EdgeQuery) -> bool:
     )
 
 
-def _selection_tokens(endpoint: ObjectRef) -> set[str]:
-    return _normalized(tuple(
+def _selection_tokens(endpoint: TopologyObjectRef) -> set[str]:
+    tokens = tuple(
         value for key, value in endpoint.identity.items()
         if key not in {"observation", "vrf", "afi_safi", "stage"}
-    ))
+    )
+    if isinstance(endpoint, OpenTopologyObject):
+        tokens += (endpoint.domain_type, *endpoint.scope.values())
+    return _normalized(tokens)
 
 
 def _select_relation_groups(

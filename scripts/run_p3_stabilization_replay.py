@@ -11,18 +11,23 @@ from unittest.mock import patch
 import httpx
 import openai
 from ctbench_p1 import response as controlled_response
-from ctbench_p2_inputs import StaticReplay, sdk_record
+from ctbench_p2_inputs import StaticReplay, recorded_fixture_db, sdk_record
 from run_ctbench import _diagnose
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.orchestration.report_admission import delivered_report_refs
+from anthill.case.sqlite_schema import SCHEMA_VERSION
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.case import CaseRecord
+from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.observations import ObservationRecord
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment, capture_commands
 from anthill.network.capabilities import CapabilityRegistry
+from anthill.network.raw_outputs import RawOutputStore
 
 
 def dump(path, value):
@@ -77,6 +82,40 @@ def runtime_metrics(events):
     }
 
 
+def _recorded_replay_inputs(path: Path, case_id: str):
+    """Use the committed historic fixture as inputs, not as a modern graph store."""
+    with recorded_fixture_db(path) as (db, version):
+        if version == 13:
+            [(record,)] = db.execute("SELECT payload FROM cases WHERE case_id = ?", (case_id,))
+            observations = tuple(ObservationRecord.model_validate_json(payload) for (payload,) in db.execute(
+                "SELECT payload FROM observations WHERE case_id = ? ORDER BY rowid", (case_id,),
+            ))
+            # Rebinding simulated replies only needs actual old IDs and canonical
+            # endpoint identities, not v13 graph semantics or route values.
+            node_objects = {
+                node_id: ObjectRef.model_validate(json.loads(payload)["object"]).model_dump_json()
+                for node_id, payload in db.execute(
+                    "SELECT node_id, payload FROM topology_nodes WHERE case_id = ?", (case_id,),
+                )
+            }
+            events = tuple(json.loads(payload) for (payload,) in db.execute(
+                "SELECT payload FROM diagnosis_events WHERE case_id = ? ORDER BY sequence", (case_id,),
+            ))
+            return (
+                CaseRecord.model_validate_json(record), observations, node_objects, events,
+                RawOutputStore(path.with_name(f"{path.name}.raw_outputs"), case_id),
+            )
+    if version != SCHEMA_VERSION:
+        raise ValueError(f"Unsupported offline fixture schema: {version}")
+    source = SQLiteDomainStore(path, read_only=True)
+    with source.transaction(write=False) as tx:
+        return (
+            tx.get(case_id), tx.observations(case_id),
+            {row.id: row.object.model_dump_json() for row in tx.topology(case_id).nodes.values()},
+            tx.diagnosis_events(case_id), source.raw_outputs(case_id),
+        )
+
+
 async def replay(args):
     archive = args.archive.resolve()
     args.run_dir.mkdir(mode=0o700)
@@ -84,20 +123,17 @@ async def replay(args):
     public = json.loads((archive / "public_question.json").read_text())
     case = CTBenchCase(public["question_number"], public["scenario_id"], public["question"],
                        tuple(public["excluded_fault_devices"]))
-    source = SQLiteDomainStore(archive / "state.sqlite3", read_only=True)
     target = SQLiteDomainStore(args.run_dir / "state.sqlite3")
     case_id = original["case_id"]
-    with source.transaction(write=False) as tx:
-        original_observations = {row.observation_id: row for row in tx.observations(case_id)}
-        original_topology = tx.topology(case_id)
-        original_events = tx.diagnosis_events(case_id)
-        original_case = tx.get(case_id)
+    original_case, rows, original_nodes, original_events, source_archive = _recorded_replay_inputs(
+        archive / "state.sqlite3", case_id,
+    )
+    original_observations = {row.observation_id: row for row in rows}
     archived_windows = {
         row["evidence_ref"]: row for event in original_events
         if event["kind"] == "evidence_window_delivered"
         and (row := event["payload"]).get("evidence_ref")
     }
-    source_archive = source.raw_outputs(case_id)
     replies = {}
     for row in original_observations.values():
         metadata = row.payload["http_body_capture"]
@@ -177,8 +213,7 @@ async def replay(args):
             refs = {ref: observations[observation_key(row)] for ref, row in original_observations.items()
                     if observation_key(row) in observations}
             nodes = {row.object.model_dump_json(): row.id for row in topology.nodes.values()}
-            refs.update({row.id: nodes[row.object.model_dump_json()]
-                         for row in original_topology.nodes.values() if row.object.model_dump_json() in nodes})
+            refs.update({ref: nodes[obj] for ref, obj in original_nodes.items() if obj in nodes})
             windows = {
                 span_key(event["payload"]): event["payload"]["evidence_ref"]
                 for event in trace.events if event["kind"] == "evidence_window_delivered"

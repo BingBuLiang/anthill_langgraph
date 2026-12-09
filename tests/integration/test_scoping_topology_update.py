@@ -1,7 +1,6 @@
 """Scoping cognition through native SDK requests, replay, and SQLite."""
 
 import json
-from sqlite3 import OperationalError
 
 import httpx
 import pytest
@@ -11,12 +10,10 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 from gda_fixtures import sdk_feedback
 
 from anthill.case.application import VerificationCaseApplication
-from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource, CaseStatus
-from anthill.contracts.errors import BudgetExceeded
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
@@ -24,7 +21,7 @@ from anthill.network.environment import LabEnvironment
 
 
 @pytest.mark.parametrize("first_update", ["mixed", "deferred"])
-async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatch, first_update):
+async def test_assertion_partial_batch_and_bounded_repair(tmp_path, monkeypatch, first_update):
     """Exercise the scoped wire, confirmed receipts, SQLite, and GDA handoff together."""
     short_command, long_command = "display vrrp verbose", "display vlan"
     short = (
@@ -56,17 +53,21 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
     gda_windows = []
     evidence = {}
     long_source = None
+    long_receipt = None
     parsed_graph = None
 
-    def proposal(ref, object_type, **identity):
-        return {"ref": ref, "object_type": object_type, "identity": identity,
-                "basis_refs": [evidence["observation_id"]]}
+    def vrrp_subject(interface, vrid, **scope):
+        return {"device": "EDGE", "type": "vrrp_instance", "name": interface,
+                "context": {"vrid": vrid, **scope}}
+
+    def item(kind, subject, source, **fields):
+        return {"kind": kind, "subject": subject, "basis_refs": [source], **fields}
 
     def read(command):
         return {"device": "EDGE", "command": command, "purpose": "Observe current device structure."}
 
     def provider(request):
-        nonlocal scoping, long_source, parsed_graph
+        nonlocal scoping, long_source, long_receipt, parsed_graph
         wire = json.loads(request.content)
         messages = wire["messages"]
         if "tools" not in wire:
@@ -87,7 +88,8 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
 
         scoping += 1
         schema_bytes = len(json.dumps(tools["structure_update"], separators=(",", ":")).encode())
-        assert 0 < schema_bytes <= 5000
+        assert 0 < schema_bytes <= 16 * 1024
+        assert set(tools["structure_update"]["function"]["parameters"]["properties"]) == {"assertions"}
         if scoping == 1:
             assert not physical
             pack = payload["context_pack"]
@@ -109,72 +111,43 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
             assert tool_results["call-2"]["feedback"]["resource"] == "NETWORK_READ"
             short_window, long_window = payload["evidence_working_set"]
             long_source = long_window["observation_id"]
+            long_receipt = long_window["source_ref"]
             feedback = tool_results["call-1"]["evidence_access_feedback"]
             assert short_window["text"] == short and long_window["text"] == long[:2313]
             assert feedback["code"] == "MODEL_RAW_BYTES_EXHAUSTED"
             assert feedback["undelivered_ranges"] == [[2313, 3668]]
             evidence.update(short_window)
-            return tools_reply(
-                "submit_topology_update",
-                {
-                    "objects": [
-                        proposal("unclear", "VRRP_INSTANCE", interface="Vlanif32", vrid="11"),
-                        *(
-                            [
-                                proposal("interface", "INTERFACE", name="Vlanif31"),
-                                proposal(
-                                    "identified", "VRRP_INSTANCE", interface="Vlanif31", vrid="7", family="ipv4",
-                                ),
-                            ]
-                            if first_update == "mixed"
-                            else []
-                        ),
-                    ],
-                    **(
-                        {
-                            "relations": [
-                                {
-                                    "ref": "binding",
-                                    "source": "unclear",
-                                    "target": "interface",
-                                    "relation_type": "VRRP_INSTANCE_ON_INTERFACE",
-                                    "basis_refs": [
-                                        evidence["observation_id"]
-                                    ],
-                                }
-                            ]
-                        }
-                        if first_update == "mixed"
-                        else {}
-                    ),
-                },
-                ("return_result", {}),
+            candidate = item("object", vrrp_subject("Vlanif32", 11), evidence["source_ref"])
+            additional = item(
+                "attribute", {"device": "EDGE", "type": "interface", "name": "Vlanif31"},
+                evidence["source_ref"], attributes={"virtual_router_report": "Virtual Router 7"},
+                reason="The bounded VRRP output reports Virtual Router 7 on Vlanif31.",
             )
+            return tools_reply("structure_update", {
+                "assertions": [candidate, additional] if first_update == "mixed" else [candidate],
+            }, ("return_result", {}))
         if scoping == 4:
             return tools_reply("return_result", {"unresolved": ["What is the physical uplink?"]})
         assert scoping == 3 and payload["remaining_resources"]["MODEL_RAW_BYTES"] == 0
         assert payload["remaining_resources"]["EVIDENCE_ACCESS"] == 0
         assert {"structure_update", "handoff"} <= tools.keys()
         receipt = tool_results["call-0"]
-        assert receipt["status"].lower() == "rejected"
-        assert "family" in str(receipt["feedback"])
+        assert receipt["status"] == ("PARTIAL" if first_update == "mixed" else "REJECTED")
+        assert [row["outcome"] for row in receipt["results"]] == (
+            ["AMBIGUOUS_SUBJECT", "WRITTEN"] if first_update == "mixed" else ["AMBIGUOUS_SUBJECT"]
+        )
         assert tool_results["call-1"]["status"] == "REJECTED"
         with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(write=False) as tx:
-            assert tx.topology("case:p01") == parsed_graph
-        repair = {"objects": [
-            proposal("vr32", "VRRP_INSTANCE", interface="Vlanif32", vrid="11", family="ipv6"),
-            {**proposal("device", "DEVICE", device="EDGE"), "basis_refs": [long_source]},
-        ]}
-        if first_update == "mixed":
-            repair["objects"] += [
-                proposal("interface", "INTERFACE", name="Vlanif31"),
-                proposal("vr31", "VRRP_INSTANCE", interface="Vlanif31", vrid="7", family="ipv4"),
-            ]
-            repair["relations"] = [{
-                "source": "vr31", "target": "interface",
-                "relation_type": "VRRP_INSTANCE_ON_INTERFACE", "basis_refs": [evidence["observation_id"]],
-            }]
-        return tools_reply("submit_topology_update", repair)
+            now = tx.topology("case:p01")
+            assert now.nodes.keys() == parsed_graph.nodes.keys()
+            assert now.edges == parsed_graph.edges
+            if first_update == "mixed":
+                [changed] = [row for ref, row in now.nodes.items() if row != parsed_graph.nodes[ref]]
+                assert changed.object.identity["name"] == "Vlanif31"
+                assert changed.attributes["open:virtual_router_report"] == "Virtual Router 7"
+            else:
+                assert now == parsed_graph
+        return tools_reply("structure_update", {"assertions": [item("object", "EDGE", long_receipt)]})
 
     failures = []
 
@@ -208,8 +181,10 @@ async def test_topology_atomic_rejection_and_bounded_repair(tmp_path, monkeypatc
         assert instances == {("7", "ipv4"), ("11", "ipv4"), ("11", "ipv6")}
         assert all(node.object.identity["device"] == "EDGE" for node in graph.nodes.values())
         assert graph.edges.keys() == parsed_graph.edges.keys()
-        assert sum(source.origin == "AGENT_PROPOSED" for edge in graph.edges.values()
-                   for source in edge.sources) == int(first_update == "mixed")
+        assert not any(source.origin == "AGENT_PROPOSED" for edge in graph.edges.values()
+                       for source in edge.sources)
+        changed = events(result, "scoping_structural_assertion_committed")
+        assert [row["index"] for row in changed] == ([1, 0] if first_update == "mixed" else [0])
         [device] = [node for node in graph.nodes.values() if node.object.object_type == "DEVICE"]
         [source] = device.sources
         [receipt_ref] = source.refs
@@ -285,27 +260,30 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
                 peer_list = next(row for row in pack["evidence_summary"] if row["fact"].get("peers"))
                 refs["evidence"] = peer_list["evidence_id"]
                 [parser_edge] = pack["topology"]["edges"]
+                assert parser_edge["source_origins"] == ["OBSERVATION_DERIVED"]
+                refs["parser_edge"] = parser_edge["id"]
+                [peer] = [node for node in pack["topology"]["nodes"]
+                          if node["object"]["object_type"] == "BGP_PEER"]
+                refs["peer"] = peer["id"]
+                [device] = [node for node in pack["topology"]["nodes"]
+                            if node["object"]["object_type"] == "DEVICE"]
+                relation = {
+                    "kind": "relation", "subject": peer["id"], "target": device["id"],
+                    "relation": "bgp_peer_on_device", "basis_refs": [refs["evidence"]],
+                }
                 if scoping == 2:
-                    assert parser_edge["source_origins"] == ["OBSERVATION_DERIVED"]
-                    refs["parser_edge"] = parser_edge["id"]
-                [device] = [item for item in pack["topology"]["nodes"]
-                            if item["object"]["object_type"] == "DEVICE"]
-                if scoping == 3:
-                    refs.update(replies[-1]["refs"])
-                return tools_reply("submit_topology_update", {
-                    "objects": [{
-                        "ref": "peer", "basis_refs": [refs["evidence"]], "object_type": "BGP_PEER",
-                        "identity": {"device": "CE", "vrf": "default", "afi_safi": "ipv4", "peer": "192.0.2.6"},
-                        "attributes": {"oper_status": "Established"},
-                    }],
-                    "relations": [{
-                        "ref": "binding", "source": "peer", "target": device["id"],
-                        "relation_type": "BGP_PEER_ON_DEVICE", "basis_refs": [refs["evidence"]],
-                    }],
-                })
+                    return tools_reply("structure_update", {"assertions": [relation, {
+                        "kind": "attribute", "subject": device["id"],
+                        "attributes": {"reported_peer_count": 1}, "basis_refs": [refs["evidence"]],
+                        "reason": "The delivered BGP peer summary lists exactly one local peer.",
+                    }]})
+                assert [row["outcome"] for row in replies[-1]["results"]] == [
+                    "ALREADY_EXISTS", "WRITTEN",
+                ]
+                return tools_reply("structure_update", {"assertions": [relation]})
             if scoping == 4:
-                assert not replies[-1]["topology_refs"] and replies[-1]["refs"]["peer"] == refs["peer"]
-                assert refs["binding"] == refs["parser_edge"]
+                assert [row["outcome"] for row in replies[-1]["results"]] == ["ALREADY_EXISTS"]
+                assert refs["parser_edge"] in replies[-1]["results"][0]["refs"]
                 return tools_reply("return_result", {"unresolved": ["Upstream route"]})
             pytest.fail("unexpected Scoping turn")
 
@@ -357,7 +335,7 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
         raise failures[0]
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     assert (scoping, general) == (4, 4)
-    assert len(events(result, "scoping_topology_committed")) == 1
+    assert len(events(result, "scoping_structural_assertion_committed")) == 1
     [accepted] = events(result, "cognition_committed")
     [ground] = accepted["relations"]
     assert ground["source"]["ref"] == refs["peer"] and ground["relation"] == "GROUNDS"
@@ -365,7 +343,7 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
         graph = tx.topology(result.case_id)
         assert set(graph.edges) == {refs["parser_edge"]}
         assert {source.origin for source in graph.edges[refs["parser_edge"]].sources} == {
-            "OBSERVATION_DERIVED", "AGENT_PROPOSED",
+            "OBSERVATION_DERIVED",
         }
         [observation] = tx.observations(result.case_id)
     epochs = ContextEpochs(
@@ -385,7 +363,12 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
     assert await recovered_basis(epochs.model_copy(update={"state_epoch": "new-epoch"})) == []
     changed = graph.model_copy(deep=True)
     peer = changed.nodes[refs["peer"]]
-    changed.nodes[peer.id] = peer.model_copy(update={"attributes": {"oper_status": "Idle"}})
+    # Simulate a later, valid graph revision while preserving the peer identity.
+    # The fixture's normalized peer summary directly reports this session state.
+    changed.nodes[peer.id] = peer.model_copy(update={
+        "attributes": {**peer.attributes, "open:reported_session_state": "Established"},
+        "attribute_sources": {**peer.attribute_sources, "open:reported_session_state": peer.sources},
+    })
     with store.transaction() as tx:
         tx.replace_topology(graph, changed)
     assert await recovered_basis(epochs) == []
@@ -422,9 +405,8 @@ async def test_topology_transport_boundaries(tmp_path, monkeypatch, fault):
             return httpx.Response(503, json={"error": {"message": "temporary test failure"}})
         if fault == "retry-503":
             assert window == retry_window
-        update = {"objects": [{
-            "object_type": "INTERFACE", "identity": {"device": "CE", "name": "eth0"},
-            "basis_refs": [window["observation_id"]],
+        update = {"assertions": [{
+            "kind": "object", "subject": "CE", "basis_refs": [window["source_ref"]],
         }]}
         if fault == "cancel":
             return tools_reply("submit_topology_update", update)
@@ -461,133 +443,120 @@ async def test_topology_transport_boundaries(tmp_path, monkeypatch, fault):
     (tmp_path / "transport-proof.json").write_text(json.dumps({
         "fault": fault, "requests": captured,
         "trace": [row for row in trace if row["kind"] in {
-            "scoping_interrupted", "scoping_topology_committed", "scoping_result",
+            "scoping_interrupted", "scoping_structural_assertion_committed", "scoping_result",
             "evidence_window_delivered", "evidence_working_set_dispatched", "llm_finished",
         }],
     }, ensure_ascii=False, indent=2))
 
 
-@pytest.mark.parametrize(("defect", "error_path"), [
-    ("old_alias", "objects[0].ref"),
-    ("duplicate", "objects[1].ref"),
-    ("undeclared", "relations[0].source"),
-    ("undelivered-observation", "objects[0].basis_refs[0]"),
-    ("bare-raw-evidence", "objects[0].basis_refs[0]"),
-    ("old-exact-quote", "objects[0].basis_refs[0]"),
-    ("obsolete-lead-field", "<extra>"),
-    ("obsolete-need-create", "<extra>"),
-    ("expired-local-alias", "relations[0].source"),
-    ("wrong-relation-endpoint", "relations[0]"),
-    ("open-world-absence", "<extra>"),
-    ("bad_envelope", None),
+@pytest.mark.parametrize(("defect", "outcome"), [
+    ("old_graph_envelope", None),
+    ("legacy_alias", "INVALID_ARGUMENTS"),
+    ("duplicate_basis", "INVALID_ARGUMENTS"),
+    ("undelivered-observation", "SOURCE_NOT_AUTHORIZED"),
+    ("bare-raw-evidence", "SOURCE_NOT_AUTHORIZED"),
+    ("old-exact-quote", "INVALID_ARGUMENTS"),
+    ("obsolete-lead-field", None),
+    ("obsolete-need-create", None),
+    ("unknown-endpoint", "AMBIGUOUS_SUBJECT"),
+    ("wrong-relation-endpoint", "INVALID_RELATION"),
+    ("open-world-absence", None),
+    ("bad_tool_name", "NO_DISPATCH"),
 ])
-async def test_invalid_alias_and_independent_cli_on_native_wire(
-    tmp_path, monkeypatch, defect, error_path
-):
-    invalid_envelope = defect == "bad_envelope"
+async def test_invalid_assertion_and_independent_cli_on_native_wire(tmp_path, monkeypatch, defect, outcome):
     scoping = 0
     results = {}
+    provider_errors = []
 
     def provider(request):
         nonlocal scoping, results
         wire = json.loads(request.content)
         if "tools" not in wire:
-            return completion(
-                content={**SCOPING, "seed_hints": ["CE", "ISP"]}
-            )
+            return completion(content={**SCOPING, "seed_hints": ["CE", "ISP"]})
         messages = wire["messages"]
         if not messages[0]["content"].startswith("# Scoping Agent"):
             return tools_reply("abstain", {"reason": "The upstream path remains open."})
         scoping += 1
         menu = {tool["function"]["name"]: tool["function"]["parameters"] for tool in wire["tools"]}
-        if "query_topology" in menu:
-            assert "include_historical" not in menu["query_topology"]["properties"]
-        command = {
-            "device": "CE",
-            "command": "show interface brief",
-            "purpose": "Inspect local attachments.",
-        }
+        assert "context_need_updates" not in menu["structure_update"]["properties"]
+        if "explore" in menu:
+            assert "include_historical" not in menu["explore"]["properties"]
+        command = {"device": "CE", "command": "show interface brief", "purpose": "Inspect local attachments."}
         if scoping == 1:
             return tools_reply("read_cli", command)
         if scoping == 2:
             payload = json.loads(messages[-1]["content"])
             [window] = payload["evidence_working_set"]
-            item = {
-                "ref": "local:old",
-                "object_type": "DEVICE", "identity": {"device": "CE"},
-                "basis_refs": [window["observation_id"]],
-            }
-            update = {"objects": [item]}
-            if defect == "undelivered-observation":
-                item.update(ref="o1", basis_refs=["obs:never-delivered"])
-            if defect == "bare-raw-evidence":
-                item.update(ref="o1", basis_refs=[f"ev:{window['observation_id']}:raw-cli"])
-            if defect == "old-exact-quote":
-                item.update(ref="o1", basis_refs=[{"source": window["observation_id"], "quote": window["text"]}])
-            if defect == "duplicate":
-                update["objects"] = [dict(item, ref="o1"), dict(item, ref="o1")]
-            elif defect == "undeclared":
-                update = {"objects": [dict(item, ref="o1")], "relations": [{
-                    "source": "missing", "target": "o1", "relation_type": "PHYSICAL_LINK",
-                    "basis_refs": item["basis_refs"],
-                }]}
+            item = {"kind": "object", "subject": "CE", "basis_refs": [window["source_ref"]]}
+            update = {"assertions": [item]}
+            if defect == "old_graph_envelope":
+                update = {"objects": [{"ref": "o1", "object_type": "DEVICE",
+                                       "identity": {"device": "CE"}, "basis_refs": item["basis_refs"]}]}
+            elif defect == "legacy_alias":
+                item["ref"] = "local:o1"
+            elif defect == "duplicate_basis":
+                item["basis_refs"] *= 2
+            elif defect == "undelivered-observation":
+                item["basis_refs"] = ["obs:never-delivered"]
+            elif defect == "bare-raw-evidence":
+                item["basis_refs"] = [f"ev:{window['observation_id']}:raw-cli"]
+            elif defect == "old-exact-quote":
+                item["basis_refs"] = [{"source": window["observation_id"], "quote": window["text"]}]
             elif defect == "obsolete-lead-field":
-                update["leads"] = [{"statement": "Check the local attachment.", "object_refs": ["o1"]}]
+                update["leads"] = [{"statement": "Check the local attachment."}]
             elif defect == "obsolete-need-create":
-                update["context_need_updates"] = [{"kind": "PHYSICAL_ADJACENCY", "question": "Where is the uplink?"}]
-            elif defect == "expired-local-alias":
-                update = {"objects": [dict(item, ref="current")], "relations": [{
-                    "source": "o1", "target": "current", "relation_type": "PHYSICAL_LINK",
-                    "basis_refs": item["basis_refs"],
-                }]}
-            elif defect == "wrong-relation-endpoint":
-                update = {
-                    "objects": [dict(item, ref="o1"), dict(
-                        item, ref="i1", object_type="INTERFACE", identity={"device": "CE", "name": "eth0"},
-                    )],
-                    "relations": [{
-                        "source": "o1", "target": "i1", "relation_type": "PHYSICAL_LINK",
-                        "basis_refs": item["basis_refs"],
-                    }],
-                }
+                update["context_need_updates"] = [{"kind": "PHYSICAL_ADJACENCY", "question": "What is the uplink?"}]
+            elif defect in {"wrong-relation-endpoint", "unknown-endpoint"}:
+                item.update(
+                    kind="relation", relation="physical_link",
+                    target="unknown" if defect == "unknown-endpoint" else {
+                        "device": "CE", "type": "interface", "name": "eth0",
+                    },
+                )
             elif defect == "open-world-absence":
-                update = {"objects": [dict(item, ref="o1")], "candidates": [{
-                    "object_refs": ["o1"], "basis_refs": item["basis_refs"],
-                    "statement": "There are no other attachments in the scope.",
-                    "polarity": "SCOPED_ABSENCE", "coverage_domain": "attachments:CE",
-                }]}
-            name = "unknown_read" if invalid_envelope else "read_cli"
-            return tools_reply("submit_topology_update", update, (name, {**command, "device": "ISP"}))
+                update["candidates"] = [{"statement": "There are no other attachments."}]
+            else:
+                # An unexposed tool is a protocol-level error, unlike a bad assertion.
+                item["alias"] = "old"
+            name = "unknown_read" if outcome == "NO_DISPATCH" else "read_cli"
+            return tools_reply("structure_update", update, (name, {**command, "device": "ISP"}))
         results = sdk_feedback(messages)
         return tools_reply("return_result", {"summary": "Return authorized observations."})
 
+    def checked_provider(request):
+        try:
+            return provider(request)
+        except Exception as exc:
+            provider_errors.append(exc)
+            raise
+
     result, store = await run_case(
-        tmp_path, monkeypatch, provider, devices=("CE", "ISP"), operations={READ_CLI},
+        tmp_path, monkeypatch, checked_provider, devices=("CE", "ISP"), operations={READ_CLI},
         scoping_limits=ScopingLimits(max_calls=4, max_reads=3, case_reserve=()),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
+    if provider_errors:
+        raise provider_errors[0]
     assert result.status is CaseStatus.ABSTAINED and scoping == 3
     with store.transaction(write=False) as tx:
-        assert not tx.topology(result.case_id).nodes and not tx.topology(result.case_id).edges
+        graph = tx.topology(result.case_id)
+        assert not graph.nodes and not graph.edges
         assert not tx.spans(result.case_id)
         observations = tx.observations(result.case_id)
         assert {row.device for row in observations} == (
-            {"CE"} if invalid_envelope else {"CE", "ISP"}
+            {"CE"} if outcome == "NO_DISPATCH" else {"CE", "ISP"}
         )
         assert all(row.raw_output_refs for row in observations)
-    if not invalid_envelope:
-        rejected = results["call-0"]
-        if defect in {"old-exact-quote", "obsolete-lead-field", "obsolete-need-create", "open-world-absence"}:
-            assert rejected["code"] == "INVALID_TOOL_ARGUMENTS"
-            assert rejected["detail"][0]["field_path"] == error_path
-        else:
-            assert rejected["feedback"]["field_path"] == error_path
+    assert not events(result, "scoping_structural_assertion_committed")
+    if outcome != "NO_DISPATCH":
         assert results["call-1"]["status"] == "executed"
-        if defect in {"undelivered-observation", "bare-raw-evidence"}:
-            assert rejected["feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
-        if defect == "wrong-relation-endpoint":
-            assert "INTERFACE <-> INTERFACE" in rejected["feedback"]["reason"]
-        assert not events(result, "scoping_topology_committed")
+        rejected = results["call-0"]
+        assert rejected["status"] == "REJECTED"
+        if outcome is None:
+            assert rejected["code"] == "INVALID_TOOL_ARGUMENTS"
+            assert "results" not in rejected
+        else:
+            assert [row["outcome"] for row in rejected["results"]] == [outcome]
 
 
 @pytest.mark.parametrize(("changed", "error"), [
@@ -600,13 +569,15 @@ async def test_scoping_commit_rejects_stale_authority_and_writes_no_partial_delt
 ):
     from anthill.case.diagnosis_trace import DiagnosisTrace
     from anthill.contracts.claims import ObjectRef
+    from anthill.contracts.errors import ContractViolation
     from anthill.contracts.relations import RelationOrigin, TopologySource
 
     append = DiagnosisTrace.append
     injected = []
+    actual_cas_errors = []
 
     def change_before_commit(self, kind, payload, **kwargs):
-        if kind == "scoping_topology_committed" and not injected:
+        if kind == "scoping_structural_assertion_committed" and not injected:
             with self.store.transaction() as tx:
                 previous = tx.topology(self.case_id)
                 if changed == "topology":
@@ -622,7 +593,12 @@ async def test_scoping_commit_rejects_stale_authority_and_writes_no_partial_delt
                 else:
                     tx.mark_evidence_invalid(self.case_id, evidence_ref, "The fixture source was withdrawn.")
                 injected.append(tx.topology(self.case_id))
-        return append(self, kind, payload, **kwargs)
+        try:
+            return append(self, kind, payload, **kwargs)
+        except ContractViolation as exc:
+            if kind == "scoping_structural_assertion_committed":
+                actual_cas_errors.append(str(exc).partition(":")[0])
+            raise
 
     monkeypatch.setattr(DiagnosisTrace, "append", change_before_commit)
     evidence_ref = None
@@ -644,13 +620,10 @@ async def test_scoping_commit_rejects_stale_authority_and_writes_no_partial_delt
             evidence_ref = next(
                 row["evidence_id"] for row in pack["evidence_summary"] if row["fact"].get("peers")
             )
-            return tools_reply("submit_topology_update", {
-                "basis_refs": [evidence_ref],
-                "objects": [{
-                    "object_type": "DEVICE", "identity": {"device": "CE"},
-                    "attributes": {"fixture_update": True},
-                }],
-            })
+            # Both items pass outer binding; a global CAS failure must prevent
+            # the second one from being evaluated, not turn it into a retry.
+            item = {"kind": "object", "subject": "CE", "basis_refs": [evidence_ref]}
+            return tools_reply("structure_update", {"assertions": [item, item]})
         return tools_reply("return_result", {"unresolved": ["The source or active structure changed."]})
 
     result, store = await run_case(
@@ -663,8 +636,28 @@ async def test_scoping_commit_rejects_stale_authority_and_writes_no_partial_delt
         extra_operations=("READ_BGP_PEER_STATUS",),
     )
     assert len(injected) == 1
-    assert error in json.dumps(result.diagnosis_trace)
-    assert not events(result, "scoping_topology_committed")
+    assert actual_cas_errors == [error]
+    assert calls == 2
+    # The assertion batches stop immediately; the overall Case cannot publish a
+    # handoff against stale authority. Both facts are visible without private text.
+    stopped = events(result, "scoping_tool_result")[-1]
+    assert (stopped["status"], stopped["code"], stopped["unexecuted_from"]) == (
+        "STOPPED", "SCOPING_ASSERTION_CONTEXT_FAILED", 1,
+    )
+    assert result.context_pack.scoping_result is None
+    [failure] = events(result, "diagnosis_stopped")
+    assert failure["reason"] == error and failure["terminal_response"] == "not_attempted"
+    assert not events(result, "scoping_structural_assertion_committed")
+    private = [
+        json.loads((tmp_path / "p01.db.model_debug" / row["record"]["ref"]).read_bytes())[
+            "payload"
+        ]["result"]
+        for row in events(result, "scoping_interaction_structure_item_outcome")
+    ]
+    assert [(row["index"], row["outcome"]) for row in private] == [
+        (0, "SYSTEM_FAILURE"), (1, "NOT_EXECUTED"),
+    ]
+    assert "The fixture source was withdrawn." not in json.dumps(stopped)
     with store.transaction(write=False) as tx:
         assert tx.topology(result.case_id) == injected[0]
         assert len(tx.observations(result.case_id)) == 1

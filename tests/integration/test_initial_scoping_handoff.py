@@ -627,8 +627,8 @@ async def test_initial_scoping_handoff_without_automatic_probe(
         pack = payload["context_pack"]
         [evidence] = pack["evidence_summary"]
         return {
-            "submit_topology_update": {"objects": [{
-                "object_type": "DEVICE", "identity": {"device": "CE"},
+            "structure_update": {"assertions": [{
+                "kind": "object", "subject": {"device": "CE", "type": "device"},
                 "basis_refs": [evidence["evidence_id"]],
             }]},
             "return_result": {"summary": "CE reports a BGP peer.", "unresolved": ["RIB"]},
@@ -639,7 +639,7 @@ async def test_initial_scoping_handoff_without_automatic_probe(
         tmp_path, monkeypatch, fake_docker, model, question="CE is behaving unexpectedly.",
     )
     [dispatch] = event_rows(result, "scoping_read")
-    [update] = event_rows(result, "scoping_topology_committed")
+    [update] = event_rows(result, "scoping_structural_assertion_committed")
     assert dispatch["physical_reads"] == 1
     assert dispatch["remaining_network_reads"] == 7 - 0
     assert len(event_rows(result, "capability_probe_dispatched")) == 0
@@ -923,19 +923,19 @@ async def test_initial_scoping_can_select_an_authorized_device_without_seeds(
 async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_source(
     tmp_path, monkeypatch, fake_docker,
 ):
-    identity = {"object_type": "DEVICE", "identity": {"device": "CE"}}
+    identity = {"kind": "object", "subject": {"device": "CE", "type": "device"}}
 
     def submit_invalid(payload):
         assert payload["remaining_resources"]["NETWORK_READ"] == 0
-        return {"submit_topology_update": {"objects": [{
+        return {"structure_update": {"assertions": [{
             **identity, "basis_refs": ["ev:invalid"],
         }]}}
 
     def submit_corrected(payload):
-        assert model.tool_result["feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
+        assert model.tool_result["results"][0]["outcome"] == "SOURCE_NOT_AUTHORIZED"
         [evidence] = material_index(payload["context_pack"])
         return {
-            "submit_topology_update": {"objects": [{
+            "structure_update": {"assertions": [{
                 **identity, "basis_refs": [evidence["evidence_id"]],
             }]},
             "return_result": {"summary": "CE investigation handoff.", "sufficiency": "SUFFICIENT"},
@@ -946,7 +946,7 @@ async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_sou
         tmp_path, monkeypatch, fake_docker, model, reads=4,
         limits=ScopingLimits(max_reads=1, case_reserve=()),
     )
-    [committed] = event_rows(result, "scoping_topology_committed")
+    [committed] = event_rows(result, "scoping_structural_assertion_committed")
     [handoff] = event_rows(result, "scoping_result")
     assert handoff["physical_reads"] == 1
     assert set(committed["topology_refs"]) <= set(handoff["topology_refs"])

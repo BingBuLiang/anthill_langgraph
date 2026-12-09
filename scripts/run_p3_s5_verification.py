@@ -14,7 +14,14 @@ from unittest.mock import patch
 import httpx
 import openai
 from ctbench_p1 import StageTransport
-from ctbench_p2_inputs import StaticReplay, sdk_record, tool_calls, user_payload, window_key
+from ctbench_p2_inputs import (
+    RecordedMaterialFixture,
+    StaticReplay,
+    sdk_record,
+    tool_calls,
+    user_payload,
+    window_key,
+)
 from run_ctbench import CTBenchModel, _diagnose
 
 from anthill.case.diagnosis_trace import runtime_source_identity
@@ -76,7 +83,7 @@ def q1_fixture(archive=Q1, *, read_turns=(1, 3, 8), proposal_turn=9, goal_turn=1
     data = json.loads((archive / "public_question.json").read_bytes())
     case = CTBenchCase(data["question_number"], data["scenario_id"], data["question"],
                        tuple(data["excluded_fault_devices"]))
-    store = SQLiteDomainStore(archive / "state.sqlite3", read_only=True)
+    store = RecordedMaterialFixture(archive / "state.sqlite3")
     case_id = original["case_id"]
     with store.transaction(write=False) as tx:
         observations = tx.observations(case_id)

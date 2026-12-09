@@ -23,10 +23,9 @@ from ipaddress import ip_address
 from anthill.case.intent import derive_network_intents
 from anthill.case.references import ReferenceIssue
 from anthill.contracts.case import OutputSpec, TaskContract
-from anthill.contracts.claims import ObjectRef
 from anthill.contracts.diagnosis import DiagnosisResult, FaultAnchor, ResponseAnchor
 from anthill.contracts.enums import CaseStatus
-from anthill.contracts.relations import RELATION_SPECS
+from anthill.contracts.relations import RELATION_SPECS, OpenTopologyObject, TopologyObjectRef
 from anthill.contracts.scopes import InvestigationScope
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.context import TopologyPool
@@ -142,10 +141,10 @@ def _network_context_lines(
         lines.append("  relations: (none)")
     for edge in view.edges.values():
         source, target = view.endpoints(edge)
-        arrow = "→" if RELATION_SPECS[edge.relation_type].directed else "—"
+        arrow = "→" if edge.directed else "—"
         origins = ", ".join(sorted({item.origin.value for item in edge.sources}))
         lines.append(
-            f"  - {edge.relation_type.value} [{origins}] "
+            f"  - {edge.relation_label} [{origins}] "
             f"{_ref_line(source)} {arrow} {_ref_line(target)}"
         )
         lines.append(f"    refs: {', '.join(ref for item in edge.sources for ref in item.refs)}")
@@ -158,9 +157,12 @@ def _network_context_lines(
     return lines
 
 
-def _ref_line(ref: ObjectRef) -> str:
+def _ref_line(ref: TopologyObjectRef) -> str:
     r"""把一个对象引用渲染成 `TYPE(key=value, ...)`；缺失的身份键不补。"""
     identity = ", ".join(f"{key}={value}" for key, value in sorted(ref.identity.items()))
+    if isinstance(ref, OpenTopologyObject):
+        scope = ", ".join(f"{key}={value}" for key, value in sorted(ref.scope.items()))
+        return f"open:{ref.domain_type}({identity})" + (f" [{scope}]" if scope else "")
     return f"{ref.object_type.value}({identity})"
 
 
@@ -225,7 +227,7 @@ def _capability_transparency_lines(
         )
     if network_context is not None:
         observed = sorted(
-            {record.relation_type.value for record in network_context.edges.values()}
+            {record.relation_label for record in network_context.edges.values()}
         )
         lines.append(
             "  observed relation-types: " + ("(none yet)" if not observed else _join(observed))

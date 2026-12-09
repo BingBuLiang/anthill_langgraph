@@ -8,7 +8,7 @@ from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CONFIG_CAPTURE, SCOPED_CONFIG, CTBenchEnvironment
-from anthill.diagnosis.scoping.agent import ModelScopingAgent
+from gda_fixtures import sdk_feedback
 DEVICES = ('CORE_SW_01', 'CORE_SW_02')
 COMMANDS = (SCOPED_CONFIG, 'display ip interface brief')
 CAPTURES = Path(__file__).resolve().parents[2] / 'CTBench_question' / '1'
@@ -59,8 +59,8 @@ async def exercise(tmp_path, monkeypatch, provider, *, raw_bytes=8000, max_calls
     return result
 
 @pytest.mark.parametrize('unsafe_return', [False, True])
-async def test_default_selection_bare_receipt_and_partial_handoff(tmp_path, monkeypatch, unsafe_return):
-    """T01/T02/T05/T06/T09/T10. Bare own receipt and a failed mixed batch."""
+async def test_authorized_config_assertions_and_partial_handoff(tmp_path, monkeypatch, unsafe_return):
+    """T01/T02/T05/T06/T09/T10. Own receipt, wrong subject and safe partial handoff."""
     replay(monkeypatch)
     rounds = 0
     saved = {}
@@ -79,30 +79,73 @@ async def test_default_selection_bare_receipt_and_partial_handoff(tmp_path, monk
                 assert window['source_ref'] == 'receipt:' + window['receipt_id']
                 saved[window['device']] = window['receipt_id']
             saved['node'] = next((n['id'] for n in pack['topology']['nodes'] if n['object'] == endpoint(DEVICES[0])))
-            return tools_reply('submit_topology_update', {'basis_refs': [saved[device] for device in DEVICES], 'objects': [{'node_ref': saved['node'], 'attributes': {'dhcp_mode': 'relay'}, 'attribute_basis': {'dhcp_mode': [saved[DEVICES[0]]]}}]})
+            return tools_reply("structure_update", {"assertions": [{
+                "kind": "attribute", "subject": saved["node"], "attributes": {"dhcp_mode": "relay"},
+                "basis_refs": ["receipt:" + saved[DEVICES[0]]],
+                "reason": "Vlanif120's scoped configuration explicitly says dhcp select relay.",
+            }]})
+        feedback = sdk_feedback(json.loads(request.content)["messages"])
         if rounds == 3:
-            assert any((n['id'] == saved['node'] and n['attributes']['dhcp_mode'] == 'relay' for n in pack['topology']['nodes']))
-            return tools_reply('submit_topology_update', {'basis_refs': [saved[device] for device in DEVICES], 'objects': [{'node_ref': saved['node'], 'attributes': {'uncommitted_field': 'must roll back'}}]})
+            assert feedback["call-0"]["results"][0]["outcome"] == "WRITTEN"
+            assert any(n["id"] == saved["node"] and n["attributes"]["open:dhcp_mode"] == "relay"
+                       for n in pack["topology"]["nodes"])
+            return tools_reply("structure_update", {"assertions": [{
+                "kind": "attribute", "subject": saved["node"], "attributes": {"incorrect_source": True},
+                "basis_refs": ["receipt:" + saved[DEVICES[1]]],
+                "reason": "A different device's local configuration cannot establish this attribute.",
+            }]})
         if rounds == 4:
-            paired = {'sufficiency': 'PARTIAL', 'use_committed_only': True, 'unresolved': ['The paired update remains uncommitted.']}
+            assert feedback["call-0"]["results"][0]["outcome"] == "INSUFFICIENT_BASIS"
+            assert feedback["call-0"]["results"][0]["code"] == "STRUCTURAL_ATTRIBUTE_LINK_REQUIRED"
+            paired = {"sufficiency": "PARTIAL", "use_committed_only": True,
+                      "unresolved": ["The paired rejected item remains uncommitted."]}
+            missing = {
+                "kind": "attribute", "subject": saved["node"], "attributes": {"uncommitted_field": True},
+                "basis_refs": [saved[DEVICES[0]]],
+                "reason": "A receipt ID without its public source_ref is not an admissible citation.",
+            }
+            good = {
+                "kind": "attribute", "subject": saved["node"], "attributes": {"dhcp_relay_server": "10.1.50.1"},
+                "basis_refs": ["receipt:" + saved[DEVICES[0]]],
+                "reason": "The local Vlanif120 configuration explicitly binds the DHCP relay server.",
+            }
             if unsafe_return:
-                paired.update(sufficiency='SUFFICIENT', summary='The paired update was saved.')
-            return tools_reply('submit_topology_update', {'objects': [{'node_ref': saved['node'], 'attributes': {'uncommitted_field': 'must roll back'}, 'attribute_basis': {'uncommitted_field': ['f' * 32]}}]}, ('return_result', paired))
+                paired.update(sufficiency="SUFFICIENT", summary="The entire paired update was saved.")
+            return tools_reply("structure_update", {
+                "assertions": [missing] if unsafe_return else [good, missing],
+            }, ("return_result", paired))
         assert rounds == 5 and unsafe_return
-        return tools_reply('return_result', {'sufficiency': 'PARTIAL'})
+        assert feedback["call-0"]["results"][0]["outcome"] == "SOURCE_NOT_AUTHORIZED"
+        assert feedback["call-1"]["code"] == "TOPOLOGY_CORRECTION_REQUIRED"
+        return tools_reply("return_result", {"sufficiency": "PARTIAL"})
     result, store = await exercise(tmp_path, monkeypatch, provider)
     assert rounds == (5 if unsafe_return else 4), events(result, 'scoping_turn')
-    assert len(events(result, 'scoping_topology_committed')) == 1
-    assert {row.get('code') for row in events(result, 'scoping_tool_result')} >= {'TOPOLOGY_SOURCE_SCOPE_MISMATCH', 'TOPOLOGY_SOURCE_UNAVAILABLE'}
-    assert result.context_pack.scoping_result.stop_reason == ('RETURN_RESULT_ASSISTED' if unsafe_return else 'RETURN_RESULT')
+    writes = events(result, "scoping_structural_assertion_committed")
+    assert len(writes) == (1 if unsafe_return else 2)
+    assert result.context_pack.scoping_result.stop_reason == (
+        "RETURN_RESULT_ASSISTED" if unsafe_return else "RETURN_RESULT"
+    )
     if unsafe_return:
-        assert any((row.get('code') == 'TOPOLOGY_CORRECTION_REQUIRED' for row in events(result, 'scoping_tool_result')))
+        assert any(row.get("code") == "TOPOLOGY_CORRECTION_REQUIRED"
+                   for row in events(result, "scoping_tool_result"))
     else:
-        assert 'SAME_BATCH_TOPOLOGY_UPDATE_REJECTED' in result.context_pack.scoping_result.limitations
+        assert "SAME_BATCH_ASSERTIONS_NOT_ALL_COMMITTED" in result.context_pack.scoping_result.limitations
     with store.transaction(write=False) as tx:
-        node = tx.topology(result.case_id).nodes[saved['node']]
-        assert node.attributes['dhcp_mode'] == 'relay' and 'uncommitted_field' not in node.attributes
-        assert node.attribute_sources['dhcp_mode'][0].refs == ('receipt:' + saved[DEVICES[0]],)
+        node = tx.topology(result.case_id).nodes[saved["node"]]
+        assert node.attributes["open:dhcp_mode"] == "relay"
+        assert "open:uncommitted_field" not in node.attributes
+        assert "open:incorrect_source" not in node.attributes
+        assert node.attribute_sources["open:dhcp_mode"][0].refs == (
+            "receipt:" + saved[DEVICES[0]],
+        )
+        if unsafe_return:
+            assert "open:dhcp_relay_server" not in node.attributes
+        else:
+            assert node.attributes["open:dhcp_relay_server"] == "10.1.50.1"
+            assert node.attribute_sources["open:dhcp_relay_server"][0].refs == (
+                "receipt:" + saved[DEVICES[0]],
+            )
+
 
 async def test_initial_free_text_alone_cannot_supply_material(tmp_path, monkeypatch):
     physical = replay(monkeypatch)

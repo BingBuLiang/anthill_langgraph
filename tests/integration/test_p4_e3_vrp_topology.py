@@ -136,19 +136,31 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
         assert node["attributes"]["state"] == "Master"
         assert any(row["relation_type"] == "VRRP_INSTANCE_ON_INTERFACE" for row in pack["topology"]["edges"])
         if rounds == 2:
-            return tools_reply("submit_topology_update", {
-                "objects": [{"node_ref": node["id"], "attributes": {"state": "Master"},
-                             "attribute_basis": {"state": [material["observation_id"]]}}],
+            return tools_reply("structure_update", {
+                "assertions": [{
+                    "kind": "attribute", "subject": node["id"], "attributes": {"state": "Master"},
+                    "basis_refs": [material["source_ref"]],
+                }],
             })
         if rounds == 3:
-            return tools_reply("submit_topology_update", {"objects": [{
-                "node_ref": node["id"], "attributes": {"uncommitted_field": "value"},
-                "attribute_basis": {"uncommitted_field": ["ev:undelivered"]},
-            }]})
+            [feedback] = list(sdk_feedback(wire["messages"]).values())
+            assert feedback["status"] == "COMPLETED"
+            [confirmed] = feedback["results"]
+            assert confirmed["outcome"] == "ALREADY_EXISTS"
+            assert confirmed["assurance"] == "DETERMINISTIC"
+            assert confirmed["basis_indices"] == [0] and "changes" not in confirmed
+            return tools_reply("structure_update", {"assertions": [
+                {"kind": "attribute", "subject": node["id"], "attributes": attrs,
+                 "basis_refs": ["ev:undelivered"]}
+                for attrs in ({"state": "Master"}, {"uncommitted_field": "value"})
+            ]})
         [feedback] = list(sdk_feedback(wire["messages"]).values())
-        assert feedback["knowledge_committed"] is False
-        assert feedback["feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
-        assert "state" in node["agent_proposed_attributes"]
+        assert feedback["status"] == "REJECTED"
+        assert [(item["index"], item["outcome"], item["code"]) for item in feedback["results"]] == [
+            (0, "SOURCE_NOT_AUTHORIZED", "STRUCTURAL_SOURCE_UNAVAILABLE"),
+            (1, "SOURCE_NOT_AUTHORIZED", "STRUCTURAL_SOURCE_UNAVAILABLE"),
+        ]
+        assert "state" not in node.get("agent_proposed_attributes", ())
         assert node["version_ref"].startswith(node["id"] + "@")
         assert "uncommitted_field" not in node["attributes"]
         return tools_reply("return_result", {
@@ -184,9 +196,8 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
         assert sum(row.fact["kind"] == "raw_cli" for row in evidence) == 1
         assert all(row.capability == READ_CLI for row in evidence)
         node = next(row for row in graph.nodes.values() if row.object.identity.get("vrid") == "6")
-        assert {source.origin.value for source in node.attribute_sources["state"]} == {
-            "AGENT_PROPOSED", "OBSERVATION_DERIVED",
-        }
+        assert {source.origin.value for source in node.attribute_sources["state"]} == {"OBSERVATION_DERIVED"}
+        assert not any(key.endswith("uncommitted_field") for key in node.attributes)
     trace = DiagnosisTrace(result.case_id, store)
     trace.events[:] = list(result.diagnosis_trace)
     ref = "receipt:" + material["receipt_id"]

@@ -3,8 +3,10 @@
 import json
 import os
 from argparse import Namespace
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
+from sqlite3 import connect
 
 import pytest
 
@@ -14,10 +16,16 @@ from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
+from anthill.contracts.relations import ROUTE_HINT_PREFIX, RouteHintValue
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import CapabilityRegistry
-from anthill.network.cli_topology import extract_cli_topology, source_locator
+from anthill.network.cli_topology import (
+    extract_cli_topology,
+    scoped_public_ipv4_route,
+    source_locator,
+)
 from anthill.network.context import TopologyPool
+from anthill.network.raw_outputs import RawOutputStore
 from anthill.network.topology_query import TopologySelection, material_anchor, select_topology
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -55,8 +63,15 @@ def make_capture(tmp_path):
 
 
 def _attributes(writes, interface=None):
-    return {key: value for obj, fields, _ in writes if obj.identity.get("name") == interface
-            for key, value in fields.items()}
+    attrs = {}
+    for obj, fields, _ in writes:
+        if obj.identity.get("name") == interface:
+            for key, value in fields.items():
+                if key.startswith(ROUTE_HINT_PREFIX):
+                    attrs.setdefault(key, []).extend(value)
+                else:
+                    attrs[key] = value
+    return attrs
 
 
 def test_linux_addresses_preserve_scope_and_duplicate_identities_with_partial_output(make_capture):
@@ -140,12 +155,14 @@ def test_linux_gateway_table_and_reported_neighbor_mappings_are_local_clues(make
         b"blackhole 203.0.113.0/24\n"
     ))
     fields = _attributes(routes, "eth0")
-    assert fields["route_hints:main"] == [
+    assert [row["value"] for row in fields["route_hints:main"]] == [
         {"prefix": "0.0.0.0/0", "routing_context": "main",
          "out_interface": "eth0", "next_hop": "192.0.2.1"},
         {"prefix": "192.0.2.0/24", "routing_context": "main", "out_interface": "eth0"},
     ]
-    assert {row["next_hop"] for row in fields["route_hints:blue"]} == {"192.0.2.2", "192.0.2.3"}
+    assert {row["value"]["next_hop"] for row in fields["route_hints:blue"]} == {
+        "192.0.2.2", "192.0.2.3",
+    }
     _, neighbors = make_capture("ip neigh show dev eth0", (
         b"192.0.2.1 lladdr aa:bb:cc:dd:ee:ff STALE\n"
         b"192.0.2.2 dev eth0 INCOMPLETE\n"
@@ -179,10 +196,54 @@ def test_linux_gateway_table_and_reported_neighbor_mappings_are_local_clues(make
 def test_vendor_route_hints_preserve_context_and_all_observed_next_hops(make_capture, command, platform, stdout):
     _, writes = make_capture(command, stdout, platform=platform)
     attrs = _attributes(writes, "Eth0")
-    assert {row["next_hop"] for row in attrs["route_hints:blue"]} == {"192.0.2.1", "192.0.2.2"}
-    assert [row["next_hop"] for row in attrs["route_hints:red"]] == ["192.0.2.3"]
+    assert {row["value"]["next_hop"] for row in attrs["route_hints:blue"]} == {"192.0.2.1", "192.0.2.2"}
+    assert [row["value"]["next_hop"] for row in attrs["route_hints:red"]] == ["192.0.2.3"]
     assert not _attributes(writes, "Null0")
-    assert all(row["prefix"] == "203.0.113.0/24" for values in attrs.values() for row in values)
+    assert all(row["value"]["prefix"] == "203.0.113.0/24" for values in attrs.values() for row in values)
+
+
+def test_exact_public_route_proof_uses_only_complete_cited_p7_rows():
+    directory = ROOT / ".anthill/ctbench/c0-p7-live-20261209/run-01"
+    if not (directory / "state.sqlite3").is_file():
+        pytest.skip("Recorded P7 SDK, SQLite and raw archive required")
+    case_id = json.loads((directory / "run-01.json").read_bytes())["case_id"]
+    # Historical observation fixtures are immutable; do not open v13 as a v14 graph.
+    original = directory / "state.sqlite3"
+    with closing(connect(original.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (13,)
+        observations = [ObservationRecord.model_validate_json(payload) for (payload,) in db.execute(
+            "SELECT payload FROM observations WHERE case_id = ?", (case_id,),
+        )]
+    [row] = [row for row in observations if row.device == "CORE_SW_01"
+             and row.request.args.get("command") == "display ip routing-table"]
+    [stdout] = [ref for ref in row.raw_output_refs if ref.stream == "stdout"]
+    archive = RawOutputStore(directory / "state.sqlite3.raw_outputs", case_id)
+    data = archive.read_capture(stdout.digest, stdout.captured_bytes, account=lambda _: None)
+    expected = RouteHintValue(
+        prefix="0.0.0.0/0", routing_context="default",
+        next_hop="10.1.200.5", out_interface="Vlanif202",
+    )
+    witnesses = ((243, 268), (425, 527))
+    assert scoped_public_ipv4_route(row, stdout, data, [(0, 4096)], expected) == witnesses
+    assert scoped_public_ipv4_route(row, stdout, data, [(0, 451), (451, 4096)], expected) == witnesses
+    assert not scoped_public_ipv4_route(row, stdout, data, [(0, 451), (452, 4096)], expected)
+    assert not scoped_public_ipv4_route(row, stdout, data, [(425, 4096)], expected)
+    assert not scoped_public_ipv4_route(row, stdout, data, [(4096, len(data))], expected)
+    assert not scoped_public_ipv4_route(
+        row, stdout, data, [(0, 4096)], expected.model_copy(update={"next_hop": "10.1.200.6"}),
+    )
+    writes = extract_cli_topology(row, archive)
+    routes = _attributes(writes, "Vlanif202")["route_hints:default"]
+    assert len(routes) == 4
+    source_ranges = {
+        item["value"]["prefix"]: {
+            source_locator(locator)[2:] for source in item["sources"] for locator in source["refs"]
+        }
+        for item in routes
+    }
+    assert source_ranges[expected.prefix] == set(witnesses)
+    assert all((425, 527) not in spans for prefix, spans in source_ranges.items()
+               if prefix != expected.prefix)
 
 
 @pytest.mark.asyncio
@@ -212,22 +273,28 @@ async def test_q37_archived_outputs_write_minimal_topology_and_filter_revoked_so
                  for node in pool.nodes.values()}
     client = by_device["EMPLOYEE_WIFI_CLIENT02", "eth0"].attributes
     assert client["ip_addresses"][0]["address"] == "10.1.110.245/24"
-    assert client["route_hints:main"][0]["next_hop"] == "10.1.110.254"
+    assert client["route_hints:main"][0]["value"]["next_hop"] == "10.1.110.254"
     assert {row["ip"] for row in client["reported_neighbors"]} == {"10.1.110.253", "10.1.110.254"}
-    assert by_device["CORE_SW_01", "Vlanif202"].attributes["route_hints:default"][0]["prefix"] == "0.0.0.0/0"
+    assert (
+        by_device["CORE_SW_01", "Vlanif202"].attributes["route_hints:default"][0]["value"]["prefix"]
+        == "0.0.0.0/0"
+    )
     [default] = by_device["BJHQ_CSR1000V_GW_01", None].attributes["route_hints:default"]
-    assert default["next_hop"] == "100.100.100.254"
-    assert "out_interface" not in default
+    assert default["value"]["next_hop"] == "100.100.100.254"
+    assert "out_interface" not in default["value"]
 
     captures = store.raw_outputs(case_id)
     for node in pool.nodes.values():
-        for sources in node.attribute_sources.values():
-            for source in sources:
-                for locator in source.refs:
-                    origin, digest, start, end = source_locator(locator)
-                    [blob] = [item for item in observations[origin].raw_output_refs if item.stream == "stdout"]
-                    assert digest == blob.digest and 0 <= start < end <= blob.captured_bytes
-                    assert captures.read_range(digest, blob.captured_bytes, start, end).data.strip()
+        routes = [source["refs"] for key, items in node.attributes.items()
+                  if key.startswith(ROUTE_HINT_PREFIX) for item in items for source in item["sources"]]
+        assert all(not key.startswith(ROUTE_HINT_PREFIX) for key in node.attribute_sources)
+        ordinary = [source.refs for sources in node.attribute_sources.values() for source in sources]
+        for refs in (*routes, *ordinary):
+            for locator in refs:
+                origin, digest, start, end = source_locator(locator)
+                [blob] = [item for item in observations[origin].raw_output_refs if item.stream == "stdout"]
+                assert digest == blob.digest and 0 <= start < end <= blob.captured_bytes
+                assert captures.read_range(digest, blob.captured_bytes, start, end).data.strip()
 
     wire = json.loads((directory / "0013-request.json").read_bytes())
     view = json.loads(wire["messages"][-1]["content"])["context_pack"]["topology"]
@@ -238,6 +305,28 @@ async def test_q37_archived_outputs_write_minimal_topology_and_filter_revoked_so
     ledger = InMemoryEvidenceLedger()
     for record in evidence:
         ledger.append_once(record)
+
+    # One historical row losing its exact support must not revoke three sibling
+    # values or the independently reported interface.
+    core_interface = by_device["CORE_SW_01", "Vlanif202"]
+    route_key = "route_hints:default"
+    core_routes = core_interface.attributes[route_key]
+    assert len(core_routes) == 4
+    [core_default] = [row for row in core_routes if row["value"]["prefix"] == "0.0.0.0/0"]
+    [row_locator] = [ref for source in core_default["sources"] for ref in source["refs"]
+                     if source_locator(ref)[2:] == (425, 527)]
+    resolver = topology_source_lookup(
+        store, case, DiagnosisTrace(case_id, None), epoch, allow_text=True, scan_limit=1_048_576,
+    )
+    scoped = select_topology(
+        topology=pool, observations=tuple(observations.values()), ledger=ledger, epochs=epoch,
+        capabilities=CapabilityRegistry(()),
+        raw_material=lambda ref: None if ref == row_locator else resolver(ref),
+    )
+    [core_visible] = [node for node in scoped.nodes if node.id == core_interface.id]
+    assert {row["value"]["prefix"] for row in core_visible.attributes[route_key]} == {
+        row["value"]["prefix"] for row in core_routes if row is not core_default
+    }
 
     def permitted(row):
         return row.device != revoked

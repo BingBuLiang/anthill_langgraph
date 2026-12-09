@@ -10,7 +10,6 @@ from test_p3_s5_verification import claim, claim_rows, working_windows
 from test_runtime_p01 import events
 
 from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS
-from anthill.case.sqlite_store import SQLiteDomainStore
 
 ROOT = Path(__file__).resolve().parents[2]
 ARCHIVES = ROOT / ".anthill/ctbench"
@@ -44,7 +43,7 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
     replay_scripts, tmp_path, kind, decision
 ):
     from ctbench_p1 import response
-    from ctbench_p2_inputs import sdk_record, user_payload, window_key
+    from ctbench_p2_inputs import RecordedMaterialFixture, sdk_record, user_payload, window_key
     from run_p3_stabilization_replay import replay
 
     archive, start, states = history(kind)
@@ -52,7 +51,7 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
     historical_case = historical["case_id"]
     old_db = archive / "state.sqlite3"
     old_sha = sha256(old_db.read_bytes()).hexdigest()
-    source = SQLiteDomainStore(old_db, read_only=True)
+    source = RecordedMaterialFixture(old_db)
     with source.transaction(write=False) as tx:
         assert tx.get(historical_case).diagnosis_result.diagnostic_decision == "partial"
         old_events = tx.diagnosis_events(historical_case)

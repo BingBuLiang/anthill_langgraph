@@ -23,11 +23,16 @@ CLIENT, PEER = "CLIENT_A", "CLIENT_B"
 NEIGHBOR = "ip link show"
 ADDRESS = "192.0.2.10"
 ADDR = f"2: eth0: <UP>\n    inet {ADDRESS}/24 scope global eth0\n"
-UNKNOWN = "Local Interface: eth0\nRemote Device: Unresolved-Appliance\nRemote Interface: xe7\n"
+UNKNOWN = (
+    "Local Interface: eth0\nRemote Device: Unresolved-Appliance\nRemote Interface: xe7\n"
+    "Local eth0 reports reported port xe7 for Unresolved-Appliance in the local table.\n"
+)
 ROUTES = f"default via {ADDRESS} dev eth0\n"
 REPLIES = {
     (CLIENT, "ip addr"): ADDR, (PEER, "ip addr"): ADDR,
     (CLIENT, NEIGHBOR): UNKNOWN, (CLIENT, "ip route"): ROUTES,
+    (CLIENT, "ip addr show"): ADDR, (PEER, "ip addr show"): ADDR,
+    (CLIENT, "ip route show"): ROUTES,
 }
 
 
@@ -57,15 +62,18 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
                         "result": REPLIES[key]}
             return HTTPReply(200, json.dumps(body).encode())
 
-    catalog = {CLIENT: ("ip addr", "ip route", NEIGHBOR), PEER: ("ip addr",)}
+    catalog = {
+        CLIENT: ("ip addr", "ip route", "ip addr show", "ip route show", NEIGHBOR),
+        PEER: ("ip addr", "ip addr show"),
+    }
     client = Replay()
     monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: CTBenchEnvironment(client, 2, catalog))
     real_extract = read_coordinator.extract_cli_topology
 
     def optionally_extract(observation, archive):
-        if assistance == "none" or (
-            assistance == "partial" and observation.device == CLIENT
-            and observation.request.args["command"] == "ip addr"
+        command = observation.request.args["command"]
+        if (assistance == "none" and command in {"ip addr", "ip route"}) or (
+            assistance == "partial" and observation.device == CLIENT and command == "ip addr"
         ):
             return ()
         return real_extract(observation, archive)
@@ -74,14 +82,20 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
     roles = Counter()
     errors = []
     seen = {}
-    reverse = assistance == "agent-first"
+    deferred_parser = assistance != "full"
 
     def scoping(turn, payload, messages, tools):
         assert "structure_update" in tools and "claim" not in tools and "hypothesize" not in tools
         if turn == 1:
             reads = [_observe(CLIENT, NEIGHBOR)]
-            if not reverse:
-                reads += [_observe(CLIENT, "ip addr"), _observe(PEER, "ip addr"), _observe(CLIENT, "ip route")]
+            if assistance in {"full", "partial"}:
+                reads += [
+                    _observe(CLIENT, "ip addr"), _observe(PEER, "ip addr"),
+                    _observe(CLIENT, "ip route"),
+                ]
+            elif assistance == "none":
+                # This initial capture really arrives, but the test injects no Parser help.
+                reads.append(_observe(CLIENT, "ip addr"))
             return tools_reply(*reads[0], *reads[1:])
         if turn == 2:
             pack = payload["context_pack"]
@@ -93,55 +107,51 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
             known = {row["object"]["identity"].get("device"): row
                      for row in pack["topology"].get("nodes", ())
                      if row["object"]["identity"].get("name") == "eth0"}
-            if assistance == "none" or reverse:
+            if assistance in {"none", "agent-first"}:
                 assert not known
-            local = {"ref": "local", "object_type": "INTERFACE", "identity": {"device": CLIENT, "name": "eth0"}}
-            objects = [local, {
-                "ref": "remote", "object_type": "INTERFACE",
-                "identity": {"reporter": CLIENT, "reported_device": "Unresolved-Appliance", "name": "xe7"},
-            }]
-            for device in (CLIENT, PEER):
-                if reverse or (known.get(device) or {}).get("attributes", {}).get("ip_addresses"):
-                    continue
-                obj = local if device == CLIENT else {
-                    "object_type": "INTERFACE", "identity": {"device": device, "name": "eth0"},
-                }
-                obj["attributes"] = {"ip_addresses": [{
-                    "address": f"{ADDRESS}/24", "family": "ipv4", "address_scope": "global",
-                }]}
-                obj["attribute_basis"] = {"ip_addresses": [captures[device, "ip addr"]["source_ref"]]}
-                if device == PEER:
-                    obj["basis_refs"] = [captures[device, "ip addr"]["source_ref"]]
-                    objects.append(obj)
-            if assistance == "none":
-                objects.extend({
-                    "object_type": "DEVICE", "identity": {"device": device},
-                    "basis_refs": [captures[device, "ip addr"]["source_ref"]],
-                } for device in (CLIENT, PEER))
-                local["attributes"]["route_hints:main"] = [{
-                    "prefix": "0.0.0.0/0", "routing_context": "main",
-                    "next_hop": ADDRESS, "out_interface": "eth0",
-                }]
-                local["attribute_basis"]["route_hints:main"] = [captures[CLIENT, "ip route"]["source_ref"]]
+            elif assistance == "partial":
+                assert "ip_addresses" not in known[CLIENT].get("attributes", {})
             seen["initial_interface"] = (known.get(CLIENT) or {}).get("id")
             seen["scoping_receipt"] = unexpected["receipt_id"]
-            return tools_reply("structure_update", {
-                "basis_refs": [unexpected["source_ref"]], "objects": objects, "relations": [{
-                    "source": "local", "target": "remote", "relation_type": "NEIGHBOR_REPORTED",
-                }],
-            })
+            return tools_reply("structure_update", {"assertions": [{
+                "kind": "relation",
+                "subject": {"device": CLIENT, "type": "interface", "name": "eth0"},
+                "relation": "reported_remote_port",
+                "target": {
+                    "device": CLIENT, "type": "reported_port", "name": "xe7",
+                    "context": {"remote_label": "Unresolved-Appliance"},
+                },
+                "reason": "The local interface reports that remote label without identifying its owner.",
+                "basis_refs": [unexpected["source_ref"]],
+            }]})
         if turn == 3:
             update = _feedback(messages)
-            assert update["status"] == "COMMITTED", update
-            seen.update(local=update["refs"]["local"], remote=update["refs"]["remote"])
-            if reverse:
-                return tools_reply(*_observe(CLIENT, "ip addr"), _observe(PEER, "ip addr"), _observe(CLIENT, "ip route"))
+            assert update["status"] == "COMPLETED", update
+            [item] = update["results"]
+            assert item["outcome"] == "WRITTEN" and item["assurance"] == "GROUNDED_INTERPRETATION"
+            # Linux route/address captures are outside the new scoped assertion
+            # rule. Let a subsequent real Parser read supply those canonical
+            # fields rather than passing arbitrary facts as verified canon.
+            if assistance == "partial":
+                return tools_reply(*_observe(CLIENT, "ip addr show"))
+            if deferred_parser:
+                return tools_reply(
+                    *_observe(CLIENT, "ip addr show"), _observe(PEER, "ip addr show"),
+                    _observe(CLIENT, "ip route show"),
+                )
             return tools_reply("explore", {"mode": "GET_NEIGHBORS", "device": CLIENT})
-        if turn == 4 and reverse:
+        if turn == 4 and deferred_parser:
             return tools_reply("explore", {"mode": "GET_NEIGHBORS", "device": CLIENT})
         [edge] = _feedback(messages)["edges"]
-        seen["edge"] = edge["id"]
-        assert edge["relation_type"] == "NEIGHBOR_REPORTED"
+        [local] = [row for row in payload["context_pack"]["topology"]["nodes"]
+                   if row["object"] == edge["source_object"]]
+        seen.update(edge=edge["id"], local=local["id"])
+        assert edge["relation_type"] == "OPEN"
+        assert edge["open_semantics"] == {
+            "label": "reported_remote_port", "scope": {"remote_label": "Unresolved-Appliance"},
+        }
+        assert edge["relationship_guarantee"] == "OPEN_ASSOCIATION"
+        assert edge["target_object"]["object_type"] == "OPEN"
         return tools_reply("handoff", {"sufficiency": "PARTIAL",
                                        "summary": "The local interface reports an unresolved peer.",
                                        "unresolved": ["The adjacency beyond the reported remote label is unknown."]})
@@ -163,9 +173,9 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
             }})
         if turn == 3:
             path = payload["context_pack"]["evidence_access_feedback"]["path_result"]
-            assert path["completeness"] == "PARTIAL"
-            assert any(gap["reason"] == "IDENTITY_GAP" for gap in path["gaps"])
-            assert not any(chain.get("reaches_target", False) for chain in path["paths"])
+            assert path["completeness"] == "UNKNOWN"
+            assert not path.get("paths", ())
+            assert any(gap["reason"] == "RELATION_GAP" for gap in path["gaps"])
             return tools_reply("hypothesize", {"hypotheses": [{
                 "mechanism": "A missing upstream adjacency may explain the symptom.",
                 "rationale": "The reported remote label does not resolve the path.", "fault_targets": [CLIENT],
@@ -236,8 +246,10 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
         local = topology.nodes[seen["local"]]
         assert local.object.identity == {"device": CLIENT, "name": "eth0"}
         assert local.attributes["ip_addresses"][0]["address"] == f"{ADDRESS}/24"
-        assert local.attributes["route_hints:main"][0]["next_hop"] == ADDRESS
-        expected = {"AGENT_PROPOSED"} if assistance == "none" else {"OBSERVATION_DERIVED", "AGENT_PROPOSED"}
+        assert local.attributes["route_hints:main"][0]["value"]["next_hop"] == ADDRESS
+        expected = {"OBSERVATION_DERIVED"}
+        if assistance in {"none", "agent-first"}:
+            expected.add("AGENT_PROPOSED")
         assert {source.origin for source in (
             *local.sources, *(item for entries in local.attribute_sources.values() for item in entries),
         )} == expected
@@ -245,10 +257,13 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
             assert local.id == seen["initial_interface"]
         assert len(topology.nodes) == 5 and len(topology.edges) == 1
         edge = topology.edges[seen["edge"]]
-        assert edge.source == local.id and edge.target == seen["remote"]
+        assert edge.source == local.id and edge.relation_type == "OPEN"
+        assert edge.open_semantics.label == "reported_remote_port"
         assert edge.sources[0].origin == "AGENT_PROPOSED"
         assert edge.sources[0].refs == (f"receipt:{seen['scoping_receipt']}",)
-        assert topology.nodes[edge.target].object.identity["reported_device"] == "UNRESOLVED-APPLIANCE"
+        remote = topology.nodes[edge.target].object
+        assert remote.identity == {"device": CLIENT, "local_id": "xe7"}
+        assert remote.scope == {"remote_label": "Unresolved-Appliance"}
         first = tx.observations(result.case_id)[0]
     restored = await VerificationCaseApplication(
         environment=CTBenchEnvironment(client, 2, catalog),

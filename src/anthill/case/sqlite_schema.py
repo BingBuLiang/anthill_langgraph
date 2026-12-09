@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 """Current Case topology. Previous Case schemas require their original Anthill version."""
 
 SCHEMA = """

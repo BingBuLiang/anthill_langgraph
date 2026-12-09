@@ -1,9 +1,10 @@
 """Canonical nodes and edges for the current Case topology."""
 
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from hashlib import sha256
 from json import dumps
-from typing import Self
+from typing import Self, overload
 
 from pydantic import Field, JsonValue, model_validator
 
@@ -14,10 +15,17 @@ from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import VersionAnchor
 from anthill.contracts.relations import (
     RELATION_SPECS,
+    ROUTE_HINT_PREFIX,
     NetworkRelationType,
+    OpenTopologyObject,
+    OpenTopologyRelation,
     RelationInput,
+    RelationOrigin,
+    RouteHintItem,
     TopologyEdge,
     TopologyNode,
+    TopologyObjectRef,
+    TopologyRelationType,
     TopologySource,
     object_fingerprint,
     require_relation_endpoints,
@@ -28,9 +36,21 @@ type MaterialAnchor = Callable[[str], VersionAnchor | None]
 type ObservedAttributes = tuple[ObjectRef | RelationInput, dict[str, JsonValue], TopologySource]
 
 
-def canonical_object(ref: ObjectRef) -> ObjectRef:
-    """Normalize the catalog identity, including supported local namespaces."""
-    if ref.object_type is ObjectType.INTERFACE and set(ref.identity) == {"reporter", "reported_device", "name"}:
+@overload
+def canonical_object(ref: ObjectRef) -> ObjectRef: ...
+
+
+@overload
+def canonical_object(ref: OpenTopologyObject) -> OpenTopologyObject: ...
+
+
+def canonical_object(ref: TopologyObjectRef) -> TopologyObjectRef:
+    """Normalize catalog identity; do not route OPEN through the global object catalog."""
+    if isinstance(ref, OpenTopologyObject):
+        return OpenTopologyObject.model_validate(ref.model_dump())
+    if ref.object_type is ObjectType.INTERFACE and set(ref.identity) == {
+        "reporter", "reported_device", "name",
+    }:
         reporter = ref.identity["reporter"].strip().upper()
         reported = ref.identity["reported_device"].strip().upper()
         name = ref.identity["name"].strip()
@@ -65,10 +85,100 @@ def topology_id(kind: str, case_id: str, *identity: object) -> str:
 
 
 def _sources(*values: TopologySource) -> tuple[TopologySource, ...]:
-    keyed = {
-        (item.origin, tuple(sorted(item.refs))): item for item in values
-    }
+    keyed: dict[tuple[str, tuple[str, ...], str], TopologySource] = {}
+    for item in values:
+        guarantee = item.validation
+        key = (
+            item.origin.value, tuple(sorted(item.refs)),
+            dumps(guarantee.model_dump(mode="json"), sort_keys=True)
+            if guarantee is not None else "",
+        )
+        # The same material/guarantee does not gain another independent source
+        # because a later tool call named it again.
+        keyed.setdefault(key, item)
     return tuple(keyed[key] for key in sorted(keyed))
+
+
+def _route_value(item: RouteHintItem) -> str:
+    return item.value.model_dump_json(exclude_none=True)
+
+
+def _route_items(value: JsonValue) -> tuple[RouteHintItem, ...]:
+    if not isinstance(value, list) or not value:
+        raise ValueError("route hints require a non-empty list of sourced records")
+    rows = tuple(RouteHintItem.model_validate(item) for item in value)
+    if len({_route_value(row) for row in rows}) != len(rows):
+        raise ValueError("duplicate route record")
+    return rows
+
+
+def semantic_attributes(entity: TopologyNode | TopologyEdge) -> dict[str, JsonValue]:
+    """Compare values, not inline supporting material, for investigation progress."""
+    return semantic_attribute_values(entity.attributes)
+
+
+def semantic_attribute_values(attributes: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Apply the same value-only comparison to an authorized query projection."""
+    return {
+        name: [row["value"] for row in value]
+        if name.startswith(ROUTE_HINT_PREFIX) else value
+        for name, value in attributes.items()
+    }
+
+
+def _check_route_target(node: TopologyNode, name: str, item: RouteHintItem) -> None:
+    if (
+        not name.startswith(ROUTE_HINT_PREFIX)
+        or name.removeprefix(ROUTE_HINT_PREFIX) != item.value.routing_context
+    ):
+        raise ContractViolation("TOPOLOGY_ROUTE_CONTEXT_MISMATCH")
+    if (
+        node.object.object_type != (
+            ObjectType.DEVICE if item.value.out_interface is None else ObjectType.INTERFACE
+        )
+        or (item.value.out_interface is not None
+            and node.object.identity.get("name") != item.value.out_interface)
+    ):
+        raise ContractViolation("TOPOLOGY_ROUTE_INTERFACE_MISMATCH")
+
+
+def _route_support_key(source: TopologySource) -> tuple[str, ...]:
+    if source.validation is not None and source.validation.rule == "cli_route_record:v1":
+        return tuple(sorted(source.validation.locators))
+    if source.origin is RelationOrigin.OBSERVATION_DERIVED:
+        return tuple(sorted(source.refs))
+    return (source.origin.value, *sorted(source.refs))
+
+
+def _route_supports(*values: TopologySource) -> tuple[TopologySource, ...]:
+    by_record: dict[tuple[str, ...], TopologySource] = {}
+    for value in values:
+        by_record.setdefault(_route_support_key(value), value)
+    return tuple(by_record.values())
+
+
+def _edge_identity(
+    kind: TopologyRelationType, open_semantics: OpenTopologyRelation | None,
+) -> tuple[str, bool]:
+    if kind == "OPEN" and open_semantics is not None:
+        return open_semantics.semantic_key, True
+    if isinstance(kind, NetworkRelationType) and open_semantics is None:
+        return kind.value, RELATION_SPECS[kind].directed
+    raise ValueError("only OPEN relationships require an open semantics descriptor")
+
+
+def _check_endpoints(
+    kind: TopologyRelationType, source: TopologyObjectRef, target: TopologyObjectRef,
+) -> None:
+    if kind == "OPEN":
+        if object_fingerprint(source) == object_fingerprint(target):
+            raise ValueError("a topology edge requires distinct endpoints")
+        if any("reporter" in item.identity for item in (source, target)):
+            raise ValueError("a report-local endpoint requires its canonical reporting relation")
+        return
+    if not isinstance(source, ObjectRef) or not isinstance(target, ObjectRef):
+        raise ValueError("canonical relationships require canonical endpoints")
+    require_relation_endpoints(kind, source, target)
 
 
 def compare_sources(
@@ -105,6 +215,8 @@ def update_attributes(
     bases = dict(entity.attribute_sources)
     conflicts = []
     for name, (value, source) in values.items():
+        if name.startswith(ROUTE_HINT_PREFIX):
+            raise ContractViolation("TOPOLOGY_ROUTE_HINT_REQUIRES_RECORD")
         old_sources = bases.get(name, ())
         if not old_sources:
             attributes[name], bases[name] = value, (source,)
@@ -135,21 +247,45 @@ class TopologyPool(StrictModel):
     @model_validator(mode="after")
     def validate_graph(self) -> Self:
         for key, node in self.nodes.items():
-            if key != node.id or canonical_object(node.object) != node.object or self.node_id(node.object) != key:
+            if (
+                key != node.id or canonical_object(node.object) != node.object
+                or self.node_id(node.object) != key
+            ):
                 raise ValueError("topology node identity mismatch")
         for key, edge in self.edges.items():
             if key != edge.id or edge.source not in self.nodes or edge.target not in self.nodes:
                 raise ValueError("topology edge identity or endpoint mismatch")
             source, target = self.endpoints(edge)
-            require_relation_endpoints(edge.relation_type, source, target)
-            if self.edge_id(edge.relation_type, edge.source, edge.target) != key:
+            _check_endpoints(edge.relation_type, source, target)
+            if edge.open_semantics is not None and (
+                OpenTopologyRelation.model_validate(edge.open_semantics.model_dump())
+                != edge.open_semantics
+            ):
+                raise ValueError("noncanonical open relationship")
+            if self.edge_id(
+                edge.relation_type, edge.source, edge.target, open_semantics=edge.open_semantics,
+            ) != key:
                 raise ValueError("topology edge key mismatch")
         for entity in (*self.nodes.values(), *self.edges.values()):
+            route_keys = {name for name in entity.attributes if name.startswith(ROUTE_HINT_PREFIX)}
             if (
-                not entity.sources or not entity.attributes.keys() <= entity.attribute_sources.keys()
-                or any(not name.strip() or not sources for name, sources in entity.attribute_sources.items())
+                not entity.sources
+                or not (entity.attributes.keys() - route_keys) <= entity.attribute_sources.keys()
+                or any(
+                    not name.strip() or not sources or name.startswith(ROUTE_HINT_PREFIX)
+                    for name, sources in entity.attribute_sources.items()
+                )
             ):
                 raise ValueError("topology attributes require source references")
+            if route_keys and not isinstance(entity, TopologyNode):
+                raise ValueError("only local objects can report route hints")
+            if isinstance(entity, TopologyNode):
+                for name in route_keys:
+                    try:
+                        for item in _route_items(entity.attributes[name]):
+                            _check_route_target(entity, name, item)
+                    except ContractViolation as exc:
+                        raise ValueError(str(exc)) from exc
         return self
 
     def fingerprints(self) -> dict[str, str]:
@@ -166,9 +302,9 @@ class TopologyPool(StrictModel):
         for table, old_table in ((self.nodes, previous.nodes), (self.edges, previous.edges)):
             for ref, entity in table.items():
                 old = old_table.get(ref)
-                fields = set(entity.attribute_sources)
+                fields = set(entity.attribute_sources) | entity.attributes.keys()
                 if old is not None:
-                    fields.update(old.attribute_sources)
+                    fields.update(old.attribute_sources.keys() | old.attributes.keys())
                     fields = {
                         name for name in fields
                         if entity.attribute_sources.get(name) != old.attribute_sources.get(name)
@@ -185,22 +321,26 @@ class TopologyPool(StrictModel):
             return "", object_fingerprint(self.nodes[ref].object)
         edge = self.edges[ref]
         endpoints = tuple(map(object_fingerprint, self.endpoints(edge)))
-        if not RELATION_SPECS[edge.relation_type].directed:
+        if not edge.directed:
             endpoints = tuple(sorted(endpoints))
-        return edge.relation_type.value, *endpoints
+        return edge.semantic_relation, *endpoints
 
-    def node_id(self, ref: ObjectRef) -> str:
+    def node_id(self, ref: TopologyObjectRef) -> str:
         return topology_id("node", self.case_id, object_fingerprint(ref))
 
-    def edge_id(self, kind: NetworkRelationType, source: str, target: str) -> str:
-        endpoints = (source, target) if RELATION_SPECS[kind].directed else sorted((source, target))
-        return topology_id("edge", self.case_id, kind, *endpoints)
+    def edge_id(
+        self, kind: TopologyRelationType, source: str, target: str, *,
+        open_semantics: OpenTopologyRelation | None = None,
+    ) -> str:
+        meaning, directed = _edge_identity(kind, open_semantics)
+        endpoints = (source, target) if directed else sorted((source, target))
+        return topology_id("edge", self.case_id, meaning, *endpoints)
 
-    def endpoints(self, edge: TopologyEdge) -> tuple[ObjectRef, ObjectRef]:
+    def endpoints(self, edge: TopologyEdge) -> tuple[TopologyObjectRef, TopologyObjectRef]:
         return self.nodes[edge.source].object, self.nodes[edge.target].object
 
     def put_node(
-        self, ref: ObjectRef, material: TopologySource,
+        self, ref: TopologyObjectRef, material: TopologySource,
     ) -> TopologyNode:
         ref = canonical_object(ref)
         identity = self.node_id(ref)
@@ -214,24 +354,87 @@ class TopologyPool(StrictModel):
         return updated
 
     def put_edge(
-        self, kind: NetworkRelationType, source: str, target: str, material: TopologySource,
+        self, kind: TopologyRelationType, source: str, target: str, material: TopologySource, *,
+        open_semantics: OpenTopologyRelation | None = None,
     ) -> TopologyEdge:
         if source not in self.nodes or target not in self.nodes:
             raise ContractViolation("TOPOLOGY_ENDPOINT_UNAVAILABLE")
-        require_relation_endpoints(kind, self.nodes[source].object, self.nodes[target].object)
-        if not RELATION_SPECS[kind].directed:
+        _check_endpoints(kind, self.nodes[source].object, self.nodes[target].object)
+        _, directed = _edge_identity(kind, open_semantics)
+        if not directed:
             source, target = sorted((source, target))
-        identity = self.edge_id(kind, source, target)
+        identity = self.edge_id(kind, source, target, open_semantics=open_semantics)
         edge = self.edges.get(identity)
         sources = _sources(*edge.sources, material) if edge else (material,)
         updated = (
             edge.model_copy(update={"sources": sources}) if edge
             else TopologyEdge(
-                id=identity, source=source, target=target, relation_type=kind, sources=sources,
+                id=identity, source=source, target=target, relation_type=kind,
+                open_semantics=open_semantics, sources=sources,
             )
         )
         self.edges[identity] = updated
         return updated
+
+    def put_route_hint(
+        self, node_id: str, key: str, item: RouteHintItem,
+    ) -> TopologyNode:
+        """Merge one independently supported record without rewriting sibling supports."""
+        current = self.nodes[node_id]
+        _check_route_target(current, key, item)
+        rows = list(_route_items(current.attributes[key])) if key in current.attributes else []
+        identity = _route_value(item)
+        for index, existing in enumerate(rows):
+            if _route_value(existing) != identity:
+                continue
+            # A second wrapper for the same archive lines is not independent support.
+            merged = _route_supports(*existing.sources, *item.sources)
+            if merged == existing.sources:
+                return current
+            rows[index] = existing.model_copy(update={"sources": merged})
+            break
+        else:
+            rows.append(item)
+        updated = current.model_copy(update={
+            "attributes": {
+                **current.attributes,
+                key: [row.model_dump(mode="json", exclude_none=True) for row in rows],
+            },
+        })
+        self.nodes[node_id] = updated
+        return updated
+
+    def _ingest_route_snapshot(
+        self, node_id: str, key: str, incoming: Sequence[RouteHintItem], locate: MaterialAnchor,
+    ) -> None:
+        """Apply a newer bounded Parser snapshot only within its own route context."""
+        node = self.nodes[node_id]
+        if key in node.attributes:
+            existing = _route_items(node.attributes[key])
+            old_sources = tuple(source for item in existing for source in item.sources)
+            # The normal read Parser supplies one bounded list from one capture.
+            # Honor its prior temporal replacement behavior only when the lists are
+            # comparable. Direct Agent repair is never an entire-list update.
+            chronological = {
+                compare_sources(old_sources, source, locate)
+                for item in incoming for source in item.sources
+            }
+            if chronological == {-1}:
+                return
+            if chronological == {1}:
+                present = {_route_value(item) for item in incoming}
+                kept: list[JsonValue] = [
+                    item.model_dump(mode="json", exclude_none=True) for item in existing
+                    if _route_value(item) in present
+                ]
+                attrs = dict(node.attributes)
+                if kept:
+                    attrs[key] = kept
+                else:
+                    attrs.pop(key)
+                self.nodes[node_id] = node.model_copy(update={"attributes": attrs})
+        for item in incoming:
+            self.put_route_hint(node_id, key, item)
 
     def ingest(
         self, relations: Sequence[RelationInput], *,
@@ -249,20 +452,33 @@ class TopologyPool(StrictModel):
                 updated.put_node(relation.target_object, relation.material).id,
                 relation.material,
             )
+        pending_routes: dict[tuple[str, str], list[RouteHintItem]] = defaultdict(list)
         for target, values, source in attributes:
             if isinstance(target, RelationInput):
                 left = updated.node_id(canonical_object(target.source_object))
                 right = updated.node_id(canonical_object(target.target_object))
                 entity = updated.edges[updated.edge_id(target.relation_type, left, right)]
-                table = updated.edges
             else:
                 entity = updated.put_node(target, source)
-                table = updated.nodes
             if values:
                 if locate is None:
                     raise ContractViolation("TOPOLOGY_MATERIAL_ANCHOR_REQUIRED")
-                merged, bases, _ = update_attributes(
-                    entity, {name: (value, source) for name, value in values.items()}, locate,
-                )
-                table[entity.id] = entity.model_copy(update={"attributes": merged, "attribute_sources": bases})
+                ordinary = {}
+                for name, value in values.items():
+                    if name.startswith(ROUTE_HINT_PREFIX):
+                        if not isinstance(entity, TopologyNode):
+                            raise ContractViolation("TOPOLOGY_ROUTE_INTERFACE_MISMATCH")
+                        pending_routes[entity.id, name].extend(_route_items(value))
+                    else:
+                        ordinary[name] = (value, source)
+                if ordinary:
+                    merged, bases, _ = update_attributes(entity, ordinary, locate)
+                    replacement = {"attributes": merged, "attribute_sources": bases}
+                    if isinstance(entity, TopologyNode):
+                        updated.nodes[entity.id] = entity.model_copy(update=replacement)
+                    else:
+                        updated.edges[entity.id] = entity.model_copy(update=replacement)
+        if locate is not None:
+            for (node_id, name), items in pending_routes.items():
+                updated._ingest_route_snapshot(node_id, name, items, locate)
         return updated

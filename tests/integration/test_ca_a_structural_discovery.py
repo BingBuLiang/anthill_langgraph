@@ -3,6 +3,7 @@
 import json
 from argparse import Namespace
 from pathlib import Path
+from sqlite3 import connect
 
 import httpx
 import openai
@@ -14,8 +15,10 @@ from test_r1_multihop_integration import SEED, TRANSIT, _checked_wire, _environm
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.network import READ_CLI
+from anthill.contracts.observations import ObservationRecord
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment, capture_commands
+from anthill.network.raw_outputs import RawOutputStore
 from scripts.run_ctbench import _diagnose
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,10 +33,13 @@ FIND_GATEWAY = ("explore", {"mode": "FIND_ADDRESS", "address": "10.1.110.254"})
 
 def archived_envelopes(directory, *, select):
     case_id = json.loads((directory / f"{directory.name}.json").read_bytes())["case_id"]
-    source = SQLiteDomainStore(directory / "state.sqlite3", read_only=True)
-    with source.transaction(write=False) as tx:
-        observations = tx.observations(case_id)
-    archive = source.raw_outputs(case_id)
+    original = directory / "state.sqlite3"
+    with connect(original.resolve().as_uri() + "?mode=ro&immutable=1", uri=True) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (13,)
+        observations = [ObservationRecord.model_validate_json(payload) for (payload,) in db.execute(
+            "SELECT payload FROM observations WHERE case_id = ? ORDER BY rowid", (case_id,),
+        )]
+    archive = RawOutputStore(directory / "state.sqlite3.raw_outputs", case_id)
     replies = {}
     for row in observations:
         if not select(row):
@@ -205,21 +211,24 @@ async def test_scoping_refines_an_address_from_delivered_material_after_empty_qu
             assert cached["status"] == "REUSED_QUERY" and not cached.get("new_knowledge", False)
             assert "currently accessible topology" in cached["interpretation"]
             [window] = payload["evidence_working_set"]
-            return runtime.tools_reply("structure_update", {"objects": [{
-                "object_type": "INTERFACE", "identity": {"device": SEED, "name": "eth0"},
+            return runtime.tools_reply("structure_update", {"assertions": [{
+                "kind": "object", "subject": {"device": SEED, "type": "interface", "name": "eth0"},
                 "basis_refs": [window["source_ref"]],
-                "attributes": {
-                    "ip_addresses": [{"address": f"{address}/24", "routing_context": "blue"}],
-                },
+                "attributes": {"reported_local_address": f"{address}/24"},
+                "reason": "The cited observation explicitly states the local interface and address.",
             }]})
         if turn == 5:
-            assert feedback["call-0"]["status"] == "COMMITTED"
+            assert feedback["call-0"]["results"][0]["outcome"] == "WRITTEN"
             return runtime.tools_reply(*find)
         current = feedback["call-0"]["evidence_access_feedback"]
         assert current["status"] == "OK"
-        [match] = current["nodes"]
+        # An open association does not become a verified address in the
+        # caller's queried VRF, but the newly written graph invalidates reuse.
+        assert current["nodes"] == [] and current["gap"] == "NO_MATCH_IN_VISIBLE_KNOWLEDGE"
+        [match] = [node for node in payload["context_pack"]["topology"]["nodes"]
+                   if node["object"]["identity"].get("name") == "eth0"]
         assert match["object"]["identity"] == {"device": SEED, "name": "eth0"}
-        assert match["attribute_sources"]["ip_addresses"]
+        assert match["attributes"]["open:reported_local_address"] == f"{address}/24"
         return runtime.tools_reply("handoff", {
             "sufficiency": "PARTIAL", "summary": "Identified the local interface address.",
             "unresolved": ["No path to the second device has been established."],

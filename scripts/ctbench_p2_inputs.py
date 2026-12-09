@@ -1,15 +1,20 @@
 """Read-only provenance for the Q1 cognitive collaboration experiments."""
 
 import json
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from sqlite3 import Row, connect
+from types import SimpleNamespace
 
 from ctbench_p1 import HISTORICAL_RUN, frozen_observations
 
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.case.sqlite_schema import SCHEMA_VERSION
+from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CONFIG_CAPTURE, SCOPED_CONFIG
+from anthill.network.raw_outputs import RawOutputStore
 
 ROOT = Path(__file__).resolve().parents[1]
 QUESTION = ROOT / "CTBench_question/q1_full_question_information.json"
@@ -39,9 +44,51 @@ def tool_calls(wire: dict) -> list[tuple[str, dict]]:
             for call in message.get("tool_calls", ())]
 
 
+@contextmanager
+def recorded_fixture_db(path: Path):
+    """Open checkpointed, immutable input rows for an offline recording test."""
+    path = path.resolve()
+    wal = path.with_name(f"{path.name}-wal")
+    if not path.is_file() or (wal.exists() and wal.stat().st_size):
+        raise ValueError("Offline replay needs a closed, checkpointed historical database")
+    with closing(connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        db.execute("PRAGMA query_only = ON")
+        db.row_factory = Row
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version not in {13, SCHEMA_VERSION}:
+            raise ValueError(f"Unsupported offline fixture schema: {version}")
+        yield db, version
+
+
+class RecordedMaterialFixture:
+    """Narrow view of frozen fixture material, never a writable or historical graph store."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path.resolve()
+
+    def raw_outputs(self, case_id: str) -> RawOutputStore:
+        return RawOutputStore(self.path.with_name(f"{self.path.name}.raw_outputs"), case_id)
+
+    @contextmanager
+    def transaction(self, *, write: bool = True):
+        if write:
+            raise ValueError("Offline replay cannot update original recorded inputs")
+        with recorded_fixture_db(self.path) as (db, _):
+            tx = DomainTransaction(db, raw_for=self.raw_outputs)
+            yield SimpleNamespace(**{name: getattr(tx, name) for name in (
+                "get", "scope", "observation", "observations", "evidence", "invalidations",
+                "span", "diagnosis_events", "budget",
+            )})
+
+    # Use the exact existing permission and byte-verification checks. Neither
+    # method needs topology rows, writable state, or any v13 serialization into v14.
+    authorized_raw_ref = SQLiteDomainStore.authorized_raw_ref
+    read_raw_output = SQLiteDomainStore.read_raw_output
+
+
 def load_material() -> tuple[tuple[dict, ...], dict, dict]:
     actions = frozen_observations(ROOT / HISTORICAL_RUN)
-    source = SQLiteDomainStore(ROOT / HISTORICAL_RUN.parent / "state.sqlite3", read_only=True)
+    source = RecordedMaterialFixture(ROOT / HISTORICAL_RUN.parent / "state.sqlite3")
     case = json.loads((ROOT / HISTORICAL_RUN.parent / "run-03.json").read_bytes())["case_id"]
     with source.transaction(write=False) as tx:
         observations = {(row.device, row.request.args.get("command")): row
@@ -134,7 +181,7 @@ class ArchivedFeedback:
 
 def load_archived_feedback(stdout: dict) -> ArchivedFeedback:
     case = json.loads((ARCHIVE / "result.json").read_bytes())["case_id"]
-    store = SQLiteDomainStore(ARCHIVE / "state.sqlite3", read_only=True)
+    store = RecordedMaterialFixture(ARCHIVE / "state.sqlite3")
     with store.transaction(write=False) as tx:
         trace = tx.diagnosis_events(case)
     [saved] = [e["payload"] for e in trace if e["kind"] == "verification_report"]

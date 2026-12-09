@@ -13,9 +13,10 @@ async def test_handoff_carries_canonical_node_references(tmp_path, monkeypatch, 
     def finish(payload):
         [evidence] = payload["context_pack"]["evidence_summary"]
         return {
-            "submit_topology_update": {"objects": [{
-                "object_type": "DEVICE", "identity": {"device": "CE"},
+            "structure_update": {"assertions": [{
+                "kind": "object", "subject": {"device": "CE", "type": "device"},
                 "attributes": {"protocol": "BGP"}, "basis_refs": [evidence["evidence_id"]],
+                "reason": "The cited local BGP observation identifies the relevant protocol.",
             }]},
             "return_result": {
                 "summary": "A peer lead was observed.", "unresolved": ["Peer identity"],
@@ -28,7 +29,7 @@ async def test_handoff_carries_canonical_node_references(tmp_path, monkeypatch, 
     scoping = pack["scoping_result"]
     [node] = [row for row in pack["topology"]["nodes"] if row["object"]["object_type"] == "DEVICE"]
     assert node["id"] in scoping["topology_refs"]
-    assert node["attributes"] == {"protocol": "BGP"}
+    assert node["attributes"] == {"open:protocol": "BGP"}
     assert not {"relations", "discovered_objects", "suggested_next_steps"} & scoping.keys()
     assert scoping["summary"] == "A peer lead was observed."
     assert scoping["unresolved"] == ["Peer identity"]

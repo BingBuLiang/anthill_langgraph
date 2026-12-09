@@ -11,6 +11,7 @@ from collections import defaultdict
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
+from sqlite3 import connect
 from stat import S_IMODE
 from types import SimpleNamespace
 
@@ -24,13 +25,14 @@ from anthill.case.orchestration.scoping_runner import _ScopingPass
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import ContractViolation
+from anthill.contracts.observations import ObservationRecord
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.entrypoints.cli import main as cli_main
 from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
 from anthill.network.cli_topology import source_locator
-from anthill.network.raw_outputs import RawOutputError
+from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 
 ROOT = Path(__file__).resolve().parents[2]
 CAPTURES = ROOT / "CTBench_question" / "37"
@@ -102,11 +104,15 @@ class ArchiveReplay:
     def __init__(self, additional):
         self.names = {entry.name.upper(): entry for entry in CAPTURES.iterdir() if entry.is_dir()}
         historical_case = read_json(RUN / "run-03.json")["case_id"]
-        source = SQLiteDomainStore(RUN / "state.sqlite3", read_only=True)
-        archive = source.raw_outputs(historical_case)
+        # Fixture source, not a current Case: old graph payloads are never
+        # opened or migrated by the v14 application.
+        original = RUN / "state.sqlite3"
+        archive = RawOutputStore(RUN / "state.sqlite3.raw_outputs", historical_case)
         self.envelopes = {}
-        with source.transaction(write=False) as tx:
-            for row in tx.observations(historical_case):
+        with connect(original.as_uri() + "?mode=ro&immutable=1", uri=True) as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (13,)
+            for (payload,) in db.execute("SELECT payload FROM observations WHERE case_id = ?", (historical_case,)):
+                row = ObservationRecord.model_validate_json(payload)
                 metadata = row.payload["http_body_capture"]
                 body = archive.read_capture(
                     metadata["digest"], metadata["captured_bytes"], account=lambda _: None,
@@ -308,10 +314,18 @@ async def test_run03_history_reaches_http_without_redelivery(tmp_path, monkeypat
         old = sdk("request", cut)
         assert [row["role"] for row in old["messages"]] == ["system", "user"]
         assert [row["role"] for row in actual["messages"]] == [row["role"] for row in reference["messages"]]
-        assert actual["messages"][0] == reference["messages"][0]
-        assert {key: actual[key] for key in ("model", "thinking", "temperature", "max_tokens", "tools")} == {
-            key: reference[key] for key in ("model", "thinking", "temperature", "max_tokens", "tools")
-        }
+        # K3 changes only Initial's effective structure contract and its
+        # corresponding prompt. All other controls and tools stay frozen.
+        assert actual["messages"][0]["content"].startswith("# Scoping Agent")
+        for key in ("model", "thinking", "temperature", "max_tokens"):
+            assert actual[key] == reference[key]
+        actual_tools = {t["function"]["name"]: t for t in actual["tools"]}
+        reference_tools = {t["function"]["name"]: t for t in reference["tools"]}
+        assert set(actual_tools) == set(reference_tools)
+        if "structure_update" in actual_tools:
+            assert "assertions" in actual_tools["structure_update"]["function"]["parameters"]["properties"]
+        for tool_name in set(actual_tools) - {"structure_update", "handoff", "explore"}:
+            assert actual_tools[tool_name] == reference_tools[tool_name]
         old_results = tool_rows(reference["messages"])
         new_results = tool_rows(actual["messages"])
         assert len(new_results) == history_len
@@ -417,7 +431,7 @@ async def test_frozen_nonseed_batch_uses_only_two_physical_reads(
         "R4-C-1": ["SCOPING_NETWORK_READ_LIMIT"] * 2,
         "R4-C-2": ["SCOPING_NETWORK_READ_LIMIT"] * 2,
         "R6-C-1": ["SCOPING_NETWORK_READ_LIMIT"] * 2,
-        "R6-C-2": ["TOPOLOGY_REF_UNAVAILABLE"],
+        "R6-C-2": ["INVALID_TOOL_ARGUMENTS"],  # Frozen obsolete graph envelope: Initial no longer accepts it.
     }.get(sample, [])
     if sample == "R4-D-2":
         [reused] = events(result, "scoping_read_reused")
@@ -442,7 +456,7 @@ async def test_frozen_nonseed_batch_uses_only_two_physical_reads(
         starting_calls = opening_workbench["remaining_resources"]["LLM_CALL"]
         [count_audit] = [event["payload"] for event in result.diagnosis_trace
                          if "private_interaction_record_limit" in event["payload"]]
-        assert count_audit["private_interaction_record_limit"] == 8 * starting_calls == 64
+        assert count_audit["private_interaction_record_limit"] == 12 * starting_calls == 96
         calls = events(result, "llm_started")
         assert len(calls) == len(events(result, "model_response_acknowledged")) == 7
         assert [entry["sdk_body_sha256"] for entry in calls] == [digest for _, digest in received]

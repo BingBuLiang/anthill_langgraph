@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from json import dumps, loads
 from math import isfinite
+from re import fullmatch
 from sqlite3 import Error as SQLiteError
 
 from pydantic import JsonValue, ValidationError
@@ -19,12 +20,22 @@ from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
 from anthill.contracts.evidence_access import EvidenceAction
 from anthill.contracts.scoping import (
-    ScopingTopologyUpdate,
     ScopingGoal,
     ScopingInspectEvidence,
     ScopingResult,
     ScopingReturnResult,
     ScopingReturnTrigger,
+    ScopingTopologyUpdate,
+)
+from anthill.contracts.topology_update import (
+    MAX_STRUCTURAL_ASSERTIONS,
+    MAX_STRUCTURAL_ITEM_BYTES,
+    ScopingStructuralAssertions,
+    StructuralAssertion,
+    StructuralAssertionArguments,
+    StructuralAssertionOutcome,
+    structural_assertion_result,
+    validate_structural_assertion,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import (
@@ -45,11 +56,12 @@ from anthill.diagnosis.scoping.native_tools import (
     scoping_native_action,
     scoping_native_tools,
 )
+from anthill.infrastructure.agent_backends.model_debug import scoping_assertion_private_bound
 from anthill.knowledge.skills import SkillSessionState
+from anthill.network.cli_topology import source_locator
 from anthill.network.frr import READ_LLDP_NEIGHBORS
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
-
 
 SCOPING_ROLE = "diagnosis.scoping"
 MAX_NO_PROGRESS = 2
@@ -64,6 +76,11 @@ _EVIDENCE_BUDGET_ERRORS = {
         BudgetResource.MODEL_RAW_BYTES, BudgetResource.EVIDENCE_ACCESS, BudgetResource.ARCHIVE_SCAN_BYTES,
     )
 }
+_ASSERTION_SCHEMA = StructuralAssertionArguments.model_json_schema()
+_ASSERTION_ITEM_SCHEMA = {
+    **_ASSERTION_SCHEMA["properties"]["assertions"]["items"], "$defs": _ASSERTION_SCHEMA["$defs"],
+}
+_PARSER_UPDATE_EXAMPLES = 4
 
 
 def _scoping_issue(
@@ -77,6 +94,121 @@ def _scoping_issue(
     }
     payload.update(extra)
     return payload
+
+
+def _assertion_rejection(index: int, code: str) -> StructuralAssertionOutcome:
+    # Raw exception details can contain private input, a hidden identity or a
+    # filesystem path. Map only a small host-owned vocabulary to the native result.
+    if "ENDPOINT" in code or code.startswith("INVALID_RELATION"):
+        outcome, detail = "INVALID_RELATION", "The supplied material does not establish this relation and its endpoints."
+    elif any(part in code for part in ("AUTHORIZ", "PERMISSION", "SCOPE_MISMATCH", "SOURCE_UNAVAILABLE")):
+        outcome, detail = "SOURCE_NOT_AUTHORIZED", "Use current, delivered material permitted for this subject."
+    elif any(part in code for part in ("AMBIGU", "IDENTITY", "UNKNOWN_DEVICE", "REF_UNAVAILABLE", "SUBJECT")):
+        outcome, detail = "AMBIGUOUS_SUBJECT", "The subject or its scope cannot be uniquely located from the supplied material."
+    elif any(part in code for part in ("UNSUPPORTED", "RESERVED")):
+        outcome, detail = "UNSUPPORTED_REPRESENTATION", "This representation cannot be used for the supplied assertion."
+    else:
+        outcome, detail = "INSUFFICIENT_BASIS", "The cited range does not establish the submitted assertion."
+    return StructuralAssertionOutcome(index=index, outcome=outcome, code=outcome, detail=detail)
+
+
+def _invalid_assertion(index: int, error: ValueError) -> StructuralAssertionOutcome:
+    """Use the existing redacted validation vocabulary, never Pydantic input/exception text."""
+    path = f"assertions[{index}]"
+    detail = f"Use valid UTF-8 JSON and keep each assertion within {MAX_STRUCTURAL_ITEM_BYTES} bytes."
+    if isinstance(error, ValidationError):
+        locations = error.errors(include_input=False, include_url=False, include_context=False)
+        if any(
+            len(issue["loc"]) == 4 and issue["loc"][-1:] == ("[key]",)
+            and "attributes" in issue["loc"][:2]
+            for issue in locations
+        ):
+            path += ".attributes.<key>"
+            detail = (
+                "Attribute key: use 1–64 characters, starting with an ASCII letter, followed by "
+                "letters, digits or underscores. Only route_hints:<context> may contain a colon; "
+                "its context allows letters, digits, underscores, dots and hyphens. Put addresses "
+                "or prefixes in an attribute value, not in a key."
+            )
+        elif any(issue["loc"] for issue in locations):
+            issues = argument_failure(error, _ASSERTION_ITEM_SCHEMA).detail
+            if issues:
+                field = str(issues[0]["field_path"])
+                if field != "$":
+                    # Pydantic's selected discriminator tag is not an input key.
+                    head, _, tail = field.partition(".")
+                    field = tail if head in {"object", "attribute", "relation"} else field
+                    if field:
+                        path += f".{field}"
+                if all(
+                    issue["type"] == "value_error"
+                    and issue["loc"] in {("object",), ("attribute",), ("relation",)}
+                    for issue in locations
+                ):
+                    path += ".basis_refs"
+                    detail = "List each supporting reference only once."
+                else:
+                    detail = "; ".join(
+                        f"{issue['field_path']} ({issue['constraint']}): {issue['message']}"
+                        for issue in issues
+                    )
+    return StructuralAssertionOutcome(
+        index=index, outcome="INVALID_ARGUMENTS", code="INVALID_TOOL_ARGUMENTS",
+        field_path=path[:128], detail=detail.encode()[:512].decode(errors="ignore"),
+    )
+
+
+def _present_parser_updates(updates: dict, basis: dict, observation_id: str) -> dict:
+    """Small discovery hints for real current updates, not a second topology view."""
+    result = {}
+
+    def derived_here(source: dict) -> bool:
+        if source.get("origin") != "OBSERVATION_DERIVED":
+            return False
+        if observation_id in source.get("observation_refs", ()):
+            # Edge query support resolves evidence IDs to authorized Observation roots.
+            return True
+        return any(
+            ref in (observation_id, f"observation:{observation_id}")
+            or ((locator := source_locator(ref)) is not None and locator[0] == observation_id)
+            for ref in source.get("refs", source.get("material_refs", ()))
+        )
+
+    for group, mode, ref_field in (
+        ("nodes", "GET_NODE", "node_ref"), ("edges", "GET_RELATION_DETAIL", "relation_ref"),
+    ):
+        if not (raw := updates.get(group)):
+            continue
+        samples = []
+        for ref in raw["refs"]:
+            if (row := basis.get(ref)) is None:
+                continue
+            kind = row.get("object", {}).get("object_type") if group == "nodes" else row.get("relation_type")
+            if not isinstance(kind, str) or kind == "OPEN":
+                continue
+            fields = {
+                field for field, sources in row.get("attribute_sources", {}).items()
+                if fullmatch(r"[a-z][a-z0-9_]{0,47}", field) and any(derived_here(s) for s in sources)
+            }
+            if any(
+                name.startswith("route_hints:") and isinstance(items, list)
+                and any(isinstance(item, dict) and any(derived_here(s) for s in item.get("sources", ()))
+                        for item in items)
+                for name, items in row.get("attributes", {}).items()
+            ):
+                fields.add("route_hints")
+            if not fields and not any(derived_here(source) for source in row.get("sources", ())):
+                continue
+            samples.append({"id": ref, "category": kind, "fields": sorted(fields)[:_PARSER_UPDATE_EXAMPLES]})
+        if samples:
+            # Favor useful typed facts over generic anchors when the producer recorded both.
+            samples.sort(key=lambda item: (item["category"] == "DEVICE", not item["fields"]))
+            result[group] = {
+                **({"count": raw["count"]} if len(samples) == len(raw["refs"]) else {}),
+                "examples": samples[:_PARSER_UPDATE_EXAMPLES],
+                "query": {"tool": "explore", "mode": mode, "ref_field": ref_field},
+            }
+    return result
 
 
 def _issue_code(feedback: JsonValue | None) -> str | None:
@@ -136,14 +268,15 @@ def scoping_archive_record_limit(attempts: int) -> int:
     """Bound private records from the Initial pass's fixed call allowance.
 
     Each charged attempt can yield one trusted assistant. An admitted batch
-    contributes up to six outcomes, including individual rejected/skipped calls.
+    contributes up to six native outcomes (including one aggregate), plus four
+    private assertion outcomes with no synthetic native tool messages.
     Feedback wire is recorded once per later attempt, including retries; there
     is no prior feedback on the first attempt. Reserve its unused slot for a
     final eligible wire captured before a debit that fails. Terminal handoff
     uses a batch slot; the Case termination event resides in ordinary Trace.
     """
     outcomes = _SCOPING_BATCH_UPDATES + _SCOPING_BATCH_HANDOFFS + _SCOPING_BATCH_INDEPENDENT_ACTIONS
-    return attempts * (1 + outcomes + 1)
+    return attempts * (1 + outcomes + MAX_STRUCTURAL_ASSERTIONS + 1)
 
 
 def scoping_goal_key(goal: ScopingGoal) -> str:
@@ -234,6 +367,9 @@ async def investigate_structure(
     load_skill: Callable[[SkillLoadProposal], tuple[bool, str | None]],
     access: EvidenceAccess | None,
     submit: Callable[[ScopingTopologyUpdate, Collection[str]], dict[str, JsonValue]] | None = None,
+    prepare_assertions: Callable[
+        [Collection[str], str, str], Callable[[StructuralAssertion, int], dict[str, JsonValue]]
+    ] | None = None,
     evidence_delivered: Callable[[Collection[str]], None] = lambda _: None,
     available: Callable[[BudgetResource], int],
     seconds: Callable[[], float],
@@ -251,6 +387,7 @@ async def investigate_structure(
     """Execute one serial assignment against the remaining global budget."""
     no_progress = calls = 0
     initial = goal.mode == "INITIAL_SCOPE"
+    initial_assertions = initial and prepare_assertions is not None
     max_archive_records = scoping_archive_record_limit(available(BudgetResource.LLM_CALL)) if initial else 0
     messages: list[dict] = []
     # 'messages' is the current exchange's disposable projection. Confirmed
@@ -404,7 +541,7 @@ async def investigate_structure(
                 availability = ScopingToolAvailability(
                     device_operations=device_operations,
                     network_reads_available=True,
-                    topology_update_available=submit is not None,
+                    topology_update_available=initial_assertions or submit is not None,
                     cli_available=any("READ_CLI" in ops for ops in operations.values()),
                     cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
                     evidence_available=accesses_left > 0,
@@ -525,6 +662,23 @@ async def investigate_structure(
                             {"status": "REJECTED", "code": "EVIDENCE_NOT_AUTHORIZED"}
                         )
                         sent["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
+                    parser_disclosures = []
+                    if initial:
+                        detached_content = {message["tool_call_id"]: body for message, body, _ in entries}
+                        basis = None
+                        for tool_id, message in by_call.items():
+                            body = detached_content.get(tool_id)
+                            if body is None:
+                                body = loads(message["content"])
+                            if not (updates := body.pop("committed_parser_updates", None)):
+                                continue
+                            if basis is None:
+                                select = getattr(access, "relations", None)
+                                basis = select().citation_basis() if select is not None else {}
+                            summary = _present_parser_updates(updates, basis, body["observation_id"])
+                            if summary:
+                                body["committed_parser_updates"] = summary
+                            parser_disclosures.append((message, body))
                     current = loads(projected[-1]["content"])
                     current["context_pack"] = suppress_delivered_fact_duplicates(
                         current["context_pack"], *(result for _, _, result in entries),
@@ -539,10 +693,15 @@ async def investigate_structure(
                             current.pop("evidence_working_set", None)
                         for message, content, _ in entries:
                             message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
+                        for message, content in parser_disclosures:
+                            message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
                         projected[-1]["content"] = dumps(agent.project_payload(current), ensure_ascii=False)
                         return projected
 
                     if not fits(encode([])):
+                        # Discovery hints are optional; do not enlarge the model or raw-text budget.
+                        for _, content in parser_disclosures:
+                            content.pop("committed_parser_updates", None)
                         slices = current["context_pack"].get("knowledge_slices", [])
                         while slices and not fits(encode([])):
                             slices.pop(0)  # Skill sessions project in LRU order.
@@ -698,7 +857,10 @@ async def investigate_structure(
                     on_sent=on_sent if initial else None,
                     validate_history=validate_history if initial else None,
                 )
-                tools = scoping_native_tools(terminal_availability if terminal else availability)
+                tools = scoping_native_tools(
+                    terminal_availability if terminal else availability,
+                    initial_assertions=initial_assertions,
+                )
                 if known_tools is not None:
                     known_tools.update(tool["function"]["name"] for tool in tools)
                 managed = agent.manages_model_delivery
@@ -863,7 +1025,7 @@ async def investigate_structure(
                 device_operations={name: frozenset(op for op in ops if op != "READ_CLI")
                                    for name, ops in operations.items() if ops},
                 network_reads_available=True,
-                topology_update_available=submit is not None,
+                topology_update_available=initial_assertions or submit is not None,
                 cli_available=any("READ_CLI" in ops for ops in operations.values()),
                 cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
                 evidence_available=access is not None, skills_available=True,
@@ -875,6 +1037,7 @@ async def investigate_structure(
             auto_state = None
             observation_id = None
             read_recorded = False
+            arguments = None
             try:
                 _, arguments = tool_arguments(
                     tool_call, exposed, allow_trailing_comma=False,
@@ -882,7 +1045,9 @@ async def investigate_structure(
                         "invocation": invocation, **data,
                     }),
                 )
-                turn = scoping_native_action(name, arguments, availability)
+                turn = scoping_native_action(
+                    name, arguments, availability, initial_assertions=initial_assertions,
+                )
                 if isinstance(turn, ScopingInspectEvidence):
                     request = turn.request.root
                     refs = tuple(getattr(request, "observation_ids", ()))
@@ -913,7 +1078,19 @@ async def investigate_structure(
                 )
                 feedback = error_result(failure, tool=name)
                 if name == "structure_update":
-                    _write_rejected(feedback, name)
+                    if initial_assertions:
+                        feedback["assertions_executed"] = 0
+                        items = arguments.get("assertions") if isinstance(arguments, dict) else None
+                        if isinstance(items, list):
+                            count = len(items)
+                            feedback.update(assertions_supplied=count, min_assertions=1,
+                                            max_assertions=MAX_STRUCTURAL_ASSERTIONS)
+                            if count > MAX_STRUCTURAL_ASSERTIONS:
+                                feedback["next_step"] = f"Split into calls of 1–{MAX_STRUCTURAL_ASSERTIONS} assertions."
+                            elif count == 0:
+                                feedback["next_step"] = "Supply at least one assertion."
+                    else:
+                        _write_rejected(feedback, name)
                     update_issue = feedback
                 if failure.code == "TOOL_ARGUMENTS_TOO_LARGE":
                     # Retain the provider's call ID without replaying the rejected oversized arguments.
@@ -941,8 +1118,136 @@ async def investigate_structure(
             if unavailable_resource is not None:
                 feedback = skip_budget(invocation, tool_id, unavailable_resource)
                 continue
+            if isinstance(turn, ScopingStructuralAssertions):
+                assert prepare_assertions is not None
+                outcomes: list[StructuralAssertionOutcome] = []
+                # Reserve room conceptually before any business writes. These are
+                # conservative ceilings for bounded emitted results, not new quota.
+                room = agent.scoping_interaction_room(max_records=max_archive_records)
+                count = len(turn.assertions)
+                bounded = scoping_assertion_private_bound(
+                    {"delegation_id": delegation_id, "invocation": invocation, "round": calls},
+                    tool_id, count,
+                )
+                if bounded is None or room is not None and (room[0] < count + 1 or room[1] < bounded):
+                    audit("scoping_tool_result", {
+                        "invocation": invocation, "tool_call_id": tool_id,
+                        "status": "NOT_EXECUTED", "code": "SCOPING_INTERACTION_RECORD_FAILED",
+                    })
+                    return None, "SCOPING_INTERACTION_RECORD_FAILED", calls, trigger
+                try:
+                    submit_item = prepare_assertions(frozenset(retrieved), invocation, tool_id)
+                except (ContractViolation, PermissionDenied, BudgetExceeded, SQLiteError, OSError):
+                    audit("scoping_tool_result", {
+                        "invocation": invocation, "tool_call_id": tool_id, "status": "NOT_EXECUTED",
+                    })
+                    return None, "SCOPING_ASSERTION_CONTEXT_FAILED", calls, trigger
+                stopped_item: str | None = None
+                for index, raw_item in enumerate(turn.assertions):
+                    try:
+                        if seconds() <= 0:
+                            raise ContractViolation("SCOPING_DEADLINE")
+                        check_retry()
+                    except (ContractViolation, PermissionDenied, BudgetExceeded, SQLiteError, OSError):
+                        hard_stop = "SCOPING_ASSERTION_CONTEXT_FAILED"
+                        stopped_item = "NOT_EXECUTED"
+                        break
+                    try:
+                        item = validate_structural_assertion(raw_item)
+                    except ValueError as exc:
+                        mechanical_error = True
+                        result = _invalid_assertion(index, exc)
+                    else:
+                        try:
+                            # The pass registers committed refs before this separate
+                            # private record append. The SQLite commit is authoritative.
+                            actual = submit_item(item, index)
+                            try:
+                                result = StructuralAssertionOutcome.model_validate({"index": index, **actual})
+                            except (ValidationError, ValueError):
+                                # A private/result encoding failure is not a database
+                                # failure: the safe txn record may show a real write.
+                                hard_stop = "SCOPING_INTERACTION_RECORD_FAILED"
+                                audit("scoping_assertion_record_gap", {
+                                    "invocation": invocation, "tool_call_id": tool_id,
+                                    "item_index": index, "unexecuted_from": index + 1,
+                                })
+                                break
+                        except (ReferenceIssue, PermissionDenied, ContractViolation, BudgetExceeded) as exc:
+                            safe_code = str(exc).partition(" at ")[0].partition(":")[0]
+                            if (
+                                isinstance(exc, BudgetExceeded)
+                                or any(part in safe_code for part in (
+                                    "CONTEXT_CHANGED", "REVISION_CONFLICT", "EPOCH_CHANGED",
+                                    "SOURCE_CHANGED", "SCOPE_CHANGED", "EVIDENCE_CHANGED",
+                                    "ARCHIVE_CHANGED", "ARCHIVE_FAILED", "AUTHORITY_CHANGED", "RAW_POLICY_CHANGED",
+                                    "DEADLINE", "STORE_UNAVAILABLE",
+                                ))
+                            ):
+                                hard_stop = "SCOPING_ASSERTION_CONTEXT_FAILED"
+                                stopped_item = "SYSTEM_FAILURE"
+                                break
+                            result = _assertion_rejection(index, safe_code)
+                        except (SQLiteError, OSError):
+                            hard_stop = "SCOPING_ASSERTION_COMMIT_FAILED"
+                            stopped_item = "SYSTEM_FAILURE"
+                            break
+                    committed_knowledge |= result.outcome == "WRITTEN"
+                    if record(
+                        "structure_item_outcome",
+                        {"result": result.model_dump(mode="json", exclude_none=True)},
+                        invocation, item_index=index, tool_call_id=tool_id,
+                    ).get("status") != "SAVED":
+                        hard_stop = "SCOPING_INTERACTION_RECORD_FAILED"
+                        audit("scoping_assertion_record_gap", {
+                            "invocation": invocation, "tool_call_id": tool_id, "item_index": index,
+                            "outcome": result.outcome, "unexecuted_from": index + 1,
+                        })
+                        break
+                    outcomes.append(result)
+                if hard_stop:
+                    # The current item may have committed before a recording error.
+                    # Its transaction index records that fact; never fabricate a
+                    # native result (or a claim that the whole tool rolled back).
+                    if stopped_item is not None:
+                        for suffix in range(index, count):
+                            stopped = StructuralAssertionOutcome(
+                                index=suffix,
+                                outcome=stopped_item if suffix == index else "NOT_EXECUTED",
+                                code=hard_stop,
+                            )
+                            if record(
+                                "structure_item_outcome",
+                                {"result": stopped.model_dump(mode="json", exclude_none=True)},
+                                invocation, item_index=suffix, tool_call_id=tool_id,
+                            ).get("status") != "SAVED":
+                                hard_stop = "SCOPING_INTERACTION_RECORD_FAILED"
+                                break
+                    audit("scoping_tool_result", {
+                        "invocation": invocation, "tool_call_id": tool_id,
+                        "status": "STOPPED", "code": hard_stop, "recorded_items": len(outcomes),
+                        "stopped_item_index": index,
+                        "unexecuted_from": index if stopped_item == "NOT_EXECUTED" else index + 1,
+                    })
+                    return None, hard_stop, calls, trigger
+                passed = sum(row.outcome in {"WRITTEN", "ALREADY_EXISTS"} for row in outcomes)
+                status = "COMPLETED" if passed == count else "PARTIAL" if passed else "REJECTED"
+                try:
+                    aggregate = structural_assertion_result(status, outcomes)
+                except (ValidationError, ValueError):
+                    return None, "SCOPING_INTERACTION_RECORD_FAILED", calls, trigger
+                add_result(tool_result(tool_id, aggregate), invocation)
+                if record_failure:
+                    return None, "SCOPING_INTERACTION_RECORD_FAILED", calls, trigger
+                audit("scoping_tool_result", {
+                    "invocation": invocation, "tool_call_id": tool_id, "status": status,
+                    "committed_items": sum(row.outcome == "WRITTEN" for row in outcomes),
+                })
+                if status != "COMPLETED":
+                    update_issue = {"code": "SCOPING_ASSERTIONS_NOT_ALL_COMMITTED", "status": status}
+                continue
             if action == "SUBMIT_TOPOLOGY_UPDATE":
-                assert submit is not None
+                assert not initial_assertions and submit is not None
                 try:
                     receipt = submit(turn, retrieved)
                 except ReferenceIssue as exc:
@@ -984,8 +1289,11 @@ async def investigate_structure(
                 ):
                     feedback = _scoping_issue(
                         "TOPOLOGY_CORRECTION_REQUIRED",
-                        reason="The update was not saved. For a partial handoff, set use_committed_only=true "
-                               "and put remaining gaps in unresolved or limitations instead of summary.",
+                        reason=(
+                            "Some assertions did not succeed; earlier writes were not undone. "
+                            if initial_assertions else "The update was not saved. "
+                        ) + "For a partial handoff, set use_committed_only=true and put remaining gaps "
+                            "in unresolved or limitations instead of summary.",
                     )
                     add_result(tool_result(tool_id, {"status": "REJECTED", **feedback}), invocation)
                     audit("scoping_tool_result", {
@@ -995,7 +1303,10 @@ async def investigate_structure(
                     continue
                 if update_issue is not None:
                     turn = turn.model_copy(update={
-                        "limitations": (*turn.limitations, "SAME_BATCH_TOPOLOGY_UPDATE_REJECTED"),
+                        "limitations": (*turn.limitations, (
+                            "SAME_BATCH_ASSERTIONS_NOT_ALL_COMMITTED" if initial_assertions
+                            else "SAME_BATCH_TOPOLOGY_UPDATE_REJECTED"
+                        )),
                     })
                 add_result(tool_result(tool_id, {"status": "ACCEPTED"}), invocation)
                 if record_failure:

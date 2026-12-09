@@ -10,13 +10,20 @@ from gda_fixtures import sdk_feedback
 from native_tool_fixture import primitive_call
 
 from anthill.case.evidence_access import EvidenceAccess
+from anthill.case.orchestration import read_coordinator
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.paths import PathResult
+from anthill.contracts.relations import RelationInput, RelationOrigin, TopologySource
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
+from anthill.evidence.interpreter import ObservationInterpreter
+from anthill.network.capabilities import CapabilityRegistry, FactSummary
+from anthill.network.cli_topology import archived_cli_source
+from anthill.network.derivation import RelationDerivation
 
 DEVICES = ("CE", "ISP")
 
@@ -66,10 +73,12 @@ def read(device, command):
     return "read_cli", {"device": device, "command": command, "purpose": "Observe current interface structure."}
 
 
-async def diagnose(tmp_path, monkeypatch, provide, *, max_turns=12, max_reads=6):
+async def diagnose(tmp_path, monkeypatch, provide, *, max_turns=12, max_reads=6, directed=False):
     errors, replies = [], []
+    delegated = False
 
     def provider(request):
+        nonlocal delegated
         try:
             wire = json.loads(request.content)
             messages = wire["messages"]
@@ -82,6 +91,20 @@ async def diagnose(tmp_path, monkeypatch, provide, *, max_turns=12, max_reads=6)
             payload = json.loads(messages[-1]["content"])
             prior = list(sdk_feedback(messages).values())
             role = "scoping" if messages[0]["content"].startswith("# Scoping Agent") else "diagnosis"
+            if directed and role == "diagnosis" and not delegated:
+                delegated = True
+                return runtime.tools_reply("delegate_scoping", {"goal": {
+                    "objective": "Update the explicitly reported current connector.",
+                    "known_objects": [obj("DEVICE", "CE")],
+                    "boundary_devices": list(DEVICES),
+                    "structural_unknowns": ["Is the previously reported port still attached?"],
+                    "expected_result": "Return the observed connector and remaining gaps.",
+                }})
+            if directed and role == "scoping":
+                tools = {item["function"]["name"]: item["function"] for item in wire["tools"]}
+                if "structure_update" in tools:
+                    properties = tools["structure_update"]["parameters"]["properties"]
+                    assert "removals" in properties and "assertions" not in properties
             name, args, *extra = provide(role, payload, prior)
             assert primitive_call(name, args)[0] in {row["function"]["name"] for row in wire["tools"]}
             replies.append({
@@ -99,7 +122,12 @@ async def diagnose(tmp_path, monkeypatch, provide, *, max_turns=12, max_reads=6)
             BudgetResource.NETWORK_READ: max_reads + 2, BudgetResource.LLM_CALL: max_turns + 4,
             BudgetResource.EVIDENCE_ACCESS: 40, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20,
         },
-        scoping_limits=ScopingLimits(max_reads=max_reads, max_calls=max_turns, case_reserve=()),
+        scoping_limits=ScopingLimits(
+            max_reads=max_reads, max_calls=0 if directed else max_turns, case_reserve=(),
+        ),
+        delegated_scoping_limits=ScopingLimits(
+            max_reads=max_reads, max_calls=max_turns, case_reserve=(), parent_reserve=(),
+        ),
         question="Investigate unexpected traffic behavior.",
     )
     if errors:
@@ -143,13 +171,76 @@ async def test_p2_t05_unconfirmed_selector_is_handed_off_without_an_edge(tmp_pat
 async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path, monkeypatch):
     old, new, other = "display interface brief", "display interface eth0", "display interface eth1"
     captures = {
-        ("CE", old): "eth0 is UP. Description: uplink. Cable connects to ISP eth0.",
-        ("CE", new): "eth0 is DOWN. Competing port annotations describe a cable to ISP eth0 or ISP eth1.",
-        ("ISP", other): "eth0 and eth1 are interfaces. Current patching is ambiguous.",
+        ("CE", old): "eth0 is UP. Description: uplink. Local panel reports cable to ISP eth0.\n",
+        ("CE", new): "eth0 is DOWN. Local panel reports cable to ISP eth1.\n",
+        ("ISP", other): "eth0 and eth1 are interfaces. Current patching is ambiguous.\n",
     }
     calls = mock_network(monkeypatch, captures)
     step, raw, source_refs, ids = 0, {}, {}, {}
-    confirmed_nodes = []
+    confirmed_nodes, parsed_refs = [], {}
+    interpret = ObservationInterpreter.interpret_result
+    derive = read_coordinator.relations_from_observation_evidence
+
+    class FixturePanel:
+        parser_version = "fixture-panel-v1"
+        semantic_model_version = "fixture-panel-model-v1"
+
+        @staticmethod
+        def summarize_fact(fact, *, limit, relevant=()):
+            return FactSummary(fields={"remote_interface": fact["remote_interface"]})
+
+    capability_get = CapabilityRegistry.get
+
+    def fixture_capability(self, name):
+        return FixturePanel() if name == "FIXTURE_PATCH_PANEL" else capability_get(self, name)
+
+    monkeypatch.setattr(CapabilityRegistry, "get", fixture_capability)
+
+    def fixture_patch_panel(self, request, observation):
+        result = interpret(self, request, observation)
+        command = request.args.get("command")
+        if request.device != "CE" or command not in {old, new}:
+            return result
+        [archived] = result.records
+        # The mock panel producer explicitly reports two competing physical
+        # links. They are intentionally not Agent proposals after the C04
+        # change: an unchecked proposal cannot create a traversable conflict.
+        target = "eth0" if command == old else "eth1"
+        [stdout] = [ref for ref in observation.raw_output_refs if ref.stream == "stdout"]
+        text = captures["CE", command]
+        assert stdout.digest == sha256(text.encode()).hexdigest()
+        return result.model_copy(update={"records": (*result.records, archived.model_copy(update={
+            "evidence_id": f"ev:{observation.observation_id}:fixture-patch",
+            "fact": {"kind": "fixture_panel_report", "remote_interface": target},
+            "capability": "FIXTURE_PATCH_PANEL",
+            "parser_version": FixturePanel.parser_version,
+            "semantic_model_version": FixturePanel.semantic_model_version,
+        }))})
+
+    def fixture_topology(observation, records):
+        fact = next((row for row in records if row.fact.get("kind") == "fixture_panel_report"), None)
+        if fact is None:
+            return derive(observation, records)
+        command = observation.request.args["command"]
+        [stdout] = [ref for ref in observation.raw_output_refs if ref.stream == "stdout"]
+        value = "UP" if command == old else "DOWN"
+        line = f"eth0 is {value}.".encode()
+        material = archived_cli_source(observation.observation_id, stdout.digest, [(0, len(line))])
+        parsed_refs[command] = material.refs[0]
+        local = ObjectRef.model_validate(obj("INTERFACE", "CE", name="eth0"))
+        remote = ObjectRef.model_validate(obj("INTERFACE", "ISP", name=fact.fact["remote_interface"]))
+        return RelationDerivation(
+            relations=(RelationInput(
+                case_id=observation.case_id, relation_type="PHYSICAL_LINK",
+                source_object=local, target_object=remote,
+                material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED,
+                                        refs=(fact.evidence_id,)),
+            ),),
+            attributes=((local, {"oper_status": value, "physical_state": value}, material),),
+        )
+
+    monkeypatch.setattr(ObservationInterpreter, "interpret_result", fixture_patch_panel)
+    monkeypatch.setattr(read_coordinator, "relations_from_observation_evidence", fixture_topology)
     delivered = EvidenceAccess.delivered
 
     def track_confirmed_node(access, feedback, invocation):
@@ -159,12 +250,12 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
 
     monkeypatch.setattr(EvidenceAccess, "delivered", track_confirmed_node)
 
-    def submit_node(status, command, **attrs):
-        return {
-            "objects": [{"ref": "ce", **obj("INTERFACE", "CE", name="eth0"),
-                         "basis_refs": [raw[command]],
-                         "attributes": {"oper_status": status, **attrs}}],
-        }
+    def assert_attribute(key, value, command):
+        return {"assertions": [{
+            "kind": "attribute", "subject": {"device": "CE", "type": "interface", "name": "eth0"},
+            "attributes": {key: value}, "basis_refs": [source_refs[command]],
+            "reason": "The cited capture explicitly reports this local observation.",
+        }]}
 
     def provide(role, payload, prior):
         nonlocal step
@@ -186,41 +277,33 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
         if step == 2:
             return read("ISP", other)
         if step == 3:
-            delta = submit_node("UP", old, description="uplink")
-            delta["objects"] += [
-                {"ref": f"isp{port}", **obj("INTERFACE", "ISP", name=f"eth{port}"),
-                 "basis_refs": [raw[other]]} for port in (0, 1)
-            ]
-            delta["relations"] = [{
-                "ref": "initial", "source": "ce", "target": "isp0", "relation_type": "PHYSICAL_LINK",
-                "basis_refs": [raw[old]],
-            }]
-            return "submit_topology_update", delta
+            [local] = [row for row in payload["context_pack"]["topology"]["nodes"]
+                       if row["object"] == obj("INTERFACE", "CE", name="eth0")]
+            ids["ce"] = local["id"]
+            [edge] = payload["context_pack"]["topology"]["edges"]
+            ids["initial"] = edge["id"]
+            # The new Parser commits DOWN in the read transaction. Therefore
+            # capture the old UP in the previous exchange, not in that read's
+            # exchange where rendering already uses the new Workbench state.
+            return ("structure_update", assert_attribute("panel_description", "uplink", old),
+                    ("query_topology", {"mode": "GET_NODE", "node_ref": ids["ce"]}))
         if step == 4:
-            assert prior[-1]["status"] == "COMMITTED"
-            ids.update(prior[-1]["refs"])
-            # Intentional live read-only query of the old value before the
-            # update; it shares the SDK response with the already planned CLI
-            # read, so the test does not introduce another HTTP request.
-            return ("query_topology", {"mode": "GET_NODE", "node_ref": ids["ce"]}, read("CE", new))
+            assert prior[0]["results"][0]["outcome"] == "WRITTEN", prior
+            return read("CE", new)
         if step == 5:
-            return "submit_topology_update", {"objects": [{
-                "node_ref": ids["ce"], "attributes": {"oper_status": "DOWN"},
-                "attribute_basis": {"oper_status": [raw[new]]},
-            }]}
+            return "structure_update", assert_attribute("physical_state", "DOWN", new)
         if step == 6:
-            return ("submit_topology_update", submit_node("UP", old),
+            assert prior[-1]["results"][0]["outcome"] == "ALREADY_EXISTS", prior
+            return ("structure_update", assert_attribute("physical_state", "UP", old),
                     ("query_topology", {"mode": "GET_NODE", "node_ref": ids["ce"]}))
         if step == 7:
+            assert prior[0]["results"][0]["code"] == "STRUCTURAL_ATTRIBUTE_VALUE_MISMATCH", prior
             node = prior[-1]["evidence_access_feedback"]["node"]
-            assert node["attributes"] == {"oper_status": "DOWN", "description": "uplink"}
-            assert node["attribute_sources"]["oper_status"] != node["attribute_sources"]["description"]
-            return "submit_topology_update", submit_node("UP", new) | {"relations": [{
-                "ref": "other", "source": "ce", "target": ids["isp1"], "relation_type": "PHYSICAL_LINK",
-                "basis_refs": [raw[new]],
-            }]}
+            assert node["attributes"]["oper_status"] == "DOWN"
+            assert node["attributes"]["open:panel_description"] == "uplink"
+            return "structure_update", assert_attribute("panel_port_report", "ISP eth1", new)
         if step == 8:
-            assert set(prior[-1]["topology_refs"])
+            assert prior[-1]["results"][0]["outcome"] == "WRITTEN", prior
             return "query_topology", path_action()
         path = PathResult.model_validate(prior[-1]["evidence_access_feedback"]["path_result"])
         assert not any(candidate.reaches_target for candidate in path.paths)
@@ -236,7 +319,7 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
     assert [row["body_sha256"] for row in scoped] == [event["sdk_body_sha256"] for event in starts]
 
     # Read the actual old and current tool payloads, not a recreated graph.
-    prior_up = next(row["evidence_access_feedback"] for row in scoped[4]["prior"]
+    prior_up = next(row["evidence_access_feedback"] for row in scoped[3]["prior"]
                     if row.get("evidence_access_feedback", {}).get("mode") == "GET_NODE")
     current_down = scoped[6]["prior"][-1]["evidence_access_feedback"]
     [historical_up] = [
@@ -253,8 +336,13 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
     for feedback, value, command in ((historical_up, "UP", old), (current_down, "DOWN", new)):
         actual = feedback["node"]
         assert actual["attributes"]["oper_status"] == value
-        refs = {ref for source in actual["attribute_sources"]["oper_status"] for ref in source["refs"]}
-        assert refs == {source_refs[command]}
+        [support] = actual["attribute_sources"]["oper_status"]
+        assert support == {"origin": "OBSERVATION_DERIVED", "refs": [parsed_refs[command]]}
+        assert parsed_refs[command].startswith(f"cli-topology-v1:{raw[command]}:")
+        assert actual["attribute_sources"]["open:panel_description"] == [
+            {"origin": "AGENT_PROPOSED", "refs": [source_refs[old]]},
+        ]
+
     actual_workbench = json.loads(scoped[6]["wire"]["messages"][-1]["content"])
     [current_node] = [row for row in actual_workbench["context_pack"]["topology"]["nodes"]
                       if row["id"] == ids["ce"]]
@@ -263,7 +351,7 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
     # The original UP response as first sent remains privately intact even
     # though only its later wire projection carries past-tense context.
     [record] = [event for event in runtime.events(result, "scoping_interaction_tools_sent")
-                if event["round"] == 5]
+                if event["round"] == 4]
     [old_file] = list((tmp_path / "p01.db.model_debug").glob(record["record"]["ref"]))
     assert sha256(old_file.read_bytes()).hexdigest() == record["record"]["record_sha256"]
     old_response = [json.loads(message["content"]) for message in
@@ -273,7 +361,7 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
     # Both intended GET_NODE submissions were confirmed once. Replaying old
     # results never reruns the query, recounts growth or spends raw coverage.
     assert confirmed_nodes == [
-        (starts[4]["invocation"], prior_up["node"], None),
+        (starts[3]["invocation"], prior_up["node"], None),
         (starts[6]["invocation"], current_down["node"], None),
     ]
     [stale_round] = [row for row in runtime.events(result, "scoping_turn")
@@ -299,7 +387,11 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
     with store.transaction(write=False) as tx:
         graph = tx.topology(result.case_id)
         node = graph.nodes[ids["ce"]]
-        assert node.attributes == {"description": "uplink"}
+        assert node.attributes["oper_status"] == "DOWN"
+        assert node.attributes["open:panel_description"] == "uplink"
+        assert node.attributes["open:panel_port_report"] == "ISP eth1"
+        assert node.attribute_sources["oper_status"][0].refs == (parsed_refs[new],)
+        assert node.attribute_sources["open:panel_description"][0].refs == (source_refs[old],)
         assert ids["initial"] in graph.edges and len(graph.edges) == 2
         assert len(tx.observations(result.case_id)) == 3
         _, budget = tx.budget(result.case_id, "VERIFICATION")
@@ -356,13 +448,13 @@ async def test_p2_t12_explicit_current_removal_cascades_without_inventing_absenc
         if step == 5:
             return (
                 "submit_topology_update", action(refs["wire"], sources["CE"]),
-                ("query_topology", path_action()),
+                ("query_topology", {"mode": "GET_RELATIONS", "device": "CE"}),
                 read("CE", removed),
             )
         if step == 6:
             assert prior[0]["feedback"]["code"] == "TOPOLOGY_REMOVAL_REQUIRES_CURRENT_MATERIAL"
-            path = PathResult.model_validate(prior[1]["evidence_access_feedback"]["path_result"])
-            assert path.paths[0].hops[0].edge_refs == (refs["wire"],)
+            [edge] = prior[1]["evidence_access_feedback"]["edges"]
+            assert edge["id"] == refs["wire"]
             return read("CE", truncated)
         if step == 7:
             with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(write=False) as tx:
@@ -378,7 +470,7 @@ async def test_p2_t12_explicit_current_removal_cascades_without_inventing_absenc
         assert path.completeness == "UNKNOWN" and not path.paths
         return "return_result", {"unresolved": ["Other connections"]}
 
-    result, store, _ = await diagnose(tmp_path, monkeypatch, provide, max_turns=14)
+    result, store, _ = await diagnose(tmp_path, monkeypatch, provide, max_turns=14, directed=True)
     assert calls == [
         ("CE", connected), ("ISP", connected), ("CE", unrelated), ("CE", removed), ("CE", truncated),
     ]

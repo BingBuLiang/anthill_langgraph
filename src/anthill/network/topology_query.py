@@ -26,7 +26,11 @@ from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, Versio
 from anthill.contracts.observations import ObservationRecord, observation_version_scope
 from anthill.contracts.relations import (
     RELATION_SPECS,
+    ROUTE_HINT_PREFIX,
+    OpenTopologyRelation,
+    RouteHintItem,
     TopologyNode,
+    TopologyObjectRef,
     TopologySource,
     NetworkRelationType,
     ObjectFingerprint,
@@ -78,17 +82,18 @@ class RelationEvidence(Protocol):
 class EdgeUse:
     source: TopologySupport
     key: RelationSemanticKey
-    left: ObjectRef
-    right: ObjectRef
+    left: TopologyObjectRef
+    right: TopologyObjectRef
     evidence: tuple[EvidenceRecord, ...]
-    original_source: ObjectRef
-    original_target: ObjectRef
+    original_source: TopologyObjectRef
+    original_target: TopologyObjectRef
     attributes: Mapping[str, JsonValue]
     attribute_sources: Mapping[str, tuple[TopologySource, ...]]
     anchor: VersionAnchor | None = None
     observation: ObservationRecord | None = None
 
     trusted: bool = False
+    open_semantics: OpenTopologyRelation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +181,14 @@ class TopologySelection:
             ):
                 return False
             kind = detail.relation_type
+            if detail.open_semantics is not None:
+                # The neighborhood view may show an incident open association,
+                # but does not confer canonical adjacency/dependency semantics.
+                return mode != "GET_DEPENDENCIES" and (
+                    relation_type is None
+                    or relation_type.lower().replace("-", "_").removeprefix("open:")
+                    == detail.open_semantics.label
+                )
             spec = RELATION_SPECS[kind]
             if mode == "GET_NEIGHBORS" and kind not in {
                 "NEIGHBOR_REPORTED", "PHYSICAL_LINK", "REPORTED_CONNECTIVITY",
@@ -185,7 +198,7 @@ class TopologySelection:
                 "BGP_PEER_ON_DEVICE", "VRRP_INSTANCE_ON_INTERFACE", "VLAN_CONFIGURED_ON_INTERFACE",
             }:
                 return False
-            return relation_type is None or kind == relation_type
+            return relation_type is None or kind == relation_type.upper()
 
         matches_in_scope = (edge for edge in self.edges if matches(edge))
         bounds = (0, 1) if edge_ref else (offset, offset + 13)
@@ -204,7 +217,7 @@ class TopologySelection:
 
 
 def object_within_devices(
-    endpoint: ObjectRef, devices: frozenset[str], *, known_devices: frozenset[str] | None = None,
+    endpoint: TopologyObjectRef, devices: frozenset[str], *, known_devices: frozenset[str] | None = None,
 ) -> bool:
     # A reporter-scoped label can describe an unresolved external endpoint.
     # A known device still requires device authority even when named in a local report.
@@ -399,7 +412,9 @@ def select_topology(
                 return status, tuple(dict.fromkeys(reason for _, reason in checks if reason))
         raise AssertionError("unrecognized relation applicability")
 
-    def project_endpoint(endpoint: ObjectRef, roots: tuple[str, ...]) -> tuple[ObjectRef, tuple[str, ...], bool]:
+    def project_endpoint(
+        endpoint: TopologyObjectRef, roots: tuple[str, ...],
+    ) -> tuple[TopologyObjectRef, tuple[str, ...], bool]:
         if endpoint.object_type is not ObjectType.INTERFACE:
             return endpoint, (), False
         identity = endpoint.identity
@@ -464,6 +479,11 @@ def select_topology(
         if matched is None:
             return None
         evidence, roots = matched
+        if material.validation is not None and (
+            raw_material is None
+            or any(raw_material(locator) not in roots for locator in material.validation.locators)
+        ):
+            return None
         root = by_observation.get(roots[0]) if len(roots) == 1 else None
         anchor = evidence[0].version if evidence else material_anchor(root) if root else None
         status, reasons = lifecycle(
@@ -472,18 +492,37 @@ def select_topology(
         return evidence, roots, anchor, status, reasons
 
     def visible_attributes(entity, *, config_only: bool = False):
+        attributes = {}
         sources = {
             name: tuple(
-                source for source in entity.attribute_sources[name]
+                source for source in entity.attribute_sources.get(name, ())
                 if (status := material_status(
                     source, config_only=config_only and name != "reported_port_state",
                 )) is not None
                 and status[3] is CURRENT
             )
-            for name in entity.attributes
+            for name in entity.attributes if not name.startswith(ROUTE_HINT_PREFIX)
         }
         visible = {name: support for name, support in sources.items() if support}
-        return {name: entity.attributes[name] for name in visible}, visible
+        attributes.update({name: entity.attributes[name] for name in visible})
+        for name, value in entity.attributes.items():
+            if not name.startswith(ROUTE_HINT_PREFIX) or not isinstance(value, list):
+                continue
+            current_items = []
+            for raw in value:
+                item = RouteHintItem.model_validate(raw)
+                applicable = tuple(
+                    material for material in item.sources
+                    if (status := material_status(material, config_only=False)) is not None
+                    and status[3] is CURRENT
+                )
+                if applicable:
+                    current_items.append(item.model_copy(update={"sources": applicable}).model_dump(
+                        mode="json", exclude_none=True,
+                    ))
+            if current_items:
+                attributes[name] = current_items
+        return attributes, visible
 
     rows: list[EdgeUse] = []
     for edge in topology.edges.values():
@@ -500,7 +539,7 @@ def select_topology(
             right, right_refs, right_conflict = project_endpoint(initial_right, roots)
             if left == right:
                 left, right, left_conflict = initial_left, initial_right, True
-            if not RELATION_SPECS[kind].directed:
+            if not edge.directed:
                 left, right = sorted((left, right), key=object_fingerprint)
             source = TopologySupport(
                 edge_ref=edge.id, origin=material.origin, applicability=status,
@@ -511,13 +550,20 @@ def select_topology(
                 declared_source_refs=material.refs if material.origin in (
                     RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED,
                 ) else (),
-                material_refs=material.refs,
+                material_refs=tuple(dict.fromkeys((
+                    *material.refs, *(material.validation.locators if material.validation else ()),
+                ))),
+                validation_rule=material.validation.rule if material.validation else None,
+                validated_fields=material.validation.fields if material.validation else (),
             )
             rows.append(EdgeUse(
-                source, (kind.value, object_fingerprint(left), object_fingerprint(right)),
+                source, (edge.semantic_relation, object_fingerprint(left), object_fingerprint(right)),
                 left, right, evidence, initial_left, initial_right, attrs, attribute_sources, anchor=anchor,
                 observation=by_observation.get(roots[0]) if len(roots) == 1 else None,
-                trusted=_is_trusted(kind.value, source, evidence, initial_left, initial_right),
+                trusted=edge.open_semantics is None and _is_trusted(
+                    edge.semantic_relation, source, evidence, initial_left, initial_right,
+                ),
+                open_semantics=edge.open_semantics,
             ))
 
     if devices is not None:
@@ -653,19 +699,32 @@ def _organize(
     lldp_evidence: dict[str, list[EvidenceRecord]],
 ) -> tuple[EdgeQuery, ...]:
     endpoint_keys: dict[str, set[RelationSemanticKey]] = defaultdict(set)
+    trusted_endpoint_keys: dict[str, set[RelationSemanticKey]] = defaultdict(set)
     for row in rows:
         if row.source.applicability is CURRENT:
-            endpoint_keys[row.source.edge_ref].add(row.key)
-    rows = tuple(
-        replace(
-            row, left=row.original_source, right=row.original_target, trusted=False,
-            source=row.source.model_copy(update={
-                "reasons": tuple(dict.fromkeys((*row.source.reasons, "IDENTITY_CONFLICT"))),
-            }),
-        )
-        if len(endpoint_keys[row.source.edge_ref]) > 1 else row
-        for row in rows
-    )
+            ref = row.source.edge_ref
+            endpoint_keys[ref].add(row.key)
+            if row.trusted:
+                trusted_endpoint_keys[ref].add(row.key)
+    def qualify_identity(row: EdgeUse) -> EdgeUse:
+        ref = row.source.edge_ref
+        trusted_keys = trusted_endpoint_keys.get(ref, ())
+        if len(trusted_keys or endpoint_keys[ref]) > 1:
+            return replace(
+                row, left=row.original_source, right=row.original_target, trusted=False,
+                source=row.source.model_copy(update={
+                    "reasons": tuple(dict.fromkeys((*row.source.reasons, "IDENTITY_CONFLICT"))),
+                }),
+            )
+        if trusted_keys and row.key not in trusted_keys:
+            # Keep separately qualified authorized material for display, but
+            # do not let a proposal veto the independently supported alias.
+            return replace(row, source=row.source.model_copy(update={
+                "reasons": tuple(dict.fromkeys((*row.source.reasons, "UNQUALIFIED_IDENTITY_CONFLICT"))),
+            }))
+        return row
+
+    rows = tuple(qualify_identity(row) for row in rows)
     by_key: dict[RelationSemanticKey, list[EdgeUse]] = defaultdict(list)
     bindings: dict[tuple[str, ...], list[EdgeUse]] = defaultdict(list)
     physical_endpoints: dict[ObjectFingerprint, list[EdgeUse]] = defaultdict(list)
@@ -684,8 +743,8 @@ def _organize(
     for row in rows:
         by_edge[row.source.edge_ref].append(row)
     for members in by_edge.values():
-        key = members[0].key
         trusted = tuple(row for row in members if row.trusted)
+        key = (trusted or members)[0].key
         alternatives = [
             alternative
             for row in members
@@ -720,8 +779,8 @@ def _is_trusted(
     kind: str,
     source: TopologySupport,
     evidence: Sequence[EvidenceRecord],
-    original_source: ObjectRef,
-    original_target: ObjectRef,
+    original_source: TopologyObjectRef,
+    original_target: TopologyObjectRef,
 ) -> bool:
     if (
         source.origin is not RelationOrigin.OBSERVATION_DERIVED
@@ -741,7 +800,7 @@ def _is_trusted(
             row.capability == READ_LLDP_NEIGHBORS and row.origin is EvidenceOrigin.OBSERVED_STATE
             for row in evidence
         )
-    return True
+    return kind == NetworkRelationType.PHYSICAL_LINK.value
 
 
 def _compositions(
@@ -986,7 +1045,8 @@ def edge_detail(
     stop = offset + limit if limit is not None else max(len(ordered), len(conflicts), len(compositions))
     return TopologyEdgeDetail(
         id=first.source.edge_ref,
-        relation_type=first.key[0],
+        relation_type="OPEN" if first.open_semantics is not None else first.key[0],
+        open_semantics=first.open_semantics,
         source_object=first.left.model_copy(deep=True),
         target_object=first.right.model_copy(deep=True),
         attributes=first.attributes,

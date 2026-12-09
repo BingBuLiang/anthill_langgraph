@@ -529,6 +529,17 @@ class DiagnosisContextProjector:
                 }),
             })
         current_refs = projection.citation_basis()
+        handoff_refs = (
+            set(handoff.topology_refs) & current_refs.keys() if handoff is not None else set()
+        )
+        if handoff is not None and handoff.goal.mode == "INITIAL_SCOPE":
+            # Retain an Initial handoff bundle only while this receiver's current
+            # projection authorizes the relationship and both selected endpoints.
+            for ref in tuple(handoff_refs):
+                if (edge := session.network_context.edges.get(ref)) is not None and (
+                    edge.source not in handoff_refs or edge.target not in handoff_refs
+                ):
+                    handoff_refs.remove(ref)
         return result.model_copy(
             update={
                 "question": session.case.task.question,
@@ -585,7 +596,7 @@ class DiagnosisContextProjector:
                         update={
                             "topology_refs": tuple(
                                 ref for ref in handoff.topology_refs
-                                if ref in current_refs
+                                if ref in handoff_refs
                             ),
                             "observation_refs": tuple(
                                 row.observation_id

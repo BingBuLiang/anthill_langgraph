@@ -110,12 +110,12 @@ async def test_empty_query_reuse_then_fresh_observation_and_structure_reset_prog
             assert reused["code"] == "QUERY_CONTEXT_CHANGED"
             assert "final_instruction" not in payload
             [window] = payload["evidence_working_set"]
-            return tools_reply("structure_update", {"objects": [{
-                "object_type": "DEVICE", "identity": {"device": SEED},
+            return tools_reply("structure_update", {"assertions": [{
+                "kind": "object", "subject": {"device": SEED, "type": "device"},
                 "basis_refs": [window["source_ref"]],
             }]})
         if phase == 4:
-            assert feedback["call-0"]["status"] == "COMMITTED"
+            assert feedback["call-0"]["results"][0]["outcome"] == "WRITTEN"
             return tools_reply(*repeated)
         updated = feedback["call-0"]["evidence_access_feedback"]
         assert updated["status"] == "OK"

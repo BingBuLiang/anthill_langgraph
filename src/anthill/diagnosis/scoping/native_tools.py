@@ -18,29 +18,31 @@ from anthill.contracts.enums import ObjectType
 from anthill.contracts.evidence_access import QueryTopologyAction
 from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scoping import (
-    ScopingTopologyUpdate,
     ScopingEvidenceRequest,
     ScopingInspectEvidence,
     ScopingLoadSkill,
     ScopingReadCli,
     ScopingReadNetwork,
     ScopingReturnResult,
+    ScopingTopologyUpdate,
 )
 from anthill.contracts.topology_update import (
+    TOPOLOGY_BASIS,
     MaterialRefs,
+    ScopingStructuralAssertions,
+    StructuralAssertionArguments,
     TopologyObjectUpdate,
     TopologyRelationUpdate,
     TopologyRemoval,
-    TOPOLOGY_BASIS,
 )
 from anthill.diagnosis.agents.native_tools import (
     base_native_request,
     base_native_tool,
     compact_schema,
     function_tool,
-    tool_failure,
     referenced_definitions,
     restrict_look_request,
+    tool_failure,
 )
 from anthill.network.objects import ObjectSchemaRegistry
 
@@ -66,7 +68,7 @@ class ScopingToolAvailability:
 
 type ScopingAction = (
     ScopingReadNetwork | ScopingReadCli | ScopingLoadSkill | ScopingInspectEvidence
-    | ScopingReturnResult | ScopingTopologyUpdate
+    | ScopingReturnResult | ScopingTopologyUpdate | ScopingStructuralAssertions
 )
 
 class _GraphUpdate(StrictModel):
@@ -135,7 +137,9 @@ def _describe_topology_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return schema
 
 
-def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str, Any]]:
+def scoping_native_tools(
+    availability: ScopingToolAvailability, *, initial_assertions: bool = False,
+) -> list[dict[str, Any]]:
     """Return OpenAI-compatible function definitions for this host snapshot."""
     enabled = _enabled(availability)
     definitions = []
@@ -144,6 +148,19 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
     for name, (_, model, description) in _TOOLS.items():
         if name not in enabled:
             continue
+        if initial_assertions and name == "structure_update":
+            model = StructuralAssertionArguments
+            description = (
+                "Submit independently supported network structure assertions. Host processes each item "
+                "in order; each item's own changes are atomic. Cite material already delivered. "
+                "Review the ordered results for what was actually accepted."
+            )
+        elif initial_assertions and name == "handoff":
+            description = (
+                "Hand off observations in summary, open questions in unresolved, and limits in limitations. "
+                "Do not claim rejected assertions were written. If a paired write has any failed item, "
+                "use PARTIAL with use_committed_only=true, omit summary and name the gaps."
+            )
         bound_fields = () if name == "structure_update" else ("kind",)
         schema = function_tool(name, model, description, *bound_fields)["function"]["parameters"]
         if name == "read_cli":
@@ -162,7 +179,7 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
             parameters.pop("description", None)
             observations.append(parameters)
             continue
-        if name == "structure_update":
+        if name == "structure_update" and not initial_assertions:
             parameters = _describe_topology_schema(parameters)
         definitions.append({"type": "function", "function": {
             "name": name, "description": description, "parameters": parameters,
@@ -208,6 +225,7 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
 
 def scoping_native_action(
     name: str, arguments: Mapping[str, Any], availability: ScopingToolAvailability,
+    *, initial_assertions: bool = False,
 ) -> ScopingAction:
     """Validate a function call and convert it to the existing host action.
 
@@ -220,6 +238,8 @@ def scoping_native_action(
         raise ValueError("Use observe for network observations")
     if name not in _enabled(availability):
         raise ValueError(f"Scoping tool unavailable: {name}")
+    if initial_assertions and name == "structure_update":
+        return ScopingStructuralAssertions.model_validate(arguments)
     if "kind" in arguments:
         raise ValueError("kind is supplied by the host")
     if name == "explore":

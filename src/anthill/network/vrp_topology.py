@@ -331,3 +331,63 @@ def vrp_evidence_fact(
     }:
         return fact
     return None
+
+
+def scoped_vrrp_runtime(
+    observation: ObservationRecord, stdout: RawOutputRef, start: int, end: int, data: bytes,
+) -> Iterator[tuple[ObjectRef, dict[str, JsonValue], tuple[ByteRange, ...]]]:
+    """Read a complete positive verbose VRRP block inside cited stdout, never a RIB."""
+    if (
+        vrp_stdout(observation) != stdout or observation.request is None
+        or observation.request.args.get("command") != "display vrrp verbose"
+        or not 0 <= start < end <= stdout.captured_bytes or len(data) != end - start
+    ):
+        return
+    lines: list[Line] = []
+    offset = start
+    for index, raw_line in enumerate(data.splitlines(keepends=True)):
+        after = offset + len(raw_line)
+        if index or start == 0:
+            if raw_line.endswith((b"\r", b"\n")) or after == stdout.captured_bytes:
+                try:
+                    lines.append((raw_line.decode().strip(), offset, after))
+                except UnicodeDecodeError:
+                    return
+        offset = after
+    boundaries = [i for i, (line, _, _) in enumerate(lines) if "| Virtual Router" in line]
+    if end == stdout.captured_bytes:
+        boundaries.append(len(lines))
+    for lo, hi in pairwise(boundaries):
+        block = lines[lo:hi]
+        facts = tuple(_vrrp_blocks(observation.device, block))
+        if not facts:
+            continue
+        values: dict[str, JsonValue] = {}
+        ranges: list[ByteRange] = []
+        for fact in facts:
+            values.update(fact.attributes)
+            ranges.extend(fact.ranges)
+        for label, name in (("Virtual MAC", "virtual_mac"), ("Master IP", "master_ip")):
+            matches = [(value.strip(), (a, b)) for line, a, b in block
+                       if (parts := line.partition(":"))[0].strip() == label
+                       for value in (parts[2],)]
+            if len(matches) != 1:
+                continue
+            val, where = matches[0]
+            try:
+                if name == "master_ip":
+                    address = ip_address(val)
+                    if facts[0].object.identity["family"] != f"ipv{address.version}":
+                        continue
+                    values[name] = str(address)
+                elif re.fullmatch(
+                    r"(?:[0-9A-Fa-f]{4}-){2}[0-9A-Fa-f]{4}|(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}",
+                    val,
+                ):
+                    values[name] = re.sub(r"[:-]", "", val.lower())
+                else:
+                    continue
+            except ValueError:
+                continue
+            ranges.append(where)
+        yield facts[0].object, values, tuple(dict.fromkeys(ranges))

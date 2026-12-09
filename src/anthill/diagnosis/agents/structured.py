@@ -505,13 +505,25 @@ class MeteredStructuredModel:
         store = getattr(self._model, "store_scoping_interaction", None)
         if store is not None:
             return store(kind, binding, payload, max_records=max_records)
+        archive = self._local_scoping_archive(max_records)
+        return ({"status": "ARCHIVE_UNAVAILABLE"} if archive is None
+                else archive.write_scoping_interaction(kind, binding, payload))
+
+    def _local_scoping_archive(self, max_records: int) -> LocalModelDebugArchive | None:
         if self._scoping_archive is None:
             self._scoping_archive = scoping_interaction_archive(
                 self._trace, None, max_records=max_records,
             )
-        if self._scoping_archive is None:
-            return {"status": "ARCHIVE_UNAVAILABLE"}
-        return self._scoping_archive.write_scoping_interaction(kind, binding, payload)
+        return self._scoping_archive
+
+    def scoping_interaction_room(self, *, max_records: int) -> tuple[int, int] | None:
+        room = getattr(self._model, "scoping_interaction_room", None)
+        if room is not None:
+            return room(max_records=max_records)
+        if getattr(self._model, "store_scoping_interaction", None) is not None:
+            return None  # Explicit injection owns its archive contract.
+        archive = self._local_scoping_archive(max_records)
+        return (0, 0) if archive is None else archive.scoping_interaction_room()
 
     def remaining_calls(self) -> int:
         local = self._budget.available(BudgetResource.LLM_CALL)

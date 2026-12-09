@@ -13,8 +13,9 @@ from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess, coverage
 from anthill.case.references import ReferenceIssue
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import BudgetResource, ObservationStatus
+from anthill.contracts.enums import BudgetResource, ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
 from anthill.contracts.evidence_access import EvidenceAction
@@ -197,7 +198,7 @@ def test_topology_reuse_requires_same_authority_and_visible_result(archive):
     def projection():
         backend.append(tuple(authority))
         return SimpleNamespace(nodes=tuple(SimpleNamespace(
-            object=SimpleNamespace(object_type=SimpleNamespace(value="DEVICE"), identity={"device": device}),
+            object=ObjectRef(object_type=ObjectType.DEVICE, identity={"device": device}),
             model_dump=lambda *, device=device, **_: {"id": device, "object": {"device": device}},
         ) for device in authority))
 

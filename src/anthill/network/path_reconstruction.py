@@ -9,7 +9,7 @@ from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.paths import PathGap, PathQuery, PathHop, PathKind, PathResult, StructuralPath
-from anthill.contracts.relations import object_fingerprint
+from anthill.contracts.relations import RelationOrigin, object_fingerprint
 from anthill.contracts.scoping import RelationApplicability
 from anthill.evidence.applicability import (
     EvidenceApplicability,
@@ -18,7 +18,9 @@ from anthill.evidence.applicability import (
 )
 from anthill.network.topology_query import EdgeUse, TopologySelection
 
-_TOPOLOGY = {"NEIGHBOR_REPORTED", "PHYSICAL_LINK", "REPORTED_CONNECTIVITY"}
+_ADJACENCY = frozenset({"NEIGHBOR_REPORTED", "PHYSICAL_LINK"})
+_REPORTED = "REPORTED_CONNECTIVITY"
+_DECLARED = frozenset({RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED})
 _BINDING = "ROUTE_MAP_BOUND_TO_PEER"
 _MAX_STATES = 256
 _MAX_GAPS = 8
@@ -91,8 +93,10 @@ def _index(
     for group in projection.edges:
         if monotonic() >= deadline:
             return edges, gaps, True
+        if group.summary.open_semantics is not None:
+            continue
         kind = group.summary.relation_type
-        if kind not in ({_BINDING} if config else _TOPOLOGY):
+        if kind not in ({_BINDING} if config else _ADJACENCY | {_REPORTED}):
             continue
         choices = sorted(group.rows, key=lambda row: not row.trusted)
         seen: set[tuple] = set()
@@ -102,9 +106,18 @@ def _index(
             if config and query.policy_stage and row.left.identity.get("stage") != query.policy_stage:
                 continue
             source = row.source
-            blocked = (
-                bool(group.summary.conflicting_relation_refs)
-                or "IDENTITY_CONFLICT" in source.reasons
+            if "UNQUALIFIED_IDENTITY_CONFLICT" in source.reasons:
+                continue
+            # A competing proposal can remain visible, but cannot veto
+            # independently supported structure. Canonical shape by itself
+            # grants neither a traversable hop nor a forwarding candidate.
+            conflicts = tuple(ref for ref in group.summary.conflicting_relation_refs
+                              if not row.trusted or relation_rows.get(ref))
+            blocked = bool(conflicts) or "IDENTITY_CONFLICT" in source.reasons
+            established = row.trusted and (kind == _BINDING if config else kind in _ADJACENCY)
+            declared_hint = (
+                not config and source.origin in _DECLARED
+                and (kind in _ADJACENCY or query.kind is PathKind.TOPOLOGICAL and kind == _REPORTED)
             )
             config_forward = (
                 query.start.object_type is ObjectType.ROUTING_POLICY
@@ -126,7 +139,7 @@ def _index(
                                     dict.fromkeys(
                                         (
                                             *hop.edge_refs,
-                                            *group.summary.conflicting_relation_refs[:4],
+                                            *conflicts[:4],
                                         )
                                     )
                                 ),
@@ -134,6 +147,18 @@ def _index(
                                 observation_refs=hop.observation_refs,
                             )
                         )
+                    continue
+                if not (established or declared_hint):
+                    if len(gaps[key]) < _MAX_GAPS:
+                        unresolved = hop.end is not None and "reported_device" in hop.end.identity
+                        gaps[key].append(PathGap(
+                            reason="IDENTITY_GAP" if unresolved else "EVIDENCE_GAP",
+                            frontier=hop.start,
+                            detail="This relationship is not supported for the requested path.",
+                            relation_refs=hop.edge_refs,
+                            evidence_refs=hop.evidence_refs,
+                            observation_refs=hop.observation_refs,
+                        ))
                     continue
                 # Stable grouping retains alternatives with distinct evidence time slices.
                 signature = (inverse, row.trusted, row.anchor, source.observation_refs)
@@ -219,9 +244,9 @@ def _index(
                                 "corroboration_premises": reciprocal.required_premises,
                             }
                         )
-                edges[key].append(
-                    _Edge(hop, materials, not row.trusted and not hop.origin.model_proposed)
-                )
+                # Only established rows extend a chain. An explicit declaration
+                # may still point to a frontier without validating that path.
+                edges[key].append(_Edge(hop, materials, not established))
             if config and row.trusted and not blocked and query.target_prefix_list is not None:
                 for item in group.summary.compositions:
                     if (
@@ -284,10 +309,7 @@ def _path(
         reached
         and query.kind is not PathKind.BEHAVIOR_CANDIDATE
         and not any(edge.blocked for edge in edges)
-        and (
-            verdict is EvidenceApplicability.APPLICABLE
-            or (query.kind is PathKind.TOPOLOGICAL and len(edges) == 1 and edges[0].hop.origin.model_proposed)
-        )
+        and verdict is EvidenceApplicability.APPLICABLE
     )
     return StructuralPath(
         hops=tuple(edge.hop for edge in edges),

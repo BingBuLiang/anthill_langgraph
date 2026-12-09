@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from asyncio import CancelledError
+from collections import defaultdict, deque
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -15,9 +16,9 @@ from anthill.case.context_pack import _epoch_match
 from anthill.case.evidence_access import ACCESS_LIMITS
 from anthill.case.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
-from anthill.case.orchestration.topology_update import commit_topology_update
-from anthill.case.references import topology_version
+from anthill.case.orchestration.diagnosis_read import diagnosis_read_key
 from anthill.case.orchestration.dynamic_scoping import (
+    RESULT_RELATION_LIMIT,
     SCOPING_ROLE,
     ScopingLimits,
     build_scoping_result,
@@ -32,7 +33,10 @@ from anthill.case.orchestration.read_coordinator import (
     _complete_stdout_digest,
 )
 from anthill.case.orchestration.session import DiagnosisSession
+from anthill.case.orchestration.topology_update import commit_topology_update
+from anthill.case.orchestration.verification_admission import observation_target
 from anthill.case.orchestration.verification_host import VerificationHost
+from anthill.case.references import topology_version
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import (
@@ -57,31 +61,99 @@ from anthill.contracts.errors import (
     UnsupportedCapability,
 )
 from anthill.contracts.goals import RequestDiscoveryAction, VerificationAssignment
-from anthill.contracts.network import READ_CLI
-from anthill.contracts.observations import ObservationRecord
+from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.contracts.paths import PathQuery, PathResult
+from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
 from anthill.contracts.scoping import (
-    ScopingTopologyUpdate,
     ScopingGoal,
     ScopingRawCoverage,
     ScopingResult,
+    ScopingTopologyUpdate,
 )
+from anthill.contracts.topology_update import StructuralAssertion
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
     ScopingProposal,
 )
-from anthill.case.orchestration.verification_admission import observation_target
-from anthill.case.orchestration.diagnosis_read import diagnosis_read_key
-from anthill.contracts.network import ReadRequest
-from anthill.contracts.observations import OutputStream
-from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.evidence.ledger import InvalidationKind
 from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
 from anthill.network.cli_topology import source_locator
+from anthill.network.context import TopologyPool, semantic_attributes
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.topology_query import TopologySelection, object_within_devices
+
+
+def _initial_handoff_refs(
+    graph: TopologyPool,
+    candidates: Collection[str],
+    current: Collection[str],
+    goal: ScopingGoal,
+    footprint: Collection[str],
+    committed: Collection[str],
+    delivered: Collection[str],
+) -> tuple[str, ...]:
+    """Select complete relationship bundles from the current authorized projection."""
+    nodes = graph.nodes.keys() & current
+    edges = {
+        ref: edge for ref, edge in graph.edges.items()
+        if ref in candidates and ref in current and edge.source in nodes and edge.target in nodes
+    }
+    anchors = {graph.node_id(obj) for obj in goal.known_objects} & nodes
+    seed_devices = set(goal.boundary_devices)
+    focus = set(footprint)
+    devices = {ref: graph.nodes[ref].object.identity.get("device") for ref in nodes}
+
+    # This is distance in the accepted relationship set for selection priority,
+    # not adjacency, forwarding, or a claim that a path exists.
+    neighbors: dict[str, set[str]] = defaultdict(set)
+    for edge in edges.values():
+        neighbors[edge.source].add(edge.target)
+        neighbors[edge.target].add(edge.source)
+    distance = dict.fromkeys(
+        (ref for ref, device in devices.items() if device in seed_devices or ref in anchors), 0,
+    )
+    queue = deque(distance)
+    while queue:
+        ref = queue.popleft()
+        for next_ref in neighbors[ref]:
+            if next_ref not in distance:
+                distance[next_ref] = distance[ref] + 1
+                queue.append(next_ref)
+
+    selected: dict[str, None] = {}
+
+    def take(bundle: tuple[str, ...]) -> None:
+        missing = tuple(ref for ref in dict.fromkeys(bundle) if ref not in selected)
+        if len(selected) + len(missing) <= RESULT_RELATION_LIMIT:
+            selected.update(dict.fromkeys(missing))
+
+    def edge_rank(ref: str) -> tuple:
+        edge = edges[ref]
+        return (
+            ref not in goal.relation_refs,
+            min(distance.get(edge.source, len(nodes)), distance.get(edge.target, len(nodes))),
+            devices[edge.source] not in focus and devices[edge.target] not in focus,
+            ref not in committed,
+            ref not in delivered,
+            graph.semantic_key(ref),
+        )
+
+    pertinent = (
+        ref for ref, edge in edges.items()
+        if ref in goal.relation_refs or edge.source in distance or edge.target in distance
+        or devices[edge.source] in focus or devices[edge.target] in focus
+    )
+    for ref in sorted(pertinent, key=edge_rank):
+        edge = edges[ref]
+        take((ref, edge.source, edge.target))
+    for ref in sorted(nodes.intersection(candidates),
+                      key=lambda ref: (ref not in anchors, devices[ref] not in seed_devices,
+                                       devices[ref] not in focus, graph.semantic_key(ref))):
+        take((ref,))
+    return tuple(selected)
 
 
 @dataclass
@@ -278,7 +350,7 @@ class _ScopingPass:
                 returned, stop_reason, calls, trigger = None, block, 0, None
             else:
                 returned, stop_reason, calls, trigger = await investigate_structure(
-                    agent=ModelScopingAgent(self.runner.model),
+                    agent=ModelScopingAgent(self.runner.model, initial_assertions=self.initial),
                     delegation_id=self.delegation_id,
                     goal=self.goal,
                     pack=self.prepare_model_pack,
@@ -287,7 +359,8 @@ class _ScopingPass:
                     load_skill=self.child_load,
                     access=self.child_access,
                     check_retry=self.check_action_context,
-                    submit=self.submit_topology if session.store is not None else None,
+                    submit=self.submit_topology if not self.initial and session.store is not None else None,
+                    prepare_assertions=self.prepare_assertions if self.initial and session.store is not None else None,
                     evidence_delivered=self.delivered_evidence.update,
                     available=self.scoping_availability,
                     seconds=self.seconds,
@@ -371,7 +444,14 @@ class _ScopingPass:
             model_calls=used.get(BudgetResource.LLM_CALL.value, 0),
             case_revision=successor.revision,
             scope_revision=session.scope.revision,
-            topology_refs=tuple(sorted(handoff_topology, key=session.network_context.semantic_key)),
+            topology_refs=(
+                _initial_handoff_refs(
+                    session.network_context, handoff_topology, refs, self.goal,
+                    session.scope.observation_targets, self.topology_refs, self.delivered_topology,
+                )
+                if self.initial
+                else tuple(sorted(handoff_topology, key=session.network_context.semantic_key))
+            ),
             relevant_topology=relevant_topology,
             observation_operations={row.observation_id: row.operation for row in rows},
             new_evidence=new_evidence,
@@ -498,6 +578,10 @@ class _ScopingPass:
                     evidence.add(ref)
                 if isinstance(ref := obj.get("id"), str) and structure:
                     topology.setdefault(ref, []).append(obj)
+                if obj.get("outcome") in ("WRITTEN", "ALREADY_EXISTS") and isinstance(obj.get("index"), int):
+                    for ref in obj.get("refs", ()):
+                        if isinstance(ref, str) and ref.startswith(("topology:node:", "topology:edge:")):
+                            topology.setdefault(ref, [])
                 if obj.get("operation") == "query_topology" and isinstance(path := obj.get("path_result"), dict):
                     # Gap references are not positive support. Bind the
                     # actual committed sources asserted by disclosed hops.
@@ -513,7 +597,7 @@ class _ScopingPass:
                     skills.add((obj["skill_id"], obj["section_id"], obj["content_digest"]))
                 for key, value in obj.items():
                     if key != "text":
-                        scan(value, structure or key == "topology"
+                        scan(value, structure or key in {"topology", "committed_parser_updates"}
                              or obj.get("operation") == "query_topology" and key in {
                                  "node", "edge", "nodes", "edges", "devices"
                              })
@@ -631,20 +715,39 @@ class _ScopingPass:
             attr_sources = row.get("attribute_sources", {})
             fixed = {}
             versioned = set()
-            for name, support in attr_sources.items():
-                refs = [ref for item in support for ref in item["refs"]]
+            def bind_support(support: list[dict]) -> bool:
+                refs = [
+                    ref for source in support
+                    for ref in (*source["refs"], *(source.get("validation") or {}).get("locators", ()))
+                ]
                 bound = [bind_source(ref) for ref in refs]
-                if bound and all(bound):
+                return bool(bound) and all(bound)
+
+            for name, support in attr_sources.items():
+                if bind_support(support):
                     versioned.add(name)
                 else:
                     fixed[name] = support
+
+            attributes = {}
+            for name, value in row.get("attributes", {}).items():
+                if name in versioned:
+                    continue
+                if name.startswith("route_hints:") and isinstance(value, list):
+                    unbound = [
+                        item for item in value
+                        if not isinstance(item, dict) or not bind_support(item.get("sources", ()))
+                    ]
+                    if unbound:
+                        attributes[name] = unbound
+                else:
+                    attributes[name] = value
             selected[key] = {
                 **{name: value for name, value in row.items() if name not in (
                     "attribute_sources", "attributes",
                 )},
                 **({"attribute_sources": fixed} if fixed else {}),
-                **({"attributes": {name: value for name, value in row["attributes"].items()
-                                  if name not in versioned}} if "attributes" in row else {}),
+                **({"attributes": attributes} if "attributes" in row else {}),
             }
         previous_observations, previous_facts, _, _ = current_material()
 
@@ -719,6 +822,54 @@ class _ScopingPass:
             self.topology_refs.update(item for item in items if isinstance(item, str))
         return receipt
 
+    def prepare_assertions(
+        self, delivered: Collection[str], invocation: str, tool_call_id: str,
+    ) -> Callable[[StructuralAssertion, int], dict[str, JsonValue]]:
+        from anthill.case.orchestration.structural_assertions import commit_structural_assertion
+
+        selection = self.relation_projection()
+        visible = frozenset(selection.citation_basis())
+        devices = frozenset(self.boundary_devices)
+        material_cache: dict = {}
+        session = self.runner.session
+
+        def apply(item: StructuralAssertion, index: int) -> dict[str, JsonValue]:
+            receipt = commit_structural_assertion(
+                session, item, access=self.child_access, delivered_evidence=delivered,
+                visible_refs=visible, devices=devices, permits=self.permits_observation,
+                delegation_id=self.delegation_id, invocation=invocation,
+                tool_call_id=tool_call_id, item_index=index,
+                advance_footprint=self.advance_footprint, material_cache=material_cache,
+            )
+            if isinstance(items := receipt.get("topology_refs"), list):
+                if receipt["status"] == "COMMITTED":
+                    changed = receipt.get("changed_refs")
+                    self.topology_refs.update(
+                        ref for ref in (changed if isinstance(changed, list) else items) if isinstance(ref, str)
+                    )
+                # The wire returns a bounded subject/endpoint set, not the delta.
+                refs = [ref for ref in items if isinstance(ref, str) and ref.startswith("topology:")]
+            else:
+                refs = []
+            status = receipt["status"]
+            if status not in ("COMMITTED", "NO_CHANGE"):
+                return {"outcome": status, **{
+                    name: receipt[name] for name in ("code", "field_path", "detail") if name in receipt
+                }}
+            outcome = "WRITTEN" if status == "COMMITTED" else "ALREADY_EXISTS"
+            result: dict[str, JsonValue] = {"outcome": outcome}
+            if refs:
+                result["refs"] = refs[:3]
+            if outcome == "WRITTEN":
+                result["changes"] = receipt["changes"]
+            if assurance := receipt.get("assurance"):
+                result["assurance"] = assurance
+            if indices := receipt.get("basis_indices"):
+                result["basis_indices"] = indices
+            return result
+
+        return apply
+
     def material_identity(self, ref: str) -> object:
         session = self.runner.session
         if (fact := session.ledger.get(ref)) is not None:
@@ -740,8 +891,8 @@ class _ScopingPass:
     def semantic_state(self) -> tuple:
         session = self.runner.session
         return (
-            {key: row.attributes for key, row in session.network_context.nodes.items()},
-            {key: row.attributes for key, row in session.network_context.edges.items()},
+            {key: semantic_attributes(row) for key, row in session.network_context.nodes.items()},
+            {key: semantic_attributes(row) for key, row in session.network_context.edges.items()},
         )
 
     def material_refs(self) -> frozenset[str]:

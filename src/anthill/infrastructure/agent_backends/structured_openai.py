@@ -209,13 +209,21 @@ class OpenAIStructuredModel:
         self, kind: str, binding: dict, payload: dict, *, max_records: int,
     ) -> dict:
         """Write scoped public exchange data to the existing private archive boundary."""
+        archive = self._private_scoping_archive(max_records)
+        return ({"status": "ARCHIVE_UNAVAILABLE"} if archive is None
+                else archive.write_scoping_interaction(kind, binding, payload))
+
+    def _private_scoping_archive(self, max_records: int) -> LocalModelDebugArchive | None:
         if self._scoping_archive is None:
             self._scoping_archive = scoping_interaction_archive(
                 self._trace, self._api_key, max_records=max_records,
             )
-        if self._scoping_archive is None:
-            return {"status": "ARCHIVE_UNAVAILABLE"}
-        return self._scoping_archive.write_scoping_interaction(kind, binding, payload)
+        return self._scoping_archive
+
+    def scoping_interaction_room(self, *, max_records: int) -> tuple[int, int]:
+        """No archive (for example no Case store) has no writable capacity."""
+        archive = self._private_scoping_archive(max_records)
+        return (0, 0) if archive is None else archive.scoping_interaction_room()
 
     def bind_case_budget(self, budget: BudgetLedger, deadline: float) -> None:
         self.budget = budget

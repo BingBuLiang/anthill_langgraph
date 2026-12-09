@@ -516,3 +516,238 @@ def test_path_state_budget_and_required_target(monkeypatch):
     assert limited.search_limited and limited.states_examined == 1
     assert limited.completeness in {"PARTIAL", "UNKNOWN"}
     assert "SEARCH_LIMIT_REACHED" in {gap.reason for gap in limited.gaps}
+
+
+def test_path_refuses_proposal_only_and_preserves_independent_current_support():
+    from anthill.contracts.paths import PathKind, PathQuery
+    from anthill.contracts.relations import RelationOrigin, TopologySource
+    from anthill.network.path_reconstruction import reconstruct_path
+
+    source = lldp("A", "a1", "B", "b1")
+    aliases = inventory((source, "B", "b1", "B"))
+    capabilities = containerlab_capabilities()
+    evidence, = ObservationInterpreter(capabilities).interpret_result(source.request, source).records
+    ledger = InMemoryEvidenceLedger()
+    ledger.append_once(evidence)
+    derivation = relations_from_observation_evidence(source, (evidence,))
+    view = TopologyPool(case_id=CASE).ingest(derivation.relations)
+    edge, = view.edges.values()
+    view.put_edge(
+        edge.relation_type, edge.source, edge.target,
+        TopologySource(origin=RelationOrigin.AGENT_PROPOSED, refs=(f"observation:{source.observation_id}",)),
+    )
+    goal = PathQuery(
+        kind=PathKind.TOPOLOGICAL,
+        start=ObjectRef(object_type="DEVICE", identity={"device": "A"}),
+        target=ObjectRef(object_type="DEVICE", identity={"device": "B"}),
+    )
+
+    def selection():
+        return select_topology(
+            topology=view, observations=(source,), ledger=ledger,
+            capabilities=capabilities, epochs=EPOCHS, inventories=(aliases,),
+        )
+
+    current = selection()
+    path = reconstruct_path(goal, current, ledger.get)
+    assert path.completeness == "COMPLETE" and path.paths[0].reaches_target
+    assert path.paths[0].hops[0].origin == RelationOrigin.OBSERVATION_DERIVED
+    ledger.mark_invalid(evidence.evidence_id, "withdrawn", kind=InvalidationKind.RELIABILITY)
+    proposal_only = selection()
+    [visible] = proposal_only.select_edges(
+        mode="GET_RELATIONS", device="A", relation_type=None, offset=0, edge_ref=None,
+    )
+    assert [item.origin for item in visible.sources] == [RelationOrigin.AGENT_PROPOSED]
+    for kind in (PathKind.TOPOLOGICAL, PathKind.BEHAVIOR_CANDIDATE):
+        path = reconstruct_path(goal.model_copy(update={"kind": kind}), proposal_only, ledger.get)
+        assert path.completeness == "UNKNOWN" and not path.paths
+        assert any(gap.reason == "EVIDENCE_GAP" for gap in path.gaps)
+        assert path.operational_status == "UNVERIFIED"
+
+
+def test_proposed_alias_cannot_veto_independently_supported_path():
+    from anthill.contracts.paths import PathQuery
+    from anthill.contracts.relations import RelationOrigin, TopologySource
+    from anthill.network.path_reconstruction import reconstruct_path
+
+    observed = lldp("A", "a1", "reported-name", "b1")
+    other = lldp("A", "a1", "reported-name", "b1", suffix="alternate")
+    aliases = inventory((observed, "reported-name", "b1", "B"), (other, "reported-name", "b1", "C"))
+    capabilities = containerlab_capabilities()
+    evidence, = ObservationInterpreter(capabilities).interpret_result(observed.request, observed).records
+    ledger = InMemoryEvidenceLedger()
+    ledger.append_once(evidence)
+    graph = TopologyPool(case_id=CASE).ingest(relations_from_observation_evidence(
+        observed, (evidence,),
+    ).relations)
+    edge, = graph.edges.values()
+    graph.put_edge(
+        edge.relation_type, edge.source, edge.target,
+        TopologySource(origin=RelationOrigin.AGENT_PROPOSED, refs=(f"observation:{other.observation_id}",)),
+    )
+    projection = select_topology(
+        topology=graph, observations=(observed, other), ledger=ledger,
+        capabilities=capabilities, epochs=EPOCHS, inventories=(aliases,),
+    )
+    displayed = detail(projection, edge.id)
+    assert displayed.target_object.identity["device"] == "B"
+    supported, proposed = displayed.sources
+    assert supported.origin == RelationOrigin.OBSERVATION_DERIVED
+    assert proposed.origin == RelationOrigin.AGENT_PROPOSED
+    assert "UNQUALIFIED_IDENTITY_CONFLICT" in proposed.reasons
+    for target, completeness in (("B", "COMPLETE"), ("C", "PARTIAL")):
+        result = reconstruct_path(PathQuery(
+            kind="TOPOLOGICAL", start=ObjectRef(object_type="DEVICE", identity={"device": "A"}),
+            target=ObjectRef(object_type="DEVICE", identity={"device": target}),
+        ), projection, ledger.get)
+        assert result.completeness == completeness
+        assert all(hop.origin == RelationOrigin.OBSERVATION_DERIVED for path in result.paths for hop in path.hops)
+        assert any(path.reaches_target for path in result.paths) == (target == "B")
+
+
+def test_open_association_is_citable_in_authorized_queries_without_path_or_address_semantics():
+    from pydantic import ValidationError
+
+    from anthill.contracts.paths import PathKind, PathQuery
+    from anthill.contracts.relations import OpenTopologyObject, OpenTopologyRelation, TopologySource
+    from anthill.diagnosis.agents.native_tools import project_topology_material
+    from anthill.network.path_reconstruction import reconstruct_path
+
+    reporter = lldp("A", "a1", "B", "b1")
+    peer = lldp("B", "b1", "A", "a1")
+    sources = TopologySource(
+        origin="AGENT_PROPOSED",
+        refs=(f"observation:{reporter.observation_id}", f"observation:{peer.observation_id}"),
+    )
+    graph = TopologyPool(case_id=CASE)
+    device_a = graph.put_node(ObjectRef(object_type="DEVICE", identity={"device": "A"}), sources)
+    device_b = graph.put_node(ObjectRef(object_type="DEVICE", identity={"device": "B"}), sources)
+    open_target = graph.put_node(OpenTopologyObject(
+        object_type="OPEN", domain_type="tunnel_monitor", identity={"device": "B", "local_id": "72"},
+        scope={"vrf": "blue"},
+    ), sources)
+    graph.nodes[open_target.id] = open_target.model_copy(update={
+        "attributes": {"open:probe_address": "192.0.2.8"},
+        "attribute_sources": {"open:probe_address": (sources,)},
+    })
+    by_scope = [
+        graph.put_edge(
+            "OPEN", device_a.id, device_b.id, sources,
+            open_semantics=OpenTopologyRelation(label="tenant_peer_association", scope={"vrf": vrf}),
+        )
+        for vrf in ("red", "blue")
+    ]
+    graph.put_edge(
+        "OPEN", device_a.id, open_target.id, sources,
+        open_semantics=OpenTopologyRelation(label="monitored_by", scope={"vrf": "blue"}),
+    )
+    with pytest.raises(ValidationError):
+        OpenTopologyRelation(label="PHYSICAL_LINK")
+
+    def project(devices=frozenset({"A", "B"})):
+        return select_topology(
+            topology=graph, observations=(reporter, peer), ledger=InMemoryEvidenceLedger(),
+            capabilities=containerlab_capabilities(), epochs=EPOCHS, devices=devices,
+        )
+
+    visible = project()
+    for mode in ("GET_RELATIONS", "GET_NEIGHBORS"):
+        filtered = visible.select_edges(
+            mode=mode, device="A", relation_type="open:tenant-peer-association", offset=0, edge_ref=None,
+        )
+        assert {row.id for row in filtered} == {edge.id for edge in by_scope}
+        assert {row.open_semantics.scope["vrf"] for row in filtered} == {"red", "blue"}
+        assert all(row.relation_type == "OPEN" and row.directed for row in filtered)
+        assert all(row.source_object == device_a.object and row.target_object == device_b.object for row in filtered)
+    assert not visible.select_edges(
+        mode="GET_DEPENDENCIES", device="A", relation_type=None, offset=0, edge_ref=None,
+    )
+    assert not project(frozenset({"A"})).select_edges(
+        mode="GET_RELATIONS", device="A", relation_type=None, offset=0, edge_ref=None,
+    )
+    assert visible.find_interface_address("192.0.2.8", None, None) == []
+    for kind in (PathKind.TOPOLOGICAL, PathKind.BEHAVIOR_CANDIDATE):
+        result = reconstruct_path(PathQuery(kind=kind, start=device_a.object, target=device_b.object),
+                                  visible, lambda _: None)
+        assert result.completeness == "UNKNOWN" and not result.paths
+    view = {
+        "nodes": [node.model_dump(mode="json") for node in visible.nodes if node.id == open_target.id],
+        "edges": [row.summary.model_dump(mode="json") for row in visible.edges],
+    }
+    project_topology_material(view)
+    assert view["nodes"][0]["open_attribute_support"] == {
+        "open:probe_address": [{"origin": "AGENT_PROPOSED"}],
+    }
+    assert all(
+        row["source_origins"] == ["AGENT_PROPOSED"] and row["relationship_guarantee"] == "OPEN_ASSOCIATION"
+        and "sources" not in row
+        for row in view["edges"]
+    )
+
+
+def test_inline_routes_prune_only_affected_support_and_project_no_private_locators():
+    from copy import deepcopy
+
+    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.contracts.evidence_access import QueryTopologyAction
+    from anthill.contracts.relations import RouteHintItem, RouteHintValue, TopologySource
+    from anthill.diagnosis.agents.native_tools import project_topology_material
+
+    first = lldp("A", "a1", "B", "b1")
+    second = lldp("A", "a1", "B", "b1", suffix="later")
+    first_id, second_id = first.observation_id, second.observation_id
+    first_line = f"cli-topology-v1:{first_id}:{'a' * 64}:0:10"
+    second_line = f"cli-topology-v1:{second_id}:{'b' * 64}:0:10"
+    agent = TopologySource.model_validate({
+        "origin": "AGENT_PROPOSED", "refs": ["span:route-wrapper"],
+        "producer": {"actor": "private-actor", "delegation_id": "delegation", "invocation": "invocation",
+                     "tool_call_id": "tool", "index": 0},
+        "validation": {"rule": "cli_route_record:v1", "fields": ["prefix"], "locators": [first_line]},
+    })
+    parsed = TopologySource(origin="OBSERVATION_DERIVED", refs=(second_line,))
+    graph = TopologyPool(case_id=CASE)
+    node = graph.put_node(ObjectRef(object_type="INTERFACE", identity={"device": "A", "name": "a1"}), parsed)
+    for prefix, material in (("0.0.0.0/0", agent), ("192.0.2.0/24", parsed)):
+        graph.put_route_hint(node.id, "route_hints:default", RouteHintItem(
+            value=RouteHintValue(prefix=prefix, routing_context="default", out_interface="a1"),
+            sources=(material,),
+        ))
+
+    def project(*, first_available):
+        sources = {second_line: second_id, "span:route-wrapper": first_id}
+        if first_available:
+            sources[first_line] = first_id
+        return select_topology(
+            topology=graph, observations=(first, second), ledger=InMemoryEvidenceLedger(),
+            capabilities=containerlab_capabilities(), epochs=EPOCHS, raw_material=sources.get,
+        )
+
+    full = project(first_available=True)
+    surviving = project(first_available=False)
+    hints = "route_hints:default"
+    assert [r["value"]["prefix"] for r in full.nodes[0].attributes[hints]] == ["0.0.0.0/0", "192.0.2.0/24"]
+    assert [r["value"]["prefix"] for r in surviving.nodes[0].attributes[hints]] == ["192.0.2.0/24"]
+    assert surviving.nodes[0].id == full.nodes[0].id == node.id
+    assert surviving.citation_basis() != full.citation_basis()
+    view = {"node": full.nodes[0].model_dump(mode="json")}
+    project_topology_material(view)
+    assert view["node"]["attributes"][hints][0]["sources"] == [
+        {"origin": "AGENT_PROPOSED", "validation": {"rule": "cli_route_record:v1", "fields": ["prefix"]}},
+    ]
+    assert "span:route-wrapper" not in str(view) and "private-actor" not in str(view)
+    assert first_line not in str(view) and second_line not in str(view)
+
+    access = object.__new__(EvidenceAccess)
+    access.relations = lambda: full
+    access.topology_devices = lambda: frozenset({"A"})
+    access._presented = set()
+    feedback = access._topology(
+        QueryTopologyAction(operation="query_topology", mode="GET_NODE", node_ref=node.id), "test", 0,
+    )
+    assert feedback["node"]["attributes"] == view["node"]["attributes"]
+    assert feedback["node"]["version_ref"].startswith(node.id + "@")
+    assert "private-actor" not in str(feedback) and first_line not in str(feedback)
+    assert access.topology_progress(feedback, confirm=True)
+    additional_support = deepcopy(feedback)
+    additional_support["node"]["attributes"][hints][0]["sources"].append({"origin": "OBSERVATION_DERIVED"})
+    assert not access.topology_progress(additional_support)

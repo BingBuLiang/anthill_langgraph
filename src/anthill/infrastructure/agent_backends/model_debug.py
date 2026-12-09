@@ -130,6 +130,43 @@ def _record_exceeds_limit(record: dict[str, JsonValue], limit: int) -> bool:
     return False
 
 
+def scoping_assertion_private_bound(
+    binding: dict[str, JsonValue], tool_call_id: str, count: int,
+) -> int | None:
+    """Worst-case private append bytes for this call; None means a record cannot fit.
+
+    The envelope uses the actual Case binding and provider ID. The result is a
+    JSON-encoded string in the aggregate record (up to twice its compact bytes),
+    but a direct JSON object in each private item record. No space is allocated.
+    """
+    from anthill.contracts.topology_update import (
+        MAX_STRUCTURAL_ASSERTIONS,
+        MAX_STRUCTURAL_ITEM_OUTCOME_BYTES,
+        MAX_STRUCTURAL_RESULT_BYTES,
+    )
+
+    if not 1 <= count <= MAX_STRUCTURAL_ASSERTIONS:
+        return None
+
+    def size(payload: dict[str, JsonValue]) -> int:
+        return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+
+    items = [
+        size({
+            "kind": "structure_item_outcome",
+            "binding": {**binding, "tool_call_id": tool_call_id, "item_index": i},
+            "payload": {"result": {}},
+        }) - 2 + MAX_STRUCTURAL_ITEM_OUTCOME_BYTES
+        for i in range(count)
+    ]
+    aggregate = size({
+        "kind": "tool_outcome",
+        "binding": binding,
+        "payload": {"role": "tool", "tool_call_id": tool_call_id, "content": ""},
+    }) + 2 * MAX_STRUCTURAL_RESULT_BYTES
+    return None if max(aggregate, *items) > MAX_RECORD_BYTES else sum(items) + aggregate
+
+
 def _digest(content: bytes) -> str:
     return sha256(content).hexdigest()
 
@@ -196,6 +233,10 @@ class LocalModelDebugArchive:
         self._used = 0
         self._records = 0
         self._max_records = max_records
+
+    def scoping_interaction_room(self) -> tuple[int, int]:
+        """Return remaining record slots and compact private JSON bytes for this run."""
+        return self._max_records - self._records, MAX_RUN_BYTES - self._used
 
     def write_call(
         self, binding: dict[str, JsonValue], system: str, payload: bytes,
@@ -308,6 +349,29 @@ class LocalModelDebugArchive:
                         return {"status": "RECORD_LIMIT"}
                     if not arguments.lstrip().startswith("{"):
                         return {"status": "UNSAFE_ENVELOPE"}
+            elif kind == "structure_item_outcome":
+                from anthill.contracts.topology_update import (
+                    MAX_STRUCTURAL_ITEM_OUTCOME_BYTES,
+                    StructuralAssertionOutcome,
+                )
+
+                if (
+                    not isinstance(payload, dict) or set(payload) != {"result"}
+                    or not isinstance(result := payload["result"], dict)
+                ):
+                    return {"status": "UNSAFE_ENVELOPE"}
+                outcome = StructuralAssertionOutcome.model_validate(result)
+                if _record_exceeds_limit(result, MAX_STRUCTURAL_ITEM_OUTCOME_BYTES):
+                    return {"status": "RECORD_LIMIT"}
+                if (
+                    type(binding.get("item_index")) is not int
+                    or binding["item_index"] != outcome.index
+                    or not isinstance(call_id := binding.get("tool_call_id"), str)
+                    or not call_id.strip()
+                    or not isinstance(invocation := binding.get("invocation"), str)
+                    or not invocation.strip()
+                ):
+                    return {"status": "UNSAFE_ENVELOPE"}
             elif kind in {"tool_outcome", "tools_sent"}:
                 if kind == "tools_sent" and (
                     set(payload) != {"messages"} or not isinstance(payload["messages"], list)

@@ -6,13 +6,18 @@ from collections.abc import Iterable, Iterator
 from ipaddress import ip_address, ip_interface, ip_network
 from typing import NamedTuple
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType, ObservationStatus
 from anthill.contracts.network import READ_CLI
-from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import RelationOrigin, TopologySource
+from anthill.contracts.observations import ObservationRecord, RawOutputRef
+from anthill.contracts.relations import (
+    RelationOrigin,
+    RouteHintItem,
+    RouteHintValue,
+    TopologySource,
+)
 from anthill.network.context import ObservedAttributes
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 from anthill.network.vrp_topology import PLATFORM as VRP_REPLAY_PLATFORM
@@ -25,6 +30,8 @@ _MAC = re.compile(r"(?:[a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2}")
 _NEIGHBOR_COMMAND = re.compile(rf"ip (?:-[46] )?neigh(?: show(?: dev ({_INTERFACE}))?)?")
 _LINUX_ROUTE = re.compile(r"ip (?:-([46]) )?route(?: show(?: table ([\w.-]+))?)?")
 _TABLE = re.compile(r"(?:Routing Table|VPN-Instance)\s*:\s*([\w.-]+)", re.IGNORECASE)
+_PUBLIC_RIB = re.compile(r"Routing Table\s*:\s*_public_", re.IGNORECASE)
+SCOPED_ROUTE_RULE = "cli_route_record:v1"
 _HUAWEI_TAIL = re.compile(rf"(\S+)\s+\d+\s+\d+\s+(?:([A-Z]+)\s+)?([\d.]+)\s+({_INTERFACE})")
 _IOS_ROUTE = re.compile(r"^[A-Z][A-Z0-9*+%]*(?:\s+(?:IA|EX|[EN][12]))?\s+([\d.]+/\d+)\s+(.+)")
 _WIDE_INTERFACE_HEADER = re.compile(
@@ -68,17 +75,20 @@ def archived_cli_source(
     ))
 
 
-def _lines(data: bytes, *, complete: bool) -> Iterator[Line]:
-    offset = 0
+def _lines(
+    data: bytes, *, complete: bool, offset: int = 0, first_aligned: bool = True,
+) -> Iterator[Line]:
+    boundary = offset + len(data)
     for row in data.splitlines(keepends=True):
         end = offset + len(row)
-        if not complete and end == len(data) and not row.endswith((b"\r", b"\n")):
+        if not complete and end == boundary and not row.endswith((b"\r", b"\n")):
             break
-        try:
-            yield Line(row.decode().strip(), offset, end)
-        except UnicodeDecodeError:
-            yield Line("", offset, end)
-        offset = end
+        if first_aligned:
+            try:
+                yield Line(row.decode().strip(), offset, end)
+            except UnicodeDecodeError:
+                yield Line("", offset, end)
+        offset, first_aligned = end, True
 
 
 def _field(words: list[str], key: str) -> str | None:
@@ -279,6 +289,70 @@ def _selected_routes(rows: Iterator[SourcedRow]) -> Iterator[tuple[str | None, s
         yield interface, f"route_hints:{table}", entries
 
 
+def scoped_public_ipv4_route(
+    observation: ObservationRecord, stdout: RawOutputRef, data: bytes,
+    ranges: Iterable[tuple[int, int]], expected: RouteHintValue,
+) -> tuple[tuple[int, int], ...]:
+    """Prove one complete recorded Huawei public IPv4 RIB row from cited ranges only."""
+    request = observation.request
+    value = expected.model_dump(mode="json", exclude_none=True)
+    if (
+        request is None or request.operation != READ_CLI
+        or not observation.matches_request(request)
+        or observation.status != ObservationStatus.SUCCEEDED
+        or request.args.get("command") != "display ip routing-table"
+        or observation.payload.get("executed_command") != "display ip routing-table"
+        or observation.payload.get("platform") not in {"vrp", VRP_REPLAY_PLATFORM}
+        or stdout.stream != "stdout" or len(data) != stdout.captured_bytes
+        or not 0 < len(data) <= _MAX_INPUT_BYTES
+        or expected.routing_context != "default" or ":" in expected.prefix
+        or expected.next_hop is None or expected.out_interface is None
+    ):
+        return ()
+    # Allowed ranges may overlap or meet at a split row. Never concatenate two
+    # non-contiguous excerpts to manufacture one record or a missing table header.
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if not 0 <= start < end <= len(data):
+            return ()
+        if merged and start <= merged[-1][1]:
+            first, prior_end = merged[-1]
+            merged[-1] = first, max(prior_end, end)
+        else:
+            merged.append((start, end))
+
+    matched = []
+    for start, end in merged:
+        # Neighbouring bytes are used only to detect split line delimiters.
+        aligned = start == 0 or data[start - 1:start] == b"\n" or (
+            data[start - 1:start] == b"\r" and data[start:start + 1] != b"\n"
+        )
+        if data[end - 1:end + 1] == b"\r\n":
+            end -= 1
+        lines = tuple(_lines(
+            data[start:end], offset=start, first_aligned=aligned,
+            complete=end == len(data) and stdout.capture_complete
+            and not stdout.truncated and not observation.truncated,
+        ))
+        public = [line for line in lines if _PUBLIC_RIB.fullmatch(line.text)]
+        if len(public) > 1:
+            return ()
+        if not public:
+            continue
+        for fields, origins in _router_routes(iter(lines), huawei=True, command_table=None):
+            if fields["prefix"] != expected.prefix or fields["routing_context"] != "default":
+                continue
+            if len(origins) < 2 or origins[0] != public[0]:
+                continue
+            matched.append((fields, origins))
+    if len(matched) != 1:
+        return ()
+    fields, origins = matched[0]
+    if fields != value or len(origins) != 2:  # A wrapped/multiple next-hop record is not this rule.
+        return ()
+    return tuple((line.start, line.end) for line in origins)
+
+
 def _wide_interfaces(
     lines: Iterator[Line],
 ) -> Iterator[tuple[str, str, JsonValue, tuple[Line, ...]]]:
@@ -389,5 +463,49 @@ def extract_cli_topology(
             assert vrp or ios
             rows = _router_routes(lines, huawei=vrp is not None, command_table=(vrp or ios)[1])
         for name, field, entries in _selected_routes(rows):
-            append(name, field, *_aggregate(entries))
+            for value, origins in entries:
+                try:
+                    normalized = RouteHintValue.model_validate(value)
+                except ValidationError:
+                    # An unrepresentable parser row is not a failed raw
+                    # observation and must not cancel valid sibling rows.
+                    continue
+                source = archived_cli_source(
+                    observation.observation_id, stdout.digest,
+                    ((line.start, line.end) for line in origins),
+                )
+                item = RouteHintItem(value=normalized, sources=(source,))
+                append(name, field, [item.model_dump(mode="json", exclude_none=True)], origins)
     return tuple(writes)
+
+
+def scoped_linux_cli_rows(
+    observation: ObservationRecord, stdout: RawOutputRef, start: int, end: int, data: bytes,
+) -> Iterator[tuple[str | None, str, JsonValue, tuple[Line, ...]]]:
+    """Read positive Linux facts only from one already authorized contiguous slice."""
+    request = observation.request
+    if (
+        request is None or not observation.matches_request(request) or request.operation != READ_CLI
+        or observation.status is not ObservationStatus.SUCCEEDED
+        or observation.payload.get("platform") not in {"ctbench-ip", "linux"}
+        or stdout.stream != "stdout" or not 0 <= start < end <= stdout.captured_bytes
+        or len(data) != end - start or end > _MAX_INPUT_BYTES
+    ):
+        return
+    command = request.args.get("command")
+    if not isinstance(command, str) or observation.payload.get("executed_command") != command:
+        return
+    complete = (
+        end == stdout.captured_bytes and stdout.capture_complete is True
+        and not stdout.truncated and not observation.truncated
+    )
+    lines = _lines(data, complete=complete, offset=start, first_aligned=start == 0)
+    if command in {"ip addr", "ip addr show", "ip -4 addr", "ip -6 addr"}:
+        yield from _linux_addresses(lines)
+    elif match := _NEIGHBOR_COMMAND.fullmatch(command):
+        for interface, (value, origins) in _neighbors(lines, match[1]):
+            yield interface, "reported_neighbor", value, origins
+    elif match := _LINUX_ROUTE.fullmatch(command):
+        for route, origins in _linux_routes(lines, match[1], match[2]):
+            interface = route.get("out_interface")
+            yield interface if isinstance(interface, str) else None, "reported_route", route, origins

@@ -18,9 +18,8 @@ from anthill.case.orchestration.decision_admission import admit_response, eviden
 from anthill.case.orchestration.epistemic_state import EpistemicState
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
-from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.case.presentation import render_diagnosis_result
+from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
 from anthill.contracts.case import OutputSpec
 from anthill.contracts.cognition import CognitionCommit
 from anthill.contracts.context_pack import ContextEpochs
@@ -86,7 +85,10 @@ async def test_recorded_response_uses_confirmed_historical_scope(
     archive = MANUAL_RUN if manual else ARCHIVE
     if not manual and not archive.is_dir():
         pytest.skip("The private baseline-01 capture is required for historical replay.")
-    store = SQLiteDomainStore(archive / "state.sqlite3", read_only=True)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    from ctbench_p2_inputs import RecordedMaterialFixture
+
+    store = RecordedMaterialFixture(archive / "state.sqlite3")
     result_path = archive / (f"{archive.name}.json" if manual else "result.json")
     case_id = json.loads(result_path.read_text())["case_id"]
     with store.transaction(write=False) as tx:

@@ -7,7 +7,13 @@ from pydantic import Field, JsonValue, RootModel, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.relations import TopologySource
+from anthill.contracts.relations import (
+    RELATION_SPECS,
+    OpenTopologyRelation,
+    TopologyObjectRef,
+    TopologyRelationType,
+    TopologySource,
+)
 from anthill.contracts.evidence_access import (
     QueryTopologyAction,
     ReadEvidenceAction,
@@ -170,13 +176,16 @@ class TopologySupport(StrictModel):
     alias_refs: tuple[str, ...] = ()
     declared_source_refs: tuple[str, ...] = ()
     material_refs: tuple[str, ...] = ()
+    validation_rule: str | None = None
+    validated_fields: tuple[str, ...] = ()
 
 
 class TopologyEdgeDetail(StrictModel):
     id: str
-    relation_type: str
-    source_object: ObjectRef
-    target_object: ObjectRef
+    relation_type: TopologyRelationType
+    open_semantics: OpenTopologyRelation | None = None
+    source_object: TopologyObjectRef
+    target_object: TopologyObjectRef
     attributes: dict[str, JsonValue] = Field(default_factory=dict)
     attribute_sources: dict[str, tuple[TopologySource, ...]] = Field(default_factory=dict)
     sources: tuple[TopologySupport, ...]
@@ -185,3 +194,19 @@ class TopologyEdgeDetail(StrictModel):
     omitted_conflicts: int = 0
     compositions: tuple[RelationComposition, ...] = ()
     omitted_compositions: int = 0
+
+    @model_validator(mode="after")
+    def tagged_semantics(self) -> Self:
+        if (self.relation_type == "OPEN") != (self.open_semantics is not None):
+            raise ValueError("only OPEN edge details require open semantics")
+        return self
+
+    @property
+    def directed(self) -> bool:
+        return self.open_semantics is not None or RELATION_SPECS[self.relation_type].directed
+
+    @property
+    def relation_label(self) -> str:
+        if self.open_semantics is not None:
+            return f"open:{self.open_semantics.label}"
+        return self.relation_type

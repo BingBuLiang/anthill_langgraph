@@ -17,8 +17,9 @@ from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.scoping import (
     RelationApplicability,
 )
-from anthill.network.topology_query import TopologySelection
+from anthill.network.context import semantic_attributes
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
+from anthill.network.topology_query import TopologySelection
 
 MAX_NO_PROGRESS = 3
 
@@ -155,7 +156,7 @@ class ProgressAndStallTracker:
                 and row.source.observation_refs for row in group.rows
             )
         } | {
-            ("node", dumps([node.id, node.attributes], sort_keys=True))
+            ("node", dumps([node.id, semantic_attributes(node)], sort_keys=True))
             for node in projection.nodes if node.attributes
         } | {
             ("archive", dumps([row.device, row.operation, row.request.scope.model_dump(mode="json"),

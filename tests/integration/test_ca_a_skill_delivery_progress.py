@@ -74,10 +74,9 @@ async def test_scoping_skill_delivery_and_progress(branch, tmp_path, monkeypatch
             [window] = payload["evidence_working_set"]
             assert payload["context_pack"]["knowledge_slices"][0]["skill_id"] == SKILL
             assert "final_instruction" not in payload
-            return runtime.tools_reply("structure_update", {"objects": [{
-                "object_type": "INTERFACE", "identity": {"device": SEED, "name": "eth0"},
+            return runtime.tools_reply("structure_update", {"assertions": [{
+                "kind": "object", "subject": {"device": SEED, "type": "interface", "name": "eth0"},
                 "basis_refs": [window["source_ref"]],
-                "attributes": {"ip_addresses": [{"address": "198.51.100.2/24"}]},
             }]})
         return runtime.tools_reply(*response)
 

@@ -12,11 +12,16 @@ from pydantic import JsonValue
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.case.references import ReferenceIssue, require_reference, resolve_evidence, present_topology_versions
+from anthill.case.references import (
+    ReferenceIssue,
+    present_topology_versions,
+    require_reference,
+    resolve_evidence,
+)
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import BudgetResource, ObservationStatus
+from anthill.contracts.enums import BudgetResource, ObjectType, ObservationStatus
 from anthill.contracts.errors import (
     BudgetExceeded,
     ContractViolation,
@@ -34,10 +39,21 @@ from anthill.contracts.evidence_access import (
 )
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.contracts.paths import PathQuery, PathResult
-from anthill.contracts.relations import RELATION_SPECS
+from anthill.contracts.relations import RouteHintValue
+from anthill.diagnosis.agents.native_tools import project_topology_material
 from anthill.evidence.observations import observation_version_scope
-from anthill.network.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES, RawOutputWindow
-from anthill.network.topology_query import TopologySelection, object_within_devices
+from anthill.network.context import semantic_attribute_values
+from anthill.network.cli_topology import (
+    archived_cli_source,
+    scoped_public_ipv4_route,
+    source_locator,
+)
+from anthill.network.raw_outputs import (
+    MAX_CAPTURE_BYTES,
+    MAX_WINDOW_BYTES,
+    RawOutputError,
+    RawOutputWindow,
+)
 from anthill.network.route_projection import (
     LOC_RIB_PROJECTION_VERSION,
     PEER_PROJECTION_VERSION,
@@ -45,8 +61,7 @@ from anthill.network.route_projection import (
     project_loc_rib_route,
     project_peer_route,
 )
-
-from anthill.network.cli_topology import source_locator
+from anthill.network.topology_query import TopologySelection, object_within_devices
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 ACCESS_LIMITS = {
@@ -724,6 +739,126 @@ class EvidenceAccess:
         if identity in self.receipts and self.delivered_answer_receipts(identity):
             return self.receipts[identity]
         return None
+
+    def _scoping_assertion_material(
+        self, refs: Collection[str], cache: dict, *, recheck_only: bool,
+    ) -> tuple[tuple[ObservationRecord, RawOutputRef, int, int, bytes], ...]:
+        """Resolve exact substantive actor-owned windows and verify each capture once per call."""
+        if not refs or not self.allow_text:
+            raise PermissionDenied("TOPOLOGY_SOURCE_UNAVAILABLE")
+        if self.seconds() <= 0:
+            raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
+        case = self.case()
+        archive = self.store.raw_outputs(case.case_id)
+        material = []
+
+        def archive_stamp(raw: RawOutputRef) -> tuple[int, ...]:
+            try:
+                return archive.archive_stamp(raw.digest, raw.captured_bytes)
+            except RawOutputError as exc:
+                raise ContractViolation("RAW_OUTPUT_ARCHIVE_FAILED") from exc
+
+        for ref in dict.fromkeys(refs):
+            if ref.startswith("span:"):
+                span, observation = self.resolve_span(ref, "basis_refs", delivered=True)
+                if span.stream != "stdout":
+                    raise PermissionDenied("TOPOLOGY_SOURCE_UNAVAILABLE")
+                row, raw = self._raw_ref(observation.observation_id, "stdout")
+                start, end, digest = span.start_byte, span.end_byte, span.slice_digest
+            else:
+                # Do not bind a bare observation ID or let it choose a window.
+                identity = ref.removeprefix("receipt:")
+                receipt = self.receipts.get(identity)
+                if (
+                    receipt is None or identity not in self._substantive_receipts
+                    or receipt.stream != "stdout" or receipt.locator in self._unavailable_windows
+                ):
+                    raise PermissionDenied("TOPOLOGY_SOURCE_UNAVAILABLE")
+                row, raw = self._current_receipt_source(receipt)
+                start, end, digest = receipt.start, receipt.end, receipt.slice_digest
+            with self.store.transaction(write=False) as tx:
+                if tx.get(case.case_id).task != case.task or tx.invalidations(
+                    case.case_id, f"ev:{row.observation_id}:raw-cli",
+                ):
+                    raise PermissionDenied("TOPOLOGY_SOURCE_UNAVAILABLE")
+            if (
+                row.status is not ObservationStatus.SUCCEEDED or self._epoch(row) != "MATCH"
+                or not 0 <= start < end <= raw.captured_bytes <= MAX_CAPTURE_BYTES
+            ):
+                raise ContractViolation("TOPOLOGY_SOURCE_UNAVAILABLE")
+            stamp = archive_stamp(raw)
+            identity = (
+                case.case_id, self.actor, case.task.revision, self._epoch_snapshot(row),
+                row.observation_id, raw.stream, raw.digest, raw.captured_bytes,
+            )
+            if (saved := cache.get(identity)) is not None:
+                old_stamp, data = saved
+                if old_stamp != stamp or data is None:
+                    raise ContractViolation("RAW_OUTPUT_ARCHIVE_FAILED")
+            elif recheck_only:
+                raise ContractViolation("RAW_OUTPUT_ARCHIVE_FAILED")
+            else:
+                resource = BudgetResource.ARCHIVE_SCAN_BYTES
+                scratch_remaining = MAX_CAPTURE_BYTES - sum(key[-1] for key in cache)
+                if raw.captured_bytes > min(self.available(resource), scratch_remaining):
+                    raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED")
+                key = "structural-assertion-scan:" + uuid4().hex
+                spent: dict[BudgetResource, int] = {}
+                cache[identity] = (stamp, None)
+                self.budget.reserve(key, {resource: raw.captured_bytes})
+                try:
+                    data = archive.read_capture(
+                        raw.digest, raw.captured_bytes,
+                        account=lambda count: spent.update({resource: count}),
+                    )
+                    if archive_stamp(raw) != stamp:
+                        raise ContractViolation("RAW_OUTPUT_ARCHIVE_FAILED")
+                    cache[identity] = (stamp, data)
+                except RawOutputError as exc:
+                    raise ContractViolation("RAW_OUTPUT_ARCHIVE_FAILED") from exc
+                finally:
+                    self.budget.commit(key, spent)
+                    if spent:
+                        self.trace.append("scoping_assertion_archive_scanned", {
+                            "actor": self.actor, "observation_id": row.observation_id,
+                            "archive_scan_bytes": spent[resource],
+                        }, commit=self.persist_budget)
+            if sha256(data[start:end]).hexdigest() != digest:
+                raise ContractViolation("RAW_OUTPUT_ARCHIVE_FAILED")
+            material.append((row, raw, start, end, data))
+        return tuple(material)
+
+    def scoping_assertion_windows(
+        self, refs: Collection[str], cache: dict, *, recheck_only: bool = False,
+    ) -> tuple[tuple[ObservationRecord, RawOutputRef, int, int, bytes], ...]:
+        """Return cited bytes only; uncited capture contents never enter open interpretation."""
+        return tuple(
+            (row, raw, start, end, data[start:end])
+            for row, raw, start, end, data in self._scoping_assertion_material(
+                refs, cache, recheck_only=recheck_only,
+            )
+        )
+
+    def scoping_route_support(
+        self, refs: Collection[str], expected: RouteHintValue, device: str, cache: dict, *,
+        recheck_only: bool = False,
+    ) -> tuple[str, ...]:
+        """Return exact parser locators for a route proven by cited current stdout."""
+        grouped = {}
+        for row, raw, start, end, data in self._scoping_assertion_material(
+            refs, cache, recheck_only=recheck_only,
+        ):
+            if row.device.upper() != device.upper():
+                raise PermissionDenied("TOPOLOGY_SOURCE_SCOPE_MISMATCH")
+            item = grouped.setdefault((row.observation_id, raw.digest), (row, raw, data, []))
+            item[-1].append((start, end))
+        if len(grouped) != 1:
+            raise ContractViolation("TOPOLOGY_ROUTE_SUPPORT_MISMATCH")
+        [(row, raw, data, cited)] = grouped.values()
+        ranges = scoped_public_ipv4_route(row, raw, data, cited, expected)
+        if not ranges or any(end <= ranges[0][0] or start >= ranges[-1][1] for start, end in cited):
+            raise ContractViolation("TOPOLOGY_ROUTE_SUPPORT_MISMATCH")
+        return archived_cli_source(row.observation_id, raw.digest, ranges).refs
 
     def raw_cognition_issue(self, observation_id: str, field: str, ref: str, *, delivered: bool) -> ReferenceIssue:
         """Offer only current, role-owned stdout ranges when a model cites a raw locator."""
@@ -2406,14 +2541,21 @@ class EvidenceAccess:
             if self.path_query is None:
                 raise ContractViolation("PATH_QUERY_UNAVAILABLE")
             path = self.path_query(query.path_query)
-            return {
-                "mode": query.mode, "coverage": coverage, "path_kind": query.path_query.kind.value,
-                "interpretation": (
-                    "This query found a structural path. Forwarding requires separate evidence."
-                    if any(chain.reaches_target for chain in path.paths) else
+            if path.completeness == "COMPLETE":
+                interpretation = "This query found a structural path. Forwarding requires separate evidence."
+            elif any(chain.reaches_target for chain in path.paths):
+                interpretation = (
+                    "A candidate or partial path reaches the target in the available model. "
+                    "Neither a complete structure nor actual forwarding was established."
+                )
+            else:
+                interpretation = (
                     "This query did not establish a path to the target from currently accessible "
                     "structural relationships. Actual forwarding remains unverified."
-                ),
+                )
+            return {
+                "mode": query.mode, "coverage": coverage, "path_kind": query.path_query.kind.value,
+                "interpretation": interpretation,
                 "path_result": path.model_dump(mode="json", exclude_defaults=True)
                 | {"completeness": path.completeness},
             }
@@ -2421,7 +2563,7 @@ class EvidenceAccess:
         if query.mode == "LIST_DEVICES":
             rows = [
                 node.model_dump(mode="json", include={"id", "object"})
-                for node in selection.nodes if node.object.object_type.value == "DEVICE"
+                for node in selection.nodes if node.object.object_type is ObjectType.DEVICE
                 and (not device or node.object.identity.get("device") == device)
             ]
             return {
@@ -2436,7 +2578,7 @@ class EvidenceAccess:
         if query.mode == "FIND_ADDRESS":
             assert query.address is not None
             rows = selection.find_interface_address(query.address, device, query.routing_context)
-            return {
+            result = {
                 "mode": query.mode, "coverage": coverage,
                 "nodes": rows[offset:offset + 12],
                 "next_cursor": (
@@ -2452,9 +2594,11 @@ class EvidenceAccess:
                     "still be unknown or uninvestigated."
                 ),
             }
+            project_topology_material(result, compact=False)
+            return result
         if query.mode == "GET_NODE":
             node = next((item for item in selection.nodes if item.id == query.node_ref), None)
-            return present_topology_versions({
+            result = present_topology_versions({
                 "mode": query.mode, "coverage": coverage,
                 "node": node.model_dump(mode="json") if node else None,
                 "gap": None if node else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
@@ -2462,9 +2606,11 @@ class EvidenceAccess:
                     "No matching node is known in the currently accessible topology."
                 )}),
             }, selection.citation_basis())
+            project_topology_material(result, compact=False)
+            return result
         rows = selection.select_edges(
             mode=query.mode, device=device,
-            relation_type=query.relation_type.upper() if query.relation_type else None,
+            relation_type=query.relation_type,
             offset=offset, edge_ref=query.relation_ref,
         )
         more = (
@@ -2472,7 +2618,7 @@ class EvidenceAccess:
             if query.relation_ref else len(rows) > 12
         )
         page_size = 4 if query.relation_ref else 12
-        return present_topology_versions({
+        result = present_topology_versions({
             "mode": query.mode,
             "coverage": coverage,
             "gap": None if rows else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
@@ -2482,11 +2628,13 @@ class EvidenceAccess:
             )}),
             "edges": [
                 {**row.model_dump(mode="json", exclude_defaults=True),
-                 "direction": "DIRECTED" if RELATION_SPECS[row.relation_type].directed else "UNDIRECTED"}
+                 "direction": "DIRECTED" if row.directed else "UNDIRECTED"}
                 for row in rows[:12]
             ],
             "next_cursor": self._cursor(key, 0, offset + page_size) if more else None,
         }, selection.citation_basis())
+        project_topology_material(result, compact=False)
+        return result
 
     def _query_stamp(self, action: EvidenceAction, sources=None) -> object | None:
         """Recheck the actual read authority without scanning archive bytes or traversing edges."""
@@ -2888,8 +3036,10 @@ class EvidenceAccess:
         if node := details.get("node"):
             rows.append(node)
         keys = {
-            ("topology_entity", row["id"], dumps({name: row[name] for name in (
-                "object", "source_object", "target_object", "relation_type", "attributes",
+            ("topology_entity", row["id"], dumps({name: (
+                semantic_attribute_values(row[name]) if name == "attributes" else row[name]
+            ) for name in (
+                "object", "source_object", "target_object", "relation_type", "open_semantics", "attributes",
                 "conflicting_relation_refs", "compositions",
             ) if name in row}, sort_keys=True))
             for row in rows
