@@ -90,7 +90,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     FullMechanism,
     VerifyOpenAction,
 )
-from anthill.network.raw_outputs import RawOutputError
+from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
 
 
 @dataclass(frozen=True)
@@ -1207,9 +1207,7 @@ class TurnAdmissionService:
                 if report["report_ref"] not in restored_reports
             ]
         payload["context_pack"] = wire
-        handoffs, handoff_ranges = ([], {}) if terminal else self._general_handoffs(
-            invocation, scoping_preview=True,
-        )
+        handoffs, handoff_ranges = ([], {}) if terminal else self._general_handoffs(invocation)
         all_feedback = [row for row in (feedback, *batch_feedback, *handoffs) if row is not None]
         if terminal:
             payload["settlement_restore_available"] = (
@@ -1282,7 +1280,7 @@ class TurnAdmissionService:
             self.pending_pool_metadata.clear()
 
     def _general_handoffs(
-        self, invocation: str, *, scoping_preview: bool,
+        self, invocation: str,
     ) -> tuple[list[dict], dict[tuple[str, int, int | None], tuple[int, int]]]:
         access = self.session.access
         assert access is not None
@@ -1299,7 +1297,9 @@ class TurnAdmissionService:
         def pin_capture(observation_id: str, source: str) -> None:
             locators.setdefault((observation_id, 0, None), source)
 
-        if scoping_preview and access.raw_turn_capacity() and (
+        scoping_preview_bytes = {}
+        scoping_sizes = {}
+        if access.raw_turn_capacity() and (
             (handoff := self.projector.general_scoping) is not None
         ):
             for row in self.session.committed_observations:
@@ -1307,13 +1307,21 @@ class TurnAdmissionService:
                     row.observation_id in raw_observations
                     and row.status is ObservationStatus.SUCCEEDED
                     and self.session.permits_relation_source(row)
-                    and access.archived_stdout_hint(row.observation_id)
                     and (
                         row.observation_id in handoff.observation_refs
                         or row.device in excluded
                     )
+                    and (hint := access.archived_stdout_hint(row.observation_id))
                 ):
-                    pin_capture(row.observation_id, "HANDOFF")
+                    scoping_sizes[row.observation_id] = hint["captured_bytes"]
+            scoping_order = list(scoping_sizes)
+            if sum(scoping_sizes.values()) > access.raw_turn_capacity():
+                scoping_order.sort(key=scoping_sizes.__getitem__)
+                scoping_preview_bytes = {
+                    ref: min(MAX_WINDOW_BYTES, size) for ref, size in scoping_sizes.items()
+                }
+            for observation_id in scoping_order:
+                pin_capture(observation_id, "HANDOFF")
         for observation_id in dict.fromkeys(self.session.observe_window_pins):
             pin_capture(observation_id, "TOOL_RESULT")
         self.session.observe_window_pins.clear()
@@ -1335,7 +1343,18 @@ class TurnAdmissionService:
                 ):
                     self.session.verification_handoff_windows.pop(locator, None)
                     continue
-            state = access.prepare_handoff(observation_id, end, start=start)
+            raw_capacity = scoping_preview_bytes.get(observation_id) if (
+                source == "HANDOFF" and locator not in self.session.verification_handoff_windows
+            ) else None
+            if raw_capacity is not None:
+                # One window per capture under pressure. Leave the remainder
+                # discoverable and restore it only when diagnosis needs it.
+                coverage = access.stdout_coverage(observation_id)
+                if coverage is not None and not any(
+                    left < raw_capacity for left, _ in coverage["unread_ranges"]
+                ):
+                    continue
+            state = access.prepare_handoff(observation_id, end, start=start, raw_capacity=raw_capacity)
             if state is not None:
                 feedback = access.revalidate_detached(state, f"{invocation}:handoff:{index}")[0]
                 feedbacks.append({**feedback, "_projection_source": source})

@@ -16,6 +16,7 @@ from run_ctbench import _diagnose
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.evidence_access import EvidenceAccess
+from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.orchestration.report_admission import delivered_report_refs
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
@@ -225,7 +226,9 @@ async def replay(args):
         result = await _diagnose(args, case, target, {
             "OPENAI_API_KEY": "offline-fixture", "OPENAI_BASE_URL": "https://fixture.invalid/v1",
             "ANTHILL_DEEPSEEK_THINKING": "false",
-        }, environment, f"case:stabilization-q{case.question_number}:", stage_transport=TraceBinding())
+        }, environment, f"case:stabilization-q{case.question_number}:",
+            scoping_limits=ScopingLimits(max_reads=12, max_calls=18, max_raw_bytes=64 * 1024),
+            stage_transport=TraceBinding())
     dump(args.run_dir / "result.json", result.model_dump(mode="json"))
     with target.transaction(write=False) as tx:
         first_observation = tx.observations(result.case_id)[0]

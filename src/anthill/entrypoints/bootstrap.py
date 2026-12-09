@@ -7,7 +7,9 @@ from dotenv import dotenv_values
 
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.orchestration.dynamic_scoping import DELEGATED_SCOPING_LIMITS, ScopingLimits
+from anthill.case.orchestration.dynamic_scoping import (
+    DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, ScopingLimits,
+)
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 from anthill.entrypoints.pipeline import deepseek_thinking_enabled, trace_action_tags_enabled
@@ -25,7 +27,7 @@ def build_application(
     model: str | None = None,
     recovery_only: bool = False,
     scoping_only: bool = False,
-    scoping_limits: ScopingLimits = ScopingLimits(),
+    scoping_limits: ScopingLimits = INITIAL_SCOPING_LIMITS,
     delegated_scoping_limits: ScopingLimits = DELEGATED_SCOPING_LIMITS,
     trace_action_tags: bool = False,
     llm_call_limit: int | None = None,

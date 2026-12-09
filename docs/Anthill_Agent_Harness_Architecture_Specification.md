@@ -167,6 +167,8 @@ Knowledge Authority 表示记录的权威来源，不代表其中的所有 Claim
 
 Scoping 的 PARTIAL 交接在满足现有合法材料与完整性判据时可启动 GDA。`unresolved` 是交接时历史认识，不是 GDA 必须逐项关闭的工单。保留初始 Scoping 已确定的三类退出审计：AUTONOMOUS_RETURN、HOST_ASSISTED_RETURN、HOST_FORCED_STOP。正常 Case 仅一次初始 Scoping；已有定向发现/委派机制按实际消费者审查，不在本文扩大清理闭包。
 
+R2 生产候选限额为初始 Scoping 8 次模型调用、8 次物理读及 24 KiB 原文交付。最终调用纳入局部交接额度。按需调查合法中间设备和补充未知回显的结构继续使用既有权限和提交路径。容量不足时，GDA 的一般 Scoping 交接优先保留小型有用观测及大捕获的有限预览，保留完整归档和按接收者权限恢复的路径。
+
 GDA 可在授权及实际预算内补充网络读取，不再被首交接 Read Gate 锁定。HVA 可自由选择任务范围内的材料、只读工具与 Skills；无需由 GDA 预先设计所有 CLI。
 
 ### 3.2 共享知识空间及协作记录

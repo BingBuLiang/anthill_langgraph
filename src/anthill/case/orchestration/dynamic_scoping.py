@@ -117,6 +117,8 @@ class ScopingLimits:
                 raise ValueError("Scoping reserves must be unique and nonnegative")
 
 
+INITIAL_SCOPING_LIMITS = ScopingLimits(max_reads=8, max_calls=8, max_raw_bytes=24 * 1024)
+
 DELEGATED_SCOPING_LIMITS = ScopingLimits(
     max_reads=4, max_calls=12, max_accesses=12, seconds=60,
     case_reserve=((BudgetResource.LLM_CALL, 1),),

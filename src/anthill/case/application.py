@@ -72,7 +72,7 @@ from anthill.case.interpretation import (
 from anthill.case.inventory import attested_inventory
 from anthill.case.orchestration.diagnosis import run_diagnosis
 from anthill.case.orchestration.dynamic_scoping import (
-    DELEGATED_SCOPING_LIMITS, ScopingLimits,
+    DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, ScopingLimits,
 )
 from anthill.case.orchestration.verification_admission import (
     issue_verification_assignment,
@@ -208,7 +208,7 @@ class VerificationCaseApplication:
         allow_model_raw_output: bool = False,
         model_factory: Callable[[DiagnosisTrace], StructuredModel] | None = None,
         scoping_only: bool = False,
-        scoping_limits: ScopingLimits = ScopingLimits(),
+        scoping_limits: ScopingLimits = INITIAL_SCOPING_LIMITS,
         delegated_scoping_limits: ScopingLimits = DELEGATED_SCOPING_LIMITS,
         trace_action_tags: bool = False,
         first_action_batch: bool = True,

@@ -18,7 +18,7 @@ from anthill.case.agent_trajectory import export_agent_trajectory
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS, ScopingLimits
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import OutputSpec
@@ -172,7 +172,7 @@ async def _probe(
 async def _diagnose(
     args: argparse.Namespace, case: CTBenchCase, store: SQLiteDomainStore,
     config: dict[str, str | None], environment: CTBenchEnvironment, case_prefix: str,
-    *, scoping_only: bool = False, scoping_limits: ScopingLimits = ScopingLimits(),
+    *, scoping_only: bool = False, scoping_limits: ScopingLimits = INITIAL_SCOPING_LIMITS,
     quotas=DEFAULT_QUOTAS, wall_time_seconds: int = 600, stage_transport=None,
     gda_instructions: str | None = None,
 ) -> CaseRunResult:

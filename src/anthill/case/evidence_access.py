@@ -1931,14 +1931,16 @@ class EvidenceAccess:
         self._feedback_epoch = None
         return state
 
-    def prepare_handoff(self, observation_id: str, end: int | None, *, start: int = 0):
+    def prepare_handoff(
+        self, observation_id: str, end: int | None, *, start: int = 0, raw_capacity: int | None = None,
+    ):
         """Stage a receiver-owned capture or exact window without replacing its active tool result."""
         staged = self.detach_feedback()
         try:
             self.execute(EvidenceAction(root=ReadEvidenceAction(
                 observation_ids=(observation_id,), stream="stdout",
                 byte_range=(start, end) if end is not None else None,
-            )), automatic=True)
+            )), automatic=True, raw_capacity=raw_capacity)
             return self.detach_feedback()
         finally:
             if staged is not None:
