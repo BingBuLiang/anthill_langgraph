@@ -1054,3 +1054,58 @@ def test_settlement_restore_requires_own_current_exact_coverage(archive):
     with pytest.raises(ContractViolation, match="SETTLEMENT_CAPTURE_UNAVAILABLE"):
         gda.require_confirmed_restore(request.root)
     assert not gda.delivered_span(window["evidence_ref"], substantive=True)
+
+
+def test_empty_literal_search_reuse_requires_full_confirmed_scope_and_current_authority(archive):
+    record, access, _, _ = archive
+    oid = "obs:empty"
+    other = "obs:other"
+    truncated = "obs:truncated"
+    long = "obs:paginated"
+    raw = b"0.0.0.0/0 via 192.0.2.1\n114.0.0.0/8 via 192.0.2.2\n"
+    record(oid, raw)
+    record(other, b"114.114.114.114 via 192.0.2.3\n")
+    record(truncated, raw, truncated=True)
+    record(long, b"x" * 66000)
+    session = access()
+    session.epochs = ContextEpochs(config_epoch="old")
+    args = {"operation": "search", "observation_ids": [oid], "stream": "stdout", "query": "114.114"}
+
+    def confirm(result, invocation):
+        assert not send(session, invocation, result)
+        session.delivered(result, invocation)
+
+    first = perform(session, **args)
+    assert first["status"] == "OK" and first["matches"] == []
+    second = perform(session, **args)
+    assert second["status"] == "OK"  # An undispatched result does not establish feedback delivery.
+    confirm(second, "zero")
+    send(session, "later")
+    before = dict(session.budget.used)
+    reused = perform(session, **args)
+    assert reused["status"] == "REUSED_QUERY" and not reused["new_knowledge"]
+    assert session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES] == before[BudgetResource.ARCHIVE_SCAN_BYTES]
+    assert session.receipts == {}
+
+    assert perform(session, **args, byte_range=(0, len(raw) - 1))["status"] == "OK"
+    assert perform(session, **{**args, "query": "0.0.0.0"})["windows"]
+    assert perform(session, **{**args, "observation_ids": [other]})["windows"]
+    for ids in ([oid, other], [truncated], [long]):
+        query = {**args, "observation_ids": ids}
+        partial = perform(session, **query)
+        assert partial["matches"] == [] and "query_ref" not in partial
+        confirm(partial, "partial:" + ids[0])
+        assert perform(session, **query)["status"] != "REUSED_QUERY"
+    sibling = access(actor="diagnosis.scoping")
+    sibling.epochs = session.epochs
+    assert perform(sibling, **args)["status"] == "OK"
+
+    session.epochs = ContextEpochs(config_epoch="new")
+    assert perform(session, **args)["status"] != "REUSED_QUERY"
+    session.permits_observation = lambda _: False
+    assert perform(session, **args)["status"] == "REJECTED"
+    session.epochs = ContextEpochs(config_epoch="old")
+    session.permits_observation = None
+    failed = {**args, "byte_range": (0, len(raw) + 1)}
+    assert perform(session, **failed)["status"] == "REJECTED"
+    assert perform(session, **failed)["status"] == "REJECTED"

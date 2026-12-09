@@ -1904,8 +1904,8 @@ class EvidenceAccess:
     def exhausted_empty_search(self) -> bool:
         feedback = self._feedback or {}
         return (
-            feedback.get("operation") == "search" and feedback.get("status") == "OK"
-            and feedback.get("windows") == [] and feedback.get("next_cursor") is None
+            feedback.get("operation") == "search" and feedback.get("status") in {"OK", "REUSED_QUERY"}
+            and feedback.get("matches") == [] and feedback.get("next_cursor") is None
         )
 
     @property
@@ -2006,7 +2006,9 @@ class EvidenceAccess:
         self, feedback: dict[str, JsonValue], invocation: str,
     ) -> dict[str, JsonValue]:
         """Refresh an acquired projection without executing its EvidenceAction again."""
-        if feedback.get("status") == "REUSED_QUERY":
+        if feedback.get("status") == "REUSED_QUERY" or (
+            feedback.get("matches") == [] and feedback.get("query_ref")
+        ):
             origin = self._feedback_origin
             if origin is not None:
                 action, key = origin[1:3]
@@ -2482,15 +2484,17 @@ class EvidenceAccess:
 
     def _reused_query(self, key: str, stamp: object) -> dict | None:
         cached = self._query_results.get(key)
-        if stamp is None or cached is None or cached[0] != stamp or cached[2] != self._access_sequence:
+        if stamp is None or cached is None or cached[0] != stamp or cached[2] is None:
             return None
-        _, result, _ = cached
-        if not self._query_ranges_visible(result):
+        _, result, seen = cached
+        empty_search = result.get("operation") == "search" and result.get("matches") == []
+        if not empty_search and (seen != self._access_sequence or not self._query_ranges_visible(result)):
             return None
         return {
             **{name: value for name, value in result.items() if name != "query_ranges"},
             "status": "REUSED_QUERY", "query_ref": key,
             "meaning": (
+                result["meaning"] if empty_search else
                 "The confirmed result is still visible. Repeating this query against unchanged "
                 "topology cannot discover additional structure."
                 if result.get("operation") == "query_topology"
@@ -2702,10 +2706,12 @@ class EvidenceAccess:
                     and details.get("next_cursor") is None
                     and not any(row.get("omitted_sources") or row.get("omitted_conflicts")
                                 or row.get("omitted_compositions") for row in details.get("edges", ()))
-                    and (isinstance(inner, QueryTopologyAction) or details.get("windows")
+                    and (isinstance(inner, QueryTopologyAction) or details.get("matches") == []
+                         or details.get("windows")
                          and all(window.get("receipt_id") for window in details["windows"]))):
                 metadata = {name: value for name, value in details.items()
                             if name not in {"windows", "verified_bytes"}}
+                metadata["operation"] = op
                 metadata["query_ranges"] = [(receipt.source, receipt.start, receipt.end)
                                             for receipt in self._pending.values()]
                 self._query_results[key] = stamp, metadata, None
@@ -2952,10 +2958,16 @@ class EvidenceAccess:
             elif index + 1 < len(sources):
                 cursor = self._cursor(key, index + 1, 0, digests)
             return {
-                "query": inner.query, "observation_id": row.observation_id, "stream": ref.stream,
+                "query": inner.query, "matching": "literal",
+                "observation_id": row.observation_id, "stream": ref.stream,
                 "windows": windows, "next_cursor": cursor, "truncated": ref.truncated,
                 "scanned_range": [start, page.scanned_until], "verified_bytes": ref.captured_bytes,
-                "meaning": "Literal matches in the reported archive range only.",
+                "meaning": (
+                    "Literal matches in the reported archive range only." if page.windows else
+                    "No matching text was found in the reported range. This does not exclude "
+                    "semantically applicable rules, prefixes, defaults, or configuration."
+                ),
+                **({"matches": []} if not page.windows else {}),
                 **({"status": "PARTIAL", "code": "RAW_RANGE_INCOMPLETE",
                     "undelivered_ranges": omitted} if omitted else {}),
             }, text_bytes

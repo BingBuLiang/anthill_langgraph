@@ -575,7 +575,10 @@ def suppress_delivered_fact_duplicates(view: dict, *feedbacks: object) -> dict:
 
 _BASE_TOOLS = {
     "learn": (SkillLoadProposal, "Discover or load a relevant skill."),
-    "look": (InspectEvidenceAction, "Search archived material or restore missing text. Omit range selectors to retrieve a capture in Host-managed windows."),
+    "look": (InspectEvidenceAction,
+             "Search archived material for literal text or restore an archived range. Zero matches "
+             "apply only to the searched text and range. To evaluate applicable prefixes, ranges, "
+             "defaults, rule order or context, inspect the source or use available structured queries."),
     "explore": (QueryTopologyAction, QueryTopologyAction.__doc__ or ""),
 }
 
