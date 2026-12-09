@@ -242,8 +242,7 @@ async def run_diagnosis(
                 required_stop=progress.required_stop,
                 settlement_calls=settlement_calls,
                 begin_settlement=begin_settlement,
-                try_replan=lambda pack: not progress.replanning_used
-                and bool(projector.replanning_paths(pack)),
+                replanning_paths=projector.replanning_paths,
                 awaiting_progress_delivery=lambda: (
                     progress.pending_evidence_progress or progress.verification_settlement is not None
                 ),

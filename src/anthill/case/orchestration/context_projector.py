@@ -870,45 +870,68 @@ class DiagnosisContextProjector:
             for purpose in ("verification", "settlement")
         )
 
-    def replanning_paths(self, context: ContextPack) -> list[str]:
-        """Find concrete starting points for another decision using current authority."""
+    def replanning_paths(self, context: ContextPack) -> dict[str, str]:
+        """Find conditional guidance for the one existing replanning opportunity."""
         session = self.session
-        if self.progress.hard_stop() or session.read_seconds() <= 0:
-            return []
-        paths = []
+        if self.progress.replanning_used or self.progress.hard_stop() or session.read_seconds() <= 0:
+            return {}
+        paths = {}
         material = any(
             row.active and row.epoch_match is EpochMatch.MATCH
             and row.fact.get("kind") not in {"raw_cli", *ROUTE_PROJECTION_KINDS}
             for row in context.evidence_summary
         )
-        delivered = bool(session.current_general_evidence(strict_epochs=True))
         access = session.access
-        if material or delivered or (access is not None and access.delivered_windows()):
-            paths.append("Revise reasoning using applicable delivered evidence or reports.")
+        delivered = bool(
+            session.current_general_evidence(strict_epochs=True)
+            or (access is not None and access.delivered_windows())
+        )
         archive = False
         if access is not None and access.available(BudgetResource.EVIDENCE_ACCESS) > 0:
             for row in context.observation_summary:
                 coverage = access.stdout_coverage(row.observation_id)
                 if (
-                    coverage is None or not access.raw_turn_capacity()
-                    or 2 * coverage["captured_bytes"]
-                    > access.available(BudgetResource.ARCHIVE_SCAN_BYTES)
+                    coverage is not None and access.raw_turn_capacity()
+                    and 2 * coverage["captured_bytes"] <= access.available(BudgetResource.ARCHIVE_SCAN_BYTES)
+                    and coverage["unread_ranges"]
                 ):
-                    continue
-                archive = True
-                if coverage["unread_ranges"]:
-                    paths.append("Restore a Host-folded window of an authorized archive.")
+                    archive = True
                     break
         collection = self._recovery_can_collect(context)
-        if collection:
-            paths.append("Collect a different authorized observation.")
-        if (
-            (material or archive or collection)
-            and self.verification_calls() > 2
-            and bool(context.epistemic_state.hypotheses)
-            and session.delegation_authority().observation_targets & session.readable_devices()
+        candidates = context.epistemic_state.hypotheses
+        confirmed = delivered_report_refs(session.trace.events)
+        if candidates and any(
+            report.report_ref in confirmed and report.agent_reported and report.conclusion is not None
+            and report.case_id == session.case.case_id and report.interaction_error is None
+            and report.execution_outcome in {"COMPLETED", "PARTIAL"}
+            and report_is_current(
+                report, session.epistemic, session.scope.revision, session.case.task.revision,
+                self.cognition_material,
+            )
+            for report in session.completed_reports.values()
         ):
-            paths.append("Use verify to propose a concrete independent check if it applies.")
+            paths["revise"] = (
+                "Use the applicable independent REPORT's evidence, counterevidence, and unresolved conditions "
+                "to reconsider the candidate. Retain, revise, or reject it as warranted."
+            )
+        elif (
+            candidates and (material or delivered or archive or collection)
+            and self.action_availability(context)["verify"]["available"]
+        ):
+            paths["verify"] = (
+                "A candidate mechanism is registered. Use verify if an independent check of an unresolved "
+                "condition or a competing explanation would change your assessment."
+            )
+        elif not candidates and (material or delivered):
+            paths["hypothesize"] = (
+                "No candidate mechanism is registered. If the observations suggest a defensible causal explanation, "
+                "use hypothesize while conditions are still unresolved. Use its reference to guide investigation "
+                "or formulate a later independent check."
+            )
+        if archive:
+            paths["look"] = "Inspect a different authorized archive window if it can resolve a gap."
+        if collection:
+            paths["observe"] = "Collect a materially different authorized observation if it can resolve a gap."
         return paths
 
     def _recovery_can_collect(self, context: ContextPack) -> bool:

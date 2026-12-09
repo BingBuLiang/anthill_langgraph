@@ -44,7 +44,7 @@ from anthill.case.orchestration.report_admission import (
 from anthill.case.references import ReferenceIssue, canonical_ref, note_topology_delivery
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import SymptomType
-from anthill.contracts.cognition import BoundRef, Producer, ReviseHypothesis
+from anthill.contracts.cognition import BoundRef, Producer, ProposeHypotheses, ReviseHypothesis
 from anthill.contracts.context_pack import (
     EpochMatch,
     KnowledgeSlice,
@@ -181,6 +181,7 @@ class TurnAdmissionService:
         tool_call: tuple[str, str], *, defer_progress: bool,
     ) -> tuple[dict[str, str], JsonValue | None]:
         session = self.session
+        previous = session.epistemic
         self.reasoning_receipt = {}
         try:
             if required_stop is not None:
@@ -207,6 +208,15 @@ class TurnAdmissionService:
             {("cognition", delta.model_dump_json(exclude_unset=True))}
             if changed and not rationale_only else set()
         )
+        if changed and isinstance(delta, ProposeHypotheses):
+            existing = {
+                ("candidate", " ".join(row.mechanism.split()), frozenset(row.fault_targets))
+                for ref in previous.hypothesis_refs if (row := previous.hypothesis(ref)) is not None
+            }
+            knowledge = {
+                ("candidate", " ".join(row.mechanism.split()), frozenset(row.fault_targets))
+                for row in delta.hypotheses
+            } - existing
         if defer_progress:
             self.pool_reasoning_progress[tool_call[0]] = knowledge
         else:
@@ -1395,9 +1405,8 @@ class TurnAdmissionService:
             },
         })
         if payload.get("replanning"):
-            context = self.projector.model_context
-            assert context is not None
-            self.progress.begin_replanning(self.projector.replanning_paths(context), invocation)
+            paths = payload["context_pack"]["investigation_progress"]["conditional_paths"]
+            self.progress.begin_replanning(paths, invocation)
 
     def record_correction(self, payload: dict[str, JsonValue]) -> None:
         session = self.session

@@ -61,7 +61,7 @@ def _expose_native_actions(
     delivery: ModelDelivery,
     tools: list[dict],
     *,
-    replanning: bool,
+    replanning_paths: dict[str, str] | None = None,
     settle_delivery: bool,
 ) -> None:
     """Publish one action menu for initial dispatch, retry and final preparation."""
@@ -75,6 +75,7 @@ def _expose_native_actions(
     terminal = current["final_turn"]
     current["execution_phase"] = "TERMINAL_ONLY" if terminal else "INVESTIGATION"
     if terminal:
+        current.pop("replanning", None)
         delivery.allow_pool_batch = False
         current.pop("call_combinations", None)
         decision = current["context_pack"]
@@ -110,10 +111,14 @@ def _expose_native_actions(
         "Up to five independent observe calls may share one response. Other tools stay one per response."
     )
     current["call_combinations"] += " " + PROPOSAL_CALL_ORDER
-    if replanning:
+    if replanning_paths:
+        progress = current["context_pack"].setdefault("investigation_progress", {})
+        progress["conditional_paths"] = [
+            replanning_paths[name] for name in replanning_paths if name in current["available_tools"]
+        ] or ["Use respond if you can offer a grounded partial diagnosis or describe what remains unknown."]
         current["required_next_action"] = (
-            "The previous rounds made no observable progress. Choose another "
-            "available action or finish with respond and choose abstain."
+            "The previous rounds made no observable progress. Choose an applicable investigation path "
+            "or use respond to submit the diagnosis or remaining uncertainty the evidence supports."
         )
     if settle_delivery:
         current["required_next_action"] = (
@@ -427,7 +432,7 @@ class GeneralDiagnosisAgent:
         required_stop: Callable[[], str | None],
         settlement_calls: Callable[[], int] = lambda: 0,
         begin_settlement: Callable[[], None] = lambda: None,
-        try_replan: Callable[[ContextPack], bool] = lambda _: False,
+        replanning_paths: Callable[[ContextPack], dict[str, str]] = lambda _: {},
         awaiting_progress_delivery: Callable[[], bool] = lambda: False,
         read_network: Callable[[DiagnosisReadProposal], Awaitable[None]] | None = None,
         read_cli: Callable[[CliReadProposal], Awaitable[None]] | None = None,
@@ -646,12 +651,15 @@ class GeneralDiagnosisAgent:
                 and remaining is not None and remaining >= 2 and revision + 1 < self._max_turns
                 and awaiting_material
             )
-            replanning = (
-                not settle_delivery and settlement_trigger is None
-                and stop_code == "NO_PROGRESS"
+            replanning_slot = (
+                settlement_trigger is None
                 and remaining is not None and remaining >= 2 and revision + 1 < self._max_turns
-                and try_replan(pack)
             )
+            paths = (
+                replanning_paths(pack)
+                if replanning_slot and stop_code == "NO_PROGRESS" and not settle_delivery else {}
+            )
+            replanning = bool(paths)
             if replanning or settle_delivery:
                 stop_code = None
             if stop_code is not None:
@@ -690,7 +698,7 @@ class GeneralDiagnosisAgent:
                     awaiting: bool = awaiting_material, request_pack: ContextPack = pack,
                     request_tools: list[dict] = tools,
                 ) -> object:
-                    nonlocal stop_code, replanning, settle_delivery, settlement_trigger
+                    nonlocal stop_code, paths, replanning, settle_delivery, settlement_trigger
                     assert evidence_prepare is not None
                     if isinstance(wire, list):
                         tool_payloads = {
@@ -706,9 +714,9 @@ class GeneralDiagnosisAgent:
                             return messages
 
                         def fits_current(candidate: dict) -> bool:
-                            if candidate["final_turn"]:
+                            if candidate["final_turn"] or candidate.get("replanning"):
                                 _expose_native_actions(candidate, delivery, request_tools,
-                                                       replanning=False, settle_delivery=False)
+                                                       replanning_paths=paths, settle_delivery=False)
                             return fits(encode(candidate))
 
                         current = evidence_prepare(
@@ -720,7 +728,8 @@ class GeneralDiagnosisAgent:
                             # Apply the original stop/recovery rule before sending any request.
                             settle_delivery = False
                             stop_code = required_stop()
-                            if stop_code == "NO_PROGRESS" and try_replan(request_pack):
+                            if (stop_code == "NO_PROGRESS" and replanning_slot
+                                    and (paths := replanning_paths(request_pack))):
                                 replanning = current["replanning"] = True
                                 stop_code = None
                             if stop_code:
@@ -739,12 +748,12 @@ class GeneralDiagnosisAgent:
                                 current,
                                 delivery,
                                 request_tools,
-                                replanning=replanning,
+                                replanning_paths=paths,
                                 settle_delivery=settle_delivery,
                             )
                         if current["final_turn"]:
                             _expose_native_actions(current, delivery, request_tools,
-                                                   replanning=False, settle_delivery=False)
+                                                   settle_delivery=False)
                             known_tools.update(current["available_tools"])
                         return encode(current)
                     assert isinstance(wire, dict)
@@ -809,7 +818,7 @@ class GeneralDiagnosisAgent:
                         current.pop("call_combinations", None)
                     # The retried payload carries its investigation guidance from preparation.
                     _expose_native_actions(current, dispatch, request_tools,
-                                           replanning=False, settle_delivery=False)
+                                           settle_delivery=False)
                     return [*wire[:-1], {**wire[-1], "content": to_json(current).decode()}]
 
                 if evidence_prepare is not None:
@@ -829,7 +838,7 @@ class GeneralDiagnosisAgent:
                             report for report in view.get("verification_reports", ())
                             if report["report_ref"] != pending["report_ref"]
                         ]
-                    _expose_native_actions(payload, delivery, tools, replanning=replanning,
+                    _expose_native_actions(payload, delivery, tools, replanning_paths=paths,
                                            settle_delivery=settle_delivery)
                     known_tools.update(tool["function"]["name"] for tool in tools)
                     current_message = {"role": "user", "content": to_json(project(payload)).decode()}
