@@ -293,6 +293,7 @@ class _ScopingPass:
                     current_read_operations=self.read_operations,
                     material_refs=self.material_refs,
                     topology_delivered=self.delivered_topology.update,
+                    knowledge_delivered=self.child_skills.confirm_delivery,
                     semantic_state=self.semantic_state,
                     material_identity=self.material_identity,
                 )
@@ -420,6 +421,7 @@ class _ScopingPass:
         self.runner.projector.scoping.result = result
         self.runner.previous_delegations[scoping_goal_key(self.goal)] = self.runner.scoping_snapshot()
         if self.initial:
+            session.skill_state.reuse_confirmed(self.child_skills)
             return result
         self.runner.progress.record_progress(
             outcome=f"SCOPING_{result.outcome}",

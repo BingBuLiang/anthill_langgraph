@@ -412,6 +412,7 @@ class DiagnosisContextProjector:
         knowledge_slices, omitted_knowledge_slices = state_skills.slices(
             active_hypotheses=() if goal else session.known_hypotheses,
             applicable_domains=session.scope.protocol_domains if goal else None,
+            for_model=True,
         )
         projection_access = role_access if goal else session.access
         scoped_observations = {

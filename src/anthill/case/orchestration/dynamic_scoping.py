@@ -203,6 +203,7 @@ async def investigate_structure(
     current_read_operations: Callable[[], dict[str, list[str]]] | None = None,
     material_refs: Callable[[], Collection[str]] | None = None,
     topology_delivered: Callable[[Collection[str]], None] = lambda _: None,
+    knowledge_delivered: Callable[[Collection[str]], None] = lambda _: None,
     semantic_state: Callable[[], object] = lambda: None,
     material_identity: Callable[[str], object] = lambda ref: ref,
 ) -> tuple[ScopingReturnResult | None, str, int]:
@@ -491,6 +492,7 @@ async def investigate_structure(
                             "invocation": invocation,
                             "knowledge_refs": sorted(new_knowledge),
                         })
+                        knowledge_delivered(new_knowledge)
 
                 def retry(wire: object, attempt: int) -> object:
                     nonlocal invocation, terminal

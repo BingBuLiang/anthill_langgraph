@@ -264,6 +264,8 @@ class SkillLoadFeedback(StrictModel):
     applicability_status: str | None = None
     message: str
     matching_skills: tuple[SkillCatalogEntry, ...] = ()
+    suggested_skills: tuple[SkillCatalogEntry, ...] = ()
+    reused_result: bool = False
 
 
 class PackCapabilityTransparency(StrictModel):

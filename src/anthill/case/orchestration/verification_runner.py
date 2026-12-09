@@ -476,6 +476,7 @@ class _VerificationAssignmentSession:
             capabilities=session.capabilities,
             allowed_operations=self.assignment.observation_operations,
         )
+        self.verifier_skills.reuse_confirmed(session.skill_state)
         self.verifier_feedback: ReadFeedback | None = None
         self.refreshed_queries: set[tuple[str, str | None, str | None]] = set()
         self.attempted_queries: set[tuple[str, str | None, str | None]] = set()
@@ -1158,6 +1159,7 @@ class _VerificationAssignmentSession:
             not self.knowledge_deliveries or delivered_knowledge != self.knowledge_deliveries[-1]
         ):
             self.knowledge_deliveries.append(delivered_knowledge)
+            self.verifier_skills.confirm_delivery(delivered_knowledge)
 
     def note_new_material(self, refs: tuple[str, ...], invocation: str) -> None:
         if not refs:
@@ -1236,7 +1238,7 @@ class _VerificationAssignmentSession:
             if row.fact.get("kind") not in ROUTE_PROJECTION_KINDS:
                 material.append_once(row)
         catalog, omitted_catalog = self.verifier_skills.catalog()
-        slices, omitted_slices = self.verifier_skills.slices()
+        slices, omitted_slices = self.verifier_skills.slices(for_model=True)
         feedback = self.verifier_feedback
         if feedback is not None and self.verifier_access is not None:
             feedback = feedback.model_copy(

@@ -60,6 +60,9 @@ class SkillMetadata(StrictModel):
     version: str
     kind: Literal["vendor", "diagnostic"]
     summary: str
+    title: str = ""
+    aliases: tuple[str, ...] = ()
+    keywords: tuple[str, ...] = ()
     applicability: SkillApplicability = SkillApplicability()
     topics: tuple[str, ...] = ()
     related_capabilities: tuple[str, ...] = ()
@@ -246,6 +249,10 @@ class SkillRegistry:
                 os_versions=tuple(str(v) for v in app_raw.get("os_versions", [])),
                 protocols=tuple(str(p).lower() for p in app_raw.get("protocols", [])),
             )
+            heading = re.search(r"^# (.+)$", body, re.MULTILINE)
+            title = str(fm.get("title") or (heading[1] if heading else ""))
+            aliases = tuple(str(alias) for alias in fm.get("aliases", ()))
+            keywords = tuple(str(word) for word in fm.get("keywords", ()))
             topics = tuple(str(t).lower() for t in (fm.get("topics") or []))
             related_caps = tuple(str(c) for c in (fm.get("related_capabilities") or []))
             refs = tuple(str(r) for r in (fm.get("references") or []))
@@ -268,6 +275,7 @@ class SkillRegistry:
                 version=version,
                 kind=kind,  # type: ignore[arg-type]
                 summary=summary,
+                title=title, aliases=aliases, keywords=keywords,
                 applicability=applicability,
                 topics=topics,
                 related_capabilities=related_caps,
@@ -364,6 +372,9 @@ class SkillSessionState:
     _hypothesis_refs_by_key: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     _historical_slices: dict[str, KnowledgeSlice] = field(default_factory=dict)
     _ref_aliases: dict[str, str] = field(default_factory=dict)
+    _confirmed_slices: set[str] = field(default_factory=set)
+    _inherited_slices: set[str] = field(default_factory=set)
+    _last_search: tuple[tuple, tuple[SkillMetadata, ...], tuple[SkillMetadata, ...]] | None = None
 
     @staticmethod
     def canonical_ref(slice_obj: KnowledgeSlice) -> str:
@@ -383,6 +394,53 @@ class SkillSessionState:
 
     def historical_slices(self) -> tuple[KnowledgeSlice, ...]:
         return tuple(self._historical_slices.values())
+
+    def confirm_delivery(self, refs: Collection[str]) -> None:
+        self._confirmed_slices.update(self.knowledge_refs().intersection(refs))
+
+    def reuse_confirmed(self, source: SkillSessionState) -> None:
+        """Reuse exact, applicable content while retaining independent delivery."""
+        for item in reversed(source.slices()[0]):
+            ref = self.canonical_ref(item)
+            key = (item.skill_id, item.section_id)
+            doc = self.registry.get(item.skill_id)
+            if (
+                ref not in source._confirmed_slices or key in self._active_slices
+                or ref in self._historical_slices or doc is None or self.registry is not source.registry
+            ):
+                continue
+            status, verified = evaluate_applicability(
+                doc.metadata, platforms=self.platforms, platform_versions=self.platform_versions,
+                protocol_domains=self.protocol_domains,
+            )
+            if status != "PLATFORM_AGNOSTIC" and not verified:
+                continue
+            size = len(item.content)
+            if size > self.max_slice_chars or any(
+                size + used > limit for used, limit in (
+                    (sum(len(s.content) for k, s in self._active_slices.items() if k[0] == item.skill_id),
+                     self.max_skill_chars),
+                    (sum(len(s.content) for s in self._active_slices.values()), self.max_total_chars),
+                )
+            ):
+                continue
+            self._activate(item.model_copy(update={
+                "applicability_status": status, "version_verified": verified,
+                "referenced_by_hypotheses": (),
+            }))
+            self._inherited_slices.add(ref)
+
+    def _activate(self, item: KnowledgeSlice) -> None:
+        key = (item.skill_id, item.section_id)
+        ref = self.canonical_ref(item)
+        self._active_slices[key] = item
+        self._historical_slices.setdefault(ref, item)
+        self._ref_aliases[f"{item.skill_id}:{item.section_id}"] = ref
+        if item.section_id == "SKILL":
+            self._ref_aliases[item.skill_id] = ref
+        if key in self._lru_order:
+            self._lru_order.remove(key)
+        self._lru_order.append(key)
 
     def bind_hypothesis_knowledge(self, hyp_ref: str, knowledge_refs: Collection[str]) -> None:
         for raw_ref in knowledge_refs:
@@ -463,11 +521,14 @@ class SkillSessionState:
     def slices(
         self, *, active_hypotheses: Collection[str] | None = None,
         applicable_domains: Collection[str] | None = None,
+        for_model: bool = False,
     ) -> tuple[tuple[KnowledgeSlice, ...], int]:
         ordered = []
         for key in self._lru_order:
             s = self._active_slices.get(key)
             if s is not None:
+                if for_model and self.canonical_ref(s) in self._inherited_slices & self._confirmed_slices:
+                    continue
                 if applicable_domains is not None:
                     doc = self.registry.get(s.skill_id)
                     if doc is None or doc.metadata.version != s.skill_version:
@@ -495,27 +556,44 @@ class SkillSessionState:
 
     def search(self, query: str) -> SkillLoadFeedback:
         self._discovery_calls += 1
-        q = query.strip().lower()
-        matches: list[SkillCatalogEntry] = []
-        for meta in self.registry.all_metadata():
-            haystack = " ".join(
-                (meta.skill_id, meta.summary, *meta.topics, *meta.references)
-            ).lower()
-            if q in haystack:
-                matches.append(self._catalog_entry(meta))
+        normalized = " ".join(query.casefold().split())
+        search_key = (normalized, self.registry, self.platforms, self.protocol_domains,
+                      tuple(sorted(self.platform_versions.items())))
+        reused = self._last_search is not None and self._last_search[0] == search_key
+        if reused:
+            _, matches, suggestions = self._last_search
+        else:
+            terms = set(re.findall(r"[^\W_]+", normalized))
+            scored = []
+            for meta in self.registry.all_metadata():
+                names = " ".join((meta.skill_id, meta.title, *meta.aliases)).casefold()
+                text = " ".join((
+                    names, meta.summary, *meta.topics, *meta.keywords, *meta.references,
+                    *meta.applicability.protocols,
+                )).casefold()
+                name_hits = len(terms.intersection(re.findall(r"[^\W_]+", names)))
+                hits = len(terms.intersection(re.findall(r"[^\W_]+", text)))
+                phrase = bool(normalized and normalized in text)
+                if hits or phrase:
+                    matched = phrase or hits >= min(2, len(terms))
+                    score = (-int(normalized == meta.skill_id), -int(phrase), -name_hits, -hits)
+                    scored.append((score, self._relevance_score(meta, self.protocol_domains), matched, meta))
+            ranked = sorted(scored, key=lambda row: row[:2])
+            matches = tuple(row[3] for row in ranked if row[2])
+            suggestions = tuple(row[3] for row in ranked if not row[2])[:3] if not matches else ()
+            self._last_search = search_key, matches, suggestions
+
+        guidance = ""
+        if matches or suggestions:
+            guidance = " Load an applicable candidate by its skill_id."
+        if self.max_catalog_entries is not None and len(matches) > self.max_catalog_entries:
+            guidance += " Use a more specific query to see other matches."
         fb = SkillLoadFeedback(
             status="CATALOG_SEARCHED",
-            message=(
-                f"Found {len(matches)} skill(s) matching {query!r}."
-                + (
-                    f" Showing {self.max_catalog_entries}; use a more specific query "
-                    "such as a skill ID to see the remaining matches."
-                    if self.max_catalog_entries is not None
-                    and len(matches) > self.max_catalog_entries
-                    else ""
-                )
-            ),
-            matching_skills=tuple(matches[: self.max_catalog_entries]),
+            message=f"Found {len(matches)} skill(s) matching {query!r}." + guidance,
+            matching_skills=tuple(self._catalog_entry(meta) for meta in matches[:self.max_catalog_entries]),
+            suggested_skills=tuple(self._catalog_entry(meta) for meta in suggestions),
+            reused_result=reused,
         )
         self._last_feedback = fb
         return fb
@@ -603,6 +681,7 @@ class SkillSessionState:
             and existing.content_digest == digest
         ):
             self._reused_calls += 1
+            self._inherited_slices.discard(self.canonical_ref(existing))
             self._hypothesis_refs_by_key.setdefault(key, set()).update(active_hypothesis_refs)
             if key in self._lru_order:
                 self._lru_order.remove(key)
@@ -673,16 +752,11 @@ class SkillSessionState:
                 self._active_slices.pop(evict_key, None)
                 self._lru_order.remove(evict_key)
                 self._omitted_slices += 1
-            self._active_slices[key] = previous.model_copy(update={
+            self._inherited_slices.discard(canonical)
+            self._activate(previous.model_copy(update={
                 "applicability_status": app_status, "version_verified": version_verified,
-            })
+            }))
             self._hypothesis_refs_by_key.setdefault(key, set()).update(active_hypothesis_refs)
-            if key in self._lru_order:
-                self._lru_order.remove(key)
-            self._lru_order.append(key)
-            self._ref_aliases[f"{skill_id}:{section_id}"] = canonical
-            if section_id == "SKILL":
-                self._ref_aliases[skill_id] = canonical
             self._reused_calls += 1
             fb = SkillLoadFeedback(
                 status="REUSED", skill_id=skill_id, section_id=section_id,
@@ -780,16 +854,8 @@ class SkillSessionState:
             referenced_by_hypotheses=tuple(sorted(active_hypothesis_refs)),
         )
         self._load_calls += 1
-        self._active_slices[key] = new_slice
-        canonical = self.canonical_ref(new_slice)
-        self._historical_slices.setdefault(canonical, new_slice)
-        self._ref_aliases[f"{skill_id}:{section_id}"] = canonical
-        if section_id == "SKILL":
-            self._ref_aliases[skill_id] = canonical
+        self._activate(new_slice)
         self._hypothesis_refs_by_key.setdefault(key, set()).update(active_hypothesis_refs)
-        if key in self._lru_order:
-            self._lru_order.remove(key)
-        self._lru_order.append(key)
 
         fb = SkillLoadFeedback(
             status="LOADED",

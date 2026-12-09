@@ -433,6 +433,8 @@ class DiagnosisSession:
                     "actor": actor,
                     "query": proposal.query,
                     "matches": len(fb.matching_skills),
+                    "suggested_skills": [item.skill_id for item in fb.suggested_skills],
+                    "reused_result": fb.reused_result,
                     **state.metrics,
                 },
             )

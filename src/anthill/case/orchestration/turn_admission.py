@@ -1023,16 +1023,14 @@ class TurnAdmissionService:
                 continue
             note_topology_delivery(session.request_cognition_versions, item)
         if slices := wire.get("knowledge_slices"):
-            session.trace.append(
-                "diagnosis_knowledge_delivered",
-                {
-                    "invocation": invocation,
-                    "knowledge_refs": [
-                        session.skill_state.canonical_ref(KnowledgeSlice.model_validate(row))
-                        for row in slices if row.get("content")
-                    ],
-                },
-            )
+            refs = [
+                session.skill_state.canonical_ref(KnowledgeSlice.model_validate(row))
+                for row in slices if row.get("content")
+            ]
+            session.trace.append("diagnosis_knowledge_delivered", {
+                "invocation": invocation, "knowledge_refs": refs,
+            })
+            session.skill_state.confirm_delivery(refs)
         general_basis = {
             row["evidence_id"] for row in wire.get("evidence_summary", ())
             if row.get("active", True) and row.get("epoch_match") != "MISMATCH" and row.get("fact")
