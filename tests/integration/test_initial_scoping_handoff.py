@@ -1,7 +1,6 @@
 """Verify the first StructuredModel input through the Case Application."""
 
 from asyncio import CancelledError, sleep, to_thread
-from collections import Counter
 from inspect import isawaitable
 from native_tool_fixture import primitive_call
 from json import dumps
@@ -14,7 +13,6 @@ from test_p4_a_2_vertical_slices import event_rows
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.case.orchestration.scoping_runner import _ScopingPass
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
@@ -307,7 +305,7 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     payload = model.first_gda
     pack = payload["context_pack"]
     assert QUESTION == pack["question"]
-    assert set(pack["inventory_devices"]) == {"CE", "ISP", "ORIGIN", "CLIENT", "SERVER"}
+    assert set(pack["inventory_devices"]) == {"CE", "ISP"}
     assert pack["task_constraints"]["readable_devices"] == ["CE", "ISP"]
     assert "ORIGIN" in pack["task_constraints"]["denied_read_devices"]
     assert pack["investigation_scope"]["observation_targets"] == ["CE"]
@@ -338,7 +336,7 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
             tx.evidence(result.case_id)[0].evidence_id == pack["evidence_summary"][0]["evidence_id"]
         )
         assert tx.scoping_results(result.case_id)[0].goal.mode == "INITIAL_SCOPE"
-        assert tx.inventories(result.case_id)[0].devices == set(pack["inventory_devices"])
+        assert tx.inventories(result.case_id)[0].devices == {"CE", "ISP", "ORIGIN", "CLIENT", "SERVER"}
     calls, docker_calls = list(model.roles), fake_docker.calls()
     recovered = await app.recover_diagnosis(result.case_id)
     assert recovered["budgets"]["VERIFICATION"]["pending_leases"] == {}

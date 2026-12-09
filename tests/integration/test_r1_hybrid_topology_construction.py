@@ -106,12 +106,18 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
                 obj = local if device == CLIENT else {
                     "object_type": "INTERFACE", "identity": {"device": device, "name": "eth0"},
                 }
-                obj["attributes"] = {"ip_addresses": [{"address": f"{ADDRESS}/24", "family": "ipv4"}]}
+                obj["attributes"] = {"ip_addresses": [{
+                    "address": f"{ADDRESS}/24", "family": "ipv4", "address_scope": "global",
+                }]}
                 obj["attribute_basis"] = {"ip_addresses": [captures[device, "ip addr"]["source_ref"]]}
                 if device == PEER:
                     obj["basis_refs"] = [captures[device, "ip addr"]["source_ref"]]
                     objects.append(obj)
             if assistance == "none":
+                objects.extend({
+                    "object_type": "DEVICE", "identity": {"device": device},
+                    "basis_refs": [captures[device, "ip addr"]["source_ref"]],
+                } for device in (CLIENT, PEER))
                 local["attributes"]["route_hints:main"] = [{
                     "prefix": "0.0.0.0/0", "routing_context": "main",
                     "next_hop": ADDRESS, "out_interface": "eth0",
@@ -237,7 +243,7 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
         )} == expected
         if seen["initial_interface"]:
             assert local.id == seen["initial_interface"]
-        assert len(topology.edges) == 1
+        assert len(topology.nodes) == 5 and len(topology.edges) == 1
         edge = topology.edges[seen["edge"]]
         assert edge.source == local.id and edge.target == seen["remote"]
         assert edge.sources[0].origin == "AGENT_PROPOSED"

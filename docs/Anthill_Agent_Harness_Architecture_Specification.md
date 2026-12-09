@@ -186,6 +186,8 @@ Hypothesis Set 与 E–C–H 中的 H MUST 共享同一权威状态。逻辑写�
 
 ### 3.3 Deterministic Computation、Tools、Skills
 
+R1 将 Task 硬读取授权、初始调查焦点和故障归因分开。正常根级 Scoping 和 GDA 可在 Task 与角色规则内自主跨跳读取。HVA 和定向 Scoping 分别受真实委派约束。确定性提取与 Scoping 从已交付原文补充结构的动作共用同一 Topology Pool。AGENTS.md §4.2 记录现行命令范围。
+
 Parser 仅提取已归档材料中明确的对象、属性、关系及来源；允许部分覆盖，不要求全协议归一化或全量设备镜像。拓扑算法在已知结构及边界内计算候选路径；配置允许、实际连接、运行状态、真实转发必须区分。缺边不是全网不可达证明。
 
 Skills 按需提供协议、厂商命令和调查经验，不是答案库或强制 Workflow。未来外部网络分析工具仅在真实注册、授权、输入范围和适用性明确时接入既有只读执行链。工具结果是材料，不自动形成 SUPPORTED 假设。不恢复 C4.1 已退出的内部 Formal Checker/Finding 强制证明链。

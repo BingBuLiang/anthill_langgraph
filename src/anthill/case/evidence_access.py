@@ -2337,7 +2337,8 @@ class EvidenceAccess:
             return {
                 "mode": query.mode, "coverage": coverage, "path_kind": query.path_query.kind.value,
                 "interpretation": "Structural relationships only. Forwarding requires separate evidence.",
-                "path_result": path.model_dump(mode="json", exclude_defaults=True),
+                "path_result": path.model_dump(mode="json", exclude_defaults=True)
+                | {"completeness": path.completeness},
             }
         selection = self.relations()
         if query.mode == "LIST_DEVICES":
@@ -2348,6 +2349,7 @@ class EvidenceAccess:
             ]
             return {
                 "mode": query.mode, "coverage": coverage, "devices": rows[offset:offset + 12],
+                "gap": None if rows else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
                 "next_cursor": self._cursor(key, 0, offset + 12) if len(rows) > offset + 12 else None,
             }
         if query.mode == "FIND_ADDRESS":
@@ -2438,7 +2440,12 @@ class EvidenceAccess:
         return {
             **{name: value for name, value in result.items() if name != "query_ranges"},
             "status": "REUSED_QUERY", "query_ref": key,
-            "meaning": "The confirmed result is still visible. This query added no new knowledge.",
+            "meaning": (
+                "The confirmed result is still visible. Repeating this query against unchanged "
+                "topology cannot discover additional structure."
+                if result.get("operation") == "query_topology"
+                else "The confirmed result is still visible. This query added no new knowledge."
+            ),
         }
 
     def execute(
@@ -2763,7 +2770,14 @@ class EvidenceAccess:
         if op in {"query_topology", "restore", "search"}:
             self._feedback["new_knowledge"] = progress
         if op == "query_topology" and not progress and not reused:
-            self._feedback["meaning"] = "This query added no new topology. Use the returned structure where applicable."
+            path = details.get("path_result")
+            if details.get("gap") == "NO_MATCH_IN_VISIBLE_KNOWLEDGE" or (path and not path.get("paths")):
+                self._feedback["meaning"] = (
+                    "The requested structure is still unknown in the available topology. "
+                    "Use relevant delivered material or collect a specific missing observation."
+                )
+            else:
+                self._feedback["meaning"] = "This query added no new topology. Use the returned structure where applicable."
         return progress
 
     def topology_progress(self, details: dict, *, confirm: bool = False) -> bool:
@@ -2780,7 +2794,7 @@ class EvidenceAccess:
             ) if name in row}, sort_keys=True))
             for row in rows
         }
-        if path := details.get("path_result"):
+        if (path := details.get("path_result")) and path.get("paths"):
             result = PathResult.model_validate(path)
             keys.add(("topology_path", result.completeness, tuple(
                 (chain.completeness, chain.joint_applicability, tuple(

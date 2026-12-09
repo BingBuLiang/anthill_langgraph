@@ -263,6 +263,7 @@ async def investigate_structure(
         topology_before = topology_confirmations
         knowledge_count = len(confirmed_knowledge)
         state_before = semantic_state()
+        new_observation = False
         restored_folded = False
         calls += 1
         audit("scoping_input", {
@@ -820,6 +821,7 @@ async def investigate_structure(
                     progress, feedback = read_result[:2]
                     observation_id = read_result[2] if len(read_result) > 2 else None
                     parser_updates = read_result[3] if len(read_result) > 3 else None
+                    new_observation |= progress and feedback is None and observation_id is not None
                 except TimeoutError:
                     hard_stop = "SCOPING_DEADLINE"
                     feedback = _scoping_issue(hard_stop)
@@ -891,6 +893,7 @@ async def investigate_structure(
             ("DELIVERED_RAW", coverage_changes != coverage_before),
             ("DELIVERED_TOPOLOGY", topology_confirmations != topology_before),
             ("DELIVERED_SKILL", len(confirmed_knowledge) != knowledge_count),
+            ("COMMITTED_OBSERVATION", new_observation),
             ("COMMITTED_TOPOLOGY", semantic_state() != state_before),
         ) if changed]
         effect = "RESET" if sources else "FREEZE" if restored_folded or mechanical_error else "INCREMENT"

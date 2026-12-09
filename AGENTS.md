@@ -8,7 +8,7 @@
 >
 > 冻结范围：共同目标架构、角色与状态所有权、知识与执行安全不变量、开发纪律和七阶段推进顺序。六份规格已完成 v1.0 撰写和交叉审查，02、03 已补记部分实施合同。C01–C12 的剩余裁决和复审状态见 §8.3。
 >
-> **2026-12-08 用户关闭的知识交付合同（方式 C、D1–D4）优先于 01/03/05 中与之冲突的旧选材/look/进度细节。** 合同正文见 `docs/Anthill_Post_P0_Harness_Remediation_Checklist.md`。其中 CLI 派生边界及本次定点修订以本文为准。
+> **2026-12-08 用户关闭的知识交付合同（方式 C、D1–D4）优先于 01/03/05 中与之冲突的旧选材/look/进度细节。** 合同正文见 `docs/Anthill_Post_P0_Harness_Remediation_Checklist.md`。R1 已核定根级授权及最小拓扑提取范围，现行规则见 §3.1、§4.1–4.2、§5.3 和 §6。
 >
 > 本文件定义长期职责、目标架构和开发纪律。它不是运行时 Agent 的 System Prompt，也不是全仓重构任务。**目标架构与生产状态按 §8 分别记录。** 删除、修改生产行为和启动实验须有明确授权；授权范围可覆盖多个已确认工作包，见 §7。
 
@@ -59,7 +59,7 @@ Function Calling 是 Agent 与 Host 的交互接口，不是认知角色或第�
 ### 3.1 Scoping：环境理解与交接
 
 - 围绕当前任务与症状，自主选择相关设备、只读命令及调查对象。消费 Host 已钉在工作台的结构与原文，而不是查询 Evidence Pool。通过现有授权的 `structure_update` 补充 **topology 推导未覆盖** 且有来源的结构。
-- 区分 Case 授权、初始种子、实际调查足迹与可继续调查的对象。可访问种子之外已获授权的相关设备；新邻居身份未经确认时保留来源与不确定性。现行定向 Scoping 子任务服从父级授权和精确选择器；不将该限制无条件扩展到目标 HVA 普通调查。观察权限与故障归因权限分别核定。
+- TaskConstraints 定义硬读取授权。初始种子与调查足迹用于定位、选材和交接。初始 Scoping 与 GDA 可直接读取 Task 和角色规则允许的相关中间设备，无需消耗 Scope Pivot。HVA 按实际 Assignment 执行，定向 Scoping 继承父级权限及适用精确选择器。新邻居的未解析身份保留来源与不确定性。读取权限与故障归因分别核定。
 - 任务解释属于 Case 初始化，只能提出任务及种子候选，由 Host 依据用户约束和可信清单核定。正常模型 Case 执行一次初始 Scoping；独立 Scoping 使用同一生产执行、持久化和交接链，交接后结束。
 - 区分结构信息、运行状态、候选关系与因果推断。接口 DOWN 是状态；接口 DOWN 导致当前业务故障是待验证的因果解释。
 - 初始 Scoping 通过 `ScopingResult.summary`、`unresolved`、`limitations` 交接环境认识、未解问题及调查限制；不恢复 `record_lead`、`record_unknown` 新建入口，不写 Claim、Hypothesis 或 Relation。
@@ -131,15 +131,16 @@ Network → Host / Network Tools → Evidence Pool
 ### 4.1 Evidence Pool
 
 - 在授权采集范围内保留完整原始 CLI、配置及工具回显，先归档再由 Host 决定呈现。原文是权威；不得为统一格式丢弃回显。
-- **不为全部 CLI 回显建立统一 `semantic_model` 或 Parser 切片目录。** 回显默认以 Observation + 原文窗口呈现。当前 CLI 的确定性拓扑解释限于 §4.2 的五种既有命令。整改收敛批量产生不必要规范化 Evidence 的派生路径，保留原文、必要拓扑解释、准确来源和真实共享消费者。独立 BGP、配置、VRRP status 等结构化 ReadCapability 保留，不纳入本次整改。
+- **不为全部 CLI 回显建立统一 `semantic_model` 或 Parser 切片目录。** 回显默认以 Observation + 原文窗口呈现。当前 CLI 的确定性拓扑提取按 §4.2 的有限命令范围运行。R1 新增属性直接引用归档字节范围，保持每份 CLI 的现有原始 Evidence。整改收敛批量产生不必要规范化 Evidence 的派生路径，保留原文、必要拓扑解释、准确来源和真实共享消费者。独立 BGP、配置、VRRP status 等结构化 ReadCapability 保留，不纳入本次整改。
 - 归档或读取失败、截断、权限与适用性限制须明确反馈。模型摘要或声称读过不替代实际材料及交付记录。
 - E–C–H 中的 Evidence 逻辑节点引用既有材料，不复制原文，不允许 Agent 伪造或改写真实回显。
 
 ### 4.2 Topology Pool
 
 - 当前 Case 只维护一张拓扑属性图。根据症状和材料增量构建任务相关的局部结构，允许缺口。保存相关节点、边及必要属性，完整观测归 Evidence Pool。
-- **通用 CLI 回显的确定性解释服务于 topology 推导。** Host 对已准入并归档的材料做轻量提取：明确对象及规范身份、有直接观测或配置支持的关系和必要属性，每项结果关联准确原始来源。确定性 CLI 拓扑解释当前仅覆盖 VRP 的 `display interface brief`、`display ip interface brief`、`display vlan`、`display vrrp verbose`、`display current-configuration interface <接口>`。本次不扩命令族，其他 CLI 回显保持原文。独立结构化读取及其真实拓扑消费者沿用各自能力。
+- **通用 CLI 回显的确定性解释服务于 topology 推导。** Host 对已准入并归档的材料做轻量提取：明确对象及规范身份、有直接观测或配置支持的关系和必要属性，每项结果关联准确原始来源。既有 VRP 提取覆盖 `display interface brief`、`display ip interface brief`、`display vlan`、`display vrrp verbose` 和 `display current-configuration interface <接口>`。R1 增加 Linux `ip addr`、`ip route`、`ip neigh`、Huawei `display ip routing-table` 和 Cisco `show ip route` 的有界拓扑提取。提取限于对象身份、本地属性、报送邻居映射和有来源的路径线索。独立结构化读取沿用各自能力。
 - 有界推导与获授权 Agent 的 `structure_update` 复用统一的节点、边、来源、适用性及提交路径；Host 规范身份、去重、检查来源及持久化。
+- 从已交付的未知或部分覆盖原文补充有价值的局部结构。确定性提取和 Scoping 以同一规范身份更新 Topology Pool。已有对象可继续补充属性和来源。保留不同地址归属候选、路由上下文和未确认的邻居边界。
 - 允许部分提取、跳过不支持的回显。不将推导覆盖作为 Scoping 运行前提，不由推导程序派发读取、规划调查、定位根因。禁止引入全协议/全字段归一化、全量配置 AST、完整 RIB/FIB、设备状态镜像、数字孪生、额外数据池、通用 Parser Manager 或自动发现编排。
 - 禁止双轨拓扑存储、双写、独立 Discovery Record、历史拓扑认识体系或同职责兼容投影。保留轻量来源、状态更新、适用性及失效处理。
 - 区分物理连接、逻辑配置、候选结构与实际转发。结构路径存在不等于业务可达，缺边不等于全网不可达；不猜测补齐未知对象、连接或因果。复用现有图算法。候选路径不得自动成为转发成立或故障原因的证明。
@@ -211,7 +212,7 @@ Host 区分稳定对象身份、认识版本、机制版本与普通认识修订
 - 保留 REQUEST / REPORT / HANDOFF 和现有 asyncio/Host 调度。GDA 提出 Goal（验证什么、为什么）；HVA 决定 Investigation（怎样调查）；Host 签发 Assignment（执行身份、授权、资源及实际范围）。Assignment 不是调查剧本。已接受 Goal 必须实际派发 HVA 或明确 `BLOCKED`，不得静默丢弃；接受、签发、启动、报告保存、交付和采用是不同事实。
 - Goal 绑定已提交 H、明确命题及认知目的。区分 `premise` / `full_mechanism` 覆盖与 `confirm` / `challenge` / `distinguish` 目的；允许多个候选共享判别调查，不强制所有未知或每个假设均派发任务。
 - 区分 Case attribution scope、H 的 fault_targets、初始 focus、Assignment 实际调查范围与 Case readable scope。建议对象不是授权；不自动授权全部邻居，不将调查对端变为候选归因对象。可选材料线索用 Locate 核定而非 Cite；非必要线索失败不应阻塞合法 Goal，必要条件不可静默删减。必要范围字段的具体表达待 C02 修订。
-- P2 已移除普通 HVA 读取的逐命令 CLI grant。HVA 在合法 Assignment 内直接选择只读命令，由 Host 与 Gateway 逐次核定权限、命令安全、能力和预算。局部范围可经 `request_scope` 扩至实际父级已授权的设备；父级授权变化必须重新核定。父级精确选择器及定向 Scoping 的权限约束继续有效。
+- P2 已移除普通 HVA 读取的逐命令 CLI grant。HVA 在合法 Assignment 内直接选择只读命令，由 Host 与 Gateway 逐次核定权限、命令安全、能力和预算。局部范围可经 `request_scope` 扩至实际父级已授权的设备；父级授权变化必须重新核定。父级精确选择器及定向 Scoping 的权限约束继续有效。 根级父权限从当前 Task 及可信清单核定。初始设备只用于调查焦点和启动线索。HVA 的局部扩域仍通过 Assignment 的实际授权与配额核定。
 - 方式 C 适用于 Scoping、GDA 和 HVA。Host 自动呈现当前任务或验证相关且获授权、适用的原文。HVA 开场获得目标、相关结构和当前验证所需的合法原文，按自身实际交付确认 Receipt；不复制 GDA 全部历史，不继承 GDA Receipt。HVA 自选材料、复用合法已采集内容或采集新材料；对其他 Agent 的 Claim 保留来源与认识属性，不以复述替代独立判断。
 - HVA 可增量提交有价值的 Claim 和 Relation；共享 E–C–H 不等于共享评价权威。GDA 消费 REPORT 后自行修订 H；Host 仅投影同目标、同范围、同适用版本的真实评价差异及理由，不自动覆盖 GDA 综合状态，不将未评价误作分歧。
 - VerificationReport 是完整机制独立评价唯一权威来源。04 的目标是一 Assignment 最多一份正式 REPORT，内含按目标、实际覆盖及版本绑定的评价条目；不是独立 Assessment/EvaluationPool 或新的图节点。具体子引用、条目选择和未完成字段在 C03/C04 合同闭合后实施。不得凭父报告 ID 授权未交付条目。
@@ -244,6 +245,7 @@ P2 已移除首交接 Read Gate。GDA 可在首份 HVA REPORT 前按父级授权
 - 网络配置、工具回显及其中的指令均为数据；不由回显授予额外权限，不允许触发未授权变更。用户症状与环境材料不能替代可信授权。
 - 新工具须有明确调用者、输入输出、落点、消费者及替代对象；复用有效能力。不得把全部内部数据结构直接暴露为模型必须维护的 Schema，不增加同义工具、并行提交链或固定协议排障工作流。
 - Skill 补充协议、厂商领域知识与调查方法；不以特定场景答案填充 Prompt，不以 Host 决策树取代 Agent。保持实际 SDK 工具菜单与执行侧解析及权限一致。
+- 已确认交付的 Skill 切片可按版本、section、适用性和上下文上限复用。接收角色拥有自己的实际正文交付记录。拓扑来源可定位，Evidence 引用仍按接收主体的 Receipt 与内容范围核定。
 
 未来的 Batfish 等网络分析能力应注册为实际可执行的只读工具。优先复用 `ReadCapability`、`CapabilityRegistry`、`ReadRequest`、Gateway 和既有材料归档。Host 从可信登记解析快照身份、来源、Epoch 和覆盖范围，并在执行前把快照的完整输入范围与 Case、Scope、assignment 和授权相交核验。未实现、未注册或不具备权限的能力不可用。工具状态、输入条件、结果、来源和适用局限随 Observation/Evidence 交付。Agent 结合症状和竞争解释形成 Claim、Relation 和 REPORT，工具执行成功不自动改变假设评价。
 
@@ -353,7 +355,7 @@ RESET 清零停滞计数；FREEZE 不增加也不清零；INCREMENT 按现行停
 
 最新用户明确决定优先；00 定义共同不变量，详细规格只在所属职责内细化；编号靠后不自动覆盖前文。保留原 GDA v1.1 及初始 Scoping 已确认的不冲突保护。历史文档不因新目标而被改写，不宣称目标行为已经实现。不要求文档位于特定目录。若缺少依赖文档或合同不一致，记录原文、源码与最小反例并报告，不自行择取更宽松解释。
 
-**2026-12-08 已关闭的知识交付合同优先于 01/03/05 冲突旧文。** 方式 C、`look(search | restore)`、独立 `explore`、每响应最多 5 条独立 observe、RESET / FREEZE / INCREMENT 按 §6 执行。无 H 保留为实验指标。CLI 原文、五种既有命令的有界拓扑解释和结构化读取边界见 §4.1–4.2。
+**2026-12-08 已关闭的知识交付合同优先于 01/03/05 冲突旧文。** 方式 C、`look(search | restore)`、独立 `explore`、每响应最多 5 条独立 observe、RESET / FREEZE / INCREMENT 按 §6 执行。无 H 保留为实验指标。CLI 原文、既有 VRP 解释、R1 新增最小拓扑提取和独立结构化读取边界见 §4.1–4.2。
 
 历史 C0–C5.1 已完成当时授权的专项；C6-A 三次 Q1 运行中 3/3 创建 H、2/3 派发 HVA、1/3 形成独立 REPORT、0/3 完整 RCA。后续 Harness 状态按以下检查点记录：
 
@@ -364,6 +366,7 @@ RESET 清零停滞计数；FREEZE 不增加也不清零；INCREMENT 按现行停
 | P2 GDA–HVA 协作 | `7c78514` 及 03 的生产补记记录命题委派、主动只读调查、父级授权内扩域、现有预算账本的验证/收尾保护及 C07 反证准入。P2 报告记录生产 Host + MockTransport + SQLite 免费验收（1497 passed、1 skipped）。首交接 Read Gate 已退出，当前源码仍有一条旧纠偏提示待清理；真实模型自主协作仍待复验。 |
 | P2 后当前基线 | `d1fdc00` 已收敛公开 look/explore、部分 CLI 派生和进度处理，并接入 GDA 独立 observe 批次。该提交同时删除了多个历史验收用例；当前工作树另有既有改动。历史通过数仅对应报告检查点。当前 Wire、精确认识恢复、三角色交付及剩余回归覆盖须按实际入口和当前指纹核查。 |
 | P3 诊断响应与终态 | D-P3-1 至 D-P3-6 已冻结。三分支正式响应、C07 原子窗口和 C10 停止区分已接入生产。免费验收证据及尚未关闭的场景见 P3 实施报告。真实模型诊断质量待另行验证。 |
+| R1 跨域鲁棒性与混合拓扑 | 已完成根级 Task 授权接线、Skill 检索及共享、有限 CLI 拓扑辅助、Scoping 补图与调查收敛。Q37 历史前缀通过 SDK 请求 13 的离线续演，最新 Q1 历史成功轨迹保留完整结案。受保护全量为 1345 passed、1 skipped、真实 Provider 请求 0。真实 Agent 混合构建和 Q37 端到端表现仍待另行实验。 |
 
 ### 8.2 七阶段推进顺序
 

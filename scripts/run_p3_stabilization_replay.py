@@ -45,6 +45,17 @@ def recorded_hypotheses(events):
             for row in event["payload"]["hypotheses"]}
 
 
+def recorded_claims(events):
+    signatures = {}
+    for event in events:
+        if event["kind"] != "cognition_committed":
+            continue
+        for row in event["payload"]["claims"]:
+            key = (row["producer"]["role"], row["statement"], row["version"])
+            signatures.setdefault(row["ref"], set()).add(key)
+    return signatures
+
+
 def runtime_metrics(events):
     queries = [row["payload"] for row in events if row["kind"] == "evidence_access"
                and row["payload"]["operation"] in {"search", "query_topology"}
@@ -108,6 +119,7 @@ async def replay(args):
         )
         environment = CTBenchEnvironment(replay_client, case.question_number, catalog)
     archived_hypotheses = recorded_hypotheses(original_events)
+    archived_claims = recorded_claims(original_events)
     trace = None
     requests = []
     errors = []
@@ -167,6 +179,11 @@ async def replay(args):
             current_hypotheses = recorded_hypotheses(trace.events)
             for old_ref, signature in archived_hypotheses.items():
                 matches = [ref for ref, current in current_hypotheses.items() if current == signature]
+                if len(matches) == 1:
+                    refs[old_ref] = matches[0]
+            current_claims = recorded_claims(trace.events)
+            for old_ref, signatures in archived_claims.items():
+                matches = [ref for ref, current in current_claims.items() if signatures & current]
                 if len(matches) == 1:
                     refs[old_ref] = matches[0]
             saved = [event["payload"]["report_ref"] for event in trace.events
@@ -249,6 +266,7 @@ async def replay(args):
                for ref in bound.citation_receipt_ids) for bound in bindings if bound.span)
     print(json.dumps({key: value for key, value in metrics.items() if key != "scoping_progress"},
                      ensure_ascii=False))
+    return result
 
 
 if __name__ == "__main__":
