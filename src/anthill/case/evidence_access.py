@@ -2397,7 +2397,12 @@ class EvidenceAccess:
             path = self.path_query(query.path_query)
             return {
                 "mode": query.mode, "coverage": coverage, "path_kind": query.path_query.kind.value,
-                "interpretation": "Structural relationships only. Forwarding requires separate evidence.",
+                "interpretation": (
+                    "This query found a structural path. Forwarding requires separate evidence."
+                    if any(chain.reaches_target for chain in path.paths) else
+                    "This query did not establish a path to the target from currently accessible "
+                    "structural relationships. Actual forwarding remains unverified."
+                ),
                 "path_result": path.model_dump(mode="json", exclude_defaults=True)
                 | {"completeness": path.completeness},
             }
@@ -2411,6 +2416,10 @@ class EvidenceAccess:
             return {
                 "mode": query.mode, "coverage": coverage, "devices": rows[offset:offset + 12],
                 "gap": None if rows else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
+                "interpretation": (
+                    "Devices established in the currently accessible topology under the supplied "
+                    "filters. Consult the authorized device inventory for investigation candidates."
+                ),
                 "next_cursor": self._cursor(key, 0, offset + 12) if len(rows) > offset + 12 else None,
             }
         if query.mode == "FIND_ADDRESS":
@@ -2419,9 +2428,18 @@ class EvidenceAccess:
             return {
                 "mode": query.mode, "coverage": coverage,
                 "nodes": rows[offset:offset + 12],
-                "next_cursor": self._cursor(key, 0, offset + 12) if len(rows) > offset + 12 else None,
+                "next_cursor": (
+                    self._cursor(key, 0, offset + 12) if len(rows) > offset + 12 else None
+                ),
                 "gap": None if rows else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
-                "interpretation": "Reported local address candidates. Use GET_NODE for a citable topology view.",
+                "interpretation": (
+                    "Reported local address candidates. "
+                    "Use GET_NODE for a citable topology view."
+                    if rows else
+                    "No matching local address is known in the currently accessible topology "
+                    "under the supplied filters and routing context. The address owner may "
+                    "still be unknown or uninvestigated."
+                ),
             }
         if query.mode == "GET_NODE":
             node = next((item for item in selection.nodes if item.id == query.node_ref), None)
@@ -2429,6 +2447,9 @@ class EvidenceAccess:
                 "mode": query.mode, "coverage": coverage,
                 "node": node.model_dump(mode="json") if node else None,
                 "gap": None if node else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
+                **({} if node else {"interpretation": (
+                    "No matching node is known in the currently accessible topology."
+                )}),
             }, selection.citation_basis())
         rows = selection.select_edges(
             mode=query.mode, device=device,
@@ -2444,6 +2465,10 @@ class EvidenceAccess:
             "mode": query.mode,
             "coverage": coverage,
             "gap": None if rows else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
+            **({} if rows else {"interpretation": (
+                "No matching relationships are recorded in the currently accessible topology "
+                "under the supplied filters. Actual connectivity remains unverified."
+            )}),
             "edges": [
                 {**row.model_dump(mode="json", exclude_defaults=True),
                  "direction": "DIRECTED" if RELATION_SPECS[row.relation_type].directed else "UNDIRECTED"}
@@ -2838,8 +2863,7 @@ class EvidenceAccess:
             path = details.get("path_result")
             if details.get("gap") == "NO_MATCH_IN_VISIBLE_KNOWLEDGE" or (path and not path.get("paths")):
                 self._feedback["meaning"] = (
-                    "The requested structure is still unknown in the available topology. "
-                    "Use relevant delivered material or collect a specific missing observation."
+                    "The requested structure is still unknown in the available topology."
                 )
             else:
                 self._feedback["meaning"] = "This query added no new topology. Use the returned structure where applicable."

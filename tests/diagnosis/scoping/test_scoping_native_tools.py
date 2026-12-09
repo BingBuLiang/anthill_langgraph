@@ -57,6 +57,20 @@ def test_exposure_tracks_authorization_services_and_budget():
     assert names(exhausted) == {"handoff", "structure_update"}
 
 
+def test_explore_describes_incomplete_accessible_topology():
+    state = ScopingToolAvailability({}, evidence_available=True, relations_available=True)
+    tool = next(item["function"] for item in scoping_native_tools(state)
+                if item["function"]["name"] == "explore")
+    description = tool["description"]
+    for mode in (
+        "LIST_DEVICES", "FIND_ADDRESS", "GET_NODE", "GET_RELATIONS", "GET_NEIGHBORS", "FIND_PATH",
+    ):
+        assert mode in description
+    assert "not the full authorized network" in description
+    assert "Empty results do not prove absence" in description
+    assert "multiple candidates" in description
+
+
 def test_action_rechecks_device_operation_pair_and_stale_availability():
     state = ScopingToolAvailability({
         "CE": frozenset({"READ_IP_ROUTE"}), "ISP": frozenset({"READ_LLDP"})

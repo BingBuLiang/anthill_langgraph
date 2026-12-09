@@ -59,6 +59,7 @@ Function Calling 是 Agent 与 Host 的交互接口，不是认知角色或第�
 ### 3.1 Scoping：环境理解与交接
 
 - 围绕当前任务与症状，自主选择相关设备、只读命令及调查对象。消费 Host 已钉在工作台的结构与原文，而不是查询 Evidence Pool。通过现有授权的 `structure_update` 补充 **topology 推导未覆盖** 且有来源的结构。
+- 用相关结构缺口指导后续调查。可解释已有观测、结合结构线索和授权设备目录选择调查候选、采集有判别价值的新材料，并复用已建立的结构。设备名称和角色只能提供线索。知识条件变化后可复查相同查询；不能继续有效调查时，在交接中记录未知边界。
 - 优先采集足以建立当前所需结构的最小观测，在路径仍有缺口时可形成有用交接。初始 Scoping 的局部额度服务于环境理解和交接。完整归档与活跃原文分开，容量紧张时一般交接可保留有界预览和定位信息，后续角色按自身授权恢复必要原文。
 - TaskConstraints 定义硬读取授权。初始种子与调查足迹用于定位、选材和交接。初始 Scoping 与 GDA 可直接读取 Task 和角色规则允许的相关中间设备，无需消耗 Scope Pivot。HVA 按实际 Assignment 执行，定向 Scoping 继承父级权限及适用精确选择器。新邻居的未解析身份保留来源与不确定性。读取权限与故障归因分别核定。
 - 任务解释属于 Case 初始化，只能提出任务及种子候选，由 Host 依据用户约束和可信清单核定。正常模型 Case 执行一次初始 Scoping；独立 Scoping 使用同一生产执行、持久化和交接链，交接后结束。
@@ -141,6 +142,7 @@ Network → Host / Network Tools → Evidence Pool
 ### 4.2 Topology Pool
 
 - 当前 Case 只维护一张拓扑属性图。根据症状和材料增量构建任务相关的局部结构，允许缺口。保存相关节点、边及必要属性，完整观测归 Evidence Pool。
+- Inventory 提供合法设备目录及可信元数据。Topology Pool 仅保存已建立的结构。`explore` 的空结果限于当前授权、适用的结构投影和所用过滤条件。路径查询只反映已记录的结构关系，实际转发仍需独立观测。
 - **通用 CLI 回显的确定性解释服务于 topology 推导。** Host 对已准入并归档的材料做轻量提取：明确对象及规范身份、有直接观测或配置支持的关系和必要属性，每项结果关联准确原始来源。既有 VRP 提取覆盖 `display interface brief`、`display ip interface brief`、`display vlan`、`display vrrp verbose` 和 `display current-configuration interface <接口>`。R1 增加 Linux `ip addr`、`ip route`、`ip neigh`、Huawei `display ip routing-table` 和 Cisco `show ip route` 的有界拓扑提取。提取限于对象身份、本地属性、报送邻居映射和有来源的路径线索。独立结构化读取沿用各自能力。
 - 有界推导与获授权 Agent 的 `structure_update` 复用统一的节点、边、来源、适用性及提交路径；Host 规范身份、去重、检查来源及持久化。
 - 从已交付的未知或部分覆盖原文补充有价值的局部结构。确定性提取和 Scoping 以同一规范身份更新 Topology Pool。已有对象可继续补充属性和来源。保留不同地址归属候选、路由上下文和未确认的邻居边界。

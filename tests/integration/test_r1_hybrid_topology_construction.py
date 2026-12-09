@@ -275,7 +275,10 @@ def test_address_context_and_ambiguous_attribute_preserve_independent_sources():
     client = ObjectRef(object_type="INTERFACE", identity={"device": CLIENT, "name": "eth0"})
     peer = ObjectRef(object_type="INTERFACE", identity={"device": PEER, "name": "eth0"})
     graph = topology.ingest((), attributes=[
-        (client, {"ip_addresses": [{"address": ADDRESS, "routing_context": "blue"}]}, parser),
+        (client, {"ip_addresses": [
+            {"address": ADDRESS, "routing_context": "blue"},
+            {"address": "::ffff:" + ADDRESS, "routing_context": "blue"},
+        ]}, parser),
         (peer, {"ip_addresses": [{"address": ADDRESS, "routing_context": "red"}]}, parser),
         (peer, {"link_description": "first"}, parser),
         (peer, {"link_description": "conflicting"}, agent),
@@ -288,6 +291,12 @@ def test_address_context_and_ambiguous_attribute_preserve_independent_sources():
     }
     projection = TopologySelection((), tuple(graph.nodes.values()))
     assert len(projection.find_interface_address(ADDRESS, None, None)) == 2
+    [v6] = projection.find_interface_address("::ffff:" + ADDRESS, None, "blue")
+    assert v6["id"] == graph.node_id(client)
+    assert v6["attributes"]["ip_addresses"] == [
+        {"address": "::ffff:" + ADDRESS, "routing_context": "blue"},
+    ]
+    assert not projection.find_interface_address("::ffff:" + ADDRESS, None, "red")
     [red] = projection.find_interface_address(ADDRESS, None, "red")
     assert red["id"] == graph.node_id(peer)
     reported = ObjectRef(object_type="INTERFACE", identity={

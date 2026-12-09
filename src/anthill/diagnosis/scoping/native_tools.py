@@ -193,7 +193,16 @@ def scoping_native_tools(availability: ScopingToolAvailability) -> list[dict[str
         }}
         definitions.append(definitions_tool)
     if "explore" in enabled:
-        definitions.append(base_native_tool("explore"))
+        tool = base_native_tool("explore")
+        tool["function"]["description"] += (
+            " Queries cover currently accessible, applicable topology knowledge under supplied"
+            " filters, not the full authorized network. LIST_DEVICES lists established devices;"
+            " FIND_ADDRESS finds known matching address attributes; GET_NODE, GET_RELATIONS and"
+            " GET_NEIGHBORS retrieve established objects or relationships. FIND_PATH traverses"
+            " established relationships. Empty results do not prove absence or forwarding failure."
+            " Address results may have multiple candidates; routing context and filters matter."
+        )
+        definitions.append(tool)
     return definitions
 
 
