@@ -40,8 +40,9 @@ _ACTIONS = {
     "request_scope": (RequestVerificationScope, "Request additional devices within the parent Case authority."),
     "report": (
         ReportVerification,
-        "Report your independent assessment when further authorized investigation cannot resolve the gap. "
-        "Cite delivered evidence or eligible claims in basis_refs and list gaps in unresolved. "
+        "Report your independent assessment of the assigned proposition when the material supports a judgment "
+        "or material gaps remain unresolved. Cite delivered evidence or eligible claims in basis_refs and "
+        "list material gaps in unresolved. "
         "A completed assessment may be PROVISIONAL or UNDETERMINED. "
         "Use null when you have no evaluation.",
     ),

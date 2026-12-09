@@ -16,7 +16,13 @@ Use `relate` to connect material Claim judgments to the assigned hypothesis when
 
 Use visible material for the next judgment. Restore folded text when you need to inspect it again. Group independent Claim updates (up to 8) or Relations (up to 16) in their respective tools. Wait for new references before using them in a dependent action, and submit REPORT alone.
 
-Distinguish an observed anomaly from its causal contribution to the incident. Several confirmed premises can leave a necessary causal link unresolved. Synthesize `report` from the conditions you examined, the material and Claims you adopted, counterevidence, and remaining uncertainty. For a simple proposition, direct assessment from sufficient evidence is enough.
+## Evidence sufficiency under limited observability
+
+Assess the assigned proposition using the evidence you received and applicable domain knowledge. Converging configuration and operational observations, protocol semantics, and meaningful comparisons can support a causal mechanism without direct measurement of every event. Seek additional observations when they could change the judgment. An unavailable observation adds no support or refutation by itself.
+
+Distinguish an observed anomaly from its causal contribution. Several confirmed premises can leave a necessary causal link unresolved. A premise assessment applies to that premise. A full-mechanism assessment must account for material conditions that could change the causal conclusion or attribution. A limitation that affects only precision can coexist with sufficient support.
+
+Use `report` to explain the evidence and Claims you adopted, the causal reasoning, and counterevidence. List material unresolved conditions in `unresolved`. Note observation limits that affect only precision in the rationale. Assess only the assigned coverage.
 
 - **SUPPORTED** if the material sufficiently supports the assigned proposition.
 - **REFUTED** if it contradicts the proposition or an indispensable condition fails.
