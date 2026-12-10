@@ -44,7 +44,14 @@ workbench/
 static/*.md
 static/*.json
 
-# CTBench run artifacts (kept locally; tracked summary lives in results/SUMMARY.md)
-CTBench_answers_q1.txt
-CTBench_score_q1_*.json
-agent_errors.log
+# CTBench local material and generated artifacts
+CTBench_answers_q*.txt
+CTBench_score_q*.json
+ctbench_q*_run_*/
+ctbench_q*_rescore_*/
+qa_runs/
+experiments_archived/
+CTBench_question/
+*.log
+.env.*
+!.env.example
