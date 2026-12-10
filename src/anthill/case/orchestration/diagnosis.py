@@ -240,12 +240,13 @@ async def run_diagnosis(
                 annotate_wire=admission.annotate_general_wire if session.access else None,
                 authorize_wire_material=admission.authorize_general_material,
                 delivery_actor=session.access.actor if session.access else None,
-                execute_pool_batch=lambda calls, revision, invocation, rejected, record_result: admission.execute_pool_batch(
-                    actions, calls, revision, invocation, had_rejection=rejected, record_result=record_result,
+                execute_pool_batch=lambda calls, revision, invocation, record_result: admission.execute_pool_batch(
+                    actions, calls, revision, invocation, record_result=record_result,
                 ),
-                execute_observe_batch=lambda calls, revision, invocation, rejected, record_result: admission.execute_observe_batch(
-                    calls, revision, invocation, had_rejection=rejected, record_result=record_result,
+                execute_observe_batch=lambda calls, revision, invocation, record_result: admission.execute_observe_batch(
+                    calls, revision, invocation, record_result=record_result,
                 ),
+                finish_action_batch=admission.finish_action_batch,
                 review_turn=admission.review_turn,
                 review_native_action=admission.review_native_action,
                 review_reasoning=lambda delta, revision, stop, call, defer: admission.review_reasoning(

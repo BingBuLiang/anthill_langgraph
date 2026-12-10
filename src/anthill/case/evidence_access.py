@@ -318,7 +318,7 @@ class EvidenceAccess:
         self._principal_coverage.setdefault("projections", set())
         self._staged_spans: dict[str, EvidenceSpan] = {}
         self._cursors: dict[str, tuple[str, int, int, tuple[str, ...]]] = {}
-        self._search_location_stamps: dict[tuple[str, OutputStream, str], tuple[int, ...]] = {}
+        self._verified_archive_stamps: dict[tuple[str, OutputStream, str], tuple[int, ...]] = {}
         self._presented: set[tuple[object, ...]] = set()
         self._query_results: dict[str, tuple[object, dict, int | None]] = {}
         self._feedback: dict[str, JsonValue] | None = None
@@ -1859,19 +1859,35 @@ class EvidenceAccess:
         if self._receipt_coverage(row, raw, request.byte_range)[1]:
             raise ContractViolation("SETTLEMENT_RANGE_NOT_DELIVERED")
 
-    def settlement_restore_available(self) -> bool:
-        if self.available(BudgetResource.EVIDENCE_ACCESS) < 1 or not self.raw_turn_capacity():
-            return False
+    def settlement_restore_options(self, windows: list[dict]) -> list[dict]:
+        """Only show actually missing, currently lawful ranges in the selected Workbench."""
+        capacity = self.raw_turn_capacity()
+        if self.available(BudgetResource.EVIDENCE_ACCESS) < 1 or not capacity:
+            return []
         archive_bytes = self.available(BudgetResource.ARCHIVE_SCAN_BYTES)
-        for window in self.delivered_windows():
-            if 2 * window["captured_bytes"] > archive_bytes:
+        options = []
+        for prior in self.delivered_windows():
+            if 2 * prior["captured_bytes"] > archive_bytes:
                 continue
+            observation = prior["observation_id"]
             try:
-                self._require_current_stdout(window["observation_id"])
+                row, raw = self._require_current_stdout(observation)
+                self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
             except _ACCESS_ERRORS:
                 continue
-            return True
-        return False
+            covered = [
+                (shown["start_byte"], shown["end_byte"], "")
+                for shown in windows if self.window_key(shown)[:3] == (observation, "stdout", raw.digest)
+                and shown.get("receipt_id") and not shown.get("text_lossy")
+            ]
+            bounds = prior["start_byte"], prior["end_byte"]
+            for start, end in self._range_gaps(bounds, covered):
+                option = {"observation_id": observation, "byte_range": [start, min(end, start + capacity)]}
+                if option not in options:
+                    options.append(option)
+                if len(options) == 8:
+                    return options
+        return options
 
     def _receipt_coverage(
         self, row: ObservationRecord, ref: RawOutputRef, bounds: tuple[int, int],
@@ -1928,17 +1944,26 @@ class EvidenceAccess:
     ) -> dict:
         spans, missing = self._receipt_coverage(row, ref, bounds, current=current)
         if not missing and spans and verify_archive:
-            # The archive reader verifies the entire blob even when requesting one slice.
-            identity = spans[0][2]
-            spent: dict[BudgetResource, int] = {}
-            try:
-                self._scan_receipt(self.receipts[identity], spent)
-            finally:
-                if spent:
-                    self.trace.append("evidence_visible_range_revalidated", {
-                        "actor": self.actor, "receipt_id": identity,
-                        "archive_scan_bytes": spent[BudgetResource.ARCHIVE_SCAN_BYTES],
-                    }, commit=self.persist_budget)
+            # Same bytes under the same actor's still-authorized source need no second scan.
+            archive = self.store.raw_outputs(row.case_id)
+            before = (archive.archive_stamp(ref.digest, ref.captured_bytes)
+                      if self.recall_rows is not None else None)
+            key = row.observation_id, ref.stream, ref.digest
+            if before is None or self._verified_archive_stamps.get(key) != before:
+                identity = spans[0][2]
+                spent: dict[BudgetResource, int] = {}
+                try:
+                    self._scan_receipt(self.receipts[identity], spent)
+                    if before is not None:
+                        if archive.archive_stamp(ref.digest, ref.captured_bytes) != before:
+                            raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
+                        self._verified_archive_stamps[key] = before
+                finally:
+                    if spent:
+                        self.trace.append("evidence_visible_range_revalidated", {
+                            "actor": self.actor, "receipt_id": identity,
+                            "archive_scan_bytes": spent[BudgetResource.ARCHIVE_SCAN_BYTES],
+                        }, commit=self.persist_budget)
         return {
             "observation_id": row.observation_id, "stream": ref.stream,
             "visible_ranges": self.merge_ranges([(left, right) for left, right, _ in spans]),
@@ -2071,6 +2096,10 @@ class EvidenceAccess:
                 if recall.get("status") == "OK":
                     self._revalidate_recall(recall)
         _, observations, windows = self._wire_archives(payload, results)
+        if options := payload.get("settlement", {}).get("restore_options"):
+            current = self.settlement_restore_options(payload.get("evidence_working_set", []))
+            if any(option not in current for option in options):
+                raise PermissionDenied("SETTLEMENT_CAPTURE_UNAVAILABLE")
         for window in windows:
             self._window_receipt(window)
         seen = set()
@@ -2112,7 +2141,7 @@ class EvidenceAccess:
             archive = self.store.raw_outputs(row.case_id)
             if source.digest != digest or archive.archive_stamp(
                 source.digest, source.captured_bytes,
-            ) != self._search_location_stamps.get((obs, stream, digest)):
+            ) != self._verified_archive_stamps.get((obs, stream, digest)):
                 raise ContractViolation("MODEL_WIRE_ARCHIVE_CHANGED")
 
     def annotate_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
@@ -2368,6 +2397,11 @@ class EvidenceAccess:
                     row, ref = self._raw_ref(feedback["observation_id"], feedback["stream"])
                     if ref != self._feedback_raw_ref or self._epoch_snapshot(row) != self._feedback_epoch:
                         raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
+                    if self.recall_rows is not None and feedback.get("restored") is False:
+                        stamp = self.store.raw_outputs(row.case_id).archive_stamp(ref.digest, ref.captured_bytes)
+                        key = row.observation_id, ref.stream, ref.digest
+                        if stamp != self._verified_archive_stamps.get(key):
+                            raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
                 except _ACCESS_ERRORS as exc:
                     return {"operation": feedback["operation"], "status": "REJECTED",
                             "code": _access_code(exc), "remaining": self.remaining()}
@@ -2524,7 +2558,7 @@ class EvidenceAccess:
                     )
                 ):
                     raise ContractViolation("EVIDENCE_FEEDBACK_SOURCE_CHANGED")
-            self._search_location_stamps[row.observation_id, ref.stream, ref.digest] = before
+            self._verified_archive_stamps[row.observation_id, ref.stream, ref.digest] = before
         return result
 
     @staticmethod
@@ -3062,7 +3096,13 @@ class EvidenceAccess:
                     )
                     gaps = visible_range["missing_ranges"]
                     if not gaps:
-                        details.update(visible_range, status="ALREADY_IN_CONTEXT")
+                        details.update(
+                            visible_range, status="ALREADY_IN_CONTEXT", restored=False,
+                            meaning=(
+                                "The authorized range is already visible. No archive window was restored. "
+                                "Use the current references; repeat only if authorized coverage becomes missing."
+                            ),
+                        )
                         sources = ()
             if sources:
                 _, ref = sources[index]
@@ -3208,6 +3248,8 @@ class EvidenceAccess:
                    if isinstance(inner, (SearchEvidenceAction, QueryTopologyAction)) else {}),
                 **({"material_refs": details["material_refs"], "new_coverage": False}
                    if details.get("status") == "REUSED" else {}),
+                **({"backend_executed": False, "new_coverage": False, "parameters_sha256": key}
+                   if op == "restore" and details.get("status") == "ALREADY_IN_CONTEXT" else {}),
             }
 
             if "path_result" in details:
@@ -3450,7 +3492,7 @@ class EvidenceAccess:
                     "match_range": [match, match + len(needle)],
                     "restore": self._restore_near_match(row.observation_id, ref.stream, line),
                 } for (match, _), line in zip(page.windows, page.match_lines, strict=True)]
-                self._search_location_stamps[row.observation_id, ref.stream, ref.digest] = before
+                self._verified_archive_stamps[row.observation_id, ref.stream, ref.digest] = before
             digests = tuple(item.digest for _, item in sources)
             if page.next_offset is not None:
                 cursor = self._cursor(key, index, page.next_offset, digests)

@@ -72,15 +72,8 @@ async def test_q37_stalled_prefix_can_submit_a_grounded_response(
             assert issue["code"] == "EVIDENCE_QUOTE_REQUIRED"
             assert "abstain" in issue["resubmission"]
             assert "observe" not in issue["resubmission"]
-            [look] = [tool["function"] for tool in wire["tools"] if tool["function"]["name"] == "look"]
-            restore = look["parameters"]["properties"]["request"]
-            assert restore["properties"]["operation"]["const"] == "restore"
-            assert restore["properties"]["byte_range"]["type"] == "array"
-            assert set(restore["required"]) == {"operation", "observation_ids", "stream", "byte_range"}
-            return [("look", {"request": {
-                "operation": "restore", "observation_ids": [route["observation_id"]], "stream": "stdout",
-                "byte_range": [route["start_byte"], route["end_byte"]],
-            }})]
+            assert {tool["function"]["name"] for tool in wire["tools"]} == {"respond"}
+            assert payload["settlement"]["correction_turn"]
         return [("respond", fields)]
 
     directory = tmp_path / "replay"

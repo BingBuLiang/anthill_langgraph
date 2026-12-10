@@ -546,23 +546,23 @@ class DiagnosisReadCoordinator:
             fresh_raw and session.allow_model_raw_output and bool(stdout and stdout.captured_bytes)
         )
 
-    async def execute_read(self, proposal: DiagnosisReadProposal) -> None:
+    async def execute_read(self, proposal: DiagnosisReadProposal, *, defer_progress: bool = False) -> bool:
         session = self.session
         pending, session.pending_read = session.pending_read, None
-        await self._execute_admitted_read(proposal, pending, cli=False)
+        return await self._execute_admitted_read(proposal, pending, cli=False, defer_progress=defer_progress)
 
-    async def execute_cli_read(self, proposal: CliReadProposal) -> None:
+    async def execute_cli_read(self, proposal: CliReadProposal, *, defer_progress: bool = False) -> bool:
         session = self.session
         pending, session.pending_cli_read = session.pending_cli_read, None
-        await self._execute_admitted_read(proposal, pending, cli=True)
+        return await self._execute_admitted_read(proposal, pending, cli=True, defer_progress=defer_progress)
 
     async def _execute_admitted_read(
         self,
         proposal: DiagnosisReadProposal | CliReadProposal,
         pending: tuple[DiagnosisReadProposal | CliReadProposal, AdmittedDiagnosisRead] | None,
         *,
-        cli: bool,
-    ) -> None:
+        cli: bool, defer_progress: bool,
+    ) -> bool:
         if pending is None or pending[0] != proposal:
             raise ContractViolation("DIAGNOSIS_READ_TURN_NOT_COMMITTED")
         session = self.session
@@ -582,11 +582,14 @@ class DiagnosisReadCoordinator:
             self.progress.note_stall(self.read_identity(proposal), "PERMISSION_DENIED")
         else:
             self.progress.consecutive_stalls = 0
-        self.progress.record_progress(
-            outcome=(
-                f"DIAGNOSIS_CLI_{feedback.status.value}"
-                if cli
-                else f"DIAGNOSIS_READ_{feedback.evidence_status.value}"
-            ),
-            new_observation=fresh_raw,
-        )
+        if not defer_progress:
+            self.progress.record_progress(
+                outcome=(
+                    f"DIAGNOSIS_CLI_{feedback.status.value}"
+                    if cli
+                    else f"DIAGNOSIS_READ_{feedback.evidence_status.value}"
+                ),
+                new_observation=fresh_raw,
+                had_error=feedback.status is not ObservationStatus.SUCCEEDED,
+            )
+        return fresh_raw

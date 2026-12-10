@@ -15,18 +15,24 @@ from anthill.contracts.network import READ_CLI
 RAW = "S* 0.0.0.0/0 [1/0] via 192.0.2.1\n"
 
 
-@pytest.mark.parametrize("access_budget", [24, 4])
-async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(tmp_path, monkeypatch, access_budget):
+@pytest.mark.parametrize("scenario,access_budget", [
+    ("recovery", 24), ("oversize_corrected", 24), ("missing_basis", 24),
+    ("visible", 24), ("access_exhausted", 4),
+])
+async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(
+    tmp_path, monkeypatch, scenario, access_budget,
+):
     monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: _environment({SEED: RAW}))
     initial_selection = EvidenceAccess.select_working_set
     delivered = {}
     folded = False
     settlement_turns = 0
     gda_turns = 0
+    native_correction_seen = False
 
     def fold_at_settlement(access, feedbacks, **kwargs):
         nonlocal folded
-        if kwargs.get("confirmed_only") and not folded:
+        if kwargs.get("confirmed_only") and not folded and scenario not in {"visible", "oversize_corrected"}:
             # Force presentation pressure on the already delivered window.
             # Its durable source and exact receipt must remain intact.
             access.fold_committed_windows([delivered["evidence_ref"]])
@@ -36,7 +42,7 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(tmp_p
     monkeypatch.setattr(EvidenceAccess, "select_working_set", fold_at_settlement)
 
     def provider(_, payload):
-        nonlocal gda_turns, settlement_turns
+        nonlocal gda_turns, settlement_turns, native_correction_seen
         gda_turns += 1
         if gda_turns == 1:
             return tools_reply(*_observe(SEED))
@@ -50,28 +56,41 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(tmp_p
         settlement_turns += 1
         assert payload["required_stop"] == "NO_PROGRESS"
         assert not set(payload["available_tools"]) & {"observe", "verify", "request_scope", "hypothesize", "explore"}
-        if access_budget == 4:
+        policy = payload["settlement"]
+        if scenario in {"visible", "access_exhausted"}:
             assert payload["available_tools"] == ["respond"]
             assert "call look" not in payload["required_next_action"]
             return tools_reply("respond", {"decision": "abstain", "summary": "Fault mechanism remains unknown."})
-        if settlement_turns == 1:
+        if scenario == "recovery" and settlement_turns == 1:
+            assert "look" in payload["available_tools"] and policy["response_correction_available"]
             assert not payload.get("evidence_working_set")
+            assert {"observation_id": oid, "byte_range": [0, len(RAW)]} in policy["restore_options"]
+            return tools_reply("look", {"request": {
+                "operation": "restore", "observation_ids": [oid], "stream": "stdout",
+                "byte_range": [0, len(RAW)],
+            }})
+        if scenario == "oversize_corrected" and settlement_turns == 1:
+            assert policy["response_correction_available"]
+            assert payload["available_tools"] == ["respond"]
             return tools_reply("respond", {
-                "decision": "partial", "summary": "A useful finding needs a legal source.",
+                "decision": "partial", "summary": "x" * 1603,
+                "unresolved": ["The next hop's forwarding."], "basis": [delivered["evidence_ref"]],
+            })
+        if scenario == "missing_basis":
+            assert settlement_turns in {1, 2}
+            if settlement_turns == 2:
+                assert payload["admission_feedback"]["code"] == "PARTIAL_SUBSTANTIVE_BASIS_REQUIRED"
+                assert payload["available_tools"] == ["respond"] and policy["correction_turn"]
+            return tools_reply("respond", {
+                "decision": "partial", "summary": "A finding without a legal source.",
                 "unresolved": ["The forwarding cause."],
             })
-        if settlement_turns == 2:
-            feedback = payload["admission_feedback"]
-            assert feedback["code"] == "PARTIAL_SUBSTANTIVE_BASIS_REQUIRED"
-            assert "call look" in feedback["resubmission"] and "abstain" in feedback["resubmission"]
-            return tools_reply(*search)
-        restore = {"operation": "restore", "observation_ids": [oid], "stream": "stdout"}
-        if settlement_turns == 3:
-            assert payload["admission_feedback"]["code"] == "SETTLEMENT_RESTORE_REQUIRES_EXACT_RANGE"
-            return tools_reply("look", {"request": {**restore, "byte_range": [0, len(RAW) + 1]}})
-        if settlement_turns == 4:
-            assert payload["admission_feedback"]["code"] == "SETTLEMENT_RANGE_NOT_DELIVERED"
-            return tools_reply("look", {"request": {**restore, "byte_range": [0, len(RAW)]}})
+        if scenario == "oversize_corrected":
+            assert settlement_turns == 2 and policy["correction_turn"]
+            issue = payload["admission_correction"]["detail"][0]
+            assert "summary" in issue["field_path"] and "1600" in str(issue)
+            native_correction_seen = True
+        assert payload["available_tools"] == ["respond"]
         [restored] = working_windows(payload, COMMAND)
         assert restored["text"] == RAW and restored["evidence_ref"] == delivered["evidence_ref"]
         return tools_reply("respond", {
@@ -90,14 +109,22 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(tmp_p
     if errors:
         raise errors[0]
     assert result.termination["trigger"] == "NO_PROGRESS"
-    assert result.diagnostic_decision == ("abstain" if access_budget == 4 else "partial")
-    assert settlement_turns == (1 if access_budget == 4 else 5)
+    if scenario == "missing_basis":
+        assert result.status.value == "STOPPED" and not result.diagnostic_decision
+        assert not result.diagnosis_result
+    else:
+        assert result.diagnostic_decision == ("abstain" if scenario in {"visible", "access_exhausted"} else "partial")
+    assert settlement_turns == (1 if scenario in {"visible", "access_exhausted"} else 2)
+    assert native_correction_seen == (scenario == "oversize_corrected")
     assert len(events(result, "diagnosis_read")) == 1
     assert not events(result, "verification_started")
     queries = events(result, "evidence_access")
     assert all(row["tool_call_id"] for row in queries)
-    if access_budget != 4:
-        [restore] = [row for row in queries if row["operation"] == "restore"]
+    restores = [row for row in queries if row["operation"] == "restore"]
+    if scenario == "recovery":
+        [restore] = restores
         assert restore["status"] == "OK" and restore["usage"]["ARCHIVE_SCAN_BYTES"] == len(RAW)
         [basis] = result.diagnosis_result.basis_bindings
         assert basis.reference == delivered["evidence_ref"]
+    else:
+        assert not restores

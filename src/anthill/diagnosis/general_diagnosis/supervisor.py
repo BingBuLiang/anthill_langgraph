@@ -79,6 +79,7 @@ def _expose_native_actions(
     terminal = current["final_turn"]
     current["execution_phase"] = "TERMINAL_ONLY" if terminal else "INVESTIGATION"
     if terminal:
+        policy = current.get("settlement", {})
         current.pop("replanning", None)
         delivery.allow_pool_batch = False
         current.pop("call_combinations", None)
@@ -94,6 +95,10 @@ def _expose_native_actions(
         ):
             current["context_pack"].pop(key, None)
         current["required_next_action"] = TERMINAL_TOOL_GUIDANCE
+        if policy.get("correction_turn"):
+            current["required_next_action"] += " This is the one allowed response correction."
+        elif policy.get("response_correction_available"):
+            current["required_next_action"] += " One correction is reserved if the response is rejected."
         if "look" in current["available_tools"]:
             current["required_next_action"] += (
                 " If you need an exact excerpt, call look alone to restore a confirmed stdout byte range "
@@ -452,12 +457,13 @@ class GeneralDiagnosisAgent:
         evidence_transport_rejected: Callable[[str], None] | None = None,
         execute_pool_batch: Callable[
             [tuple[tuple[str, str, InspectEvidenceDiagnosisAction | LoadSkillDiagnosisAction], ...],
-             int, str, bool, Callable[[dict, dict | None], None]], list[dict]
+             int, str, Callable[[dict, dict | None], None]], list[dict]
         ] | None = None,
         execute_observe_batch: Callable[
             [tuple[tuple[str, str, ReadNetworkDiagnosisAction | ReadCliDiagnosisAction], ...],
-             int, str, bool, Callable[[dict, dict | None], None]], Awaitable[list[dict]]
+             int, str, Callable[[dict, dict | None], None]], Awaitable[list[dict]]
         ] | None = None,
+        finish_action_batch: Callable[[str, list[dict]], None] = lambda *_: None,
         review_reasoning: Callable[
             [ProposeHypotheses | ReviseHypothesis | SubmitClaims,
              int, str | None, tuple[str, str], bool],
@@ -520,15 +526,34 @@ class GeneralDiagnosisAgent:
         repeat_counts: Counter[tuple[str | None, frozenset[str]]] = Counter()
         consecutive_rejections = 0
         settlement_trigger: str | None = None
+        settlement_restore_attempted = False
+        settlement_response_attempts = 0
         case_calls = getattr(self._model, "remaining_calls", lambda: None)
         role_call_limit = getattr(self._model, "role_call_limit", lambda _: None)
 
-        def remaining_calls() -> int | None:
+        def remaining_calls(at_revision: int) -> int:
             local, limit = case_calls(), role_call_limit("diagnosis.general")
-            if local is None:
-                return limit
-            local += settlement_calls()
-            return local if limit is None else min(local, limit)
+            bounds = [self._max_turns - at_revision]
+            if local is not None:
+                bounds.append(local + settlement_calls())
+            if limit is not None:
+                bounds.append(limit)
+            return max(0, min(bounds))
+
+        def settlement_policy(payload: dict, at_revision: int) -> None:
+            if not payload["final_turn"]:
+                return
+            left = min(remaining_calls(at_revision), payload["remaining_llm_calls"])
+            if remaining_seconds() == 0:
+                left = 0
+            payload["settlement"] = {
+                "response_correction_available": left >= 2 and settlement_response_attempts == 0,
+                "correction_turn": settlement_response_attempts == 1,
+                "may_restore_missing_range": (
+                    left >= 3 and not settlement_restore_attempted and settlement_response_attempts == 0
+                ),
+            }
+
         remaining_seconds = getattr(self._model, "remaining_seconds", lambda: None)
         replanning = False
         settle_delivery = False
@@ -539,28 +564,42 @@ class GeneralDiagnosisAgent:
             candidate_key: str | None = None,
         ) -> DiagnosisStop | None:
             nonlocal consecutive_rejections, correction, admission_feedback, settlement_trigger
-            remaining = remaining_calls()
-            responding = action_kind in {"CONCLUDE", "PARTIAL", "ABSTAIN"}
+            remaining = remaining_calls(revision + 1)
+            responding = action_kind in {"RESPOND", "CONCLUDE", "PARTIAL", "ABSTAIN"}
             interaction_error = str(
                 details[0].get("code") or details[0].get("error_type") or "TERMINAL_ACTION_REJECTED"
             )
-            if stop_code is not None and (
-                (not responding and action_kind != "INSPECT_EVIDENCE")
-                or remaining == 0 or remaining_seconds() == 0
-                or revision + 1 >= self._max_turns
-            ):
-                record_correction({
+            if stop_code is not None:
+                settlement_trigger = stop_code
+                retryable = (
+                    remaining > 0 and remaining_seconds() != 0
+                    and all(item.get("retryable") is not False for item in details)
+                    and (responding and settlement_response_attempts == 1
+                         or action_kind == "INSPECT_EVIDENCE" and settlement_restore_attempted
+                         and settlement_response_attempts == 0)
+                )
+                correction = {
                     "diagnosis_revision": revision, "phase": "TERMINAL",
-                    "retryable": False, "remaining_llm_calls": remaining, "detail": list(details),
-                })
+                    "retryable": retryable, "remaining_llm_calls": remaining,
+                    "detail": list(details),
+                    "next_action": "respond" if retryable else None,
+                    "remaining_corrections": int(retryable and responding),
+                }
+                record_correction(correction)
+                if retryable:
+                    return None
+                if responding and settlement_response_attempts > 1:
+                    code = "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
+                elif stop_code == "LLM_LAST_CALL" and remaining == 0:
+                    code = exhausted_calls()
+                else:
+                    code = stop_code
                 return DiagnosisStop(
-                    exhausted_calls() if stop_code == "LLM_LAST_CALL" and remaining == 0
-                    else stop_code, reason, trigger=stop_code, terminal_response="rejected",
+                    code, reason, trigger=stop_code,
+                    terminal_response="rejected" if responding else "not_attempted",
                     interaction_error=interaction_error,
                 )
             consecutive_rejections += 1
-            if stop_code is not None:
-                settlement_trigger = stop_code
             signature = frozenset(
                 dumps([action_kind, candidate_key, *(item.get(key) for key in (
                     "stage", "error_type", "constraint",
@@ -675,7 +714,7 @@ class GeneralDiagnosisAgent:
             stop_code = settlement_trigger or required_stop()
             if stop_code is None and revision == self._max_turns - 1:
                 stop_code = "SUPERVISOR_TURN_LIMIT"
-            remaining = remaining_calls()
+            remaining = remaining_calls(revision)
             if remaining == 0:
                 return DiagnosisStop(exhausted_calls(), "No GDA model calls remain.",
                                      trigger=stop_code, terminal_response="unavailable")
@@ -714,6 +753,7 @@ class GeneralDiagnosisAgent:
                 pack = pack.model_copy(update={"evidence_access_feedback": evidence_feedback})
             received: dict | None = None
             calls: list[dict] = []
+            terminal_native_tool = None
             try:
                 hidden_report = (
                     isinstance(feedback, VerificationReport) and feedback.report_ref is not None
@@ -748,6 +788,7 @@ class GeneralDiagnosisAgent:
                         "admission_correction": correction,
                         "committed_hypothesis_refs": committed_hypothesis_refs(),
                     }
+                settlement_policy(payload, revision)
                 project = getattr(self._model, "project_payload", lambda value: value)
                 managed = getattr(self._model, "manages_model_delivery", False)
                 tools: list[dict] = []
@@ -817,8 +858,13 @@ class GeneralDiagnosisAgent:
                                                        replanning_paths=paths, settle_delivery=False)
                             return fits(encode(candidate))
 
+                        incoming = loads(wire[-1]["content"])
+                        if incoming["final_turn"]:
+                            incoming["remaining_llm_calls"] = remaining_calls(revision)
+                            incoming["remaining_case_seconds"] = remaining_seconds()
+                            settlement_policy(incoming, revision)
                         current = evidence_prepare(
-                            loads(wire[-1]["content"]), delivery.invocation,
+                            incoming, delivery.invocation,
                             fits_current, list(tool_payloads.values()),
                         )
                         if awaiting and not awaiting_progress_delivery() and not stop_code:
@@ -837,6 +883,7 @@ class GeneralDiagnosisAgent:
                                     **loads(wire[-1]["content"]),
                                     "final_turn": True, "required_stop": stop_code,
                                 }
+                                settlement_policy(current, revision)
                                 for index in tool_payloads:
                                     tool_payloads[index] = loads(wire[index]["content"])
                                 current = evidence_prepare(
@@ -932,18 +979,30 @@ class GeneralDiagnosisAgent:
                         save_result({"call_id": call["id"], "tool": call["function"]["name"],
                                      **loads(msg["content"])})
 
+                def check_dispatch_material(current: dict, results: tuple[dict, ...]) -> None:
+                    if remaining_seconds() == 0:
+                        raise ModelCallFailed("LLM_CASE_DEADLINE", stage="HOST_DISPATCH")
+                    if (left := remaining_calls(revision)) == 0:
+                        raise ModelCallFailed(exhausted_calls(), stage="HOST_DISPATCH")
+                    limits = current.get("settlement") or {}
+                    if ((limits.get("response_correction_available") and left < 2)
+                            or (current.get("settlement_restore_available") and left < 3)):
+                        raise ModelCallFailed("SETTLEMENT_RESOURCE_CHANGED", stage="HOST_DISPATCH")
+                    if authorize_wire_material is not None:
+                        authorize_wire_material(current, results)
+
                 delivery = ModelDelivery(
                     "diagnosis.general", invocation, confirm,
                     allow_pool_batch=(
                         self._first_action_batch and execute_pool_batch is not None and stop_code is None
                     ),
                     max_retries=0 if replanning or settle_delivery else None,
-                    retry_available=lambda: remaining_calls() != 0,
+                    retry_available=lambda: remaining_calls(revision) > 0 and remaining_seconds() != 0,
                     prepare=prepare if evidence_prepare is not None else None,
                     on_dispatch=lambda current, results, call_id: evidence_dispatch(current, call_id, results),
                     on_release=evidence_release,
                     on_transport_rejection=evidence_transport_rejected,
-                    authorize_wire=authorize_wire, annotate=annotate_wire, validate_material=authorize_wire_material,
+                    authorize_wire=authorize_wire, annotate=annotate_wire, validate_material=check_dispatch_material,
                     actor=delivery_actor,
                     history=(
                         tuple(row for row in history if row.invocation not in recalled_invocations)
@@ -966,7 +1025,7 @@ class GeneralDiagnosisAgent:
                     if not isinstance(wire, list):
                         return wire
                     current = loads(wire[-1]["content"])
-                    calls_left = remaining_calls()
+                    calls_left = remaining_calls(revision)
                     current["remaining_llm_calls"] = calls_left
                     current["remaining_case_seconds"] = remaining_seconds()
                     if (calls_left == 1 or case_calls() == 0) and stop_code is None:
@@ -980,6 +1039,9 @@ class GeneralDiagnosisAgent:
                             required_next_action=TERMINAL_TOOL_GUIDANCE,
                         )
                         current.pop("call_combinations", None)
+                    settlement_policy(current, revision)
+                    if not current.get("settlement", {}).get("may_restore_missing_range"):
+                        current.pop("settlement_restore_available", None)
                     # The retried payload carries its investigation guidance from preparation.
                     _expose_native_actions(current, dispatch, request_tools,
                                            settle_delivery=False)
@@ -1032,6 +1094,15 @@ class GeneralDiagnosisAgent:
                         tool_calls,
                     )
                     calls = tool_calls(message)
+                    if stop_code is not None and len(calls) == 1:
+                        tool = calls[0]["function"]["name"]
+                        if tool in {row["function"]["name"] for row in tools}:
+                            if tool == "respond":
+                                settlement_response_attempts += 1
+                                terminal_native_tool = "RESPOND"
+                            elif tool == "look":
+                                settlement_restore_attempted = True
+                                terminal_native_tool = "INSPECT_EVIDENCE"
                     try:
                         actions = diagnosis_native_actions(
                             calls, tools,
@@ -1180,7 +1251,7 @@ class GeneralDiagnosisAgent:
                         "field_path": "$", "constraint": "output_schema",
                         "message": "Follow the output schema.", "retryable": True,
                     },)
-                    if stop := reject(revision, details, str(exc), stop_code):
+                    if stop := reject(revision, details, str(exc), stop_code, action_kind=terminal_native_tool):
                         return stop
                     continue
                 if str(exc) == "LLM_CASE_DEADLINE":
@@ -1217,22 +1288,26 @@ class GeneralDiagnosisAgent:
                     turn = CognitionRecorded()
                     selected_index = index
 
-            if pool_calls:
-                assert execute_pool_batch is not None
-                results = execute_pool_batch(
-                    pool_calls, revision, delivery.invocation,
-                    any(row["status"] == "REJECTED" for row in receipts.values()),
-                    save_result,
-                )
-                receipts.update({row["call_id"]: row for row in results})
-            if observe_calls:
-                assert execute_observe_batch is not None
-                results = await execute_observe_batch(
-                    observe_calls, revision, delivery.invocation,
-                    any(row["status"] == "REJECTED" for row in receipts.values()),
-                    save_result,
-                )
-                receipts.update({row["call_id"]: row for row in results})
+            if pool_calls or observe_calls:
+                def record_batch_item(row: dict, item_feedback: dict | None = None) -> None:
+                    receipts[row["call_id"]] = row
+                    save_result(row, item_feedback)
+
+                try:
+                    if pool_calls:
+                        assert execute_pool_batch is not None
+                        execute_pool_batch(
+                            pool_calls, revision, delivery.invocation,
+                            record_batch_item,
+                        )
+                    if observe_calls:
+                        assert execute_observe_batch is not None
+                        await execute_observe_batch(
+                            observe_calls, revision, delivery.invocation,
+                            record_batch_item,
+                        )
+                finally:
+                    finish_action_batch(delivery.invocation, list(receipts.values()))
 
             if pool_calls or observe_calls or reasoning_call is not None:
                 for index, call in enumerate(calls):
@@ -1366,6 +1441,8 @@ class GeneralDiagnosisAgent:
                                           for row in pack.epistemic_state.hypotheses),
                         "readiness": payload.get("context_pack", {}).get("conclusion_readiness"),
                     }, sort_keys=True)
+                if stop_code is not None and responding and terminal_native_tool is None:
+                    settlement_response_attempts += 1
                 if stop := reject(
                     revision, details, reason, stop_code, action_kind=action.kind,
                     candidate_key=candidate_key,

@@ -134,7 +134,8 @@ class TurnAdmissionService:
         default_factory=dict, init=False,
     )
     pool_reasoning_progress: dict[str, set[tuple[object, ...]]] = dataclass_field(default_factory=dict, init=False)
-    pending_pool_knowledge: set[tuple[object, ...]] = dataclass_field(default_factory=set, init=False)
+    pending_batch_progress: dict = dataclass_field(default_factory=dict, init=False)
+    fresh_observe_batches: set[str] = dataclass_field(default_factory=set, init=False)
     pending_pool_metadata: set[str] = dataclass_field(default_factory=set, init=False)
     reasoning_receipt: dict[str, JsonValue] = dataclass_field(default_factory=dict, init=False)
     processed_pool_batches: set[str] = dataclass_field(default_factory=set, init=False)
@@ -789,7 +790,6 @@ class TurnAdmissionService:
         calls: tuple[tuple[str, str, InspectEvidenceDiagnosisAction | LoadSkillDiagnosisAction], ...],
         revision: int,
         invocation: str,
-        had_rejection: bool = False,
         *,
         record_result: Callable[[dict, dict | None], None] = lambda *_: None,
     ) -> list[dict]:
@@ -820,8 +820,6 @@ class TurnAdmissionService:
         hard_stop = None
         has_pending_coverage = False
         empty_search = None
-        ran_query = False
-        restored_folded = False
         results: list[dict] = []
 
         def complete(result: dict, feedback: dict | None = None) -> None:
@@ -871,9 +869,11 @@ class TurnAdmissionService:
                 continue
             # The synchronous read-only admission above owns this administrative revision.
             expected_revision += 1
-            ran_query = True
             if isinstance(action, LoadSkillDiagnosisAction):
                 result = executor.execute_load_skill(action.request, defer_progress=True)
+                self.pool_reasoning_progress.setdefault(invocation, set()).update(
+                    session.skill_state.knowledge_refs() - previous_skills
+                )
                 ok = result in {"LOADED", "REUSED"}
                 complete({**item, "status": "OK" if ok else "REJECTED",
                                 "executed": True, "code": f"SKILL_{result}"})
@@ -891,13 +891,6 @@ class TurnAdmissionService:
             assert state is not None
             self.pool_feedback[call_id] = invocation, state, new_material
             status = state[0]["status"]
-            if (
-                getattr(action.request.root, "operation", None) == "restore"
-                and status in {"OK", "PARTIAL"}
-                and bool(state[0].get("windows"))
-                and not new_material
-            ):
-                restored_folded = True
             complete({
                 **item, "status": status, "executed": status != "REJECTED",
                 "access_attempted": True,
@@ -905,20 +898,6 @@ class TurnAdmissionService:
             }, state[0])
         if not has_pending_coverage and empty_search is not None:
             self.progress.note_stall(empty_search, "EMPTY_ARCHIVE_SEARCH")
-        knowledge = (self.pool_reasoning_progress.pop(invocation, None) or set()) | (
-            session.skill_state.knowledge_refs() - previous_skills
-        )
-        had_error = had_rejection or any(row["status"] in {"SKIPPED", "REJECTED"} for row in results)
-        if has_pending_coverage:
-            self.pending_pool_knowledge = knowledge or set()
-            self.progress.pending_evidence_progress = True
-        elif ran_query or knowledge:
-            self.progress.record_progress(
-                outcome="EVIDENCE_ACCESS" if ran_query else "COGNITION_COMMITTED",
-                committed_knowledge=knowledge,
-                freeze=restored_folded or had_error,
-                had_error=had_error,
-            )
         return results
 
     async def execute_observe_batch(
@@ -926,7 +905,6 @@ class TurnAdmissionService:
         calls: tuple[tuple[str, str, ReadNetworkDiagnosisAction | ReadCliDiagnosisAction], ...],
         revision: int,
         invocation: str,
-        had_rejection: bool = False,
         *,
         record_result: Callable[[dict, dict | None], None] = lambda *_: None,
     ) -> list[dict]:
@@ -959,9 +937,11 @@ class TurnAdmissionService:
                     hard_stop = "OBSERVE_BATCH_CONTEXT_CHANGED"
                 continue
             if isinstance(action, ReadCliDiagnosisAction):
-                await self.read_coordinator.execute_cli_read(action.request)
+                fresh = await self.read_coordinator.execute_cli_read(action.request, defer_progress=True)
             else:
-                await self.read_coordinator.execute_read(action.request)
+                fresh = await self.read_coordinator.execute_read(action.request, defer_progress=True)
+            if fresh:
+                self.fresh_observe_batches.add(invocation)
             feedback = session.read_feedback
             status = "OK" if feedback and feedback.status is ObservationStatus.SUCCEEDED else "FAILED"
             complete({
@@ -971,6 +951,38 @@ class TurnAdmissionService:
                 **self.action_receipt(action),
             })
         return results
+
+    def finish_action_batch(self, invocation: str, results: list[dict]) -> None:
+        """Classify one logical response; each actual tool outcome is recorded independently."""
+        self.progress.round_invocation = invocation
+        batch_feedback = {
+            call: (state[0], novel) for call, (origin, state, novel) in self.pool_feedback.items()
+            if origin == invocation
+        }
+        repeated = ordinary = False
+        for row in results:
+            status = row["status"]
+            item, novel = batch_feedback.get(row["call_id"], ({}, False))
+            if (status in {"ALREADY_IN_CONTEXT", "REUSED_QUERY", "REUSED"}
+                    or row.get("code") in {"SKILL_REUSED", "DIAGNOSIS_READ_ALREADY_OBSERVED"}
+                    or status == "OK" and row.get("reused")
+                    or status == "ADMITTED" and row.get("changed") is False):
+                repeated = True
+            elif status in {"OK", "PARTIAL"}:
+                folded = (item.get("operation") == "restore" and item.get("windows") and not novel)
+                ordinary |= not folded
+        fresh = invocation in self.fresh_observe_batches
+        self.fresh_observe_batches.discard(invocation)
+        classification = {
+            "committed_knowledge": self.pool_reasoning_progress.pop(invocation, set()),
+            "new_observation": fresh,
+            "freeze": not (repeated or ordinary),
+        }
+        if any(novel for _, novel in batch_feedback.values()):
+            self.pending_batch_progress = classification
+            self.progress.pending_evidence_progress = True
+        else:
+            self.progress.record_progress(outcome="ACTION_BATCH", **classification)
 
     def note_general_delivery(
         self, payload: dict, invocation: str, tool_results: tuple[dict, ...] = (),
@@ -1034,8 +1046,8 @@ class TurnAdmissionService:
                 settle = self.progress.verification_settlement
                 self.progress.verification_settlement = None
                 settle = settle or partial(
-                    self.progress.record_progress, outcome="EVIDENCE_ACCESS",
-                    committed_knowledge=self.pending_pool_knowledge,
+                    self.progress.record_progress,
+                    outcome="ACTION_BATCH" if self.pending_batch_progress else "EVIDENCE_ACCESS",
                 )
                 window_events = [
                     event["payload"] for event in session.trace.events[first_event:]
@@ -1056,12 +1068,15 @@ class TurnAdmissionService:
                 substantive = metadata_delivered or new_bytes > 0
                 if substantive:
                     self.progress.consecutive_stalls = 0
+                batch = self.pending_batch_progress.copy()
+                freeze = batch.pop("freeze", restored_folded)
                 settle(
                     new_material=substantive,
                     confirmed_coverage_bytes=new_bytes,
-                    freeze=restored_folded and not substantive,
+                    freeze=freeze and not substantive,
+                    **batch,
                 )
-                self.pending_pool_knowledge.clear()
+                self.pending_batch_progress.clear()
             if ref := session.access.delivered_inspected_evidence(feedback):
                 session.delivered_material_refs.add(ref)
             for locator in self.dispatched_handoffs:
@@ -1271,12 +1286,16 @@ class TurnAdmissionService:
         payload["context_pack"] = wire
         handoffs, handoff_ranges = ([], {}) if terminal else self._general_handoffs(invocation)
         all_feedback = [row for row in (feedback, *batch_feedback, *handoffs) if row is not None]
+        allow_terminal_restore = (
+            terminal and payload.get("settlement", {}).get("may_restore_missing_range", False)
+            and remaining.get("LLM_CALL", 0) >= 2 and payload["remaining_supervisor_turns"] >= 3
+        )
         if terminal:
-            payload["settlement_restore_available"] = (
-                remaining.get("LLM_CALL", 0) > 0
-                and payload["remaining_supervisor_turns"] > 1
-                and access.settlement_restore_available()
-            )
+            payload.pop("settlement_restore_available", None)
+            if payload.get("settlement"):
+                payload["settlement"].pop("restore_options", None)
+        if terminal and remaining.get("LLM_CALL", 0) < 1 and payload.get("settlement"):
+            payload["settlement"]["response_correction_available"] = False
 
         def fits_windows(windows: list[dict]) -> bool:
             if windows:
@@ -1292,6 +1311,17 @@ class TurnAdmissionService:
             payload["evidence_working_set"] = windows
         else:
             payload.pop("evidence_working_set", None)
+        if allow_terminal_restore:
+            options = access.settlement_restore_options(windows)
+            if options:
+                payload["settlement_restore_available"] = True
+                payload["settlement"]["restore_options"] = options
+                # Never sacrifice existing selected material to display optional actions.
+                if not fits(payload):
+                    payload.pop("settlement_restore_available", None)
+                    payload["settlement"].pop("restore_options")
+        if terminal and payload.get("settlement"):
+            payload["settlement"]["may_restore_missing_range"] = bool(payload.get("settlement_restore_available"))
         self.dispatched_handoffs.clear()
         for locator, bounds in handoff_ranges.items():
             observation_id, _, _ = locator
@@ -1337,10 +1367,9 @@ class TurnAdmissionService:
                 settle()
             else:
                 self.progress.record_progress(
-                    outcome="EVIDENCE_DELIVERY_UNCONFIRMED",
-                    committed_knowledge=self.pending_pool_knowledge,
+                    outcome="EVIDENCE_DELIVERY_UNCONFIRMED", **self.pending_batch_progress,
                 )
-            self.pending_pool_knowledge.clear()
+            self.pending_batch_progress.clear()
             self.pending_pool_metadata.clear()
 
     def _general_handoffs(

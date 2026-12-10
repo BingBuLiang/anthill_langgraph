@@ -74,6 +74,11 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
         assert not turn["context_pack"].get("retained_spans")
         assert all(window["receipt_id"] in old_windows for window in turn["evidence_working_set"])
 
+    # Keep the frozen historical Wire assertions above. R6 counts the objective
+    # no-increment batches at shared response granularity, so Q1's real replanning
+    # opportunity is now one request earlier on the same replayed input.
+    if kind == "q1":
+        start -= 1
     candidate = None
     seen_replanning = False
     recorded_report = None
@@ -339,71 +344,22 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
     assert saved["diagnosis_result"] == result.diagnosis_result.model_dump(mode="json")
 
 
-async def test_frozen_gda_comparison_replays_both_provider_payloads(replay_scripts, tmp_path):
-    from ctbench_p1 import response
-    from ctbench_p2_inputs import user_payload, window_key
+async def test_frozen_gda_comparison_does_not_measure_changed_entrance(replay_scripts, tmp_path):
+    """A shifted host settlement must not be compared to the frozen Q1 entrance."""
     from run_r2_closure_decisions import ARMS, run_arm
 
-    archive, _, _ = history("q1")
-    starts = {}
+    archive, old_start, _ = history("q1")
     for arm in ARMS:
-
-        def mock(request, turn, arm=arm):
-            wire = json.loads(request.content)
-            view = user_payload(wire)
-            if turn == 1:
-                starts[arm] = wire
-                actions = [
-                    (
-                        "hypothesize",
-                        {
-                            "hypotheses": [
-                                {
-                                    "mechanism": (
-                                        "A filtered broadcast path may block peer advertisements."
-                                    ),
-                                    "rationale": "Independent elections fit the observations.",
-                                    "fault_targets": [DEVICES[0]],
-                                }
-                            ]
-                        },
-                    )
-                ]
-            else:
-                [hypothesis] = view["context_pack"]["epistemic_state"]["hypotheses"]
-                actions = [
-                    (
-                        "verify",
-                        {
-                            "question": "Is VLAN forwarding a material alternative to inspect?",
-                            "rationale": "Test one condition of the candidate independently.",
-                            "target_hypotheses": [hypothesis["version_ref"]],
-                            "focus_devices": [DEVICES[0]],
-                        },
-                    )
-                ]
-            return response(request, actions, turn)
+        def mock(*_):
+            pytest.fail("The frozen entrance no longer matches; do not dispatch a measured call.")
 
         directory = tmp_path / arm
         result = await run_arm(directory, arm, archive=archive, mock=mock)
         audit = json.loads((directory / "experiment.json").read_text())
-        assert audit["measured_gda_calls"] == 2 and audit["provider_attempts"] == 0
-        assert audit["stop"] == "goal_accepted" and len(audit["verified_goals"]) == 1
-        [report] = events(result, "verification_report")
-        assert report.get("conclusion") is None and "Controlled HVA response" in report["rationale"]
-    baseline, treatment = (starts[arm] for arm in ARMS)
-    assert baseline["messages"][0]["content"] != treatment["messages"][0]["content"]
-    assert [row["function"]["name"] for row in baseline["tools"]] == [
-        row["function"]["name"] for row in treatment["tools"]
-    ]
-    old, new = map(user_payload, (baseline, treatment))
-    assert list(map(window_key, old["evidence_working_set"])) == list(
-        map(window_key, new["evidence_working_set"])
-    )
-    assert old["remaining_after_planned_dispatch"] == new["remaining_after_planned_dispatch"]
-    assert not old["context_pack"]["investigation_progress"].get("conditional_paths")
-    assert new["context_pack"]["investigation_progress"]["conditional_paths"]
-    assert {k: baseline[k] for k in ("model", "temperature", "max_tokens", "thinking")} == {
-        k: treatment[k] for k in ("model", "temperature", "max_tokens", "thinking")
-    }
-    assert treatment["thinking"] == {"type": "disabled"}
+        assert audit["historical_sdk_request"] == old_start
+        assert audit["measured_gda_calls"] == audit["provider_attempts"] == 0
+        assert audit["stop"] == "host_settlement" and audit["verified_goals"] == []
+        assert result.diagnostic_decision == "abstain" and result.termination["trigger"] == "NO_PROGRESS"
+        assert not events(result, "verification_report")
+        [replan] = events(result, "diagnosis_replanning")
+        assert replan["invocation"] == "diagnosis:5"
