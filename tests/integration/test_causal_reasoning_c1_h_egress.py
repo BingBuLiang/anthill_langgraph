@@ -490,7 +490,8 @@ async def test_production_natural_closing_passes_and_persists(s5, tmp_path, clos
         if u["execution_phase"] == "CLOSING":
             assert u["closing_reason"] == closing and b["tool_choice"] == "required"
             assert u["available_tools"] == ["report"] and "allowed_operations" not in u
-            assert not u.get("evidence_working_set"), "closing must exercise retained citations"
+            assert {w["evidence_ref"] for w in u["evidence_working_set"]} == set(basis)
+            assert {t["function"]["name"] for t in b["tools"]} == {"report"}
             assert set(basis) <= {
                 x["evidence_ref"]
                 for x in u["context"]["evidence_access_options"]["delivered_windows"]

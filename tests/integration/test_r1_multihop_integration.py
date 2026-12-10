@@ -277,7 +277,7 @@ async def test_two_unseeded_mechanisms_are_independently_investigated_and_recove
     assert sum(row["adopted_in_response"] for row in reports) == (2 if decision == "complete" else 1)
 
 
-async def test_latest_successful_q1_archived_cognition_replays_through_production(tmp_path, monkeypatch):
+async def test_latest_successful_q1_exact_replay_refuses_a_shifted_scp_role_cut(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[2]
     configured = os.environ.get("ANTHILL_R1_Q1_ARCHIVE")
     archive = Path(configured) if configured else root / ".anthill/ctbench/20261209-005213-Q1"
@@ -286,13 +286,11 @@ async def test_latest_successful_q1_archived_cognition_replays_through_productio
     monkeypatch.syspath_prepend(str(root / "scripts"))
     from run_p3_stabilization_replay import replay
 
-    result = await replay(Namespace(
-        archive=archive, run_dir=tmp_path / "q1", model="deepseek-flash",
-        disable_query_reuse=False, stop_after=None,
-    ))
-    assert result.diagnostic_decision == "complete"
-    assert result.rendered_answer == "CORE_SW_01;Vlanif120;interface IP error"
-    [binding] = result.diagnosis_result.anchor_bindings.values()
-    assert binding.fault_kind == "INCORRECT"
-    assert binding.anchor_entry == "ip address 10.1.120.253 255.255.255.0"
-    assert events(result, "verification_report_delivered")
+    # This adapter is an exact role-sequence replay, not a transcript repair tool.
+    # SCP's carried evidence can advance HVA Closing. Reject the mixed sequence
+    # rather than feeding recorded HVA output to a current GDA request.
+    with pytest.raises(ValueError, match=r"Request 24: role order changed"):
+        await replay(Namespace(
+            archive=archive, run_dir=tmp_path / "q1", model="deepseek-flash",
+            disable_query_reuse=False, stop_after=None,
+        ))

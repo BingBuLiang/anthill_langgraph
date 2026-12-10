@@ -275,7 +275,7 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
         def dispatch_working_set(self, *_args, **_kwargs): pass
         def revalidate_detached(self, state, _invocation, *, current_only=False):
             return state
-        def confirm_working_set(self, _, windows, *, fold_idle):
+        def confirm_working_set(self, _, windows):
             self.receipts.extend(windows)
             return ()
 

@@ -238,7 +238,8 @@ async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monk
                 assert payload["evidence_working_set"]
                 assert claim["ref"] == local_ref
             else:
-                assert not payload.get("evidence_working_set")
+                assert payload["evidence_working_set"]
+                assert all(w["receipt_id"] for w in payload["evidence_working_set"])
             return tools_reply("report", {
                 "status": "SUPPORTED", "basis_refs": [claim["ref"]],
                 "rationale": "The current configuration contains the cited deny action.",

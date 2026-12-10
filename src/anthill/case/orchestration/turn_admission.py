@@ -1011,7 +1011,7 @@ class TurnAdmissionService:
                 session.require_current_model_context()
             first_event = len(session.trace.events)
             windows = payload.get("evidence_working_set", [])
-            new_refs = list(session.access.confirm_working_set(invocation, windows, fold_idle=False))
+            new_refs = list(session.access.confirm_working_set(invocation, windows))
             new_refs.extend(session.access.delivered(feedback, invocation))
             metadata_delivered = (
                 self.progress.pending_metadata_delivery and isinstance(feedback, dict)
@@ -1293,8 +1293,18 @@ class TurnAdmissionService:
                 payload.pop("evidence_working_set", None)
             return fits(payload)
 
+        from anthill.case.evidence_access import projection_basis
+
+        counters = [
+            report for report in wire.get("verification_reports", ())
+            if report.get("applicable") and report.get("delivered")
+        ]
+        if isinstance(current := payload.get("feedback"), dict) and current.get("report_ref"):
+            counters.append(current)
+        decisions, associated = projection_basis(wire, confirmed_counter_reports=counters)
         windows = access.select_working_set(
             all_feedback, fits=fits_windows, confirmed_only=terminal, retain_unconfirmed=True,
+            terminal=terminal, decision_refs=decisions, associated_refs=associated,
         )
         if windows:
             payload["evidence_working_set"] = windows
