@@ -233,7 +233,7 @@ async def run_diagnosis(
                 evidence_prepare=admission.prepare_general_evidence,
                 evidence_dispatch=admission.dispatch_general_evidence,
                 evidence_release=(
-                    lambda: session.access.release_working_set(retain_unconfirmed=True)
+                    lambda: session.access.release_projection(retain_unconfirmed=True)
                 ) if session.access else None,
                 evidence_transport_rejected=getattr(session.access, "release_raw_dispatch", None),
                 authorize_wire=admission.authorize_general_wire,

@@ -77,12 +77,21 @@ async def test_q37_stalled_prefix_can_submit_a_grounded_response(
         return [("respond", fields)]
 
     directory = tmp_path / "replay"
-    result = await replay(Namespace(
+    command = Namespace(
         archive=archive, run_dir=directory,
         model=sdk_record(archive, prefix, "request")["body"]["model"],
         stop_after=prefix, continuation=continuation, disable_query_reuse=False,
         capture_root=ROOT / "CTBench_question/37",
-    ))
+    )
+    if prefix == 20:
+        # This capture was indexed by absolute SDK sequence, including an old
+        # HVA restore/Closing path. A changed role must fail closed, and may not
+        # inject the old action into a live GDA slot. The other archived prefix
+        # below still exercises both real terminal response transactions.
+        with pytest.raises(ValueError, match=r"Request 14: role order changed"):
+            await replay(command)
+        return
+    result = await replay(command)
     assert result.diagnostic_decision == decision
     assert result.termination["trigger"] == "NO_PROGRESS"
     assert result.termination["terminal_response"] == "accepted"

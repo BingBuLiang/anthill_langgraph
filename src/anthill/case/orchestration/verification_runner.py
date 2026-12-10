@@ -520,7 +520,7 @@ class _VerificationAssignmentSession:
             evidence_delivered=self.note_verifier_delivery,
             evidence_prepare=self.prepare_verifier_evidence if self.verifier_access else None,
             evidence_dispatch=self.dispatch_verifier_evidence,
-            evidence_release=getattr(self.verifier_access, "release_working_set", None),
+            evidence_release=getattr(self.verifier_access, "release_projection", None),
             evidence_cleanup=self.clear_verifier_feedback,
             refresh_context=self.verifier_pack,
             scope_expansion_available=lambda: self.host.can_expand(self.assignment),
@@ -682,8 +682,17 @@ class _VerificationAssignmentSession:
                 payload.pop("evidence_working_set", None)
             return fits(payload)
 
+        from anthill.case.evidence_access import projection_basis
+
+        context = payload.get("context", {})
+        decisions, associated = projection_basis(
+            context,
+            explicit=(*self.goal.evidence_refs, *self.goal.span_refs, *self.goal.reference_cues),
+            confirmed_counter_reports=context.get("prior_verification_reports", ()),
+        )
         windows = access.select_working_set(
             feedbacks, fits=fits_windows, terminal=payload.get("execution_phase") == "CLOSING",
+            decision_refs=decisions, associated_refs=associated,
         )
         if windows:
             payload["evidence_working_set"] = windows
@@ -1216,7 +1225,7 @@ class _VerificationAssignmentSession:
         if self.verifier_access is not None:
             windows = payload.get("evidence_working_set", [])
             new_refs = list(self.verifier_access.confirm_working_set(
-                invocation, windows, fold_idle=True, idle_turns=2,
+                invocation, windows,
             ))
             for result in (payload, *results):
                 feedback = result.get("evidence_access_feedback")

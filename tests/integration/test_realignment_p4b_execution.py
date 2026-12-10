@@ -147,9 +147,14 @@ async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypa
         nonlocal folded
         if kwargs.get("confirmed_only") and not folded:
             # Identify the already acknowledged capture outside the wire filter.
-            [window] = access.delivered_windows()
-            access.fold_committed_windows([window["evidence_ref"]])
+            assert access.delivered_windows()
             folded = True
+            cap = access.raw_turn_bytes
+            access.raw_turn_bytes = 0
+            try:
+                return original(access, feedbacks, **kwargs)
+            finally:
+                access.raw_turn_bytes = cap
         return original(access, feedbacks, **kwargs)
 
     monkeypatch.setattr(EvidenceAccess, "select_working_set", select)

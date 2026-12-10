@@ -859,7 +859,7 @@ async def investigate_structure(
                              if isinstance(row.get("evidence_access_feedback"), dict)]
                     if access:
                         windows = current.get("evidence_working_set", [])
-                        refs = access.confirm_working_set(invocation, windows, fold_idle=True)
+                        refs = access.confirm_working_set(invocation, windows)
                         # A committed change already counted at execution. Remember
                         # Workbench rows so an explore echo cannot count them again.
                         access.topology_progress(wire.get("topology") or {}, confirm=True)
@@ -969,7 +969,7 @@ async def investigate_structure(
                 delivery = ModelDelivery(
                     SCOPING_ROLE, invocation, confirm, retry=retry, max_retries=_SCOPING_MAX_RETRIES,
                     charge=charge_model_call, prepare=prepare, on_dispatch=dispatch,
-                    on_release=(getattr(access, "release_working_set", None) if access else None),
+                    on_release=(getattr(access, "release_projection", None) if access else None),
                     authorize_wire=check_retry, annotate=getattr(access, "annotate_wire", None),
                     validate_material=getattr(access, "authorize_wire", None),
                     actor=actor, history=None if initial else tuple(delegated_history),

@@ -338,7 +338,7 @@ async def test_gda_optionally_delegates_and_hva_returns_bounded_report(tmp_path,
     assert_confirmed_wire(result, store, verifier[0]["evidence_working_set"], "assignment:")
 
 
-async def test_unconfirmed_search_stall_keeps_its_stop_reason(tmp_path, monkeypatch):
+async def test_confirmed_search_coverage_resets_stall_only_once(tmp_path, monkeypatch):
     monkeypatch.setitem(ROLE_RAW_TURN_BYTES, "general", 128)
     install_captures(monkeypatch, {OSPF: b"present " * 16 + b"\nUnseen line\n"})
     calls = []
@@ -376,10 +376,14 @@ async def test_unconfirmed_search_stall_keeps_its_stop_reason(tmp_path, monkeypa
     [stop] = events(result, "diagnosis_stopped")
     assert stop["trigger"] == "NO_PROGRESS"
     assert stop["stop_code"] == "ABSTAIN"
-    assert any(
-        row["status"] == "SKIPPED" and row["code"] == "NO_PROGRESS"
-        for event in events(result, "native_tool_batch") for row in event.get("results", [])
-    )
+    [fresh] = [row for row in events(result, "diagnosis_progress")
+               if row["new_confirmed_coverage_bytes"]]
+    assert fresh["invocation"] == "diagnosis:3"
+    assert fresh["changes"] == ["NEW_EVIDENCE_ACCESS"]
+    assert fresh["new_confirmed_coverage_bytes"] == len(b"Unseen line\n")
+    assert sum(row["new_coverage_bytes"] for row in events(result, "evidence_window_delivered")) == 140
+    assert len(events(result, "diagnosis_read")) == 1
+
 
 
 @pytest.mark.parametrize(("closing_reason", "incomplete", "rationale_case", "length", "judgment"), [
@@ -422,6 +426,7 @@ async def test_hva_closing_delivers_formal_report(
 
     def handle_report_case(request):
         nonlocal gda_turns, hva_turns, received, basis, capture, used_claim
+        nonlocal first_closing_turn, expected_turns
         wire, payload = wire_input(request)
         if "tools" not in wire:
             return completion(content=SCOPING)
@@ -436,7 +441,19 @@ async def test_hva_closing_delivers_formal_report(
                         "ref": "local:peer", "statement": "The local peer is shown in Init.",
                         "rationale": "The local capture records that state.", "basis_refs": [basis],
                     }]})
-            if hva_turns < first_closing_turn:
+            if version_case and payload["execution_phase"] == "INVESTIGATION":
+                # Continue with an actually exposed tool under SCP. Repeated
+                # recovery of now-visible material was the old route to Closing.
+                if "look" in payload["available_tools"]:
+                    return tools_reply("look", restore(capture, byte_range=[0, 3]),
+                                       ("look", restore(capture, byte_range=[3, 6])))
+                assert "learn" in payload["available_tools"]
+                return tools_reply("learn", {"skill_id": "diagnostic.routing", "purpose": "Check routing prerequisites."})
+            if version_case:
+                if used_claim is None:
+                    first_closing_turn = hva_turns
+                    expected_turns = hva_turns + 1
+            elif hva_turns < first_closing_turn:
                 return tools_reply("look", restore(capture, byte_range=[0, 3]),
                                    ("look", restore(capture, byte_range=[3, 6])))
             assert hva_turns <= expected_turns
@@ -459,7 +476,10 @@ async def test_hva_closing_delivers_formal_report(
             assert window_ref["device"] == "CE" and window_ref["command"] == OSPF
             assert (window_ref["start_byte"], window_ref["end_byte"]) == (0, 21)
             assert window_ref["receipt_ref"] == f"receipt:{window_ref['receipt_id']}"
-            assert not payload.get("evidence_working_set")
+            [retained] = payload["evidence_working_set"]
+            assert retained["evidence_ref"] == basis
+            assert retained["receipt_id"] == window_ref["receipt_id"]
+            assert window_ref["in_context"] is True
             budget = payload["progress"]["remaining_budget"]["LLM_CALL"]
             if hva_turns > first_closing_turn:
                 [(call_id, rejection)] = sdk_feedback(wire["messages"]).items()
@@ -489,10 +509,11 @@ async def test_hva_closing_delivers_formal_report(
                     assert budget == 1
             elif stalled:
                 feedback = sdk_feedback(wire["messages"])
-                assert feedback["call-0"]["status"] == "REUSED"
-                assert feedback["call-1"] == {
-                    "status": "SKIPPED", "executed": False, "code": closing_reason,
-                }
+                if not version_case:
+                    assert feedback["call-0"]["status"] == "REUSED"
+                    assert feedback["call-1"] == {
+                        "status": "SKIPPED", "executed": False, "code": closing_reason,
+                    }
                 if rationale_case == "corrected":
                     assert budget == 2
                 if rationale_case == "raw-locator":
@@ -595,7 +616,7 @@ async def test_hva_closing_delivers_formal_report(
     assert report["rationale"] == report["answer"] == received["rationale"] == delivered["rationale"] == rationale
     assert report["basis_refs"] == received["basis_refs"] == [used_claim if version_case else basis]
     assert report["unresolved_conditions"] == received["unresolved"] == [unresolved]
-    if stalled:
+    if stalled and not version_case:
         accesses = [row for row in events(result, "verification_action_result")
                     if row["action_kind"] == "INSPECT_EVIDENCE"]
         assert [row["access_stalls"] for row in accesses] == (

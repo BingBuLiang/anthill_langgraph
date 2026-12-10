@@ -682,5 +682,5 @@ def commit_cognition(
     session.epistemic = staged
     session.known_hypotheses.update(row.ref for row in commit.hypotheses)
     if evidence_access is not None:
-        evidence_access.fold_committed_windows(material)
+        evidence_access.note_committed_references(material)
     return True, commit.local_refs

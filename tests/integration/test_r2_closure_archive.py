@@ -188,9 +188,27 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
         if sequence == start:
             assert not payload["required_stop"] and payload["replanning"]
             seen_replanning = True
-            assert sorted(map(window_key, windows)) == sorted(
-                map(window_key, stalled["evidence_working_set"])
-            )
+            if kind == "q37":
+                assert sorted(map(window_key, windows)) == sorted(
+                    map(window_key, stalled["evidence_working_set"])
+                )
+            else:
+                # SCP may keep distinct newly visible ranges instead of reproducing
+                # the v1 eviction order. Check exact data, coverage and the two
+                # necessary proven config windows used below.
+                from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
+
+                by_source = {}
+                for window in windows:
+                    data = window["text"].encode()
+                    assert len(data) == window["end_byte"] - window["start_byte"]
+                    assert sha256(data).hexdigest() == window["slice_digest"]
+                    by_source.setdefault((window["observation_id"], window["stream"]), []).append(
+                        (window["start_byte"], window["end_byte"])
+                    )
+                assert all(left[1] <= right[0] for pieces in by_source.values()
+                           for left, right in zip(sorted(pieces), sorted(pieces)[1:]))
+                assert sum(len(w["text"].encode()) for w in windows) <= ROLE_RAW_TURN_BYTES["general"]
             assert not gda_receipts & old_windows
             hints = view["investigation_progress"]["conditional_paths"]
             assert any("use hypothesize" in path for path in hints)

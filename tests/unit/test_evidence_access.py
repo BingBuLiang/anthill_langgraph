@@ -145,8 +145,10 @@ def test_visible_search_reuses_only_confirmed_current_archive_windows(archive):
     assert perform(sibling, **args)["status"] == "OK"
     assert perform(session, byte_range=(0, len(raw) - 1), **args)["status"] == "OK"
     # A fresh SDK request can omit a query result. The earlier Receipt remains citable.
-    session.fold_committed_windows(list(session.delivered_answer_receipts(oid)))
-    assert not send(session, "fold")
+    cap = session.raw_turn_bytes
+    session.raw_turn_bytes = 0
+    assert not send(session, "capacity-eviction")
+    session.raw_turn_bytes = cap
     assert perform(session, **args)["status"] == "OK"
     restored = perform(session, operation="restore", observation_ids=[oid], stream="stdout")
     assert restored["status"] == "OK" and restored["windows"]
@@ -706,7 +708,7 @@ def test_working_set_preserves_each_authorized_stream_without_granting_answer_ba
 
 
 @pytest.mark.parametrize("capacity", [12, 25])
-def test_joint_acquisition_prefers_new_source_before_archive_recall(archive, capacity):
+def test_joint_acquisition_orders_same_tier_by_recency_size_and_stable_key(archive, capacity):
     record, open_access, _, _ = archive
     for source, body in (("old", b"older"), ("fresh", b"fresh material"), ("recall", b"recall")):
         record("obs:" + source, body)
@@ -718,10 +720,12 @@ def test_joint_acquisition_prefers_new_source_before_archive_recall(archive, cap
     access.raw_turn_bytes = capacity
     windows = access.select_working_set([recall, fresh])
     if capacity == 12:
-        assert [(row["observation_id"], row["end_byte"]) for row in windows] == [("obs:fresh", 12)]
-        assert recall["undelivered_ranges"] == [[0, 6]]
-        assert fresh["undelivered_ranges"] == [[12, 14]]
-        assert fresh["code"] == recall["code"] == "WORKING_SET_CAPACITY"
+        assert [(row["observation_id"], row["end_byte"]) for row in windows] == [
+            ("obs:recall", 6), ("obs:fresh", 6),
+        ]
+        assert not recall.get("undelivered_ranges")
+        assert fresh["undelivered_ranges"] == [[6, 14]]
+        assert fresh["code"] == "WORKING_SET_CAPACITY"
     else:
         assert [(row["observation_id"], row["end_byte"]) for row in windows] == [
             ("obs:old", 5), ("obs:recall", 6), ("obs:fresh", 14),
@@ -1132,3 +1136,114 @@ def test_empty_literal_search_reuse_requires_full_confirmed_scope_and_current_au
     failed = {**args, "byte_range": (0, len(raw) + 1)}
     assert perform(session, **failed)["status"] == "REJECTED"
     assert perform(session, **failed)["status"] == "REJECTED"
+
+
+def test_scp_grace_is_receiver_local_and_only_used_under_pressure(archive):
+    record, open_access, _, _ = archive
+    for name in ("decision", "associated", "background", "recent", "pending"):
+        record("obs:" + name, b"line")
+    access = open_access()
+    other = open_access(actor="assignment:other")
+    access.epochs = other.epochs = ContextEpochs(config_epoch="old")
+    send(access, "initial", *(read(access, "obs:" + name, 0, 4)
+                             for name in ("decision", "associated", "background")))
+    for i in range(5):
+        assert len(send(access, f"idle:{i}")) == 3
+    send(access, "explore", read(access, "obs:recent", 0, 4))
+    for i in range(6):
+        send(other, f"other:{i}")
+    access.raw_turn_bytes = 12
+    pending = read(access, "obs:pending", 0, 4)
+    options = dict(decision_refs={"obs:decision"}, associated_refs={"obs:associated"})
+    selected = access.select_working_set([pending], **options)
+    assert {x["observation_id"] for x in selected} == {"obs:decision", "obs:recent", "obs:pending"}
+    access.dispatch_working_set("pressure", selected)
+    omitted = access.trace.events[-1]["payload"]["omitted_windows"]
+    tiers = {x["observation_id"]: x["priority_keys"][0][0] for x in omitted}
+    assert tiers == {"obs:associated": 3, "obs:background": 4}
+    access.release_projection()
+    assert len(access.receipts) == 4  # planning/sending is not confirmation
+
+
+def test_scp_pending_is_subtracted_only_after_confirmation_and_keeps_utf8(archive):
+    record, open_access, _, _ = archive
+    data = "abc界def".encode()
+    record("obs:pending", data)
+    access = open_access()
+    access.epochs = ContextEpochs(config_epoch="old")
+    primary = read(access, "obs:pending", 0, len(data))
+    access.raw_turn_bytes = 5
+    planned = access.select_working_set([primary])
+    assert [(w["start_byte"], w["end_byte"]) for w in planned] == [(0, 3)]
+    access.dispatch_working_set("no-ack", planned)
+    access.release_projection()
+    assert not access.receipts
+    assert [(w["start_byte"], w["end_byte"]) for w in send(access, "first-ack")] == [(0, 3)]
+    assert [(w["start_byte"], w["end_byte"]) for w in send(access, "second-ack")] == [(3, 8)]
+    assert [(w["start_byte"], w["end_byte"]) for w in send(access, "last-ack")] == [(8, 9)]
+    assert access.budget.used[BudgetResource.MODEL_RAW_BYTES] == len(data)
+
+
+def test_scp_closing_uses_only_unoccupied_capacity_and_current_delivered_basis(archive):
+    record, open_access, _, _ = archive
+    for name in ("active", "former", "unknown", "independent"):
+        record("obs:" + name, b"same")
+    access = open_access()
+    access.epochs = ContextEpochs(config_epoch="old")
+    [former] = send(access, "formerly-visible", read(access, "obs:former", 0, 4))
+    access.raw_turn_bytes = 4
+    [active] = send(access, "pressure", read(access, "obs:active", 0, 4))
+    assert former["receipt_id"] in access.receipts
+    [still] = access.select_working_set([], terminal=True,
+                                      decision_refs=("obs:former", "obs:unknown"))
+    assert still["receipt_id"] == active["receipt_id"]
+    access.raw_turn_bytes = 8
+    rows = access.select_working_set([], terminal=True, decision_refs=("obs:former", "obs:unknown"))
+    assert {x["receipt_id"] for x in rows} == {active["receipt_id"], former["receipt_id"]}
+    # Unrelated, byte-identical observation is a separate receipt, never aliases the former.
+    rows = send(access, "separate", read(access, "obs:independent", 0, 4))
+    assert {x["observation_id"] for x in rows} == {"obs:active", "obs:independent"}
+    assert len({x["receipt_id"] for x in rows}) == 2
+
+
+def test_scp_capacity_choice_and_wire_order_are_stable_under_permutation(archive):
+    record, open_access, _, _ = archive
+    for name in ("z", "b", "a"):
+        record("obs:" + name, b"same")
+    access = open_access()
+    access.epochs = ContextEpochs(config_epoch="old")
+    feedback = tuple(read(access, "obs:" + name, 0, 4) for name in ("z", "b", "a"))
+    access.raw_turn_bytes = 8
+    for current in (feedback, feedback[::-1]):
+        rows = access.select_working_set([dict(item) for item in current])
+        assert [row["observation_id"] for row in rows] == ["obs:a", "obs:b"]
+        access.release_projection()
+
+
+def test_scp_rank_keeps_counter_report_authority_separate_from_raw_capacity(archive):
+    from anthill.case.evidence_access import projection_basis
+
+    record, open_access, _, _ = archive
+    for name in ("counter", "pending", "ordinary"):
+        record("obs:" + name, b"same")
+    access = open_access()
+    access.epochs = ContextEpochs(config_epoch="old")
+    old = send(access, "baseline", read(access, "obs:counter", 0, 4),
+               read(access, "obs:ordinary", 0, 4))
+    known = {w["observation_id"]: w["evidence_ref"] for w in old}
+    graph = {
+        "nodes": [{"kind": "evidence", "ref": known["obs:ordinary"]}],
+        "relations": [{"relation": "REFUTES", "source": {"ref": known["obs:ordinary"]}}] * 100,
+    }
+    report = {"status": "REFUTED", "coverage": "FULL_MECHANISM", "execution_outcome": "COMPLETED",
+              "material_refs": [known["obs:counter"]]}
+    decisions, related = projection_basis({"cognition_graph": graph}, confirmed_counter_reports=[report])
+    assert decisions == {known["obs:counter"]} and related == {known["obs:ordinary"]}
+    pending = read(access, "obs:pending", 0, 4)
+    access.raw_turn_bytes = 4
+    [winner] = access.select_working_set([pending], terminal=True, decision_refs=decisions, associated_refs=related)
+    assert winner["observation_id"] == "obs:pending"
+    access.dispatch_working_set("pressure", [winner])
+    access.confirm_working_set("pressure", [winner])
+    # The raw capacity loss does not remove the counter-report's independently delivered basis.
+    access.resolve_span(known["obs:counter"], "report.basis_refs", delivered=True)

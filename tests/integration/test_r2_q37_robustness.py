@@ -35,8 +35,14 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(
         if kwargs.get("confirmed_only") and not folded and scenario not in {"visible", "oversize_corrected"}:
             # Force presentation pressure on the already delivered window.
             # Its durable source and exact receipt must remain intact.
-            access.fold_committed_windows([delivered["evidence_ref"]])
+            assert delivered["evidence_ref"]
             folded = True
+            cap = access.raw_turn_bytes
+            access.raw_turn_bytes = 0
+            try:
+                return initial_selection(access, feedbacks, **kwargs)
+            finally:
+                access.raw_turn_bytes = cap
         return initial_selection(access, feedbacks, **kwargs)
 
     monkeypatch.setattr(EvidenceAccess, "select_working_set", fold_at_settlement)
