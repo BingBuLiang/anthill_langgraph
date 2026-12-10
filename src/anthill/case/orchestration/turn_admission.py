@@ -1128,7 +1128,12 @@ class TurnAdmissionService:
         for item in delivered_feedback:
             if session.access is None or not isinstance(item, dict):
                 continue
-            note_cognition_delivery(session.request_cognition_versions, item.get("cognition_graph"))
+            graph = item.get("cognition_graph")
+            if item.get("operation") == "recall" and isinstance(graph, dict):
+                graph = {**graph, "nodes": [
+                    row for row in graph.get("nodes", ()) if not row.get("historical")
+                ]}
+            note_cognition_delivery(session.request_cognition_versions, graph)
             retained = item.get("span")
             if isinstance(retained, dict) and isinstance(ref := retained.get("span_id"), str):
                 if session.access.delivered_span(ref, substantive=True):

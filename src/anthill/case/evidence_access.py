@@ -35,6 +35,8 @@ from anthill.contracts.evidence_access import (
     EvidenceSpan,
     QueryTopologyAction,
     ReadEvidenceAction,
+    RecallEvidenceAction,
+    RecallTarget,
     SearchEvidenceAction,
 )
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
@@ -272,7 +274,6 @@ class EvidenceAccess:
         raw_turn_bytes: int = ROLE_RAW_TURN_BYTES["general"],
         availability: Callable[[BudgetResource], int] | None = None,
         observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
-        cognition_graph: Callable[[tuple[str, ...]], dict | None] | None = None,
         publish_evidence: Callable[[EvidenceRecord], None] | None = None,
         principal_confirmed_coverage: dict | None = None,
     ) -> None:
@@ -286,7 +287,7 @@ class EvidenceAccess:
         self.seconds = remaining_seconds
         self.persist_budget = persist_budget
         self.relations = relations
-        self.cognition_graph = cognition_graph
+        self.recall_rows: Callable[[RecallTarget], tuple[object, list[dict]]] | None = None
         self.path_query = path_query
         self.publish_evidence = publish_evidence
         self.topology_devices: Callable[[], frozenset[str]] | None = None
@@ -317,6 +318,7 @@ class EvidenceAccess:
         self._principal_coverage.setdefault("projections", set())
         self._staged_spans: dict[str, EvidenceSpan] = {}
         self._cursors: dict[str, tuple[str, int, int, tuple[str, ...]]] = {}
+        self._search_location_stamps: dict[tuple[str, OutputStream, str], tuple[int, ...]] = {}
         self._presented: set[tuple[object, ...]] = set()
         self._query_results: dict[str, tuple[object, dict, int | None]] = {}
         self._feedback: dict[str, JsonValue] | None = None
@@ -2062,6 +2064,12 @@ class EvidenceAccess:
 
     def authorize_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
         """Check the actual raw windows and archive locators against live role authority."""
+        workbench = payload.get("context_pack", {})
+        for item in (workbench, *results):
+            recall = item.get("evidence_access_feedback")
+            if isinstance(recall, dict) and recall.get("operation") == "recall":
+                if recall.get("status") == "OK":
+                    self._revalidate_recall(recall)
         _, observations, windows = self._wire_archives(payload, results)
         for window in windows:
             self._window_receipt(window)
@@ -2087,6 +2095,25 @@ class EvidenceAccess:
                 _, source = self._raw_ref(row["observation_id"], raw["stream"])
                 if (source.digest, source.captured_bytes) != (raw["digest"], raw["captured_bytes"]):
                     raise ContractViolation("MODEL_WIRE_ARCHIVE_CHANGED")
+
+        # Location-only results carry no Receipt. Recheck the precise
+        # authorized archive version at the final wire, even if deduplication
+        # removed every raw window from their result.
+        view = payload.get("context_pack", payload.get("context", {}))
+        for feedback in (item.get("evidence_access_feedback") for item in (payload, view, *results)):
+            if not isinstance(feedback, dict) or not feedback.get("match_locations"):
+                continue
+            obs, stream, digest = (
+                feedback["observation_id"], feedback["stream"], feedback["blob_digest"],
+            )
+            if not self.allow_text:
+                raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
+            row, source = self._raw_ref(obs, stream)
+            archive = self.store.raw_outputs(row.case_id)
+            if source.digest != digest or archive.archive_stamp(
+                source.digest, source.captured_bytes,
+            ) != self._search_location_stamps.get((obs, stream, digest)):
+                raise ContractViolation("MODEL_WIRE_ARCHIVE_CHANGED")
 
     def annotate_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
         """Project confirmation history against the exact selected wire windows."""
@@ -2366,7 +2393,9 @@ class EvidenceAccess:
                 raise PermissionDenied("EVIDENCE_FEEDBACK_CASE_CHANGED")
             _, action, key, offset = origin
             inner = action.root
-            if self._feedback_raw_ref is not None:
+            if isinstance(inner, RecallEvidenceAction):
+                result = self._revalidate_recall(feedback)
+            elif self._feedback_raw_ref is not None:
                 result = self._prepare_raw_delivery(action, feedback, invocation, quota, spent)
             elif isinstance(inner, QueryTopologyAction):
                 query = self._query_results.get(feedback.get("query_ref"))
@@ -2453,6 +2482,8 @@ class EvidenceAccess:
         self.budget.reserve(invocation + ":scan", {resource: scan_bytes})
         quota[resource] = scan_bytes
         archive = self.store.raw_outputs(row.case_id)
+        match_locations = result.get("match_locations")
+        before = archive.archive_stamp(ref.digest, scan_bytes) if match_locations else None
         if scan_bytes:
             data = archive.read_capture(
                 ref.digest, scan_bytes, account=lambda count: spent.update({resource: count}),
@@ -2468,6 +2499,32 @@ class EvidenceAccess:
                 or (digest is not None and sha256(piece).hexdigest() != digest)
             ):
                 raise ContractViolation("EVIDENCE_FEEDBACK_SLICE_CHANGED")
+        if match_locations:
+            search = action.root
+            if (
+                not isinstance(search, SearchEvidenceAction)
+                or not isinstance(match_locations, list)
+                or result.get("blob_digest") != ref.digest
+                or before is None or archive.archive_stamp(ref.digest, scan_bytes) != before
+            ):
+                raise ContractViolation("EVIDENCE_FEEDBACK_SOURCE_CHANGED")
+            for locator in match_locations:
+                if not isinstance(locator, dict):
+                    raise ContractViolation("EVIDENCE_FEEDBACK_SOURCE_CHANGED")
+                bounds = locator.get("match_range")
+                if not isinstance(bounds, list) or len(bounds) != 2:
+                    raise ContractViolation("EVIDENCE_FEEDBACK_SOURCE_CHANGED")
+                start, end = bounds
+                if (
+                    type(start) is not int or type(end) is not int
+                    or not 0 <= start < end <= scan_bytes
+                    or data[start:end] != search.query.encode()
+                    or locator["restore"] != self._restore_near_match(
+                        row.observation_id, ref.stream, data.count(b"\n", 0, start) + 1,
+                    )
+                ):
+                    raise ContractViolation("EVIDENCE_FEEDBACK_SOURCE_CHANGED")
+            self._search_location_stamps[row.observation_id, ref.stream, ref.digest] = before
         return result
 
     @staticmethod
@@ -2594,6 +2651,73 @@ class EvidenceAccess:
         if not set(feedback.get("projected_receipt_refs", ())) & set(self.delivered_answer_receipts(observation_id)):
             return None
         return ref
+
+    def _recall_page(
+        self, action: RecallEvidenceAction, key: str, offset: int,
+        *, prepared: dict | None = None,
+    ) -> dict:
+        if self.recall_rows is None:
+            raise PermissionDenied("RECALL_UNAVAILABLE")
+        authority, rows = self.recall_rows(action.target)
+        if not rows:
+            raise PermissionDenied("RECALL_UNAVAILABLE")
+        case = self.case()
+        stamp = sha256(dumps([
+            self.actor, case.case_id, case.task.revision, self.epochs.model_dump(mode="json"),
+            authority, rows,
+        ], sort_keys=True).encode()).hexdigest()
+        if action.cursor:
+            previous = self._cursors.get(action.cursor)
+            if previous != (key, 0, offset, (stamp,)):
+                raise PermissionDenied("RECALL_CURSOR_CHANGED")
+        selected = []
+        page_bytes = 0
+        for source in rows[offset:offset + 8]:
+            row = source
+            size = len(dumps(row, ensure_ascii=False).encode())
+            if size > 12000:
+                row = {"section": "gap", "value": {"code": "RECALL_ITEM_EXCEEDS_PAGE"}}
+                size = len(dumps(row).encode())
+            if page_bytes + size > 12000:
+                break
+            selected.append(row)
+            page_bytes += size
+
+        result = {"target": action.target.model_dump(mode="json"), "new_knowledge": False}
+        for row in selected:
+            section, value = row["section"], row["value"]
+            if section in {"nodes", "relation_group"}:
+                graph = result.setdefault("cognition_graph", {"nodes": [], "relations": []})
+                nodes = [value] if section == "nodes" else value["nodes"]
+                if section == "relation_group":
+                    graph["relations"].append(value["relation"])
+                for node in nodes:
+                    if node not in graph["nodes"]:
+                        graph["nodes"].append(node)
+            else:
+                result.setdefault(section, []).append(value)
+        if offset + len(selected) < len(rows):
+            remaining = offset + len(selected)
+            if prepared is None:
+                cursor = self._cursor(key, 0, remaining, (stamp,))
+            else:
+                cursor = prepared.get("next_cursor")
+                if not cursor or self._cursors.get(cursor) != (key, 0, remaining, (stamp,)):
+                    raise PermissionDenied("RECALL_CURSOR_CHANGED")
+            result["next_cursor"] = cursor
+        return result
+
+    def _revalidate_recall(self, feedback: dict) -> dict:
+        origin = self._feedback_origin
+        if origin is None or origin[0] != self.case().case_id:
+            raise PermissionDenied("RECALL_CONTEXT_CHANGED")
+        _, action, key, offset = origin
+        if not isinstance(action.root, RecallEvidenceAction):
+            raise PermissionDenied("RECALL_CONTEXT_CHANGED")
+        current = self._recall_page(action.root, key, offset, prepared=feedback)
+        if current != {k: v for k, v in feedback.items() if k not in {"operation", "status", "remaining"}}:
+            raise PermissionDenied("RECALL_CONTEXT_CHANGED")
+        return current
 
     def _cursor(
         self, key: str, index: int, offset: int, digests: tuple[str, ...] = (),
@@ -3023,6 +3147,8 @@ class EvidenceAccess:
                         details.update(window_result)
                 elif isinstance(inner, QueryTopologyAction) and duplicate is None:
                     details = self._topology(inner, key, offset)
+                elif isinstance(inner, RecallEvidenceAction):
+                    details = self._recall_page(inner, key, offset)
                 if bounds is None and isinstance(inner, ReadEvidenceAction) and details.get("windows"):
                     [window] = details["windows"]
                     source, ref = sources[index]
@@ -3177,7 +3303,7 @@ class EvidenceAccess:
                 if isinstance(window, dict) and (oid := window.get("observation_id")):
                     self._pinned_captures.add(str(oid))
         reused = details.get("status") in {"REUSED", "ALREADY_IN_CONTEXT", "REUSED_QUERY"}
-        progress = not reused and self._progress(op, key, offset, index, details)
+        progress = op != "recall" and not reused and self._progress(op, key, offset, index, details)
         if op in {"query_topology", "restore", "search"}:
             self._feedback["new_knowledge"] = progress
         if op == "query_topology" and not progress and not reused:
@@ -3277,6 +3403,11 @@ class EvidenceAccess:
             return permitted[0]
         return self._raw_ref(observation_id, "stdout")
 
+    @staticmethod
+    def _restore_near_match(obs: str, stream: OutputStream, line: int) -> dict:
+        return {"operation": "restore", "observation_ids": [obs], "stream": stream,
+                "line": line, "before": 1, "after": 1}
+
     def _read(
         self, action: EvidenceAction, key: str,
         sources: tuple[tuple[ObservationRecord, RawOutputRef], ...],
@@ -3293,6 +3424,9 @@ class EvidenceAccess:
             needle = inner.query.encode()
             start, end = inner.byte_range or (0, ref.captured_bytes)
             start = offset if inner.cursor and offset else start
+            locate = self.actor.startswith("diagnosis.general:")
+            archive = self.store.raw_outputs(row.case_id) if locate else None
+            before = archive.archive_stamp(ref.digest, ref.captured_bytes) if archive else None
             page = self.store.search_raw_output(
                 self.case(), row.observation_id, ref.stream, needle, start, end, account=account,
             )
@@ -3308,6 +3442,15 @@ class EvidenceAccess:
                     omitted.append([result["end_byte"], window.start_byte + len(window.data)])
                 text_bytes += used
             cursor = None
+            locations = []
+            if archive is not None and before is not None and page.windows:
+                if archive.archive_stamp(ref.digest, ref.captured_bytes) != before:
+                    raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
+                locations = [{
+                    "match_range": [match, match + len(needle)],
+                    "restore": self._restore_near_match(row.observation_id, ref.stream, line),
+                } for (match, _), line in zip(page.windows, page.match_lines, strict=True)]
+                self._search_location_stamps[row.observation_id, ref.stream, ref.digest] = before
             digests = tuple(item.digest for _, item in sources)
             if page.next_offset is not None:
                 cursor = self._cursor(key, index, page.next_offset, digests)
@@ -3323,6 +3466,10 @@ class EvidenceAccess:
                     "No matching text was found in the reported range. This does not exclude "
                     "semantically applicable rules, prefixes, defaults, or configuration."
                 ),
+                **({
+                    "match_locations": locations, "blob_digest": ref.digest,
+                    "locator_semantics": "Verified literal locations, not raw delivery or citation.",
+                } if locations else {}),
                 **({"matches": []} if not page.windows else {}),
                 **({"status": "PARTIAL", "code": "RAW_RANGE_INCOMPLETE",
                     "undelivered_ranges": omitted} if omitted else {}),

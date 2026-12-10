@@ -195,7 +195,7 @@ async def run_diagnosis(
             if session.access is not None:
                 session.access.topology_devices = session.readable_devices
                 session.access.permits_observation = session.permits_relation_source
-                session.access.cognition_graph = projector.cognition_query
+                session.access.recall_rows = projector.recall_rows
                 session.access.topology_query_stamp = lambda: projector.topology_query_stamp(
                     session.access, session.permits_relation_source,
                 )
@@ -265,6 +265,7 @@ async def run_diagnosis(
                 record_correction=admission.record_correction,
                 model_input=projector.model_input,
                 bind_history=admission.bind_general_history,
+                bind_recall_history=lambda history: setattr(projector, "history_for_recall", history),
                 record_interaction=trace.append,
             )
     except CancelledError:

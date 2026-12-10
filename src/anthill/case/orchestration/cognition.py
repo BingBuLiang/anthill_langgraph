@@ -159,6 +159,8 @@ def cognition_view(
     assignment_ref: str | None = None,
     bounded: bool = True,
     resolve_report: HypothesisReport | None = None,
+    page_focus: bool = False,
+    recall_index: bool = False,
 ) -> dict:
     hypotheses = tuple(
         ref for ref in state.hypothesis_refs if hypothesis_refs is None or ref in hypothesis_refs
@@ -205,6 +207,10 @@ def cognition_view(
         selected_hypotheses = set(sorted(recent_hypotheses, key=lambda ref: ref not in connected)[:24])
         hypotheses = tuple(ref for ref in hypotheses if ref in selected_hypotheses)
     visible = claims | set(hypotheses)
+    recall_targets = sorted({
+        row.target.ref for row in relations
+        if row.target.ref not in visible or row.source.ref in allowed_claims - claims
+    }) if recall_index else []
     evaluations = [
         row
         for row in state.claim_evaluations.values()
@@ -233,11 +239,16 @@ def cognition_view(
     )
     relations = _with_evaluation_grounds(relations, evaluations)
     if bounded:
-        relations = _project_relations(relations)
+        selected = _project_relations(relations)
+        if recall_index:
+            recall_targets = sorted({
+                *recall_targets, *(row.target.ref for row in relations if row not in selected),
+            })
+        relations = selected
     by_claim = {}
     for row in evaluations:
         by_claim.setdefault(row.subject.ref, []).append(
-            row.model_dump(mode="json", exclude={"basis_receipts"} if bounded else None)
+            row.model_dump(mode="json", exclude={"basis_receipts"} if bounded or page_focus else None)
         )
     evidence = {
         pin.ref
@@ -305,18 +316,21 @@ def cognition_view(
         focus = set(focus_refs) & known
         if not focus:
             return {"nodes": [], "relations": []}
-        focused = _project_relations(tuple(
+        focused = tuple(
             row for row in relations if row.source.ref in focus or row.target.ref in focus
-        ))
+        )
+        if not page_focus:
+            focused = _project_relations(focused)
         neighbors = focus | {pin.ref for row in focused for pin in (row.source, row.target)}
         nodes = [node for node in nodes if node["ref"] in neighbors]
         relations = focused
     return {
         "nodes": nodes,
         "relations": [
-            row.model_dump(mode="json", exclude={"citation_receipt_ids"} if bounded else None)
+            row.model_dump(mode="json", exclude={"citation_receipt_ids"} if (bounded or page_focus) else None)
             for row in relations
         ],
+        **({"recall_targets": recall_targets} if recall_targets else {}),
     }
 
 

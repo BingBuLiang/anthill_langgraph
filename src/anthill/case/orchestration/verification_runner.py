@@ -510,11 +510,6 @@ class _VerificationAssignmentSession:
             self.verifier_access.topology_query_stamp = lambda: self.runner.projector.topology_query_stamp(
                 self.verifier_access, lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
             )
-            self.verifier_access.cognition_graph = lambda refs: cognition_view(
-                session.epistemic, self.cognition_material,
-                hypothesis_refs=self.goal.hypothesis_refs, assignment_ref=self.assignment.assignment_ref,
-                focus_refs=refs, bounded=False,
-            )
         planner = ModelVerificationPlanner(
             self.runner.model,
             self.assignment,

@@ -421,6 +421,14 @@ class ModelDelivery:
                 # Ordinals count authorized complete interactions only. Never
                 # disclose an archive handle or identity for a revoked frame.
                 gap["authorized_ordinals_not_expanded"] = ranges
+                # Exact same-role invocation selectors for the supported GDA recall operation.
+                menu = _wire_object(projected[-1]) or {}
+                recall = menu.get("context_pack", {}).get("evidence_access_options", {}).get("recall")
+                if (self.role == "diagnosis.general" and recall and not menu.get("final_turn")
+                        and "look" in menu.get("available_tools", ())):
+                    gap["recall_invocations"] = [
+                        batch.invocation for batch in eligible if id(batch) not in selected_ids
+                    ][:8]
             if gap:
                 current = _wire_object(projected[-1])
                 if current is None:

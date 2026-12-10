@@ -215,7 +215,10 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         if name not in names:
             continue
         if name in {"learn", "look"}:
-            result.append(base_native_tool(name, diagnosis=True))
+            result.append(base_native_tool(
+                name, diagnosis=True,
+                allow_recall=name == "look" and pool.get("recall") is True,
+            ))
             continue
         description = model.__doc__ or f"Submit {name.replace('_', ' ')} for Host review."
         bound = ("kind",) if "kind" in model.model_fields else ()
@@ -319,8 +322,15 @@ def diagnosis_native_actions(
     special = {"respond", *_GRAPH_TOOLS}
     names = tuple(call["function"]["name"] for call in calls)
     split_hint = PROPOSAL_CALL_ORDER if "hypothesize" in names else ""
+    recall_exposed = any(
+        tool["function"]["name"] == "look" and "recall" in
+        tool["function"]["parameters"].get("$defs", {}).get("EvidenceAction", {})
+        .get("discriminator", {}).get("mapping", {})
+        for tool in tools
+    )
     return validate_native_actions(
-        calls, exposed_tools(tools), bind_diagnosis_action,
+        calls, exposed_tools(tools),
+        lambda name, args: bind_diagnosis_action(name, args, allow_recall=recall_exposed),
         first_action=first_action, role="diagnosis", audit=audit,
         case_id=case_id, capabilities=capabilities,
         check_batch=(
@@ -342,7 +352,9 @@ def diagnosis_native_action(
     return action
 
 
-def bind_diagnosis_action(name: str, args: dict) -> NativeDiagnosisCall:
+def bind_diagnosis_action(
+    name: str, args: dict, *, allow_recall: bool = False,
+) -> NativeDiagnosisCall:
     if name == "respond":
         decision = args.get("decision")
         if not isinstance(decision, str) or decision not in _DECISIONS:
@@ -365,7 +377,7 @@ def bind_diagnosis_action(name: str, args: dict) -> NativeDiagnosisCall:
     if name == "explore":
         return InspectEvidenceDiagnosisAction(request=base_native_request(name, args))
     if name in {"learn", "look"}:
-        return _ACTIONS[name](request=base_native_request(name, args))
+        return _ACTIONS[name](request=base_native_request(name, args, allow_recall=allow_recall))
     if name == "relate":
         return cognition_action(name, args)
     model = _ACTIONS[name]

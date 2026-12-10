@@ -47,6 +47,7 @@ class RawSearchPage:
     scanned_until: int
     next_offset: int | None
     windows: tuple[tuple[int, RawOutputWindow], ...]
+    match_lines: tuple[int, ...] = ()
 
 
 @contextmanager
@@ -393,6 +394,7 @@ class RawOutputStore:
         limit = min(start + 65_536, end)
         overlap = min(end, limit + len(needle) - 1)
         windows = []
+        match_lines = []
         cursor = start
         while len(windows) < 10:
             match = data.find(needle, cursor, overlap)
@@ -405,9 +407,12 @@ class RawOutputStore:
             newline = data.find(b"\n", right, min(size, right + 64))
             right = newline + 1 if newline >= 0 else min(size, right + 64)
             windows.append((match, RawOutputWindow(left, data[left:right], size)))
+            match_lines.append(data.count(b"\n", 0, match) + 1)
             cursor = match + 1
         scanned = min(overlap, cursor + len(needle) - 1)
-        return RawSearchPage(scanned, cursor if cursor < end else None, tuple(windows))
+        return RawSearchPage(
+            scanned, cursor if cursor < end else None, tuple(windows), tuple(match_lines),
+        )
 
     def digests(self) -> frozenset[str]:
         """Read-only inventory for orphan auditing. Ignores staging files."""

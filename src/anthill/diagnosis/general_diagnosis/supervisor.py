@@ -482,6 +482,7 @@ class GeneralDiagnosisAgent:
         authorize_wire_material: Callable[[dict, tuple[dict, ...]], None] | None = None,
         delivery_actor: str | None = None,
         bind_history: Callable[[dict, tuple[dict, ...]], Callable[[], None]] | None = None,
+        bind_recall_history: Callable[[Callable[[], tuple[NativeHistoryBatch, ...]]], None] | None = None,
         record_interaction: Callable[[str, dict], None] = lambda *_: None,
     ) -> DiagnosisStop:
         native = getattr(self._model, "supports_native_tools", None)
@@ -489,6 +490,8 @@ class GeneralDiagnosisAgent:
             native = callable(getattr(self._model, "propose_tools", None))
         native_exchange: list[dict] = []
         history: list[NativeHistoryBatch] = []
+        if bind_recall_history is not None:
+            bind_recall_history(lambda: tuple(history))
         history_dependencies: dict[str, dict[tuple[str, str], Callable[[], None]]] = {}
         producing_invocation: str | None = None
         proposal_dependencies: dict[tuple[str, str], Callable[[], None]] = {}
@@ -704,6 +707,9 @@ class GeneralDiagnosisAgent:
                 settlement_trigger = stop_code
             invocation = f"diagnosis:{revision}"
             evidence_feedback = evidence_input()
+            recalled_invocations = {
+                row["invocation"] for row in (evidence_feedback or {}).get("interactions", ())
+            } if (evidence_feedback or {}).get("operation") == "recall" else set()
             if evidence_feedback is not None:
                 pack = pack.model_copy(update={"evidence_access_feedback": evidence_feedback})
             received: dict | None = None
@@ -772,6 +778,10 @@ class GeneralDiagnosisAgent:
                         response_dependencies.update(previous_dependencies)
                     if bind_history is not None:
                         response_dependencies["input", delivery.invocation] = bind_history(current, results)
+                    lookup = current.get("context_pack", {}).get("evidence_access_feedback") or {}
+                    if lookup.get("operation") == "recall":
+                        for item in lookup.get("interactions", ()):
+                            response_dependencies.update(history_dependencies[item["invocation"]])
 
                 def on_response(message: dict) -> None:
                     nonlocal received
@@ -935,7 +945,10 @@ class GeneralDiagnosisAgent:
                     on_transport_rejection=evidence_transport_rejected,
                     authorize_wire=authorize_wire, annotate=annotate_wire, validate_material=authorize_wire_material,
                     actor=delivery_actor,
-                    history=tuple(history) if native else None,
+                    history=(
+                        tuple(row for row in history if row.invocation not in recalled_invocations)
+                        if native else None
+                    ),
                     current_tool_ids=tuple(item["tool_call_id"] for item in previous[1:]) if native else None,
                     authorize_current=(
                         (lambda: verify_dependencies(previous_dependencies)) if previous else None

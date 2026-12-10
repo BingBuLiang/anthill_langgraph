@@ -262,11 +262,14 @@ _LOOK_OPERATIONS = frozenset({"search", "restore"})
 OBSERVE_BATCH_LIMIT = 5
 
 
-def restrict_look_request(definitions: dict, request_name: str) -> None:
+def restrict_look_request(
+    definitions: dict, request_name: str, *, allow_recall: bool = False,
+) -> None:
     """look is search + restore. Topology stays on explore."""
     request = definitions[request_name]
     mapping = request["discriminator"]["mapping"]
-    keep = {op: mapping[op] for op in _LOOK_OPERATIONS if op in mapping}
+    operations = _LOOK_OPERATIONS | {"recall"} if allow_recall else _LOOK_OPERATIONS
+    keep = {op: mapping[op] for op in operations if op in mapping}
     request["discriminator"]["mapping"] = keep
     refs = set(keep.values())
     request["oneOf"] = [row for row in request["oneOf"] if row.get("$ref") in refs]
@@ -408,11 +411,14 @@ def referenced_definitions(schema: dict, definitions: dict) -> dict:
     return {name: definitions[name] for name in sorted(required)}
 
 
-def function_tool(name: str, model: type[BaseModel], description: str, *bound_fields: str) -> dict:
+def function_tool(
+    name: str, model: type[BaseModel], description: str, *bound_fields: str,
+    allow_recall: bool = False,
+) -> dict:
     schema = model.model_json_schema()
     if name == "look":
         definitions = schema.pop("$defs")
-        restrict_look_request(definitions, "EvidenceAction")
+        restrict_look_request(definitions, "EvidenceAction", allow_recall=allow_recall)
         schema["$defs"] = referenced_definitions(schema, definitions)
     for field in bound_fields:
         schema["properties"].pop(field, None)
@@ -645,10 +651,14 @@ _TOPOLOGY_SELECTORS = {
 }
 
 
-def base_native_tool(name: str, *, diagnosis: bool = False) -> dict:
+def base_native_tool(
+    name: str, *, diagnosis: bool = False, allow_recall: bool = False,
+) -> dict:
     model, description = _BASE_TOOLS[name]
     bound = {"explore": ("operation",), "look": ("kind",)}.get(name, ())
-    tool = function_tool(name, model, description, *bound)
+    if name == "look" and allow_recall:
+        description += " Use recall alone to revisit a known current or historical reference."
+    tool = function_tool(name, model, description, *bound, allow_recall=allow_recall)
     schema = compact_schema(tool["function"]["parameters"])
     if diagnosis:
         # The function description is the only top-level tool explanation.
@@ -673,7 +683,7 @@ def base_native_tool(name: str, *, diagnosis: bool = False) -> dict:
     return tool
 
 
-def base_native_request(name: str, arguments: dict):
+def base_native_request(name: str, arguments: dict, *, allow_recall: bool = False):
     model, _ = _BASE_TOOLS[name]
     if name == "explore":
         query = validate_arguments(QueryTopologyAction, arguments, operation="query_topology")
@@ -688,6 +698,8 @@ def base_native_request(name: str, arguments: dict):
         action = validate_arguments(InspectEvidenceAction, arguments, kind="INSPECT_EVIDENCE")
         if action.request.operation == "query_topology":
             raise tool_failure("USE_TOPOLOGY_TOOL", "request.operation", "Use explore for topology.")
+        if action.request.operation == "recall" and allow_recall:
+            return action.request
         if action.request.operation not in _LOOK_OPERATIONS:
             raise tool_failure(
                 "LOOK_OPERATION_UNAVAILABLE", "request.operation",
