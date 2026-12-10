@@ -22,6 +22,7 @@ from anthill.case.orchestration.report_admission import (
     delivered_report_refs,
     hypothesis_report_pin,
     independent_report_gate,
+    pending_report_disclosable,
     report_disclosable,
     report_is_current,
     report_wire,
@@ -76,17 +77,21 @@ def require_shareable_report_wire(
 ) -> None:
     """Recheck only Host-authored REPORT deliveries/indices in the selected payload."""
     refs: set[str] = set()
+    pending: set[str] = set()
+    delivered = delivered_report_refs(session.trace.events)
 
-    def include(row: object) -> None:
+    def include(row: object, *, recall: bool = False) -> None:
         if isinstance(row, dict) and isinstance(ref := row.get("report_ref"), str):
             refs.add(ref)
+            if ref not in delivered and (recall or row.get("delivery_status") == "UNCONFIRMED"):
+                pending.add(ref)
 
     def include_feedback(item: object) -> None:
         include(item)
         if isinstance(item, dict) and isinstance(lookup := item.get("evidence_access_feedback"), dict):
             for graph in (lookup, lookup.get("cognition_graph") or {}):
                 for row in graph.get("verification_reports", ()):
-                    include(row)
+                    include(row, recall=lookup.get("operation") == "recall")
 
     view = payload.get("context_pack", payload.get("context", {}))
     include(payload.get("feedback"))
@@ -101,8 +106,12 @@ def require_shareable_report_wire(
         include_feedback(item)
     if refs:
         known = {report.report_ref: report for report in session.completed_reports.values()}
-        if any(ref not in known or not report_disclosable(session, known[ref], material)
-               for ref in refs):
+        if any(
+            ref not in known or not (
+                pending_report_disclosable(session, known[ref], material) if ref in pending
+                else report_disclosable(session, known[ref], material)
+            ) for ref in refs
+        ):
             raise PermissionDenied("MODEL_WIRE_REPORT_UNAUTHORIZED")
 
 
@@ -518,7 +527,10 @@ class DiagnosisContextProjector:
         if ref.startswith("REPORT:"):
             delivered = delivered_report_refs(session.trace.events)
             for report in session.completed_reports.values():
-                if report.report_ref == ref and ref in delivered and self.can_disclose_report(report):
+                if report.report_ref == ref and (
+                    self.can_disclose_report(report) if ref in delivered
+                    else pending_report_disclosable(session, report, self.cognition_material)
+                ):
                     put("verification_reports", {**report_wire(report), "applicable": report_is_current(
                         report, state, session.scope.revision, session.case.task.revision,
                         self.cognition_material,
@@ -1084,7 +1096,7 @@ class DiagnosisContextProjector:
                     explicit_reports.add(newest_support)
                 view["conclusion_readiness"][hypothesis_ref] = {
                     "eligible_hva_report_refs": sorted(refs),
-                    "full_mechanism_refutation_refs": sorted(refutations),
+                    "full_mechanism_refutation_refs": sorted(refutations & delivered),
                     **({"independent_full_mechanism": "NO_APPLICABLE_REPORT_DELIVERED"}
                        if latest is None else {}),
                     "e_gate": (
@@ -1093,8 +1105,24 @@ class DiagnosisContextProjector:
                     ),
                 }
         reports = [report for report in session.completed_reports.values() if report.report_ref in delivered]
-        recent_refs = {report.report_ref for report in reports[-12:]} | explicit_reports
+        pending = []
+        for row in reversed(tuple(session.completed_reports.values())):
+            if len(pending) == 12:
+                break
+            if row.report_ref not in delivered and pending_report_disclosable(
+                session, row, self.cognition_material,
+            ):
+                pending.append(row)
+        remaining = 12 - len(pending)
+        recent_refs = explicit_reports | {report.report_ref for report in (reports[-remaining:] if remaining else ())}
         view["verification_reports"] = [
+            {
+                "report_ref": report.report_ref, "target_ref": report.target_ref,
+                "target_version": report.target_version, "coverage": report.coverage,
+                "indexed": True, "delivery_status": "UNCONFIRMED",
+            }
+            for report in reversed(pending)
+        ] + [
             report_wire(report) if report.report_ref in explicit_reports else {
                 "report_ref": report.report_ref, "target_ref": report.target_ref,
                 "target_version": report.target_version, "coverage": report.coverage,

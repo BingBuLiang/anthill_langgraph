@@ -546,12 +546,17 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
 
     async def branch(status):
         support = status == "SUPPORTED"
-        action = "deny" if support else "permit"
-        needle = f"route-map FROM-ISP {action} 5"
-        rationale = (
-            "The matching ingress sequence rejects the destination prefix."
-            if support else "The matching ingress sequence permits the destination prefix."
-        )
+        open_question = status == "UNDETERMINED"
+        needle = {
+            "SUPPORTED": "route-map FROM-ISP deny 5",
+            "REFUTED": "route-map FROM-ISP permit 5",
+            "UNDETERMINED": "route-map FROM-ISP permit 90",
+        }[status]
+        rationale = {
+            "SUPPORTED": "The matching ingress sequence rejects the destination prefix.",
+            "REFUTED": "The matching ingress sequence permits the destination prefix.",
+            "UNDETERMINED": "A policy exists, but the investigated configuration does not establish peer attachment.",
+        }[status]
         gda, hva = [], []
         refs = {}
         errors = []
@@ -577,8 +582,11 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                 window = next(row for row in payload["evidence_working_set"] if needle in row["text"])
                 refs["hva_basis"] = "receipt:" + window["receipt_id"]
                 refs["hva_text"] = window["text"]
-                return tools_reply("report", {"status": status, "rationale": rationale,
-                                              "basis_refs": [refs["hva_basis"]]})
+                return tools_reply("report", {
+                    "status": status, "rationale": rationale, "basis_refs": [refs["hva_basis"]],
+                    **({"unresolved": ["Whether FROM-ISP is attached to the investigated ingress peer."]}
+                       if open_question else {}),
+                })
             gda.append(payload)
             if len(gda) == 1:
                 return tools_reply("propose_hypotheses", {"hypotheses": [{
@@ -604,6 +612,11 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                 assert report["rationale"] == rationale
                 assert report["basis_refs"] == [refs["hva_basis"]]
                 refs["report"] = report["report_ref"]
+                if open_question:
+                    assert report["unresolved"] == ["Whether FROM-ISP is attached to the investigated ingress peer."]
+                    return tools_reply("inspect_evidence", {
+                        "request": inspect_stdout(refs["source"], needle)["request"],
+                    })
                 return tools_reply("revise_hypothesis", {
                     "ref": refs["hypothesis"], "status": status, "rationale": rationale,
                     "report_refs": [refs["report"]],
@@ -613,6 +626,17 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                     node for node in payload["context_pack"]["cognition_graph"]["nodes"]
                     if node["ref"] == refs["hypothesis"]
                 ]
+                if open_question:
+                    assert hypothesis_node["status"] == "UNASSESSED"
+                    assert hypothesis_node["version"] == 1
+                    window = next(row for row in payload["evidence_working_set"] if needle in row["text"])
+                    assert window["receipt_id"] != refs["hva_basis"].removeprefix("receipt:")
+                    return tools_reply("respond", {
+                        "decision": "partial", "summary": "A local FROM-ISP sequence exists.",
+                        "basis": [window["evidence_ref"]],
+                        "unresolved": ["Whether the investigated peer actually uses FROM-ISP."],
+                        "limitations": ["No independent conclusion about the route-loss mechanism."],
+                    })
                 assert hypothesis_node["status"] == status and hypothesis_node["version"] == 1
                 return tools_reply("inspect_evidence", {
                     "request": inspect_stdout(refs["source"], needle)["request"],
@@ -650,10 +674,14 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
 
         path = tmp_path / status
         path.mkdir()
+        config = CONFIG.replace("route-map FROM-ISP deny 5", needle)
+        if open_question:
+            config = config.replace(
+                "neighbor 192.0.2.6 route-map FROM-ISP in",
+                "neighbor 192.0.2.6 description established-session",
+            )
         with monkeypatch.context() as patch:
-            result, store = await run_case(path, patch, provider, config=CONFIG.replace(
-                "route-map FROM-ISP deny 5", needle,
-            ))
+            result, store = await run_case(path, patch, provider, config=config)
         (path / "events.json").write_text(json.dumps(result.diagnosis_trace, indent=2))
         if errors:
             raise errors[0]
@@ -662,6 +690,11 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                         if event["kind"] == "verification_report"]
         assert report["conclusion"] == status
         assert report["basis_refs"] == [refs["hva_basis"]]
+        if open_question:
+            assert result.diagnostic_decision == "partial"
+            assert not result.diagnosis_result.proposal.report_refs
+            assert not events(result, "hypothesis_revised")
+            assert result.diagnosis_result.basis_bindings[0].reference.startswith("span:")
         assert len(events(result, "verification_read")) == 1
         pack = gda[1]["context_pack"]
         candidates = pack["epistemic_state"]["hypotheses"]
@@ -676,9 +709,13 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
             refs["hva_text"], gda[2]["feedback"],
         )
 
-    support, refute = await branch("SUPPORTED"), await branch("REFUTED")
+    support, refute, undetermined = (
+        await branch("SUPPORTED"), await branch("REFUTED"), await branch("UNDETERMINED"),
+    )
     assert support[0] == CaseStatus.COMPLETED and refute[0] == CaseStatus.ABSTAINED
-    assert support[1] == refute[1]
+    assert support[1] == refute[1] == undetermined[1]
+    assert undetermined[0] == CaseStatus.COMPLETED and "permit 90" in undetermined[2]
+    assert "route-map FROM-ISP in" not in undetermined[2]
     assert "deny 5" in support[2] and "permit 5" in refute[2]
     assert support[3]["status"] != refute[3]["status"] and support[3]["rationale"] != refute[3]["rationale"]
 

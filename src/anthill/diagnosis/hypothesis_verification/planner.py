@@ -720,15 +720,24 @@ class ModelVerificationPlanner:
                 "remaining_budget",
                 "budget_stage",
                 "evidence_lineage",
+                "epistemic_state",
             },
         )
         if scope := context.get("investigation_scope"):
             scope.pop("scope_id", None)
             scope.pop("revision", None)
-        for hypothesis in context.get("epistemic_state", {}).get("hypotheses", ()):
-            if (cli_only and hypothesis["ref"] == goal.mechanism_subject
-                    and hypothesis.get("mechanism") == goal.proposition):
-                hypothesis.pop("mechanism")
+        bindings = [
+            {"kind": "hypothesis", "ref": target.hypothesis.ref,
+             "version_ref": f"{target.hypothesis.ref}@{target.hypothesis.version}",
+             "version": target.mechanism_version, "snapshot_version": target.hypothesis.version,
+             "mechanism": target.mechanism, "fault_targets": list(target.fault_targets)}
+            for target in goal.target_bindings
+        ]
+        if bindings or context.get("cognition_graph") is not None:
+            graph = context.setdefault("cognition_graph", {"nodes": [], "relations": []})
+            # Only the accepted target bindings describe candidates. Keep graph
+            # Claims and their attributed evidence, not GDA's aggregate judgment.
+            graph["nodes"] = [row for row in graph["nodes"] if row["kind"] != "hypothesis"] + bindings
         if cli_only:
             if not self._assignment.normalized_config_devices:
                 constraints = context.get("task_constraints", {})
@@ -738,8 +747,10 @@ class ModelVerificationPlanner:
         goal_view = goal.model_dump(mode="json", exclude={
             "case_id", "goal_id", "diagnosis_revision", "scope_revision",
             "mechanism_subject", "mechanism_revision", "mechanism_statement", "hypothesis_bindings", "target_bindings",
-            "requested_scope_ref", "question",
+            "requested_scope_ref", "question", "hypothesis_refs",
         })
+        if bindings:
+            goal_view["hypothesis_refs"] = [row["version_ref"] for row in bindings]
         if goal.question != goal.proposition:
             goal_view["question"] = goal.question
         context.pop("diagnosis_goal", None)

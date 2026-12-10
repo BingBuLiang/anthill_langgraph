@@ -6,9 +6,10 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from ipaddress import ip_address
 from json import dumps
+from re import Match, sub
 from sqlite3 import Error as SQLiteError
 from time import monotonic
-from typing import Literal
+from typing import Literal, cast
 
 
 from anthill.case.assembly import AssembleDelegation, Assembly
@@ -491,8 +492,7 @@ class _VerificationAssignmentSession:
         self.report_claim_basis: dict[tuple[str, int], list[tuple[BoundRef, ...]]] = {}
         self.delivered_verification_reports: set[str] = set()
         self.cognition_hypothesis_versions = {
-            ref: row.mechanism_version for ref in self.goal.hypothesis_refs
-            if (row := self.runner.session.epistemic.hypothesis(ref)) is not None
+            target.hypothesis.ref: target.mechanism_version for target in self.goal.target_bindings
         }
         self.verifier_material_in_context: set[str] = set()
         self.consumed_material: set[str] = set()
@@ -827,6 +827,53 @@ class _VerificationAssignmentSession:
             request=self.request_cognition_versions, kind=kind,
         )
 
+    def relevant_counter_reports(self) -> tuple[VerificationReport, ...]:
+        # A premise or distinguishing Goal is the subject of its own REPORT,
+        # but counterevidence to its bound mechanisms is still relevant.
+        session = self.runner.session
+        return tuple(
+            report
+            for target in self.goal.target_bindings
+            for report in applicable_reports(
+                session, target.hypothesis.ref, self.cognition_material, delivered=False,
+            )
+            if report.conclusion == "REFUTED"
+            and report.target_version == target.mechanism_version
+            and report.mechanism == target.mechanism
+            and set(report.fault_targets) == set(target.fault_targets)
+        )
+
+    def project_foreign_receipts[T](self, value: T) -> T:
+        """Project already authorized provenance without another actor's Receipt."""
+        receipts = {
+            f"receipt:{row['receipt_id']}": row
+            for event in self.runner.session.trace.events
+            if event["kind"] == "evidence_window_delivered"
+            and (row := event["payload"]).get("actor") != self.verifier_actor
+        }
+        if not receipts:
+            return value
+        locate = self.verifier_access.topology_sources() if self.verifier_access else None
+
+        def replace_receipt(match: Match[str]) -> str:
+            ref = match.group()
+            if (source := receipts.get(ref)) is None:
+                return ref
+            if locate is not None and (observation := locate(ref)) is not None:
+                return source.get("evidence_ref") or observation
+            return "source not available to this assignment"
+
+        def project(item):
+            if isinstance(item, str) and "receipt:" in item:
+                return sub(r"\breceipt:[A-Za-z0-9_-]+", replace_receipt, item)
+            if isinstance(item, dict):
+                return {key: project(child) for key, child in item.items()}
+            if isinstance(item, list):
+                return [project(child) for child in item]
+            return item
+
+        return cast(T, project(value))
+
     def prepare_report(self, action: ReportVerification, rounds: int) -> VerificationReport:
         self.check_verifier_context()
         self.host.authorize_turn(self.assignment)
@@ -872,9 +919,19 @@ class _VerificationAssignmentSession:
                 current_bases.update(
                     (row.source,) for row in session.epistemic.relations.values() if row.target == subject
                 )
-                for basis in self.report_claim_basis.get((ref, claim.version), ()):
-                    if basis in current_bases:
-                        pending.extend((pin.ref, pin.version, field, subject.ref) for pin in basis)
+                stored_bases = tuple(current_bases)
+                projected_bases = self.project_foreign_receipts([
+                    [pin.model_dump(mode="json") for pin in basis] for basis in stored_bases
+                ])
+                for delivered_basis in self.report_claim_basis.get((ref, claim.version), ()):
+                    for basis, wire in zip(stored_bases, projected_bases, strict=True):
+                        # A stable exact-range span preserves the original source
+                        # identity here. An Observation locator alone does not.
+                        if all(
+                            row["ref"] == pin.ref or row["ref"].startswith("span:")
+                            for pin, row in zip(basis, wire, strict=True)
+                        ) and delivered_basis == tuple(BoundRef.model_validate(row) for row in wire):
+                            pending.extend((pin.ref, pin.version, field, subject.ref) for pin in basis)
                 continue
             # A Claim may point to a window originally delivered to its producer.
             # The new verifier must have received the identical authorized bytes.
@@ -899,12 +956,7 @@ class _VerificationAssignmentSession:
                 "REPORT", "EVIDENCE_BASIS_REQUIRED", "basis_refs", "",
                 guidance="Cite actual evidence delivered to this assignment for a directional assessment.",
             )
-        refutations = {
-            report.report_ref for report in applicable_reports(
-                session, goal.subject_ref, self.cognition_material, delivered=False,
-            )
-            if report.conclusion == "REFUTED"
-        }
+        refutations = {report.report_ref for report in self.relevant_counter_reports()}
         for index, ref in enumerate(action.reviewed_report_refs):
             if ref not in refutations or ref not in self.delivered_verification_reports:
                 raise ReferenceIssue(
@@ -1110,17 +1162,18 @@ class _VerificationAssignmentSession:
     def note_verifier_delivery(self, payload: dict, results: tuple[dict, ...], invocation: str) -> None:
         context = payload.get("context", {})
         self.request_cognition_versions.clear()
-        note_cognition_delivery(
-            self.request_cognition_versions, context.get("cognition_graph"),
-            context.get("epistemic_state", {}).get("hypotheses", ()),
-        )
         self.note_graph_delivery(context.get("cognition_graph") or {})
         for result in (payload, *results):
             if isinstance(feedback := result.get("evidence_access_feedback"), dict):
                 self.note_graph_delivery(feedback.get("cognition_graph") or {})
-        self.delivered_verification_reports.update(
-            row["report_ref"] for row in context.get("prior_verification_reports", ())
-        )
+        if prior := context.get("prior_verification_reports"):
+            saved = self.project_foreign_receipts({
+                report.report_ref: report_wire(report)
+                for report in self.runner.session.completed_reports.values() if report.report_ref
+            })
+            self.delivered_verification_reports.update(
+                row["report_ref"] for row in prior if row == saved.get(row.get("report_ref"))
+            )
         topology = context.get("topology") or {}
         projections = [topology, *(
             feedback for result in (payload, context, *results)
@@ -1182,6 +1235,12 @@ class _VerificationAssignmentSession:
         require_shareable_report_wire(
             self.runner.session, self.cognition_material, payload, results,
         )
+        if prior := payload.get("context", {}).get("prior_verification_reports"):
+            applicable = self.project_foreign_receipts({
+                row.report_ref: report_wire(row) for row in self.relevant_counter_reports()
+            })
+            if any(row != applicable.get(row.get("report_ref")) for row in prior):
+                raise PermissionDenied("MODEL_WIRE_REPORT_UNAUTHORIZED")
         if self.verifier_access is not None:
             self.verifier_access.authorize_wire(payload, results)
 
@@ -1356,13 +1415,6 @@ class _VerificationAssignmentSession:
                     goal_material[ref] = reason
                 else:
                     omitted_goal_material[reason] = omitted_goal_material.get(reason, 0) + 1
-        delegated = self.runner.projector.current_epistemic()
-        assigned_refs = set(self.goal.hypothesis_refs)
-        result = result.model_copy(update={
-            "epistemic_state": delegated.model_copy(update={
-                "hypotheses": tuple(row for row in delegated.hypotheses if row.ref in assigned_refs),
-            }),
-        })
         return result.model_copy(
             update={
                 "authorized_investigation": {
@@ -1370,18 +1422,14 @@ class _VerificationAssignmentSession:
                         lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
                     ),
                 },
-                "prior_verification_reports": [
-                    report_wire(report) for report in applicable_reports(
-                        session, self.goal.subject_ref, self.cognition_material,
-                        delivered=False,
-                    )
-                    if report.conclusion == "REFUTED"
-                ],
-                "cognition_graph": cognition_view(
+                "prior_verification_reports": self.project_foreign_receipts([
+                    report_wire(report) for report in self.relevant_counter_reports()
+                ]),
+                "cognition_graph": self.project_foreign_receipts(cognition_view(
                     session.epistemic, self.cognition_material,
                     hypothesis_refs=self.goal.hypothesis_refs,
                     assignment_ref=self.assignment.assignment_ref,
-                ) if session.epistemic.has_cognition else None,
+                )) if session.epistemic.has_cognition else None,
                 "evidence_access_options": (
                     {
                         "available": True,

@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from anthill.case.references import require_reference, topology_version
 from anthill.contracts.cognition import BoundRef
-from anthill.contracts.enums import BudgetResource, ObservationStatus
+from anthill.contracts.enums import BudgetResource, CaseStatus, ObservationStatus
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.goals import VerificationAssignment, VerificationReport
 
@@ -326,6 +326,7 @@ def _producer_topology(
 
 def _report_authority(
     session, tx: "DomainTransaction", report: VerificationReport, state, events: tuple[dict, ...],
+    *, pending_delivery: bool = False,
 ) -> _Authority:
     from anthill.case.epistemic_history import EpistemicCommit
     from anthill.case.evidence_access import EvidenceAccess
@@ -336,7 +337,8 @@ def _report_authority(
 
     case_id = session.case.case_id
     scope = tx.scope(case_id)
-    if tx.get(case_id).task != session.case.task:
+    case = tx.get(case_id)
+    if case.task != session.case.task or (pending_delivery and case.status is not CaseStatus.RUNNING):
         return "UNKNOWN"
     indexed = [
         (i, event) for i, event in enumerate(events)
@@ -358,6 +360,14 @@ def _report_authority(
     ):
         return "UNKNOWN"
     if not _current_subject(report, state, scope.revision, session.case.task.revision):
+        return "STALE"
+    if pending_delivery and any(
+        (hypothesis := state.hypothesis(pin.hypothesis.ref)) is None
+        or hypothesis.mechanism_version != pin.mechanism_version
+        or hypothesis.mechanism != pin.mechanism
+        or set(hypothesis.fault_targets) != set(pin.fault_targets)
+        for pin in checkpoint.assignment.goal.target_bindings
+    ):
         return "STALE"
     epochs = tuple((old, getattr(session.epochs, field))
                    for field, old in checkpoint.epochs.model_dump().items())
@@ -498,6 +508,23 @@ def _report_authority(
             for pin in report.material if topology_ref(pin.ref)
         )
     return "UNKNOWN" if unresolved else "CURRENT"
+
+
+def pending_report_disclosable(session, report: VerificationReport, material: Callable) -> bool:
+    """An unconfirmed body can be recovered only in the same active, authorized Case."""
+    if session.case.status is not CaseStatus.RUNNING or not report.report_ref or session.store is None:
+        return False
+    try:
+        if not report_disclosable(session, report, material):
+            return False
+        case_id = session.case.case_id
+        with session.store.transaction(write=False) as tx:
+            events = tx.diagnosis_events(case_id)
+            return _report_authority(
+                session, tx, report, session.epistemic, events, pending_delivery=True,
+            ) == "CURRENT"
+    except (DomainError, ValidationError, SQLiteError, OSError, KeyError, TypeError, ValueError):
+        return False
 
 
 def independent_report_gate(
