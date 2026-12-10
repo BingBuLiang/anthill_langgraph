@@ -140,6 +140,10 @@ class TurnAdmissionService:
     processed_pool_batches: set[str] = dataclass_field(default_factory=set, init=False)
     processed_observe_batches: set[str] = dataclass_field(default_factory=set, init=False)
 
+    history_archive_proofs: dict[tuple[str, str, str], tuple[int, ...]] = dataclass_field(
+        default_factory=dict, init=False,
+    )
+
     def _require_response_snapshot(
         self, tx: DomainTransaction | None = None, *, check_evidence: bool = True,
     ) -> None:
@@ -786,6 +790,8 @@ class TurnAdmissionService:
         revision: int,
         invocation: str,
         had_rejection: bool = False,
+        *,
+        record_result: Callable[[dict, dict | None], None] = lambda *_: None,
     ) -> list[dict]:
         from anthill.diagnosis.general_diagnosis.native_tools import independent_lookup
 
@@ -817,6 +823,11 @@ class TurnAdmissionService:
         ran_query = False
         restored_folded = False
         results: list[dict] = []
+
+        def complete(result: dict, feedback: dict | None = None) -> None:
+            record_result(result, feedback)
+            results.append(result)
+
         for (call_id, name, action), known_cursor in zip(calls, known_cursors, strict=True):
             item = {"call_id": call_id, "tool": name, "executed": False}
             hard_stop = hard_stop or self.progress.hard_stop()
@@ -839,22 +850,22 @@ class TurnAdmissionService:
                 except ContractViolation:
                     hard_stop = "POOL_BATCH_CONTEXT_CHANGED"
             if hard_stop is not None:
-                results.append({**item, "status": "SKIPPED", "code": hard_stop})
+                complete({**item, "status": "SKIPPED", "code": hard_stop})
                 continue
             selectors = (
                 getattr(action.request.root, "refs", ())
                 if isinstance(action, InspectEvidenceDiagnosisAction) else ()
             )
             if new_refs.intersection(canonical_ref(ref) for ref in selectors):
-                results.append({**item, "status": "REJECTED", "code": "POOL_BATCH_FUTURE_REFERENCE"})
+                complete({**item, "status": "REJECTED", "code": "POOL_BATCH_FUTURE_REFERENCE"})
                 continue
             if not known_cursor:
-                results.append({**item, "status": "REJECTED", "code": "EVIDENCE_CURSOR_MISMATCH"})
+                complete({**item, "status": "REJECTED", "code": "EVIDENCE_CURSOR_MISMATCH"})
                 continue
             issue = self.review_turn(action, revision, None, tool_call=(invocation, call_id))
             if issue is not None:
                 code = issue.get("code") if isinstance(issue, dict) else str(issue).partition(":")[0]
-                results.append({**item, "status": "REJECTED", "code": code, "issue": issue})
+                complete({**item, "status": "REJECTED", "code": code, "issue": issue})
                 if code in {"CASE_REVISION_CONFLICT", "DIAGNOSIS_READ_SCOPE_CHANGED"}:
                     hard_stop = "POOL_BATCH_CONTEXT_CHANGED"
                 continue
@@ -864,7 +875,7 @@ class TurnAdmissionService:
             if isinstance(action, LoadSkillDiagnosisAction):
                 result = executor.execute_load_skill(action.request, defer_progress=True)
                 ok = result in {"LOADED", "REUSED"}
-                results.append({**item, "status": "OK" if ok else "REJECTED",
+                complete({**item, "status": "OK" if ok else "REJECTED",
                                 "executed": True, "code": f"SKILL_{result}"})
                 continue
             assert access is not None
@@ -887,11 +898,11 @@ class TurnAdmissionService:
                 and not new_material
             ):
                 restored_folded = True
-            results.append({
+            complete({
                 **item, "status": status, "executed": status != "REJECTED",
                 "access_attempted": True,
                 **({"code": state[0]["code"]} if status == "REJECTED" else {}),
-            })
+            }, state[0])
         if not has_pending_coverage and empty_search is not None:
             self.progress.note_stall(empty_search, "EMPTY_ARCHIVE_SEARCH")
         knowledge = (self.pool_reasoning_progress.pop(invocation, None) or set()) | (
@@ -916,6 +927,8 @@ class TurnAdmissionService:
         revision: int,
         invocation: str,
         had_rejection: bool = False,
+        *,
+        record_result: Callable[[dict, dict | None], None] = lambda *_: None,
     ) -> list[dict]:
         if invocation in self.processed_observe_batches:
             raise ContractViolation("OBSERVE_BATCH_ALREADY_PROCESSED")
@@ -924,6 +937,11 @@ class TurnAdmissionService:
         self.processed_observe_batches.add(invocation)
         session = self.session
         results: list[dict] = []
+
+        def complete(result: dict, feedback: dict | None = None) -> None:
+            record_result(result, feedback)
+            results.append(result)
+
         hard_stop = None
         for call_id, name, action in calls:
             item = {"call_id": call_id, "tool": name, "executed": False}
@@ -931,12 +949,12 @@ class TurnAdmissionService:
             if session.read_seconds() <= 0:
                 hard_stop = "LLM_CASE_DEADLINE"
             if hard_stop is not None:
-                results.append({**item, "status": "SKIPPED", "code": hard_stop})
+                complete({**item, "status": "SKIPPED", "code": hard_stop})
                 continue
             issue = self.review_turn(action, revision, None, tool_call=(invocation, call_id))
             if issue is not None:
                 code = issue.get("code") if isinstance(issue, dict) else str(issue).partition(":")[0]
-                results.append({**item, "status": "REJECTED", "code": code, "issue": issue})
+                complete({**item, "status": "REJECTED", "code": code, "issue": issue})
                 if code in {"CASE_REVISION_CONFLICT", "DIAGNOSIS_READ_SCOPE_CHANGED"}:
                     hard_stop = "OBSERVE_BATCH_CONTEXT_CHANGED"
                 continue
@@ -946,7 +964,7 @@ class TurnAdmissionService:
                 await self.read_coordinator.execute_read(action.request)
             feedback = session.read_feedback
             status = "OK" if feedback and feedback.status is ObservationStatus.SUCCEEDED else "FAILED"
-            results.append({
+            complete({
                 **item,
                 "status": status,
                 "executed": bool(feedback is not None and not feedback.reused),
@@ -1456,6 +1474,17 @@ class TurnAdmissionService:
         if self.session.access is not None:
             self.session.access.authorize_wire(payload, results)
             self.session.access.authorize_observe_stdout(results)
+
+    def bind_general_history(self, payload: dict, results: tuple[dict, ...]) -> Callable[[], None]:
+        from anthill.case.orchestration.history_authority import bind_disclosed_sources
+
+        session = self.session
+        return bind_disclosed_sources(
+            session, payload, results, permitted=session.permits_relation_source,
+            relations=self.projector.read_relation_projection, access=session.access,
+            skills=session.skill_state, report_material=self.projector.cognition_material,
+            archive_proofs=self.history_archive_proofs,
+        )
 
     def authorize_general_wire(self) -> None:
         access = self.session.access

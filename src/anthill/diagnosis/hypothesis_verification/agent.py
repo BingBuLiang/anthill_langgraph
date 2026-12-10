@@ -186,6 +186,7 @@ class HypothesisVerificationAgent:
 
         async def investigate_turn(
             action: ReadNetworkAction | ReadCliAction | LoadSkillAction | InspectEvidenceAction,
+            result_payload: dict[str, JsonValue],
         ) -> tuple[str, str | None, str | None, str | None]:
             nonlocal stalled_access
             feedback, issue, repeated, resource = await self._investigation_action(
@@ -196,6 +197,8 @@ class HypothesisVerificationAgent:
             if issue:
                 gaps.add(issue)
             if isinstance(feedback, ReadFeedback):
+                result_payload.update(feedback.model_dump(mode="json", exclude={"request", "archived_stdout"}))
+                result_payload["observation_status"] = result_payload.pop("status")
                 observations.append(feedback.observation_id)
                 statuses.append(feedback.evidence_status.value)
                 coverages.append(feedback.coverage)
@@ -255,6 +258,10 @@ class HypothesisVerificationAgent:
 
         try:
             while True:
+                if getattr(self._planner, "interaction_archive_failed", False):
+                    stop = interaction_error = "VERIFICATION_INTERACTION_ARCHIVE_FAILED"
+                    gaps.add(stop)
+                    break
                 if closing_reason is not None:
                     # A boundary reached by one action ends its investigation batch.
                     # The next model turn can use the report-only menu.
@@ -442,7 +449,7 @@ class HypothesisVerificationAgent:
                         ReadNetworkAction, ReadCliAction, LoadSkillAction, InspectEvidenceAction,
                     )):
                         outcome, acquisition_status, issue, boundary = await investigate_turn(
-                            action,
+                            action, result_payload,
                         )
                         if issue:
                             action_codes.add(issue)

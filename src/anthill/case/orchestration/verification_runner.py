@@ -25,6 +25,7 @@ from anthill.case.orchestration.diagnosis_read import (
     diagnosis_read_key,
     diagnosis_read_request,
 )
+from anthill.case.orchestration.history_authority import bind_disclosed_sources
 from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
@@ -497,6 +498,7 @@ class _VerificationAssignmentSession:
         self.consumed_material: set[str] = set()
         self.handoff_states: list[tuple] = []
         self.verifier_pool_feedback: dict[str, tuple] = {}
+        self.history_archive_proofs: dict[tuple[str, str, str], tuple[int, ...]] = {}
 
         self.knowledge_deliveries: list[tuple[str, ...]] = []
 
@@ -544,6 +546,9 @@ class _VerificationAssignmentSession:
                 and bool(self.executable_read_targets() or self.verifier_relations().edges)
             ),
             evidence_available=self.verifier_access is not None,
+            bind_history=self.bind_verifier_history,
+            require_private_history=session.store is not None,
+            detached_feedback=self.private_tool_feedback,
         )
         # Material identity is used for progress accounting only. Admission
         # and A.3 applicability continue to use their original authority IDs.
@@ -574,9 +579,13 @@ class _VerificationAssignmentSession:
         return VerificationWork(self.assignment, worker, self.commit)
 
     async def discover_verifier_structure(self, proposal):
+        invocation, call_id = self.planner.last_invocation, self.planner.active_call_id
+        if not invocation or not call_id:
+            raise ContractViolation("DISCOVERY_PARENT_CALL_UNAVAILABLE")
         result = await self.runner.scoping_runner.discover_for_verification(
             proposal, self.assignment, self.host, permits_raw=self.permits_raw,
             permits_observation=self.permits_observation,
+            parent_call=(invocation, call_id),
         )
         self.stage_verifier_handoff(result.observation_refs, result.span_refs)
         return result
@@ -625,6 +634,18 @@ class _VerificationAssignmentSession:
             self.verifier_access.discard_feedback()
         self.verifier_pool_feedback.clear()
         self.handoff_states.clear()
+
+    def private_tool_feedback(self, call_id: str) -> dict | None:
+        if (state := self.verifier_pool_feedback.get(call_id)) is None:
+            return None
+        feedback = state[0]
+        return {
+            **{key: value for key, value in feedback.items() if key != "windows"},
+            "window_source_refs": [
+                {key: value for key, value in window.items() if key != "text"}
+                for window in feedback.get("windows", ())
+            ],
+        }
 
     def prepare_verifier_evidence(
         self, payload: dict, results: dict[str, dict], invocation: str,
@@ -1168,6 +1189,14 @@ class _VerificationAssignmentSession:
         )
         if self.verifier_access is not None:
             self.verifier_access.authorize_wire(payload, results)
+
+    def bind_verifier_history(self, payload: dict, results: tuple[dict, ...]) -> Callable[[], None]:
+        return bind_disclosed_sources(
+            self.runner.session, payload, results,
+            permitted=lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
+            relations=self.verifier_relations, access=self.verifier_access, skills=self.verifier_skills,
+            report_material=self.cognition_material, archive_proofs=self.history_archive_proofs,
+        )
 
     def note_new_material(self, refs: tuple[str, ...], invocation: str) -> None:
         if not refs:
@@ -1794,7 +1823,11 @@ class _VerificationAssignmentSession:
                 )
         except Exception:
             session.budget_revision = budget_revision
+            self.planner.finish_batch("VERIFICATION_PERSISTENCE_ERROR")
+            self.planner.note_report_settlement(None)
             raise
+        self.planner.finish_batch(interruption or "VERIFICATION_TERMINATED")
+        self.planner.note_report_settlement(report)
         has_handoff = False
         for row in session.committed_observations:
             if row.request is None or row.request.task_ref != self.assignment.assignment_ref:

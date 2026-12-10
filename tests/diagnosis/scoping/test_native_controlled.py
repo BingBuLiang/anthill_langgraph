@@ -446,7 +446,15 @@ async def test_native_messages_keep_one_projected_snapshot():
         config_epoch="clab:secret:config", state_epoch="clab:secret:state"),
         "evidence_summary": (pack.evidence_summary[0].model_copy(update={"fact": {"large": "x" * 60000}}),)})
     def step(messages, tools):
-        assert len(messages) <= 3
+        previous = len(scripted.rounds) - 1
+        assert [message["role"] for message in messages] == ["assistant", "tool"] * previous + ["user"]
+        assert [message["tool_call_id"] for message in messages[1:-1:2]] == [
+            f"call-{number}" for number in range(1, previous + 1)
+        ]
+        assert all(
+            json.loads(message["content"])["delivery_context"] == "HISTORICAL_REQUEST"
+            for message in messages[1:-3:2]
+        )
         assert sum(message["role"] == "user" for message in messages) == 1
         assert "clab:secret" not in json.dumps(messages)
         assert len(json.dumps(messages).encode()) < 100_000
@@ -543,3 +551,57 @@ async def test_unauthorized_device_is_rejected_even_if_model_calls_it():
     model = ScriptedNativeModel([attempt, finish])
     (returned, stop, calls, _), _ = await exercise(context(), model, no_read)
     assert stop == "RETURN_RESULT" and calls == 2 and returned.limitations == ("ISP access denied",)
+
+
+@pytest.mark.parametrize("failure_kind,expected_reads", [("assistant_received", 0), ("tool_outcome", 1)])
+async def test_delegated_archive_failure_stops_without_repeating_a_real_read(
+    tmp_path, monkeypatch, failure_kind, expected_reads,
+):
+    from anthill.infrastructure.agent_backends.model_debug import LocalGroupedInteractionArchive
+
+    delegation = "scoping:case:controlled:3:accepted-parent-action"
+    actor = f"diagnosis.scoping:{delegation}"
+    archive = LocalGroupedInteractionArchive(
+        tmp_path / "private", "case:controlled", actor, None, role="diagnosis.scoping",
+    )
+    append = archive.append
+    model = ScriptedNativeModel([invoke("observe", READ)])
+    reads = []
+    trace = []
+
+    def save(kind, binding, payload):
+        if kind == failure_kind:
+            return {"status": "UNAVAILABLE"}
+        return append(kind, binding, payload)
+
+    async def observe(proposal, allow_new):
+        assert allow_new
+        reads.append(proposal.device)
+        return True, None, "obs:committed-before-record-failure"
+
+    monkeypatch.setattr(archive, "append", save)
+    goal = ScopingGoal(
+        objective="Check the local peer.",
+        known_objects=(ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"}),),
+        structural_unknowns=("Peer state?",), expected_result="Peer evidence",
+        boundary_devices=("CE",),
+    )
+    result = await investigate_structure(
+        agent=ModelScopingAgent(model), goal=goal, delegation_id=delegation,
+        pack=context, project=DiagnosisContextProjector.scoping_model_input, read=observe,
+        load_skill=lambda _: (False, None), access=None,
+        available=lambda _: 4, seconds=lambda: 30,
+        audit=lambda kind, data: trace.append((kind, data)), delegated_archive=archive,
+    )
+
+    assert result[:3] == (None, "SCOPING_INTERACTION_RECORD_FAILED", 1)
+    assert reads == ["CE"] * expected_reads
+    assert len(model.rounds) == 1
+    [failure] = [data for kind, data in trace if kind == f"scoping_interaction_{failure_kind}"]
+    assert failure["actor"] == actor and failure["record"] == {"status": "UNAVAILABLE"}
+    assert READ["purpose"] not in json.dumps(trace)
+    frames = [json.loads(path.read_text()) for path in (tmp_path / "private").glob("*/*/*.jsonl")]
+    assert len(frames) == expected_reads
+    if expected_reads:
+        assistant = frames[0]["payload"]
+        assert assistant["tool_calls"][0]["function"]["arguments"] == json.dumps(READ)

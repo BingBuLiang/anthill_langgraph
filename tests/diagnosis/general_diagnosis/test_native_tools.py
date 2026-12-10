@@ -16,6 +16,16 @@ def call(name, args):
     }}]}
 
 
+def current_native_feedback(messages):
+    assert messages[-1]["role"] == "user"
+    index = max(i for i, row in enumerate(messages[:-1]) if row["role"] == "assistant")
+    proposal = messages[index]
+    feedback = messages[index + 1:-1]
+    assert all(row["role"] == "tool" for row in feedback)
+    assert [row["tool_call_id"] for row in feedback] == [row["id"] for row in proposal["tool_calls"]]
+    return proposal, feedback
+
+
 def test_retired_writes_are_rejected_by_the_native_parser():
     tools = diagnosis_native_tools({})
     for retired in ("claim", "submit_reasoning_update", "update_hypotheses", "update_interpretations",
@@ -160,7 +170,8 @@ async def test_validation_failure_reaches_retry_without_input_values():
     assert {item["error_type"] for item in correction["detail"]} == {
         "extra_forbidden", "string_too_long", "missing", "too_short",
     }
-    receipt = json.loads(conversations[1][2]["content"])
+    _, [receipt_message] = current_native_feedback(conversations[1])
+    receipt = json.loads(receipt_message["content"])
     assert receipt["detail"] == correction["detail"]
     assert secret not in json.dumps(correction)
     assert secret not in json.dumps(receipt)
@@ -202,7 +213,9 @@ async def test_multiple_actions_send_safe_correction_to_next_turn():
     assert detail["error_type"] == "SINGLE_ACTION_REQUIRED"
     assert "terminal decision alone" in detail["message"]
     assert "private input" not in json.dumps(detail)
-    for receipt in conversations[1][2:4]:
+    _, receipts = current_native_feedback(conversations[1])
+    assert len(receipts) == 2
+    for receipt in receipts:
         assert json.loads(receipt["content"])["detail"][0] == detail
 
 
@@ -252,8 +265,8 @@ async def test_native_turn_uses_host_admission_before_dispatch():
     assert reviewed == ["VERIFY_OPEN", "ABSTAIN"]
     assert dispatched == []
     assert payloads[1]["admission_feedback"]["code"] == "DENIED"
-    assert conversations[1][1]["role"] == "assistant"
-    receipt = conversations[1][2]
+    proposal, [receipt] = current_native_feedback(conversations[1])
+    assert proposal["tool_calls"][0]["function"]["name"] == "verify"
     assert receipt["tool_call_id"] == "call-1"
     assert json.loads(receipt["content"])["status"] == "rejected"
 

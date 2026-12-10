@@ -240,11 +240,11 @@ async def run_diagnosis(
                 annotate_wire=admission.annotate_general_wire if session.access else None,
                 authorize_wire_material=admission.authorize_general_material,
                 delivery_actor=session.access.actor if session.access else None,
-                execute_pool_batch=lambda calls, revision, invocation, rejected: admission.execute_pool_batch(
-                    actions, calls, revision, invocation, had_rejection=rejected,
+                execute_pool_batch=lambda calls, revision, invocation, rejected, record_result: admission.execute_pool_batch(
+                    actions, calls, revision, invocation, had_rejection=rejected, record_result=record_result,
                 ),
-                execute_observe_batch=lambda calls, revision, invocation, rejected: admission.execute_observe_batch(
-                    calls, revision, invocation, had_rejection=rejected,
+                execute_observe_batch=lambda calls, revision, invocation, rejected, record_result: admission.execute_observe_batch(
+                    calls, revision, invocation, had_rejection=rejected, record_result=record_result,
                 ),
                 review_turn=admission.review_turn,
                 review_native_action=admission.review_native_action,
@@ -264,6 +264,8 @@ async def run_diagnosis(
                 committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),
                 record_correction=admission.record_correction,
                 model_input=projector.model_input,
+                bind_history=admission.bind_general_history,
+                record_interaction=trace.append,
             )
     except CancelledError:
         set_protected_resources(budget, "verification", {})

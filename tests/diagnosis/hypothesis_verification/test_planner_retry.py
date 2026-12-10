@@ -158,7 +158,13 @@ async def test_first_attempt_schema_failure_then_correction_succeeds() -> None:
     assert issue["code"] == "INVALID_TOOL_ARGUMENTS"
     assert issue["detail"][0]["field_path"] == "rationale"
     assert second_payload[-2]["tool_call_id"] == "fixture-call"
-    (failure_event, failure), (plan_event, plan) = [row for row in planner.events if row[0] != "native_tool_arguments"]
+    (failure_event, failure), (plan_event, plan) = [
+        row for row in planner.events
+        if row[0] in {"verification_model_failure", "verification_action_proposed"}
+    ]
+    [rejected_batch] = [payload for event, payload in planner.events if event == "native_tool_batch"]
+    assert rejected_batch["invocation"] == failure["call_id"]
+    assert rejected_batch["results"] == [{"call_id": "fixture-call", "status": "REJECTED"}]
     assert failure_event == "verification_model_failure"
     assert failure["decision"] == "CORRECT_SCHEMA"
     assert plan_event == "verification_action_proposed"

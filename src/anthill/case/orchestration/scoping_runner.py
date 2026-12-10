@@ -5,6 +5,7 @@ from __future__ import annotations
 from asyncio import CancelledError
 from collections import defaultdict, deque
 from collections.abc import Callable, Collection
+from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
 from json import dumps, loads
@@ -26,6 +27,7 @@ from anthill.case.orchestration.dynamic_scoping import (
     scoping_goal_key,
     validate_scoping_goal,
 )
+from anthill.case.orchestration.history_authority import bind_disclosed_sources
 from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
@@ -57,6 +59,7 @@ from anthill.contracts.enums import (
 from anthill.contracts.errors import (
     BudgetExceeded,
     ContractViolation,
+    DomainError,
     PermissionDenied,
     UnsupportedCapability,
 )
@@ -77,12 +80,13 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     ScopingProposal,
 )
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
-from anthill.evidence.ledger import InvalidationKind
+from anthill.evidence.ledger import InvalidationKind, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
 from anthill.network.cli_topology import source_locator
 from anthill.network.context import TopologyPool, semantic_attributes
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
+from anthill.network.raw_outputs import RawOutputError
 from anthill.network.topology_query import TopologySelection, object_within_devices
 
 
@@ -230,7 +234,8 @@ class ScopingRunner:
         ).run()
     async def discover_for_verification(
         self, proposal: RequestDiscoveryAction, assignment: VerificationAssignment, host: VerificationHost,
-        *, permits_raw: Callable[[ObservationRecord, OutputStream], bool],
+        *, parent_call: tuple[str, str],
+        permits_raw: Callable[[ObservationRecord, OutputStream], bool],
         permits_observation: Callable[[ObservationRecord], bool],
     ) -> ScopingResult:
         session = self.session
@@ -257,7 +262,8 @@ class ScopingRunner:
         )
         validate_scoping_goal(goal, session.case.task, session.known_hypotheses, set(), set(), set(), None)
         return await _ScopingPass(self, goal, None, self.delegated_limits, parent=(assignment, host),
-            permits_parent_raw=permits_raw, permits_parent_observation=permits_observation).run()
+            parent_call=parent_call, permits_parent_raw=permits_raw,
+            permits_parent_observation=permits_observation).run()
 
 class _ScopingPass:
     def __init__(
@@ -268,6 +274,7 @@ class _ScopingPass:
         limits: ScopingLimits,
         *,
         parent: tuple[VerificationAssignment, VerificationHost] | None = None,
+        parent_call: tuple[str, str] | None = None,
         permits_parent_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
         permits_parent_observation: Callable[[ObservationRecord], bool] | None = None,
     ) -> None:
@@ -276,6 +283,7 @@ class _ScopingPass:
         self.parent_action_id = parent_action_id
         self.limits = limits
         self.parent = parent
+        self.parent_call = parent_call
         self.permits_parent_raw = permits_parent_raw
         self.permits_parent_observation = permits_parent_observation
         self.initial = goal.mode == "INITIAL_SCOPE"
@@ -287,6 +295,19 @@ class _ScopingPass:
     async def run(self) -> ScopingResult:
         session = self.runner.session
         self.delegation_id = f"scoping:{session.case.case_id}:{session.case.revision}"
+        if self.parent is not None:
+            if not self.parent_call or not all(self.parent_call):
+                raise ContractViolation("SCOPING_PARENT_CALL_REQUIRED")
+            # A verifier may issue more than one accepted request at the same
+            # Case revision. Its real action, not the revision alone, owns this child.
+            identity = dumps([self.parent[0].assignment_ref, *self.parent_call], separators=(",", ":"))
+            self.delegation_id += f":{sha256(identity.encode()).hexdigest()[:32]}"
+        actor = f"{SCOPING_ROLE}:{self.delegation_id}"
+        archive = None
+        if not self.initial and session.store is not None:
+            create_archive = getattr(self.runner.model, "grouped_interaction_archive", None)
+            if create_archive is not None:
+                archive = create_archive(SCOPING_ROLE, actor)
         self.deadline = monotonic() + self.limits.seconds
         self.initial_budget = dict(session.budget.used)
         self.initial_parent_usage = self.parent[1].resource_usage(self.parent[0]) if self.parent else {}
@@ -300,7 +321,7 @@ class _ScopingPass:
             & {device.upper() for device in self.goal.boundary_devices}
         )
         self.child_access = session.local_access(
-            f"{SCOPING_ROLE}:{self.delegation_id}",
+            actor,
             self.seconds,
             availability=self.scoping_availability,
             permits_raw=self.permits_parent_raw,
@@ -320,6 +341,7 @@ class _ScopingPass:
         self.initial_topology = session.network_context.fingerprints()
         self.topology_refs: set[str] = set()
         self.delivered_topology: set[str] = set()
+        self._removal_event: tuple[int, dict, dict] | None = None
         initial_spans = (
             {row.span_id for row in self.child_access.spans()} if self.child_access else set()
         )
@@ -346,6 +368,8 @@ class _ScopingPass:
         })
         try:
             block = self.initial_block()
+            if not block and not self.initial and session.store is not None and archive is None:
+                block = "SCOPING_INTERACTION_RECORD_FAILED"
             if block:
                 returned, stop_reason, calls, trigger = None, block, 0, None
             else:
@@ -373,6 +397,11 @@ class _ScopingPass:
                     semantic_state=self.semantic_state,
                     material_identity=self.material_identity,
                     bind_history_authority=self.bind_history_authority if self.initial else None,
+                    delegated_archive=archive,
+                    removal_feedback=None if self.initial else self.committed_removal_feedback,
+                    bind_delegated_history=(
+                        None if self.initial else self.bind_delegated_history
+                    ),
                 )
         except CancelledError:
             if self.child_access is not None:
@@ -541,6 +570,22 @@ class _ScopingPass:
         if self.parent is not None:
             assignment, host = self.parent
             host.authorize_turn(assignment)
+
+    def bind_delegated_history(
+        self, payload: dict, results: tuple[dict, ...],
+        on_archive_error: Callable[[str, OutputStream, str, RawOutputError], None],
+    ) -> Callable[[], None]:
+        authorize_sources = bind_disclosed_sources(
+            self.runner.session, payload, results,
+            permitted=self.permits_observation, relations=self.relation_projection,
+            access=self.child_access, skills=self.child_skills, on_archive_error=on_archive_error,
+        )
+
+        def authorize() -> None:
+            self.check_action_context()
+            authorize_sources()
+
+        return authorize
 
     def bind_history_authority(self, messages: list[dict]) -> Callable[[], None]:
         """Bind actual disclosures to current source identities, not old delivery grants."""
@@ -811,6 +856,9 @@ class _ScopingPass:
         self, update: ScopingTopologyUpdate, delivered: Collection[str],
     ) -> dict[str, JsonValue]:
         selection = self.relation_projection()
+        events = self.runner.session.trace.events
+        start = len(events)
+        self._removal_event = None
         receipt = commit_topology_update(
             self.runner.session, update, access=self.child_access,
             delivered_evidence=delivered,
@@ -820,7 +868,80 @@ class _ScopingPass:
         )
         if isinstance(items := receipt.get("topology_refs"), list):
             self.topology_refs.update(item for item in items if isinstance(item, str))
+        if receipt["status"] == "COMMITTED" and receipt["removed_refs"]:
+            commits = [
+                (index, event) for index, event in enumerate(events[start:], start)
+                if event.get("kind") == "scoping_topology_committed"
+                and event["payload"].get("delegation_id") == self.delegation_id
+                and all(event["payload"].get(key) == value for key, value in receipt.items())
+            ]
+            if len(commits) == 1:
+                index, event = commits[0]
+                self._removal_event = index, deepcopy(event), deepcopy(receipt)
         return receipt
+
+    def committed_removal_feedback(
+        self, results: tuple[dict, ...],
+    ) -> tuple[dict, Callable[[], None]] | None:
+        """Project only the still-authorized amendment, never the removed object."""
+        if self._removal_event is None:
+            return None
+        index, event, receipt = self._removal_event
+        if sum(result == receipt for result in results) != 1:
+            return None
+        material = frozenset(
+            ref for row in event["payload"]["removals"] for ref in row["material_refs"]
+        )
+        session = self.runner.session
+        store, access = session.store, self.child_access
+        if store is None or access is None or not material:
+            return None
+        case_id = session.case.case_id
+        authorize_sources = self.bind_delegated_history(
+            {"basis_refs": sorted(material)}, (), lambda *_: None,
+        )
+
+        def authorize() -> None:
+            authorize_sources()
+            with store.transaction(write=False) as tx:
+                durable = tx.diagnosis_events(case_id)
+                if index >= len(durable) or durable[index] != event:
+                    raise PermissionDenied("SCOPING_REMOVAL_ACK_NOT_COMMITTED")
+                facts = {
+                    row.evidence_id: row for row in tx.evidence(case_id) if row.evidence_id in material
+                }
+                for row in facts.values():
+                    roots = source_observation_ids((row,))
+                    if not roots or any(
+                        (source := tx.observation(case_id, ref)) is None
+                        or source.status is not ObservationStatus.SUCCEEDED
+                        or not self.permits_observation(source)
+                        or any(source.payload.get(key) != value
+                               for key, value in session.epochs.model_dump().items())
+                        for ref in roots
+                    ):
+                        raise PermissionDenied("SCOPING_REMOVAL_ACK_SOURCE_UNAVAILABLE")
+            resolve = access.topology_sources()
+            for ref in material:
+                if ref.startswith(("receipt:", "span:")):
+                    allowed = resolve(ref) is not None
+                elif (row := facts.get(ref)) is not None:
+                    digest = row.fact.get("archive_digest")
+                    allowed = (
+                        (row.fact.get("stdout_digest") is None or resolve(ref) == row.observation_id)
+                        and (digest is None or isinstance(digest, str) and access.projection_is_current(row)
+                             and access.permits_topology_window(row.observation_id, digest))
+                    )
+                else:
+                    allowed = False
+                if not allowed:
+                    raise PermissionDenied("SCOPING_REMOVAL_ACK_SOURCE_UNAVAILABLE")
+
+        try:
+            authorize()
+        except DomainError:
+            return None
+        return {"status": "COMMITTED", "removed_refs": list(receipt["removed_refs"])}, authorize
 
     def prepare_assertions(
         self, delivered: Collection[str], invocation: str, tool_call_id: str,

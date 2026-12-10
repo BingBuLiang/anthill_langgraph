@@ -47,15 +47,12 @@ def _request_sizes(payload: dict) -> dict:
     user = json.loads(users[-1] if users else "{}")
     workbench = user.get("context_pack", user.get("context", {}))
     raw_bytes = _raw_bytes(user)
-    recent = user.pop("recent_interactions", [])
     static = {key: user.pop(key) for key in _STATIC_USER_KEYS if key in user}
     static.update({key: workbench.pop(key) for key in _STATIC_WORKBENCH_KEYS if key in workbench})
-    task_bytes = 0
+    task_bytes = sum(len(content.encode()) for content in users[:-1])
+    history = [row for row in messages if row["role"] in {"assistant", "tool"}]
     native = {}
-    if role == "scoping" and len(users) == 2:
-        task = json.loads(users[0])
-        task_bytes = len(users[0].encode())
-        history = [row for row in messages if row["role"] in {"assistant", "tool"}]
+    if history or task_bytes:
         tool_results = [json.loads(row["content"]) for row in history if row["role"] == "tool"]
         history_raw_bytes = _raw_bytes(tool_results)
         native = {
@@ -63,14 +60,14 @@ def _request_sizes(payload: dict) -> dict:
             "native_history_bytes": len(_json_bytes(history)) if history else 0,
             "native_tool_results": len(tool_results),
             "tool_result_raw_window_bytes": history_raw_bytes,
-            "wire_raw_window_bytes": _raw_bytes(task) + raw_bytes + history_raw_bytes,
+            "wire_raw_window_bytes": _raw_bytes([json.loads(content) for content in users[:-1]])
+            + raw_bytes + history_raw_bytes,
         }
     return {
         "role": role,
         "system_bytes": len(system.encode()),
         "tool_bytes": len(_json_bytes(payload.get("tools", []))) if "tools" in payload else 0,
         "static_bytes": task_bytes + (len(_json_bytes(static)) if static else 0),
-        "recent_bytes": len(_json_bytes(recent)) if recent else 0,
         "workbench_bytes": len(_json_bytes(user)),
         "raw_window_bytes": raw_bytes,
         **native,

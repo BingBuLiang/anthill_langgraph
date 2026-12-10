@@ -5,9 +5,11 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from hashlib import sha256
 from json import JSONDecodeError, dumps, loads
 from pathlib import Path
+from re import fullmatch
 from time import monotonic
 from typing import Any, Protocol
 
@@ -18,11 +20,13 @@ from anthill.case.budget import BudgetLedger
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
+from anthill.infrastructure.agent_backends.model_debug import (
+    LocalGroupedInteractionArchive,
+    LocalModelDebugArchive,
+)
 
 CASE_MODEL_CALL_LIMIT = 36
 CASE_MODEL_SECONDS = 480
-RECENT_INTERACTION_LIMIT = 3
 
 
 
@@ -61,7 +65,7 @@ def request_material(
     messages: Sequence[dict], *, current_tool_ids: tuple[str, ...] | None,
     current_assistant_index: int | None = None,
 ) -> tuple[dict, tuple[dict, ...]]:
-    """Read current delivery, not all material disclosed by native Initial history."""
+    """Read current delivery, not all material disclosed by native history."""
     if current_tool_ids is not None:
         positions = _current_tool_positions(messages, current_assistant_index, current_tool_ids)
         current = (
@@ -82,16 +86,11 @@ def request_material(
             current = data if data is not None else {}
         elif data is not None:
             results.append(data)
-    recent = current.get("recent_interactions", ())
-    if recent and (latest := recent[-1]).get("current_feedback") is True:
-        results.extend(
-            action["result"] for action in latest["actions"] if "result" in action
-        )
     return current, tuple(results)
 
 
 def disclosed_materials(messages: Sequence[dict]) -> tuple[tuple[dict, ...], tuple[dict, ...]]:
-    """Parse the Host-authored disclosure areas of native Initial wire."""
+    """Parse the Host-authored disclosure areas of native wire."""
     users, results = [], []
     for message in messages:
         if message.get("role") in {"user", "tool"}:
@@ -104,10 +103,10 @@ def disclosed_materials(messages: Sequence[dict]) -> tuple[tuple[dict, ...], tup
 
 
 def delivered_reference_identities(
-    messages: Sequence[dict], *, initial_native: bool,
+    messages: Sequence[dict], *, explicit_native: bool,
 ) -> list[dict]:
     """Index references on the actual wire; this index grants no delivery rights."""
-    if initial_native:
+    if explicit_native:
         users, results = disclosed_materials(messages)
     else:
         current, results = request_material(messages, current_tool_ids=None)
@@ -158,34 +157,11 @@ def _index_reference_identities(current: dict, results: tuple[dict, ...], identi
                 record("topology", row["id"], row)
 
 
-def compact_interactions(
-    messages: Sequence[dict], recent: list[dict], known_tools: set[str], *,
-    limit: int = RECENT_INTERACTION_LIMIT,
-) -> list[dict]:
-    """Render the current real batch as data and retain bounded outcome records."""
-    current, _ = request_material(messages, current_tool_ids=None)
-    names = {
-        call["id"]: call["function"]["name"]
-        for message in messages if message["role"] == "assistant"
-        for call in message.get("tool_calls", ())
-    }
-    actions = []
-    for message in messages:
-        if message["role"] != "tool":
-            continue
-        call_id = message["tool_call_id"]
-        name = names[call_id]
-        result = loads(message["content"])
-        actions.append({
-            "action": name if name in known_tools else "unavailable_tool",
-            "call_id": call_id,
-            "status": result.get("status", "RECORDED"),
-            "result": result,
-        })
+def _suppress_current_cognition_duplicates(current: dict, results: Sequence[dict]) -> None:
+    """An exact version's current tool result need not repeat in the current Workbench."""
     workbench = current.get("context_pack", current.get("context", {}))
     feedbacks = [
-        result.get("evidence_access_feedback")
-        for result in (current, workbench, *(action["result"] for action in actions))
+        result.get("evidence_access_feedback") for result in (current, workbench, *results)
     ]
     explicit = {
         (node["ref"], node.get("version_ref")): node
@@ -201,74 +177,61 @@ def compact_interactions(
             for field in ("mechanism", "rationale", "statement"):
                 if field in dedicated and node.get(field) == dedicated[field]:
                     node.pop(field, None)
-    authorized_refs = {
-        row["ref"] for row in (workbench.get("cognition_graph") or {}).get("nodes", ())
-        if row.get("kind") != "evidence"
-    } | {
-        row["capture_ref"] for row in workbench.get("observation_summary", ())
-        if row.get("capture_ref")
-    } | {
-        row["report_ref"] for row in (
-            *workbench.get("verification_reports", ()), current.get("feedback")
-        ) if isinstance(row, dict) and row.get("report_ref")
-    }
-    slots = limit - bool(actions)
-    interactions = [
-        {**unit, "actions": [
-            {**{key: value for key, value in item.items() if key != "refs"}, **(
-                {"refs": refs} if (refs := [ref for ref in item.get("refs", ())
-                                          if ref in authorized_refs]) else {}
-            )}
-            for item in unit["actions"]
-        ]}
-        for unit in (recent[-slots:] if slots > 0 else ())
-    ]
-    if actions:
-        interactions.append({"current_feedback": True, "actions": actions})
-    # The task/assignment fields already carried by the role remain in one user
-    # payload. The previous assistant arguments and its free-form text stay local.
-    static_keys = ("mode", "scoping_goal", "goal", "reported_symptoms", "exact_targets")
-    stable = {key: current.pop(key) for key in static_keys if key in current}
-    if "context_pack" in current and not stable:
-        front = ("question", "diagnosis_goal", "task_constraints", "scoping_result")
-        prefix = {key: workbench.pop(key) for key in front if key in workbench}
-        stable["context_pack"] = {**prefix, **current.pop("context_pack")}
-    current = {
-        **stable, **({"recent_interactions": interactions} if interactions else {}), **current,
-    }
-    return [{**messages[-1], "content": to_json(current).decode()}]
 
 
-def remember_interaction(current: dict, recent: list[dict], invocation: str) -> None:
-    interactions = current.get("recent_interactions", ())
-    if not interactions or not interactions[-1].get("current_feedback"):
-        return
-    actions = []
-    statuses = {
-        "ADMITTED", "COMMITTED", "NO_CHANGE", "EXECUTED", "OK", "PARTIAL", "REUSED",
-        "ALREADY_IN_CONTEXT", "REJECTED", "SKIPPED", "STOPPED", "BLOCKED", "FAILED",
-        "COMPLETED",
-    }
-    for row in interactions[-1]["actions"]:
-        result = row["result"]
-        status = str(row["status"]).upper()
-        item = {"action": row["action"], "status": status if status in statuses else "RECORDED"}
-        for field in ("executed", "committed", "knowledge_committed"):
-            if isinstance(value := result.get(field), bool):
-                item[field] = value
-        refs = [
-            ref for ref in (
-                *(result.get("local_refs") or result.get("refs") or {}).values(),
-                result.get("observation_id"), result.get("report_ref"),
-            ) if isinstance(ref, str)
-        ]
-        if refs:
-            item["refs"] = refs
-        if isinstance(goal_id := result.get("goal_id"), str):
-            item["issued_goal"] = goal_id
-        actions.append(item)
-    recent.append({"confirmed_at": invocation, "actions": actions})
-    del recent[:-RECENT_INTERACTION_LIMIT]
+def _historical_tool_data(value: object) -> object:
+    if isinstance(value, list):
+        return [_historical_tool_data(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if {"observation_id", "stream", "start_byte", "end_byte", "text"} <= value.keys():
+        return {
+            **{key: _historical_tool_data(item) for key, item in value.items() if key != "text"},
+            "text_omitted": "HISTORICAL_RAW_PAYLOAD",
+        }
+    return {key: _historical_tool_data(item) for key, item in value.items()}
+
+
+@dataclass(frozen=True)
+class NativeHistoryBatch:
+    """One role's original interaction and the live proof required to disclose it."""
+
+    invocation: str
+    messages: tuple[dict, ...]
+    authorize: Callable[[], None] | None
+    actor: str | None = None
+    _projection: tuple[dict, ...] = dataclass_field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        batch = deepcopy(self.messages)
+        if (
+            not batch or batch[0].get("role") != "assistant"
+            or any(item.get("role") != "tool" for item in batch[1:])
+        ):
+            raise ContractViolation("MODEL_WIRE_HISTORY_BATCH_INVALID")
+        # A protocol-invalid assistant still belongs in the private archive, but
+        # only a legal, ordered unit may be used as a native replay message.
+        from anthill.diagnosis.agents.native_tools import validate_tool_history
+
+        validate_tool_history(list(batch))
+        if tuple(call["id"] for call in batch[0].get("tool_calls") or ()) != tuple(
+            item["tool_call_id"] for item in batch[1:]
+        ):
+            raise ContractViolation("MODEL_WIRE_HISTORY_BATCH_INVALID")
+        projection = [deepcopy(batch[0])]
+        for message in batch[1:]:
+            result = _wire_object(message)
+            if result is None:
+                raise ContractViolation("MODEL_WIRE_HISTORY_BATCH_INVALID")
+            projected = _historical_tool_data(result)
+            assert isinstance(projected, dict)
+            projected["delivery_context"] = "HISTORICAL_REQUEST"
+            projection.append({**message, "content": to_json(projected).decode()})
+        object.__setattr__(self, "messages", batch)
+        object.__setattr__(self, "_projection", tuple(projection))
+
+    def project(self) -> tuple[dict, ...]:
+        return deepcopy(self._projection)
 
 
 @dataclass
@@ -286,8 +249,6 @@ class ModelDelivery:
     on_dispatch: Callable[[dict, tuple[dict, ...], str], None] | None = None
     on_release: Callable[[], None] | None = None
     on_transport_rejection: Callable[[str], None] | None = None
-    recent: list[dict] | None = None
-    known_tools: set[str] | None = None
     authorize_wire: Callable[[], None] | None = None
     annotate: Callable[[dict, tuple[dict, ...]], None] | None = None
     validate_material: Callable[[dict, tuple[dict, ...]], None] | None = None
@@ -297,54 +258,224 @@ class ModelDelivery:
     validate_history: Callable[[Sequence[dict]], None] | None = None
     on_response: Callable[[dict], None] | None = None
     on_sent: Callable[[Sequence[dict]], None] | None = None
+    history: tuple[NativeHistoryBatch, ...] | None = None
+    authorize_current: Callable[[], None] | None = None
+    _eligible_history: tuple[NativeHistoryBatch, ...] | None = dataclass_field(
+        default=None, init=False, repr=False,
+    )
+    _sent_batches: tuple[NativeHistoryBatch, ...] = dataclass_field(
+        default=(), init=False, repr=False,
+    )
+    _rendered_wire: tuple[dict, ...] = dataclass_field(default=(), init=False, repr=False)
+    _current_withheld: bool = dataclass_field(default=False, init=False, repr=False)
 
     @property
-    def initial_native(self) -> bool:
+    def explicit_native(self) -> bool:
         return self.current_tool_ids is not None
 
+    def _current_positions(self, messages: Sequence[dict]) -> tuple[int, ...]:
+        ids = self.current_tool_ids
+        if self.history is None:
+            return _current_tool_positions(messages, self.current_assistant_index, ids or ())
+        if ids is None:
+            raise ContractViolation("MODEL_WIRE_CURRENT_BATCH_INVALID")
+        if self._current_withheld or not ids:
+            return ()
+        if len(messages) < len(ids) + 2:
+            raise ContractViolation("MODEL_WIRE_CURRENT_BATCH_INVALID")
+        assistant_index = len(messages) - len(ids) - 2
+        positions = _current_tool_positions(
+            messages, assistant_index - int(messages[0].get("role") == "system"), ids,
+        )
+        if tuple(call["id"] for call in messages[assistant_index].get("tool_calls") or ()) != ids:
+            raise ContractViolation("MODEL_WIRE_CURRENT_BATCH_INVALID")
+        return positions
+
+    def current_wire_results(self, messages: Sequence[dict]) -> tuple[dict, ...]:
+        """Read only the current exchange; another batch may have the same provider IDs."""
+        return tuple(messages[index] for index in self._current_positions(messages))
+
+    def prepare_native_current(self, messages: Sequence[dict]) -> list[dict]:
+        """Check historical eligibility before role-specific evidence planning."""
+        if self.history is None:
+            return list(messages)
+        if self.current_tool_ids is None:
+            raise ContractViolation("MODEL_WIRE_CURRENT_BATCH_INVALID")
+        self._current_withheld = False
+        self._sent_batches = ()
+        self._rendered_wire = ()
+        eligible = []
+        for batch in self.history:
+            if self.actor is None or batch.actor != self.actor or batch.authorize is None:
+                continue
+            try:
+                batch.authorize()
+            except DomainError:
+                continue
+            eligible.append(batch)
+        self._eligible_history = tuple(eligible)
+        if not self.current_tool_ids:
+            return list(messages)
+        positions = self._current_positions(messages)
+        withheld = self.authorize_current is None
+        if not withheld:
+            try:
+                assert self.authorize_current is not None
+                self.authorize_current()
+            except DomainError:
+                withheld = True
+        if withheld:
+            self._current_withheld = True
+            workbench = messages[-1]
+            rejected = []
+            for ordinal, index in enumerate(positions):
+                result = _wire_object(messages[index]) or {}
+                feedback = result.get("evidence_access_feedback")
+                if not isinstance(feedback, dict) or feedback.get("status") != "REJECTED":
+                    feedback = result
+                code = feedback.get("code")
+                if (
+                    str(feedback.get("status", "")).upper() == "REJECTED"
+                    and isinstance(code, str) and fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code)
+                ):
+                    rejected.append({"submission_index": ordinal, "status": "REJECTED", "code": code})
+            # Keep non-content Host correction in the current Workbench; no
+            # previous parameters, identity, protected result, or forged pair.
+            if rejected and (payload := _wire_object(workbench)) is not None:
+                payload["withheld_tool_rejections"] = rejected
+                workbench = {**workbench, "content": to_json(payload).decode()}
+            return [*messages[:positions[0] - 1], workbench]
+        return list(messages)
+
+    def sent_history(self, messages: Sequence[dict]) -> tuple[NativeHistoryBatch, ...]:
+        """Return only the frames selected for this exact rendered SDK wire."""
+        if self.history is None:
+            return ()
+        start = int(bool(messages) and messages[0].get("role") == "system")
+        if tuple(messages[start:]) != self._rendered_wire:
+            raise ContractViolation("MODEL_WIRE_HISTORY_CHANGED")
+        return self._sent_batches
+
+    @property
+    def eligible_history(self) -> tuple[NativeHistoryBatch, ...]:
+        return self._eligible_history or ()
+
     def current_material(self, messages: Sequence[dict]) -> tuple[dict, tuple[dict, ...]]:
+        if self.history is not None:
+            current = (
+                _wire_object(messages[-1]) if messages and messages[-1].get("role") == "user" else None
+            )
+            selected = tuple(
+                _wire_object(message) for message in self.current_wire_results(messages)
+            )
+            if current is None or any(result is None for result in selected):
+                raise ContractViolation("MODEL_WIRE_MATERIAL_INVALID")
+            return current, tuple(result for result in selected if result is not None)
         return request_material(
             messages, current_tool_ids=self.current_tool_ids,
             current_assistant_index=self.current_assistant_index,
         )
 
     def render(
-        self, messages: Sequence[dict], *, known_tools: set[str] | None = None,
-        limit: int = RECENT_INTERACTION_LIMIT,
+        self, messages: Sequence[dict], *,
+        history_selection: tuple[NativeHistoryBatch, ...] | None = None,
     ) -> list[dict]:
         """Annotate the selected, encoded delivery regardless of its message layout."""
         projected = list(messages)
-        if self.recent is not None:
-            projected = compact_interactions(
-                messages, self.recent, (self.known_tools or set()) | (known_tools or set()),
-                limit=limit,
-            )
-        elif not self.initial_native:
+        if not self.explicit_native and self.history is None:
             return projected
-        if self.annotate is None:
+        if self.history is not None:
+            if self._eligible_history is None:
+                projected = self.prepare_native_current(projected)
+            eligible = self.eligible_history
+            selected = eligible if history_selection is None else history_selection
+            eligible_positions = {id(batch): index for index, batch in enumerate(eligible)}
+            selected_positions = [eligible_positions.get(id(batch), -1) for batch in selected]
+            if -1 in selected_positions or selected_positions != sorted(set(selected_positions)):
+                raise ContractViolation("MODEL_WIRE_HISTORY_AUTHORITY_REQUIRED")
+            old_wire = tuple(message for batch in selected for message in batch.project())
+            positions = self._current_positions(projected)
+            start = positions[0] - 1 if positions else len(projected) - 1
+            if any(row.get("role") != "user" for row in projected[:start]):
+                raise ContractViolation("MODEL_WIRE_HISTORY_PREFIX_INVALID")
+            gap: dict[str, int | list[list[int]]] = {
+                reason: size for reason, size in (
+                    ("authority_unavailable", sum(
+                        self.actor is not None and batch.actor == self.actor
+                        for batch in self.history
+                    ) - len(eligible)),
+                    ("input_capacity", len(eligible) - len(selected)),
+                    ("current_exchange_unavailable", int(self._current_withheld)),
+                ) if size
+            }
+            if "input_capacity" in gap:
+                ranges: list[list[int]] = []
+                selected_ids = {id(batch) for batch in selected}
+                for ordinal, batch in enumerate(eligible, 1):
+                    if id(batch) in selected_ids:
+                        continue
+                    if ranges and ranges[-1][1] + 1 == ordinal:
+                        ranges[-1][1] = ordinal
+                    else:
+                        ranges.append([ordinal, ordinal])
+                # Ordinals count authorized complete interactions only. Never
+                # disclose an archive handle or identity for a revoked frame.
+                gap["authorized_ordinals_not_expanded"] = ranges
+            if gap:
+                current = _wire_object(projected[-1])
+                if current is None:
+                    raise ContractViolation("MODEL_WIRE_MATERIAL_INVALID")
+                current["interaction_history_omission"] = gap
+                projected[-1] = {**projected[-1], "content": to_json(current).decode()}
+            projected[start:start] = old_wire
+            self._sent_batches = selected
+            self._rendered_wire = tuple(deepcopy(projected))
+        if self.annotate is None and self.history is None:
             return projected
         try:
             current, results = self.current_material(projected)
         except DomainError as exc:
             reason = str(exc).partition(":")[0]
             raise ModelCallFailed(reason, code=reason, stage="HOST_DISPATCH") from exc
-        self.annotate(current, results)
+        if self.history is not None:
+            _suppress_current_cognition_duplicates(current, results)
+        if self.annotate is not None:
+            self.annotate(current, results)
         if self.current_tool_ids:
-            positions = _current_tool_positions(
-                projected, self.current_assistant_index, self.current_tool_ids,
-            )
+            positions = self._current_positions(projected)
             for index, data in zip(positions, results, strict=True):
                 message = projected[index]
                 if data != _wire_object(message):
                     projected[index] = {**message, "content": to_json(data).decode()}
         projected[-1] = {**projected[-1], "content": to_json(current).decode()}
+        if self.history is not None:
+            self._rendered_wire = tuple(deepcopy(projected))
         return projected
 
     def check_wire_authority(self, messages: Sequence[dict]) -> None:
         try:
             if self.authorize_wire is not None:
                 self.authorize_wire()
-            if self.initial_native:
+            if self.history is not None:
+                for batch in self.sent_history(messages):
+                    if self.actor is None or batch.actor != self.actor or batch.authorize is None:
+                        raise ContractViolation("MODEL_WIRE_HISTORY_AUTHORITY_REQUIRED")
+                    batch.authorize()
+                if self.current_tool_ids and not self._current_withheld:
+                    if self.authorize_current is None:
+                        raise ContractViolation("MODEL_WIRE_HISTORY_AUTHORITY_REQUIRED")
+                    self.authorize_current()
+                if self.validate_material is not None:
+                    for user in messages[:-1]:
+                        if user.get("role") == "user":
+                            parsed = _wire_object(user)
+                            if parsed is None:
+                                raise ContractViolation("MODEL_WIRE_MATERIAL_INVALID")
+                            self.validate_material(parsed, ())
+                    self.validate_material(*self.current_material(messages))
+                if self.validate_history is not None:
+                    self.validate_history(messages)
+            elif self.explicit_native:
                 # Also validate the actual identity of the explicit delivery batch.
                 self.current_material(messages)
                 users, results = disclosed_materials(messages)
@@ -391,8 +522,6 @@ class ModelDelivery:
         if not self.confirmed:
             current, results = self.current_material(messages)
             self.confirm(current, results, self.invocation)
-            if self.recent is not None:
-                remember_interaction(current, self.recent, self.invocation)
             self.confirmed = True
 
 
@@ -464,6 +593,19 @@ def scoping_interaction_archive(
     )
 
 
+def grouped_interaction_archive(
+    trace: object, api_key: str | None, role: str, actor: str,
+) -> LocalGroupedInteractionArchive | None:
+    database = getattr(getattr(trace, "store", None), "path", None)
+    case_id = getattr(trace, "case_id", None)
+    if database is None or not isinstance(case_id, str):
+        return None
+    database = Path(database)
+    return LocalGroupedInteractionArchive(
+        database.with_name(f"{database.name}.model_debug"), case_id, actor, api_key, role=role,
+    )
+
+
 class MeteredStructuredModel:
     """Bind model dispatch to the Case budget, deadline and visible deployment identity."""
 
@@ -525,6 +667,14 @@ class MeteredStructuredModel:
             return None  # Explicit injection owns its archive contract.
         archive = self._local_scoping_archive(max_records)
         return (0, 0) if archive is None else archive.scoping_interaction_room()
+
+    def grouped_interaction_archive(
+        self, role: str, actor: str,
+    ) -> LocalGroupedInteractionArchive | None:
+        create = getattr(self._model, "grouped_interaction_archive", None)
+        return create(role, actor) if create is not None else grouped_interaction_archive(
+            self._trace, None, role, actor,
+        )
 
     def remaining_calls(self) -> int:
         local = self._budget.available(BudgetResource.LLM_CALL)

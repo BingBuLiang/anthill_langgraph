@@ -912,6 +912,7 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
         async def propose_tools(self, role, instructions, messages, tools):
             from json import dumps, loads
             payload = loads(messages[-1]["content"])
+            self.native_input = messages
             self.last_scoping_result = next((loads(row["content"])
                 for row in reversed(messages[:-1]) if row.get("role") == "tool"), {})
             self.tool_feedback = next((loads(row["content"]).get("evidence_access_feedback")
@@ -960,7 +961,14 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                         "observation_ids": [old_observation], "stream": "stdout",
                     }})
                 if len(invocations) == 1 and current == 2:
-                    assert self.tool_feedback["code"] == "RAW_OUTPUT_DIGEST_MISMATCH"
+                    assert self.tool_feedback is None
+                    assert ctx["archive_integrity_feedback"] == {
+                        "status": "REJECTED", "code": "RAW_OUTPUT_DIGEST_MISMATCH",
+                    }
+                    assert not any(
+                        row["role"] in {"assistant", "tool"} for row in self.native_input[:-1]
+                    )
+                    assert "original sample" not in json.dumps(self.native_input)
                     data["exec"] = {"stdout": fresh}
                     fake_docker.scenario_path.write_text(json.dumps(data), encoding="utf-8")
                     return validate_scripted_turn(schema, payload, {"read_network": read | {

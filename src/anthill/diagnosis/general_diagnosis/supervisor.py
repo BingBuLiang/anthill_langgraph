@@ -1,7 +1,9 @@
 """Bounded diagnosis supervisor. Its tools return Host-reviewed data."""
 
+from asyncio import CancelledError
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from json import dumps, loads
 from re import sub
@@ -44,9 +46,11 @@ from anthill.contracts.scopes import (
     ScopeExpansionRequest,
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.native_tools import project_workbench
+from anthill.diagnosis.agents.native_tools import error_result, project_workbench, tool_result
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
-from anthill.diagnosis.agents.structured import ModelDelivery, StructuredModel, invoke_with_delivery
+from anthill.diagnosis.agents.structured import (
+    ModelDelivery, NativeHistoryBatch, StructuredModel, invoke_with_delivery,
+)
 from anthill.network.capabilities import CapabilityRegistry
 
 TERMINAL_TOOL_GUIDANCE = (
@@ -437,7 +441,7 @@ class GeneralDiagnosisAgent:
         awaiting_progress_delivery: Callable[[], bool] = lambda: False,
         read_network: Callable[[DiagnosisReadProposal], Awaitable[None]] | None = None,
         read_cli: Callable[[CliReadProposal], Awaitable[None]] | None = None,
-        load_skill: Callable[[SkillLoadProposal], None] | None = None,
+        load_skill: Callable[[SkillLoadProposal], str | None] | None = None,
         inspect_evidence: Callable[[EvidenceAction], None] | None = None,
         delegate_scoping: Callable[[ScopingProposal], Awaitable[None]] | None = None,
         evidence_input: Callable[[], dict[str, JsonValue] | None] = lambda: None,
@@ -448,11 +452,11 @@ class GeneralDiagnosisAgent:
         evidence_transport_rejected: Callable[[str], None] | None = None,
         execute_pool_batch: Callable[
             [tuple[tuple[str, str, InspectEvidenceDiagnosisAction | LoadSkillDiagnosisAction], ...],
-             int, str, bool], list[dict]
+             int, str, bool, Callable[[dict, dict | None], None]], list[dict]
         ] | None = None,
         execute_observe_batch: Callable[
             [tuple[tuple[str, str, ReadNetworkDiagnosisAction | ReadCliDiagnosisAction], ...],
-             int, str, bool], Awaitable[list[dict]]
+             int, str, bool, Callable[[dict, dict | None], None]], Awaitable[list[dict]]
         ] | None = None,
         review_reasoning: Callable[
             [ProposeHypotheses | ReviseHypothesis | SubmitClaims,
@@ -477,13 +481,36 @@ class GeneralDiagnosisAgent:
         annotate_wire: Callable[[dict, tuple[dict, ...]], None] | None = None,
         authorize_wire_material: Callable[[dict, tuple[dict, ...]], None] | None = None,
         delivery_actor: str | None = None,
+        bind_history: Callable[[dict, tuple[dict, ...]], Callable[[], None]] | None = None,
+        record_interaction: Callable[[str, dict], None] = lambda *_: None,
     ) -> DiagnosisStop:
         native = getattr(self._model, "supports_native_tools", None)
         if native is None:
             native = callable(getattr(self._model, "propose_tools", None))
         native_exchange: list[dict] = []
-        recent: list[dict] = []
-        known_tools: set[str] = set()
+        history: list[NativeHistoryBatch] = []
+        history_dependencies: dict[str, dict[tuple[str, str], Callable[[], None]]] = {}
+        producing_invocation: str | None = None
+        proposal_dependencies: dict[tuple[str, str], Callable[[], None]] = {}
+        archive = getattr(self._model, "grouped_interaction_archive", lambda *_: None)(
+            "diagnosis.general", delivery_actor,
+        ) if native and delivery_actor else None
+
+        def archive_frame(kind: str, invocation: str, message: dict, **extra) -> dict:
+            if archive is None:
+                return {}
+            binding = {"invocation": invocation, "role": "diagnosis.general", "actor": delivery_actor, **extra}
+            record = archive.append(kind, binding, message)
+            record_interaction("diagnosis_interaction_" + kind, {**binding, "record": record})
+            if record.get("status") not in {"SAVED", "SAVED_WITH_OMISSION"}:
+                raise ModelCallFailed(
+                    "DIAGNOSIS_INTERACTION_ARCHIVE_FAILED", stage="HOST_EXECUTION",
+                )
+            return record
+
+        def verify_dependencies(dependencies: dict[tuple[str, str], Callable[[], None]]) -> None:
+            for check in dependencies.values():
+                check()
         feedback: str | None = None
         admission_feedback: JsonValue | None = None
         correction: dict[str, JsonValue] | None = None
@@ -633,6 +660,14 @@ class GeneralDiagnosisAgent:
             return "LLM_CALL_BUDGET_EXHAUSTED"
 
         for revision in range(self._max_turns):
+            if native and delivery_actor and (
+                archive is None or not all(archive.room())
+            ):
+                return DiagnosisStop(
+                    "DIAGNOSIS_INTERACTION_ARCHIVE_UNAVAILABLE",
+                    "The private interaction record is unavailable.",
+                    failure_stage="HOST_DISPATCH",
+                )
             pack = context_pack()
             stop_code = settlement_trigger or required_stop()
             if stop_code is None and revision == self._max_turns - 1:
@@ -671,6 +706,8 @@ class GeneralDiagnosisAgent:
             evidence_feedback = evidence_input()
             if evidence_feedback is not None:
                 pack = pack.model_copy(update={"evidence_access_feedback": evidence_feedback})
+            received: dict | None = None
+            calls: list[dict] = []
             try:
                 hidden_report = (
                     isinstance(feedback, VerificationReport) and feedback.report_ref is not None
@@ -708,6 +745,41 @@ class GeneralDiagnosisAgent:
                 project = getattr(self._model, "project_payload", lambda value: value)
                 managed = getattr(self._model, "manages_model_delivery", False)
                 tools: list[dict] = []
+                previous = tuple(deepcopy(native_exchange))
+                previous_invocation = producing_invocation
+                previous_dependencies = dict(proposal_dependencies)
+                if previous and previous_invocation and bind_history is not None:
+                    previous_dependencies["outcome", previous_invocation] = bind_history(
+                        {"history_assistant": previous[0]},
+                        tuple(loads(item["content"]) for item in previous[1:]),
+                    )
+                response_dependencies: dict[tuple[str, str], Callable[[], None]] = {}
+                sent_current: tuple[dict, ...] = ()
+
+                def on_sent(actual: Sequence[dict]) -> None:
+                    nonlocal sent_current
+                    current, results = delivery.current_material(actual)
+                    current_wire = delivery.current_wire_results(actual)
+                    sent_current = tuple(deepcopy(actual[-len(current_wire) - 2:-1])) if current_wire else ()
+                    response_dependencies.clear()
+                    for old in delivery.sent_history(actual):
+                        response_dependencies.update(history_dependencies[old.invocation])
+                    if sent_current and previous_invocation:
+                        archive_frame(
+                            "tools_sent", previous_invocation, {"messages": list(current_wire)},
+                            sent_invocation=delivery.invocation,
+                        )
+                        response_dependencies.update(previous_dependencies)
+                    if bind_history is not None:
+                        response_dependencies["input", delivery.invocation] = bind_history(current, results)
+
+                def on_response(message: dict) -> None:
+                    nonlocal received
+                    public = {key: value for key, value in message.items()
+                              if key in {"role", "content", "tool_calls", "refusal", "name"}}
+                    saved = archive_frame("assistant_received", delivery.invocation, public)
+                    received = {key: value for key, value in public.items()
+                                if key not in saved.get("omitted_fields", ())}
 
                 def prepare(
                     wire: object, fits: Callable[[object], bool], *,
@@ -770,7 +842,6 @@ class GeneralDiagnosisAgent:
                         if current["final_turn"]:
                             _expose_native_actions(current, delivery, request_tools,
                                                    settle_delivery=False)
-                            known_tools.update(current["available_tools"])
                         return encode(current)
                     assert isinstance(wire, dict)
                     return project(evidence_prepare(
@@ -780,6 +851,38 @@ class GeneralDiagnosisAgent:
                 def confirm(current: dict, results: tuple[dict, ...], call_id: str) -> None:
                     nonlocal feedback
                     evidence_delivered(current, call_id, results)
+                    if native and previous and previous_invocation and bind_history is not None:
+                        frames = sent_current or previous
+                        dependencies = dict(previous_dependencies)
+                        if sent_current:
+                            # The single-lookup path and the Verify dispatch also use
+                            # the current Workbench for the authorized result body.
+                            # Attach that exact confirmed view only to the historical
+                            # projection; the saved tools_sent frame stays unchanged.
+                            if len(frames) == 2:
+                                name = frames[0]["tool_calls"][0]["function"]["name"]
+                                data = loads(frames[1]["content"])
+                                if name == "look" and (
+                                    "evidence_access_feedback" not in data
+                                    and isinstance(lookup := current.get("context_pack", {}).get(
+                                        "evidence_access_feedback"
+                                    ), dict)
+                                ):
+                                    data["evidence_access_feedback"] = lookup
+                                elif name == "verify" and isinstance(report := current.get("feedback"), dict):
+                                    if report.get("report_ref") == data.get("report_ref"):
+                                        data["verification_feedback"] = report
+                                frames = (frames[0], {**frames[1], "content": to_json(data).decode()})
+                            dependencies["delivery", previous_invocation] = bind_history(
+                                {"history_assistant": frames[0]},
+                                tuple(loads(item["content"]) for item in frames[1:]),
+                            )
+                        history_dependencies[previous_invocation] = dependencies
+                        history.append(NativeHistoryBatch(
+                            previous_invocation, frames,
+                            lambda dependencies=dependencies: verify_dependencies(dependencies),
+                            actor=delivery_actor,
+                        ))
                     sent = current.get("feedback")
                     if isinstance(feedback, VerificationReport) and isinstance(sent, dict):
                         if (
@@ -792,8 +895,33 @@ class GeneralDiagnosisAgent:
                 observe_calls = ()
                 reasoning_call = None
                 receipts = {}
-                calls: list[dict] = []
                 selected_index = 0
+                recorded_outcomes: set[str] = set()
+
+                def save_result(result: dict, detached: dict | None = None) -> None:
+                    call_id = result["call_id"]
+                    if call_id in recorded_outcomes:
+                        return
+                    index = next(i for i, call in enumerate(calls) if call["id"] == call_id)
+                    message = tool_result(call_id, result)
+                    if detached is not None:
+                        message["detached_feedback"] = {
+                            **{key: value for key, value in detached.items() if key != "windows"},
+                            "window_source_refs": [
+                                {key: value for key, value in window.items() if key != "text"}
+                                for window in detached.get("windows", ())
+                            ],
+                        }
+                    archive_frame("tool_outcome", delivery.invocation, message, submission_index=index)
+                    recorded_outcomes.add(call_id)
+
+                def save_message(index: int) -> None:
+                    if native_exchange:
+                        msg = native_exchange[index + 1]
+                        call = calls[index]
+                        save_result({"call_id": call["id"], "tool": call["function"]["name"],
+                                     **loads(msg["content"])})
+
                 delivery = ModelDelivery(
                     "diagnosis.general", invocation, confirm,
                     allow_pool_batch=(
@@ -805,9 +933,15 @@ class GeneralDiagnosisAgent:
                     on_dispatch=lambda current, results, call_id: evidence_dispatch(current, call_id, results),
                     on_release=evidence_release,
                     on_transport_rejection=evidence_transport_rejected,
-                    recent=recent, known_tools=known_tools, authorize_wire=authorize_wire,
-                    annotate=annotate_wire, validate_material=authorize_wire_material,
+                    authorize_wire=authorize_wire, annotate=annotate_wire, validate_material=authorize_wire_material,
                     actor=delivery_actor,
+                    history=tuple(history) if native else None,
+                    current_tool_ids=tuple(item["tool_call_id"] for item in previous[1:]) if native else None,
+                    authorize_current=(
+                        (lambda: verify_dependencies(previous_dependencies)) if previous else None
+                    ),
+                    on_response=on_response if native else None,
+                    on_sent=on_sent if native else None,
                 )
 
                 def retry(
@@ -857,11 +991,15 @@ class GeneralDiagnosisAgent:
                         ]
                     _expose_native_actions(payload, delivery, tools, replanning_paths=paths,
                                            settle_delivery=settle_delivery)
-                    known_tools.update(tool["function"]["name"] for tool in tools)
                     current_message = {"role": "user", "content": to_json(project(payload)).decode()}
-                    messages = [*native_exchange, current_message]
-                    if not managed and delivery.prepare is not None:
-                        messages = delivery.prepare(messages, lambda _: True)
+                    messages = [*previous, current_message]
+                    if not managed:
+                        messages = delivery.prepare_native_current(messages)
+                        if delivery.prepare is not None:
+                            messages = delivery.prepare(messages, lambda _: True)
+                        messages = delivery.render(messages)
+                        delivery.check_wire_authority(messages)
+                        delivery.record_wire(messages)
                         delivery.dispatch(messages)
                     message = await invoke_with_delivery(
                         self._model.propose_tools(
@@ -870,11 +1008,15 @@ class GeneralDiagnosisAgent:
                         delivery, messages, managed=managed, native=True,
                     )
                     native_exchange = []
+                    if received is None:
+                        delivery.record_response(message)
+                    assert received is not None
+                    message = received
+                    producing_invocation = delivery.invocation
+                    proposal_dependencies = dict(response_dependencies)
                     from anthill.diagnosis.agents.native_tools import (
-                        rejected_exchange,
                         skipped_native_calls,
                         tool_calls,
-                        tool_result,
                     )
                     calls = tool_calls(message)
                     try:
@@ -888,7 +1030,12 @@ class GeneralDiagnosisAgent:
                             rejected=receipts,
                         )
                     except ModelCallFailed as exc:
-                        native_exchange = rejected_exchange("Previous diagnosis action.", message, calls, exc)
+                        rejected = [receipts.get(call["id"]) or {
+                            "call_id": call["id"], **error_result(exc, tool=call["function"]["name"]),
+                        } for call in calls]
+                        native_exchange = [message, *(tool_result(row["call_id"], row) for row in rejected)]
+                        for row in rejected:
+                            save_result(row)
                         raise
                     if stop_code is None and awaiting_material and not replanning and (
                         delivery_stop := required_stop()
@@ -909,9 +1056,11 @@ class GeneralDiagnosisAgent:
                                 "response_calls": len(calls), "executed": 0, "results": results,
                             })
                             native_exchange = [
-                                {"role": "user", "content": "Previous diagnosis action."}, message,
+                                message,
                                 *(tool_result(row["call_id"], row) for row in results),
                             ]
+                            for row in results:
+                                save_result(row)
                             admission_feedback = correction = None
                             continue
                         stop_code = delivery_stop
@@ -988,9 +1137,11 @@ class GeneralDiagnosisAgent:
                                 "selected_call_id": calls[selected_index]["id"], "skipped": skipped,
                             })
                     native_exchange = [
-                        {"role": "user", "content": "Previous diagnosis action."}, message,
+                        message,
                         *(tool_result(call["id"], receipts.get(call["id"], {})) for call in calls),
                     ]
+                    for row in receipts.values():
+                        save_result(row)
                 else:
                     if not managed and delivery.prepare is not None:
                         payload = delivery.prepare(payload, lambda _: True)
@@ -1004,6 +1155,11 @@ class GeneralDiagnosisAgent:
             except BudgetExceeded:
                 return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", "LLM call budget exhausted.")
             except ModelCallFailed as exc:
+                if native and received is not None and not calls:
+                    record_interaction("diagnosis_interaction_protocol", {
+                        "role": "diagnosis.general", "actor": delivery_actor,
+                        "invocation": delivery.invocation, "code": exc.code,
+                    })
                 if str(exc).startswith("INVALID_MODEL_OUTPUT:"):
                     admission_feedback = None if native_exchange else f"Correct the previous action. {exc}"
                     details = exc.detail or ({
@@ -1036,6 +1192,7 @@ class GeneralDiagnosisAgent:
                         "issue": reasoning_issue, "code": reasoning_issue.get("code"),
                     }),
                 }
+                save_result(receipts[call_id])
                 if reasoning_issue is not None:
                     receipts.update({
                         call["id"]: {
@@ -1052,6 +1209,7 @@ class GeneralDiagnosisAgent:
                 results = execute_pool_batch(
                     pool_calls, revision, delivery.invocation,
                     any(row["status"] == "REJECTED" for row in receipts.values()),
+                    save_result,
                 )
                 receipts.update({row["call_id"]: row for row in results})
             if observe_calls:
@@ -1059,13 +1217,15 @@ class GeneralDiagnosisAgent:
                 results = await execute_observe_batch(
                     observe_calls, revision, delivery.invocation,
                     any(row["status"] == "REJECTED" for row in receipts.values()),
+                    save_result,
                 )
                 receipts.update({row["call_id"]: row for row in results})
 
             if pool_calls or observe_calls or reasoning_call is not None:
                 for index, call in enumerate(calls):
                     if call["id"] in receipts:
-                        native_exchange[index + 2] = tool_result(call["id"], receipts[call["id"]])
+                        native_exchange[index + 1] = tool_result(call["id"], receipts[call["id"]])
+                        save_result(receipts[call["id"]])
 
             if pool_calls or observe_calls or reasoning_call is not None and len(calls) > 1:
                 if pool_calls or observe_calls or reasoning_issue is not None:
@@ -1119,7 +1279,7 @@ class GeneralDiagnosisAgent:
                     "code": admission_feedback.get("code") if isinstance(admission_feedback, dict) else None,
                     **({"issue": admission_feedback} if admission_feedback is not None else {}),
                 }
-                native_exchange[selected_index + 2] = tool_result(call_id, receipt)
+                native_exchange[selected_index + 1] = tool_result(call_id, receipt)
                 if reasoning_call is not None:
                     receipts[call_id] = {
                         **receipt, "call_id": call_id, "tool": calls[selected_index]["function"]["name"],
@@ -1132,6 +1292,7 @@ class GeneralDiagnosisAgent:
                         "results": [receipts[call["id"]] for call in calls],
                     })
             if admission_feedback is not None:
+                save_message(selected_index)
                 issue = admission_feedback if isinstance(admission_feedback, dict) else {}
                 reason = str(issue.get("reason", admission_feedback))
                 code = str(issue.get("code", reason.partition(":")[0]))
@@ -1212,47 +1373,70 @@ class GeneralDiagnosisAgent:
             if isinstance(action, (ConcludeAction, PartialAction, AbstainAction)):
                 decision = DiagnosisTurn(action=action).decision
                 summary = action.reason if isinstance(action, AbstainAction) else action.summary
+                if native_exchange:
+                    call_id = calls[selected_index]["id"]
+                    native_exchange[selected_index + 1] = tool_result(call_id, {
+                        "status": "COMPLETED", "executed": True, "committed": True,
+                        "decision": decision.value,
+                    })
+                    save_message(selected_index)
                 return DiagnosisStop(action.kind, summary, decision, trigger=stop_code)
-            if isinstance(action, VerifyOpenAction):
-                if verify_hypothesis is None:
-                    raise RuntimeError("Verification dispatcher is unavailable")
-                feedback = await verify_hypothesis(action)
-            elif isinstance(action, ReviseScopeAction):
-                feedback = await revise_scope(action.to_scope_expansion_request(
-                    request_id=f"scope-req:{pack.case_id}:{revision}",
-                    goal_id=f"diagnosis:{pack.case_id}", case_id=pack.case_id,
-                    current_scope_ref=pack.investigation_scope.scope_id,
-                    base_revision=pack.investigation_scope.revision,
-                ))
-            elif isinstance(action, ReadNetworkDiagnosisAction):
-                if read_network is None:
-                    raise RuntimeError("Diagnosis read dispatcher is unavailable")
-                await read_network(action.request)
-                feedback = None
-            elif isinstance(action, ReadCliDiagnosisAction):
-                if read_cli is None:
-                    raise RuntimeError("Diagnosis CLI read dispatcher is unavailable")
-                await read_cli(action.request)
-                feedback = None
-            elif isinstance(action, LoadSkillDiagnosisAction):
-                if load_skill is None:
-                    raise RuntimeError("Skill loader dispatcher is unavailable")
-                load_skill(action.request)
-                feedback = None
-            elif isinstance(action, InspectEvidenceDiagnosisAction):
-                if inspect_evidence is None:
-                    raise RuntimeError("Evidence access dispatcher is unavailable")
-                inspect_evidence(action.request)
-                feedback = None
-            elif isinstance(action, DelegateScopingAction):
-                if delegate_scoping is None:
-                    raise RuntimeError("Scoping dispatcher is unavailable")
-                await delegate_scoping(action.goal)
-                feedback = None
-            elif isinstance(action, CognitionRecorded):
-                feedback = None
+            actual_outcome = {}
+            try:
+                if isinstance(action, VerifyOpenAction):
+                    if verify_hypothesis is None:
+                        raise RuntimeError("Verification dispatcher is unavailable")
+                    feedback = await verify_hypothesis(action)
+                elif isinstance(action, ReviseScopeAction):
+                    feedback = await revise_scope(action.to_scope_expansion_request(
+                        request_id=f"scope-req:{pack.case_id}:{revision}",
+                        goal_id=f"diagnosis:{pack.case_id}", case_id=pack.case_id,
+                        current_scope_ref=pack.investigation_scope.scope_id,
+                        base_revision=pack.investigation_scope.revision,
+                    ))
+                    changed = feedback.startswith("SCOPE_REVISED:")
+                    actual_outcome = {
+                        "status": "COMMITTED" if changed else "NO_CHANGE" if feedback == "SCOPE_UNCHANGED"
+                                  else "REJECTED",
+                        "committed": changed, "scope_outcome": feedback,
+                    }
+                elif isinstance(action, ReadNetworkDiagnosisAction):
+                    if read_network is None:
+                        raise RuntimeError("Diagnosis read dispatcher is unavailable")
+                    await read_network(action.request)
+                    feedback = None
+                elif isinstance(action, ReadCliDiagnosisAction):
+                    if read_cli is None:
+                        raise RuntimeError("Diagnosis CLI dispatcher is unavailable")
+                    await read_cli(action.request)
+                    feedback = None
+                elif isinstance(action, LoadSkillDiagnosisAction):
+                    if load_skill is None:
+                        raise RuntimeError("Skill loader dispatcher is unavailable")
+                    skill_status = load_skill(action.request)
+                    if skill_status is not None:
+                        actual_outcome = {"status": skill_status, "committed": skill_status == "LOADED"}
+                    feedback = None
+                elif isinstance(action, InspectEvidenceDiagnosisAction):
+                    if inspect_evidence is None:
+                        raise RuntimeError("Evidence access dispatcher is unavailable")
+                    inspect_evidence(action.request)
+                    feedback = None
+                elif isinstance(action, DelegateScopingAction):
+                    if delegate_scoping is None:
+                        raise RuntimeError("Scoping dispatcher is unavailable")
+                    await delegate_scoping(action.goal)
+                    feedback = None
+                elif isinstance(action, CognitionRecorded):
+                    feedback = None
+            except (Exception, CancelledError):
+                if native_exchange and reasoning_call is None:
+                    call = calls[selected_index]
+                    save_result({"call_id": call["id"], "tool": call["function"]["name"],
+                                 "status": "UNCONFIRMED", "code": "ACTION_INTERRUPTED"})
+                raise
             if native_exchange and reasoning_call is None:
-                native_exchange[selected_index + 2]["content"] = to_json({
+                native_exchange[selected_index + 1]["content"] = to_json({
                     "status": "admitted", "executed": True, "committed": True,
                     **action_receipt(action),
                     **({
@@ -1260,7 +1444,14 @@ class GeneralDiagnosisAgent:
                         **({"report_ref": feedback.report_ref} if feedback.report_ref else {}),
                         "status": feedback.execution_outcome,
                         "executed": not feedback.assignment_ref.startswith("unissued:"),
+                        "committed": bool(feedback.report_ref and feedback.agent_reported),
                         "code": feedback.stop_reason,
                     } if isinstance(feedback, VerificationReport) else {}),
+                    **actual_outcome,
                 }).decode()
+                call_id = calls[selected_index]["id"]
+                save_result({
+                    "call_id": call_id, "tool": calls[selected_index]["function"]["name"],
+                    **loads(native_exchange[selected_index + 1]["content"]),
+                }, evidence_input() if isinstance(action, InspectEvidenceDiagnosisAction) else None)
         return DiagnosisStop("SUPERVISOR_TURN_LIMIT", "Supervisor turn limit reached.")

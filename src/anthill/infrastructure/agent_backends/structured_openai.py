@@ -26,9 +26,10 @@ from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import (
     CASE_MODEL_CALL_LIMIT,
     CASE_MODEL_SECONDS,
-    RECENT_INTERACTION_LIMIT,
+    NativeHistoryBatch,
     delivered_reference_identities,
     disclosed_materials,
+    grouped_interaction_archive,
     model_delivery,
     request_material,
     scoping_interaction_archive,
@@ -37,7 +38,9 @@ from anthill.diagnosis.agents.structured import (
 from anthill.diagnosis.agents.validation import invalid_output, schema_issue
 from anthill.diagnosis.agents.validation import validation_detail as _validation_detail
 from anthill.infrastructure.agent_backends.model_debug import (
+    LocalGroupedInteractionArchive,
     LocalModelDebugArchive,
+    _grouped_argument_inspection,
     _unsafe_interaction_value,
 )
 
@@ -170,6 +173,19 @@ class ModelTrace(Protocol):
     def append(self, kind: str, payload: dict[str, JsonValue]) -> None: ...
 
 
+def _unsafe_grouped_assistant(item: dict, api_key: str | None) -> bool:
+    # Do not repair the wire. Inspect a recoverable lexical object under the
+    # same lossless acceptance policy as the private grouped archive.
+    inspected = []
+    for call in item.get("tool_calls") or ():
+        function = call.get("function")
+        raw = function.get("arguments") if isinstance(function, dict) else None
+        if not isinstance(raw, str) or _grouped_argument_inspection(raw, api_key) is not None:
+            return True
+        inspected.append({**call, "function": {**function, "arguments": "{}"}})
+    return _unsafe_interaction_value({**item, "tool_calls": inspected}, api_key)
+
+
 class OpenAIStructuredModel:
     manages_verification_dispatch = True
     manages_model_delivery = True
@@ -224,6 +240,11 @@ class OpenAIStructuredModel:
         """No archive (for example no Case store) has no writable capacity."""
         archive = self._private_scoping_archive(max_records)
         return (0, 0) if archive is None else archive.scoping_interaction_room()
+
+    def grouped_interaction_archive(
+        self, role: str, actor: str,
+    ) -> LocalGroupedInteractionArchive | None:
+        return grouped_interaction_archive(self._trace, self._api_key, role, actor)
 
     def bind_case_budget(self, budget: BudgetLedger, deadline: float) -> None:
         self.budget = budget
@@ -383,35 +404,50 @@ class OpenAIStructuredModel:
 
                 active_delivery = delivery if delivery is not None and delivery.role == role else None
 
-                def rendered(candidate: object, limit: int) -> object:
+                def rendered(
+                    candidate: object,
+                    history_selection: tuple[NativeHistoryBatch, ...] | None = None,
+                ) -> tuple[object, bytes] | None:
                     if isinstance(candidate, list) and active_delivery is not None:
-                        return active_delivery.render(candidate, known_tools={
-                            item["function"]["name"] for item in tools or ()
-                        }, limit=limit)
-                    return candidate
+                        candidate = active_delivery.render(
+                            candidate, history_selection=history_selection,
+                        )
+                    serialized = to_json(candidate)
+                    if len(serialized) > payload_capacity:
+                        return None
+                    if self._context_limit_tokens is not None:
+                        messages = messages_for(candidate, serialized)
+                        # Budget against the actual serial form and output reserve.
+                        request_bytes = len(to_json({"messages": messages, "tools": tools or []}))
+                        framing_tokens = 32 * (1 + len(messages) + len(tools or []))
+                        if request_bytes + framing_tokens + max_output_tokens > self._context_limit_tokens:
+                            return None
+                    return candidate, serialized
 
                 def fit_rendered(candidate: object) -> tuple[object, bytes] | None:
-                    compact = (isinstance(candidate, list) and active_delivery is not None
-                               and active_delivery.recent is not None)
-                    limits = range(RECENT_INTERACTION_LIMIT, 0, -1) if compact else (0,)
-                    for limit in limits:
-                        final = rendered(candidate, limit)
-                        serialized = to_json(final)
-                        if len(serialized) > payload_capacity:
-                            continue
-                        if self._context_limit_tokens is not None:
-                            messages = messages_for(final, serialized)
-                            # Budget against the actual serial form and output reserve.
-                            request_bytes = len(to_json({"messages": messages, "tools": tools or []}))
-                            framing_tokens = 32 * (1 + len(messages) + len(tools or []))
-                            if request_bytes + framing_tokens + max_output_tokens > self._context_limit_tokens:
-                                continue
-                        return final, serialized
-                    return None
+                    if (
+                        isinstance(candidate, list) and active_delivery is not None
+                        and active_delivery.history is not None
+                    ):
+                        if fitted := rendered(candidate):
+                            return fitted
+                        selected: tuple[NativeHistoryBatch, ...] = ()
+                        # Fit whole exchanges; a large newer exchange must not
+                        # make a smaller older exchange impossible to retain.
+                        for batch in reversed(active_delivery.eligible_history):
+                            if rendered(candidate, (batch, *selected)) is not None:
+                                selected = (batch, *selected)
+                        return rendered(candidate, selected)
+                    return rendered(candidate)
 
                 def fits(candidate: object) -> bool:
                     return fit_rendered(candidate) is not None
 
+                if (
+                    isinstance(payload, list) and active_delivery is not None
+                    and active_delivery.history is not None
+                ):
+                    payload = active_delivery.prepare_native_current(payload)
                 if delivery is not None and delivery.role == role and delivery.prepare is not None:
                     payload = delivery.prepare(payload, fits)
                 allow_pool_batch = (
@@ -450,9 +486,13 @@ class OpenAIStructuredModel:
                 def check_authority(actual: list[dict]) -> None:
                     assert active_delivery is not None
                     active_delivery.check_wire_authority(actual)
-                    if active_delivery.initial_native and any(
+                    unsafe_assistant = (
+                        _unsafe_grouped_assistant
+                        if active_delivery.history is not None else _unsafe_interaction_value
+                    )
+                    if active_delivery.explicit_native and any(
                         item.get("role") == "assistant"
-                        and _unsafe_interaction_value(item, self._api_key)
+                        and unsafe_assistant(item, self._api_key)
                         for item in actual
                     ):
                         raise ModelCallFailed(
@@ -461,7 +501,7 @@ class OpenAIStructuredModel:
                         )
 
                 if active_delivery is not None and (
-                    active_delivery.authorize_wire is not None or active_delivery.initial_native
+                    active_delivery.authorize_wire is not None or active_delivery.explicit_native
                 ):
                     check_authority(messages)
                 async def authorize_http(request: httpx.Request) -> None:
@@ -506,7 +546,7 @@ class OpenAIStructuredModel:
                     )
                     evidence_feedback_bytes, raw_bytes = current_feedback_bytes, current_raw_bytes
                     native_sizes: dict[str, JsonValue] = {}
-                    if active_delivery is not None and active_delivery.initial_native:
+                    if active_delivery is not None and active_delivery.explicit_native:
                         users, history_results = disclosed_materials(actual_messages)
                         evidence_feedback_bytes, raw_bytes = _wire_material_sizes((*users, *history_results))
                         native_sizes = {
@@ -549,6 +589,11 @@ class OpenAIStructuredModel:
                         "schema_sha256": sha256(schema_json.encode()).hexdigest(),
                         "payload_sha256": sha256(content).hexdigest(),
                         "input_component_bytes": sizes,
+                        **({
+                            "historical_invocations": [
+                                batch.invocation for batch in active_delivery.sent_history(actual_messages)
+                            ],
+                        } if active_delivery is not None and active_delivery.history is not None else {}),
                         **({"tool_schema_bytes": {
                             tool["function"]["name"]: len(json.dumps(tool, separators=(",", ":")).encode())
                             for tool in tools
@@ -619,7 +664,7 @@ class OpenAIStructuredModel:
                     **binding, "role": role, "request_id_sha256": request_id,
                     "response_id_sha256": response_id, "finish_reason": finish_reason,
                     "reference_identities": delivered_reference_identities(
-                        sent_messages, initial_native=delivery.initial_native,
+                        sent_messages, explicit_native=delivery.explicit_native,
                     ),
                 })
                 delivery.acknowledge(sent_messages)
@@ -729,7 +774,8 @@ class OpenAIStructuredModel:
 
 def _wire_material_sizes(payloads: tuple[dict, ...]) -> tuple[int, int]:
     evidence_feedback = [
-        feedback for item in payloads for node in (item, item.get("context_pack") or {})
+        feedback for item in payloads
+        for node in (item, item.get("context_pack") or item.get("context") or {})
         if isinstance(feedback := node.get("evidence_access_feedback"), dict)
     ]
     raw_bytes = sum(EvidenceAccess.raw_bytes(row) for row in evidence_feedback)

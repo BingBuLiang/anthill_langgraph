@@ -95,11 +95,6 @@ def require_shareable_report_wire(
                 refs.update(readiness.get(key, ()))
     for item in (payload, view, *results):
         include_feedback(item)
-    # Check both actual compact tool results and retained structured identities.
-    for exchange in payload.get("recent_interactions", ()):
-        for action in exchange.get("actions", ()):
-            include_feedback(action.get("result"))
-            refs.update(ref for ref in action.get("refs", ()) if ref.startswith("REPORT:"))
     if refs:
         known = {report.report_ref: report for report in session.completed_reports.values()}
         if any(ref not in known or not report_disclosable(session, known[ref], material)

@@ -41,6 +41,7 @@ from anthill.contracts.observations import ObservationRecord, OutputStream, RawO
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.relations import RouteHintValue
 from anthill.diagnosis.agents.native_tools import project_topology_material
+from anthill.evidence.ledger import InvalidationKind
 from anthill.evidence.observations import observation_version_scope
 from anthill.network.context import semantic_attribute_values
 from anthill.network.cli_topology import (
@@ -410,6 +411,13 @@ class EvidenceAccess:
         row, ref = self.store.authorized_raw_ref(self.case(), observation_id, stream)
         if not self._admits(row):
             raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
+        # A previous receipt or provenance link cannot authorize a capture that
+        # has since been declared unreliable. Ordinary version replacement is
+        # separate; current-only consumers already enforce their own validity.
+        with self.store.transaction(write=False) as tx:
+            if any(event.kind is not InvalidationKind.SUPERSEDED
+                   for event in tx.invalidations(row.case_id, f"ev:{observation_id}:raw-cli")):
+                raise PermissionDenied("EVIDENCE_ARCHIVE_SOURCE_INVALIDATED")
         if self.permits_raw is not None and not self.permits_raw(row, stream):
             if self._epoch(row) == "HISTORICAL":
                 raise ContractViolation("EVIDENCE_ARCHIVE_STALE")

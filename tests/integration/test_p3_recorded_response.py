@@ -1,6 +1,7 @@
 """Read-only contract replay of the four frozen baseline-01 responses."""
 
 import json
+from contextlib import contextmanager
 from hashlib import sha256
 from os import environ
 from pathlib import Path
@@ -180,10 +181,33 @@ async def test_recorded_response_uses_confirmed_historical_scope(
 
     output: OutputSpec = _ctbench_output_spec(archived.task.question)
     case = archived.model_copy(update={"task": archived.task.model_copy(update={"output_spec": output})})
+    archived_store = SimpleNamespace(
+        read_raw_output=lambda _, *args, **kwargs: store.read_raw_output(archived, *args, **kwargs),
+    )
+    if not manual:
+        assert archived.task.output_spec != output
+
+        @contextmanager
+        def archived_prefix_transaction(*, write: bool):
+            # C07 checks the producer against the actual durable Task and journal.
+            # Do not replace the historical Task with the mapped scoring contract.
+            if write:
+                raise ValueError("Cannot write to the frozen baseline replay")
+            with store.transaction(write=False) as tx:
+                def prefix(requested_case_id: str):
+                    assert requested_case_id == case_id
+                    durable_prefix = tx.diagnosis_events(requested_case_id)[:through]
+                    assert durable_prefix == history
+                    return durable_prefix
+
+                yield SimpleNamespace(**(vars(tx) | {"diagnosis_events": prefix}))
+
+        archived_store.transaction = archived_prefix_transaction
+        archived_store.raw_outputs = store.raw_outputs
+
     session = SimpleNamespace(
         case=case, scope=scope, trace=trace, epistemic=state, epochs=epochs, access=access,
-        store=SimpleNamespace(read_raw_output=lambda _, *args, **kwargs:
-                              store.read_raw_output(archived, *args, **kwargs)),
+        store=archived_store,
         committed_observations=list(observations.values()), completed_reports=reports,
         permits_relation_source=permitted, resolve_general_evidence=resolve,
         bind_cognition_version=bind,
@@ -291,7 +315,11 @@ async def test_recorded_response_uses_confirmed_historical_scope(
     if sequence in {15, 17}:
         assert len(args["basis"]) == 6 and all(ref.startswith("span:") for ref in args["basis"])
     assert "CTBENCH_ANSWER_FIELDS" in {row["code"] for row in issue["errors"]}
-    assert not any(row["field"] == "selected[0].reports" for row in issue["errors"])
+    # The genuine old REPORT is present, but cannot certify the separately mapped
+    # scoring Task under the current producer-authority check.
+    assert [row["code"] for row in issue["errors"] if row["field"] == "selected[0].reports"] == [
+        "RCA_INDEPENDENT_HVA_REPORT_REQUIRED",
+    ]
     assert not any(row["field"].startswith("basis[") for row in issue["errors"])
     assert not any(row["field"].startswith("explained_symptoms") for row in issue["errors"])
     assert any(row["code"] == (

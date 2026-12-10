@@ -3,7 +3,7 @@
 import json
 import test_runtime_p01 as runtime
 
-from gda_fixtures import sdk_feedback
+from test_realignment_p2_native_history import _verify_private_frame
 
 from anthill.contracts.enums import CaseStatus
 
@@ -32,10 +32,23 @@ async def test_native_batch_keeps_candidate_when_a_sibling_call_is_invalid(tmp_p
 
     result, store = await runtime.run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
     assert result.status == CaseStatus.ABSTAINED
-    feedback = sdk_feedback(steps[1]["messages"])
-    assert feedback["call-0"]["code"] == "FORMAL_REF_REQUIRED"
-    [ref] = feedback["call-1"]["created_refs"]
+    outbound = steps[1]["messages"]
+    assert not any(row["role"] in {"assistant", "tool"} for row in outbound)
+    assert "span:test" not in json.dumps(outbound)
+    workbench = json.loads(outbound[-1]["content"])
+    assert workbench["withheld_tool_rejections"] == [
+        {"submission_index": 0, "status": "REJECTED", "code": "FORMAL_REF_REQUIRED"},
+    ]
+    [ref] = workbench["committed_hypothesis_refs"]
     assert ref.startswith("hyp:")
+    frames = {
+        frame["payload"]["tool_call_id"]: json.loads(frame["payload"]["content"])
+        for entry in runtime.events(result, "diagnosis_interaction_tool_outcome")
+        if (frame := _verify_private_frame(tmp_path / "p01.db", entry))
+        and entry["invocation"] == "diagnosis:0"
+    }
+    assert frames["call-0"]["code"] == "FORMAL_REF_REQUIRED"
+    assert frames["call-1"]["created_refs"] == [ref]
     with store.transaction(write=False) as tx:
         [commit] = [event["payload"] for event in tx.diagnosis_events(result.case_id)
                     if event["kind"] == "cognition_committed"]

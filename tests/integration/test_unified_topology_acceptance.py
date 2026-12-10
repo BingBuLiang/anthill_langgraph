@@ -464,13 +464,27 @@ async def test_p2_t12_explicit_current_removal_cascades_without_inventing_absenc
             assert prior[-1]["feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
             return "submit_topology_update", action(refs[target_kind], sources["removed"])
         if step == 9:
-            assert set(prior[-1]["removed_refs"]) == {refs["wire"], refs[target_kind]}
+            assert not prior  # The previous pair's older topology pins no longer resolve.
+            assert payload["interaction_history_omission"]["current_exchange_unavailable"] == 1
+            receipt = payload["context_pack"]["topology_mutation_feedback"]
+            assert receipt == {
+                "status": "COMMITTED", "removed_refs": sorted({refs["wire"], refs[target_kind]}),
+            }
             return "query_topology", path_action()
         path = PathResult.model_validate(prior[-1]["evidence_access_feedback"]["path_result"])
         assert path.completeness == "UNKNOWN" and not path.paths
         return "return_result", {"unresolved": ["Other connections"]}
 
-    result, store, _ = await diagnose(tmp_path, monkeypatch, provide, max_turns=14, directed=True)
+    result, store, replies = await diagnose(tmp_path, monkeypatch, provide, max_turns=14, directed=True)
+    [ack_wire] = [
+        row["wire"] for row in replies if row["role"] == "scoping"
+        and "topology_mutation_feedback" in json.loads(row["wire"]["messages"][-1]["content"])["context_pack"]
+    ]
+    assert not any(
+        call["function"]["name"] == "structure_update"
+        for row in ack_wire["messages"] if row["role"] == "assistant"
+        for call in row.get("tool_calls", ())
+    )
     assert calls == [
         ("CE", connected), ("ISP", connected), ("CE", unrelated), ("CE", removed), ("CE", truncated),
     ]

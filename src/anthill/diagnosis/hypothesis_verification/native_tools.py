@@ -127,5 +127,5 @@ def check_verification_batch(actions: tuple[VerificationAction, ...]) -> None:
         raise tool_failure(
             "INVALID_VERIFICATION_BATCH", "tool_calls",
             "Use up to five independent investigations and at most one cognition update. "
-            "Submit REPORT and authorization requests separately.",
+            "Submit REPORT, scope expansion, and discovery requests separately.",
         )

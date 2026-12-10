@@ -1,7 +1,8 @@
 """Verification planning interface and deterministic fake."""
 
-from collections import deque
-from collections.abc import Callable
+from collections import Counter, deque
+from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from json import loads
@@ -38,7 +39,7 @@ from anthill.diagnosis.agents.native_tools import (
     project_workbench,
     suppress_delivered_fact_duplicates,
     exposed_tools,
-    rejected_exchange,
+    error_result,
     tool_calls,
     tool_failure,
     tool_result,
@@ -47,6 +48,7 @@ from anthill.diagnosis.agents.native_tools import (
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import (
     ModelDelivery,
+    NativeHistoryBatch,
     StructuredModel,
     VerificationModelCall,
     invoke_with_delivery,
@@ -119,6 +121,9 @@ class ModelVerificationPlanner:
         investigation_targets: Callable[[], tuple] | None = None,
         preflight_reads: Callable[[VerificationAction, bool], None] = lambda *_: None,
         prepare_closing_report: Callable[[ReportVerification, int], VerificationReport] | None = None,
+        bind_history: Callable[[dict, tuple[dict, ...]], Callable[[], None]] | None = None,
+        require_private_history: bool = False,
+        detached_feedback: Callable[[str], dict | None] = lambda _: None,
     ) -> None:
         if structured_retries < 0:
             raise ValueError("structured_retries must be non-negative")
@@ -153,10 +158,21 @@ class ModelVerificationPlanner:
         self._evidence_release = evidence_release
         self._evidence_cleanup = evidence_cleanup
         self._structured_retries = structured_retries
-        self._exchange: list[dict] = []
-        self._recent: list[dict] = []
-        self._known_tools: set[str] = set()
+        self._actor = assignment.assignment_ref
+        self._archive = getattr(model, "grouped_interaction_archive", lambda *_: None)(
+            "diagnosis.verifier", self._actor,
+        )
+        self._require_private_history = require_private_history
+        self._bind_history = bind_history
+        self._detached_feedback = detached_feedback
+        self._archive_failure: ModelCallFailed | None = None
+        self._history: list[NativeHistoryBatch] = []
+        self._dependencies: dict[str, dict[tuple[str, str], Callable[[], None]]] = {}
+        self._current: tuple[dict, ...] = ()
+        self._current_invocation: str | None = None
         self._pending_message: dict | None = None
+        self._pending_invocation: str | None = None
+        self._terminal_call: tuple[str, str] | None = None
         self._pending_actions: deque[tuple[str, VerificationAction]] = deque()
         self._active_call: str | None = None
         self._batch_results: dict[str, dict] = {}
@@ -167,20 +183,76 @@ class ModelVerificationPlanner:
     def active_call_id(self) -> str | None:
         return self._active_call
 
+    def _archive_frame(self, kind: str, invocation: str, payload: dict, **extra) -> dict:
+        binding = {"invocation": invocation, "role": "diagnosis.verifier", "actor": self._actor, **extra}
+        if self._archive is None and not self._require_private_history:
+            return {}
+        record = (self._archive.append(kind, binding, payload) if self._archive is not None
+                  else {"status": "UNAVAILABLE"})
+        self._record("verification_interaction_" + kind, {**binding, "record": record})
+        if record["status"] not in {"SAVED", "SAVED_WITH_OMISSION"}:
+            raise self._fail_archive()
+        return record
+
+    def _fail_archive(self) -> ModelCallFailed:
+        if self._archive_failure is None:
+            self._archive_failure = ModelCallFailed(
+                "VERIFICATION_INTERACTION_ARCHIVE_FAILED", code="VERIFICATION_INTERACTION_ARCHIVE_FAILED",
+                stage="HOST_EXECUTION",
+            )
+        return self._archive_failure
+
+    @property
+    def interaction_archive_failed(self) -> bool:
+        return self._archive_failure is not None
+
+    def _record_outcome(
+        self, invocation: str, call_id: str, result: dict, *, detached: dict | None = None,
+    ) -> None:
+        message = tool_result(call_id, result)
+        if detached is not None:
+            message["detached_feedback"] = detached
+        try:
+            self._archive_frame("tool_outcome", invocation, message, tool_call_id=call_id)
+        except ModelCallFailed:
+            # The business action has already happened. Do not erase its normal
+            # journal entry; the worker stops before another action or dispatch.
+            pass
+
     def note_action_result(self, result: dict) -> None:
         if self._active_call is None:
             return
+        assert self._pending_invocation is not None
         self._batch_results[self._active_call] = result
+        if result["status"] == "STOPPED":
+            self._terminal_call = self._pending_invocation, self._active_call
+        else:
+            self._record_outcome(
+                self._pending_invocation, self._active_call, result,
+                detached=self._detached_feedback(self._active_call),
+            )
         self._active_call = None
         if not self._pending_actions:
             self.finish_batch()
+
+    def note_report_settlement(self, report: VerificationReport | None) -> None:
+        if self._terminal_call is None:
+            return
+        invocation, call_id = self._terminal_call
+        self._terminal_call = None
+        result = (
+            {"status": "COMMITTED", "executed": True, "report": report.model_dump(mode="json")}
+            if report is not None else {"status": "INTERRUPTED", "committed": False}
+        )
+        self._record_outcome(invocation, call_id, result)
+        self._current, self._current_invocation = (), None
 
     def reject_dependent_report(self) -> None:
         if any(isinstance(action, ReportVerification) for _, action in self._pending_actions):
             self.finish_batch("VERIFICATION_UPDATE_REJECTED")
 
     def take_pending_action(self) -> VerificationAction | None:
-        if not self._pending_actions:
+        if not self._pending_actions or self.interaction_archive_failed:
             return None
         self._active_call, action = self._pending_actions.popleft()
         return action
@@ -188,30 +260,70 @@ class ModelVerificationPlanner:
     def finish_batch(self, reason: str = "VERIFICATION_BATCH_INTERRUPTED") -> None:
         if self._pending_message is None:
             return
-        message = self._pending_message
-        results = [
-            (call["id"], self._batch_results.get(call["id"], {
-                "status": "SKIPPED", "executed": False, "code": reason,
-            }))
-            for call in message["tool_calls"]
-        ]
-        self._exchange = [
-            {"role": "user", "content": "Previous verification response."},
-            message, *(tool_result(call_id, result) for call_id, result in results),
-        ]
+        message, invocation = self._pending_message, self._pending_invocation
+        assert invocation is not None
+        try:
+            calls = tool_calls(message)
+        except ModelCallFailed as failure:
+            # Keep the original in the archive. A malformed provider envelope
+            # cannot participate in an SDK-native assistant/tool pair.
+            self._record("verification_interaction_unpairable", {
+                "assignment_ref": self._actor, "invocation": invocation, "code": failure.code,
+            })
+            calls = []
+        results = []
+        for call in calls:
+            call_id = call["id"]
+            if call_id not in self._batch_results:
+                result = {"status": "SKIPPED", "executed": False, "code": reason}
+                self._record_outcome(invocation, call_id, result)
+            else:
+                result = self._batch_results[call_id]
+            results.append((call_id, result))
+        self._current = (message, *(tool_result(cid, result) for cid, result in results)) if results else ()
+        self._current_invocation = invocation if results else None
         self._record("native_tool_batch", {
-            "role": "diagnosis.verifier", "invocation": self.last_invocation,
+            "role": "diagnosis.verifier", "invocation": invocation, "assignment_ref": self._actor,
             "results": [{"call_id": call_id, "status": result["status"]}
                         for call_id, result in results],
         })
         self._pending_message = None
+        self._pending_invocation = None
         self._pending_actions.clear()
         self._batch_results.clear()
         self._active_call = None
 
+    @staticmethod
+    def _verify_dependencies(dependencies: dict[tuple[str, str], Callable[[], None]]) -> None:
+        for check in dependencies.values():
+            check()
+
+    def _reject_response(self, failure: ModelCallFailed, rejected: dict[str, dict]) -> None:
+        assert self._pending_message is not None and self._pending_invocation is not None
+        raw_calls = self._pending_message.get("tool_calls")
+        calls = [row for row in raw_calls if isinstance(row, dict)] if isinstance(raw_calls, list) else []
+        # Even an invalid provider batch can have uniquely identified calls.
+        # Never attach a result to a missing/ambiguous ID or replay that batch.
+        ids = Counter(row["id"] for row in calls if isinstance(row.get("id"), str) and row["id"].strip())
+        for call in calls:
+            call_id = call.get("id")
+            if not isinstance(call_id, str) or ids[call_id] != 1 or call_id in self._batch_results:
+                continue
+            function = call.get("function")
+            name = function.get("name") if isinstance(function, dict) else None
+            result = rejected.get(call_id) or error_result(failure, tool=name if isinstance(name, str) else None)
+            result["executed"] = False
+            self._batch_results[call_id] = result
+            self._record_outcome(self._pending_invocation, call_id, result)
+
     async def propose_next(
         self, goal: VerificationGoal, progress: VerificationProgress
     ) -> VerificationAction | VerificationReport:
+        if self._archive_failure is not None:
+            raise self._archive_failure
+        if self._require_private_history and self._archive is None:
+            self._record("verification_interaction_archive_unavailable", {"assignment_ref": self._actor})
+            raise self._fail_archive()
         if (goal.case_id, goal.goal_id) != (
             self._assignment.goal.case_id, self._assignment.goal.goal_id,
         ):
@@ -257,23 +369,21 @@ class ModelVerificationPlanner:
                 if correction:
                     payload["schema_feedback"] = correction
                 project = getattr(self._model, "project_payload", lambda value: value)
-                return [*self._exchange, {"role": "user", "content": to_json(project(payload)).decode()}]
+                return [*deepcopy(previous), {"role": "user", "content": to_json(project(payload)).decode()}]
 
             def project_evidence(wire: object, fits: Callable[[object], bool]) -> object:
                 assert isinstance(wire, list) and self._evidence_prepare is not None
                 project = getattr(self._model, "project_payload", lambda value: value)
                 payload = loads(wire[-1]["content"])
-                results = {
-                    message["tool_call_id"]: loads(message["content"])
-                    for message in wire if message["role"] == "tool"
-                }
+                current_wires = delivery.current_wire_results(wire)
+                results = {row["tool_call_id"]: loads(row["content"]) for row in current_wires}
 
                 def encode(current: dict) -> list[dict]:
-                    return [
-                        {**message, "content": to_json(project(results[message["tool_call_id"]])).decode()}
-                        if message["role"] == "tool" else message
-                        for message in wire[:-1]
-                    ] + [{**wire[-1], "content": to_json(project(current)).decode()}]
+                    messages = list(wire)
+                    for i, row in enumerate(current_wires, len(wire) - len(current_wires) - 1):
+                        messages[i] = {**row, "content": to_json(project(results[row["tool_call_id"]])).decode()}
+                    messages[-1] = {**wire[-1], "content": to_json(project(current)).decode()}
+                    return messages
 
                 windows = self._evidence_prepare(
                     payload, results, call.call_id, lambda current: fits(encode(current)),
@@ -325,7 +435,6 @@ class ModelVerificationPlanner:
                     scope_expansion=self._scope_expansion_available(),
                 )
                 exposed = exposed_tools(tools)
-                self._known_tools.update(exposed)
                 correction = self._correction_text(corrections)
                 call = VerificationModelCall(
                     call_id=f"llm:{uuid4().hex}", case_id=goal.case_id, goal_id=goal.goal_id,
@@ -335,11 +444,60 @@ class ModelVerificationPlanner:
                     correction_bytes=len(correction.encode()),
                 )
                 instructions = ""
-                token = verification_model_call.set(call)
+                previous = self._current
+                previous_invocation = self._current_invocation
+                previous_dependencies = dict(self._dependencies[previous_invocation]) if previous_invocation else {}
+                if previous and previous_invocation and self._bind_history is not None:
+                    previous_dependencies["outcome", previous_invocation] = self._bind_history(
+                        {"history_assistant": previous[0]},
+                        tuple(loads(row["content"]) for row in previous[1:]),
+                    )
+                sent_current: tuple[dict, ...] = ()
+                response_dependencies: dict[tuple[str, str], Callable[[], None]] = {}
+
+                def on_sent(actual: Sequence[dict]) -> None:
+                    nonlocal sent_current
+                    current, results = delivery.current_material(actual)
+                    wire_results = delivery.current_wire_results(actual)
+                    response_dependencies.clear()
+                    for old in delivery.sent_history(actual):
+                        response_dependencies.update(self._dependencies[old.invocation])
+                    if wire_results and previous_invocation:
+                        sent_current = tuple(deepcopy(actual[-len(wire_results) - 2:-1]))
+                        self._archive_frame(
+                            "tools_sent", previous_invocation, {"messages": list(wire_results)},
+                            sent_invocation=delivery.invocation,
+                        )
+                        response_dependencies.update(previous_dependencies)
+                    if self._bind_history is not None:
+                        response_dependencies["input", delivery.invocation] = self._bind_history(current, results)
+
+                def on_response(message: dict) -> None:
+                    public = {key: value for key, value in message.items()
+                              if key in {"role", "content", "tool_calls", "refusal", "name"}}
+                    saved = self._archive_frame("assistant_received", delivery.invocation, public, round=progress.rounds)
+                    self._pending_message = {key: value for key, value in public.items()
+                                             if key not in saved.get("omitted_fields", ())}
+                    self._pending_invocation = delivery.invocation
+                    self._dependencies[delivery.invocation] = dict(response_dependencies)
+
                 def confirm(current: dict, results: tuple[dict, ...], invocation: str) -> None:
                     nonlocal confirmed
                     confirmed = True
                     self._evidence_delivered(current, results, invocation)
+                    if previous and previous_invocation:
+                        frames = sent_current or previous
+                        dependencies = dict(previous_dependencies)
+                        if sent_current and self._bind_history is not None:
+                            dependencies["delivery", previous_invocation] = self._bind_history(
+                                {"history_assistant": frames[0]}, tuple(loads(row["content"]) for row in frames[1:]),
+                            )
+                        self._dependencies[previous_invocation] = dependencies
+                        self._history.append(NativeHistoryBatch(
+                            previous_invocation, frames,
+                            lambda: self._verify_dependencies(dependencies), actor=self._actor,
+                        ))
+                        self._current, self._current_invocation = (), None
                     for result in results:
                         report = result.get("discovery_report")
                         if isinstance(report, dict) and "delegation_id" in report:
@@ -354,19 +512,26 @@ class ModelVerificationPlanner:
                     on_dispatch=self._evidence_dispatch,
                     on_release=self._evidence_release,
                     prepare=project_evidence if self._evidence_prepare is not None else None,
-                    recent=self._recent, known_tools=self._known_tools,
                     authorize_wire=self._check_dispatch, annotate=self._annotate_wire,
                     validate_material=self._authorize_wire_material,
-                    actor=call.assignment_ref,
+                    actor=self._actor, history=tuple(self._history),
+                    current_tool_ids=tuple(row["tool_call_id"] for row in previous[1:]),
+                    authorize_current=lambda: self._verify_dependencies(previous_dependencies),
+                    on_response=on_response, on_sent=on_sent,
                 )
+                token = verification_model_call.set(call)
+                rejected: dict[str, dict] = {}
                 try:
                     admitted_report = None
                     messages = []
                     if not getattr(self._model, "manages_verification_dispatch", False):
-                        messages = prepare()
+                        messages = delivery.prepare_native_current(prepare())
                         if delivery.prepare is not None:
                             messages = delivery.prepare(messages, lambda _: True)
                         instructions = call.instructions()
+                        messages = delivery.render(messages)
+                        delivery.check_wire_authority(messages)
+                        delivery.record_wire(messages)
                         dispatch()
                         call.dispatched = True
                         delivery.dispatch(messages)
@@ -375,55 +540,53 @@ class ModelVerificationPlanner:
                         delivery, messages,
                         managed=getattr(self._model, "manages_model_delivery", False), native=True,
                     )
-                    self._exchange = []
                     calls = tool_calls(response)
-                    rejected = {}
                     observes = any(row["function"]["name"] == "observe" for row in calls)
-                    try:
-                        actions = validate_native_actions(
-                            calls, exposed, verification_native_action,
-                            first_action=True, role="verification",
-                            case_id=goal.case_id, capabilities=self._read_capabilities,
-                            audit=lambda data, invocation=call.call_id: self._record(
-                                "native_tool_arguments", {
-                                    **binding, "invocation": invocation, **data,
-                                },
-                            ),
-                            check_batch=check_verification_batch,
-                            rejected=rejected,
-                            preflight=lambda item: self._check_batch_item(item, observes),
-                        )
-                        if len(actions) == 1:
-                            check_verification_batch(actions)
-                        if progress.closing_reason and self._prepare_closing_report:
-                            if len(actions) != 1:
-                                raise tool_failure(
-                                    "INVALID_VERIFICATION_BATCH", "tool_calls", "Submit report alone.",
-                                )
-                            [submission] = actions
-                            assert isinstance(submission, ReportVerification)
-                            self.last_invocation = call.call_id
-                            self._active_call = calls[0]["id"]
-                            try:
-                                admitted_report = self._prepare_closing_report(
-                                    submission, progress.rounds,
-                                )
-                            except ReferenceIssue as issue:
-                                raise ModelCallFailed(
-                                    issue.code, code=issue.code, stage="HOST_ADMISSION",
-                                    retryable=True, detail=({
-                                        **issue.feedback(), "stage": "HOST_ADMISSION",
-                                        "error_type": issue.code, "constraint": issue.code,
-                                        "message": issue.guidance, "retryable": True,
-                                    },),
-                                ) from None
-                            finally:
-                                self._active_call = None
-                    except ModelCallFailed as failure:
-                        self._exchange = rejected_exchange("Previous verification action.", response, calls, failure)
-                        raise
-                    self._pending_message = response
+                    actions = validate_native_actions(
+                        calls, exposed, verification_native_action,
+                        first_action=True, role="verification",
+                        case_id=goal.case_id, capabilities=self._read_capabilities,
+                        audit=lambda data, invocation=call.call_id: self._record(
+                            "native_tool_arguments", {
+                                **binding, "invocation": invocation, **data,
+                            },
+                        ),
+                        check_batch=check_verification_batch,
+                        rejected=rejected,
+                        preflight=lambda item: self._check_batch_item(item, observes),
+                    )
+                    if len(actions) == 1:
+                        check_verification_batch(actions)
+                    if progress.closing_reason and self._prepare_closing_report:
+                        if len(actions) != 1:
+                            raise tool_failure(
+                                "INVALID_VERIFICATION_BATCH", "tool_calls", "Submit report alone.",
+                            )
+                        [submission] = actions
+                        assert isinstance(submission, ReportVerification)
+                        self.last_invocation = call.call_id
+                        self._active_call = calls[0]["id"]
+                        try:
+                            admitted_report = self._prepare_closing_report(
+                                submission, progress.rounds,
+                            )
+                        except ReferenceIssue as issue:
+                            raise ModelCallFailed(
+                                issue.code, code=issue.code, stage="HOST_ADMISSION",
+                                retryable=True, detail=({
+                                    **issue.feedback(), "stage": "HOST_ADMISSION",
+                                    "error_type": issue.code, "constraint": issue.code,
+                                    "message": issue.guidance, "retryable": True,
+                                },),
+                            ) from None
+                        finally:
+                            self._active_call = None
                     self._batch_results.update(rejected)
+                    for rejected_id, result in rejected.items():
+                        self._record_outcome(call.call_id, rejected_id, result)
+                    if self._archive_failure is not None:
+                        self.finish_batch(self._archive_failure.code)
+                        raise self._archive_failure
                     self._pending_actions.extend(sorted(
                         ((tool["id"], action) for tool, action in zip(calls, actions, strict=True)
                          if action is not None),
@@ -432,6 +595,12 @@ class ModelVerificationPlanner:
                     action = self.take_pending_action()
                     assert action is not None
                 except ModelCallFailed as failure:
+                    if self._pending_invocation == call.call_id:
+                        if self._archive_failure is None and delivery.confirmed:
+                            self._reject_response(failure, rejected)
+                        self.finish_batch("VERIFICATION_RESPONSE_NOT_CONFIRMED")
+                    if self._archive_failure is not None:
+                        failure = self._archive_failure
                     actual_calls += int(call.dispatched)
                     if delivery.confirmed:
                         self._evidence_cleanup()
@@ -490,7 +659,7 @@ class ModelVerificationPlanner:
                                 "delivered to this assignment. " + _correction_hint(detail)
                             )
                         else:
-                            corrections[signature] = "" if self._exchange else _correction_hint(detail)
+                            corrections[signature] = "" if self._current else _correction_hint(detail)
                         continue
                     if decision == "RETRY_TRANSPORT":
                         transport_retried = True

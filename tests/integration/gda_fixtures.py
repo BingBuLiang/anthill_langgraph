@@ -2,16 +2,13 @@
 
 from json import loads
 
+
 def validate_scripted_turn(schema, payload, data):
     return data if schema is dict else schema.model_validate(data)
 
 
 def sdk_feedback(messages):
     """Read the actual current per-call feedback data from the captured SDK request."""
-    payload = loads(messages[-1]["content"])
-    for row in reversed(payload.get("recent_interactions", ())):
-        if row.get("current_feedback"):
-            return {item["call_id"]: item["result"] for item in row["actions"]}
     # Current native feedback is the exchange immediately before the Workbench.
     # Do not let archived tool messages satisfy these current-delivery assertions.
     last_assistant = next(
@@ -20,8 +17,10 @@ def sdk_feedback(messages):
         len(messages),
     )
     return {
-        message["tool_call_id"]: loads(message["content"])
-        for message in messages[last_assistant + 1:] if message.get("role") == "tool"
+        message["tool_call_id"]: result
+        for message in messages[last_assistant + 1:]
+        if message.get("role") == "tool"
+        and (result := loads(message["content"])).get("delivery_context") != "HISTORICAL_REQUEST"
     }
 
 

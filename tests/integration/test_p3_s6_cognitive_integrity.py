@@ -75,7 +75,7 @@ async def test_l2_skill_preserves_local_facts_and_delivery_uncertainty(s5, tmp_p
                       basis=[status["evidence_ref"]], verdict=assessment, rationale=unresolved),
             ]})]
         if turn == 5:
-            return [("observe", {"device": device, "command": "system-view", "purpose": "Authorization negative."})]
+            return [("observe", {"device": device, "command": "system-view", "purpose": "Check the prohibited CLI boundary."})]
         assert turn == 6
         claims = claim_rows(payload)
         assert claims[local_fact]["evaluations"][0]["status"] == "SUPPORTED"
