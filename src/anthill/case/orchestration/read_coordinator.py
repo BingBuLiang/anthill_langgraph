@@ -145,6 +145,7 @@ class DiagnosisReadCoordinator:
         role: str = "diagnosis.general",
         task_ref: str | None = None,
         available_reads: int | None = None,
+        bind_hypothesis_version: Callable[[str, str], str] | None = None,
     ) -> AdmittedDiagnosisRead:
         session = self.session
         observations = InMemoryObservationStore()
@@ -165,6 +166,7 @@ class DiagnosisReadCoordinator:
                 observations=observations,
                 remaining_seconds=seconds,
                 task_ref=task_ref,
+                bind_hypothesis_version=bind_hypothesis_version,
             )
         except ContractViolation as exc:
             if isinstance(exc.__cause__, ValidationError):
@@ -189,6 +191,7 @@ class DiagnosisReadCoordinator:
         role: str = "diagnosis.general",
         task_ref: str | None = None,
         available_reads: int | None = None,
+        bind_hypothesis_version: Callable[[str, str], str] | None = None,
     ) -> AdmittedDiagnosisRead:
         session = self.session
         observations = InMemoryObservationStore()
@@ -201,6 +204,7 @@ class DiagnosisReadCoordinator:
             observations=observations,
             remaining_seconds=seconds,
             task_ref=task_ref,
+            bind_hypothesis_version=bind_hypothesis_version,
         )
         return self.bind_reusable_read(admitted, proposal.refresh_reason, available_reads=available_reads)
 

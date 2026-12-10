@@ -701,6 +701,10 @@ class ModelVerificationPlanner:
     def _check_batch_item(self, action: VerificationAction, observes: bool) -> None:
         try:
             self._preflight_reads(action, observes)
+        except ReferenceIssue as issue:
+            raise tool_failure(
+                issue.code, issue.field, issue.guidance, stage="HOST_ADMISSION",
+            ) from None
         except (ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
             raise tool_failure(
                 "VERIFICATION_BATCH_READ_NOT_AUTHORIZED", "tool_calls", str(exc),

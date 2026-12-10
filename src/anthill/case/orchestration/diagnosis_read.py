@@ -1,12 +1,12 @@
 """Host admission and L2 processing for a Diagnosis read."""
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
 
-from anthill.case.budget import reservation_key
-from anthill.case.budget import BudgetLedger
+from anthill.case.budget import BudgetLedger, reservation_key
 from anthill.case.orchestration.verification_admission import read_option_key
+from anthill.case.references import ReferenceIssue, canonical_ref
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import ContextEpochs, ReadFeedback
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal
@@ -24,6 +24,7 @@ class AdmittedDiagnosisRead:
     gateway: GatekeepingReadGateway
     observations: InMemoryObservationStore
     reused_from: ReadFeedback | None = None
+    hypothesis_refs: tuple[str, ...] = ()
 
     @property
     def lease(self) -> str:
@@ -112,6 +113,38 @@ def diagnosis_read_request(
     ))
 
 
+def bind_read_hypotheses(
+    refs: tuple[str, ...],
+    authorized: Collection[str],
+    bind_version: Callable[[str, str], str] | None,
+) -> tuple[str, ...]:
+    """Validate each association without changing the native proposal."""
+    accepted = []
+    for i, ref in enumerate(refs):
+        field = f"hypothesis_refs[{i}]"
+        identity = canonical_ref(ref)
+        if identity not in authorized:
+            raise ReferenceIssue(
+                "DIAGNOSIS_READ_UNKNOWN", "HYPOTHESIS", field, "",
+                guidance="Use a hypothesis available to this role or omit the association.",
+            )
+        if ref != identity:
+            stamp = ref.rpartition("@")[2]
+            if not stamp.isascii() or not stamp.isdecimal() or stamp.startswith("0"):
+                raise ReferenceIssue(
+                    "HYPOTHESIS", "WRONG_TYPE", field, "",
+                    guidance="Use the exact delivered version_ref with a positive snapshot version.",
+                )
+            if bind_version is None:
+                raise ReferenceIssue(
+                    "DIAGNOSIS_READ_UNKNOWN", "HYPOTHESIS", field, "",
+                    guidance="This read has no authority to associate a versioned hypothesis.",
+                )
+            identity = bind_version(ref, field)
+        accepted.append(identity)
+    return tuple(dict.fromkeys(accepted))
+
+
 def admit_diagnosis_read(
     *,
     case: CaseRecord,
@@ -123,11 +156,11 @@ def admit_diagnosis_read(
     observations: InMemoryObservationStore,
     remaining_seconds: float | None,
     task_ref: str | None = None,
+    bind_hypothesis_version: Callable[[str, str], str] | None = None,
 ) -> AdmittedDiagnosisRead:
     if remaining_seconds is not None and remaining_seconds <= 0:
         raise ContractViolation("DIAGNOSIS_READ_DEADLINE")
-    if not set(proposal.hypothesis_refs) <= set(hypothesis_refs):
-        raise ContractViolation("DIAGNOSIS_READ_UNKNOWN_HYPOTHESIS")
+    bound = bind_read_hypotheses(proposal.hypothesis_refs, hypothesis_refs, bind_hypothesis_version)
     if not set(proposal.evidence_refs) <= set(visible_evidence_ids):
         raise ContractViolation("DIAGNOSIS_READ_INVALID_EVIDENCE_REF")
     request = diagnosis_read_request(
@@ -137,7 +170,7 @@ def admit_diagnosis_read(
     gateway.validate_request(request)
     if budget is not None and budget.available(BudgetResource.NETWORK_READ) <= 0:
         raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
-    return AdmittedDiagnosisRead(request, gateway, observations)
+    return AdmittedDiagnosisRead(request, gateway, observations, hypothesis_refs=bound)
 
 
 def diagnosis_read_key(
@@ -156,12 +189,12 @@ def admit_cli_read(
     observations: InMemoryObservationStore,
     remaining_seconds: float | None,
     task_ref: str | None = None,
+    bind_hypothesis_version: Callable[[str, str], str] | None = None,
 ) -> AdmittedDiagnosisRead:
     """Validate and admit a general-purpose `read_cli` proposal."""
     if remaining_seconds is not None and remaining_seconds <= 0:
         raise ContractViolation("DIAGNOSIS_READ_DEADLINE")
-    if not set(proposal.hypothesis_refs) <= set(hypothesis_refs):
-        raise ContractViolation("DIAGNOSIS_READ_UNKNOWN_HYPOTHESIS")
+    bound = bind_read_hypotheses(proposal.hypothesis_refs, hypothesis_refs, bind_hypothesis_version)
     raw_request = ReadRequest(
         case_id=case.case_id,
         request_id=f"diagnosis-cli:{case.case_id}:{case.revision + 1}",
@@ -173,4 +206,4 @@ def admit_cli_read(
     request, _ = gateway.admit_cli_request(raw_request)
     if budget is not None and budget.available(BudgetResource.NETWORK_READ) <= 0:
         raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
-    return AdmittedDiagnosisRead(request, gateway, observations)
+    return AdmittedDiagnosisRead(request, gateway, observations, hypothesis_refs=bound)

@@ -376,6 +376,9 @@ class TurnAdmissionService:
         session.bind_cognition_version(ref, field, row.snapshot_version, "HYPOTHESIS")
         return BoundRef(ref=canonical, version=row.snapshot_version)
 
+    def bind_read_hypothesis_version(self, ref: str, field: str) -> str:
+        return self.bind_hypothesis(ref, field).ref
+
     def _admit_action(
         self,
         incoming: DiagnosisAction | DiagnosisProposal,
@@ -576,12 +579,14 @@ class TurnAdmissionService:
                         context,
                         set(session.epistemic.hypothesis_refs),
                         session.read_seconds(),
+                        bind_hypothesis_version=self.bind_read_hypothesis_version,
                     )
                 if isinstance(action, ReadCliDiagnosisAction):
                     admitted_read = self.read_coordinator.prepare_cli_read(
                         action.request,
                         set(session.epistemic.hypothesis_refs),
                         session.read_seconds(),
+                        bind_hypothesis_version=self.bind_read_hypothesis_version,
                     )
                 if isinstance(action, DelegateScopingAction):
                     goal = ScopingGoal(
@@ -647,6 +652,7 @@ class TurnAdmissionService:
                         case_revision=successor.revision,
                         read_request_id=admitted_read.request.request_id,
                         read_role="diagnosis.general",
+                        hypothesis_refs=list(admitted_read.hypothesis_refs),
                     )
                 if isinstance(action, DelegateScopingAction) or turn.verification_goal is not None:
                     payload["case_revision"] = successor.revision
@@ -716,23 +722,6 @@ class TurnAdmissionService:
                     feedback.update(cli_issue)
                 if isinstance(exc, ReferenceIssue):
                     feedback.update(exc.feedback())
-                if feedback["code"] == "DIAGNOSIS_READ_UNKNOWN_HYPOTHESIS":
-                    exploratory = not any(
-                        row.evidence_assessment != "REFUTED"
-                        for row in session.epistemic.summary().hypotheses
-                    )
-                    feedback.update(
-                        field_path="hypothesis_refs",
-                        available_hypothesis_refs=list[JsonValue](sorted(session.epistemic.hypothesis_refs)[:8]),
-                        can_omit_hypothesis_refs=exploratory,
-                        next_step=(
-                            "Local aliases belong to their reasoning transaction. "
-                            "An exploratory read may omit hypothesis_refs. To reference a "
-                            "hypothesis, use its persisted Workbench reference."
-                            if exploratory else
-                            "Use persisted hypothesis refs. Local aliases belong to their transaction."
-                        ),
-                    )
                 if activity is not None and feedback["code"] in {
                     "READ_NOT_AUTHORIZED",
                     "PERMISSION_DENIED",

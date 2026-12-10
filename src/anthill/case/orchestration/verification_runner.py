@@ -23,6 +23,7 @@ from anthill.case.orchestration.context_projector import (
 from anthill.case.orchestration.diagnosis_read import (
     admit_cli_read,
     admit_diagnosis_read,
+    bind_read_hypotheses,
     diagnosis_read_key,
     diagnosis_read_request,
 )
@@ -1083,6 +1084,28 @@ class _VerificationAssignmentSession:
             commit=lambda tx: session.require_current_read_context(tx, ()),
         ))
 
+    def bind_read_hypothesis_version(self, ref: str, field: str) -> str:
+        identity = canonical_ref(ref)
+        binding = next(
+            (target for target in self.goal.target_bindings if target.hypothesis.ref == identity), None,
+        )
+        row = self.runner.session.epistemic.hypothesis(identity)
+        guidance = (
+            "Use the exact version_ref delivered to this assignment, or omit the association."
+        )
+        if binding is None or ref != f"{identity}@{binding.hypothesis.version}":
+            raise ReferenceIssue("HYPOTHESIS", "OUTSIDE_SCOPE", field, "", guidance=guidance)
+        if row is None or (
+            row.mechanism_version != binding.mechanism_version
+            or row.mechanism != binding.mechanism
+            or set(row.fault_targets) != set(binding.fault_targets)
+        ):
+            raise ReferenceIssue(
+                "HYPOTHESIS", "STALE", field, "",
+                guidance="This assignment's bound mechanism is no longer applicable.",
+            )
+        return self.bind_cognition_version(ref, field, binding.hypothesis.version, "HYPOTHESIS")
+
     def preflight_reads(self, action, observes: bool) -> None:
         """Prevent same-response dependencies before any verifier action is executed."""
         session = self.runner.session
@@ -1099,6 +1122,12 @@ class _VerificationAssignmentSession:
                 if not set(query.observation_ids) <= observations:
                     raise PermissionDenied("VERIFICATION_BATCH_OBSERVATION_NOT_VISIBLE")
             return
+        if isinstance(action, (ReadCliAction, ReadNetworkAction)):
+            bind_read_hypotheses(
+                action.request.hypothesis_refs,
+                self.goal.hypothesis_refs,
+                self.bind_read_hypothesis_version,
+            )
         if isinstance(action, ReadCliAction):
             proposal = action.request
             request, _ = self.runner.probe_gw.admit_cli_request(ReadRequest(
@@ -1521,6 +1550,7 @@ class _VerificationAssignmentSession:
                     case=session.case,
                     proposal=action.request,
                     hypothesis_refs=self.goal.hypothesis_refs,
+                    bind_hypothesis_version=self.bind_read_hypothesis_version,
                     budget=None,
                     gateway=gateway,
                     observations=observations,
@@ -1533,6 +1563,7 @@ class _VerificationAssignmentSession:
                     proposal=action.request,
                     visible_evidence_ids={row.evidence_id for row in self.visible_evidence()},
                     hypothesis_refs=self.goal.hypothesis_refs,
+                    bind_hypothesis_version=self.bind_read_hypothesis_version,
                     budget=None,
                     gateway=gateway,
                     observations=observations,
@@ -1644,6 +1675,7 @@ class _VerificationAssignmentSession:
                 "assignment_ref": self.assignment.assignment_ref,
                 "goal_id": self.goal.goal_id,
                 "request": admitted.request.model_dump(mode="json"),
+                "hypothesis_refs": list(admitted.hypothesis_refs),
                 "purpose": read.purpose,
                 "refresh_reason": read.refresh_reason,
             },
