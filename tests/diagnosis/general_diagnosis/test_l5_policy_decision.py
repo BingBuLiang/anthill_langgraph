@@ -163,6 +163,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     monkeypatch.setattr(decision_admission, "require_independent_reports", lambda *args, **kw: None)
     anchor = ResponseAnchor(
         device=DEVICE, object="IMPORT-UPLINK", entry="route-map IMPORT-UPLINK deny 5",
+        fault_kind="INCORRECT",
         evidence=entry.evidence_id, destination=DESTINATION, fault_reason="import-policy",
     )
     payload = {

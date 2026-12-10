@@ -253,7 +253,24 @@ async def replay(args):
 
             for action in response["choices"][0]["message"].get("tool_calls", ()):
                 function = action["function"]
-                function["arguments"] = json.dumps(rebind(json.loads(function["arguments"])), ensure_ascii=False)
+                arguments = json.loads(function["arguments"])
+                if (
+                    case.question_number == 1 and function["name"] == "respond"
+                    and action["id"] == "call_00_AdHlgwhipL0Xgj0TcYOf4228"
+                ):
+                    # Fixed offline positive control only. This captured call
+                    # explicitly names an incorrect IP and its existing line.
+                    # Keep the archive byte-for-byte; this script already rebinds
+                    # the captured arguments for the reconstructed Case.
+                    [selected] = arguments["selected"]
+                    anchor = selected["anchor"]
+                    assert anchor["kind"] == "CONFIGURATION"
+                    assert anchor["fault_reason"] == "interface IP error"
+                    assert anchor["entry"].startswith("ip address ")
+                    arguments = {**arguments, "selected": [
+                        {**selected, "anchor": {**anchor, "fault_kind": "INCORRECT"}},
+                    ]}
+                function["arguments"] = json.dumps(rebind(arguments), ensure_ascii=False)
             requests.append(role)
             dump(args.run_dir / f"{sequence:04d}-request.json", wire)
             dump(args.run_dir / f"{sequence:04d}-response.json", response)

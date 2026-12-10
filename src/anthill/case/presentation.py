@@ -381,6 +381,8 @@ def render_diagnosis_result(
     details = [
         f"Anchor {anchor.hypothesis_ref}: {anchor.device} / {anchor.localization} "
         f"(Evidence ID: {anchor.evidence_ref})"
+        + (" [observed state, not configuration localization]"
+           if anchor.kind == "NON_CONFIGURATION" else "")
         for anchor in anchors
     ]
     details.extend((

@@ -18,6 +18,7 @@ from anthill.ctbench.client import CTBenchClient
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
+from anthill.network.config_scope import explicit_config_view
 from anthill.network.containerlab import LabSnapshot
 from anthill.network.output_session import OutputSession
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
@@ -212,7 +213,21 @@ class CTBenchSession:
                 error = "PERMISSION_DENIED" if reply.status == 403 else "CTBENCH_INVALID_RESPONSE"
 
         if text is not None and command == SCOPED_CONFIG:
+            complete_view = False
             projection = _interface_capture(text)
+            if projection is not None:
+                # A locally extracted excerpt does not by itself prove completeness.
+                # Certify its exact extent from the original capture while still in the
+                # adapter; never disclose the underlying full HTTP capture to the actor.
+                original = text.encode()
+                try:
+                    view = explicit_config_view(
+                        original, f"interface {SCOPED_INTERFACE}", ("vrp", None, False),
+                    )
+                except ValueError:
+                    pass
+                else:
+                    complete_view = original[view.start:view.end] == projection[0].encode()
             if projection is None:
                 text = None
                 error = "CTBENCH_INTERFACE_CAPTURE_MISSING"
@@ -220,6 +235,7 @@ class CTBenchSession:
                 text, start_line, end_line = projection
                 payload["capture_projection"] = {
                     "interface": SCOPED_INTERFACE, "start_line": start_line, "end_line": end_line,
+                    **({"complete_view": True} if complete_view else {}),
                 }
 
         archive_status: ArchiveStatus = "UNAVAILABLE"

@@ -164,6 +164,7 @@ async def test_c07_refutation_authority_is_not_the_recipient_view(tmp_path, monk
                     "hypothesis": collected["hypothesis"], "reports": [collected["support"]],
                     "anchor": {
                         "device": "CE", "object": "FROM-ISP", "entry": CONFIG_LINE,
+                        "fault_kind": "INCORRECT",
                         "evidence": collected["ce_span"],
                     },
                 }],

@@ -176,6 +176,7 @@ async def test_hva_calibrates_report_on_distinct_delivered_material(
                         "anchor": {
                             "device": s5.DEVICE,
                             "object": "router ospf 10",
+                            "fault_kind": "INCORRECT",
                             "entry": ENTRY.strip(),
                             "evidence": configuration,
                             "fault_port": "Ethernet1",

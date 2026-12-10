@@ -247,6 +247,27 @@ def diagnosis_native_tools(payload: dict) -> list[dict]:
         schema["properties"]["decision"] = {"const": decision}
         schema["required"].insert(0, "decision")
         branches.append(schema)
+    definitions["ResponseAnchor"]["allOf"] = [
+        {
+            "if": {"properties": {"kind": {"const": "NON_CONFIGURATION"}}, "required": ["kind"]},
+            "then": {"properties": {
+                "fault_kind": {"type": "null"}, "expected_spec": {"type": "null"},
+                "entry": {"type": "string"},
+            }},
+            "else": {"required": ["fault_kind"], "properties": {
+                "fault_kind": {"enum": ["INCORRECT", "EXTRANEOUS", "MISSING"]},
+            }},
+        },
+        {
+            "if": {"properties": {"fault_kind": {"const": "MISSING"}}, "required": ["fault_kind"]},
+            "then": {"required": ["expected_spec"], "properties": {
+                "entry": {"type": "null"}, "expected_spec": {"$ref": "#/$defs/ExpectedConfigEntry"},
+            }},
+            "else": {"properties": {
+                "entry": {"type": "string"}, "expected_spec": {"type": "null"},
+            }},
+        },
+    ]
     locators = (view.get("output_spec") or {}).get("fault_reasons_by_locator") or {}
     if locators:
         fields = definitions["ResponseAnchor"]["properties"]

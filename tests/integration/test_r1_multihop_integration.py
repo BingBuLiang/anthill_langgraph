@@ -292,4 +292,7 @@ async def test_latest_successful_q1_archived_cognition_replays_through_productio
     ))
     assert result.diagnostic_decision == "complete"
     assert result.rendered_answer == "CORE_SW_01;Vlanif120;interface IP error"
+    [binding] = result.diagnosis_result.anchor_bindings.values()
+    assert binding.fault_kind == "INCORRECT"
+    assert binding.anchor_entry == "ip address 10.1.120.253 255.255.255.0"
     assert events(result, "verification_report_delivered")

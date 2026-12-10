@@ -243,6 +243,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                     "hypothesis": "claim:wrong", "reports": [refs["report"]],
                     "anchor": {
                         "device": "OTHER", "object": "FROM-ISP", "entry": needle,
+                        "fault_kind": "INCORRECT",
                         "evidence": refs["gda_span"], "fault_reason": "unlisted",
                     },
                 }],
@@ -275,6 +276,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                     "decision": "complete", "summary": rationale, "basis": [refs["gda_span"]],
                     "selected": [{"hypothesis": selected, "reports": [refs["report"]], "anchor": {
                         "device": "CE", "object": "FROM-ISP", "entry": needle,
+                        "fault_kind": "INCORRECT",
                         "evidence": refs["gda_span"],
                     }}],
                     "explained_symptoms": [{"symptom": pack["diagnosis_goal"]["symptoms"][0]["symptom_id"],
@@ -791,6 +793,7 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
                     "device": "CE",
                     "object": "FROM-ISP" if line.startswith("route-map") else "router bgp 65000",
                     "entry": line, "evidence": observations["span"],
+                    "fault_kind": "INCORRECT",
                 },
             } for mechanism, ref in hypotheses.items() for line in [mechanisms[mechanism]]],
             "basis": [observations["span"]],

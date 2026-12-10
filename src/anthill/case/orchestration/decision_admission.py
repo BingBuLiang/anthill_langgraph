@@ -28,7 +28,7 @@ from anthill.contracts.diagnosis import (
     ResponseAnchor,
     SymptomExplanation,
 )
-from anthill.contracts.enums import EvidenceOrigin
+from anthill.contracts.enums import EvidenceOrigin, ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceSpan
@@ -42,6 +42,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     PartialAction,
 )
 from anthill.network.capabilities import READ_DEVICE_CONFIG
+from anthill.network.config_scope import captured_config_view, explicit_config_view
 from anthill.network.raw_outputs import RawOutputError
 
 
@@ -215,6 +216,103 @@ def config_object_matches(name: str, header: str) -> bool:
     return family in {"interface", "route-map"} and bool(identifier) and name == identifier.split()[0]
 
 
+# These are literal grammar heads, not protocol facts or equivalent/effective commands.
+_CONFIG_ENTRY_HEADS = frozenset({
+    "acl", "access-list", "address-family", "interface", "ip", "ipv4-family", "ipv6",
+    "ipv6-family", "nat", "neighbor", "network", "no", "ospf", "ospf6", "packet-filter",
+    "port", "route-map", "router", "security-policy", "shutdown", "switchport",
+    "traffic-filter", "undo", "vlan", "vrf", "vrrp",
+})
+_QUALIFIED_PREFIXES = frozenset({
+    ("ip", "address"), ("ip", "route"), ("ip", "route-static"), ("ipv6", "route"),
+    ("ipv6", "route-static"), ("router", "bgp"), ("router", "ospf"), ("vrrp", "vrid"),
+})
+
+
+def bind_missing_entry(
+    session, anchor: ResponseAnchor, binding: FaultAnchorBinding, source: ObservationRecord,
+    field: str,
+):
+    """Check explicit negative existence using only the source bound to this response."""
+    def issue(code, attr, guidance):
+        return ReferenceIssue("CONFIGURATION_ANCHOR", code, f"{field}.{attr}",
+                              anchor.evidence, guidance=guidance)
+
+    span = binding.span
+    stdout = [ref for ref in source.raw_output_refs if ref.stream == "stdout"]
+    capture = captured_config_view(source)
+    if (
+        not session.epochs.config_epoch
+        or source.payload.get("config_epoch") != session.epochs.config_epoch
+    ):
+        raise issue("STALE", "evidence", "Cite configuration from the proven current epoch.")
+    if (
+        capture is None or span is None or span.stream != "stdout"
+        or len(stdout) != 1 or source.status is not ObservationStatus.SUCCEEDED
+        or source.truncated or source.error_code or not binding.citation_receipt_ids
+        or stdout[0].capture_complete is not True or stdout[0].truncated
+        or not 0 < stdout[0].captured_bytes == span.end_byte or span.start_byte != 0
+    ):
+        raise issue("SCOPE_INCOMPLETE", "evidence",
+                    "Cite one confirmed-delivered, complete stdout of a supported unfiltered "
+                    "configuration view. An excerpt, empty result or failed capture is not enough.")
+    assert session.store is not None
+    raw = session.store.read_raw_output(
+        session.case, span.observation_id, "stdout", byte_range=(span.start_byte, span.end_byte),
+    )
+    if sha256(raw.data).hexdigest() != span.slice_digest:
+        raise ContractViolation("DECISION_ANCHOR_ARCHIVE_INTEGRITY")
+    try:
+        scope = explicit_config_view(raw.data, anchor.object, capture)
+    except ValueError as exc:
+        code = str(exc)
+        guidance = {
+            "SCOPE_INCOMPLETE": "Cite complete output for this exact scope, not a neighboring view.",
+            "SCOPE_NOT_FOUND": "Name an existing parent view; describe the missing object in expected_spec.",
+            "SCOPE_AMBIGUOUS": "The view is not unique; cite an unambiguous source.",
+            "SCOPE_UNSUPPORTED": "Use a supported exact configuration view coordinate.",
+            "UNSUPPORTED": "This capture has unsupported syntax or unclear view boundaries.",
+        }
+        raise issue(code, "object", guidance[code]) from None
+    spec = anchor.expected_spec
+    assert spec is not None
+    tokens = spec.tokens
+    if (
+        tokens[0] not in _CONFIG_ENTRY_HEADS
+        or any(token.lower() in {"any", "unknown", "placeholder", "example", "todo", "tbd"}
+               for token in tokens)
+        or (tokens[0] in {"no", "undo"} and (
+            len(tokens) < 3 or tokens[1] not in _CONFIG_ENTRY_HEADS - {"no", "undo"}
+        ))
+        or (len(tokens) == 1 and (spec.match == "ENTRY_PREFIX" or tokens[0] not in {
+            "shutdown", "switchport",
+        }))
+        or (tokens[:2] in _QUALIFIED_PREFIXES and len(tokens) < 3)
+        or (scope.path != "global" and tokens[0] in {"interface", "router", "ospf", "vlan"})
+    ):
+        raise issue("DESCRIPTOR_UNSUPPORTED", "expected_spec",
+                    "Name the explicit entry or an identifying command prefix with literal tokens.")
+    for entry in scope.entries:
+        subject = entry[:len(tokens)] if spec.match == "ENTRY_PREFIX" else entry
+        if subject == tokens:
+            raise issue("TARGET_PRESENT", "expected_spec",
+                        "The explicit target matches an entry in the cited scope; do not mark it missing.")
+        if tuple(token.casefold() for token in subject) == tuple(token.casefold() for token in tokens):
+            raise issue("DESCRIPTOR_UNSUPPORTED", "expected_spec",
+                        "The capture has a case-variant match. Use exact CLI spelling.")
+    interface = scope.path.split(" / ")[0].removeprefix("interface ") if (
+        scope.path.startswith("interface ")
+    ) else None
+    # Interface-scoped absence cannot be relabelled as a different interface. An absent
+    # interface itself is instead addressed by its exact name in the global descriptor.
+    if scope.path == "global" and tokens[0] == "interface" and len(tokens) == 2:
+        interface = tokens[1]
+    if anchor.fault_port and (not interface or anchor.fault_port.casefold() != interface.casefold()):
+        raise issue("LOCATOR_MISMATCH", "fault_port",
+                    "Use the interface identified by the configuration scope or explicit missing target.")
+    return scope, interface
+
+
 def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, field: str):
     """Resolve one selected source and verify that it actually covers the stated anchor."""
     session = projector.session
@@ -222,13 +320,6 @@ def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, fie
     [binding] = citation.sources
     source = next(row for row in session.committed_observations
                   if row.observation_id == binding.observation_id)
-    normalized = FaultAnchor(
-        hypothesis_ref=hypothesis, kind=anchor.kind, device=anchor.device,
-        localization=f"{anchor.object} / {anchor.entry}"[:1600],
-        evidence_ref=binding.evidence_id, span_ref=binding.span.span_id if binding.span else None,
-        contribution=anchor.entry, destination=anchor.destination,
-        fault_port=anchor.fault_port, fault_reason=anchor.fault_reason,
-    )
     if source.device.casefold() != anchor.device.casefold():
         raise ReferenceIssue(
             "CONFIGURATION_ANCHOR", "DEVICE_MISMATCH", f"{field}.device", anchor.evidence,
@@ -240,13 +331,31 @@ def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, fie
             STATIC_REPLAY_CONFIGURATION, "running_config_daemon",
         }
     )
+    command = source.payload.get("executed_command", "")
+    # Filtered replay stdout is still configuration, not an operating-state source;
+    # classification does not imply it is complete enough for a negative citation.
+    config = config or (
+        source.payload.get("source") == "CTBENCH_STATIC_REPLAY"
+        and isinstance(command, str)
+        and command.startswith(("display current-configuration ", "show running-config "))
+    )
     if (anchor.kind == "CONFIGURATION") != config:
         raise ReferenceIssue(
             "CONFIGURATION_ANCHOR", "WRONG_SOURCE", f"{field}.evidence", anchor.evidence,
             guidance="Select a configuration source for a configuration anchor, or a state source for a state anchor.",
         )
     interface = None
-    if binding.span:
+    scope_range = None
+    scope_name = anchor.object
+    contribution = anchor.entry
+    if anchor.fault_kind == "MISSING":
+        scope, interface = bind_missing_entry(session, anchor, binding, source, field)
+        scope_name = scope.path
+        scope_range = (scope.start, scope.end)
+        spec = anchor.expected_spec
+        assert spec is not None
+        contribution = f"Explicit {spec.match} absent: {' '.join(spec.tokens)}"
+    elif binding.span:
         assert session.store is not None
         span = binding.span
         window = session.store.read_raw_output(
@@ -315,6 +424,15 @@ def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, fie
             [block] = matched
             if block.casefold().startswith("interface ") and block != anchor.entry:
                 interface = block.split()[1]
+    assert contribution is not None
+    normalized = FaultAnchor(
+        hypothesis_ref=hypothesis, kind=anchor.kind, device=source.device,
+        localization=f"{scope_name} / {contribution}"[:1600],
+        evidence_ref=binding.evidence_id, span_ref=binding.span.span_id if binding.span else None,
+        contribution=contribution[:1600], destination=anchor.destination,
+        fault_port=anchor.fault_port, fault_reason=anchor.fault_reason,
+        fault_kind=anchor.fault_kind, expected_spec=anchor.expected_spec,
+    )
     output = session.case.task.output_spec
     if output is not None and output.fault_reasons_by_locator:
         locators = scoring_locators(output, anchor.fault_reason)
@@ -330,7 +448,9 @@ def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, fie
             if destination := requested_destination(session.case.task):
                 normalized = normalized.model_copy(update={"destination": destination})
     return normalized, binding.model_copy(update={
-        "anchor_object": anchor.object, "anchor_entry": anchor.entry,
+        "anchor_object": scope_name,
+        "anchor_entry": anchor.entry, "fault_kind": anchor.fault_kind,
+        "expected_spec": anchor.expected_spec, "scope_range": scope_range,
     })
 
 

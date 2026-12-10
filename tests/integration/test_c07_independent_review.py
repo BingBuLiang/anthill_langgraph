@@ -146,6 +146,7 @@ async def test_current_refutation_requires_review_on_real_sdk_wire(tmp_path, mon
                     "hypothesis": hypothesis_ref, "reports": [refs["support"]],
                     "anchor": {
                         "device": "CE", "object": "FROM-ISP", "entry": ACTIVE_DENY,
+                        "fault_kind": "INCORRECT",
                         "evidence": refs["anchor"],
                     },
                 }],

@@ -41,6 +41,7 @@ def primitive_call(name, arguments):
                 "reports": list(adoption if len(refs) == 1 else adoption[index:index + 1]),
                 "anchor": {
                     "device": anchor["device"], "kind": anchor["kind"],
+                    **({"fault_kind": "INCORRECT"} if anchor["kind"] == "CONFIGURATION" else {}),
                     "object": anchor.get("object", anchor["localization"]),
                     "entry": anchor.get("entry", anchor["localization"]), "evidence": source,
                     **{key: anchor[key] for key in ("fault_reason", "fault_port", "destination") if key in anchor},

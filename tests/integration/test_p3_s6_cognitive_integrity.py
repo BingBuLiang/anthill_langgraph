@@ -258,6 +258,7 @@ async def test_latest_q1_controlled_graph_report_and_formal_projection(s5, s6_ar
             "decision": "complete", "summary": "The configured duplicate real IP caused the observed rejects.",
             "selected": [{"hypothesis": primary, "reports": [report_ref], "anchor": {
                 "device": device, "object": "Vlanif120", "entry": entry, "evidence": original_span,
+                "fault_kind": "INCORRECT",
                 "fault_reason": "interface IP error",
             }}],
             "basis": [original_span, claim_ref], "alternatives": alternatives,

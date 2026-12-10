@@ -1,10 +1,12 @@
-"""Read-only contract replay of the four frozen baseline-01 responses."""
+"""Read-only contract replay of frozen baseline-01 and Q1 response cuts."""
 
 import json
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta
 from hashlib import sha256
 from os import environ
 from pathlib import Path
+from sqlite3 import connect
 from types import SimpleNamespace
 
 import httpx
@@ -13,7 +15,9 @@ import pytest
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
+from anthill.case.epistemic_history import EpistemicCommit
 from anthill.case.evidence_access import EvidenceAccess, Receipt
+from anthill.case.orchestration import report_admission
 from anthill.case.orchestration.cognition import evidence_pin, note_cognition_delivery
 from anthill.case.orchestration.decision_admission import admit_response, evidence_version
 from anthill.case.orchestration.epistemic_state import EpistemicState
@@ -21,9 +25,11 @@ from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.presentation import render_diagnosis_result
 from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
+from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import OutputSpec
 from anthill.contracts.cognition import CognitionCommit
 from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.enums import CaseStatus
 from anthill.contracts.goals import VerificationReport
 from anthill.diagnosis.general_diagnosis.native_tools import (
     diagnosis_native_action,
@@ -64,6 +70,7 @@ def translated(arguments):
             "hypothesis": hypothesis, "reports": arguments["report_refs"],
             "anchor": {
                 "device": anchor["device"], "kind": anchor["kind"], "object": quote[0],
+                **({"fault_kind": "INCORRECT"} if anchor["kind"] == "CONFIGURATION" else {}),
                 "entry": quote[1].strip(), "evidence": span,
             },
         }],
@@ -78,9 +85,70 @@ def translated(arguments):
     }
 
 
+def manual_response_cut(store, case, history, through, destination):
+    """Restore only the attested read-only Q1 authority needed by these two cuts."""
+    from ctbench_p2_inputs import RecordedMaterialFixture, recorded_fixture_db
+
+    case_id = case.case_id
+    assert through in {545, 577}
+    accepted = history[577]
+    assert accepted["kind"] == "diagnosis_turn"
+    assert accepted["payload"]["diagnostic_decision"] == "complete"
+    assert case.diagnosis_result is not None
+    assert case.revision == case.diagnosis_result.case_revision
+    revision = case.diagnosis_result.proposal.case_revision
+    assert accepted["payload"]["proposal"]["case_revision"] == revision == case.revision - 1
+    assert history[547]["kind"] == "diagnosis_read_context"
+    assert history[547]["payload"]["case_revision"] == revision
+    assert all(row["payload"]["case_revision"] == revision for row in history[540:577]
+               if row["kind"] == "diagnosis_read_context")
+    # Neither last respond attempt advances the investigation scope. No evidence read,
+    # invalidation, or quotation is created after the earliest replay cut.
+    assert not {e["kind"] for e in history[545:]} & {
+        "diagnosis_read", "scoping_read", "evidence_access", "evidence_window_delivered",
+        "verification_action_result", "verification_report", "verification_report_delivered",
+    }
+    at = datetime.fromisoformat(history[through - 1]["recorded_at"])
+    assert history[through - 1]["kind"] == "native_tool_arguments"
+    with recorded_fixture_db(store.path) as (source, _), closing(connect(destination)) as db:
+        source.backup(db)
+        cut_case = case.model_copy(update={"status": CaseStatus.RUNNING, "revision": revision,
+                                           "diagnosis_result": None})
+        with db:
+            db.execute(
+                "DELETE FROM diagnosis_events WHERE case_id = ? AND sequence > ?", (case_id, through),
+            )
+            db.execute("UPDATE cases SET revision = ?, payload = ? WHERE case_id = ?",
+                       (revision, cut_case.model_dump_json(), case_id))
+
+    class ReadOnlyCut(RecordedMaterialFixture):
+        def raw_outputs(self, owner):
+            return store.raw_outputs(owner)
+
+        @contextmanager
+        def transaction(self, *, write=True):
+            if write:
+                raise ValueError("This Q1 authority snapshot is read-only")
+            with recorded_fixture_db(self.path) as (db, _):
+                db.execute("BEGIN")
+                yield DomainTransaction(db, raw_for=self.raw_outputs)
+
+    replay = ReadOnlyCut(destination)
+    with replay.transaction(write=False) as tx:
+        assert tx.get(case_id) == cut_case
+        assert tx.diagnosis_events(case_id) == history[:through]
+        assert tx.scope(case_id).revision == accepted["payload"]["proposal"]["scope_revision"] == 0
+        assert len(tx.observations(case_id)) == 8
+        assert all(row.collected_at <= at for row in tx.observations(case_id))
+        assert all(row.version.observed_at <= at for row in tx.evidence(case_id))
+        # All available Span references derive from authentic prefix journal deliveries.
+        assert not tx.spans(case_id) and not tx.case_invalidations(case_id)
+    return replay, cut_case, at
+
+
 @pytest.mark.parametrize(("sequence", "through"), RECORDED_TURNS)
 async def test_recorded_response_uses_confirmed_historical_scope(
-    sequence, through, record_property, monkeypatch,
+    sequence, through, record_property, monkeypatch, tmp_path,
 ):
     manual = sequence >= 21
     archive = MANUAL_RUN if manual else ARCHIVE
@@ -95,9 +163,26 @@ async def test_recorded_response_uses_confirmed_historical_scope(
     with store.transaction(write=False) as tx:
         archived = tx.get(case_id)
         scope = tx.scope(case_id)
-        history = tx.diagnosis_events(case_id)[:through]
+        all_events = tx.diagnosis_events(case_id)
+        history = all_events[:through]
         evidence = {row.evidence_id: row for row in tx.evidence(case_id)}
         observations = {row.observation_id: row for row in tx.observations(case_id)}
+    replay, cutoff_case = store, archived
+    if manual:
+        replay, cutoff_case, cutoff_clock = manual_response_cut(
+            store, archived, all_events, through, tmp_path / "authority.sqlite3",
+        )
+        # Re-evaluate applicability at the recorded cut, separately from present-day freshness.
+        class HistoricalClock(datetime):
+            instant = cutoff_clock
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is not None:
+                    return cls.instant.astimezone(tz)
+                return cls.instant.replace(tzinfo=None)
+
+        monkeypatch.setattr(report_admission, "datetime", HistoricalClock)
     trace = DiagnosisTrace(case_id, None)
     trace.events[:] = history
     epochs = ContextEpochs(**{
@@ -120,12 +205,12 @@ async def test_recorded_response_uses_confirmed_historical_scope(
     ]
     [actor] = {row["actor"] for row in scope_receipts}
     access = EvidenceAccess(
-        store=store, case=lambda: archived, actor=actor, allow_text=True, budget=BudgetLedger({}),
+        store=replay, case=lambda: cutoff_case, actor=actor, allow_text=True, budget=BudgetLedger({}),
         epochs=epochs, trace=trace, remaining_seconds=lambda: 10, persist_budget=lambda _: None,
         permits_observation=permitted,
     )
     for row in scope_receipts:
-        source, raw = store.authorized_raw_ref(archived, row["observation_id"], row["stream"])
+        source, raw = replay.authorized_raw_ref(cutoff_case, row["observation_id"], row["stream"])
         assert raw.digest == row["blob_digest"] and source.case_id == case_id
         receipt = Receipt(
             case_id, source.observation_id, row["stream"], row["start_byte"], row["end_byte"],
@@ -181,11 +266,12 @@ async def test_recorded_response_uses_confirmed_historical_scope(
 
     output: OutputSpec = _ctbench_output_spec(archived.task.question)
     case = archived.model_copy(update={"task": archived.task.model_copy(update={"output_spec": output})})
-    archived_store = SimpleNamespace(
-        read_raw_output=lambda _, *args, **kwargs: store.read_raw_output(archived, *args, **kwargs),
-    )
+    archived_store = replay
     if not manual:
         assert archived.task.output_spec != output
+        archived_store = SimpleNamespace(
+            read_raw_output=lambda _, *args, **kwargs: store.read_raw_output(archived, *args, **kwargs),
+        )
 
         @contextmanager
         def archived_prefix_transaction(*, write: bool):
@@ -206,7 +292,8 @@ async def test_recorded_response_uses_confirmed_historical_scope(
         archived_store.raw_outputs = store.raw_outputs
 
     session = SimpleNamespace(
-        case=case, scope=scope, trace=trace, epistemic=state, epochs=epochs, access=access,
+        case=cutoff_case if manual else case, scope=scope, trace=trace, epistemic=state,
+        epochs=epochs, access=access,
         store=archived_store,
         committed_observations=list(observations.values()), completed_reports=reports,
         permits_relation_source=permitted, resolve_general_evidence=resolve,
@@ -215,8 +302,11 @@ async def test_recorded_response_uses_confirmed_historical_scope(
         require_current_model_context=lambda: None,
         ledger=SimpleNamespace(active_for_case=lambda _: tuple(evidence.values())),
     )
+    if manual:
+        assert output == cutoff_case.task.output_spec
     projector = SimpleNamespace(
-        session=session, model_snapshot=(case.revision, scope.revision, evidence_version(epochs, evidence.values())),
+        session=session, model_snapshot=(session.case.revision, scope.revision,
+                                         evidence_version(epochs, evidence.values())),
         cognition_material=material,
     )
     response = body(sequence, "response", archive)
@@ -225,7 +315,14 @@ async def test_recorded_response_uses_confirmed_historical_scope(
     args = json.loads(call["function"]["arguments"])
     if not manual:
         args = translated(args)
-        call["function"]["arguments"] = json.dumps(args)
+    else:
+        # Test-only replay adapter. The captured Q1 action denotes an existing
+        # incorrect line, but predates the required fault_kind. Never edit the archive.
+        for selected in args["selected"]:
+            anchor = selected["anchor"]
+            if anchor.get("kind", "CONFIGURATION") == "CONFIGURATION":
+                anchor["fault_kind"] = "INCORRECT"
+    call["function"]["arguments"] = json.dumps(args)
     tools = diagnosis_native_tools({
         "final_turn": sequence == 17,
         "context_pack": {"diagnosis_goal": case.task.goal.model_dump(mode="json"),
@@ -269,8 +366,35 @@ async def test_recorded_response_uses_confirmed_historical_scope(
             return admit_response(projector, turn.model_copy(update={"action": action}),
                                   action_identity=("recorded", call["id"]), action_digest="recorded")
 
+        [report_event] = [row for row in history if row["kind"] == "verification_report"]
+        [report] = reports.values()
+        checkpoint = EpistemicCommit.model_validate(report_event["epistemic_commit"])
+        assert checkpoint.task == session.case.task
+        with replay.transaction(write=False) as tx:
+            assert report_admission.independent_report_gate(
+                session, report.target_ref, material, tx=tx,
+            ) == ({report.report_ref}, set(), False)
+            # Control: the same durable prefix still exists, but this report
+            # cannot support complete RCA after its original freshness window.
+            try:
+                HistoricalClock.instant = cutoff_clock + timedelta(
+                    seconds=checkpoint.freshness_seconds + 1,
+                )
+                assert report_admission.independent_report_gate(
+                    session, report.target_ref, material, tx=tx,
+                ) == (set(), set(), False)
+            finally:
+                HistoricalClock.instant = cutoff_clock
+
         candidate, issue = admit(action)
+        with replay.transaction(write=False) as tx:
+            assert tx.get(case_id) == cutoff_case and tx.diagnosis_events(case_id) == tuple(history)
         record_property("historical_sdk", sequence)
+        record_property("historical_cut_event_sequence", through)
+        record_property("authority_clock", cutoff_clock.isoformat())
+        record_property("as_of_report_verdict", "CURRENT_THEN_STALE_AFTER_ORIGINAL_FRESHNESS")
+        record_property("candidate_present", candidate is not None)
+        record_property("candidate_persisted", False)
         record_property("response_admission", json.dumps(issue, ensure_ascii=False))
         if sequence == 21:
             assert not candidate
@@ -290,6 +414,12 @@ async def test_recorded_response_uses_confirmed_historical_scope(
         assert derived.proposal.symptom_explanations == candidate.proposal.symptom_explanations
         assert render_diagnosis_result(derived, output, case.task) == "CORE_SW_01;Vlanif120;interface IP error"
         [anchor] = derived.anchor_bindings.values()
+        assert anchor.span is not None
+        record_property("candidate_rendered_answer", render_diagnosis_result(
+            derived, output, case.task,
+        ))
+        record_property("candidate_anchor_span", anchor.span.span_id)
+        record_property("candidate_citation_receipts", json.dumps(anchor.citation_receipt_ids))
         assert anchor.citation_receipt_ids and anchor.span.receipt_id not in anchor.citation_receipt_ids
         conflicting = item.model_copy(update={"anchor": item.anchor.model_copy(update={"fault_port": "Vlanif121"})})
         assert admit(action.model_copy(update={"selected": (conflicting,)}))[1]["field_path"] == "selected[0].anchor.fault_port"

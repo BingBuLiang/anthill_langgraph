@@ -319,6 +319,7 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
                     "hypothesis": collected["hypothesis"], "reports": [collected["support"]],
                     "anchor": {
                         "device": "CE", "object": "FROM-ISP", "entry": "route-map FROM-ISP deny 5",
+                        "fault_kind": "INCORRECT",
                         "evidence": collected["span"],
                     },
                 }],

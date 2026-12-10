@@ -18,6 +18,19 @@ ReportRef = Annotated[Text, Field(json_schema_extra={"pattern": "^REPORT:"})]
 HypothesisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^hyp:"})]
 
 
+ConfigFaultKind = Literal["INCORRECT", "EXTRANEOUS", "MISSING"]
+ConfigToken = Annotated[str, StringConstraints(
+    min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.:/+-]*$",
+)]
+
+
+class ExpectedConfigEntry(StrictModel):
+    """A literal command or token prefix, never an effective configuration assertion."""
+
+    match: Literal["EXACT_ENTRY", "ENTRY_PREFIX"]
+    tokens: tuple[ConfigToken, ...] = Field(min_length=1, max_length=32)
+
+
 class FaultAnchor(StrictModel):
     """Agent's localization of a specific configuration entry or observed state."""
 
@@ -37,6 +50,9 @@ class FaultAnchor(StrictModel):
         description="A retained stdout span, a delivered receipt with optional byte coordinates, or an exact quote from the anchored observation.",
     )
     contribution: Text
+    # Historical commits carry neither field. Their original localization is not reclassified.
+    fault_kind: ConfigFaultKind | None = Field(default=None, exclude_if=lambda value: value is None)
+    expected_spec: ExpectedConfigEntry | None = Field(default=None, exclude_if=lambda value: value is None)
     destination: Text | None = None
     fault_port: Text | None = None
     fault_reason: Text | None = None
@@ -59,6 +75,9 @@ class FaultAnchorBinding(StrictModel):
     claims: tuple[BoundRef, ...] = Field(default=(), exclude_if=lambda value: not value)
     anchor_object: str | None = None
     anchor_entry: str | None = None
+    fault_kind: ConfigFaultKind | None = Field(default=None, exclude_if=lambda value: value is None)
+    expected_spec: ExpectedConfigEntry | None = Field(default=None, exclude_if=lambda value: value is None)
+    scope_range: tuple[int, int] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class DiagnosisBasisBinding(StrictModel):
@@ -71,13 +90,45 @@ class DiagnosisBasisBinding(StrictModel):
 
 class ResponseAnchor(StrictModel):
     device: Text
-    object: Text = Field(description="Configuration object or observed-state subject on device.")
-    entry: Text = Field(description="Specific entry or state. For a raw span, quote the exact line.")
-    evidence: Text = Field(description="One delivered Span or substantive Evidence ID covering the entry.")
+    object: Text = Field(
+        description="Configuration scope (global or an exact existing view/header) or observed-state subject.",
+    )
+    entry: Text | None = Field(
+        description="Exact existing entry/state, or null for MISSING; never invent a line for an omission.",
+    )
+    evidence: Text = Field(
+        description="One delivered source. MISSING requires a Span covering the complete configuration view.",
+    )
     kind: Literal["CONFIGURATION", "NON_CONFIGURATION"] = "CONFIGURATION"
+    fault_kind: ConfigFaultKind | None = Field(
+        default=None, description="Required for CONFIGURATION only; INCORRECT, EXTRANEOUS or MISSING.",
+    )
+    expected_spec: ExpectedConfigEntry | None = Field(
+        default=None,
+        description="MISSING only. Match an exact explicit command or identifying token prefix at the scope's "
+                    "direct level. This does not assert intent, effective configuration or causality.",
+    )
     destination: Text | None = None
     fault_port: Text | None = None
     fault_reason: Text | None = None
+
+    @model_validator(mode="after")
+    def require_consistent_location(self) -> "ResponseAnchor":
+        field = None
+        if (self.kind == "CONFIGURATION") != (self.fault_kind is not None):
+            field = "fault_kind"
+        elif (self.fault_kind == "MISSING") != (self.entry is None):
+            field = "entry"
+        elif (self.fault_kind == "MISSING") != (self.expected_spec is not None):
+            field = "expected_spec"
+        if field:
+            raise PydanticCustomError(
+                "configuration_anchor_fields",
+                "CONFIGURATION requires fault_kind. For MISSING use entry=null and expected_spec; "
+                "otherwise use an existing entry and no expected_spec.",
+                {"field": field},
+            )
+        return self
 
 
 class SelectedMechanism(StrictModel):
