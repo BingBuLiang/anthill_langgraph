@@ -12,7 +12,6 @@ from anthill.contracts.goals import (
     ReadNetworkAction,
     ReportVerification,
     RequestDiscoveryAction,
-    RequestVerificationScope,
     VerificationAction,
     VerificationAssignment,
 )
@@ -37,7 +36,6 @@ _ACTIONS = {
     "look": (InspectEvidenceAction, ""),
     "learn": (LoadSkillAction, "Use newly loaded guidance in a later response."),
     "request_discovery": (RequestDiscoveryAction, "Request scoped discovery of missing structure."),
-    "request_scope": (RequestVerificationScope, "Request additional devices within the parent Case authority."),
     "report": (
         ReportVerification,
         "Report your independent assessment of the assigned proposition when the material supports a judgment "
@@ -47,7 +45,7 @@ _ACTIONS = {
         "Use null when you have no evaluation.",
     ),
 }
-_KINDS = {"report": "REPORT_VERIFICATION", "request_scope": "REQUEST_VERIFICATION_SCOPE",
+_KINDS = {"report": "REPORT_VERIFICATION",
           "look": "INSPECT_EVIDENCE", "learn": "LOAD_SKILL"}
 
 
@@ -70,7 +68,6 @@ def verification_native_tools(
     closing: bool = False,
     network_reads: bool = True,
     read_operations: Collection[str] | None = None,
-    scope_expansion: bool = False,
 ) -> list[dict]:
     names = set(_ACTIONS)
     tools = []
@@ -82,8 +79,6 @@ def verification_native_tools(
             tools.append(observe_tool(cli="READ_CLI" in operations, structured=bool(set(operations) - {"READ_CLI"})))
         if not discovery:
             names.discard("request_discovery")
-        if not scope_expansion:
-            names.discard("request_scope")
         if not evidence:
             names.discard("look")
     tools.extend(
@@ -127,5 +122,5 @@ def check_verification_batch(actions: tuple[VerificationAction, ...]) -> None:
         raise tool_failure(
             "INVALID_VERIFICATION_BATCH", "tool_calls",
             "Use up to five independent investigations and at most one cognition update. "
-            "Submit REPORT, scope expansion, and discovery requests separately.",
+            "Submit REPORT and discovery requests separately.",
         )

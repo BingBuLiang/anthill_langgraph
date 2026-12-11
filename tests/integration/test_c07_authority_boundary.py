@@ -6,6 +6,7 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+from anthill.case.orchestration.report_admission import committed_report
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.orchestration import turn_admission, verification_runner
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
@@ -194,8 +195,10 @@ async def test_c07_refutation_authority_is_not_the_recipient_view(tmp_path, monk
         [refuted] = [e["payload"] for e in trace if e["kind"] == "verification_report"
                      and e["payload"]["conclusion"] == "REFUTED"]
         assert refuted["report_ref"] == collected["private_report"]
-        assert refuted["rationale"] == PRIVATE_REASON
-        assert [row["ref"] for row in refuted["material"]] == list(collected["private_refs"])
+        assert "rationale" not in refuted
+        formal = committed_report(tx, result.case_id, refuted)
+        assert formal.rationale == PRIVATE_REASON
+        assert [row.ref for row in formal.material] == list(collected["private_refs"])
         [evidence] = [row for row in tx.evidence(result.case_id, include_invalid=True)
                       if row.observation_id == collected["refutation_source"]]
         assert bool(tx.invalidations(result.case_id, evidence.evidence_id)) == source_invalidated

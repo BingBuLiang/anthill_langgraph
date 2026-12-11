@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from asyncio import sleep, timeout
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
@@ -49,7 +50,7 @@ if TYPE_CHECKING:
 
 MAX_OUTPUT_TOKENS = 6000
 THINKING_MAX_OUTPUT_TOKENS = 16000
-MAX_INPUT_BYTES = 200_000
+MAX_INPUT_BYTES = 2_000_000
 MAX_CASE_SECONDS = CASE_MODEL_SECONDS
 CONNECT_TIMEOUT_SECONDS = 20.0
 TRANSPORT_RETRIES = 3
@@ -201,10 +202,16 @@ class OpenAIStructuredModel:
         local_debug_dir: Path | None = None,
         roles: AgentRoleRegistry | None = None,
         context_limit_tokens: int | None = None,
+        max_input_bytes: int | None = None,
+        provider_input_token_count: Callable[[list[dict], list[dict]], int] | None = None,
     ) -> None:
         if context_limit_tokens is not None and context_limit_tokens < 1:
             raise ValueError("context_limit_tokens must be positive")
+        if max_input_bytes is not None and (type(max_input_bytes) is not int or max_input_bytes < 1):
+            raise ValueError("max_input_bytes must be a positive integer")
+        self._max_input_bytes = max_input_bytes
         self._context_limit_tokens = context_limit_tokens
+        self._provider_input_token_count = provider_input_token_count
         self._trace = trace
         self._api_key = api_key
         self._base_url = base_url
@@ -394,7 +401,8 @@ class OpenAIStructuredModel:
                 )
                 system_bytes = system.encode()
                 tool_bytes = schema_json.encode() if tools is not None else b""
-                payload_capacity = MAX_INPUT_BYTES - len(system_bytes) - len(tool_bytes)
+                input_cap = MAX_INPUT_BYTES if self._max_input_bytes is None else self._max_input_bytes
+                payload_capacity = input_cap - len(system_bytes) - len(tool_bytes)
                 def messages_for(candidate: object, serialized: bytes) -> list[dict]:
                     system_message = {"role": "system", "content": system}
                     if tools is not None:
@@ -415,12 +423,12 @@ class OpenAIStructuredModel:
                     serialized = to_json(candidate)
                     if len(serialized) > payload_capacity:
                         return None
-                    if self._context_limit_tokens is not None:
-                        messages = messages_for(candidate, serialized)
-                        # Budget against the actual serial form and output reserve.
-                        request_bytes = len(to_json({"messages": messages, "tools": tools or []}))
-                        framing_tokens = 32 * (1 + len(messages) + len(tools or []))
-                        if request_bytes + framing_tokens + max_output_tokens > self._context_limit_tokens:
+                    if self._context_limit_tokens is not None and self._provider_input_token_count is not None:
+                        count = self._provider_input_token_count(messages_for(candidate, serialized), tools or [])
+                        if type(count) is not int or count < 0:
+                            raise ModelCallFailed("PROVIDER_INPUT_TOKEN_COUNT_INVALID",
+                                                  code="PROVIDER_INPUT_TOKEN_COUNT_INVALID")
+                        if count + max_output_tokens > self._context_limit_tokens:
                             return None
                     return candidate, serialized
 
@@ -472,9 +480,15 @@ class OpenAIStructuredModel:
                 if tools is not None:
                     schema_json = json.dumps(tools, separators=(",", ":"))
                     tool_bytes = schema_json.encode()
-                    payload_capacity = MAX_INPUT_BYTES - len(system_bytes) - len(tool_bytes)
+                    payload_capacity = input_cap - len(system_bytes) - len(tool_bytes)
                 fitted = fit_rendered(payload)
                 if fitted is None:
+                    self._trace.append("llm_input_limit", {
+                        "role": role, "application_limit_bytes": input_cap,
+                        "provider_context_tokens": self._context_limit_tokens,
+                        "provider_preflight": self._context_limit_tokens is not None
+                            and self._provider_input_token_count is not None,
+                    })
                     raise ModelCallFailed("LLM_INPUT_LIMIT")
                 final_payload, content = fitted
                 if self.remaining_seconds() <= 0:
@@ -589,6 +603,13 @@ class OpenAIStructuredModel:
                         "schema_sha256": sha256(schema_json.encode()).hexdigest(),
                         "payload_sha256": sha256(content).hexdigest(),
                         "input_component_bytes": sizes,
+                        "application_limit_bytes": input_cap,
+                        "application_measured_bytes": len(system_bytes) + len(tool_bytes) + len(content),
+                        "provider_context_tokens": self._context_limit_tokens,
+                        "provider_preflight": (
+                            "TRUSTED_COUNTER" if self._provider_input_token_count is not None
+                            and self._context_limit_tokens is not None else "UNKNOWN"
+                        ),
                         **({
                             "historical_invocations": [
                                 batch.invocation for batch in active_delivery.sent_history(actual_messages)
@@ -708,11 +729,14 @@ class OpenAIStructuredModel:
                 raise wire_block from None
             status = exc.status_code if isinstance(exc, APIStatusError) else None
             provider_http_status = status
+            provider_context_rejection = status in {400, 413, 422} and getattr(exc, "code", None) in {
+                "context_length_exceeded", "max_context_length_exceeded",
+            }
             # A definite service refusal confirms no delivery. Return only this
             # attempt's raw lease before the next request is prepared; a timeout
             # or disconnect is not proof of refusal. The LLM debit is unchanged.
             if (
-                dispatched and not confirming and status in {429, 503}
+                dispatched and not confirming and (status in {429, 503} or provider_context_rejection)
                 and delivery is not None and delivery.role == role
                 and delivery.on_transport_rejection is not None
             ):
@@ -727,6 +751,8 @@ class OpenAIStructuredModel:
                 code = "MODEL_AUTHENTICATION_FAILED"
             elif status == 403:
                 code = "MODEL_PERMISSION_DENIED"
+            elif provider_context_rejection:
+                code = "PROVIDER_CONTEXT_LIMIT"
             elif status == 402:
                 code = "MODEL_BILLING_LIMIT"
             else:

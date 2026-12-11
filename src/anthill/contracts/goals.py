@@ -363,23 +363,18 @@ class ReportVerification(StrictModel):
     )
     unresolved: tuple[VerificationStatement, ...] = Field(default=(), max_length=8)
     incomplete: bool = False
+    limitations: tuple[VerificationStatement, ...] = Field(default=(), max_length=8)
     reviewed_report_refs: tuple[ProposalText, ...] = Field(
         default=(), max_length=8, description="Delivered applicable REPORT: IDs for refutations reviewed for this mechanism.",
     )
 
 
-class RequestVerificationScope(StrictModel):
-    kind: Literal["REQUEST_VERIFICATION_SCOPE"] = "REQUEST_VERIFICATION_SCOPE"
-    devices: tuple[ProposalText, ...] = Field(min_length=1, max_length=4)
-    rationale: VerificationStatement
-
-
 class ScopingProposal(StrictModel):
-    objective: ProposalText = Field(max_length=600)
-    known_objects: tuple[ObjectRef, ...] = Field(min_length=1, max_length=12)
-    structural_unknowns: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
-    boundary_devices: tuple[ProposalText, ...] = Field(min_length=1, max_length=12)
-    expected_result: ProposalText | None = Field(default=None, max_length=600)
+    """A question and optional focus, not a security grant."""
+    question: ProposalText
+    purpose: ProposalText
+    focus_devices: tuple[ProposalText, ...] = ()
+    context_cues: tuple[Ref, ...] = ()
 
 
 class RequestDiscoveryAction(ScopingProposal):
@@ -389,7 +384,7 @@ class RequestDiscoveryAction(ScopingProposal):
 VerificationAction = Annotated[
     ReadNetworkAction | ReadCliAction | InspectEvidenceAction | LoadSkillAction
     | RequestDiscoveryAction | ReportVerification
-    | RequestVerificationScope | SubmitClaims,
+    | SubmitClaims,
     Field(discriminator="kind"),
 ]
 

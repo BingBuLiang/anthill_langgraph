@@ -9,6 +9,7 @@ import pytest
 from gda_fixtures import sdk_feedback
 from test_ca_a_structural_discovery import ARCHIVES, QUESTION, ROOT, archived_envelopes
 from test_runtime_p01 import events, tools_reply
+from native_tool_fixture import scoping_handoff
 
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
@@ -105,16 +106,11 @@ async def test_archived_scoping_closing_request(
                     [restored] = [row for row in projected if row.get("operation") == "restore"]
                     assert restored["status"] == "ALREADY_IN_CONTEXT"
                     assert restored["projected_receipt_refs"]
-            summary = (
-                "The investigation budget was exhausted." if archive_id.endswith("run-02")
-                else "The endpoint tables report local addresses. Gateway ownership remains open."
-            )
-            return tools_reply("handoff", {
-                "sufficiency": "PARTIAL",
-                "summary": summary,
-                "unresolved": ["Current structural observations leave the gateway unknown."],
-                "limitations": [payload["termination"]["reason"]],
-            })
+            return tools_reply("handoff", scoping_handoff(
+                ("Current structural observations leave the gateway unknown.",
+                 "The endpoint tables identify only local addresses."),
+                limitations=[payload["termination"]["reason"]],
+            ))
         except Exception as exc:
             errors.append(exc)
             raise
@@ -162,5 +158,10 @@ async def test_archived_scoping_closing_request(
     }
     with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
         [saved] = tx.scoping_results(result.case_id)
-        assert saved.return_trigger == trigger and saved.summary == handoff["summary"]
+        assert saved.return_trigger == trigger and saved.communication_ref is None
+        assert saved.local_payload.handoff_readiness == "PARTIAL"
+        assert saved.local_payload.limitations == (stop["reason"],)
+        assert saved.local_payload.unresolved_premises[0].premise == (
+            "Current structural observations leave the gateway unknown."
+        )
         assert saved.observation_refs and saved.topology_refs and saved.outcome == "PARTIAL"

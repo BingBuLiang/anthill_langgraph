@@ -1,4 +1,5 @@
 """P4-E4 authorization and handoff through the actual Scoping SDK and SQLite."""
+from native_tool_fixture import scoping_handoff
 import json
 from pathlib import Path
 import pytest
@@ -97,8 +98,9 @@ async def test_authorized_config_assertions_and_partial_handoff(tmp_path, monkey
         if rounds == 4:
             assert feedback["call-0"]["results"][0]["outcome"] == "INSUFFICIENT_BASIS"
             assert feedback["call-0"]["results"][0]["code"] == "STRUCTURAL_OPEN_REMOTE_SUBJECT_REQUIRED"
-            paired = {"sufficiency": "PARTIAL", "use_committed_only": True,
-                      "unresolved": ["The paired rejected item remains uncommitted."]}
+            paired = scoping_handoff((
+                "The paired rejected item remains uncommitted.", "A rejected assertion cannot support the handoff.",
+            ))
             missing = {
                 "kind": "attribute", "subject": saved["node"], "attributes": {"uncommitted_field": True},
                 "basis_refs": [saved[DEVICES[0]]],
@@ -110,14 +112,18 @@ async def test_authorized_config_assertions_and_partial_handoff(tmp_path, monkey
                 "reason": "The local Vlanif120 configuration explicitly binds the DHCP relay server.",
             }
             if unsafe_return:
-                paired.update(sufficiency="SUFFICIENT", summary="The entire paired update was saved.")
+                paired = scoping_handoff(readiness="SUFFICIENT", statements=((
+                    "The entire paired update was saved.", ("topo:fixture-uncommitted@1",),
+                ),))
             return tools_reply("structure_update", {
                 "assertions": [missing] if unsafe_return else [good, missing],
-            }, ("return_result", paired))
+            }, ("handoff", paired))
         assert rounds == 5 and unsafe_return
         assert feedback["call-0"]["results"][0]["outcome"] == "SOURCE_NOT_AUTHORIZED"
-        assert feedback["call-1"]["code"] == "TOPOLOGY_CORRECTION_REQUIRED"
-        return tools_reply("return_result", {"sufficiency": "PARTIAL"})
+        assert feedback["call-1"]["code"].startswith("SCOPING_HANDOFF_")
+        return tools_reply("handoff", scoping_handoff((
+            "Uncommitted field.", "Only the independently accepted structure is published.",
+        )))
     result, store = await exercise(tmp_path, monkeypatch, provider)
     assert rounds == (5 if unsafe_return else 4), events(result, 'scoping_turn')
     writes = events(result, "scoping_structural_assertion_committed")
@@ -126,10 +132,10 @@ async def test_authorized_config_assertions_and_partial_handoff(tmp_path, monkey
         "RETURN_RESULT_ASSISTED" if unsafe_return else "RETURN_RESULT"
     )
     if unsafe_return:
-        assert any(row.get("code") == "TOPOLOGY_CORRECTION_REQUIRED"
+        assert any((row.get("code") or "").startswith("SCOPING_HANDOFF_")
                    for row in events(result, "scoping_tool_result"))
-    else:
-        assert "SAME_BATCH_ASSERTIONS_NOT_ALL_COMMITTED" in result.context_pack.scoping_result.limitations
+    assert result.context_pack.scoping_result.local_payload.handoff_readiness == "PARTIAL"
+    assert result.context_pack.scoping_result.local_payload.unresolved_premises
     with store.transaction(write=False) as tx:
         node = tx.topology(result.case_id).nodes[saved["node"]]
         assert node.attributes["open:dhcp_mode"] == "relay"
@@ -157,11 +163,13 @@ async def test_initial_free_text_alone_cannot_supply_material(tmp_path, monkeypa
         if payload is None:
             return completion(content={'goal': {'symptoms': [{'symptom_id': 's1', 'description': 'VRRP dual-master.', 'object_hints': [DEVICES[0]]}, {'symptom_id': 's2', 'description': 'Unexpected interface state.', 'object_hints': [DEVICES[1]]}]}, 'seed_hints': list(DEVICES)})
         rounds += 1
-        return tools_reply('return_result', {'summary': 'Unverified background knowledge.', 'unresolved': ['Which interface is physically attached?'], 'sufficiency': 'PARTIAL'})
+        return tools_reply("handoff", scoping_handoff((
+            "Which interface is physically attached?", "No authorized capture establishes the attachment.",
+        )))
     result, store = await exercise(tmp_path, monkeypatch, provider, raw_bytes=0)
     assert rounds == 1 and (not physical)
     pack = result.context_pack
     assert pack.scoping_result.outcome == 'BLOCKED' and (not pack.topology.nodes)
-    assert pack.scoping_result.unresolved == ('Which interface is physically attached?',)
+    assert pack.scoping_result.local_payload.unresolved_premises[0].premise == "Which interface is physically attached?"
     with store.transaction(write=False) as tx:
         assert not tx.topology(result.case_id).nodes

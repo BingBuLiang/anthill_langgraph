@@ -876,9 +876,12 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
 
 
 
-async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redelegation(
-    tmp_path, monkeypatch, fake_docker,
+@pytest.mark.parametrize("corrupt_at_ack", [False, True], ids=["fresh-redelegation", "source-corrupted-at-ack"])
+async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
+    tmp_path, monkeypatch, fake_docker, corrupt_at_ack,
 ) -> None:
+    """A stale source fails closed; a valid request may refresh and redelegate on new material."""
+    from anthill.contracts.communication import AgentEndpoint, RequestEnvelope, ReportEnvelope
 
     from anthill.case.application import DEFAULT_QUOTAS
 
@@ -898,10 +901,9 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
     old_observation = None
     invocations = {}
     goal = {
-        "objective": "Identify the local interface related to the reported path.",
-        "known_objects": [{"object_type": "DEVICE", "identity": {"device": "CE"}}],
-        "structural_unknowns": ["Which interface leads to the peer?"],
-        "boundary_devices": ["CE"],
+        "question": "Which interface leads to the peer?",
+        "purpose": "Identify the local interface related to the reported path.",
+        "focus_devices": ["CE"],
     }
     read = {
         "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
@@ -947,40 +949,42 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                 ctx = payload["context_pack"]
                 assert "budget_stage" not in ctx
                 assert "epistemic_state" not in ctx
-                assert "hypothesis_refs" not in payload["scoping_goal"]
+                assert "scoping_goal" not in payload
+                assert payload["scoping_request"]["question"] == goal["question"]
+                assert payload["scoping_request"]["focus_devices"] == ["CE"]
+                assert "hypothesis_refs" not in payload["scoping_request"]
                 from anthill.diagnosis.agents.structured import model_delivery
                 identity = model_delivery.get().invocation.rsplit(":", 1)[0]
                 invocations[identity] = current = invocations.get(identity, 0) + 1
                 if len(invocations) == 1 and current == 1:
                     (source,) = ctx["observation_summary"]
                     assert source["observation_id"] == old_observation
-                    (blob,) = tmp_path.rglob(source["raw_output_refs"][0]["digest"])
-                    blob.write_text("damaged".ljust(len(old)), encoding="utf-8")
+                    if corrupt_at_ack:
+                        (blob,) = tmp_path.rglob(source["raw_output_refs"][0]["digest"])
+                        blob.write_text("damaged".ljust(len(old)), encoding="utf-8")
                     return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "search", "query": "interface",
                         "observation_ids": [old_observation], "stream": "stdout",
                     }})
                 if len(invocations) == 1 and current == 2:
-                    assert self.tool_feedback is None
-                    assert ctx["archive_integrity_feedback"] == {
-                        "status": "REJECTED", "code": "RAW_OUTPUT_DIGEST_MISMATCH",
-                    }
-                    assert not any(
-                        row["role"] in {"assistant", "tool"} for row in self.native_input[:-1]
-                    )
-                    assert "original sample" not in json.dumps(self.native_input)
+                    assert not corrupt_at_ack
+                    assert self.tool_feedback and self.tool_feedback["status"] == "OK"
+                    assert "archive_integrity_feedback" not in ctx
                     data["exec"] = {"stdout": fresh}
                     fake_docker.scenario_path.write_text(json.dumps(data), encoding="utf-8")
                     return validate_scripted_turn(schema, payload, {"read_network": read | {
-                        "refresh_reason": "The original retained output failed integrity checks.",
+                        "refresh_reason": "Recheck the current interface configuration after the reported change.",
                     }})
                 if len(invocations) == 1:
                     assert current == 3
                     assert self.last_scoping_result["observation_id"] != old_observation
                     assert self.last_scoping_result["status"] == "executed"
-                return validate_scripted_turn(schema, payload, {"return_result": {
-                    "summary": "The current material leaves the relationship open.",
-                    "unresolved": goal["structural_unknowns"],
+                return validate_scripted_turn(schema, payload, {"report": {
+                    "answer_status": "PARTIAL",
+                    "unresolved_premises": [{
+                        "premise": goal["question"],
+                        "impact_on_diagnosis": "The current material leaves the relationship open.",
+                    }],
                 }})
 
             assert role == "diagnosis.general"
@@ -994,7 +998,14 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
                 return validate_scripted_turn(schema, payload, turn | {
                     "action": {"kind": "DELEGATE_SCOPING", "goal": goal},
                 })
+            if rev == 2 and corrupt_at_ack:
+                assert "original sample" not in json.dumps(self.native_input)
+                assert not ctx.get("directed_scoping_reports")
+                return validate_scripted_turn(schema, payload, turn | {"action": {
+                    "kind": "ABSTAIN", "reason": "The source required for structural review is no longer verifiable.",
+                }})
             if rev == 2:
+                assert ctx.get("directed_scoping_reports")
                 return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "READ_NETWORK", "request": read | {
                     "device": "ISP", "purpose": "Find new structural material at the peer.",
                 }}})
@@ -1007,17 +1018,36 @@ async def test_p1a_corrupt_archive_allows_justified_refresh_and_new_data_redeleg
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, allow_model_raw_output=True,
         scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
-        quotas=dict(DEFAULT_QUOTAS) | {BudgetResource.NETWORK_READ: 3},
+        quotas=dict(DEFAULT_QUOTAS) | {BudgetResource.NETWORK_READ: 6},
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p1a-refresh", requested_read_devices=("CE", "ISP"),
         question=f"Destination {PREFIX} is unreachable from CE.",
     ))
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-    assert list(invocations.values()) == [3, 1]
-    assert sum("vtysh" in call for call in fake_docker.calls()) == 3
+    assert list(invocations.values()) == ([1] if corrupt_at_ack else [3, 1])
+    assert sum("vtysh" in call for call in fake_docker.calls()) == (1 if corrupt_at_ack else 3)
     with store.transaction(write=False) as tx:
-        assert len(tx.observations(case_id)) == 3
-        assert [row.physical_reads for row in tx.scoping_results(case_id) if row.goal.mode != "INITIAL_SCOPE"] == [1, 0]
+        observations = tx.observations(case_id)
+        assert len(observations) == (1 if corrupt_at_ack else 3)
+        directed = [row for row in tx.scoping_results(case_id) if row.goal.mode != "INITIAL_SCOPE"]
+        journal = tx.diagnosis_events(case_id)
+        delivered = [row["payload"] for row in journal if row["kind"] == "scoping_report_delivered"]
+        assert [row.physical_reads for row in directed] == ([0] if corrupt_at_ack else [1, 0])
+        for row in directed:
+            recipient = AgentEndpoint(role="diagnosis.scoping", execution_ref=f"diagnosis.scoping:{row.delegation_id}")
+            request = tx.communication(case_id, row.request_ref, receiver=recipient)
+            assert isinstance(request, RequestEnvelope)
+            assert request.payload.question == goal["question"]
+            assert row.local_payload is None
+            if corrupt_at_ack:
+                assert row.stop_reason == "SCOPING_REQUEST_DISCLOSURE_UNPROVEN"
+                assert row.communication_ref is None and not delivered
+            else:
+                report = tx.communication(case_id, row.communication_ref, receiver=request.sender)
+                assert isinstance(report, ReportEnvelope)
+                assert report.correlation_ref == request.message_id
+                assert report.payload.answer_status == "PARTIAL"
+                assert sum(event["communication_ref"] == report.message_id for event in delivered) == 1
 
 @pytest.mark.parametrize("tool", ["read_network", "read_cli"])
 async def test_gda_cannot_combine_first_hypothesis_with_a_physical_read(tmp_path, monkeypatch, tool):

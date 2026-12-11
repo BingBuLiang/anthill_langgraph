@@ -113,6 +113,8 @@ class DiagnosisTrace:
         commit: Callable[[DomainTransaction], None] | None = None,
         completion: CaseRecord | None = None,
         authority: dict[str, JsonValue] | None = None,
+        communication_sources: dict[str, JsonValue] | None = None,
+        communication_ref: str | None = None,
     ) -> None:
         entry: dict[str, JsonValue] = {
             "kind": kind,
@@ -125,6 +127,10 @@ class DiagnosisTrace:
                 entry["action_tag"] = action_tag
         if authority is not None:
             entry["epistemic_commit"] = authority
+        if communication_sources is not None:
+            entry["communication_sources"] = communication_sources
+        if communication_ref is not None:
+            entry["communication_ref"] = communication_ref
         if self.store is not None:
             with self.store.transaction() as tx:
                 if kind == "diagnosis_started":
@@ -328,6 +334,9 @@ def recover_diagnosis_trace(
         elif status is not None and isinstance(reason, str):
             rendered = render_diagnosis_stop(status, reason)
         projection = project(tx, case, events) if case is not None and project else None
+        from anthill.case.orchestration.report_admission import project_report_audit_events
+
+        projected_events = project_report_audit_events(tx, case_id, events)
         current_fields: dict[str, JsonValue] = {}
         if projection is not None:
             current_fields["current_epistemic"] = projection
@@ -375,7 +384,7 @@ def recover_diagnosis_trace(
                 None,
             ),
             "events": list(events),
-            "verification_tasks": recover_verification_tasks(events, verification_budget, projection),
+            "verification_tasks": recover_verification_tasks(projected_events, verification_budget, projection),
             "observations": [obs.model_dump(mode="json") for obs in tx.observations(case_id)],
             "evidence": [record.model_dump(mode="json") for record in evidence],
             "evidence_invalidations": [

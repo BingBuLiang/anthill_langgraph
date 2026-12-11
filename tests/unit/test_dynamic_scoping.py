@@ -58,9 +58,7 @@ def goal() -> dict:
 
 @pytest.mark.parametrize(("field", "value"), [
     ("objective", "  "),
-    ("known_objects", []),
     ("structural_unknowns", []),
-    ("boundary_devices", []),
     ("case_id", "case:foreign"),
 ])
 def test_scoping_goal_requires_structural_fields_and_excludes_host_authority(field, value):
@@ -68,10 +66,19 @@ def test_scoping_goal_requires_structural_fields_and_excludes_host_authority(fie
         ScopingGoal.model_validate(goal() | {field: value})
 
 
+@pytest.mark.parametrize("optional", ["known_objects", "boundary_devices"])
+def test_scoping_goal_allows_open_structural_investigation(optional):
+    assert getattr(ScopingGoal.model_validate(goal() | {optional: []}), optional) == ()
+
+
 def test_diagnosis_delegation_is_an_exclusive_continue_action():
-    proposal = {key: value for key, value in goal().items() if key != "expected_result"}
+    proposal = {"question": "Where is the adjacent interface?", "purpose": "Find the relevant adjacency."}
     turn = {"action": {"kind": "DELEGATE_SCOPING", "goal": proposal}}
     assert DiagnosisTurn.model_validate(turn).next_action is NextAction.DELEGATE_SCOPING
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        DiagnosisTurn.model_validate({"action": turn["action"] | {
+            "goal": proposal | {"boundary_devices": ["CE"]},
+        }})
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         DiagnosisTurn.model_validate(turn | {"action": {
             "kind": "DELEGATE_SCOPING", "goal": proposal,

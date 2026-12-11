@@ -2,6 +2,7 @@
 
 import json
 from argparse import Namespace
+from os import environ
 from pathlib import Path
 from sqlite3 import connect
 
@@ -24,7 +25,7 @@ from anthill.network.raw_outputs import RawOutputStore
 from scripts.run_ctbench import _diagnose
 
 ROOT = Path(__file__).resolve().parents[2]
-ARCHIVES = ROOT / ".anthill/ctbench"
+ARCHIVES = Path(environ.get("ANTHILL_READONLY_CT_ARCHIVES", ROOT / ".anthill/ctbench"))
 QUESTION = ROOT / "CTBench_question/q37_full_question_information.json"
 CLIENT = "EMPLOYEE_WIFI_CLIENT02"
 SERVER = "GOOGLEWEBSERVER01"
@@ -116,8 +117,8 @@ async def test_ca_a_archived_negative_prefix_reaches_production_wire(
             if turn == prefix + 1:
                 lookup = next(row for row in projected if row.get("mode") == "FIND_ADDRESS")
                 assert lookup["nodes"] == [] and not lookup.get("new_knowledge", False)
-                assert "currently accessible topology" in lookup["interpretation"]
-                assert "routing context" in lookup["interpretation"]
+                assert "scoped next-hop reports are separate" in lookup["interpretation"]
+                assert "not a proven local address or a forwarding decision" in lookup["interpretation"]
                 listing = next(row for row in projected if row.get("mode") == "LIST_DEVICES")
                 devices = {row["object"]["identity"]["device"] for row in listing["devices"]}
                 assert devices == {CLIENT, SERVER}
@@ -132,9 +133,11 @@ async def test_ca_a_archived_negative_prefix_reaches_production_wire(
                 assert any(item["device"] == AGG and item["command"] == ROUTES
                            for item in user_payload(wire)["evidence_working_set"])
             return runtime.tools_reply("handoff", {
-                "sufficiency": "PARTIAL",
-                "summary": "Archived observations establish the local endpoint interfaces.",
-                "unresolved": ["The source-side gateway owner and forwarding path remain unknown."],
+                "handoff_readiness": "PARTIAL",
+                "unresolved_premises": [{
+                    "premise": "The source-side gateway owner and forwarding path remain unknown.",
+                    "impact_on_diagnosis": "Endpoint observations do not establish a transit path.",
+                }],
             })
         except Exception as exc:
             errors.append(exc)
@@ -157,7 +160,11 @@ async def test_ca_a_archived_negative_prefix_reaches_production_wire(
     [handoff] = runtime.events(result, "scoping_result")
     assert handoff["outcome"] == "PARTIAL"
     assert handoff["handoff_mode"] == "AUTONOMOUS_RETURN"
-    assert handoff["unresolved"] and handoff["topology_refs"] and handoff["evidence_refs"]
+    assert handoff["topology_refs"] and handoff["evidence_refs"]
+    with store.transaction(write=False) as tx:
+        [scoping] = tx.scoping_results(result.case_id)
+        assert scoping.communication_ref is None
+        assert scoping.local_payload.unresolved_premises
     assert handoff["physical_reads"] == len(replay.reads) == (6 if run == "run-01" else 5)
     assert set(replay.reads) - set(replies) == (set(extra) if run == "run-01" else set())
     assert not runtime.events(result, "scope_pivot")
@@ -232,8 +239,16 @@ async def test_scoping_refines_an_address_from_delivered_material_after_empty_qu
         assert match["object"]["identity"] == {"device": SEED, "name": "eth0"}
         assert match["attributes"]["open:reported_local_address"] == f"{address}/24"
         return runtime.tools_reply("handoff", {
-            "sufficiency": "PARTIAL", "summary": "Identified the local interface address.",
-            "unresolved": ["No path to the second device has been established."],
+            "handoff_readiness": "PARTIAL",
+            "network_context": [{
+                "statement": "Identified the local interface address.",
+                "epistemic_status": "OBSERVED",
+                "source_refs": [payload["evidence_working_set"][0]["evidence_ref"]],
+            }],
+            "unresolved_premises": [{
+                "premise": "No path to the second device has been established.",
+                "impact_on_diagnosis": "Do not infer connectivity from the local address.",
+            }],
         })
 
     mock, errors = _checked_wire(provider, tmp_path)
@@ -273,8 +288,11 @@ async def test_gda_replay_catalog_counts_devices_outside_workbench_page(tmp_path
     def provider(messages, payload):
         if messages[0]["content"].startswith("# Scoping Agent"):
             return runtime.tools_reply("handoff", {
-                "sufficiency": "PARTIAL", "summary": "The transit path remains unknown.",
-                "unresolved": ["The next hop is not yet established."],
+                "handoff_readiness": "PARTIAL",
+                "unresolved_premises": [{
+                    "premise": "The next hop is not yet established.",
+                    "impact_on_diagnosis": "The transit path remains unknown.",
+                }],
             })
         context = payload["context_pack"]
         directory = context["authorized_investigation"]["static_replay"]
@@ -315,8 +333,11 @@ async def test_explore_returns_authorized_replay_commands_before_topology_exists
     monkeypatch.setattr(runtime, "LabEnvironment", lambda **_: env)
     seen = []
     handoff = {
-        "sufficiency": "PARTIAL", "summary": "The transit path remains unknown.",
-        "unresolved": ["The next hop is not yet established."],
+        "handoff_readiness": "PARTIAL",
+        "unresolved_premises": [{
+            "premise": "The next hop is not yet established.",
+            "impact_on_diagnosis": "The transit path remains unknown.",
+        }],
     }
 
     def provider(messages, payload):
@@ -479,15 +500,31 @@ async def test_q37_lldp_and_rib_reach_gda_as_typed_candidates(tmp_path, monkeypa
                 candidate = sdk_feedback(body["messages"])["call-1"]["evidence_access_feedback"]["path_result"]
                 assert check_route(candidate, resolved=True) == seen["route"]
                 return runtime.tools_reply("handoff", {
-                    "sufficiency": "PARTIAL",
-                    "summary": "CORE reports a firewall neighbor; FW_02 reports the .5 address.",
-                    "unresolved": ["Actual packet forwarding and policy behavior remain unobserved."],
+                    "handoff_readiness": "PARTIAL",
+                    "network_context": [{
+                        "statement": "CORE reports a firewall neighbor; FW_02 reports the .5 address.",
+                        "epistemic_status": "OBSERVED",
+                        "source_refs": [
+                            next(row["evidence_ref"] for row in payload["evidence_working_set"]
+                                 if row["command"] == command)
+                            for command in (lldp, addresses)
+                        ],
+                    }],
+                    "unresolved_premises": [{
+                        "premise": "Actual packet forwarding and policy behavior remain unobserved.",
+                        "impact_on_diagnosis": "Do not treat RIB relationships as proof of forwarding.",
+                    }],
                 })
             assert body["messages"][0]["content"].startswith("# General Diagnosis Agent")
             if turn == 6:
                 report = peer_view(topology["edges"])
                 assert report["id"] == seen["peer"] and report["resolution"] == "RESOLVED"
-                assert report["id"] in payload["context_pack"]["scoping_result"]["topology_refs"]
+                pack = payload["context_pack"]
+                assert report["id"] in pack["scoping_result"]["topology_refs"]
+                assert pack["initial_handoff"]["payload"]["network_context"][0]["source_refs"]
+                assert {"summary", "unresolved", "local_payload"}.isdisjoint(
+                    {key for key, value in pack["scoping_result"].items() if value is not None}
+                )
                 return runtime.tools_reply("explore", route_query)
             assert turn == 7
             candidate = payload["context_pack"]["evidence_access_feedback"]["path_result"]
@@ -522,6 +559,13 @@ async def test_q37_lldp_and_rib_reach_gda_as_typed_candidates(tmp_path, monkeypa
     assert result.diagnostic_decision == "abstain"
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 6
+        [scoping] = tx.scoping_results(result.case_id)
+        gda_pack = user_payload(wire[5])["context_pack"]
+        assert scoping.local_payload is None
+        assert scoping.communication_ref == gda_pack["initial_handoff"]["message_id"]
+        [confirm] = [row["payload"] for row in tx.diagnosis_events(result.case_id)
+                     if row["kind"] == "scoping_handoff_delivered"]
+        assert confirm["communication_ref"] == scoping.communication_ref
         graph = tx.topology(result.case_id)
         report = graph.edges[seen["peer"]]
         assert report.id in handoff["topology_refs"] and report.source in handoff["topology_refs"]
@@ -532,17 +576,18 @@ async def test_q37_lldp_and_rib_reach_gda_as_typed_candidates(tmp_path, monkeypa
         assert not any(edge.relation_type == "PHYSICAL_LINK" for edge in graph.edges.values())
 
 
-async def test_hva_replay_command_discovery_respects_assignment(s5, tmp_path):
+async def test_hva_replay_command_discovery_respects_authority_not_focus(s5, tmp_path):
     from dataclasses import replace
 
     fixture = s5.synthetic_fixture("atomic")
     other = "OTHER_ROUTER"
+    outside = "UNAUTHORIZED_ROUTER"
     fixture = replace(
         fixture, catalog=fixture.catalog | {other: (s5.INITIAL_COMMAND,)},
         replies=fixture.replies | {
             (other, s5.INITIAL_COMMAND): json.dumps({
                 "status": "success", "device_name": other, "command_executed": s5.INITIAL_COMMAND,
-                "result": "Unused replay capture outside the HVA Assignment.",
+                "result": "Replay capture inside the parent's delegable authority, outside focus.",
             }).encode(),
         },
     )
@@ -552,17 +597,21 @@ async def test_hva_replay_command_discovery_respects_assignment(s5, tmp_path):
         phases.append(turn)
         if turn == 1:
             assert "explore" in tools
+            assert payload["goal"]["investigation_focus"] == [{"device": s5.DEVICE}]
             return [("explore", {"mode": "LIST_COMMANDS", "device": s5.DEVICE})]
         wire, _ = list(sdk_role(tmp_path / "catalog-hva", "# Hypothesis Verification Agent"))[-1]
         feedback = payload.get("evidence_access_feedback") or next(
-            row["evidence_access_feedback"] for row in sdk_feedback(wire["messages"]).values()
+            row["evidence_access_feedback"] for row in reversed(list(sdk_feedback(wire["messages"]).values()))
             if "evidence_access_feedback" in row
         )
         if turn == 2:
             assert feedback["device"] == s5.DEVICE
             assert feedback["commands"] == [s5.INITIAL_COMMAND]
             return [("explore", {"mode": "LIST_COMMANDS", "device": other})]
-        assert turn == 3 and feedback["code"] == "TOPOLOGY_DEVICE_OUTSIDE_SCOPE"
+        if turn == 3:
+            assert feedback["device"] == other and feedback["commands"] == [s5.INITIAL_COMMAND]
+            return [("explore", {"mode": "LIST_COMMANDS", "device": outside})]
+        assert turn == 4 and feedback["code"] == "TOPOLOGY_DEVICE_OUTSIDE_SCOPE"
         assert "commands" not in feedback
         [window] = working_windows(payload, s5.INITIAL_COMMAND)
         return [("report", {
@@ -570,8 +619,14 @@ async def test_hva_replay_command_discovery_respects_assignment(s5, tmp_path):
             "rationale": "The named peer is recorded in Init by the original observation.",
         })]
 
-    result, _ = await s5.run(fixture, tmp_path / "catalog-hva", offline_hva=hva)
-    assert phases == [1, 2, 3]
+    result, store = await s5.run(fixture, tmp_path / "catalog-hva", offline_hva=hva)
+    assert phases == [1, 2, 3, 4]
     assert not runtime.events(result, "verification_read")
-    [report] = runtime.events(result, "verification_report")
-    assert report["conclusion"] == "SUPPORTED"
+    from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
+    with store.transaction(write=False) as tx:
+        events = tx.diagnosis_events(result.case_id)
+        [pointer] = [row["payload"] for row in events if row["kind"] == "verification_report"]
+        report = committed_report(tx, result.case_id, pointer)
+        assert report.conclusion == "SUPPORTED"
+        [delivery] = [row["payload"] for row in events if row["kind"] == "verification_report_delivered"]
+        assert report_delivery_record_matches(report, delivery)

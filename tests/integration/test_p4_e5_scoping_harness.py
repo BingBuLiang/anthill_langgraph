@@ -33,10 +33,9 @@ async def exercise_delegated(tmp_path, monkeypatch, provider, *, max_calls=7):
                 return tools_reply("abstain", {"reason": "The requested structure remains open."})
             requested = True
             return tools_reply("delegate_scoping", {"goal": {
-                "objective": "Investigate the local structure at the affected interface.",
-                "known_objects": [{"object_type": "DEVICE", "identity": {"device": DEVICES[0]}}],
-                "structural_unknowns": ["Which interface is attached?"], "boundary_devices": [DEVICES[0]],
-                "expected_result": "Report the observed neighborhood and any open issues.",
+                "question": "Which interface is attached?",
+                "purpose": "Report the observed neighborhood and any open issues.",
+                "focus_devices": [DEVICES[0]],
             }})
         try:
             return provider(request)
@@ -70,10 +69,11 @@ async def test_sdk_and_host_exclude_both_legacy_writes(tmp_path, monkeypatch, de
         assert not any(name in wire["messages"][0]["content"] for name, _ in attempted)
         tools = {row["function"]["name"] for row in wire["tools"]}
         if rounds == 1:
-            assert tools == {"observe", "look", "explore", "learn", "structure_update", "handoff"}
+            assert tools == {"observe", "look", "explore", "learn", "structure_update", "report" if delegated else "handoff"}
         if rounds <= len(attempted):
             return tools_reply(*attempted[rounds - 1])
-        return tools_reply("return_result", {"sufficiency": "PARTIAL"})
+        return (tools_reply("report", {"answer_status": "UNANSWERED"}) if delegated
+                else tools_reply("handoff", {"handoff_readiness": "PARTIAL"}))
 
     run = exercise_delegated if delegated else exercise
     result, store = await run(tmp_path, monkeypatch, provider)
@@ -98,8 +98,12 @@ async def test_confirmed_structured_material_alone_supports_partial(tmp_path, mo
                 "device": "CE", "operation": "READ_BGP_PEER_STATUS", "purpose": "Inspect local peers.",
                 "scope": {"vrf": "default", "afi_safi": "ipv4"},
             })
-        return tools_reply("return_result", {"summary": "The local peer enumeration reports zero peers.",
-                                            "sufficiency": "SUFFICIENT"})
+        fact = next(row for row in payload["context_pack"]["evidence_summary"]
+                    if row.get("fact", {}).get("peer_count") == 0)
+        return tools_reply("handoff", {"handoff_readiness": "SUFFICIENT", "network_context": [{
+            "statement": "The local peer enumeration reports zero peers.",
+            "epistemic_status": "OBSERVED", "source_refs": [fact["evidence_id"]],
+        }]})
 
     result, store = await run_case(
         tmp_path, monkeypatch, provider, operations={"READ_BGP_PEER_STATUS"}, scoping_only=True,
@@ -113,5 +117,5 @@ async def test_confirmed_structured_material_alone_supports_partial(tmp_path, mo
     assert not events(result, "evidence_window_delivered") and not events(result, "scoping_topology_committed")
     with store.transaction(write=False) as tx:
         [handoff] = tx.scoping_results(result.case_id)
-        assert handoff.outcome == "PARTIAL" and handoff.agent_sufficiency == "SUFFICIENT"
+        assert handoff.outcome == "PARTIAL" and handoff.local_payload.handoff_readiness == "SUFFICIENT"
         assert handoff.evidence_refs and not handoff.topology_refs

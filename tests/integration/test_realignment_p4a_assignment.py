@@ -8,6 +8,7 @@ from test_p4_a_1_vertical_slices import inspect_stdout
 from test_realignment_p2_native_history import native_units, reply_with_prose
 from test_runtime_p01 import CONFIG, SCOPING, completion, events, run_case, tools_reply
 
+from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI
 from anthill.network.frr import READ_DEVICE_CONFIG
@@ -336,6 +337,14 @@ async def test_verification_assignment_has_bound_neutral_candidates_and_current_
     with store.transaction(write=False) as tx:
         assert [row.observation_id for row in tx.observations(result.case_id)] == [state["source"]]
         journal = tx.diagnosis_events(result.case_id)
+        pointers = [row["payload"] for row in journal
+                    if row["kind"] == "verification_report" and row["payload"].get("report_ref")]
+        reports = [committed_report(tx, result.case_id, pointer) for pointer in pointers]
+        assert all("rationale" not in pointer and "material" not in pointer for pointer in pointers)
+        confirmations = [row["payload"] for row in journal if row["kind"] == "verification_report_delivered"]
+        assert len(confirmations) == len(reports)
+        assert all(report_delivery_record_matches(report, confirmation)
+                   for report, confirmation in zip(reports, confirmations, strict=True))
         _, budget = tx.budget(result.case_id, "VERIFICATION")
     assert budget.used[BudgetResource.NETWORK_READ] == 1
     assert not events(result, "verification_read")
@@ -347,8 +356,7 @@ async def test_verification_assignment_has_bound_neutral_candidates_and_current_
     assert any("EVIDENCE_RECEIPT_NOT_DELIVERED" in row["reason_codes"] for row in rejected)
     if updated:
         assert any("REPORT_NOT_DELIVERED" in row["reason_codes"] for row in rejected)
-    reports = [row["payload"] for row in journal if row["kind"] == "verification_report"]
-    counter, second = reports
+    counter, second = (report.model_dump(mode="json", exclude_defaults=True) for report in reports)
     assert counter["report_ref"] == state["counter"]
     assert counter["material"][0]["ref"] != state["gda_receipt"]
     assert second.get("reviewed_report_refs", []) == ([] if updated else [state["counter"]])
@@ -458,6 +466,8 @@ async def test_hva_interruption_preserves_claim_but_does_not_fabricate_report(
     assert result.diagnostic_decision == "abstain", result.termination
     with store.transaction(write=False) as tx:
         journal = tx.diagnosis_events(result.case_id)
+        assert not any(row["kind"] == "verification_report" and row["payload"].get("communication_ref")
+                       for row in journal)
         _, budget = tx.budget(result.case_id, "VERIFICATION")
     [local] = [
         row["payload"]

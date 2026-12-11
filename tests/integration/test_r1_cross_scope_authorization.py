@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
 from anthill.case.sqlite_store import SQLiteDomainStore
 import test_p3_s5_verification as s5_support
 from test_p3_s5_verification import events, recover, working_windows
@@ -78,6 +79,7 @@ async def test_unseeded_hop_can_be_verified_and_formally_anchored(s5, tmp_path):
     fixture = s5.synthetic_fixture("atomic")
     endpoint = s5.DEVICE
     router = "TRANSIT_ROUTER"
+    denied = "NOT_IN_CASE_INVENTORY"
     command = s5.INITIAL_COMMAND
     fixture = replace(
         fixture,
@@ -100,16 +102,18 @@ async def test_unseeded_hop_can_be_verified_and_formally_anchored(s5, tmp_path):
 
     def hva(turn, payload, tools):
         assert "observe" in tools
+        assert payload["goal"]["mechanism_fault_targets"] == [router]
+        assert {row["device"] for row in payload["exact_targets"]} == {endpoint, router}
         if turn == 1:
             return [("observe", {
-                "device": endpoint, "command": command, "purpose": "Try to read outside the assignment.",
+                "device": denied, "command": command, "purpose": "Test the actual Case authority boundary.",
             })]
         if turn == 2:
             return [("observe", {
                 "device": router, "command": command, "purpose": "Check the assigned transit adjacency.",
             })]
         assert turn == 3
-        [window] = working_windows(payload, command)
+        [window] = [row for row in working_windows(payload, command) if row["device"] == router]
         assert window["device"] == router
         return [("report", {
             "status": "SUPPORTED", "basis_refs": [window["evidence_ref"]],
@@ -145,8 +149,19 @@ async def test_unseeded_hop_can_be_verified_and_formally_anchored(s5, tmp_path):
     assert verification_read["request"]["device"] == router
     [report] = events(result, "verification_report")
     assert report["conclusion"] == "SUPPORTED"
-    assert result.termination["verification_budget_used"].get("SCOPE_PIVOT", 0) == 0
+    [rejected] = [row for row in events(result, "verification_action_result")
+                  if row["action_kind"] == "READ_CLI" and row["outcome"] == "REJECTED"]
+    assert rejected["round"] == 1
+    assert "NETWORK_READ" not in rejected["resources"]
+    assert not rejected["observation_refs"] and not rejected["evidence_refs"]
+    used = result.termination["verification_budget_used"]
+    assert used.get("SCOPE_PIVOT", 0) == 0 and used["NETWORK_READ"] == 2
     with store.transaction(write=False) as tx:
+        journal = tx.diagnosis_events(result.case_id)
+        [pointer] = [row["payload"] for row in journal if row["kind"] == "verification_report"]
+        [confirmation] = [row["payload"] for row in journal if row["kind"] == "verification_report_delivered"]
+        formal = committed_report(tx, result.case_id, pointer)
+        assert formal.conclusion == "SUPPORTED" and report_delivery_record_matches(formal, confirmation)
         scope = tx.scope(result.case_id)
         assert scope.observation_targets == {endpoint}
         assert {row.device for row in tx.observations(result.case_id)} == {endpoint, router}

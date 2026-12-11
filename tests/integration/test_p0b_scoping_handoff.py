@@ -1,5 +1,6 @@
 """Controlled Scoping-to-diagnosis handoff and actor-specific raw evidence checks."""
 
+from native_tool_fixture import scoping_handoff
 from test_initial_scoping_handoff import BGP_READ, CLI, EMPTY_TURN, RAW, Model, run
 from test_p4_a_2_vertical_slices import event_rows
 
@@ -18,9 +19,10 @@ async def test_handoff_carries_canonical_node_references(tmp_path, monkeypatch, 
                 "attributes": {"protocol": "BGP"}, "basis_refs": [evidence["evidence_id"]],
                 "reason": "The cited local BGP observation identifies the relevant protocol.",
             }]},
-            "return_result": {
-                "summary": "A peer lead was observed.", "unresolved": ["Peer identity"],
-            },
+            "handoff": scoping_handoff(
+                ("Peer identity", "The peer's remote role is unconfirmed."),
+                statements=(("A peer lead was observed.", (evidence["evidence_id"],)),),
+            ),
         }
 
     model = Model([{"read_network": BGP_READ}, finish])
@@ -31,10 +33,13 @@ async def test_handoff_carries_canonical_node_references(tmp_path, monkeypatch, 
     assert node["id"] in scoping["topology_refs"]
     assert node["attributes"] == {"open:protocol": "BGP"}
     assert not {"relations", "discovered_objects", "suggested_next_steps"} & scoping.keys()
-    assert scoping["summary"] == "A peer lead was observed."
-    assert scoping["unresolved"] == ["Peer identity"]
+    handoff = pack["initial_handoff"]
+    assert handoff["payload"]["network_context"][0]["statement"] == "A peer lead was observed."
+    assert handoff["payload"]["unresolved_premises"][0]["premise"] == "Peer identity"
     with store.transaction(write=False) as tx:
         assert node["id"] in tx.topology(result.case_id).nodes
+        [saved] = tx.scoping_results(result.case_id)
+        assert saved.communication_ref == handoff["message_id"] and saved.local_payload is None
 
 
 async def test_scoping_raw_automatically_delivered_before_general_citation(
@@ -42,8 +47,7 @@ async def test_scoping_raw_automatically_delivered_before_general_citation(
 ):
     def scoping_finish(payload):
         assert material_index(payload["context_pack"])
-        return {"return_result": {
-                "summary": "Observed local adjacency.", "unresolved": ["Remote side"]}}
+        return {"handoff": scoping_handoff(("Remote side", "The local material does not prove remote adjacency."))}
 
     def cite_delivered(payload):
         receipt = next(row["receipt_id"] for row in payload["evidence_working_set"] if row["text"] == RAW)
@@ -69,8 +73,7 @@ async def test_handoff_denied_raw_does_not_authorize_evidence_citation(
 ):
     def finish_scoping(payload):
         assert material_index(payload["context_pack"])
-        return {"return_result": {
-            "summary": "Local adjacency observed.", "unresolved": ["Remote side"]}}
+        return {"handoff": scoping_handoff(("Remote side", "The local material does not prove remote adjacency."))}
 
     def cite_undelivered(payload):
         assert not payload.get("evidence_working_set")

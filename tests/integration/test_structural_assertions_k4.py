@@ -349,9 +349,10 @@ async def test_k4_c07_real_ospf_submits_with_new_actor_receipts_and_reaches_gda(
         [feedback] = current_feedback(wire)
         result = PathResult.model_validate(feedback["evidence_access_feedback"]["path_result"])
         assert result.completeness != "COMPLETE" and not any(p.reaches_target for p in result.paths)
-        return [("handoff", {"sufficiency": "PARTIAL",
-                              "summary": "The scoped evidence supports a reported control-plane association.",
-                              "unresolved": ["Physical connection and traffic forwarding remain unverified."]})]
+        return [("handoff", {"handoff_readiness": "PARTIAL", "unresolved_premises": [{
+            "premise": "Only a reported control-plane association is established.",
+            "impact_on_diagnosis": "Do not claim an actual forwarding path.",
+        }]})]
 
     provider = ScriptedProvider(reply)
     real_sdk = openai.AsyncOpenAI
@@ -478,7 +479,10 @@ async def test_k4_mixed_known_true_false_withheld_and_unanticipated_open_relatio
             return [("explore", selector)]
         assert turn == 4
         assert open_edges(current_feedback(wire), NOVEL_RELATION)
-        return [("handoff", {"sufficiency": "PARTIAL", "unresolved": ["No withheld receiver is established."]})]
+        return [("handoff", {"handoff_readiness": "PARTIAL", "unresolved_premises": [{
+            "premise": "No withheld receiver is established.",
+            "impact_on_diagnosis": "The receiver cannot be treated as a known path segment.",
+        }]})]
 
     provider = ScriptedProvider(reply)
     result, store = await runtime.run_case(
@@ -630,27 +634,31 @@ async def test_k4_private_item_fault_keeps_committed_sqlite_prefix_without_next_
 async def test_k4_real_default_route_gap_is_repaired_through_native_item(tmp_path, monkeypatch):
     """T01b: suppress a single parser insert in an isolated new DB; repair it from its real receipt."""
     from anthill.network.cli_topology import source_locator
-    from anthill.network.context import TopologyPool
+    from anthill.case.orchestration import read_coordinator
+    from anthill.contracts.relations import RouteNextHopRef
 
     envelopes = {(CORE, RIB): CORE_RIB.body()}
     replay = ReplayOnly(question=1, devices=("Core_SW_01",), envelopes=envelopes)
     monkeypatch.setattr(runtime, "LabEnvironment", lambda **_: CTBenchEnvironment(replay, 1, {CORE: (RIB,)}))
-    original_put = TopologyPool.put_edge
+    original_extract = read_coordinator.extract_cli_topology
     omitted = []
 
-    def omit_only_parser_default(pool, kind, node_id, target, material, **kwargs):
-        from anthill.contracts.relations import RouteNextHopRef
-        if (
-            isinstance(target, RouteNextHopRef) and target.observer == CORE
-            and target.out_interface == "Vlanif202" and target.routing_context == "default"
-            and target.prefix == "0.0.0.0/0" and target.next_hop == "10.1.200.5"
-            and material.origin is RelationOrigin.OBSERVATION_DERIVED
-        ):
-            omitted.append(target.model_dump(mode="json", exclude_none=True))
-            return None  # The parser branch does not use the return value.
-        return original_put(pool, kind, node_id, target, material, **kwargs)
+    def omit_only_parser_default(observation, archive):
+        kept = []
+        for relation, attrs, material in original_extract(observation, archive):
+            target = getattr(relation, "target_object", None)
+            if (
+                isinstance(target, RouteNextHopRef) and target.observer == CORE
+                and target.out_interface == "Vlanif202" and target.routing_context == "default"
+                and target.prefix == "0.0.0.0/0" and target.next_hop == "10.1.200.5"
+                and material.origin is RelationOrigin.OBSERVATION_DERIVED
+            ):
+                omitted.append(target.model_dump(mode="json", exclude_none=True))
+            else:
+                kept.append((relation, attrs, material))
+        return tuple(kept)
 
-    monkeypatch.setattr(TopologyPool, "put_edge", omit_only_parser_default)
+    monkeypatch.setattr(read_coordinator, "extract_cli_topology", omit_only_parser_default)
     source_node = None
     received = {}
     original_rows = []
@@ -687,10 +695,11 @@ async def test_k4_real_default_route_gap_is_repaired_through_native_item(tmp_pat
             _, aggregate = native_aggregate(wire, expected_id=item_id)
             [outcome] = aggregate["results"]
             assert aggregate["status"] == "COMPLETED" and outcome["outcome"] == "WRITTEN"
-            assert outcome["assurance"] == "DETERMINISTIC" and "ATTRIBUTES" in outcome["changes"]
+            assert outcome["assurance"] == "DETERMINISTIC" and set(outcome["changes"]) == {"STRUCTURE", "SOURCE"}
             node = target_node(workbench(wire)["context_pack"]["topology"]["nodes"])
             assert node["id"] == source_node
-            return [("explore", {"mode": "GET_RELATIONS", "device": CORE, "relation_type": "ROUTE_NEXT_HOP"})]
+            [edge_id] = [ref for ref in outcome["refs"] if ref.startswith("topology:edge:")]
+            return [("explore", {"mode": "GET_RELATION_DETAIL", "relation_ref": edge_id})]
         [feedback] = current_feedback(wire)
         [route] = [row for row in feedback["evidence_access_feedback"]["edges"]
                    if row["target_object"]["prefix"] == "0.0.0.0/0"]
@@ -699,7 +708,9 @@ async def test_k4_real_default_route_gap_is_repaired_through_native_item(tmp_pat
         assert support["origin"] == "AGENT_PROPOSED"
         assert support["validation_rule"] and "next_hop" in support["validated_fields"]
         assert "producer" not in support and "locators" not in support
-        return [("handoff", {"sufficiency": "PARTIAL", "unresolved": ["Forwarding remains unverified."]})]
+        return [("handoff", {"handoff_readiness": "PARTIAL", "unresolved_premises": [{
+            "premise": "Forwarding remains unverified.", "impact_on_diagnosis": "No confirmed data-plane path.",
+        }]})]
 
     provider = ScriptedProvider(reply)
     result, store = await runtime.run_case(

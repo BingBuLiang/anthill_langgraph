@@ -57,6 +57,7 @@ def build_application(
     base_url = config.get("OPENAI_BASE_URL")
     thinking = deepseek_thinking_enabled(config)
     context_limit = config.get("ANTHILL_MODEL_CONTEXT_TOKENS")
+    app_input_limit = config.get("ANTHILL_MAX_INPUT_BYTES")
     debug_dir = None
     if live_agents and state_db is not None and config.get("ANTHILL_LOCAL_MODEL_DEBUG") == "1":
         db_path = Path(state_db)
@@ -67,6 +68,7 @@ def build_application(
             trace, api_key=config.get("OPENAI_API_KEY"), base_url=base_url,
             model=model, local_debug_dir=debug_dir, deepseek_thinking=thinking,
             context_limit_tokens=int(context_limit) if context_limit else None,
+            max_input_bytes=int(app_input_limit) if app_input_limit is not None else None,
         )
 
     return VerificationCaseApplication(

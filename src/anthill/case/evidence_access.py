@@ -1,6 +1,6 @@
 """Bounded, shared access to committed Case material for one Agent invocation."""
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from json import dumps
@@ -15,6 +15,8 @@ from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.references import (
     ReferenceIssue,
     bind_delivered_version,
+    canonical_ref,
+
     note_topology_delivery,
     present_topology_versions,
     require_reference,
@@ -2796,6 +2798,16 @@ class EvidenceAccess:
         if isinstance(windows, list) and windows and isinstance(windows[0], dict):
             return windows[0]["observation_id"]
         return None
+
+    def bind_topology_citation(self, ref: str, basis: Mapping[str, dict]) -> str:
+        canonical = canonical_ref(ref)
+        proof = basis.get(canonical)
+        if proof is None:
+            raise ReferenceIssue("TOPOLOGY", "SOURCE_UNAVAILABLE", "source_refs", ref)
+        return bind_delivered_version(
+            ref, "source_refs", current=topology_version(proof),
+            delivered=self._delivered_topology_versions, request={}, kind="TOPOLOGY",
+        )
 
     def confirm_topology_versions(self, view: dict) -> None:
         # Only Host-confirmed Wire rows are versions; candidate metadata never grants authority.

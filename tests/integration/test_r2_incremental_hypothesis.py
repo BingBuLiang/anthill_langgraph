@@ -33,10 +33,12 @@ async def test_tentative_hypothesis_guides_follow_up_and_independent_revision(tm
         if prompt.startswith("# Scoping Agent"):
             if not working_windows(payload, COMMAND):
                 return tools_reply(*_observe(SEED))
-            return tools_reply("handoff", {"sufficiency": "PARTIAL", "summary": "Local symptom captured."})
+            return tools_reply("handoff", {"handoff_readiness": "PARTIAL"})
         if prompt.startswith("# Hypothesis Verification Agent"):
             verifier += 1
-            assert [row["device"] for row in payload["exact_targets"]] == [transit]
+            assert {row["device"] for row in payload["exact_targets"]} == set(CAPTURES)
+            assert [row["fault_targets"] for row in payload["context"]["cognition_graph"]["nodes"]
+                    if row["kind"] == "hypothesis"] == [[transit]]
             if verifier == 1:
                 return tools_reply(*_observe(transit))
             if verifier == 2:

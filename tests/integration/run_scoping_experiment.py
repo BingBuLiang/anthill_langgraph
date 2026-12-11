@@ -46,17 +46,23 @@ def offline_response(request):
         previous_tools = {call["function"]["name"] for row in wire["messages"]
                           if row["role"] == "assistant" for call in row.get("tool_calls", [])}
         if not previous_tools:
-            tool = "read_cli"
+            tool = "observe"
             args = {"device": "CORE_SW_01", "command": "display ip interface brief",
                     "purpose": "Check the reported VLAN interface in the local capture."}
-        elif "submit_topology_update" not in previous_tools:
+        elif "structure_update" not in previous_tools:
             window = next(row for row in payload["evidence_working_set"] if "Vlanif120" in row["text"])
-            tool = "submit_topology_update"
-            args = {"objects": [{"object_type": "INTERFACE", "identity": {
-                "device": "CORE_SW_01", "name": "Vlanif120",
-            }, "basis_refs": [window["observation_id"]]}]}
+            tool = "structure_update"
+            args = {"assertions": [{"kind": "object", "subject": {
+                "type": "interface", "device": "CORE_SW_01", "name": "Vlanif120",
+            }, "basis_refs": [window["source_ref"]]}]}
         else:
-            tool, args = "return_result", {"sufficiency": "PARTIAL"}
+            tool, args = "handoff", {
+                "handoff_readiness": "PARTIAL",
+                "unresolved_premises": [{
+                    "premise": "The peer attachment is unverified.",
+                    "impact_on_diagnosis": "This capture does not establish the complete network path.",
+                }],
+            }
         finish = "tool_calls"
         message = {"role": "assistant", "content": None, "tool_calls": [{
             "id": f"offline-{tool}", "type": "function",
@@ -164,7 +170,10 @@ async def run(args, public, environment, config, *, working_set_bytes=None, quot
         "context_pack": result.context_pack.model_dump(mode="json"),
         "scoping_results": end["scoping_results"],
     })
-    if len(end["scoping_results"]) != 1 or (offline and not end["topology"]["nodes"]):
+    if len(end["scoping_results"]) != 1 or (offline and (
+        not end["topology"]["nodes"] or end["scoping_results"][0].get("local_payload") is None
+        or end["scoping_results"][0].get("communication_ref") is not None
+    )):
         raise RuntimeError("Scoping handoff did not meet the experiment preflight")
     print(f"case_id={result.case_id} requests={len(exchanges)} artifacts={directory}")
 

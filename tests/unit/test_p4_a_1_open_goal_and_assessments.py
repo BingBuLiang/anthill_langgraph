@@ -237,7 +237,7 @@ async def test_model_verification_planner_receives_direct_report_prompt_and_sche
     schemas = {row["name"]: row["parameters"] for row in seen_schemas}
     assert "evaluate" not in schemas and "submit_verification_update" not in schemas
     assert set(schemas["report"]["properties"]) == {
-        "status", "basis_refs", "rationale", "unresolved", "incomplete", "reviewed_report_refs",
+        "status", "basis_refs", "rationale", "unresolved", "incomplete", "reviewed_report_refs", "limitations",
     }
 
 

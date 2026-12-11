@@ -1,5 +1,6 @@
 """Initial Scoping research uses the real writer, budget and SDK wire."""
 import json
+import sqlite3
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,6 +71,7 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
     replay = StaticReplay(replies, question_number=37,
                           devices=tuple(names.get(d, d) for d in catalog))
     requests, errors = [], []
+    handoff_payload = {}
     gda_wire_receipts: set[str] = set()
     resources = ("LLM_CALL", "NETWORK_READ", "MODEL_RAW_BYTES", "ARCHIVE_SCAN_BYTES", "EVIDENCE_ACCESS")
 
@@ -87,6 +89,7 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
                 assert body["messages"][0]["content"].startswith("# General Diagnosis Agent")
                 context = payload["context_pack"]
                 assert context["scoping_result"]["outcome"] == "PARTIAL"
+                assert context["initial_handoff"]["payload"] == handoff_payload
                 assert len(context["scoping_result"]["topology_refs"]) > 2
                 assert context["scoping_result"]["observation_refs"]
                 projected = context["topology"]["edges"]
@@ -153,10 +156,24 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
                 assert not result.get("paths")
                 assert any(candidate["report"]["prefix"] == "114.114.114.0/24"
                            for candidate in result["route_candidates"])
-                return runtime.tools_reply("handoff", {
-                    "sufficiency": "PARTIAL", "summary": "Observed local routes and edge configuration.",
-                    "unresolved": ["The actual flow's traversal and translation are not established."],
+                sources = [row["evidence_ref"] for row in payload["evidence_working_set"]
+                           if row.get("evidence_ref") and row.get("device", "").upper() == CSR]
+                assert sources
+                handoff_payload.update({
+                    "handoff_readiness": "PARTIAL",
+                    "network_context": [{
+                        "statement": "Observed local routes and edge configuration.",
+                        "epistemic_status": "OBSERVED", "source_refs": sources[:1],
+                    }],
+                    "functional_dependencies": [],
+                    "unresolved_premises": [{
+                        "premise": "Actual traversal and translation are not established.",
+                        "impact_on_diagnosis": "Do not infer an observed data-plane path.",
+                        "source_refs": [],
+                    }],
+                    "limitations": [],
                 })
+                return runtime.tools_reply("handoff", handoff_payload)
             device, command, _ = REPLAY_SEQUENCE[n - 2]
             return runtime.tools_reply("observe", {
                 "device": device.upper(), "command": command, "purpose": "Collect relevant structural evidence."
@@ -207,6 +224,12 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
     [handoff] = runtime.events(result, "scoping_result")
     assert handoff["outcome"] == "PARTIAL" and handoff["physical_reads"] == len(replay.reads)
     assert handoff["handoff_mode"] == "AUTONOMOUS_RETURN"
+    [started] = runtime.events(result, "scoping_started")
+    if consume:
+        assert started["reserved_receiver"]["role"] == "diagnosis.general"
+    else:
+        assert "reserved_receiver" not in started
+        assert not any(row["role"] == "diagnosis.general" for row in runtime.events(result, "llm_started"))
     assert handoff["budget_used"]["MODEL_RAW_BYTES"] > 24 * 1024
     assert any(row.get("round") == 2 and row.get("progress_effect") == "RESET"
                and "DELIVERED_COMMAND_CATALOG" in row.get("progress_basis", ())
@@ -218,11 +241,37 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
         general = {row["receipt_id"] for row in delivered if row["actor"].startswith("diagnosis.general:")}
         scoping = {row["receipt_id"] for row in delivered if row["actor"].startswith("diagnosis.scoping:")}
         assert gda_wire_receipts and gda_wire_receipts <= general
+        assert {row["actor"] for row in delivered if row["receipt_id"] in general} == {
+            started["reserved_receiver"]["execution_ref"],
+        }
         assert scoping and not general & scoping
         if research:
             [space] = runtime.events(result, "diagnosis_action_space_dispatched")
             assert all(space["actual_remaining"][key] is None for key in resources)
-    with store.transaction(write=False) as tx:
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("select count(*) from communication_envelopes").fetchone() == (int(consume),)
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        from anthill.contracts.communication import AgentEndpoint
+        from anthill.contracts.scoping import ScopingResult
+        from pydantic import ValidationError
+
+        [persisted] = tx.scoping_results(result.case_id)
+        serialized = persisted.model_dump(mode="json")
+        assert not ({"summary", "unresolved", "limitations", "agent_sufficiency"} & serialized.keys())
+        if consume:
+            assert persisted.local_payload is None
+            envelope = tx.communication(
+                result.case_id, persisted.communication_ref,
+                receiver=AgentEndpoint.model_validate(started["reserved_receiver"]),
+            )
+            assert envelope.payload.model_dump(mode="json") == handoff_payload
+            assert len(runtime.events(result, "scoping_handoff_delivered")) == 1
+        else:
+            assert persisted.communication_ref is None
+            assert persisted.local_payload.model_dump(mode="json") == handoff_payload
+            assert not runtime.events(result, "scoping_handoff_delivered")
+            with pytest.raises(ValidationError, match="mutually exclusive"):
+                ScopingResult.model_validate(serialized | {"communication_ref": "communication:invalid"})
         assert len(tx.observations(result.case_id)) == len(replay.reads)
         _, budget = tx.budget(result.case_id, "VERIFICATION")
         assert all((budget.limits[BudgetResource(r)] is None) == research for r in resources)

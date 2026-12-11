@@ -1,5 +1,6 @@
 """P1 Evidence delivery through real Mock SDK, Host, archive, and SQLite transactions."""
 
+from native_tool_fixture import scoping_handoff
 from asyncio import CancelledError
 import json
 
@@ -354,10 +355,9 @@ async def test_historical_scoping_limits_do_not_overwrite_current_gda_observatio
             scoping_turns.append(payload)
             if len(scoping_turns) == 1:
                 return tools_reply(*_observe(SEED))
-            return tools_reply("handoff", {
-                "sufficiency": "PARTIAL", "summary": "The edge was observed, but remote investigation is incomplete.",
-                "unresolved": list(open_at_handoff),
-            })
+            return tools_reply("handoff", scoping_handoff(*(
+                (premise, "Only the initial local edge had been inspected.") for premise in open_at_handoff
+            )))
         gda.append((messages, payload))
         if len(gda) == 1:
             return tools_reply(*_observe(next_hop))
@@ -374,13 +374,14 @@ async def test_historical_scoping_limits_do_not_overwrite_current_gda_observatio
     assert result.diagnostic_decision == "abstain"
     assert len(scoping_turns) == 2 and len(gda) == 2
     [historical] = events(result, "scoping_result")
-    assert historical["unresolved"] == list(open_at_handoff)
     assert historical["outcome"] == "PARTIAL"
     [first, last] = [payload["context_pack"]["scoping_result"] for _, payload in gda]
     assert first["delegation_id"] == last["delegation_id"] == historical["delegation_id"]
-    assert first["unresolved"] == last["unresolved"] == historical["unresolved"]
+    [first_message, last_message] = [payload["context_pack"]["initial_handoff"] for _, payload in gda]
+    assert first_message == last_message
+    assert historical["communication_ref"] == first_message["message_id"]
+    assert tuple(row["premise"] for row in first_message["payload"]["unresolved_premises"]) == open_at_handoff
     assert first["observation_refs"] == last["observation_refs"] == historical["observation_refs"]
-    assert last["coverage_scope"] == "AT_SCOPING_HANDOFF"
     with store.transaction(write=False) as tx:
         observations = {row.device: row for row in tx.observations(result.case_id)}
     assert observations[SEED].initiator == "diagnosis.scoping"
@@ -393,7 +394,6 @@ async def test_historical_scoping_limits_do_not_overwrite_current_gda_observatio
     assert current_feedback["observation_id"] == next_obs
     _check_raw_delivery(current_feedback, complete=True, shown=len(captures[next_hop].encode()),
                         captured=len(captures[next_hop].encode()), status="OK")
-    assert gda[-1][1]["context_pack"]["scoping_result"]["unresolved"][-1] == open_at_handoff[1]
     assert result.diagnosis_result.proposal.unresolved == (open_at_handoff[1],)
 
 

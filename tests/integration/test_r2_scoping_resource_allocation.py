@@ -1,5 +1,6 @@
 """Run the production CTBench defaults against an offline, mixed-size capture set."""
 
+from native_tool_fixture import scoping_handoff
 import json
 from argparse import Namespace
 from pathlib import Path
@@ -73,11 +74,13 @@ async def test_initial_scoping_bounded_handoff_preserves_small_captures_and_fold
                 assert {w["receipt_id"] for w in windows} == saved["scoping_receipts"]
                 assert "".join(w["text"] for w in windows) == LARGE[:24576]
                 assert remaining["MODEL_RAW_BYTES"] == 0
-                return tools_reply("handoff", {"sufficiency": "PARTIAL", "summary": "Local context captured.",
-                                              "unresolved": ["Remote forwarding path remains unknown."]})
+                return tools_reply("handoff", scoping_handoff(
+                    ("Remote forwarding path remains unknown.", "Local captures do not establish the remote path.")
+                ))
 
             general += 1
             if general == 1:
+                saved["gda_handoff"] = context["initial_handoff"]
                 [large] = [window for window in windows if window["device"] == SEED]
                 [small] = [window for window in windows if window["device"] == TRANSIT[0]]
                 assert len(large["text"].encode()) <= 4096 and small["text"] == SMALL
@@ -118,7 +121,9 @@ async def test_initial_scoping_bounded_handoff_preserves_small_captures_and_fold
     assert handoff["handoff_mode"] == "HOST_ASSISTED_RETURN"
     assert handoff["budget_used"]["NETWORK_READ"] == 8
     assert handoff["budget_used"]["MODEL_RAW_BYTES"] == 24576
-    assert handoff["unresolved"] == ["Remote forwarding path remains unknown."]
+    with store.transaction(write=False) as tx:
+        assert tx.scoping_results(result.case_id)[0].local_payload is None
+    assert saved["gda_handoff"]["payload"]["unresolved_premises"][0]["premise"] == "Remote forwarding path remains unknown."
     assert result.termination["verification_budget_limits"] == {
         "LLM_CALL": 36, "NETWORK_READ": 24, "MODEL_RAW_BYTES": 131072,
         "EVIDENCE_ACCESS": 64, "ARCHIVE_SCAN_BYTES": 67108864, "SCOPE_PIVOT": 2,

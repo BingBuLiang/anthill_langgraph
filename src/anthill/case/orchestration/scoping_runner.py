@@ -28,7 +28,9 @@ from anthill.case.orchestration.dynamic_scoping import (
     scoping_goal_key,
     validate_scoping_goal,
 )
-from anthill.case.orchestration.history_authority import bind_disclosed_sources
+from anthill.case.orchestration.history_authority import (
+    bind_disclosed_sources, combine_source_proofs, material_digest,
+)
 from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
@@ -39,9 +41,15 @@ from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.topology_update import commit_topology_update
 from anthill.case.orchestration.verification_admission import observation_target
 from anthill.case.orchestration.verification_host import VerificationHost
-from anthill.case.references import canonical_ref, topology_version
+from anthill.case.references import canonical_ref, resolve_evidence, topology_version
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.claims import ObjectRef
+from anthill.contracts.communication import (
+    CommunicationSourceProof,
+    AgentEndpoint, CommunicationAction, HandoffEnvelope, ReportEnvelope, RequestEnvelope,
+    ScopingHandoffPayload, ScopingReportPayload, ScopingRequestPayload,
+    communication_message_id, root_task_ref,
+)
 from anthill.contracts.context_pack import (
     ContextPack,
     EpochMatch,
@@ -71,6 +79,8 @@ from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
 from anthill.contracts.scoping import (
     ScopingGoal,
+    InitialScopingHandoff,
+    DirectedScopingReturn,
     ScopingRawCoverage,
     ScopingResult,
     ScopingTopologyUpdate,
@@ -200,6 +210,23 @@ class ScopingRunner:
     scoping_only: bool = False
     delivered_scoping_id: str | None = None
     previous_delegations: dict[str, tuple[object, ...]] = field(default_factory=dict)
+    report_authority: dict[str, Callable[..., None]] = field(default_factory=dict)
+
+    def directed_report(
+        self, ref: str | None, receiver: AgentEndpoint, recipient_permits=None,
+    ) -> ReportEnvelope | None:
+        session = self.session
+        if ref is None or session.store is None or ref not in self.report_authority:
+            return None
+        with session.store.transaction(write=False) as tx:
+            envelope = tx.communication(session.case.case_id, ref, receiver=receiver)
+        if not isinstance(envelope, ReportEnvelope):
+            return None
+        try:
+            self.report_authority[ref](envelope, recipient_permits)
+        except (DomainError, RawOutputError):
+            return None
+        return envelope
 
     def scoping_snapshot(self) -> tuple[object, ...]:
         session = self.session
@@ -237,59 +264,144 @@ class ScopingRunner:
         )
         return await _ScopingPass(self, goal, None, self.initial_limits).run()
 
-    async def delegate_scoping(self, proposal: ScopingProposal) -> None:
+    def delegation_source_allowed(self, row: ObservationRecord) -> bool:
+        session = self.session
+        scope = session.delegation_authority()
+        target = observation_target(row.request) if row.request is not None else None
+        return session.permits_relation_source(row) and target is not None and scope.admits(target)
+
+    def require_request_sources(
+        self, proposal: ScopingProposal, disclosed: Collection[Callable],
+        permits: Callable[[ObservationRecord], bool],
+    ) -> None:
+        session = self.session
+        try:
+            if not disclosed:
+                raise PermissionDenied("DELEGATION_PROVENANCE_UNAVAILABLE")
+            for proof in disclosed:
+                proof(permits)
+            observations = {row.observation_id: row for row in session.committed_observations}
+            for cue in proposal.context_cues:
+                if cue.startswith("ev:"):
+                    evidence = session.ledger.get(cue)
+                    row = observations.get(evidence.observation_id) if evidence else None
+                    if (evidence is None or session.ledger.invalidations(cue)
+                            or _epoch_match(evidence.version, session.epochs) is not EpochMatch.MATCH):
+                        raise PermissionDenied("DELEGATION_CUE_UNAVAILABLE")
+                else:
+                    row = observations.get(cue)
+                if row is None or not permits(row):
+                    raise PermissionDenied("DELEGATION_CUE_UNAVAILABLE")
+        except (DomainError, RawOutputError):
+            raise PermissionDenied("SCOPING_REQUEST_DISCLOSURE_UNPROVEN") from None
+
+    def request_for(
+        self, proposal: ScopingProposal, *, sender: AgentEndpoint, delegation_id: str,
+        action: CommunicationAction, revision: int, correlation: str | None = None,
+        permitted_focus: Collection[str] | None = None,
+    ) -> RequestEnvelope:
+        case = self.session.case
+        focus = self.session.delegation_authority().observation_targets if permitted_focus is None else permitted_focus
+        devices = frozenset(focus) & self.session.readable_devices()
+        return RequestEnvelope(
+            message_id=communication_message_id("REQUEST", case.case_id, sender, action),
+            sender=sender, receiver=AgentEndpoint(role=SCOPING_ROLE, execution_ref=f"{SCOPING_ROLE}:{delegation_id}"),
+            case_ref=case.case_id, task_ref=root_task_ref(case.case_id, case.task.revision),
+            case_revision=revision, scope_revision=self.session.scope.revision,
+            correlation_ref=correlation, payload=ScopingRequestPayload(
+                question=proposal.question, purpose=proposal.purpose, context_cues=proposal.context_cues,
+                focus_devices=tuple(dict.fromkeys(item.upper() for item in proposal.focus_devices
+                                                  if item.upper() in devices)),
+            ),
+        )
+
+    @staticmethod
+    def directed_goal(proposal: ScopingProposal) -> ScopingGoal:
+        # This is an execution label, not a duplicate of the formal question.
+        return ScopingGoal(
+            objective="Resolve the accepted discovery request.", known_objects=(),
+            structural_unknowns=("See the accepted REQUEST.",), expected_result="Return a sourced report.",
+            boundary_devices=(),
+        )
+
+    async def delegate_scoping(self, proposal: ScopingProposal) -> ScopingResult:
         session = self.session
         pending, session.pending_scoping = session.pending_scoping, None
-        if (
-            pending is None
-            or pending[1] != session.case.revision
-            or any(
-                getattr(pending[0], field) != getattr(proposal, field)
-                for field in (
-                    "objective",
-                    "known_objects",
-                    "structural_unknowns",
-                    "boundary_devices",
-                )
-            )
-        ):
+        if pending is None:
             raise ContractViolation("SCOPING_TURN_NOT_COMMITTED")
-        goal = pending[0]
-        await _ScopingPass(
-            self, goal, pending[2], self.delegated_limits,
+        goal, request = pending
+        if request.case_revision != session.case.revision or request.sender != session.general_endpoint:
+            raise ContractViolation("SCOPING_TURN_NOT_COMMITTED")
+        disclosed = tuple(session.general_disclosures)
+        self.require_request_sources(proposal, disclosed, self.delegation_source_allowed)
+        return await _ScopingPass(
+            self, goal, request.message_id, self.delegated_limits, request=request,
+            request_check=lambda: self.require_request_sources(
+                proposal, disclosed, self.delegation_source_allowed,
+            ),
         ).run()
+
     async def discover_for_verification(
         self, proposal: RequestDiscoveryAction, assignment: VerificationAssignment, host: VerificationHost,
         *, parent_call: tuple[str, str],
         permits_raw: Callable[[ObservationRecord, OutputStream], bool],
         permits_observation: Callable[[ObservationRecord], bool],
+        disclosed: Collection[Callable],
     ) -> ScopingResult:
         session = self.session
-        if assignment.goal.case_id != session.case.case_id:
+        if assignment.goal.case_id != session.case.case_id or session.store is None:
             raise PermissionDenied("DISCOVER_CASE_MISMATCH")
-        host.authorize_turn(assignment)
-        session.require_current_model_context()
-        devices = frozenset(device.upper() for device in proposal.boundary_devices)
-        if not devices <= host.investigation_scope(assignment).devices or any(
-            not object_within_devices(obj, devices) for obj in proposal.known_objects
-        ):
-            raise PermissionDenied("DISCOVER_OUTSIDE_PARENT_SCOPE")
+        disclosed = tuple(disclosed)
+        def authorize() -> None:
+            host.authorize_turn(assignment)
+            session.require_current_model_context()
+            self.require_request_sources(proposal, disclosed, permits_observation)
+
+        authorize()
+        if min(session.read_seconds(), host.remaining_seconds(assignment)) <= 0:
+            raise BudgetExceeded("DISCOVER_PARENT_DEADLINE")
+        reserve = max(1, dict(self.delegated_limits.parent_reserve).get(BudgetResource.LLM_CALL, 0))
+        role_limit = getattr(self.model, "role_call_limit", lambda _: None)
+        parent_provider = role_limit("diagnosis.verifier")
+        child_provider = role_limit(SCOPING_ROLE)
         if (
-            host.remaining_budget(assignment).get(BudgetResource.LLM_CALL.value, 0)
-            <= dict(self.delegated_limits.parent_reserve).get(BudgetResource.LLM_CALL, 0)
-            or session.read_seconds() <= 0
+            host.remaining_budget(assignment).get(BudgetResource.LLM_CALL.value, 0) <= reserve
+            or (parent_provider is not None and parent_provider <= 1)
+            or child_provider == 0
         ):
-            raise BudgetExceeded("DISCOVER_PARENT_BUDGET")
-        goal = ScopingGoal(
-            **proposal.model_dump(exclude={"kind", "boundary_devices", "expected_result"}),
-            boundary_devices=tuple(sorted(devices)),
-            hypothesis_refs=assignment.goal.hypothesis_refs,
-            expected_result=proposal.expected_result or proposal.objective,
-        )
-        validate_scoping_goal(goal, session.case.task, session.known_hypotheses, set(), set(), set(), None)
-        return await _ScopingPass(self, goal, None, self.delegated_limits, parent=(assignment, host),
-            parent_call=parent_call, permits_parent_raw=permits_raw,
-            permits_parent_observation=permits_observation).run()
+            raise BudgetExceeded("DISCOVER_PARENT_DECISION_UNAVAILABLE")
+        action = CommunicationAction(invocation=parent_call[0], call_id=parent_call[1])
+        sender = AgentEndpoint(role="diagnosis.verifier", execution_ref=assignment.assignment_ref)
+        identity = dumps([assignment.assignment_ref, *parent_call], separators=(",", ":"))
+        delegation_id = f"scoping:{session.case.case_id}:{session.case.revision}:{sha256(identity.encode()).hexdigest()[:32]}"
+        request = self.request_for(proposal, sender=sender, action=action, delegation_id=delegation_id,
+                                   revision=session.case.revision, correlation=assignment.assignment_ref,
+                                   permitted_focus=assignment.granted_scope.observation_targets)
+        with session.store.transaction(write=False) as tx:
+            prior = tx.communication_sent(session.case.case_id, request.message_id, sender=sender)
+            if prior is not None:
+                if not isinstance(prior, RequestEnvelope) or prior.payload != request.payload:
+                    raise ContractViolation("COMMUNICATION_ACTION_CONFLICT")
+                recorded = [row for row in tx.scoping_results(session.case.case_id)
+                            if row.request_ref == prior.message_id]
+                if len(recorded) != 1:
+                    raise ContractViolation("DISCOVERY_REQUEST_EXECUTION_UNCONFIRMED")
+                return recorded[0]
+        def persist(tx: DomainTransaction) -> None:
+            session.require_current_read_context(tx, ())
+            tx.append_communication(request, action=action)
+        try:
+            proof = combine_source_proofs(tuple(check.freeze() for check in disclosed)) if disclosed else None
+        except (DomainError, AttributeError, ValueError, KeyError):
+            proof = None
+        session.trace.append("scoping_request_committed", {
+            "communication_ref": request.message_id, "assignment_ref": assignment.assignment_ref,
+        }, commit=persist, communication_sources=proof.model_dump(mode="json") if proof else None)
+        return await _ScopingPass(
+            self, self.directed_goal(proposal), request.message_id, self.delegated_limits,
+            parent=(assignment, host), parent_call=parent_call, permits_parent_raw=permits_raw,
+            permits_parent_observation=permits_observation, request=request, request_check=authorize,
+        ).run()
 
 class _ScopingPass:
     def __init__(
@@ -301,6 +413,8 @@ class _ScopingPass:
         *,
         parent: tuple[VerificationAssignment, VerificationHost] | None = None,
         parent_call: tuple[str, str] | None = None,
+        request: RequestEnvelope | None = None,
+        request_check: Callable[[], None] | None = None,
         permits_parent_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
         permits_parent_observation: Callable[[ObservationRecord], bool] | None = None,
     ) -> None:
@@ -310,6 +424,9 @@ class _ScopingPass:
         self.limits = limits
         self.parent = parent
         self.parent_call = parent_call
+        self.request = request
+        self.request_check = request_check
+        self.request_delivered = False
         self.permits_parent_raw = permits_parent_raw
         self.permits_parent_observation = permits_parent_observation
         self.initial = goal.mode == "INITIAL_SCOPE"
@@ -317,6 +434,10 @@ class _ScopingPass:
             {} if parent or (self.initial and runner.scoping_only) else dict(limits.case_reserve)
         )
         self.parent_reserve = dict(limits.parent_reserve) if parent else {}
+        if parent:
+            self.parent_reserve[BudgetResource.LLM_CALL] = max(
+                1, self.parent_reserve.get(BudgetResource.LLM_CALL, 0),
+            )
 
     async def run(self) -> ScopingResult:
         session = self.runner.session
@@ -329,6 +450,8 @@ class _ScopingPass:
             identity = dumps([self.parent[0].assignment_ref, *self.parent_call], separators=(",", ":"))
             self.delegation_id += f":{sha256(identity.encode()).hexdigest()[:32]}"
         actor = f"{SCOPING_ROLE}:{self.delegation_id}"
+        if self.request is not None and self.request.receiver.execution_ref != actor:
+            raise ContractViolation("SCOPING_REQUEST_EXECUTION_MISMATCH")
         archive = None
         if not self.initial and session.store is not None:
             create_archive = getattr(self.runner.model, "grouped_interaction_archive", None)
@@ -339,12 +462,11 @@ class _ScopingPass:
         self.initial_parent_usage = self.parent[1].resource_usage(self.parent[0]) if self.parent else {}
         authorized = session.readable_devices()
         authority = (
-            self.parent[1].investigation_scope(self.parent[0]) if self.parent
+            self.parent[0].granted_scope if self.parent
             else session.delegation_authority()
         )
         self.boundary_devices = authorized if self.initial else (
             authorized & authority.observation_targets
-            & {device.upper() for device in self.goal.boundary_devices}
         )
         self.child_access = session.local_access(
             actor,
@@ -375,6 +497,9 @@ class _ScopingPass:
         initial_spans = (
             {row.span_id for row in self.child_access.spans()} if self.child_access else set()
         )
+        self.handoff_action: CommunicationAction | None = None
+        self.handoff_disclosures: tuple[Callable[[], None], ...] = ()
+        self.handoff_source_proof: CommunicationSourceProof | None = None
         self.first_observation = len(session.committed_observations)
         self.child_skills = SkillSessionState(
             registry=session.skill_state.registry,
@@ -395,6 +520,8 @@ class _ScopingPass:
         self.audit("scoping_started", {
             "primitive": "REQUEST" if self.parent or self.parent_action_id else None,
             "task_type": "DISCOVER",
+            **({"reserved_receiver": session.general_endpoint.model_dump(mode="json")}
+               if self.initial and session.general_endpoint is not None else {}),
         })
         try:
             block = self.initial_block()
@@ -422,6 +549,10 @@ class _ScopingPass:
                     charge_model_call=self.charge_model_call if self.parent else None,
                     current_read_operations=self.read_operations,
                     material_refs=self.material_refs,
+                    validate_handoff=self.validate_handoff,
+                    directed_payload=self.request.payload if self.request else None,
+                    validate_directed_wire=self.validate_directed_wire if self.request else None,
+                    confirm_directed_wire=self.confirm_directed_wire if self.request else None,
                     topology_delivered=self.delivered_topology.update,
                     named_topology=lambda ref: self.queried_topology.add(canonical_ref(ref)),
                     research_topology=self.initial and self.limits.max_calls is None,
@@ -540,21 +671,61 @@ class _ScopingPass:
                 ),
             })
 
+        envelope = None
+        if isinstance(returned, InitialScopingHandoff):
+            assert self.handoff_action is not None
+            cognition = ScopingHandoffPayload.model_validate(returned.model_dump(exclude={"kind"}))
+            if self.runner.scoping_only:
+                result = ScopingResult.model_validate(result.model_dump() | {"local_payload": cognition})
+            else:
+                receiver = session.general_endpoint
+                if receiver is None:
+                    raise ContractViolation("SCOPING_HANDOFF_RECEIVER_UNAVAILABLE")
+                sender = AgentEndpoint(role=SCOPING_ROLE, execution_ref=actor)
+                envelope = HandoffEnvelope(
+                    message_id=communication_message_id("HANDOFF", session.case.case_id, sender, self.handoff_action),
+                    sender=sender, receiver=receiver, case_ref=session.case.case_id,
+                    task_ref=root_task_ref(session.case.case_id, session.case.task.revision),
+                    case_revision=successor.revision, scope_revision=session.scope.revision, payload=cognition,
+                )
+                result = ScopingResult.model_validate(result.model_dump() | {"communication_ref": envelope.message_id})
+
+        if self.request is not None:
+            result = ScopingResult.model_validate(result.model_dump() | {"request_ref": self.request.message_id})
+            if isinstance(returned, DirectedScopingReturn):
+                assert self.handoff_action is not None
+                envelope = ReportEnvelope(
+                    message_id=communication_message_id(
+                        "REPORT", session.case.case_id, self.request.receiver, self.handoff_action,
+                    ),
+                    sender=self.request.receiver, receiver=self.request.sender,
+                    case_ref=session.case.case_id, task_ref=self.request.task_ref,
+                    correlation_ref=self.request.message_id,
+                    case_revision=successor.revision, scope_revision=session.scope.revision,
+                    payload=ScopingReportPayload.model_validate(returned.model_dump(exclude={"kind"})),
+                )
+                result = ScopingResult.model_validate(result.model_dump() | {"communication_ref": envelope.message_id})
+
         def persist_result(tx: DomainTransaction) -> None:
             if tx.get(session.case.case_id) != session.case:
                 raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
             session.require_current_read_context(tx, result.evidence_refs)
             if any(tx.span(session.case.case_id, ref, include_delivered=True) is None for ref in result.span_refs):
                 raise ContractViolation("SCOPING_SPAN_CONTEXT_CHANGED")
+            if isinstance(returned, (InitialScopingHandoff, DirectedScopingReturn)):
+                self.validate_handoff_sources(returned)
+            if envelope is not None:
+                assert self.handoff_action is not None
+                tx.append_communication(envelope, action=self.handoff_action)
             session.persist_budget(tx)
         if self.parent is not None:
             result = result.model_copy(update={"parent_assignment_ref": self.parent[0].assignment_ref})
         session.trace.append(
             "scoping_result",
             {
-                **result.model_dump(mode="json"),
+                **result.model_dump(mode="json", exclude_none=True),
                 "parent_action_id": self.parent_action_id,
-                "primitive": "REPORT" if self.parent or self.parent_action_id else None,
+                "primitive": envelope.primitive if envelope is not None else None,
                 "task_type": "DISCOVER",
                 "role": SCOPING_ROLE,
                 "remaining_llm_calls": wire_balance(remaining) if remaining is not None else None,
@@ -567,13 +738,33 @@ class _ScopingPass:
                 "epochs": session.epochs.model_dump(mode="json"),
             },
             commit=persist_result,
+            communication_sources=(self.handoff_source_proof.model_dump(mode="json")
+                                   if envelope and self.handoff_source_proof else None),
         )
         session.case = successor
+        if isinstance(envelope, ReportEnvelope):
+            self.runner.report_authority[envelope.message_id] = self.authorize_directed_report
+        if isinstance(envelope, ReportEnvelope) and self.parent is None:
+            ref, receiver = envelope.message_id, envelope.receiver
+            def load_report() -> dict | None:
+                current = self.runner.directed_report(ref, receiver)
+                return None if current is None else current.model_dump(mode="json", exclude_none=True)
+            self.runner.projector.scoping.directed_reports[ref] = load_report
         if self.parent is not None:
             return result
-        self.runner.projector.scoping.result = result
-        self.runner.previous_delegations[scoping_goal_key(self.goal)] = self.runner.scoping_snapshot()
         if self.initial:
+            self.runner.projector.scoping.result = result
+        if self.request:
+            self.runner.previous_delegations[self.request.payload.model_dump_json()] = self.runner.scoping_snapshot()
+        if self.initial:
+            self.runner.projector.scoping.initial_result = result
+            if envelope is not None:
+                self.runner.projector.scoping.handoff_authority = self.authorize_handoff_projection
+                self.audit("scoping_handoff_committed", {
+                    "communication_ref": envelope.message_id,
+                    "invocation": self.handoff_action.invocation,
+                    "tool_call_id": self.handoff_action.call_id,
+                })
             session.skill_state.reuse_confirmed(self.child_skills)
             return result
         self.runner.progress.record_progress(
@@ -588,6 +779,116 @@ class _ScopingPass:
 
         return result
 
+    def validate_directed_wire(self, payload: dict) -> None:
+        session = self.runner.session
+        if self.request is None or session.store is None:
+            raise PermissionDenied("SCOPING_REQUEST_UNAVAILABLE")
+        self.check_action_context()
+        with session.store.transaction(write=False) as tx:
+            accepted = tx.communication(session.case.case_id, self.request.message_id,
+                                        receiver=self.request.receiver)
+        if accepted != self.request or payload.get("scoping_request") != self.request.payload.model_dump(
+            mode="json", exclude={"kind"},
+        ):
+            raise PermissionDenied("SCOPING_REQUEST_DISCLOSURE_CHANGED")
+
+    def confirm_directed_wire(self, payload: dict, invocation: str) -> None:
+        self.validate_directed_wire(payload)
+        if not self.request_delivered:
+            assert self.request is not None
+            self.audit("scoping_request_delivered", {
+                "communication_ref": self.request.message_id, "invocation": invocation,
+                "receiver": self.request.receiver.execution_ref,
+            })
+            self.request_delivered = True
+
+    def validate_handoff_sources(self, payload: ScopingHandoffPayload | ScopingReportPayload) -> None:
+        session = self.runner.session
+        if not session.store or not self.child_access:
+            raise ContractViolation("SCOPING_HANDOFF_STORE_REQUIRED")
+        refs = {ref for item in (*payload.network_context, *payload.functional_dependencies,
+                                 *payload.unresolved_premises) for ref in item.source_refs}
+        observations = {row.observation_id: row for row in session.committed_observations}
+        topology_basis = (
+            self.relation_projection().citation_basis()
+            if any(ref.startswith(("topology:node:", "topology:edge:")) for ref in refs) else {}
+        )
+        for ref in sorted(refs):
+            if ref.startswith("span:"):
+                _, observation = self.child_access.resolve_span(ref, "source_refs", delivered=True)
+                if self.child_access.verified_span_source(ref, substantive=True) is None:
+                    raise ContractViolation("SCOPING_HANDOFF_SOURCE_UNAVAILABLE")
+                if any(value is None or observation.payload.get(epoch) != value
+                       for epoch, value in session.epochs.model_dump().items()):
+                    raise ContractViolation("SCOPING_HANDOFF_SOURCE_STALE")
+            elif ref.startswith("ev:"):
+                row = session.ledger.get(ref)
+                origin = observations.get(row.observation_id) if row is not None else None
+                resolved, _ = resolve_evidence(
+                    session.case.case_id, "source_refs", ref, row, origin, epochs=session.epochs,
+                    active=not session.ledger.invalidations(ref), strict_epochs=True,
+                    permitted=self.permits_observation, delivered=ref in self.delivered_evidence,
+                )
+                if (not resolved.fact or resolved.fact.get("kind") == "raw_cli"
+                        or _epoch_match(resolved.version, session.epochs) is not EpochMatch.MATCH):
+                    raise ContractViolation("SCOPING_HANDOFF_SOURCE_STALE_OR_LOCATOR")
+                if resolved.fact.get("stdout_digest") is not None or resolved.fact.get("archive_digest") is not None:
+                    if self.child_access.topology_sources()(ref) != resolved.observation_id:
+                        raise ContractViolation("SCOPING_HANDOFF_SOURCE_UNAVAILABLE")
+            elif ref.startswith(("topology:node:", "topology:edge:")):
+                if canonical_ref(ref) == ref:
+                    raise ContractViolation("SCOPING_HANDOFF_TOPOLOGY_VERSION_REQUIRED")
+                self.child_access.bind_topology_citation(ref, topology_basis)
+            else:
+                raise ContractViolation("SCOPING_HANDOFF_SOURCE_KIND_UNSUPPORTED")
+
+    def validate_handoff(self, payload: InitialScopingHandoff | DirectedScopingReturn, invocation: str, call_id: str,
+                         disclosed: tuple[Callable[[], None], ...]) -> None:
+        self.check_action_context()
+        self.runner.session.refresh_projection_evidence()
+        self.validate_handoff_sources(payload)
+        for authorize in disclosed:
+            authorize()
+        self.handoff_action = CommunicationAction(invocation=invocation, call_id=call_id)
+        self.handoff_disclosures = disclosed
+        try:
+            if disclosed:
+                self.handoff_source_proof = combine_source_proofs(tuple(
+                    authorize.freeze() for authorize in disclosed
+                ))
+        except (DomainError, AttributeError, ValueError, KeyError):
+            self.handoff_source_proof = None
+
+    def authorize_directed_report(self, envelope: ReportEnvelope, recipient_permits=None) -> None:
+        if self.request is None or envelope.receiver != self.request.sender or not self.handoff_disclosures:
+            raise PermissionDenied("SCOPING_REPORT_DISCLOSURE_UNPROVEN")
+        if self.parent is not None:
+            assignment, host = self.parent
+            host.authorize_turn(assignment)
+        for authorize in self.handoff_disclosures:
+            authorize(recipient_permits)
+        self.validate_handoff_sources(envelope.payload)
+
+    def authorize_handoff_projection(self, envelope: HandoffEnvelope, recipient=None) -> None:
+        session = self.runner.session
+        if (
+            session.general_endpoint != envelope.receiver or session.access is None
+            or session.access.actor != envelope.receiver.execution_ref
+            or not frozenset(self.boundary_devices) <= session.readable_devices()
+            or self.permits_parent_raw is not None or self.permits_parent_observation is not None
+            or self.child_access is None or self.child_access.allow_text != session.access.allow_text
+            or not self.handoff_disclosures
+        ):
+            raise PermissionDenied("SCOPING_HANDOFF_DISCLOSURE_UNPROVEN")
+        for authorize in self.handoff_disclosures:
+            authorize()
+        if recipient is not None and any(
+            not recipient(row) for row in session.committed_observations
+            if self.permits_observation(row)
+        ):
+            raise PermissionDenied("SCOPING_HANDOFF_DISCLOSURE_UNPROVEN")
+        self.validate_handoff_sources(envelope.payload)
+
     def parent_budget(self, resource: BudgetResource) -> int:
         assert self.parent is not None
         assignment, host = self.parent
@@ -601,6 +902,8 @@ class _ScopingPass:
 
     def check_action_context(self) -> None:
         session = self.runner.session
+        if self.request_check is not None:
+            self.request_check()
         session.require_current_model_context()
         if self.child_access is not None and self.child_access.allow_text != session.allow_model_raw_output:
             raise PermissionDenied("MODEL_WIRE_RAW_POLICY_CHANGED")
@@ -620,10 +923,19 @@ class _ScopingPass:
             access=self.child_access, skills=self.child_skills, on_archive_error=on_archive_error,
         )
 
-        def authorize() -> None:
+        def authorize(recipient=None) -> None:
             self.check_action_context()
-            authorize_sources()
+            authorize_sources(recipient)
 
+        def freeze() -> CommunicationSourceProof:
+            proof = authorize_sources.freeze()
+            if self.request is not None:
+                return proof.model_copy(update={
+                    "communications": tuple(sorted(set(proof.communications) | {self.request.message_id})),
+                })
+            return proof
+
+        authorize.freeze = freeze
         return authorize
 
     def bind_history_authority(self, messages: list[dict]) -> Callable[[], None]:
@@ -917,6 +1229,47 @@ class _ScopingPass:
                             raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
                         verified_raw[key] = stamp
 
+        def freeze() -> CommunicationSourceProof:
+            validate()
+            rows = dict(previous_observations)
+            captures = set()
+            for obs, stream, digest in raw | referenced_archives:
+                row, archived = access._raw_ref(obs, stream)
+                if archived.digest != digest:
+                    raise PermissionDenied("COMMUNICATION_SOURCE_ARCHIVE_CHANGED")
+                rows[obs] = row
+                captures.add((obs, stream, digest, archived.captured_bytes))
+            for source in topology_raw_sources:
+                obs = access.topology_sources()(source)
+                if obs is None:
+                    raise PermissionDenied("COMMUNICATION_SOURCE_LOCATOR_UNAVAILABLE")
+                row, archived = access._raw_ref(obs, "stdout")
+                rows[obs] = row
+                captures.add((obs, "stdout", archived.digest, archived.captured_bytes))
+            for fact, origin in previous_facts.values():
+                rows[origin.observation_id] = origin
+                for ref in source_observation_ids((fact,)):
+                    with session.store.transaction(write=False) as tx:
+                        source = tx.observation(session.case.case_id, ref)
+                    if source is None or not self.permits_observation(source):
+                        raise PermissionDenied("COMMUNICATION_SOURCE_LINEAGE_UNAVAILABLE")
+                    rows[ref] = source
+            source_basis = self.relation_projection().citation_basis() if selected else {}
+            return CommunicationSourceProof(
+                observations=tuple(sorted((ref, material_digest(row)) for ref, row in rows.items())),
+                evidence=tuple(sorted((ref, material_digest(row)) for ref, (row, _) in previous_facts.items())),
+                archives=tuple(sorted(captures)),
+                topology=tuple(sorted(
+                    (key, topology_version(original_report_proof(source_basis[key]) if key in report_only
+                                           else source_basis[key]), key in report_only)
+                    for key in selected
+                )),
+                skills=tuple(sorted((skill, section, self.child_skills.registry.get(skill).metadata.version, digest)
+                                    for skill, section, digest in skills)),
+                inventory=inventory.source_ref if inventory_bound else None,
+            )
+
+        validate.freeze = freeze
         validate()
         return validate
 
@@ -969,8 +1322,8 @@ class _ScopingPass:
             {"basis_refs": sorted(material)}, (), lambda *_: None,
         )
 
-        def authorize() -> None:
-            authorize_sources()
+        def authorize(recipient=None) -> None:
+            authorize_sources(recipient)
             with store.transaction(write=False) as tx:
                 durable = tx.diagnosis_events(case_id)
                 if index >= len(durable) or durable[index] != event:
@@ -1188,8 +1541,16 @@ class _ScopingPass:
         if parent_available is not None:
             available = min(available, parent_available)
         if resource is BudgetResource.LLM_CALL:
-            backend = self.runner.model_calls_remaining()
-            if backend is not None:
+            if self.parent:
+                # remaining_calls() reports the unreserved Case balance. A
+                # nested call is charged to the already-reserved parent lease,
+                # so use that balance above plus any real provider role caps.
+                role_limit = getattr(self.runner.model, "role_call_limit", lambda _: None)
+                if (parent_provider := role_limit("diagnosis.verifier")) is not None:
+                    available = min(available, parent_provider - 1)
+                if (child_provider := role_limit(SCOPING_ROLE)) is not None:
+                    available = min(available, child_provider)
+            elif (backend := self.runner.model_calls_remaining()) is not None:
                 available = min(available, backend)
         local = {
             BudgetResource.NETWORK_READ: self.limits.max_reads,
@@ -1355,8 +1716,13 @@ class _ScopingPass:
             ref for ref, fingerprint in session.network_context.fingerprints().items()
             if self.initial_topology.get(ref) != fingerprint
         }
+        focus_goal = self.goal if self.request is None else self.goal.model_copy(update={
+            "boundary_devices": self.request.payload.focus_devices,
+            "observation_refs": tuple(ref for ref in self.request.payload.context_cues if ref.startswith("obs:")),
+            "evidence_refs": tuple(ref for ref in self.request.payload.context_cues if ref.startswith("ev:")),
+        })
         return self.runner.projector.pack(
-            self.goal,
+            focus_goal,
             relation_refs=tuple(sorted(self.queried_topology if self.initial else acquired)),
             acquired_topology=acquired if self.initial else (),
             evidence_refs=tuple(

@@ -1,5 +1,6 @@
 """R1/R3 use real native SDK HTTP with an already-authorized static capture."""
 
+from native_tool_fixture import scoping_handoff
 import json
 
 import pytest
@@ -80,7 +81,7 @@ async def test_actual_native_validation_feedback_and_parser_reuse(tmp_path, monk
             assert issue["constraint"] == ("max_length=4" if count else "min_length=1")
             if turn == 3:
                 asked = current[f"{call_id}1"]["evidence_access_feedback"]
-                assert asked["status"] == "OK" and asked["node"]["id"] == update_ref
+                assert asked["status"] == "OK" and [row["id"] for row in asked["edges"]] == [update_ref]
                 return [oversized(valid, 7)]
             if turn == 4:
                 return [oversized(valid, 0)]
@@ -104,7 +105,7 @@ async def test_actual_native_validation_feedback_and_parser_reuse(tmp_path, monk
         assert previous["k4-scoping-2-0"]["assertions_supplied"] == 6
         [mixed] = wire["messages"][-3]["tool_calls"]
         assert json.loads(mixed["function"]["arguments"]) == {"assertions": actual_mixed}
-        return [("handoff", {"sufficiency": "PARTIAL", "unresolved": ["Parser reports do not prove forwarding."]})]
+        return [("handoff", scoping_handoff(("Parser reports do not prove forwarding.", "A local report does not observe forwarding.")))]
 
     provider = ScriptedProvider(reply)
     result, store = await runtime.run_case(
@@ -198,7 +199,7 @@ async def test_run01_parser_vrrp_metadata_has_a_queryable_current_relation(tmp_p
         [edge] = query["edges"]
         assert query["status"] == "OK" and edge["id"] == edge_ref
         assert edge["relation_type"] == "VRRP_INSTANCE_ON_INTERFACE"
-        return [("handoff", {"sufficiency": "PARTIAL", "unresolved": ["No forwarding proof."]})]
+        return [("handoff", scoping_handoff(("No forwarding proof.", "The reported route only identifies a candidate.")))]
 
     provider = ScriptedProvider(reply)
     result, store = await runtime.run_case(

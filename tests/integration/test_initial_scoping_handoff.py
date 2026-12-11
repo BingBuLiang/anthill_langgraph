@@ -2,8 +2,8 @@
 
 from asyncio import CancelledError, sleep, to_thread
 from inspect import isawaitable
-from native_tool_fixture import primitive_call
-from json import dumps
+from native_tool_fixture import primitive_call, scoping_handoff
+from json import dumps, loads
 
 import pytest
 from gda_fixtures import material_index, validate_scripted_turn
@@ -37,8 +37,7 @@ QUESTION = "Destination 203.0.113.78 is unreachable from CE."
 
 def test_scoping_proposal_rejects_internal_fields():
     action = {"kind": "DELEGATE_SCOPING", "goal": {
-        "objective": "Locate peer", "known_objects": [{"object_type": "DEVICE", "identity": {"device": "CE"}}],
-        "structural_unknowns": ["Which peer?"], "boundary_devices": ["CE"],
+        "question": "Which peer?", "purpose": "Locate peer", "focus_devices": ["CE"],
     }}
     DiagnosisProposal.model_validate({"action": action})
     with pytest.raises(ValidationError):
@@ -233,7 +232,7 @@ async def test_read_limit_preserves_lookup_and_denies_acquisition(tmp_path, monk
     def finish(payload):
         assert payload["remaining_resources"]["NETWORK_READ"] == 0
         assert model.tool_result["feedback"]["stage"] == "HOST_ADMISSION"
-        return {"return_result": {"unresolved": ["Peer path"]}}
+        return {"handoff": scoping_handoff(("Peer path", "The downstream dependency remains unverified."))}
 
     different = {**BGP_READ, "scope": {"vrf": "other", "afi_safi": "ipv4"}}
     model = Model([{"read_network": BGP_READ}, {"read_network": BGP_READ},
@@ -241,8 +240,12 @@ async def test_read_limit_preserves_lookup_and_denies_acquisition(tmp_path, monk
     _, _, result = await run(tmp_path, monkeypatch, fake_docker, model,
                              limits=ScopingLimits(max_reads=1, case_reserve=()))
     turns = event_rows(result, "scoping_tool_result")
-    assert [row["status"] for row in turns] == ["EXECUTED", "EXECUTED", "REJECTED", "ACCEPTED"]
-    assert event_rows(result, "scoping_result")[0]["physical_reads"] == 1
+    assert [row["status"] for row in turns] == ["EXECUTED", "EXECUTED", "REJECTED"]
+    [execution] = event_rows(result, "scoping_result")
+    envelope = model.first_gda["context_pack"]["initial_handoff"]
+    assert envelope["message_id"] == execution["communication_ref"]
+    assert envelope["payload"]["unresolved_premises"][0]["premise"] == "Peer path"
+    assert execution["physical_reads"] == 1
 
 
 async def test_native_scoping_handoff_replays_tool_results(tmp_path, monkeypatch, fake_docker):
@@ -261,10 +264,11 @@ async def test_native_scoping_handoff_replays_tool_results(tmp_path, monkeypatch
             else:
                 assert messages[-2]["role"] == "tool"
                 assert messages[-2]["tool_call_id"] == "call-1"
-                name, args = "handoff", {
-                    "summary": "A peer was observed.",
-                    "unresolved": ["Peer path remains unknown."],
-                }
+                [evidence] = loads(messages[-1]["content"])["context_pack"]["evidence_summary"]
+                name, args = "handoff", scoping_handoff(
+                    ("Peer path remains unknown.", "The path is not yet established."),
+                    statements=[("A peer was observed.", [evidence["evidence_id"]])],
+                )
             return {"role": "assistant", "content": "Public scoping note.",
                     "reasoning_content": "Private reasoning fixture.",
                     "tool_calls": [{"id": f"call-{len(self.messages)}", "type": "function",
@@ -278,7 +282,7 @@ async def test_native_scoping_handoff_replays_tool_results(tmp_path, monkeypatch
     assert first[0] == second[0]
     assert second[-3]["content"] == "Public scoping note."
     assert "reasoning_content" not in second[-3]
-    assert model.first_gda["context_pack"]["scoping_result"]["summary"] == "A peer was observed."
+    assert model.first_gda["context_pack"]["initial_handoff"]["payload"]["network_context"][0]["statement"] == "A peer was observed."
     assert event_rows(result, "scoping_result")[0]["physical_reads"] == 1
 
 
@@ -288,10 +292,10 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
         (evidence,) = pack["evidence_summary"]
         assert evidence["fact"]["peers"][0]["peer"] == "192.0.2.2"
         return {
-            "return_result": {
-                "summary": "CE's BGP summary identifies a peer at 192.0.2.2.",
-                "unresolved": ["Whether the peer exchanged a route covering 203.0.113.78."],
-            }
+            "handoff": scoping_handoff(
+                ("Whether the peer exchanged a route covering 203.0.113.78.", "Reachability remains unverified."),
+                statements=[("CE's BGP summary identifies a peer at 192.0.2.2.", [evidence["evidence_id"]])],
+            )
         }
 
     def first_gda(payload):
@@ -326,8 +330,8 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
     assert "raw_text" not in pack["evidence_summary"][0]["fact"]
     [relation] = pack["topology"]["edges"]
     assert relation["relation_type"] == "BGP_PEER_ON_DEVICE"
-    assert pack["scoping_result"]["summary"].startswith("CE's BGP summary")
-    assert pack["scoping_result"]["unresolved"]
+    assert pack["initial_handoff"]["payload"]["network_context"][0]["statement"].startswith("CE's BGP summary")
+    assert pack["initial_handoff"]["payload"]["unresolved_premises"]
     assert event_rows(result, "scoping_started")[0]["parent_action_id"] is None
     assert event_rows(result, "scoping_result")[0]["physical_reads"] == 1
     assert sum("exec" in call for call in fake_docker.calls()) == 1
@@ -380,7 +384,7 @@ async def test_explicit_out_of_domain_skill_load_is_advisory(tmp_path, monkeypat
 
 async def test_failed_read_and_empty_context_still_start_gda(tmp_path, monkeypatch, fake_docker):
     model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}},
-                   {"return_result": {"unresolved": ["Peer state"]}}])
+                   {"handoff": scoping_handoff(("Peer state", "The downstream dependency remains unverified."))}])
     _, store, result = await run(
         tmp_path,
         monkeypatch,
@@ -392,10 +396,12 @@ async def test_failed_read_and_empty_context_still_start_gda(tmp_path, monkeypat
     )
     pack = model.first_gda["context_pack"]
     assert pack["observation_summary"][0]["status"] != "SUCCEEDED"
-    assert pack["observation_summary"][0]["error_code"] in pack["scoping_result"]["limitations"]
+    assert pack["observation_summary"][0]["error_code"]
+    [premise] = pack["initial_handoff"]["payload"]["unresolved_premises"]
+    assert premise["premise"] == "Peer state"
     assert pack["scoping_result"]["stop_reason"] == "RETURN_RESULT"
     assert pack["scoping_result"]["outcome"] == "BLOCKED"
-    assert pack["scoping_result"]["limitations"]
+    assert not pack["initial_handoff"]["payload"].get("network_context")
     assert not pack["evidence_summary"]
     with store.transaction(write=False) as tx:
         assert not tx.evidence(result.case_id)
@@ -407,7 +413,7 @@ async def test_scoping_timeout_and_archive_failure_settle_the_dispatched_read(
     tmp_path, monkeypatch, fake_docker, archive_failure,
 ):
     command = {"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}
-    model = Model([command, {"return_result": {"unresolved": ["Adjacency"]}}])
+    model = Model([command, {"handoff": scoping_handoff(("Adjacency", "The downstream dependency remains unverified."))}])
     if archive_failure:
         def fail_archive(*args):
             raise RawOutputError("RAW_OUTPUT_WRITE_FAILED")
@@ -490,7 +496,7 @@ async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_d
 
     def reject_summary(payload):
         assert model.tool_result["feedback"]["code"] == "MODE_SWITCH_OR_WRITE_DENIED"
-        return {"return_result": {"unresolved": ["Authorized state remains unknown."]}}
+        return {"handoff": scoping_handoff(("Authorized state remains unknown.", "The downstream dependency remains unverified."))}
 
     model = Model(
         [
@@ -498,7 +504,7 @@ async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_d
             {"read_cli": {"device": "ORIGIN", "command": CLI, "purpose": "Unauthorized"}},
             bad_command,
             reject_summary,
-            {"return_result": {"unresolved": ["Authorized state remains unknown."]}},
+            {"handoff": scoping_handoff(("Authorized state remains unknown.", "The downstream dependency remains unverified."))},
         ]
     )
     _, store, result = await run(
@@ -631,7 +637,10 @@ async def test_initial_scoping_handoff_without_automatic_probe(
                 "kind": "object", "subject": {"device": "CE", "type": "device"},
                 "basis_refs": [evidence["evidence_id"]],
             }]},
-            "return_result": {"summary": "CE reports a BGP peer.", "unresolved": ["RIB"]},
+            "handoff": scoping_handoff(
+                ("RIB", "The selected route is unknown."),
+                statements=[("CE reports a BGP peer.", [evidence["evidence_id"]])],
+            ),
         }
 
     model = Model([read, commit], interpret_domains=("bgp",))
@@ -675,7 +684,7 @@ async def test_diagnosis_checkpoint_modes_read_scoping_records_locally(
 
     from anthill.entrypoints.cli import main
 
-    model = Model([{"read_network": BGP_READ}, {"return_result": {"unresolved": ["RIB"]}}])
+    model = Model([{"read_network": BGP_READ}, {"handoff": scoping_handoff(("RIB", "The downstream dependency remains unverified."))}])
     _, store, result = await run(tmp_path, monkeypatch, fake_docker, model)
     previous_calls = fake_docker.calls()
     base = ["resume", "--case-id", result.case_id, "--state-db", str(store.path)]
@@ -775,20 +784,22 @@ async def test_host_scope_pivot_after_initial_scoping(tmp_path, monkeypatch, fak
             "action": {
                 "kind": "DELEGATE_SCOPING",
                 "goal": {
-                    "objective": "Identify the upstream side of the dependency.",
-                    "known_objects": [{"object_type": "DEVICE", "identity": {"device": "ISP"}}],
-                    "structural_unknowns": ["Where does the dependency terminate?"],
-                    "boundary_devices": ["ISP"],
+                    "purpose": "Identify the upstream side of the dependency.",
+                    "question": "Where does the dependency terminate?",
+                    "focus_devices": ["ISP"],
                 },
             }
         }
 
     def stop(payload):
-        assert payload["context_pack"]["scoping_result"]["goal"]["objective"] == "Identify the upstream side of the dependency."
+        [report] = payload["context_pack"]["directed_scoping_reports"]
+        [premise] = report["payload"]["unresolved_premises"]
+        assert premise["premise"] == "State"
         return EMPTY_TURN | {"action": {"kind": "ABSTAIN", "reason": "Upstream dependencies remain unverified."}}
 
-    partial = {"return_result": {"summary": "No runtime result.", "unresolved": ["State"]}}
-    model = Model([partial, partial], [revise, delegate, stop])
+    partial = scoping_handoff(("State", "No runtime result."))
+    directed = {"answer_status": "PARTIAL", "unresolved_premises": partial["unresolved_premises"]}
+    model = Model([{"handoff": partial}, {"report": directed}], [revise, delegate, stop])
     _, store, result = await run(tmp_path, monkeypatch, fake_docker, model)
     with store.transaction(write=False) as tx:
         committed = tx.scoping_results(result.case_id)
@@ -867,21 +878,34 @@ async def test_handoff_rejects_evidence_changed_before_dispatch(tmp_path, monkey
 
 
 async def test_host_raw_access_restriction_survives_handoff(tmp_path, monkeypatch, fake_docker):
-    model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}])
-    _, _, result = await run(
+    def finish(payload):
+        assert RAW not in dumps(payload)
+        return {"handoff": scoping_handoff(
+            ("Adjacency details", "Only authorized material may be examined."),
+        )}
+
+    model = Model([{"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe"}}, finish])
+    _, store, result = await run(
         tmp_path,
         monkeypatch,
         fake_docker,
         model,
         protocol="ospf",
         raw_allowed=False,
-        limits=ScopingLimits(max_calls=1, case_reserve=((BudgetResource.NETWORK_READ, 2),)),
+        limits=ScopingLimits(max_calls=2, case_reserve=((BudgetResource.NETWORK_READ, 2),)),
     )
     pack = model.first_gda["context_pack"]
     assert "evidence_access_feedback" not in pack
     assert not event_rows(result, "evidence_window_delivered")
-    assert "MODEL_RAW_OUTPUT_NOT_AUTHORIZED" in pack["scoping_result"]["limitations"]
+    assert pack["evidence_access_options"]["raw_text_authorized"] is False
     assert RAW not in dumps(model.first_gda)
+    assert pack["initial_handoff"]["payload"]["handoff_readiness"] == "PARTIAL"
+    with store.transaction(write=False) as tx:
+        [observation] = tx.observations(result.case_id)
+        [scoping] = tx.scoping_results(result.case_id)
+        assert observation.raw_output_refs
+        assert scoping.communication_ref == pack["initial_handoff"]["message_id"]
+        assert not scoping.local_payload
 
 
 async def test_zero_case_read_budget_records_no_safe_read_scope(tmp_path, monkeypatch, fake_docker):
@@ -908,7 +932,7 @@ async def test_initial_scoping_can_select_an_authorized_device_without_seeds(
         assert set(authority["network_read_operations_by_device"]) == {"CE", "ISP"}
         return {"read_cli": {"device": "CE", "command": CLI, "purpose": "Observe one device."}}
 
-    model = UnanchoredTask([choose, {"return_result": {"unresolved": ["Where is the peer?"]}}])
+    model = UnanchoredTask([choose, {"handoff": scoping_handoff(("Where is the peer?", "The downstream dependency remains unverified."))}])
     _, store, result = await run(
         tmp_path, monkeypatch, fake_docker, model, protocol="ospf",
         question="An OSPF adjacency is stuck before Full.",
@@ -938,7 +962,10 @@ async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_sou
             "structure_update": {"assertions": [{
                 **identity, "basis_refs": [evidence["evidence_id"]],
             }]},
-            "return_result": {"summary": "CE investigation handoff.", "sufficiency": "SUFFICIENT"},
+            "handoff": scoping_handoff(
+                statements=[("CE investigation handoff.", [evidence["evidence_id"]])],
+                readiness="SUFFICIENT",
+            ),
         }
 
     model = Model([{"read_network": BGP_READ}, submit_invalid, submit_corrected], interpret_domains=("bgp",))
@@ -950,7 +977,7 @@ async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_sou
     [handoff] = event_rows(result, "scoping_result")
     assert handoff["physical_reads"] == 1
     assert set(committed["topology_refs"]) <= set(handoff["topology_refs"])
-    assert model.first_gda["context_pack"]["scoping_result"]["summary"] == "CE investigation handoff."
+    assert model.first_gda["context_pack"]["initial_handoff"]["payload"]["network_context"][0]["statement"] == "CE investigation handoff."
     with store.transaction(write=False) as tx:
         assert len(tx.topology(result.case_id).edges) == 1
         assert len(tx.topology(result.case_id).nodes) == 2

@@ -27,7 +27,7 @@ from anthill.case.orchestration.diagnosis_read import (
     diagnosis_read_key,
     diagnosis_read_request,
 )
-from anthill.case.orchestration.history_authority import bind_disclosed_sources
+from anthill.case.orchestration.history_authority import bind_disclosed_sources, combine_source_proofs
 from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
@@ -45,8 +45,14 @@ from anthill.case.orchestration.cognition import (
 )
 from anthill.case.orchestration.report_admission import (
     applicable_reports,
+    committed_report,
     report_ref,
+    require_report_disclosure_sources,
     report_wire,
+)
+from anthill.contracts.communication import (
+    AgentEndpoint, CommunicationAction, CommunicationSourceProof, ReportEnvelope, RequestEnvelope,
+    VerificationReportPayload, VerificationRequestPayload, communication_message_id, root_task_ref,
 )
 from anthill.contracts.cognition import BoundRef, ClaimEvaluation, Producer, Relation, SubmitClaims
 from anthill.case.references import (
@@ -70,6 +76,7 @@ from anthill.contracts.enums import (
     ObservationStatus,
 )
 from anthill.contracts.errors import (
+    DomainError,
     BudgetExceeded,
     ContractViolation,
     PermissionDenied,
@@ -87,7 +94,6 @@ from anthill.contracts.goals import (
     LoadSkillAction,
     ReadCliAction,
     ReadNetworkAction,
-    RequestVerificationScope,
     VerificationGoal,
     VerificationGoalProposal,
     VerificationReferenceIssue,
@@ -181,16 +187,19 @@ class VerificationRunner:
     model: StructuredModel
     assemble: AssembleDelegation[VerificationHost]
     probe_gw: GatekeepingReadGateway
-    max_rounds: int
+    max_rounds: int | None
     projector: DiagnosisContextProjector
     scoping_runner: ScopingRunner | None = None
-    def initial_targets(self, goal: VerificationGoal, call: VerificationGoalProposal) -> tuple[InvestigationTarget, ...]:
+    def approved_focus(self, call: VerificationGoalProposal) -> tuple[InvestigationTarget, ...]:
         session = self.session
         authority = session.delegation_authority()
         selected = []
         for index, focus in enumerate(call.targets):
             focus = focus.model_copy(update={"device": focus.device.upper()})
-            admitted = session.case.task.can_read(focus.device) and authority.admits(focus)
+            device_hint = focus == InvestigationTarget(device=focus.device)
+            admitted = session.case.task.can_read(focus.device) and (
+                authority.observes(focus.device) if device_hint else authority.admits(focus)
+            )
             if admitted and focus.peer is not None:
                 try:
                     ip_address(focus.peer)
@@ -204,13 +213,6 @@ class VerificationRunner:
                 "code": "FOCUS_NOT_ADOPTED", "field_path": f"focus_devices[{index}]",
                 "next_step": "Use an authorized starting point in the current parent scope.",
             })
-        for device in sorted({d for target in goal.target_bindings for d in target.fault_targets}):
-            if not session.case.task.can_read(device) or any(item.device == device for item in selected):
-                continue
-            if authority.targets:
-                selected.extend(item for item in authority.targets if item.device == device)
-            elif authority.observes(device):
-                selected.append(InvestigationTarget(device=device))
         return tuple(selected)
 
     def warn_cue(self, index: int) -> None:
@@ -249,6 +251,7 @@ class VerificationRunner:
 
     def authorize(
         self, turn: DiagnosisTurn, goal: VerificationGoal, call: VerificationGoalProposal,
+        origin: CommunicationAction,
     ) -> VerificationWork | VerificationReport:
         session = self.session
         context = self.projector.pack()
@@ -321,20 +324,38 @@ class VerificationRunner:
                 ),
             )
         try:
-            targets = self.initial_targets(goal, call)
+            authority = session.delegation_authority()
+            targets = tuple(
+                target for target in (
+                    authority.targets or tuple(
+                        InvestigationTarget(device=device) for device in sorted(authority.observation_targets)
+                    )
+                ) if session.case.task.can_read(target.device)
+            )
             if not targets:
                 return blocked("NO_AUTHORIZED_VERIFICATION_PATH",
-                               "No Goal seed has authorized access in the current parent scope.")
+                               "No authorized investigation target in the current parent scope.")
             goal = goal.model_copy(update={"reference_cues": self.locate_cues(call.reference_cues, targets)})
-            assembly = self.assemble(session.delegation_authority(), goal, targets, session.budget)
+            assembly = self.assemble(authority, goal, targets, session.budget)
         except UnsupportedCapability as exc:
             return blocked("UNSUPPORTED", str(exc))
         except BudgetExceeded as exc:
             return blocked("BUDGET_EXCEEDED", str(exc))
         except (ContractViolation, PermissionDenied) as exc:
             return blocked("ASSIGNMENT_REJECTED", str(exc))
+        if session.general_endpoint is None or session.store is None:
+            assembly.host.cancel_unstarted(assembly.assignment)
+            return blocked("ASSIGNMENT_REJECTED", "Verification requires registered durable endpoints.")
+        request = RequestEnvelope(
+            message_id=communication_message_id("REQUEST", session.case.case_id, session.general_endpoint, origin),
+            sender=session.general_endpoint,
+            receiver=AgentEndpoint(role="diagnosis.verifier", execution_ref=assembly.assignment.assignment_ref),
+            case_ref=session.case.case_id, task_ref=root_task_ref(session.case.case_id, session.case.task.revision),
+            case_revision=session.case.revision, scope_revision=session.scope.revision,
+            payload=VerificationRequestPayload(**goal.model_dump()),
+        )
         assignment_session = _VerificationAssignmentSession(
-            self, assembly, goal, context,
+            self, assembly, goal, context, self.approved_focus(call), request=request,
         )
         try:
             work = assignment_session.create_work()
@@ -354,12 +375,29 @@ class VerificationRunner:
                 "or select a readable starting point within the current scope.",
             )
 
+        try:
+            request_sources = combine_source_proofs(tuple(
+                session.general_source_proofs
+            )) if session.general_source_proofs and not session.general_source_gap else None
+        except (DomainError, AttributeError, KeyError, ValueError) as exc:
+            request_sources = None
+            session.trace.append("verification_request_source_unresolved", {
+                "goal_id": goal.goal_id, "failure_type": type(exc).__name__,
+                "reason": str(exc).partition(":")[0] if isinstance(exc, DomainError) else "UNPROVEN",
+            })
         budget_revision = session.budget_revision
+
+        def persist_assignment(tx: DomainTransaction) -> None:
+            session.require_current_read_context(tx, ())
+            tx.append_communication(request, action=origin)
+            session.persist_budget(tx)
+
         try:
             session.trace.append(
                 "verification_assignment",
                 assembly.assignment.model_dump(mode="json"),
-                commit=session.persist_budget,
+                commit=persist_assignment, communication_ref=request.message_id,
+                communication_sources=(request_sources.model_dump(mode="json") if request_sources else None),
             )
         except Exception:
             session.budget_revision = budget_revision
@@ -402,7 +440,14 @@ class VerificationRunner:
             for event in events if event["kind"] == "verification_report"
         }
         if goal_id in related_reports:
-            report = VerificationReport.model_validate(related_reports[goal_id])
+            pointer = related_reports[goal_id]
+            if pointer.get("report_ref"):
+                if session.store is None:
+                    raise ContractViolation("VERIFICATION_REPORT_AUTHORITY_UNAVAILABLE")
+                with session.store.transaction(write=False) as tx:
+                    report = committed_report(tx, session.case.case_id, pointer)
+            else:
+                report = VerificationReport.model_validate(pointer)
             if not set(report.evidence_refs) <= session.active_evidence_ids():
                 raise ContractViolation("VERIFICATION_REPORT_STALE")
             return report
@@ -424,7 +469,11 @@ class VerificationRunner:
             "goal_id": goal_id,
             "source_role": "diagnosis.general", "target_role": "diagnosis.verifier",
         })
-        work = self.authorize(turn, goal, turn.verification_goal)
+        if not accepted.get("invocation") or not accepted.get("tool_call_id"):
+            raise ContractViolation("VERIFICATION_REQUEST_REQUIRES_NATIVE_AUTHORITY")
+        work = self.authorize(turn, goal, turn.verification_goal, CommunicationAction(
+            invocation=accepted["invocation"], call_id=accepted["tool_call_id"],
+        ))
         report = work if isinstance(work, VerificationReport) else await work.run()
         session.trace.append("verification_report_available", {
             "primitive": "REPORT" if report.agent_reported else "STATUS",
@@ -444,6 +493,8 @@ class _VerificationAssignmentSession:
         assembly: Assembly[VerificationHost],
         goal: VerificationGoal,
         context: ContextPack,
+        focus: tuple[InvestigationTarget, ...] = (),
+        *, request: RequestEnvelope | None = None,
     ) -> None:
         self.runner = runner
         self.assembly = assembly
@@ -451,6 +502,8 @@ class _VerificationAssignmentSession:
         self.assignment = assembly.assignment
         self.goal = goal
         self.context = context
+        self.focus = focus
+        self.request = request
 
     def create_work(self) -> VerificationWork:
         session = self.runner.session
@@ -475,7 +528,7 @@ class _VerificationAssignmentSession:
             registry=session.skill_state.registry,
             platforms=frozenset(
                 platform_by_device[device]
-                for device in self.host.investigation_scope(self.assignment).devices
+                for device in self.assignment.granted_scope.devices
                 if device in platform_by_device
             ),
             protocol_domains=frozenset(session.scope.protocol_domains),
@@ -499,13 +552,16 @@ class _VerificationAssignmentSession:
         self.consumed_material: set[str] = set()
         self.handoff_states: list[tuple] = []
         self.verifier_pool_feedback: dict[str, tuple] = {}
+        self.delegation_disclosures: list[Callable] = []
+        self.actual_source_proofs: list[CommunicationSourceProof] = []
+        self.disclosure_gap = False
         self.history_archive_proofs: dict[tuple[str, str, str], tuple[int, ...]] = {}
 
         self.knowledge_deliveries: list[tuple[str, ...]] = []
 
 
         if self.verifier_access is not None:
-            self.verifier_access.topology_devices = lambda: self.host.investigation_scope(self.assignment).devices
+            self.verifier_access.topology_devices = lambda: self.assignment.granted_scope.devices
             self.verifier_access.path_query = lambda goal: self.verifier_path(goal)
             self.verifier_access.replay_commands = lambda device: (
                 self.runner.projector.exact_replay_commands(
@@ -528,8 +584,7 @@ class _VerificationAssignmentSession:
             evidence_release=getattr(self.verifier_access, "release_projection", None),
             evidence_cleanup=self.clear_verifier_feedback,
             refresh_context=self.verifier_pack,
-            scope_expansion_available=lambda: self.host.can_expand(self.assignment),
-            investigation_targets=lambda: self.host.investigation_targets(self.assignment),
+            investigation_focus=self.focus,
             preflight_reads=self.preflight_reads,
             prepare_closing_report=self.prepare_report,
             authorize_model_call=self.authorize_verifier_model_call,
@@ -568,7 +623,6 @@ class _VerificationAssignmentSession:
             material_identity=self.material_identity,
             prepare_report=self.prepare_report,
             submit_claims=self.submit_claims,
-            request_scope=self.request_verification_scope,
             record_action=session.trace.append,
             check_action_context=self.check_verifier_context,
             close_evidence=self.clear_verifier_feedback,
@@ -586,10 +640,14 @@ class _VerificationAssignmentSession:
         result = await self.runner.scoping_runner.discover_for_verification(
             proposal, self.assignment, self.host, permits_raw=self.permits_raw,
             permits_observation=self.permits_observation,
-            parent_call=(invocation, call_id),
+            parent_call=(invocation, call_id), disclosed=self.delegation_disclosures,
         )
         self.stage_verifier_handoff(result.observation_refs, result.span_refs)
-        return result
+        report = self.runner.scoping_runner.directed_report(
+            result.communication_ref,
+            AgentEndpoint(role="diagnosis.verifier", execution_ref=self.assignment.assignment_ref),
+        )
+        return result, (report.model_dump(mode="json", exclude_none=True) if report else None)
 
     def stage_verifier_handoff(
         self, references: Sequence[str], span_refs: Sequence[str] = (),
@@ -798,7 +856,7 @@ class _VerificationAssignmentSession:
                 for name, expected in session.epochs.model_dump().items()
             )
             and (
-                self.host.investigation_scope(self.assignment).contains_exact_target(
+                self.assignment.granted_scope.contains_exact_target(
                     InvestigationTarget(device=row.device)
                 )
                 or (stream == "stdout" and capture_is_exact(row))
@@ -1017,6 +1075,7 @@ class _VerificationAssignmentSession:
             span_refs=tuple(ref for ref in material if ref.startswith("span:")),
             reviewed_report_refs=action.reviewed_report_refs,
             unresolved_conditions=action.unresolved,
+            limitations=action.limitations,
             answer=action.rationale,
             execution_outcome="PARTIAL" if incomplete else "COMPLETED",
             closing_reason=closing_reason,
@@ -1083,20 +1142,6 @@ class _VerificationAssignmentSession:
             )
         except (OSError, SQLiteError) as exc:
             raise RuntimeError("VERIFICATION_PERSISTENCE_ERROR") from exc
-
-    def request_verification_scope(self, action: RequestVerificationScope) -> tuple[str, ...]:
-        self.check_verifier_context()
-        session = self.runner.session
-        return self.host.expand_scope(self.assignment, action.devices, lambda added, revision: session.trace.append(
-            "verification_scope_extended",
-            {
-                "assignment_ref": self.assignment.assignment_ref, "goal_id": self.goal.goal_id,
-                "added_targets": [target.model_dump(mode="json", exclude_none=True) for target in added],
-                "rationale": action.rationale, "parent_scope_revision": session.scope.revision,
-                "assignment_scope_revision": revision,
-            },
-            commit=lambda tx: session.require_current_read_context(tx, ()),
-        ))
 
     def bind_read_hypothesis_version(self, ref: str, field: str) -> str:
         identity = canonical_ref(ref)
@@ -1275,7 +1320,45 @@ class _VerificationAssignmentSession:
             self.knowledge_deliveries.append(delivered_knowledge)
             self.verifier_skills.confirm_delivery(delivered_knowledge)
 
+        # Record exactly the trusted, acknowledged SDK input. Do not derive
+        # the source envelope from the report's basis or final working set.
+        try:
+            if not self.delegation_disclosures:
+                raise PermissionDenied("COMMUNICATION_SOURCE_PROOF_UNAVAILABLE")
+            self.actual_source_proofs.append(self.delegation_disclosures[-1].freeze())
+        except (DomainError, KeyError, ValueError, AttributeError) as exc:
+            self.disclosure_gap = True
+            self.runner.session.trace.append("verification_disclosure_unresolved", {
+                "assignment_ref": self.assignment.assignment_ref,
+                "invocation": invocation, "failure_type": type(exc).__name__,
+                "reason": str(exc).partition(":")[0] if isinstance(exc, DomainError) else "UNPROVEN",
+            })
+
+    def require_discovery_reports(self, results: tuple[dict, ...], recipient=None) -> None:
+        for result in results:
+            report = result.get("discovery_report")
+            if report is None:
+                continue
+            runner = self.runner.scoping_runner
+            current = runner.directed_report(
+                report.get("message_id"),
+                AgentEndpoint(role="diagnosis.verifier", execution_ref=self.assignment.assignment_ref), recipient,
+            ) if runner is not None else None
+            if current is None or current.model_dump(mode="json", exclude_none=True) != report:
+                raise PermissionDenied("SCOPING_REPORT_DISCLOSURE_CHANGED")
+
     def authorize_verifier_material(self, payload: dict, results: tuple[dict, ...]) -> None:
+        session = self.runner.session
+        if self.request is not None:
+            if session.store is None:
+                raise PermissionDenied("VERIFICATION_REQUEST_DISCLOSURE_UNPROVEN")
+            with session.store.transaction(write=False) as tx:
+                if tx.communication(self.goal.case_id, self.request.message_id,
+                                    receiver=self.request.receiver) != self.request:
+                    raise PermissionDenied("VERIFICATION_REQUEST_AUTHORITY_CHANGED")
+                require_report_disclosure_sources(session, tx, tx.diagnosis_events(self.goal.case_id),
+                                                  self.request.message_id, self.cognition_material)
+        self.require_discovery_reports(results)
         require_shareable_report_wire(
             self.runner.session, self.cognition_material, payload, results,
         )
@@ -1289,12 +1372,29 @@ class _VerificationAssignmentSession:
             self.verifier_access.authorize_wire(payload, results)
 
     def bind_verifier_history(self, payload: dict, results: tuple[dict, ...]) -> Callable[[], None]:
-        return bind_disclosed_sources(
+        proof = bind_disclosed_sources(
             self.runner.session, payload, results,
             permitted=lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
             relations=self.verifier_relations, access=self.verifier_access, skills=self.verifier_skills,
             report_material=self.cognition_material, archive_proofs=self.history_archive_proofs,
         )
+
+        def validate(recipient=None):
+            proof(recipient)
+            self.require_discovery_reports(results, recipient)
+
+        def freeze() -> CommunicationSourceProof:
+            sources = proof.freeze()
+            if self.request is None:
+                return sources
+            return sources.model_copy(update={
+                "communications": tuple(sorted(set(sources.communications) | {self.request.message_id})),
+            })
+
+        validate.freeze = freeze
+        if "context" in payload:
+            self.delegation_disclosures.append(validate)
+        return validate
 
     def note_new_material(self, refs: tuple[str, ...], invocation: str) -> None:
         if not refs:
@@ -1337,7 +1437,7 @@ class _VerificationAssignmentSession:
         return self.runner.projector.structural_projection(
             permitted=lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
             role_access=self.verifier_access,
-            devices=self.host.investigation_scope(self.assignment).devices,
+            devices=self.assignment.granted_scope.devices,
             raw_material=raw_material,
         )
 
@@ -1397,7 +1497,7 @@ class _VerificationAssignmentSession:
 
         result = build_context_pack(
             case=session.case,
-            scope=self.host.investigation_scope(self.assignment),
+            scope=self.assignment.granted_scope,
             network_view=session.network_context,
             ledger=material,
             capabilities=session.capabilities,
@@ -1415,7 +1515,7 @@ class _VerificationAssignmentSession:
             skill_feedback=self.verifier_skills.take_feedback(),
             retained_spans=self.verifier_access.spans(limit=None) if self.verifier_access else (),
             focus=ContextPackFocus(
-                object_hints=tuple(sorted(self.host.investigation_scope(self.assignment).devices)),
+                object_hints=tuple(sorted(self.assignment.granted_scope.devices)),
                 observation_refs=reference_cues,
                 evidence_max_items=24,
                 evidence_detail_ids=tuple(
@@ -1874,6 +1974,10 @@ class _VerificationAssignmentSession:
             ),
             knowledge_deliveries=tuple(self.knowledge_deliveries),
             visible_observation_refs=tuple(row.observation_id for row in self.visible_rows()),
+            communication_sources=(
+                combine_source_proofs(tuple(self.actual_source_proofs))
+                if self.actual_source_proofs and not self.disclosure_gap else None
+            ),
             available_resources={
                 key.value: session.budget.available(key) for key in session.budget.limits
             },
@@ -1891,8 +1995,26 @@ class _VerificationAssignmentSession:
             "REPORTED" if report else "INTERRUPTED",
         )
 
+        envelope = None
+        action = None
+        if report is not None and report.report_ref:
+            if not self.request or not report.native_invocation or not report.native_call_id:
+                raise ContractViolation("VERIFICATION_REPORT_AUTHORITY_UNAVAILABLE")
+            action = CommunicationAction(invocation=report.native_invocation, call_id=report.native_call_id)
+            envelope = ReportEnvelope(
+                message_id=communication_message_id("REPORT", session.case.case_id, self.request.receiver, action),
+                sender=self.request.receiver, receiver=self.request.sender,
+                case_ref=self.request.case_ref, task_ref=self.request.task_ref,
+                case_revision=session.case.revision, scope_revision=session.scope.revision,
+                correlation_ref=self.request.message_id,
+                payload=VerificationReportPayload(**report.model_dump()),
+            )
+
         def persist_checkpoint(tx: DomainTransaction) -> None:
             self.persist_verification(tx, checkpoint, report)
+            if envelope is not None:
+                assert action is not None
+                tx.append_communication(envelope, action=action)
 
         authority = checkpoint.model_dump(mode="json")
         budget_revision = session.budget_revision
@@ -1908,7 +2030,13 @@ class _VerificationAssignmentSession:
             else:
                 session.trace.append(
                     "verification_report",
-                    report.model_dump(mode="json", exclude_defaults=bool(report.report_ref)),
+                    ({
+                        "case_id": report.case_id, "goal_id": report.goal_id, "assignment_ref": report.assignment_ref,
+                        "report_ref": report.report_ref, "communication_ref": envelope.message_id,
+                        "receiver_ref": envelope.receiver.execution_ref,
+                        "target_ref": report.target_ref, "conclusion": report.conclusion,
+                        "execution_outcome": report.execution_outcome,
+                    } if envelope else report.model_dump(mode="json")),
                     commit=persist_checkpoint, authority=authority,
                 )
         except Exception:

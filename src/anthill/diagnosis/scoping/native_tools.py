@@ -24,6 +24,8 @@ from anthill.contracts.scoping import (
     ScopingReadCli,
     ScopingReadNetwork,
     ScopingReturnResult,
+    InitialScopingHandoff,
+    DirectedScopingReturn,
     ScopingTopologyUpdate,
 )
 from anthill.contracts.topology_update import (
@@ -68,7 +70,7 @@ class ScopingToolAvailability:
 
 type ScopingAction = (
     ScopingReadNetwork | ScopingReadCli | ScopingLoadSkill | ScopingInspectEvidence
-    | ScopingReturnResult | ScopingTopologyUpdate | ScopingStructuralAssertions
+    | ScopingReturnResult | InitialScopingHandoff | DirectedScopingReturn | ScopingTopologyUpdate | ScopingStructuralAssertions
 )
 
 class _GraphUpdate(StrictModel):
@@ -138,7 +140,7 @@ def _describe_topology_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 def scoping_native_tools(
-    availability: ScopingToolAvailability, *, initial_assertions: bool = False,
+    availability: ScopingToolAvailability, *, initial_assertions: bool = False, initial_handoff: bool = False, directed_report: bool = False,
 ) -> list[dict[str, Any]]:
     """Return OpenAI-compatible function definitions for this host snapshot."""
     enabled = _enabled(availability)
@@ -146,6 +148,13 @@ def scoping_native_tools(
     observations = []
     read_definitions = {}
     for name, (_, model, description) in _TOOLS.items():
+        if directed_report and name == "handoff":
+            definitions.append(function_tool(
+                "report", DirectedScopingReturn,
+                "Answer the assigned structural question with delivered sources and limitations.",
+                "kind",
+            ))
+            continue
         if name not in enabled:
             continue
         if initial_assertions and name == "structure_update":
@@ -155,11 +164,12 @@ def scoping_native_tools(
                 "in order; each item's own changes are atomic. Cite material already delivered. "
                 "Review the ordered results for what was actually accepted."
             )
-        elif initial_assertions and name == "handoff":
+        elif initial_handoff and name == "handoff":
+            model = InitialScopingHandoff
             description = (
-                "Hand off observations in summary, open questions in unresolved, and limits in limitations. "
-                "Do not claim rejected assertions were written. If a paired write has any failed item, "
-                "use PARTIAL with use_committed_only=true, omit summary and name the gaps."
+                "Submit structured context and dependencies with already delivered sources. "
+                "Distinguish observations, inferences and candidates, and state unresolved "
+                "premises, diagnostic impact, limitations and readiness."
             )
         bound_fields = () if name == "structure_update" else ("kind",)
         schema = function_tool(name, model, description, *bound_fields)["function"]["parameters"]
@@ -226,7 +236,7 @@ def scoping_native_tools(
 
 def scoping_native_action(
     name: str, arguments: Mapping[str, Any], availability: ScopingToolAvailability,
-    *, initial_assertions: bool = False,
+    *, initial_assertions: bool = False, initial_handoff: bool = False, directed_report: bool = False,
 ) -> ScopingAction:
     """Validate a function call and convert it to the existing host action.
 
@@ -237,12 +247,20 @@ def scoping_native_action(
         name = "read_cli" if "command" in arguments else "read_network"
     elif name in {"read_cli", "read_network"}:
         raise ValueError("Use observe for network observations")
+    if directed_report and name == "report":
+        if "kind" in arguments:
+            raise ValueError("kind is supplied by the host")
+        return DirectedScopingReturn.model_validate({**arguments, "kind": "RETURN_RESULT"})
+    if directed_report and name == "handoff":
+        raise ValueError("Use report for directed discovery")
     if name not in _enabled(availability):
         raise ValueError(f"Scoping tool unavailable: {name}")
     if initial_assertions and name == "structure_update":
         return ScopingStructuralAssertions.model_validate(arguments)
     if "kind" in arguments:
         raise ValueError("kind is supplied by the host")
+    if initial_handoff and name == "handoff":
+        return InitialScopingHandoff.model_validate({**arguments, "kind": "RETURN_RESULT"})
     if name == "explore":
         query = base_native_request(name, dict(arguments)).root
         assert isinstance(query, QueryTopologyAction)

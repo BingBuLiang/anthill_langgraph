@@ -19,6 +19,7 @@ import openai
 from dotenv import dotenv_values
 
 from anthill.case.diagnosis_trace import runtime_source_identity
+from anthill.case.orchestration.report_admission import committed_report
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.sdk_audit import archive_sdk_http
 from anthill.ctbench.session import CTBenchEnvironment
@@ -682,7 +683,11 @@ async def run_case(s5, fixture, directory, ledger, key, upstream):
     private_write(directory / "result.json", result.model_dump_json(indent=2).encode())
     with db.transaction(write=False) as tx:
         journal = tx.diagnosis_events(result.case_id)
-    journal_reports = [e["payload"] for e in journal if e["kind"] == "verification_report"]
+        journal_reports = [
+            committed_report(tx, result.case_id, entry["payload"]).model_dump(mode="json")
+            if entry["payload"].get("report_ref") else entry["payload"]
+            for entry in journal if entry["kind"] == "verification_report"
+        ]
     record = {
         "case_id": result.case_id,
         "hva_calls": ledger.counts[result.case_id],

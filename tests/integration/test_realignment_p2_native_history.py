@@ -229,23 +229,24 @@ async def test_native_history_stays_with_initial_delegation_gda_and_each_hva_ass
                     _observe(SEED if initial else TRANSIT[0]),
                 )
             assert len(own) == 2
-            return tools_reply("handoff", {
-                "sufficiency": "PARTIAL", "summary": "The local sample establishes only current reachability.",
-            })
+            return (
+                tools_reply("handoff", {"handoff_readiness": "PARTIAL"}) if initial
+                else tools_reply("report", {"answer_status": "PARTIAL"})
+            )
 
         if role == "# Hypothesis Verification Agent":
-            [target] = _user_field(messages, payload, "exact_targets")
-            device = target["device"]
+            assert {row["device"] for row in _user_field(messages, payload, "exact_targets")} == set(captures)
+            device = next(device for device, statement in mechanism.items()
+                          if statement == payload["goal"]["proposition"])
             own = wires[device]
             own.append((messages, payload))
             round_no = len(own)
             if device == TRANSIT[0]:
                 if round_no == 1:
                     return reply_with_prose(verifier_prose[device], ("request_discovery", {
-                        "objective": "Trace the assigned device's local attachment.",
-                        "known_objects": [{"object_type": "DEVICE", "identity": {"device": device}}],
-                        "structural_unknowns": ["The local attachment is unresolved."],
-                        "boundary_devices": [device],
+                        "question": "What is the assigned device's local attachment?",
+                        "purpose": "Resolve the observed dependency.",
+                        "focus_devices": [device],
                     }))
                 round_no -= 1
             if round_no == 1:

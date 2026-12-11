@@ -8,11 +8,13 @@ import test_runtime_p01 as runtime_fixture
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 from gda_fixtures import sdk_feedback
+from native_tool_fixture import scoping_handoff
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.communication import AgentEndpoint
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import CTBenchClient, HTTPReply
@@ -51,6 +53,7 @@ async def test_assertion_partial_batch_and_bounded_repair(tmp_path, monkeypatch,
     monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: CTBenchEnvironment(Replay(), 1, catalog))
     scoping = 0
     gda_windows = []
+    delivered_handoffs = []
     evidence = {}
     long_source = None
     long_receipt = None
@@ -80,6 +83,7 @@ async def test_assertion_partial_batch_and_bounded_repair(tmp_path, monkeypatch,
         tools = {row["function"]["name"]: row for row in wire["tools"]}
         if not messages[0]["content"].startswith("# Scoping Agent"):
             gda_windows.extend(payload["evidence_working_set"])
+            delivered_handoffs.append(payload["context_pack"]["initial_handoff"])
             [gap] = payload["context_pack"]["scoping_result"]["scoping_raw_coverage"]
             assert gap["captured_bytes"] == 3668 and gap["unread_ranges"] == [[2313, 3668]]
             assert any(window["observation_id"] == gap["observation_id"]
@@ -125,9 +129,9 @@ async def test_assertion_partial_batch_and_bounded_repair(tmp_path, monkeypatch,
             )
             return tools_reply("structure_update", {
                 "assertions": [candidate, additional] if first_update == "mixed" else [candidate],
-            }, ("return_result", {}))
+            }, ("handoff", scoping_handoff(statements=[("Candidate", ["ev:fabricated"])])))
         if scoping == 4:
-            return tools_reply("return_result", {"unresolved": ["What is the physical uplink?"]})
+            return tools_reply("handoff", scoping_handoff(("What is the physical uplink?", "The downstream dependency remains unverified.")))
         assert scoping == 3 and payload["remaining_resources"]["MODEL_RAW_BYTES"] == 0
         assert payload["remaining_resources"]["EVIDENCE_ACCESS"] == 0
         assert {"structure_update", "handoff"} <= tools.keys()
@@ -171,6 +175,8 @@ async def test_assertion_partial_batch_and_bounded_repair(tmp_path, monkeypatch,
     assert handoff["stop_reason"] == "RETURN_RESULT"
     assert handoff["model_calls"] == 4 and handoff["budget_used"]["MODEL_RAW_BYTES"] == 2530
     assert gda_windows and all(window["receipt_id"] != evidence["receipt_id"] for window in gda_windows)
+    [delivery] = events(result, "scoping_handoff_delivered")
+    assert delivery["communication_ref"] == handoff["communication_ref"]
     with store.transaction(write=False) as tx:
         _, runtime_budget = tx.budget(result.case_id, "VERIFICATION")
         assert runtime_budget.used[BudgetResource.NETWORK_READ] == 2
@@ -192,7 +198,13 @@ async def test_assertion_partial_batch_and_bounded_repair(tmp_path, monkeypatch,
                     if row["receipt_id"] == receipt_ref.removeprefix("receipt:")]
         assert window["observation_id"] == long_source and window["stream"] == "stdout"
         assert (window["start_byte"], window["end_byte"]) == (0, 2313)
-        assert tx.scoping_results(result.case_id)[0].unresolved == ("What is the physical uplink?",)
+        [committed] = tx.scoping_results(result.case_id)
+        [delivered] = delivered_handoffs
+        receiver = AgentEndpoint.model_validate(delivered["receiver"])
+        envelope = tx.communication(result.case_id, committed.communication_ref, receiver=receiver)
+        assert envelope.model_dump(mode="json", exclude_none=True) == delivered
+        assert envelope.payload.unresolved_premises[0].premise == "What is the physical uplink?"
+        assert committed.local_payload is None
         assert not tx.spans(result.case_id)
 
 
@@ -221,7 +233,7 @@ async def test_scoping_retry_consumes_the_last_model_call(tmp_path, monkeypatch)
         if scoping == 1:
             assert "final_instruction" not in payload
             return httpx.Response(503, json={"error": {"message": "temporary fixture failure"}})
-        return tools_reply("return_result", {})
+        return tools_reply("handoff", scoping_handoff())
 
     result, _ = await run_case(
         tmp_path, monkeypatch, provider, operations={READ_CLI},
@@ -233,6 +245,7 @@ async def test_scoping_retry_consumes_the_last_model_call(tmp_path, monkeypatch)
     assert handoff["stop_reason"] == "RETURN_RESULT_ASSISTED" and handoff["physical_reads"] == 0
     assert handoff["return_trigger"] == "MODEL_BUDGET"
     assert handoff["handoff_mode"] == "HOST_ASSISTED_RETURN"
+    assert handoff["communication_ref"]
 
 
 
@@ -284,14 +297,15 @@ async def test_current_topology_is_neutral_and_preserves_adopted_material(tmp_pa
             if scoping == 4:
                 assert [row["outcome"] for row in replies[-1]["results"]] == ["ALREADY_EXISTS"]
                 assert refs["parser_edge"] in replies[-1]["results"][0]["refs"]
-                return tools_reply("return_result", {"unresolved": ["Upstream route"]})
+                return tools_reply("handoff", scoping_handoff(("Upstream route", "The downstream dependency remains unverified.")))
             pytest.fail("unexpected Scoping turn")
 
         general += 1
         if general == 1:
             assert any(node["id"] == refs["peer"] for node in pack["topology"]["nodes"])
             assert not {"leads", "context_needs"} & pack.keys()
-            assert pack["scoping_result"]["unresolved"] == ["Upstream route"]
+            [premise] = pack["initial_handoff"]["payload"]["unresolved_premises"]
+            assert premise["premise"] == "Upstream route"
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:upstream", "mechanism": "The peer session may be unavailable.",
                 "rationale": "Check whether the session is available to carry routes.",
@@ -410,9 +424,9 @@ async def test_topology_transport_boundaries(tmp_path, monkeypatch, fault):
         }]}
         if fault == "cancel":
             return tools_reply("submit_topology_update", update)
-        return tools_reply("submit_topology_update", update, ("return_result", {
-            "unresolved": ["Which downstream path uses the interface?"],
-        }))
+        return tools_reply("submit_topology_update", update, ("handoff", scoping_handoff(
+            ("Which downstream path uses the interface?", "The topology remains partial."),
+        )))
 
     options = {
         "scoping_limits": ScopingLimits(max_calls=4, case_reserve=()), "operations": {READ_CLI},
@@ -521,7 +535,7 @@ async def test_invalid_assertion_and_independent_cli_on_native_wire(tmp_path, mo
             name = "unknown_read" if outcome == "NO_DISPATCH" else "read_cli"
             return tools_reply("structure_update", update, (name, {**command, "device": "ISP"}))
         results = sdk_feedback(messages)
-        return tools_reply("return_result", {"summary": "Return authorized observations."})
+        return tools_reply("handoff", scoping_handoff())
 
     def checked_provider(request):
         try:
@@ -624,7 +638,7 @@ async def test_scoping_commit_rejects_stale_authority_and_writes_no_partial_delt
             # the second one from being evaluated, not turn it into a retry.
             item = {"kind": "object", "subject": "CE", "basis_refs": [evidence_ref]}
             return tools_reply("structure_update", {"assertions": [item, item]})
-        return tools_reply("return_result", {"unresolved": ["The source or active structure changed."]})
+        return tools_reply("handoff", scoping_handoff(("The source or active structure changed.", "The downstream dependency remains unverified.")))
 
     result, store = await run_case(
         tmp_path, monkeypatch, provider, scoping_only=True,

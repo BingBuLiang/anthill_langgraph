@@ -243,11 +243,16 @@ def test_exact_public_route_proof_uses_only_complete_cited_p7_rows():
     writes = extract_cli_topology(row, archive)
     routes = _routes(writes, "Vlanif202", "default")
     assert len(routes) == 4
+    from anthill.contracts.relations import RelationInput, RouteNextHopRef
+
     source_ranges = {
-        item["value"]["prefix"]: {
-            source_locator(locator)[2:] for source in item["sources"] for locator in source["refs"]
+        relation.target_object.prefix: {
+            source_locator(locator)[2:] for locator in source.refs
         }
-        for item in routes
+        for relation, _, source in writes
+        if isinstance(relation, RelationInput) and isinstance(relation.target_object, RouteNextHopRef)
+        and relation.target_object.routing_context == "default"
+        and relation.target_object.out_interface == "Vlanif202"
     }
     assert source_ranges[expected.prefix] == set(witnesses)
     assert all((425, 527) not in spans for prefix, spans in source_ranges.items()

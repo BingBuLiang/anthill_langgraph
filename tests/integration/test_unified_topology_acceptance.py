@@ -7,7 +7,7 @@ import pytest
 import test_runtime_p01 as runtime
 
 from gda_fixtures import sdk_feedback
-from native_tool_fixture import primitive_call
+from native_tool_fixture import primitive_call, scoping_handoff
 
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration import read_coordinator
@@ -94,11 +94,9 @@ async def diagnose(tmp_path, monkeypatch, provide, *, max_turns=12, max_reads=6,
             if directed and role == "diagnosis" and not delegated:
                 delegated = True
                 return runtime.tools_reply("delegate_scoping", {"goal": {
-                    "objective": "Update the explicitly reported current connector.",
-                    "known_objects": [obj("DEVICE", "CE")],
-                    "boundary_devices": list(DEVICES),
-                    "structural_unknowns": ["Is the previously reported port still attached?"],
-                    "expected_result": "Return the observed connector and remaining gaps.",
+                    "question": "Is the previously reported port still attached?",
+                    "purpose": "Return the observed connector and remaining gaps.",
+                    "focus_devices": list(DEVICES),
                 }})
             if directed and role == "scoping":
                 tools = {item["function"]["name"]: item["function"] for item in wire["tools"]}
@@ -149,7 +147,9 @@ async def test_p2_t05_unconfirmed_selector_is_handed_off_without_an_edge(tmp_pat
         nonlocal rounds
         if role == "diagnosis":
             pack = payload["context_pack"]
-            assert not pack.get("leads") and pack["scoping_result"]["summary"] == summary
+            assert not pack.get("leads") and (
+                pack["initial_handoff"]["payload"]["unresolved_premises"][0]["impact_on_diagnosis"] == summary
+            )
             return "abstain", {"reason": "The remote endpoint is unknown."}
         rounds += 1
         if rounds == 1:
@@ -159,7 +159,7 @@ async def test_p2_t05_unconfirmed_selector_is_handed_off_without_an_edge(tmp_pat
         found = PathResult.model_validate(prior[-1]["evidence_access_feedback"]["path_result"])
         assert found.completeness == "UNKNOWN" and not found.paths
         assert any(gap.reason == "RELATION_GAP" for gap in found.gaps)
-        return "return_result", {"summary": summary, "unresolved": ["Remote endpoint"]}
+        return "handoff", scoping_handoff(("Remote endpoint", summary))
 
     result, store, _ = await diagnose(tmp_path, monkeypatch, provide)
     assert calls == [("CE", command)]
@@ -308,7 +308,9 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
         path = PathResult.model_validate(prior[-1]["evidence_access_feedback"]["path_result"])
         assert not any(candidate.reaches_target for candidate in path.paths)
         assert any(gap.reason == "CONFLICT_GAP" for gap in path.gaps)
-        return "return_result", {"unresolved": ["Current interface status and physical endpoint"]}
+        return "handoff", scoping_handoff(
+            ("Current interface status and physical endpoint", "The fault path remains unverified."),
+        )
 
     result, store, replies = await diagnose(tmp_path, monkeypatch, provide)
     assert calls == [("CE", old), ("ISP", other), ("CE", new)]
@@ -473,7 +475,12 @@ async def test_p2_t12_explicit_current_removal_cascades_without_inventing_absenc
             return "query_topology", path_action()
         path = PathResult.model_validate(prior[-1]["evidence_access_feedback"]["path_result"])
         assert path.completeness == "UNKNOWN" and not path.paths
-        return "return_result", {"unresolved": ["Other connections"]}
+        return "report", {
+            "answer_status": "PARTIAL",
+            "unresolved_premises": [{
+                "premise": "Other connections", "impact_on_diagnosis": "The remaining path is unverified.",
+            }],
+        }
 
     result, store, replies = await diagnose(tmp_path, monkeypatch, provide, max_turns=14, directed=True)
     [ack_wire] = [
@@ -568,9 +575,10 @@ async def test_configuration_path_query_keeps_policy_and_source_on_wire(tmp_path
         assert missing.completeness == "UNKNOWN" and not missing.paths
         assert "TOPOLOGY_PATH_OUTSIDE_SCOPE" in json.dumps(denied)
         state["found"] = found
-        return runtime.tools_reply("return_result", {
-            "summary": "The configured inbound binding references P.",
-            "unresolved": ["Operational acceptance of the prefix"],
+        return runtime.tools_reply("handoff", {
+            "handoff_readiness": "PARTIAL",
+            "unresolved_premises": [{"premise": "Operational acceptance of the prefix",
+                                     "impact_on_diagnosis": "The configuration alone does not establish acceptance."}],
         })
 
     errors = []
@@ -591,7 +599,9 @@ async def test_configuration_path_query_keeps_policy_and_source_on_wire(tmp_path
     assert rounds == 3 and bool(state["found"].paths) == normalized
     with store.transaction(write=False) as tx:
         [handoff] = tx.scoping_results(result.case_id)
-        assert handoff.unresolved == ("Operational acceptance of the prefix",)
+        assert [row.premise for row in handoff.local_payload.unresolved_premises] == [
+            "Operational acceptance of the prefix"
+        ]
         assert {"path_query", "path_goal", "path_result"}.isdisjoint(handoff.model_dump())
         assert {"path_query", "path_goal"}.isdisjoint(handoff.goal.model_dump())
         assert bool(tx.topology(result.case_id).edges) == normalized

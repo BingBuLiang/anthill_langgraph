@@ -14,12 +14,14 @@ import openai
 import pytest
 from run_causal_e3_c1_h import scan
 from run_ctbench import CTBenchModel, _diagnose
+from test_causal_reasoning_c1_h_offline import current_protocol_fixture
 from test_causal_reasoning_c1_h_offline import LOCAL, make_fixture
 from test_causal_reasoning_e0_worlds import CLIENT, COMMON, EDGE, GAP, MATERIAL, POOL, RIB, TABLE
 from test_p3_s5_verification import s5 as s5
 from test_p3_s5_verification import sdk_role, working_windows
 
 from anthill.case.sqlite_schema import SCHEMA_VERSION
+from anthill.case.orchestration.report_admission import project_report_audit_events
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.sdk_audit import archive_sdk_http
@@ -94,7 +96,7 @@ def measured_actions(p, slot, arm):
 async def run_probe(s5, directory, slot, arm):
     # Actual C1-H captures: defer packet acquisition until HVA, without editing the materials.
     fixture = make_fixture(s5, slot)
-    fixture = replace(fixture, actions=fixture.actions[:1], label="synthetic-c2-reference-v1")
+    fixture = current_protocol_fixture(replace(fixture, actions=fixture.actions[:1], label="synthetic-c2-reference-v1"))
     directory.mkdir(mode=0o700)
     replay = s5.StaticReplay(fixture.replies, devices=(EDGE,), unavailable_missing=True)
     env = CTBenchEnvironment(replay, command_catalog=fixture.catalog)
@@ -202,6 +204,7 @@ async def run_probe(s5, directory, slot, arm):
         schema = db.execute("PRAGMA user_version").fetchone()[0]
     with store.transaction(write=False) as tx:
         journal, case = tx.diagnosis_events(case_id), tx.get(case_id)
+        audit_journal = project_report_audit_events(tx, case_id, journal)
     wires = list(sdk_role(directory, "# General Diagnosis Agent"))
     hva = list(sdk_role(directory, "# Hypothesis Verification Agent"))
     (directory / "probe.json").write_text(json.dumps({
@@ -214,7 +217,7 @@ async def run_probe(s5, directory, slot, arm):
     }, default=str, indent=2))
     assert stage.roles == {"scoping": 2, "gda": 3, "hva": 2}
     assert replay.reads == [(EDGE, RIB), (EDGE, MATERIAL)]
-    return wires, hva, journal, boundaries, result
+    return wires, hva, audit_journal, boundaries, result
 
 
 @pytest.mark.asyncio
@@ -314,6 +317,13 @@ def canonical_prefix(wire, payload, probe):
         window["evidence_ref"]: "<span-rib>",
         window["receipt_id"]: "<gda-receipt-rib>",
     }
+    if handoff := payload["context_pack"].get("initial_handoff"):
+        assert handoff["case_ref"] == probe["case_id"]
+        assert handoff["receiver"]["role"] == "diagnosis.general"
+        assert handoff["sender"]["role"] == "diagnosis.scoping"
+        replacements[handoff["message_id"]] = "<handoff-id>"
+        replacements[handoff["sender"]["execution_ref"]] = "<scoping-execution>"
+        replacements[handoff["receiver"]["execution_ref"]] = "<general-execution>"
     for h in payload["context_pack"].get("epistemic_state", {}).get("hypotheses", ()):
         replacements[h["ref"]] = "<seed-H>"
     copy = json.loads(json.dumps(wire))

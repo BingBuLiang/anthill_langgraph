@@ -1,4 +1,5 @@
 """K5-A-R R2/R5: scoped proposition checks on original Q37 bytes via the actual SDK."""
+from native_tool_fixture import scoping_handoff
 import json
 from types import SimpleNamespace
 
@@ -96,7 +97,7 @@ async def test_r2_r5_actual_q37_wire_address_members_vrrp_and_negative_scope(tmp
             ("INSUFFICIENT_BASIS", "STRUCTURAL_DEVICE_NEGATIVE_COVERAGE"),
             ("WRITTEN", None),
         ]
-        return [("handoff", {"sufficiency": "PARTIAL", "unresolved": ["Service ownership needs bounded evidence."]})]
+        return [("handoff", scoping_handoff(("Service ownership needs bounded evidence.", "An association is not a proven owner.")))]
 
     provider = ScriptedProvider(reply)
     sdk = openai.AsyncOpenAI
@@ -171,7 +172,7 @@ async def test_p22_open_route_mirrors_and_two_sided_interpretation(tmp_path, mon
         assert turn == 4
         _, response = native_aggregate(wire, expected_id="k4-scoping-3-0")
         assert response["results"][0]["code"] == "STRUCTURAL_OPEN_REMOTE_SUBJECT_REQUIRED"
-        return [("handoff", {"sufficiency": "PARTIAL", "unresolved": ["Actual flow was not observed."]})]
+        return [("handoff", scoping_handoff(("Actual flow was not observed.", "A route report does not establish actual forwarding.")))]
 
     provider = ScriptedProvider(reply)
     sdk = openai.AsyncOpenAI

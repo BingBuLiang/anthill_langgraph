@@ -29,7 +29,7 @@ from run_causal_e3_c1_h import (
     sha,
     stage_factory,
 )
-from test_causal_reasoning_c1_h_offline import make_fixture
+from test_causal_reasoning_c1_h_offline import current_protocol_fixture, make_fixture
 from test_p3_s5_verification import s5 as s5
 
 from anthill.diagnosis.hypothesis_verification.planner import PlannerExhausted
@@ -253,9 +253,15 @@ def current_topology_host_schema(monkeypatch):
     The sender's original research freeze and the archived-wire negative controls
     intentionally retain the previous menu and still reject changed schemas.
     """
+    # Only the three new-host executions using httpx.MockTransport use this
+    # profile. The saved-wire and original egress freeze do not change.
+    monkeypatch.setattr(historical_runner, "PROMPT",
+                        "e80e10ea9a36924a7f78c2a18206b01664742b8f508efddbb7f8601e7b2ae05b")
     monkeypatch.setattr(historical_runner, "TOOLS", {
         **historical_runner.TOOLS,
         "explore": "8c18dbf4ab74a20718e9a73e09c3b184300cc86270352c8e074be3ca56daa2f3",
+        "request_discovery": "3c071503f732832657be2c1ff440b843f5487f1dc7fc1969398df213f7f6b392",
+        "report": "7a5dd627d70bdaf6ed9bf7816a7013c0c352af314ae72b6727a19cfada56de2c",
     })
 
 
@@ -291,7 +297,7 @@ async def test_production_host_with_guard_and_mocked_only_hva_upstream(
         return httpx.Response(200, request=req, json=data)
 
     result = await run_case(
-        s5, make_fixture(s5, 2), tmp_path / "case", ledger, "synthetic-fake-key", upstream
+        s5, current_protocol_fixture(make_fixture(s5, 2)), tmp_path / "case", ledger, "synthetic-fake-key", upstream
     )
     assert not ledger.stopped and ledger.paid == len(seen) == 1
     [persisted] = [x for x in result["persisted_reports"] if x.get("agent_reported")]
@@ -535,7 +541,7 @@ async def test_production_natural_closing_passes_and_persists(
         return httpx.Response(200, request=req, json=reply)
 
     with patch.object(VerificationHost, "remaining_budget", restrict_only_for_offline_mock):
-        r = await run_case(s5, make_fixture(s5, 2), tmp_path / "case", ledger, "mock-key", upstream)
+        r = await run_case(s5, current_protocol_fixture(make_fixture(s5, 2)), tmp_path / "case", ledger, "mock-key", upstream)
     assert ledger.stopped is None and ledger.paid <= MAX_CASE
     assert seen[-1][1]["execution_phase"] == "CLOSING"
     [report] = [x for x in r["persisted_reports"] if x["agent_reported"]]

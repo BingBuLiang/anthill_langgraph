@@ -1,7 +1,7 @@
 """Project the case and model-visible diagnosis context."""
 
 from collections.abc import Callable, Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from json import JSONDecodeError, loads
 from time import monotonic
@@ -60,6 +60,7 @@ from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 from anthill.diagnosis.agents.native_tools import compact_schema, project_topology_material, project_workbench
 from anthill.diagnosis.agents.structured import NativeHistoryBatch
 from anthill.contracts.scopes import InvestigationScope
+from anthill.contracts.communication import HandoffEnvelope
 from anthill.contracts.scoping import (
     ScopingGoal,
     ScopingResult,
@@ -118,6 +119,9 @@ def require_shareable_report_wire(
 @dataclass
 class ScopingContext:
     result: ScopingResult | None = None
+    initial_result: ScopingResult | None = None
+    handoff_authority: Callable[..., None] | None = None
+    directed_reports: dict[str, Callable[[], dict | None]] = field(default_factory=dict)
 
 
 @dataclass
@@ -1047,6 +1051,23 @@ class DiagnosisContextProjector:
             constraints=tuple(sorted(session.case.task.excluded_fault_targets)),
         )
 
+    def initial_handoff(self) -> HandoffEnvelope | None:
+        session = self.session
+        result = self.scoping.initial_result
+        authorize = self.scoping.handoff_authority
+        if not (result and result.communication_ref and authorize and session.store and session.general_endpoint):
+            return None
+        with session.store.transaction(write=False) as tx:
+            envelope = tx.communication(session.case.case_id, result.communication_ref,
+                                        receiver=session.general_endpoint)
+        if not isinstance(envelope, HandoffEnvelope):
+            return None
+        try:
+            authorize(envelope)
+        except (ContractViolation, PermissionDenied):
+            return None
+        return envelope
+
     def model_input(self, context: ContextPack) -> dict:
         session = self.session
         self.model_context = context
@@ -1093,6 +1114,13 @@ class DiagnosisContextProjector:
             "skill_catalog": True, "omitted_skills": True, "knowledge_slices": True,
             "omitted_knowledge_slices": True, "skill_feedback": True,
         })
+        directed = [row for load in self.scoping.directed_reports.values() if (row := load()) is not None]
+        if directed:
+            view["directed_scoping_reports"] = directed
+        if (envelope := self.initial_handoff()) is not None:
+            view["initial_handoff"] = envelope.model_dump(mode="json", exclude_none=True)
+        elif self.scoping.initial_result and self.scoping.initial_result.communication_ref:
+            view["initial_handoff_status"] = "DISCLOSURE_UNAVAILABLE"
         for key, fields in (
             ("task_constraints", ("revision",)),
             ("investigation_scope", ("scope_id", "revision")),

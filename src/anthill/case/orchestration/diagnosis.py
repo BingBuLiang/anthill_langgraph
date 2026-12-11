@@ -42,6 +42,7 @@ from anthill.case.orchestration.verification_runner import (
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.commands import CaseRunResult
+from anthill.contracts.communication import AgentEndpoint
 from anthill.contracts.context_pack import (
     ContextEpochs,
     ContextPack,
@@ -82,7 +83,7 @@ async def run_diagnosis(
     budget: BudgetLedger,
     read_deadline: float,
     read_wall_time_seconds: int,
-    max_rounds: int,
+    max_rounds: int | None,
     inventory: AttestedInventory,
     scoping_only: bool,
     scoping_limits: ScopingLimits,
@@ -125,6 +126,11 @@ async def run_diagnosis(
         model_seconds=getattr(model, "remaining_seconds", lambda: None),
         allow_model_raw_output=allow_model_raw_output,
         validate_read_request=probe_gw.validate_request,
+        general_endpoint=(
+            None if scoping_only else AgentEndpoint(
+                role="diagnosis.general", execution_ref=f"diagnosis.general:{uuid4().hex}",
+            )
+        ),
     )
     model_calls_remaining = getattr(model, "remaining_calls", lambda: None)
 
@@ -173,7 +179,11 @@ async def run_diagnosis(
                 trigger=scoping.stop_reason, terminal_response="unavailable",
             )
         elif scoping_only:
-            stop = DiagnosisStop("SCOPING_ONLY", "Scoping handoff saved.")
+            stop = DiagnosisStop(
+                "SCOPING_ONLY",
+                "Scoping local cognition saved." if scoping.local_payload is not None
+                else "Scoping execution saved without an admitted cognition submission.",
+            )
         elif session.read_seconds() <= 0 or model_calls_remaining() == 0 and not settlement_calls():
             stop_code = (
                 scoping.stop_reason if scoping.stop_reason in {"SCOPING_DEADLINE", "LLM_CASE_DEADLINE"}
@@ -188,8 +198,9 @@ async def run_diagnosis(
         elif scoping.stop_reason == "MODEL_TOOLS_UNSUPPORTED":
             stop = DiagnosisStop(scoping.stop_reason, scoping.stop_reason, failure_stage="MODEL")
         else:
+            assert session.general_endpoint is not None
             session.access = session.local_access(
-                f"diagnosis.general:{uuid4().hex}", session.read_seconds, raw_role="general",
+                session.general_endpoint.execution_ref, session.read_seconds, raw_role="general",
                 relations=projector.read_relation_projection, query_path=projector.query_path,
             )
             if session.access is not None:

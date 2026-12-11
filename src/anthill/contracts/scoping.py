@@ -7,6 +7,7 @@ from pydantic import Field, JsonValue, RootModel, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
+from anthill.contracts.communication import ScopingHandoffPayload, ScopingReportPayload
 from anthill.contracts.relations import (
     RELATION_SPECS,
     OpenTopologyRelation,
@@ -34,10 +35,10 @@ ScopingReturnTrigger = Literal["NO_PROGRESS", "MODEL_BUDGET"]
 
 class ScopingGoal(StrictModel):
     mode: Literal["INITIAL_SCOPE", "SCOPE_REVISIT", "SCOPE_PIVOT"] = "SCOPE_REVISIT"
-    objective: ProposalText = Field(max_length=600)
+    objective: ProposalText
     known_objects: tuple[ObjectRef, ...] = Field()
     structural_unknowns: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
-    expected_result: ProposalText = Field(max_length=600)
+    expected_result: ProposalText
     boundary_devices: tuple[ProposalText, ...]
     hypothesis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=4)
     evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
@@ -48,9 +49,9 @@ class ScopingGoal(StrictModel):
     @model_validator(mode="after")
     def validate_anchors(self) -> Self:
         if self.mode != "INITIAL_SCOPE" and (
-            not 1 <= len(self.known_objects) <= 12 or not 1 <= len(self.boundary_devices) <= 12
+            len(self.known_objects) > 12
         ):
-            raise ValueError("Delegation requires 1–12 anchors and boundary devices")
+            raise ValueError("At most 12 known objects are supported")
         return self
 
 
@@ -63,6 +64,14 @@ class ScopingReturnResult(StrictModel):
     use_committed_only: bool = False
     unresolved: tuple[ProposalText, ...] = Field(default=(), max_length=8)
     limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
+
+
+class InitialScopingHandoff(ScopingHandoffPayload):
+    kind: Literal["RETURN_RESULT"]
+
+
+class DirectedScopingReturn(ScopingReportPayload):
+    kind: Literal["RETURN_RESULT"]
 
 
 class ScopingTopologyUpdate(TopologyUpdate):
@@ -130,7 +139,6 @@ class ScopingResult(StrictModel):
     scope_revision: int
     model_calls: int
     topology_refs: tuple[str, ...] = ()
-    agent_sufficiency: Literal["SUFFICIENT", "PARTIAL"] | None = None
     physical_reads: int
     evidence_accesses: int
     budget_used: dict[str, int] = Field(default_factory=dict)
@@ -138,9 +146,20 @@ class ScopingResult(StrictModel):
     scoping_raw_coverage: tuple[ScopingRawCoverage, ...] = ()
     evidence_refs: tuple[str, ...] = ()
     span_refs: tuple[str, ...] = ()
-    summary: str | None = None
-    unresolved: tuple[str, ...] = ()
-    limitations: tuple[str, ...] = ()
+    request_ref: str | None = None
+    communication_ref: str | None = Field(default=None, min_length=1)
+    local_payload: ScopingHandoffPayload | None = None
+
+    @model_validator(mode="after")
+    def single_cognition_authority(self) -> Self:
+        if self.communication_ref is not None and self.local_payload is not None:
+            raise ValueError("scoping communication and local cognition are mutually exclusive")
+        if self.local_payload is not None and (
+            self.goal.mode != "INITIAL_SCOPE"
+            or self.stop_reason not in {"RETURN_RESULT", "RETURN_RESULT_ASSISTED"}
+        ):
+            raise ValueError("local cognition requires an accepted Initial Scoping return")
+        return self
 
 
 class RelationApplicability(StrEnum):

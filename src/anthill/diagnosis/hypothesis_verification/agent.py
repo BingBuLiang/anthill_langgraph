@@ -25,7 +25,6 @@ from anthill.contracts.goals import (
     ReadNetworkAction,
     ReportVerification,
     RequestDiscoveryAction,
-    RequestVerificationScope,
     VerificationAssignment,
     VerificationReferenceIssue,
     VerificationReport,
@@ -49,7 +48,7 @@ class HypothesisVerificationAgent:
         planner: VerificationPlanner,
         host: VerificationHost,
         ledger: InMemoryEvidenceLedger,
-        max_rounds: int = 24,
+        max_rounds: int | None = 24,
         inspect_evidence: Callable[[EvidenceAction], bool | str] | None = None,
         confirmed_material_deliveries: Callable[[], int] = lambda: 0,
         investigate: (
@@ -63,14 +62,13 @@ class HypothesisVerificationAgent:
         material_identity: Callable[[str, str], str] = lambda ref, origin: origin,
         prepare_report: Callable[[ReportVerification, int], VerificationReport] | None = None,
         submit_claims: Callable[[SubmitClaims], tuple[bool, dict[str, str]]] | None = None,
-        request_scope: Callable[[RequestVerificationScope], tuple[str, ...]] | None = None,
         record_action: Callable[[str, dict[str, JsonValue]], None] | None = None,
         check_action_context: Callable[[], None] = lambda: None,
         close_evidence: Callable[[], None] = lambda: None,
-        request_discovery: Callable[[RequestDiscoveryAction], Awaitable[ScopingResult]] | None = None,
+        request_discovery: Callable[[RequestDiscoveryAction], Awaitable[tuple[ScopingResult, dict | None]]] | None = None,
         started: Callable[[], None] = lambda: None,
     ) -> None:
-        if max_rounds < 1:
+        if max_rounds is not None and max_rounds < 1:
             raise ValueError("max_rounds must be positive")
         if min(no_progress_limit, investigation_chain_limit) < 1:
             raise ValueError("investigation limits must be positive")
@@ -79,7 +77,6 @@ class HypothesisVerificationAgent:
         self._material_identity = material_identity
         self._prepare_report = prepare_report
         self._submit_claims = submit_claims
-        self._request_scope = request_scope
         self._record_action = record_action
         self._check_action_context = check_action_context
         self._close_evidence = close_evidence
@@ -267,7 +264,7 @@ class HypothesisVerificationAgent:
                     # The next model turn can use the report-only menu.
                     finish_batch(closing_reason)
                 pending = take_pending()
-                if pending is None and rounds >= self._max_rounds:
+                if pending is None and self._max_rounds is not None and rounds >= self._max_rounds:
                     break
                 seconds = self._host.remaining_seconds(assignment)
                 if seconds <= 0:
@@ -326,7 +323,7 @@ class HypothesisVerificationAgent:
                             closing_reason is None
                             and exc.stage in {"TOOL_ARGUMENT_VALIDATION", "TOOL_PROTOCOL"}
                             and self._host.remaining_budget(assignment).get("LLM_CALL", 0) > 0
-                            and rounds < self._max_rounds
+                            and (self._max_rounds is None or rounds < self._max_rounds)
                         ):
                             closing_reason = exc.code
                             continue
@@ -405,19 +402,6 @@ class HypothesisVerificationAgent:
                             outcome = "COMMITTED" if changed else "NO_CHANGE"
                         continue
 
-                    if isinstance(action, RequestVerificationScope):
-                        try:
-                            if self._request_scope is None:
-                                raise PermissionDenied("VERIFICATION_SCOPE_REQUEST_UNAVAILABLE")
-                            devices = self._request_scope(action)
-                        except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
-                            outcome = "REJECTED"
-                            action_codes.add(str(exc))
-                        else:
-                            outcome = "GRANTED" if devices else "ALREADY_AUTHORIZED"
-                            result_payload["authorized_devices"] = list(devices)
-                        continue
-
                     if isinstance(action, ReportVerification):
                         try:
                             if self._prepare_report is None:
@@ -469,7 +453,11 @@ class HypothesisVerificationAgent:
                         try:
                             if self._request_discovery is None:
                                 raise PermissionDenied("DISCOVER_UNAVAILABLE")
-                            report = await self._request_discovery(action)
+                            if closing_reason or (
+                                self._max_rounds is not None and rounds >= self._max_rounds
+                            ):
+                                raise BudgetExceeded("DISCOVER_PARENT_DECISION_UNAVAILABLE")
+                            scoped_execution, discovery_report = await self._request_discovery(action)
                         except (BudgetExceeded, ContractViolation, PermissionDenied) as exc:
                             action_codes.add(str(exc))
                             failure_stage = (
@@ -479,15 +467,12 @@ class HypothesisVerificationAgent:
                             outcome = "REJECTED"
                         else:
                             outcome = "EXECUTED"
-                            discovery_report = {
-                                "primitive": "REPORT", "task_type": "DISCOVER",
-                                "delegation_id": report.delegation_id,
-                                "outcome": report.outcome, "stop_reason": report.stop_reason,
-                                "summary": report.summary, "unresolved": report.unresolved,
-                                "limitations": report.limitations,
-                                "topology_refs": report.topology_refs,
-                                "observation_refs": report.observation_refs,
-                            }
+                            result_payload.update({
+                                "request_ref": scoped_execution.request_ref,
+                                "communication_ref": scoped_execution.communication_ref,
+                                "scoping_outcome": scoped_execution.outcome,
+                                "scoping_stop_reason": scoped_execution.stop_reason,
+                            })
                         continue
 
                 except (BudgetExceeded, ContractViolation, PermissionDenied) as exc:

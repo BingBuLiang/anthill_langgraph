@@ -115,8 +115,11 @@ async def test_p26_partial_segments_reach_sdk_without_forwarding_or_history_auth
             empty = feedback["call-1"]["evidence_access_feedback"]["path_result"]
             assert empty["completeness"] == "UNKNOWN" and not empty.get("related_route_segments")
             return runtime.tools_reply("handoff", {
-                "sufficiency": "PARTIAL", "summary": "Reported routes remain separated by lookup-context gaps.",
-                "unresolved": ["No end-to-end lookup or observed traffic."],
+                "handoff_readiness": "PARTIAL",
+                "unresolved_premises": [{
+                    "premise": "No end-to-end lookup or observed traffic.",
+                    "impact_on_diagnosis": "Reported routes remain separated by lookup-context gaps.",
+                }],
             })
         except Exception as exc:
             caught.append(exc)

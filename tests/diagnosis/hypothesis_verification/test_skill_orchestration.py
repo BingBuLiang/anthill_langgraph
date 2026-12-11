@@ -2,7 +2,7 @@
 
 import json
 
-from native_tool_fixture import ScriptedVerificationFixture
+from native_tool_fixture import ScriptedVerificationFixture, native_call
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
@@ -56,20 +56,35 @@ async def test_verifier_discovers_loads_and_recovers_skill_feedback(
     general = []
 
     class Model(ScriptedVerificationFixture):
+        supports_native_tools = True
+
+        async def propose_tools(self, role, instructions, messages, tools):
+            if role != "diagnosis.general":
+                return await super().propose_tools(role, instructions, messages, tools)
+            payload = json.loads(messages[-1]["content"])
+            general.append(payload)
+            if len(general) == 1:
+                assert not payload["context_pack"].get("knowledge_slices")
+                return native_call("hypothesize", {"hypotheses": [{
+                    "mechanism": "An incomplete OSPF adjacency prevents route installation.",
+                    "rationale": "The reported destination is unreachable from CE.",
+                    "fault_targets": ["CE"],
+                }]}, call_id="gda-hypothesis")
+            if len(general) == 2:
+                [hypothesis] = payload["context_pack"]["epistemic_state"]["hypotheses"]
+                return native_call("verify", {
+                    "purpose": "confirm", "coverage": "premise",
+                    "question": "Is the route present?",
+                    "rationale": "Check the reported route with independent evidence.",
+                    "focus_devices": ["CE"], "target_hypotheses": [hypothesis["version_ref"]],
+                }, call_id="gda-verify")
+            return native_call("respond", {
+                "decision": "abstain", "summary": "Need more evidence",
+            }, call_id="gda-abstain")
+
         async def propose(self, role, instructions, payload, schema):
             if role == "diagnosis.scoping":
                 return schema.model_validate({"seed_hints": ["CE"]})
-            if role == "diagnosis.general":
-                general.append(payload)
-                if len(general) == 1:
-                    assert not payload["context_pack"].get("knowledge_slices")
-                    return schema.model_validate({"action": {
-                        "kind": "VERIFY_OPEN",
-                        "goal": {"mode": "premise", "question": "Is the route present?"},
-                        "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4",
-                                     "table": "loc_rib", "prefix": "10.10.10.0/24"}],
-                    }})
-                return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "Need more evidence"}})
             assert role == "diagnosis.verifier"
             calls.append(payload)
             step = len(calls)
@@ -140,8 +155,8 @@ async def test_verifier_discovers_loads_and_recovers_skill_feedback(
             requested_read_devices={"CE"},
         )
     )
-    assert result.status is CaseStatus.ABSTAINED
-    assert len(calls) == 6
+    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
+    assert len(calls) == 6, result.diagnosis_trace[-15:]
     # Catalog lookup, a missing skill, and a successful load do not spend a
     # verifier network read; model calls and the deadline remain enforced.
     progress = [call["progress"] for call in calls]
@@ -231,7 +246,10 @@ async def test_scoping_reused_skill_is_not_rejected_and_restoration_is_progress(
                 action = {"learn": {"skill_id": "diagnostic.ospf"}}
             else:
                 assert payload["context_pack"]["skill_feedback"]["status"] == "REUSED"
-                action = {"handoff": {"summary": "Done", "unresolved": ["Evidence"]}}
+                action = {"handoff": {"handoff_readiness": "PARTIAL", "unresolved_premises": [{
+                    "premise": "Evidence remains unavailable.",
+                    "impact_on_diagnosis": "The configuration mechanism is not established.",
+                }]}}
             kind, fields = next(iter(action.items()))
             assert kind in {tool["function"]["name"] for tool in tools}
             return {"role": "assistant", "content": None, "tool_calls": [{
