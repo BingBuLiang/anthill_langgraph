@@ -208,7 +208,7 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
 
         bounded_stage = SimpleNamespace(role_call_limit=local_role_call_limit)
 
-    args = Namespace(model="deepseek-flash", scoping_only=research, probe=None, p1_stage=None)
+    args = Namespace(model="deepseek-flash", scoping_only=research, probe=None)
     _configure_scoping(args, {
         "scoping_research": "True", "scoping_research_max_requests": "24",
         "scoping_wide_topology": str(wide),

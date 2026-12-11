@@ -59,23 +59,22 @@ def test_original_command_loads_research_mode_from_dotenv(tmp_path, monkeypatch,
     ],
 )
 def test_scoping_settings(config, only, research, limit):
-    args = Namespace(scoping_only=False, probe=None, p1_stage=None)
+    args = Namespace(scoping_only=False, probe=None)
     runner._configure_scoping(args, config)
     assert (args.scoping_only, args.scoping_research, args.scoping_request_limit) == (only, research, limit)
 
 
 @pytest.mark.parametrize("value", [None, "", "0", "-1", "unlimited"])
 def test_research_does_not_accept_unbounded_request_limit(value):
-    args = Namespace(scoping_only=False, probe=None, p1_stage=None)
+    args = Namespace(scoping_only=False, probe=None)
     with pytest.raises(ValueError, match="positive integer"):
         runner._configure_scoping(
             args, {"scoping_research": "True", "scoping_research_max_requests": value},
         )
 
 
-@pytest.mark.parametrize("conflict", [{"probe": ("CORE", "cmd")}, {"p1_stage": "verify"}])
-def test_research_does_not_combine_with_other_experiment_modes(conflict):
-    args = Namespace(**({"scoping_only": False, "probe": None, "p1_stage": None} | conflict))
+def test_scoping_research_does_not_combine_with_probe():
+    args = Namespace(scoping_only=False, probe=("CORE", "cmd"))
     with pytest.raises(ValueError, match="cannot be combined"):
         runner._configure_scoping(args, {"scoping_research": "True"})
 
@@ -91,7 +90,7 @@ async def test_research_outbound_guard_admits_ninth_send_but_blocks_tenth(tmp_pa
         return http.Response(200, json={})
 
     monkeypatch.setattr(http.AsyncHTTPTransport, "handle_async_request", no_network)
-    args = Namespace(scoping_only=True, probe=None, p1_stage=None, model="deepseek-flash")
+    args = Namespace(scoping_only=True, probe=None, model="deepseek-flash")
     config = {
         "scoping_research": "True",
         "scoping_research_max_requests": "9",
@@ -126,16 +125,28 @@ async def test_research_outbound_guard_admits_ninth_send_but_blocks_tenth(tmp_pa
     assert json.loads(denied[-1])["reserved_requests"] == 9
 
 
-@pytest.mark.parametrize("mode", ["--scoping-only", "--probe", "--p1-stage", "invalid"])
+@pytest.mark.parametrize("mode", ["--scoping-only", "--probe", "invalid"])
 def test_hva_research_rejects_conflicting_modes_before_run(tmp_path, monkeypatch, capsys, mode):
     monkeypatch.delenv("verification_research", raising=False)
     monkeypatch.delenv("scoping_research", raising=False)
     env = tmp_path / ".env"
     env.write_text("verification_research=" + ("maybe" if mode == "invalid" else "True") + "\n")
     run_dir = tmp_path / "run"
-    unrelated = {"--scoping-only": [mode], "--probe": [mode, "CE", "show version"],
-                 "--p1-stage": [mode, "verify"], "invalid": []}
+    unrelated = {"--scoping-only": [mode], "--probe": [mode, "CE", "show version"], "invalid": []}
     status = runner.main(["--question", "37", "--dotenv", str(env), "--run-dir", str(run_dir),
                           *unrelated[mode]])
     assert status == 2 and not run_dir.exists()
     assert "verification_research" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("flag", "value"), [
+    ("--p1-stage", "verify"),
+    ("--p1-max-paid-requests", "1"),
+    ("--p1-run03-sdk", "historical/sdk"),
+])
+def test_retired_p1_options_are_refused_before_creating_run(tmp_path, capsys, flag, value):
+    run_dir = tmp_path / "run"
+    with pytest.raises(SystemExit) as rejected:
+        runner.main(["--question", "1", "--run-dir", str(run_dir), flag, value])
+    assert rejected.value.code == 2 and not run_dir.exists()
+    assert f"unrecognized arguments: {flag}" in capsys.readouterr().err

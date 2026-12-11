@@ -202,8 +202,9 @@ def test_execute_without_model_only_initializes_the_case(
     assert verbs == ["info", "ps"]
 
 
+@pytest.mark.parametrize("show_topology", [False, True])
 def test_reported_topology_becomes_a_local_network_context(
-    tmp_path, capsys, fake_docker, monkeypatch
+    tmp_path, capsys, fake_docker, monkeypatch, show_topology
 ) -> None:
     fake_docker.configure(scenario(present=False))
     dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
@@ -213,10 +214,31 @@ def test_reported_topology_becomes_a_local_network_context(
         )
     )["task"]["question"]
 
-    code = main(diagnose_args(tmp_path, dotenv, question=question))
+    state = tmp_path / "state.sqlite3"
+    args = diagnose_args(tmp_path, dotenv, question=question) + ["--state-db", str(state)]
+    if show_topology:
+        args += ["--topology-show"]
+    code = main(args)
 
-    assert code == 0, capsys.readouterr().err
-    answer = json.loads(capsys.readouterr().out)["rendered_answer"]
+    output = capsys.readouterr()
+    assert code == 0, output.err
+    result = json.loads(output.out)
+    answer = result["rendered_answer"]
+    topology_json = tmp_path / "topology_pool.json"
+    topology_svg = tmp_path / "topology_pool.svg"
+    if show_topology:
+        from xml.etree.ElementTree import parse
+
+        with SQLiteDomainStore(state, read_only=True).transaction(write=False) as tx:
+            pool = tx.topology(result["case_id"])
+        assert len(pool.edges) == 4
+        assert json.loads(topology_json.read_text()) == pool.model_dump(mode="json")
+        assert "REPORTED_CONNECTIVITY" in list(parse(topology_svg).getroot().itertext())
+        assert f"topology_pool_svg={topology_svg}" in output.err
+        assert topology_json.stat().st_mode & 0o077 == 0
+        assert topology_svg.stat().st_mode & 0o077 == 0
+    else:
+        assert not topology_json.exists() and not topology_svg.exists()
     # 节点清单里的五台设备不会自动连成一条链；只有 η 里的连接陈述才成边。
     # 设备级报告只得到 REPORTED_CONNECTIVITY，不是接口级 PHYSICAL_LINK。
     assert "topology (5 nodes, 4 edges)" in answer
@@ -232,6 +254,12 @@ def test_reported_topology_becomes_a_local_network_context(
     # 这只是初始化：没有设备读取，也没有任何结论。
     verbs = [call[2] if call[0] == "--host" else call[0] for call in fake_docker.calls()]
     assert verbs == ["info", "ps"]
+
+def test_topology_export_requires_executed_persisted_case(tmp_path, capsys):
+    with pytest.raises(SystemExit) as rejected:
+        main(["--topology-show", "--input", str(tmp_path / "not-opened.json")])
+    assert rejected.value.code == 2
+    assert "--topology-show requires --execute and --state-db" in capsys.readouterr().err
 
 
 def test_empty_scope_is_reported_instead_of_reading_every_device(

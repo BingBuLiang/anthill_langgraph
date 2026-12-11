@@ -229,3 +229,72 @@ def test_trajectory_action_tags_follow_configuration(tmp_path, setting):
     assert labels == (expected if enabled else [None, None])
     assert all((label in text) == enabled for label in expected)
 
+
+
+@pytest.mark.parametrize("show_topology", [False, True])
+def test_ctbench_topology_show_exports_committed_scoping_pool(tmp_path, monkeypatch, capsys, show_topology):
+    from anthill.ctbench.client import CTBenchClient
+    from anthill.ctbench.session import CONFIG_CAPTURE, SCOPED_CONFIG, CTBenchEnvironment
+
+    device = "CORE_SW_01"
+    config = (ROOT / "tests/fixtures/run03_vlanif120.stdout").read_text().replace("}\n", "#\n")
+    reads = []
+
+    async def replay_request(_, path, payload=None):
+        if path == "/ip/health":
+            body = {"status": "ok"}
+        elif path.endswith("get_devices_list"):
+            body = {"status": "success", "question_id": 1, "device_count": 1, "devices": [device]}
+        else:
+            assert payload["device_name"] == device and payload["command"] == CONFIG_CAPTURE
+            reads.append(payload["command"])
+            body = {"status": "success", "device_name": device, "command_executed": CONFIG_CAPTURE,
+                    "result": config}
+        return HTTPReply(200, json.dumps(body).encode())
+
+    def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content={"goal": {"symptoms": [{
+                "symptom_id": "scene", "description": "Inspect local interfaces",
+                "object_hints": [device],
+            }]}, "seed_hints": [device]})
+        if not reads:
+            return tools_reply("observe", {"device": device, "command": SCOPED_CONFIG,
+                                           "purpose": "Inspect the interface configuration."})
+        return tools_reply("handoff", {"summary": "Interface configuration inspected."})
+
+    sdk = openai.AsyncOpenAI
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: sdk(
+        **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
+    ))
+    monkeypatch.setattr(CTBenchClient, "request", replay_request)
+    monkeypatch.setattr(runner, "_replay_environment", lambda args, _case: CTBenchEnvironment(
+        CTBenchClient(args.server), command_catalog={device: (SCOPED_CONFIG,)},
+    ))
+    monkeypatch.setenv("ANTHILL_DIAGNOSE", "true")
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-fixture")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://fixture.invalid/v1")
+    run_dir = tmp_path / "run"
+    args = ["--dotenv", str(tmp_path / "empty.env"), "--model", "fixture",
+            "--scoping-only", "--run-dir", str(run_dir)]
+    if show_topology:
+        args.append("--topology-show")
+    code = runner.main(args)
+    output = capsys.readouterr()
+    assert code == 0, output
+    assert reads == [CONFIG_CAPTURE]
+    topology_json = run_dir / "topology_pool.json"
+    topology_svg = run_dir / "topology_pool.svg"
+    if show_topology:
+        result = json.loads((run_dir / "run.json").read_text())
+        with SQLiteDomainStore(run_dir / "state.sqlite3", read_only=True).transaction(write=False) as tx:
+            pool = tx.topology(result["case_id"])
+        assert pool.edges
+        data = json.loads(topology_json.read_text())
+        assert data == pool.model_dump(mode="json")
+        assert config not in topology_json.read_text()
+        assert device in " ".join(parse(topology_svg).getroot().itertext())
+        assert f"topology_pool_svg={topology_svg}" in output.err
+    else:
+        assert not topology_json.exists() and not topology_svg.exists()

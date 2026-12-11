@@ -3,6 +3,17 @@
 anthill 从故障症状出发，确定调查范围，通过只读查询收集证据，委派 HVA 独立调查，
 再根据 REPORT 修订诊断假设。网络采集支持接入已部署的 Containerlab/FRR 实验。
 
+## 导出本次运行的 Topology Pool
+
+默认不导出。运行时加 `--topology-show`，程序返回时从 SQLite 读取该 Case 的已提交拓扑，保存 `topology_pool.json` 和 `topology_pool.svg`。CTBench 输出到本次运行目录；`anthill` 默认输出到数据库所在目录，也可用 `--graph-dir` 指定。命令会在标准错误中打印两个文件的路径，标准输出格式不变。
+
+```bash
+.venv/bin/python -u scripts/run_ctbench.py --question 37 --topology-show
+anthill --input scenario.json --execute --live-agents --state-db .anthill/diagnosis/state.sqlite3 --topology-show
+```
+
+JSON 保留结构、属性和来源引用，不包含原始命令回显。SVG 用虚线区分报送端点，单独显示已有的身份绑定；图中的边不代表经验证的实际转发路径。文件可能包含设备名、接口、地址等网络信息，请按内部材料保存。
+
 ## 目录和职责
 
 ```text

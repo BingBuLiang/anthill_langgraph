@@ -26,6 +26,7 @@ from anthill.case.orchestration.dynamic_scoping import (
 )
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.case.topology_export import export_topology
 from anthill.contracts.case import OutputSpec
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.enums import CaseStatus
@@ -68,8 +69,8 @@ def _configure_scoping(args: argparse.Namespace, config: dict[str, str | None]) 
     if wide is None or wide.strip().lower() not in {"true", "false"}:
         raise ValueError("scoping_wide_topology must be True or False.")
     args.scoping_wide_topology = wide.strip().lower() == "true"
-    if (args.scoping_only or args.scoping_research or args.scoping_wide_topology) and (args.probe or args.p1_stage):
-        raise ValueError("Scoping-only or research cannot be combined with probe or controlled P1 stages.")
+    if (args.scoping_only or args.scoping_research or args.scoping_wide_topology) and args.probe:
+        raise ValueError("Scoping-only or research cannot be combined with probe.")
 
     args.scoping_request_limit = SCOPING_REQUEST_LIMIT
     if args.scoping_research and "scoping_research_max_requests" in config:
@@ -84,12 +85,12 @@ def _configure_scoping(args: argparse.Namespace, config: dict[str, str | None]) 
 
 
 def _configure_verification(args: argparse.Namespace, config: dict[str, str | None]) -> None:
-    default = "false" if args.scoping_only or args.probe or args.p1_stage else "true"
+    default = "false" if args.scoping_only or args.probe else "true"
     setting = config.get("verification_research", default)
     if setting is None or setting.strip().lower() not in {"true", "false"}:
         raise ValueError("verification_research must be True or False.")
     args.verification_research = setting.strip().lower() == "true"
-    if args.verification_research and (args.scoping_only or args.probe or args.p1_stage):
+    if args.verification_research and (args.scoping_only or args.probe):
         raise ValueError("verification_research requires end-to-end CTBench diagnosis.")
 
 
@@ -340,7 +341,6 @@ def _export_trajectory(
 
 async def run(
     args: argparse.Namespace, case: CTBenchCase, directory: Path, config: dict[str, str | None],
-    *, stage_transport=None,
 ) -> int:
     case_prefix = f"case:ctbench-q{case.question_number}:"
     environment = _replay_environment(args, case)
@@ -360,7 +360,6 @@ async def run(
         scoping_research=getattr(args, "scoping_research", False) and args.scoping_only,
         scoping_limits=_initial_scoping_limits(args),
         verification_research=getattr(args, "verification_research", None),
-        **({"stage_transport": stage_transport} if stage_transport is not None else {}),
     )
     answer = result.rendered_answer if result.diagnostic_decision == "complete" else None
     (directory / f"{directory.name}.json").write_text(
@@ -377,6 +376,13 @@ async def run(
     _export_trajectory(
         directory, result.case_id, diagnosis_events, show_action_tags=show_action_tags,
     )
+    if getattr(args, "topology_show", False):
+        try:
+            for artifact in export_topology(db_path, result.case_id, directory):
+                print(f"topology_pool_{artifact.suffix[1:]}={artifact.resolve()}", file=sys.stderr)
+        except (DomainError, OSError, SQLiteError, ValueError) as exc:
+            print(f"ctbench: topology export: {exc}", file=sys.stderr)
+            return 2
     return 2 if result.status is CaseStatus.FAILED or result.presentation_error else 0
 
 
@@ -388,21 +394,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--server", default="http://127.0.0.1:8030")
     parser.add_argument("--dotenv", type=Path, default=root / ".env")
     parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--topology-show", action="store_true",
+                        help="Export the committed Topology Pool as JSON and SVG in the run directory")
     parser.add_argument("--archive-sdk", action="store_true",
                         help="Keep private, redacted SDK HTTP samples in the fresh run directory")
     parser.add_argument("--scoping-only", action="store_true",
                         help="Save the production Scoping handoff and SDK audit, then stop")
     parser.add_argument("--model")
-    parser.add_argument("--p1-stage", choices=("hypothesize", "verify", "hva", "joint"))
-    parser.add_argument("--p1-max-paid-requests", type=int, default=0)
-    parser.add_argument("--p1-run03-sdk", type=Path)
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--probe", nargs=2, metavar=("DEVICE", "COMMAND"))
     parser.add_argument("--search", help="Search the archived stdout in probe mode")
     args = parser.parse_args(argv)
+    if args.probe and args.topology_show:
+        parser.error("--topology-show requires a diagnosis run, not --probe")
     try:
-        if args.p1_max_paid_requests < 0 or args.p1_max_paid_requests and not args.p1_stage:
-            raise ValueError("A nonnegative paid request limit is only available in a controlled P1 stage.")
         config = load_pipeline_config(args.dotenv)
         _configure_scoping(args, config)
         _configure_verification(args, config)
@@ -441,30 +446,11 @@ def _run_in_directory(
         ))
     print(f"ctbench_run_dir={directory.resolve()}", flush=True)
     with ExitStack() as stack:
-        stage = None
-        if args.p1_stage:
-            from ctbench_p1 import HISTORICAL_RUN, StageTransport, frozen_observations
-
-            if args.probe or case.question_number != 1:
-                raise ValueError("Controlled P1 stages require Q1 diagnosis mode.")
-            stage = StageTransport(
-                args.p1_stage, frozen_observations(args.p1_run03_sdk or root / HISTORICAL_RUN),
-                args.p1_max_paid_requests, directory / "p1-paid.jsonl",
-            )
-            stack.enter_context(stage.sdk())
-            if not args.p1_max_paid_requests:
-                config = {**config, "OPENAI_API_KEY": "ctbench-p1-offline"}
         if args.scoping_only:
             stack.enter_context(_scoping_sdk_guard(args, config, directory))
-        elif (args.archive_sdk or args.p1_stage) and not args.probe:
+        elif args.archive_sdk and not args.probe:
             stack.enter_context(archive_sdk_http(directory, config.get("OPENAI_API_KEY")))
-        result = asyncio.run(run(
-            args, case, directory, config,
-            **({"stage_transport": stage} if stage is not None else {}),
-        ))
-        if args.p1_stage:
-            print(f"p1_stage={args.p1_stage} paid_requests={stage.paid_requests}", flush=True)
-        return result
+        return asyncio.run(run(args, case, directory, config))
 
 if __name__ == "__main__":
     raise SystemExit(main())

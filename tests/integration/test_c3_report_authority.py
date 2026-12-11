@@ -334,7 +334,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         from anthill.diagnosis.agents.structured import CASE_MODEL_CALL_LIMIT
         from scripts.run_ctbench import _configure_scoping, _initial_scoping_limits
 
-        args = Namespace(scoping_only=False, probe=None, p1_stage=None)
+        args = Namespace(scoping_only=False, probe=None)
         _configure_scoping(args, {"scoping_research": "True", "scoping_research_max_requests": "24"})
         assert not args.scoping_only
         options["scoping_limits"] = _initial_scoping_limits(args)

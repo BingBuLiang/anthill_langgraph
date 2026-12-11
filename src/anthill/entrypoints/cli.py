@@ -31,6 +31,7 @@ from uuid import uuid4
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.case.topology_export import export_topology
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import CaseStatus
@@ -122,6 +123,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--execute",
         action="store_true",
         help="Actually invoke the wired Case application (otherwise preview only)",
+    )
+    diagnose.add_argument(
+        "--topology-show", action="store_true",
+        help="Export the committed Topology Pool as JSON and SVG (requires --execute and --state-db)",
     )
     diagnose.add_argument(
         "--graph-dir", type=Path,
@@ -225,6 +230,11 @@ async def _diagnose(args: argparse.Namespace) -> int:
     )):
         await asyncio.to_thread(_export_graphs, args, outcome.case_id)
     print(outcome.model_dump_json(indent=2))
+    if args.topology_show:
+        for artifact in await asyncio.to_thread(
+            export_topology, args.state_db, outcome.case_id, args.graph_dir or args.state_db.parent,
+        ):
+            print(f"topology_pool_{artifact.suffix[1:]}={artifact.resolve()}", file=sys.stderr)
     return 2 if outcome.status is CaseStatus.FAILED else 0
 
 
@@ -276,9 +286,12 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0].startswith("--") and argv[0] != "--help":
         # Pipeline options may be used directly without selecting the legacy entry point.
         argv = ["diagnose", *argv]
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.command == "doctor":
         return _doctor()
+    if args.command == "diagnose" and args.topology_show and not (args.execute and args.state_db):
+        parser.error("--topology-show requires --execute and --state-db")
     try:
         handlers = {"diagnose": _diagnose, "resume": _resume}
         return asyncio.run(handlers[args.command](args))
