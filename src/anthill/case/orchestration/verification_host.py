@@ -254,13 +254,14 @@ class VerificationHost:
         ):
             raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
         resource = BudgetResource.NETWORK_READ
-        if self._remaining(assignment, resource) <= 0:
-            case_remaining = (
-                self.budget.limits.get(resource, 0) - self.budget.used.get(resource, 0)
-                - self._usage[assignment.budget.lease_ref].get(resource, 0)
+        if self._remaining(assignment, resource) == 0:
+            case_limit = self.budget.limits.get(resource, 0)
+            case_exhausted = case_limit is not None and (
+                case_limit <= self.budget.used.get(resource, 0)
+                + self._usage[assignment.budget.lease_ref].get(resource, 0)
             )
             reason = (
-                "NETWORK_READ_CASE_EXHAUSTED" if case_remaining <= 0
+                "NETWORK_READ_CASE_EXHAUSTED" if case_exhausted
                 else "NETWORK_READ_ASSIGNMENT_EXHAUSTED"
             )
             raise BudgetExceeded(reason)
@@ -306,22 +307,23 @@ class VerificationHost:
             usage.update(local.used)
         return {name.value: amount for name, amount in usage.items()}
 
-    def remaining_budget(self, assignment: VerificationAssignment) -> dict[str, int]:
+    def remaining_budget(self, assignment: VerificationAssignment) -> dict[str, int | None]:
         return {quota.resource.value: self._remaining(assignment, quota.resource)
                 for quota in assignment.budget.quotas}
 
-    def _remaining(self, assignment: VerificationAssignment, resource: BudgetResource) -> int:
+    def _remaining(self, assignment: VerificationAssignment, resource: BudgetResource) -> int | None:
         lease = assignment.budget.lease_ref
         reserved = self.budget.reservations.get(lease, {}).get(resource, 0)
         quota = next((q.limit for q in assignment.budget.quotas if q.resource == resource), 0)
         local = self._access_budgets.get(lease)
         if local is not None and resource in local.limits:
-            return local.available(resource)
-        return min(reserved, quota) - self._usage.get(lease, {}).get(resource, 0)
+            return local.remaining(resource)
+        limit = quota if reserved is None else reserved if quota is None else min(reserved, quota)
+        return None if limit is None else max(0, limit - self._usage.get(lease, {}).get(resource, 0))
 
     def _charge(self, assignment: VerificationAssignment, resource: BudgetResource) -> None:
         self.authorize_turn(assignment)
-        if self._remaining(assignment, resource) <= 0:
+        if self._remaining(assignment, resource) == 0:
             raise BudgetExceeded(resource.value)
         usage = self._usage[assignment.budget.lease_ref]
         usage[resource] = usage.get(resource, 0) + 1

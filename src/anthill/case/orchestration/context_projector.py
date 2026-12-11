@@ -1258,7 +1258,7 @@ class DiagnosisContextProjector:
             "RAW_OUTPUT_ARCHIVE_FAILED"
             if session.archive_failed
             else "NETWORK_READ_BUDGET_EXHAUSTED"
-            if session.budget.available(BudgetResource.NETWORK_READ) == 0
+            if session.budget.remaining(BudgetResource.NETWORK_READ) == 0
             else "NO_AUTHORIZED_READ_OPERATION"
             if not allowed_reads or not verification_devices
             else None
@@ -1305,7 +1305,7 @@ class DiagnosisContextProjector:
             or (access is not None and access.delivered_windows())
         )
         archive = False
-        if access is not None and access.available(BudgetResource.EVIDENCE_ACCESS) > 0:
+        if access is not None and access.available(BudgetResource.EVIDENCE_ACCESS) != 0:
             for row in context.observation_summary:
                 coverage = access.stdout_coverage(row.observation_id)
                 if (
@@ -1356,7 +1356,7 @@ class DiagnosisContextProjector:
     def _recovery_can_collect(self, context: ContextPack) -> bool:
         session = self.session
         task = session.case.task
-        if session.budget.available(BudgetResource.NETWORK_READ) == 0:
+        if session.budget.remaining(BudgetResource.NETWORK_READ) == 0:
             return False
         devices = session.readable_devices()
         if alternatives := self.progress.stall_alternatives():

@@ -281,7 +281,9 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
                 ScopingResult.model_validate(serialized | {"communication_ref": "communication:invalid"})
         assert len(tx.observations(result.case_id)) == len(replay.reads)
         _, budget = tx.budget(result.case_id, "VERIFICATION")
-        assert all((budget.limits[BudgetResource(r)] is None) == research for r in resources)
+        assert all(budget.limits[BudgetResource(r)] is None for r in ("NETWORK_READ", "EVIDENCE_ACCESS"))
+        assert all((budget.limits[BudgetResource(r)] is None) == research for r in
+                   ("LLM_CALL", "MODEL_RAW_BYTES", "ARCHIVE_SCAN_BYTES"))
         assert budget.used[BudgetResource.NETWORK_READ] == len(replay.reads)
         assert budget.used[BudgetResource.LLM_CALL] == len(requests)
         assert budget.used[BudgetResource.MODEL_RAW_BYTES] > 24 * 1024

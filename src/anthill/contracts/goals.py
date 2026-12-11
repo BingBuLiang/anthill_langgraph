@@ -211,7 +211,7 @@ class VerificationGoal(_VerificationCoverage):
 
 class ResourceQuota(StrictModel):
     resource: BudgetResource
-    limit: int = Field(strict=True, ge=0)
+    limit: int | None = Field(strict=True, ge=0)
 
 
 class LocalBudgetGrant(StrictModel):

@@ -231,7 +231,7 @@ class ProgressAndStallTracker:
         if session.archive_failed:
             return "RAW_OUTPUT_ARCHIVE_FAILED"
         if all(
-            session.budget.available(resource) == 0
+            session.budget.remaining(resource) == 0
             for resource in (
                 BudgetResource.NETWORK_READ,
                 BudgetResource.SCOPE_PIVOT,

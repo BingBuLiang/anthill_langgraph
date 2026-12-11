@@ -42,7 +42,7 @@ def issue_verification_assignment(
     host_authorized_operations: Collection[str],
     installed_operations: Collection[str],
     case_budget: BudgetLedger,
-    quotas: Mapping[BudgetResource, int],
+    quotas: Mapping[BudgetResource, int | None],
     assignment_ref: str,
     authorization_ref: str,
     budget_lease_ref: str,
@@ -84,10 +84,20 @@ def issue_verification_assignment(
     ):
         raise ContractViolation("wall_time_seconds must be positive integer")
     if not quotas or any(
-        not isinstance(r, BudgetResource) or not isinstance(v, int) or isinstance(v, bool) or v <= 0
+        not isinstance(r, BudgetResource) or (v is not None and (type(v) is not int or v < 0))
         for r, v in quotas.items()
     ):
-        raise ContractViolation("quota values must be positive integers")
+        raise ContractViolation("quota values must be nonnegative integers or None")
+    granted_quotas = {}
+    for resource, request in quotas.items():
+        if resource not in case_budget.limits:
+            continue
+        parent = case_budget.remaining(resource)
+        granted_quotas[resource] = (
+            request if parent is None else parent if request is None else min(parent, request)
+        )
+    if not granted_quotas:
+        raise ContractViolation("no requested resources are allocated by parent")
 
     observable = (
         frozenset(observation_operations) & frozenset(installed_operations)
@@ -107,7 +117,7 @@ def issue_verification_assignment(
         authorization_ref=authorization_ref,
         budget=LocalBudgetGrant(
             lease_ref=budget_lease_ref,
-            quotas=tuple(ResourceQuota(resource=r, limit=v) for r, v in quotas.items()),
+            quotas=tuple(ResourceQuota(resource=r, limit=v) for r, v in granted_quotas.items()),
             wall_time_seconds=wall_time_seconds,
             deadline_at=deadline,
         ),
@@ -116,7 +126,7 @@ def issue_verification_assignment(
     )
     # BudgetLedger.reserve is authoritative for remaining numerical quota.
     # The Host must serialize this with issuance/persistence under one transaction.
-    case_budget.reserve(budget_lease_ref, dict(quotas))
+    case_budget.reserve_lease(budget_lease_ref, granted_quotas)
     return grant
 
 

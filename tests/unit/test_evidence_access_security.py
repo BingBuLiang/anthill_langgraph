@@ -25,6 +25,7 @@ import pytest
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.contracts.enums import BudgetResource
 from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
@@ -261,10 +262,12 @@ def test_receipt_retention_is_actor_scoped_exact_and_metered(archive):
         access(actor="other-assignment").stage_receipt_span(identity)
 
     before = session.remaining()
+    count = session.budget.used.get(BudgetResource.EVIDENCE_ACCESS, 0)
     span_id = session.stage_receipt_span(identity)
     assert session.stage_receipt_span(f"receipt:{identity}") == span_id
     after = session.remaining()
-    assert before["EVIDENCE_ACCESS"] - after["EVIDENCE_ACCESS"] == 1
+    assert before["EVIDENCE_ACCESS"] is after["EVIDENCE_ACCESS"] is None
+    assert session.budget.used[BudgetResource.EVIDENCE_ACCESS] - count == 1
     assert before["ARCHIVE_SCAN_BYTES"] - after["ARCHIVE_SCAN_BYTES"] == 24
     assert before["MODEL_RAW_BYTES"] == after["MODEL_RAW_BYTES"]
 

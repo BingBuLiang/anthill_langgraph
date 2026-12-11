@@ -359,7 +359,8 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         with store.transaction(write=False) as tx:
             _, budget = tx.budget(result.case_id, "VERIFICATION")
         assert budget.limits[BudgetResource.LLM_CALL] == 36
-        assert budget.limits[BudgetResource.NETWORK_READ] is not None
+        assert budget.limits[BudgetResource.NETWORK_READ] is None
+        assert budget.limits[BudgetResource.EVIDENCE_ACCESS] is None
     if errors:
         raise errors[0]
     if scenario == "commit_failed":

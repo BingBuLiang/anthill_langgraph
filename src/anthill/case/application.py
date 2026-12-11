@@ -61,7 +61,7 @@ from anthill.case.diagnosis_trace import (
     runtime_source_identity,
 )
 from anthill.case.epistemic_recovery import recover_epistemic_projection
-from anthill.case.evidence_access import ACCESS_LIMITS, VERIFICATION_RAW_PROTECTION
+from anthill.case.evidence_access import ACCESS_LIMITS, ACCESS_RESOURCES, VERIFICATION_RAW_PROTECTION
 from anthill.case.interpretation import (
     TaskInterpretation,
     TaskInterpretationDraft,
@@ -133,8 +133,8 @@ from anthill.network.frr import (
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import RawOutputStore
 
-DEFAULT_QUOTAS: Mapping[BudgetResource, int] = {
-    BudgetResource.NETWORK_READ: 24,
+DEFAULT_QUOTAS: Mapping[BudgetResource, int | None] = {
+    BudgetResource.NETWORK_READ: None,
 }
 
 class DiagnosisTopology(Protocol):
@@ -200,10 +200,10 @@ class VerificationCaseApplication:
         *,
         environment: DiagnosisEnvironment,
         host_policy: HostPolicy | None = None,
-        quotas: Mapping[BudgetResource, int] = DEFAULT_QUOTAS,
+        quotas: Mapping[BudgetResource, int | None] = DEFAULT_QUOTAS,
         wall_time_seconds: int = 600,
         max_rounds: int | None = 20,
-        verification_research: bool = False,
+        verification_research: bool | None = None,
         capabilities: CapabilityRegistry | None = None,
         domain_store: SQLiteDomainStore | None = None,
         allow_model_raw_output: bool = False,
@@ -225,6 +225,8 @@ class VerificationCaseApplication:
         self._host_policy = host_policy
         self._quotas = dict(quotas)
         self._wall_time_seconds = wall_time_seconds
+        # No standalone HVA ceiling by default in end-to-end diagnosis.
+        verification_research = not scoping_only if verification_research is None else verification_research
         self._max_rounds = None if verification_research else max_rounds
         self._verification_research = verification_research
         if verification_research and scoping_only:
@@ -780,19 +782,22 @@ class VerificationCaseApplication:
         permissions = ReadPermissionPolicy.for_task(case.task)
         protected = protected_resources(budget, "verification")
         settlement = protected_resources(budget, "settlement")
-        resources = {*self._quotas, *ACCESS_LIMITS, *protected, BudgetResource.LLM_CALL}
+        resources = (set(self._quotas) | set(ACCESS_RESOURCES) | {BudgetResource.LLM_CALL}) & budget.limits.keys()
         resources.discard(BudgetResource.SCOPE_PIVOT)  # Case/GDA only; no HVA lease.
+        remaining = {resource: budget.remaining(resource) for resource in sorted(resources)}
         local_quotas = {
-            resource: amount for resource in sorted(resources)
-            if (amount := budget.available(resource) + protected.get(resource, 0)) > 0
+            resource: None if amount is None else amount + protected.get(resource, 0)
+            for resource, amount in remaining.items()
         }
         calls = local_quotas.get(BudgetResource.LLM_CALL, 0)
+        if calls is None:
+            raise BudgetExceeded("VERIFICATION_REQUIRES_FINITE_CASE_MODEL_BUDGET")
         combined_calls = calls + settlement.get(BudgetResource.LLM_CALL, 0)
         if not calls or combined_calls < 2:
             raise BudgetExceeded("VERIFICATION_REQUIRES_REPORT_AND_PARENT_FOLLOW_UP")
         if (
             BudgetResource.MODEL_RAW_BYTES in budget.limits
-            and not local_quotas.get(BudgetResource.MODEL_RAW_BYTES, 0)
+            and local_quotas.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
         ):
             raise BudgetExceeded("MODEL_RAW_BYTES")
         # Two calls can fund a report using existing material and a parent decision.
@@ -808,7 +813,8 @@ class VerificationCaseApplication:
             local_quotas[BudgetResource.LLM_CALL] = min(
                 calls, combined_calls - parent_calls, 2 * combined_calls // 3,
             )
-        source = {resource: min(amount, local_quotas.get(resource, 0)) for resource, amount in protected.items()}
+        source = {resource: min(amount, local_quotas.get(resource, 0) if remaining.get(resource, 0) is not None else amount)
+                  for resource, amount in protected.items()}
         set_protected_resources(budget, "verification", {
             resource: amount - source[resource] for resource, amount in protected.items()
             if amount > source[resource]

@@ -72,8 +72,9 @@ from anthill.network.route_projection import (
 from anthill.network.topology_query import TopologySelection, object_within_devices
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
+ACCESS_RESOURCES = (BudgetResource.EVIDENCE_ACCESS, BudgetResource.ARCHIVE_SCAN_BYTES, BudgetResource.MODEL_RAW_BYTES)
 ACCESS_LIMITS = {
-    BudgetResource.EVIDENCE_ACCESS: 64,
+    BudgetResource.EVIDENCE_ACCESS: None,
     BudgetResource.ARCHIVE_SCAN_BYTES: 64 * 1024 * 1024,
     BudgetResource.MODEL_RAW_BYTES: 128 * 1024,
 }
@@ -296,7 +297,7 @@ class EvidenceAccess:
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
         raw_turn_bytes: int = ROLE_RAW_TURN_BYTES["general"],
-        availability: Callable[[BudgetResource], int] | None = None,
+        availability: Callable[[BudgetResource], int | float | None] | None = None,
         observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
         publish_evidence: Callable[[EvidenceRecord], None] | None = None,
         principal_confirmed_coverage: dict | None = None,
@@ -320,7 +321,10 @@ class EvidenceAccess:
         self.permits_observation = permits_observation
         self.permits_raw = permits_raw
         self.raw_turn_bytes = raw_turn_bytes
-        self.available = availability or budget.available
+        self.available = availability or (
+            lambda resource: budget.remaining(resource) if resource == BudgetResource.EVIDENCE_ACCESS
+            else budget.available(resource)
+        )
         self.observation_is_fresh = observation_is_fresh
         self._substantive_receipts: set[str] = set()
         self._working_set: dict[str, tuple[int, int]] = {}
@@ -1049,7 +1053,7 @@ class EvidenceAccess:
         call = uuid4().hex
         spent = {BudgetResource.EVIDENCE_ACCESS: 1}
         for key, cost in ((resource, raw.captured_bytes), (BudgetResource.EVIDENCE_ACCESS, 1)):
-            if cost > self.available(key):
+            if (left := self.available(key)) is not None and cost > left:
                 raise BudgetExceeded(f"{key.value}_EXHAUSTED")
         self.budget.reserve(call, {**spent, resource: raw.captured_bytes})
         try:
@@ -1139,7 +1143,7 @@ class EvidenceAccess:
                 return span_id
         call = uuid4().hex
         spent = {BudgetResource.EVIDENCE_ACCESS: 1}
-        if self.available(BudgetResource.EVIDENCE_ACCESS) < 1:
+        if self.available(BudgetResource.EVIDENCE_ACCESS) == 0:
             raise BudgetExceeded("EVIDENCE_ACCESS_EXHAUSTED")
         if ref.captured_bytes > self.available(BudgetResource.ARCHIVE_SCAN_BYTES):
             raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED")
@@ -2075,7 +2079,7 @@ class EvidenceAccess:
     def settlement_restore_options(self, windows: list[dict]) -> list[dict]:
         """Only show actually missing, currently lawful ranges in the selected Workbench."""
         capacity = self.raw_turn_capacity()
-        if self.available(BudgetResource.EVIDENCE_ACCESS) < 1 or not capacity:
+        if self.available(BudgetResource.EVIDENCE_ACCESS) == 0 or not capacity:
             return []
         archive_bytes = self.available(BudgetResource.ARCHIVE_SCAN_BYTES)
         options = []
@@ -2251,7 +2255,7 @@ class EvidenceAccess:
                 recoverable = []
         can_restore = (
             not terminal and self.raw_turn_bytes > 0
-            and self.available(BudgetResource.EVIDENCE_ACCESS) > 0
+            and self.available(BudgetResource.EVIDENCE_ACCESS) != 0
             and self.available(BudgetResource.ARCHIVE_SCAN_BYTES) >= 2 * raw.captured_bytes
             and (not missing or bool(recoverable) and (bool(unconfirmed) or raw_available > 0))
         )
@@ -2478,7 +2482,7 @@ class EvidenceAccess:
         return self._epoch(row), tuple(row.payload.get(key) for key in ContextEpochs.model_fields)
 
     def remaining(self) -> dict[str, JsonValue]:
-        return {key.value: wire_balance(self.available(key)) for key in ACCESS_LIMITS}
+        return {key.value: wire_balance(self.available(key)) for key in ACCESS_RESOURCES}
 
     @property
     def rejection_code(self) -> str | None:
@@ -3391,7 +3395,7 @@ class EvidenceAccess:
                 if saved is None or saved[0] != key:
                     raise ContractViolation("EVIDENCE_CURSOR_MISMATCH")
                 _, index, offset, digests = saved
-            if not automatic and self.available(BudgetResource.EVIDENCE_ACCESS) < 1:
+            if not automatic and self.available(BudgetResource.EVIDENCE_ACCESS) == 0:
                 raise BudgetExceeded("EVIDENCE_ACCESS_EXHAUSTED")
             self._last_missing_ref = None
             spent = {} if automatic else {BudgetResource.EVIDENCE_ACCESS: 1}

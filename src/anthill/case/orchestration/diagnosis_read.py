@@ -168,7 +168,7 @@ def admit_diagnosis_read(
         task_ref=task_ref,
     )
     gateway.validate_request(request)
-    if budget is not None and budget.available(BudgetResource.NETWORK_READ) <= 0:
+    if budget is not None and budget.remaining(BudgetResource.NETWORK_READ) == 0:
         raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
     return AdmittedDiagnosisRead(request, gateway, observations, hypothesis_refs=bound)
 
@@ -204,6 +204,6 @@ def admit_cli_read(
         task_ref=task_ref,
     )
     request, _ = gateway.admit_cli_request(raw_request)
-    if budget is not None and budget.available(BudgetResource.NETWORK_READ) <= 0:
+    if budget is not None and budget.remaining(BudgetResource.NETWORK_READ) == 0:
         raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
     return AdmittedDiagnosisRead(request, gateway, observations, hypothesis_refs=bound)

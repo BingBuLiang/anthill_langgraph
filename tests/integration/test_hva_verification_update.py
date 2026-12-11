@@ -54,7 +54,8 @@ def prepare_independent_hva(monkeypatch, reasoning, verification, *, cli_reads=(
     monkeypatch.setattr(GeneralDiagnosisAgent, "run", submit_fixed_goal)
 
 
-async def run_independent_hva(tmp_path, monkeypatch, provider=None, *, model_factory=None, quotas=None):
+async def run_independent_hva(tmp_path, monkeypatch, provider=None, *, model_factory=None, quotas=None,
+                              verification_research=None):
     def verification(refs):
         return {
             "goal": {"mode": "premise", "question": "Is eth0 listed on CE?",
@@ -65,7 +66,7 @@ async def run_independent_hva(tmp_path, monkeypatch, provider=None, *, model_fac
     prepare_independent_hva(monkeypatch, {"hypotheses": [HYPOTHESIS]}, verification)
     return await run_case(
         tmp_path, monkeypatch, provider, model_factory=model_factory, operations={"READ_CLI"},
-        question="CE cannot reach 10.10.10.1 via eth0.", quotas=quotas,
+        question="CE cannot reach 10.10.10.1 via eth0.", quotas=quotas, verification_research=verification_research,
     )
 
 
@@ -117,7 +118,9 @@ async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mod
             raise
 
     quota = {BudgetResource.LLM_CALL: 5} if mode == "budget" else None
-    result, _ = await run_independent_hva(tmp_path, monkeypatch, provider, quotas=quota)
+    result, _ = await run_independent_hva(
+        tmp_path, monkeypatch, provider, quotas=quota, verification_research=False if mode == "budget" else None,
+    )
     if errors:
         raise errors[0]
     [report] = events(result, "verification_report")

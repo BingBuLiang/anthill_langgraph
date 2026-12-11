@@ -33,7 +33,7 @@ def test_original_command_loads_research_mode_from_dotenv(tmp_path, monkeypatch,
         assert args.scoping_request_limit == 9
         assert kwargs["scoping_only"] is scoping_only
         assert kwargs["scoping_research"] is scoping_only
-        assert kwargs["verification_research"] is verification
+        assert kwargs["verification_research"] is (not scoping_only)
         limits = kwargs["scoping_limits"]
         assert limits.max_calls == 9 and limits.max_reads is None
         assert limits.wide_topology is verification

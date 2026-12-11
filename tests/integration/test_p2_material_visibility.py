@@ -581,6 +581,7 @@ async def test_hva_closing_delivers_formal_report(
 
     result, store = await run_case(
         tmp_path, monkeypatch, provider, operations={READ_CLI}, quotas=quotas,
+        verification_research=False,
     )
     if provider_errors:
         raise provider_errors[0]

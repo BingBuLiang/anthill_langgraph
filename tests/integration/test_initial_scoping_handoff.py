@@ -579,7 +579,9 @@ async def test_scoping_local_deadline_hands_off(tmp_path, monkeypatch, fake_dock
         monkeypatch,
         fake_docker,
         model,
-        limits=ScopingLimits(seconds=0.05, case_reserve=()),
+        # Allow the request to start even under parallel CPU load; the 5 s
+        # mock response still cannot complete inside this local deadline.
+        limits=ScopingLimits(seconds=0.5, case_reserve=()),
     )
     assert event_rows(result, "scoping_result")[0]["stop_reason"] == "SCOPING_DEADLINE"
     assert model.first_gda["remaining_llm_calls"] == 13

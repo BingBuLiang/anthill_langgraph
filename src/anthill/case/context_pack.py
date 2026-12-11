@@ -396,7 +396,7 @@ def build_context_pack(
         capability_transparency=capability_transparency,
         budget_stage=budget_stage,
         remaining_budget={
-            resource: wire_balance(budget.available(resource)) for resource in sorted(budget.limits)
+            resource: budget.remaining(resource) for resource in sorted(budget.limits)
         } if scoped_operations is None else {},
         read_feedback=read_feedback,
         observation_summary=summaries,

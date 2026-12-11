@@ -1246,13 +1246,13 @@ class TurnAdmissionService:
         wire = dict(payload["context_pack"])
         payload = {**payload, "context_pack": wire}
         remaining = {
-            resource.value: session.budget.available(resource) for resource in session.budget.limits
+            resource.value: session.budget.remaining(resource) for resource in session.budget.limits
         }
         call_limit = payload.get("remaining_llm_calls")
         if isinstance(call_limit, int):
             available = remaining.get("LLM_CALL", call_limit)
             closing = protected_resources(session.budget, "settlement").get(BudgetResource.LLM_CALL, 0)
-            calls = min(call_limit, available + closing)
+            calls = call_limit if available is None else min(call_limit, available + closing)
             payload["remaining_llm_calls"] = calls
             remaining["LLM_CALL"] = max(0, calls - 1)
         terminal = payload.get("final_turn") is True
@@ -1436,7 +1436,7 @@ class TurnAdmissionService:
         if isinstance(access_options, dict):
             access_options["new_raw_coverage_available_after_dispatch"] = (
                 not terminal and session.allow_model_raw_output and all(
-                    remaining[resource.value] > 0 for resource in (
+                    remaining[resource.value] != 0 for resource in (
                         BudgetResource.MODEL_RAW_BYTES, BudgetResource.ARCHIVE_SCAN_BYTES,
                         BudgetResource.EVIDENCE_ACCESS,
                     )
@@ -1678,7 +1678,7 @@ class TurnAdmissionService:
             "action_availability": (payload.get("context_pack") or {}).get("action_availability"),
             "planned_remaining": payload.get("remaining_after_planned_dispatch"),
             "actual_remaining": {
-                resource.value: wire_balance(self.session.budget.available(resource))
+                resource.value: self.session.budget.remaining(resource)
                 for resource in self.session.budget.limits
             },
         })

@@ -103,7 +103,7 @@ async def test_precise_correction_reaches_provider_as_paired_result(tmp_path, mo
         return tools_reply("report", {"status": None, "rationale": "No investigation call remains."})
 
     result, _ = await run_case(
-        tmp_path, monkeypatch, provider, quotas={BudgetResource.LLM_CALL: 7},
+        tmp_path, monkeypatch, provider, quotas={BudgetResource.LLM_CALL: 7}, verification_research=False,
     )
     assert result.status is CaseStatus.ABSTAINED
     assert hva == 2
