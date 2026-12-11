@@ -113,16 +113,8 @@ _SubjectRef = Annotated[str, Field(min_length=1, max_length=96), AfterValidator(
 _Device = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$")]
 _Label = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")]
 # Case-insensitive known attribute aliases are narrowed by semantic admission.
-# No colon-bearing key other than the existing route_hints context alias is accepted.
 _AttributeKey = Annotated[
-    str,
-    Field(
-        min_length=1,
-        max_length=64,
-        pattern=(
-            r"^(?:[A-Za-z][A-Za-z0-9_]*|[Rr][Oo][Uu][Tt][Ee]_[Hh][Ii][Nn][Tt][Ss]:[A-Za-z0-9_.-]+)$"
-        ),
-    ),
+    str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z][A-Za-z0-9_]*$"),
 ]
 _Name = Annotated[str, Field(min_length=1, max_length=128), AfterValidator(_bounded_utf8(128))]
 _Text = Annotated[str, Field(min_length=1, max_length=512), AfterValidator(_bounded_utf8(512))]

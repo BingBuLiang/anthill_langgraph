@@ -3,7 +3,7 @@
 import re
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
-from ipaddress import ip_address, ip_interface, ip_network
+from ipaddress import IPv4Address, IPv4Network, ip_address, ip_interface, ip_network
 from typing import NamedTuple
 
 from pydantic import JsonValue, ValidationError
@@ -13,10 +13,13 @@ from anthill.contracts.enums import ObjectType, ObservationStatus
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
 from anthill.contracts.relations import (
+    NetworkRelationType,
+    RelationInput,
     RelationOrigin,
-    RouteHintItem,
-    RouteHintValue,
+    RouteNextHopRef,
+    RouteObservation,
     TopologySource,
+    UnresolvedRef,
 )
 from anthill.network.context import ObservedAttributes
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
@@ -42,6 +45,21 @@ _WIDE_STATE = r"(?:\*?(?:up|down)(?:\([sl]\))?|--)"
 _WIDE_INTERFACE_ROW = re.compile(
     rf"({_INTERFACE})\s+({_WIDE_STATE})\s+({_WIDE_STATE})\s+(\S+)\s+(\S+)(?:\s+.*)?",
 )
+_PHYSICAL_INTERFACE_HEADER = re.compile(
+    r"Interface\s+PHY\s+Protocol\s+InUti\s+OutUti\s+inErrors\s+outErrors",
+)
+_PHYSICAL_INTERFACE_ROW = re.compile(
+    rf"({_INTERFACE})(?:\(\d+(?:G|M)\))?\s+({_WIDE_STATE})\s+({_WIDE_STATE})"
+    r"\s+(?:[\d.]+%|--)\s+(?:[\d.]+%|--)\s+\d+\s+\d+",
+)
+_COMPACT_IP_HEADER = re.compile(r"Interface\s+IP Address/Mask\s+Physical\s+Protocol(?:\s+VPN)?")
+_COMPACT_IP_ROW = re.compile(
+    rf"({_INTERFACE})(?:\(\d+(?:G|M)\))?\s+(\S+)\s+({_WIDE_STATE})\s+({_WIDE_STATE})(?:\s+([\w.-]+))?",
+)
+_OSPF_PROCESS = re.compile(r"OSPF Process (\d+) with Router ID ([\d.]+)")
+_OSPF_INTERFACE = re.compile(rf"Area ([\d.]+) interface ([\d.]+)\s*\(({_INTERFACE})\)'s neighbors")
+_OSPF_PEER = re.compile(r"Router ID:\s*([\d.]+)\s+Address\s*:\s*([\d.]+)")
+_OSPF_FULL = re.compile(r"State\s*:\s*Full(?:\s+.*)?")
 _MAX_INPUT_BYTES = 256 * 1024
 _MAX_ROUTE_HINTS = 32
 _MAX_NEIGHBORS = 24
@@ -266,32 +284,25 @@ def _aggregate(rows: list[SourcedRow]) -> tuple[list[JsonValue], tuple[Line, ...
     return values, tuple(dict.fromkeys(line for _, lines in rows for line in lines))
 
 
-def _selected_routes(rows: Iterator[SourcedRow]) -> Iterator[tuple[str | None, str, list[SourcedRow]]]:
+def _selected_routes(rows: Iterator[SourcedRow]) -> Iterator[SourcedRow]:
     by_prefix: dict[tuple[str, str], list[SourcedRow]] = defaultdict(list)
     for row in rows:
         by_prefix[(str(row[0]["routing_context"]), str(row[0]["prefix"]))].append(row)
     ranked = sorted(by_prefix.values(), key=lambda group: (
         not str(group[0][0]["prefix"]).endswith("/0"), all("next_hop" in row[0] for row in group),
     ))
-    destinations: dict[tuple[str | None, str], list[SourcedRow]] = defaultdict(list)
     remaining = _MAX_ROUTE_HINTS
     for group in ranked:
-        if len(group) > remaining:
-            continue
-        for fields, sources in group:
-            interface = fields.get("out_interface")
-            key = (interface if isinstance(interface, str) else None, str(fields["routing_context"]))
-            destinations[key].append((fields, sources))
-        remaining -= len(group)
+        if len(group) <= remaining:
+            yield from group
+            remaining -= len(group)
         if not remaining:
             break
-    for (interface, table), entries in destinations.items():
-        yield interface, f"route_hints:{table}", entries
 
 
 def scoped_public_ipv4_route(
     observation: ObservationRecord, stdout: RawOutputRef, data: bytes,
-    ranges: Iterable[tuple[int, int]], expected: RouteHintValue,
+    ranges: Iterable[tuple[int, int]], expected: RouteObservation,
 ) -> tuple[tuple[int, int], ...]:
     """Prove one complete recorded Huawei public IPv4 RIB row from cited ranges only."""
     request = observation.request
@@ -388,6 +399,144 @@ def _wide_interfaces(
         yield name, "ip_addresses", *_aggregate(entries)
 
 
+def _reciprocal_ospf_rows(lines: Iterable[Line]) -> Iterator[tuple[str, Fields, tuple[Line, ...]]]:
+    process = area = peer = None
+    for line in lines:
+        if (row := _OSPF_PROCESS.fullmatch(line.text)):
+            process, area, peer = (row.groups(), line), None, None
+        elif line.text.startswith(("OSPF Process ", "VPN-Instance", "VPN instance", "VPN-Instance:")):
+            # An unrecognized process/VRF block must not inherit the prior identity.
+            process = area = peer = None
+        elif (row := _OSPF_INTERFACE.fullmatch(line.text)):
+            area, peer = (row.groups(), line), None
+        elif (row := _OSPF_PEER.fullmatch(line.text)):
+            peer = row.groups(), line
+        elif _OSPF_FULL.fullmatch(line.text) and process and area and peer:
+            (process_id, router_id), head = process
+            (area_id, local_ip, interface), port = area
+            (peer_router, peer_ip), neighbor = peer
+            peer = None
+            try:
+                values = tuple(map(ip_address, (router_id, local_ip, area_id, peer_router, peer_ip)))
+            except ValueError:
+                continue
+            if any(ip.version != 4 for ip in values):
+                continue
+            yield interface, {
+                "process": process_id, "router_id": str(values[0]), "local_ip": str(values[1]),
+                "area": str(values[2]), "peer_router": str(values[3]), "peer_ip": str(values[4]),
+                "state": "Full",
+            }, (head, port, neighbor, line)
+        elif line.text.startswith("State"):
+            peer = None
+
+
+def _ios_interface_name(name: str) -> str:
+    # The local IOS LLDP table abbreviates its own interfaces. Never expand a
+    # remote Port ID using the local vendor's grammar.
+    for short, full in (("Gi", "GigabitEthernet"), ("Po", "Port-channel"), ("Te", "TenGigabitEthernet")):
+        if re.fullmatch(rf"{short}[0-9][0-9./]*", name):
+            return full + name[len(short):]
+    return name
+
+
+def _ios_ospf_config(lines: Iterable[Line]) -> Iterator[tuple[str, SourcedRow]]:
+    """Positive address, router ID and network/area declarations; not an adjacency.
+
+    Delimited default-instance stanzas only. Unknown/overlapping process or area
+    mappings, unnumbered addresses, VRF membership or explicit interface-level
+    OSPF overrides are deliberately not resolved by this bounded rule.
+    """
+    stanzas = []
+    current = []
+    for line in lines:
+        if line.text == "!":
+            if current:
+                stanzas.append(current)
+            current = []
+        elif line.text:
+            current.append(line)
+    processes, ports = [], []
+    for head, *body in stanzas:
+        if m := re.fullmatch(r"router ospf (\d+)", head.text):
+            rid = [row for row in body if re.fullmatch(r"router-id [\d.]+", row.text)]
+            if len(rid) != 1 or not _address(rid[0].text.split()[1]):
+                continue
+            for row in body:
+                net = re.fullmatch(r"network ([\d.]+) ([\d.]+) area ([\d.]+)", row.text)
+                if not net:
+                    continue
+                try:
+                    mask = IPv4Address(int(IPv4Address(net[2])) ^ 0xffffffff)
+                    prefix = IPv4Network((net[1], str(mask)), strict=False)
+                    area = str(IPv4Address(int(net[3]) if net[3].isdecimal() else net[3]))
+                except ValueError:
+                    continue
+                processes.append((prefix, m[1], rid[0].text.split()[1], area, (head, rid[0], row)))
+        elif m := re.fullmatch(rf"interface ({_INTERFACE})", head.text):
+            if any(row.text.startswith(("vrf ", "ip vrf ", "ip unnumbered ", "ip ospf area "))
+                   or re.match(r"ip ospf \d+ area ", row.text) for row in body):
+                continue
+            primaries = [row for row in body if re.fullmatch(r"ip address [\d.]+ [\d.]+", row.text)]
+            if len(primaries) == 1:
+                row = primaries[0]
+                try:
+                    ip = ip_interface("/".join(row.text.split()[2:]))
+                except ValueError:
+                    continue
+                ports.append((_ios_interface_name(m[1]), ip.ip, (head, row)))
+    for name, ip, origins in ports:
+        matches = [(process, rid, area, rows) for net, process, rid, area, rows in processes if ip in net]
+        if len(matches) == 1:
+            process, rid, area, rows = matches[0]
+            yield name, ({"local_ip": str(ip), "router_id": rid, "process": process,
+                          "area": area, "routing_context": "default"}, (*origins, *rows))
+
+
+def _ios_full_neighbors(lines: Iterable[Line]) -> Iterator[tuple[str, Fields, tuple[Line, ...]]]:
+    header = None
+    for line in lines:
+        if re.fullmatch(r"Neighbor ID\s+Pri\s+State\s+Dead Time\s+Address\s+Interface", line.text):
+            header = line
+        elif header:
+            match = re.fullmatch(
+                rf"([\d.]+)\s+\d+\s+FULL/\s*(?:-|DR|BDR|DROTHER)\s+"
+                rf"\d+:\d+:\d+\s+([\d.]+)\s+({_INTERFACE})", line.text,
+            )
+            if match and _address(match[1]) and _address(match[2]):
+                yield _ios_interface_name(match[3]), {
+                    "peer_router": match[1], "peer_ip": match[2], "state": "Full",
+                }, (header, line)
+
+
+def _arp_rows(lines: Iterable[Line], *, ios: bool) -> Iterator[tuple[str, SourcedRow]]:
+    header = None
+    pattern = (r"Protocol\s+Address\s+Age \(min\)\s+Hardware Addr\s+Type\s+Interface" if ios else
+               r"IP ADDRESS\s+MAC ADDRESS\s+EXP\(M\) TYPE/VLAN\s+INTERFACE\s+VPN-INSTANCE")
+    for line in lines:
+        if re.fullmatch(pattern, line.text):
+            header = line
+        elif header:
+            if ios:
+                m = re.fullmatch(rf"Internet\s+([\d.]+)\s+(\d+|-)\s+([0-9a-fA-F]{{4}}(?:\.[0-9a-fA-F]{{4}}){{2}})"
+                                 rf"\s+ARPA\s+({_INTERFACE})", line.text)
+                if not m or not _address(m[1]):
+                    continue
+                addr, age, mac, iface = m.groups()
+                kind = "DYNAMIC" if age.isdecimal() else "NON_AGING"
+                context = "default"  # unqualified global show ip arp
+            else:
+                m = re.fullmatch(rf"([\d.]+)\s+([0-9a-fA-F]{{4}}(?:-[0-9a-fA-F]{{4}}){{2}})\s+"
+                                 rf"(?:(\d+)\s+)?(I|D/\d+)\s+({_INTERFACE})(?:\s+([\w.-]+))?", line.text)
+                if not m or not _address(m[1]):
+                    continue
+                addr, mac, _, typ, iface, vpn = m.groups()
+                kind, context = ("INTERFACE" if typ == "I" else "DYNAMIC"), vpn or "default"
+            raw = mac.replace(".", "").replace("-", "").lower()
+            yield iface, ({"ip": addr, "mac": ":".join(raw[n:n+2] for n in range(0,12,2)),
+                           "type": kind, "routing_context": context}, (header, line))
+
+
 def extract_cli_topology(
     observation: ObservationRecord, archive: RawOutputStore,
 ) -> tuple[ObservedAttributes, ...]:
@@ -410,6 +559,10 @@ def extract_cli_topology(
         and platform in {"ctbench-display", VRP_REPLAY_PLATFORM}
         and command == "display ip interface brief"
     )
+    physical_interfaces = (
+        observation.payload.get("source") == "CTBENCH_STATIC_REPLAY"
+        and platform == "ctbench-display" and command == "display interface brief"
+    )
     neigh = _NEIGHBOR_COMMAND.fullmatch(command) if linux else None
     linux_route = _LINUX_ROUTE.fullmatch(command) if linux else None
     vrp = re.fullmatch(r"display ip routing-table(?: vpn-instance ([\w.-]+))?", command) if (
@@ -418,7 +571,25 @@ def extract_cli_topology(
     ios = re.fullmatch(r"show ip route(?: vrf ([\w.-]+))?", command) if (
         platform in {"ctbench-show", "ios", "ios-xe"}
     ) else None
-    if not (addr or wide_interfaces or neigh or linux_route or vrp or ios):
+    lldp = (
+        platform in {"ctbench-display", VRP_REPLAY_PLATFORM, "vrp"}
+        and command == "display lldp neighbor brief"
+    )
+    ospf = (
+        platform in {"ctbench-display", VRP_REPLAY_PLATFORM, "vrp"}
+        and command == "display ospf peer"
+    )
+    cisco = platform in {"ctbench-show", "ios", "ios-xe"}
+    huawei = platform in {"ctbench-display", VRP_REPLAY_PLATFORM, "vrp"}
+    ios_neighbors = cisco and command == "show ip ospf neighbor"
+    ios_config = cisco and command == "show running-config"
+    ios_ip = cisco and command == "show ip interface brief"
+    ios_lldp = cisco and command == "show lldp neighbors"
+    arp = (cisco and command == "show ip arp") or (huawei and command == "display arp")
+    if not (
+        addr or wide_interfaces or physical_interfaces or neigh or linux_route or vrp or ios
+        or lldp or ospf or ios_neighbors or ios_config or ios_ip or ios_lldp or arp
+    ):
         return ()
     stdout = next((ref for ref in observation.raw_output_refs if ref.stream == "stdout"), None)
     if stdout is None or not 0 < stdout.captured_bytes <= _MAX_INPUT_BYTES:
@@ -442,12 +613,117 @@ def extract_cli_topology(
         )
         writes.append((entity, {field: value} if field else {}, source))
 
-    if addr:
+    if ios_config:
+        if stdout.capture_complete and not stdout.truncated and not observation.truncated:
+            for name, (fields, origins) in _ios_ospf_config(lines):
+                append(name, "ospf_interface_config", fields, origins)
+    elif ios_ip:
+        header = None
+        for line in lines:
+            if re.fullmatch(r"Interface\s+IP-Address\s+OK\? Method Status\s+Protocol", line.text):
+                header = line
+            elif header:
+                row = re.fullmatch(rf"({_INTERFACE})\s+([\d.]+)\s+(?:YES|NO)\s+\S+\s+"
+                                   r"(?:up|down|administratively down)\s+(?:up|down)", line.text)
+                if row and _address(row[2]):
+                    # No prefix length or routing context in this view.
+                    append(_ios_interface_name(row[1]), "ip_address", row[2], (header, line))
+    elif arp:
+        by_interface: dict[str, list[SourcedRow]] = defaultdict(list)
+        arp_lines = tuple(lines)
+        if cisco and any(re.search(r"\b(?:VRF|VPN[- ]instance)\b", row.text, re.I) for row in arp_lines):
+            return ()  # no unscoped ARP binding from a named/mixed table
+        for index, (name, entry) in enumerate(_arp_rows(arp_lines, ios=cisco)):
+            if index >= _MAX_NEIGHBORS:
+                break
+            by_interface[name].append(entry)
+        for name, rows in by_interface.items():
+            append(name, "reported_neighbors", *_aggregate(rows))
+    elif ospf or ios_neighbors:
+        by_interface = defaultdict(list)
+        for index, (name, fields, origins) in enumerate((_reciprocal_ospf_rows if ospf else _ios_full_neighbors)(lines)):
+            if index >= _MAX_NEIGHBORS:
+                break
+            by_interface[name].append((fields, origins))
+        for name, entries in by_interface.items():
+            append(name, "ospf_peer_reports", *_aggregate(entries))
+    elif lldp or ios_lldp:
+        header_seen = False
+        for line in lines:
+            if ios_lldp and re.fullmatch(r"Device ID\s+Local Intf\s+Hold-time\s+Capability\s+Port ID", line.text):
+                header_seen = True
+                continue
+            if not ios_lldp and re.fullmatch(
+                r"Local Interface\s+Exptime\(s\)\s+Neighbor Interface\s+Neighbor Device",
+                line.text, re.IGNORECASE,
+            ):
+                header_seen = True
+                continue
+            if not header_seen or len(writes) >= _MAX_NEIGHBORS:
+                continue
+            if ios_lldp:
+                row = re.fullmatch(rf"([A-Za-z0-9][A-Za-z0-9_.:-]{{0,119}})\s+({_INTERFACE})\s+"
+                                   rf"\d+\s+[RBTCWPSO,]+\s+({_INTERFACE})", line.text)
+                if row is None:
+                    continue
+                neighbor, local, remote = row.groups()
+                local = _ios_interface_name(local)
+            else:
+                match = re.fullmatch(
+                    rf"({_INTERFACE})\s+\d+\s+({_INTERFACE})\s+([A-Za-z0-9][A-Za-z0-9_.:-]{{0,119}})",
+                    line.text,
+                )
+                if match is None:
+                    continue
+                local, remote, neighbor = match.groups()
+            source = archived_cli_source(
+                observation.observation_id, stdout.digest, ((line.start, line.end),),
+            )
+            try:
+                report = RelationInput(
+                    case_id=observation.case_id, relation_type=NetworkRelationType.NEIGHBOR_REPORTED,
+                    source_object=ObjectRef(object_type=ObjectType.INTERFACE, identity={
+                        "device": observation.device, "name": local,
+                    }),
+                    target_object=UnresolvedRef(
+                        kind="REPORTED_ENDPOINT", observer=observation.device.upper(),
+                        local_interface=local,
+                        reported_device=neighbor.upper(), reported_interface=remote,
+                    ),
+                    material=source,
+                )
+            except ValidationError:
+                continue
+            writes.append((report, {}, source))
+    elif addr:
         for name, field, value, origins in _linux_addresses(lines):
             append(name, field, value, origins)
+    elif physical_interfaces:
+        header_seen = False
+        for line in lines:
+            if _PHYSICAL_INTERFACE_HEADER.fullmatch(line.text):
+                header_seen = True
+                continue
+            if header_seen and (match := _PHYSICAL_INTERFACE_ROW.fullmatch(line.text)):
+                name, physical, protocol = match.groups()
+                append(name, "physical_state", physical, (line,))
+                append(name, "protocol_state", protocol, (line,))
     elif wide_interfaces:
-        for name, field, value, origins in _wide_interfaces(lines):
+        rows = tuple(lines)
+        for name, field, value, origins in _wide_interfaces(iter(rows)):
             append(name, field, value, origins)
+        if any(_COMPACT_IP_HEADER.fullmatch(line.text) for line in rows):
+            for line in rows:
+                if (match := _COMPACT_IP_ROW.fullmatch(line.text)) and (value := _address(match[2].split("/")[0])):
+                    try:
+                        address = ip_interface(match[2])
+                    except ValueError:
+                        continue
+                    if "/" in match[2]:
+                        append(match[1], "ip_addresses", [{
+                            "address": str(address), "family": f"ipv{address.version}",
+                            **({"routing_context": match[5]} if match[5] not in {None, "--"} else {}),
+                        }], (line,))
     elif neigh:
         by_interface: dict[str, list[SourcedRow]] = defaultdict(list)
         for index, (name, entry) in enumerate(_neighbors(lines, neigh[1])):
@@ -462,20 +738,61 @@ def extract_cli_topology(
         else:
             assert vrp or ios
             rows = _router_routes(lines, huawei=vrp is not None, command_table=(vrp or ios)[1])
-        for name, field, entries in _selected_routes(rows):
-            for value, origins in entries:
-                try:
-                    normalized = RouteHintValue.model_validate(value)
-                except ValidationError:
-                    # An unrepresentable parser row is not a failed raw
-                    # observation and must not cancel valid sibling rows.
-                    continue
-                source = archived_cli_source(
-                    observation.observation_id, stdout.digest,
-                    ((line.start, line.end) for line in origins),
-                )
-                item = RouteHintItem(value=normalized, sources=(source,))
-                append(name, field, [item.model_dump(mode="json", exclude_none=True)], origins)
+        # Derive only a local connected-prefix candidate, from the same
+        # complete IOS RIB. Preserve the original gateway-only route identity.
+        # Never use a route to a NAT alias / local host IP as a connected segment.
+        connected = defaultdict(list)
+        other_prefixes = defaultdict(set)
+        if ios and stdout.capture_complete and not stdout.truncated and not observation.truncated:
+            rows = tuple(rows)
+            for info, basis in rows:
+                network = ip_network(str(info["prefix"]))
+                table = info["routing_context"]
+                if ("next_hop" not in info and "out_interface" in info
+                    and any(re.match(r"^C\s+", line.text) for line in basis)
+                    and 0 < network.prefixlen < network.max_prefixlen):
+                    connected[table].append((network, info, basis))
+                else:
+                    other_prefixes[table].add(network)
+        for value, origins in _selected_routes(iter(rows)):
+            try:
+                target = RouteNextHopRef.model_validate({
+                    **value, "kind": "RIB_NEXT_HOP", "observer": observation.device.upper(),
+                })
+            except ValidationError:
+                continue
+            source = archived_cli_source(
+                observation.observation_id, stdout.digest,
+                ((line.start, line.end) for line in origins),
+            )
+            append(target.out_interface, "", {}, origins)
+            relation = RelationInput(
+                case_id=observation.case_id, relation_type=NetworkRelationType.ROUTE_NEXT_HOP,
+                source_object=(
+                    ObjectRef(object_type=ObjectType.INTERFACE, identity={
+                        "device": observation.device, "name": target.out_interface,
+                    }) if target.out_interface else device
+                ),
+                target_object=target, material=source,
+            )
+            candidate = {}
+            support = source
+            if target.next_hop and not target.out_interface:
+                hop = ip_address(target.next_hop)
+                matches = [(network, info, basis) for network, info, basis in connected[target.routing_context]
+                           if hop in network]
+                if len(matches) == 1 and not any(
+                    hop in other and other.prefixlen >= matches[0][0].prefixlen
+                    for other in other_prefixes[target.routing_context]
+                ):
+                    network, info, basis = matches[0]
+                    candidate["connected_egress_candidate"] = {
+                        "interface": info["out_interface"], "connected_prefix": str(network),
+                        "routing_context": target.routing_context,
+                    }
+                    support = archived_cli_source(observation.observation_id, stdout.digest,
+                        ((line.start, line.end) for line in (*origins, *basis)))
+            writes.append((relation, candidate, support))
     return tuple(writes)
 
 

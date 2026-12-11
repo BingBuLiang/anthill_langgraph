@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+import run_causal_e3_c1_h as historical_runner
 from ctbench_p1 import response
 from run_causal_e3_c1_h import (
     CEILING,
@@ -245,8 +246,23 @@ async def test_sensitive_or_drifted_request_never_leaves(guarded, issue):
     assert not seen and not ledger.paid and ledger.stopped
 
 
+@pytest.fixture
+def current_topology_host_schema(monkeypatch):
+    """Admit only the pinned new explore schema in current-host mock tests.
+
+    The sender's original research freeze and the archived-wire negative controls
+    intentionally retain the previous menu and still reject changed schemas.
+    """
+    monkeypatch.setattr(historical_runner, "TOOLS", {
+        **historical_runner.TOOLS,
+        "explore": "8c18dbf4ab74a20718e9a73e09c3b184300cc86270352c8e074be3ca56daa2f3",
+    })
+
+
 @pytest.mark.asyncio
-async def test_production_host_with_guard_and_mocked_only_hva_upstream(s5, tmp_path):
+async def test_production_host_with_guard_and_mocked_only_hva_upstream(
+    s5, tmp_path, current_topology_host_schema,
+):
     seen = []
     ledger = Ledger(tmp_path / "ledger")
 
@@ -463,7 +479,9 @@ def test_correction_closing_needs_real_prior_host_failure():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("closing", ["INVESTIGATION_NO_PROGRESS", "BUDGET_EXCEEDED"])
-async def test_production_natural_closing_passes_and_persists(s5, tmp_path, closing):
+async def test_production_natural_closing_passes_and_persists(
+    s5, tmp_path, closing, current_topology_host_schema,
+):
     from unittest.mock import patch
 
     from anthill.case.orchestration.verification_host import VerificationHost

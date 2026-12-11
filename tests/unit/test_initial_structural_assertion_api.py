@@ -113,13 +113,14 @@ def test_good_items_survive_bad_siblings_only_after_strict_outer_admission():
 
 def test_route_alias_and_bounded_nesting_are_schema_checked():
     route = {"reported_route": {"prefix": "0.0.0.0/0"}}
-    for key in ("route_hints:default", "ROUTE_HINTS:default", "REPORTED_ROUTE", "observed_route"):
+    for key in ("REPORTED_ROUTE", "observed_route"):
         assert (
             validate_structural_assertion({**OBSERVED, "attributes": {key: route}}).kind
             == "attribute"
         )
     for invalid in (
         {**OBSERVED, "attributes": {"arbitrary:key": 6}},
+        {**OBSERVED, "attributes": {"route_hints:default": route}},
         {**OBSERVED, "attributes": {"name": "网" * 172}},
         {**OBSERVED, "attributes": {"integer_must_not_round_into_float": 2**100}},
         {**OBSERVED, "attributes": {"too_deep": [[[1]]]}},
@@ -209,7 +210,12 @@ async def test_initial_and_directed_prompt_contracts_on_real_sdk_wire(monkeypatc
     assert seen[0]["messages"][0]["content"] == seen[1]["messages"][0]["content"] == directed
     assert "`node_ref`" in directed
     assert "`node_ref`" not in seen[2]["messages"][0]["content"]
-    assert "Each assertion has its own result" in seen[2]["messages"][0]["content"]
+    initial = seen[2]["messages"][0]["content"]
+    assert all(f"## {part}\n" in initial for part in (
+        "Mission", "Investigation", "Knowledge construction", "Handoff",
+    ))
+    assert "A rejected item is not committed" in initial
+    assert set(_write_tool(seen[2]["tools"])["function"]["parameters"]["properties"]) == {"assertions"}
     assert tool_arguments(reply["tool_calls"][0], {"structure_update"})[1] == {
         "assertions": [OBSERVED],
     }

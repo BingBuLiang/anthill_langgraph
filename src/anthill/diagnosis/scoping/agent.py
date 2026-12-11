@@ -39,7 +39,7 @@ class ModelScopingAgent:
         binding: dict,
         payload: dict,
         *,
-        max_records: int,
+        max_records: int | None,
     ) -> dict:
         archive = getattr(self._model, "store_scoping_interaction", None)
         return (
@@ -48,7 +48,7 @@ class ModelScopingAgent:
             else {"status": "UNAVAILABLE"}
         )
 
-    def scoping_interaction_room(self, *, max_records: int) -> tuple[int, int] | None:
+    def scoping_interaction_room(self, *, max_records: int | None) -> tuple[int | None, int] | None:
         """Return private record/byte capacity; injected models may not expose it."""
         room = getattr(self._model, "scoping_interaction_room", None)
         return None if room is None else room(max_records=max_records)

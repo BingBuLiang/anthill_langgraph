@@ -37,7 +37,7 @@ from anthill.case.orchestration.read_coordinator import (
     _cli_admission_issue as _cli_admission_issue,
 )
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.case.budget import protected_resources
+from anthill.case.budget import protected_resources, wire_balance
 from anthill.case.orchestration.report_admission import (
     delivered_report_refs, report_matches_delivery, report_wire, require_independent_reports,
 )
@@ -1233,7 +1233,6 @@ class TurnAdmissionService:
             remaining["LLM_CALL"] = max(0, calls - 1)
         terminal = payload.get("final_turn") is True
         self.observe_preparation.clear()
-        payload["remaining_after_planned_dispatch"] = remaining
         access_options = wire.get("evidence_access_options")
         if isinstance(access_options, dict):
             wire["evidence_access_options"] = access_options = {
@@ -1354,6 +1353,9 @@ class TurnAdmissionService:
                     )
                 )
             )
+        payload["remaining_after_planned_dispatch"] = {
+            name: wire_balance(balance) for name, balance in remaining.items()
+        }
         return payload
 
     def settle_unconfirmed_progress(self) -> None:
@@ -1548,7 +1550,7 @@ class TurnAdmissionService:
             "action_availability": (payload.get("context_pack") or {}).get("action_availability"),
             "planned_remaining": payload.get("remaining_after_planned_dispatch"),
             "actual_remaining": {
-                resource.value: self.session.budget.available(resource)
+                resource.value: wire_balance(self.session.budget.available(resource))
                 for resource in self.session.budget.limits
             },
         })

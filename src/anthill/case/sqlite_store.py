@@ -616,13 +616,22 @@ class DomainTransaction:
             (case_id,),
         )
         edges = self._db.execute(
-            "SELECT edge_id, payload FROM topology_edges WHERE case_id = ? ORDER BY edge_id",
+            "SELECT edge_id, source_id, target_id, payload FROM topology_edges "
+            "WHERE case_id = ? ORDER BY edge_id",
             (case_id,),
         )
+        edge_rows = {}
+        for row in edges:
+            edge = TopologyEdge.model_validate_json(row["payload"])
+            if row["source_id"] != edge.source or row["target_id"] != (
+                edge.target if isinstance(edge.target, str) else None
+            ):
+                raise ContractViolation("TOPOLOGY_ENDPOINT_STORAGE_MISMATCH")
+            edge_rows[row["edge_id"]] = edge
         return TopologyPool(
             case_id=case_id,
             nodes={row["node_id"]: TopologyNode.model_validate_json(row["payload"]) for row in nodes},
-            edges={row["edge_id"]: TopologyEdge.model_validate_json(row["payload"]) for row in edges},
+            edges=edge_rows,
         )
 
     def replace_topology(self, before: TopologyPool, after: TopologyPool) -> None:
@@ -648,7 +657,8 @@ class DomainTransaction:
         self._db.executemany(
             """INSERT INTO topology_edges VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(case_id, edge_id) DO UPDATE SET payload = excluded.payload""",
-            ((case_id, ref, edge.source, edge.target, edge.model_dump_json())
+            ((case_id, ref, edge.source, edge.target if isinstance(edge.target, str) else None,
+              edge.model_dump_json())
              for ref, edge in after.edges.items() if edge != before.edges.get(ref)),
         )
 

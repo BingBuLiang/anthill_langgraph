@@ -35,7 +35,7 @@ def obj(kind, device, **identity):
 def path_action():
     return {
         "mode": "FIND_PATH",
-        "path_query": {"kind": "TOPOLOGICAL", "start": obj("DEVICE", "CE"),
+        "path_query": {"kind": "STRUCTURAL", "start": obj("DEVICE", "CE"),
                       "target": obj("DEVICE", "ISP")},
     }
 
@@ -526,7 +526,7 @@ async def test_configuration_path_query_keeps_policy_and_source_on_wire(tmp_path
     rounds = 0
     state = {}
     query = {
-        "kind": "CONFIGURATION_DEPENDENCY",
+        "kind": "STRUCTURAL",
         "start": obj("BGP_PEER", "CE", peer="192.0.2.6", vrf="default", afi_safi="ipv4"),
         "target_prefix_list": "P",
         "policy_stage": "bgp_import",

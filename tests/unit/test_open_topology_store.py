@@ -19,8 +19,8 @@ from anthill.contracts.relations import (
     OpenTopologyObject,
     OpenTopologyRelation,
     RelationOrigin,
-    RouteHintItem,
-    RouteHintValue,
+    SourcedRouteObservation,
+    RouteObservation,
     TopologyProducer,
     TopologySource,
     TopologyValidation,
@@ -29,7 +29,6 @@ from anthill.contracts.relations import (
 from anthill.network.context import TopologyPool, semantic_attributes, topology_id
 
 CASE = "case:k3-graph-test"
-TABLE = "route_hints:default"
 DECLARED = TopologySource(origin=RelationOrigin.USER_REPORTED, refs=("test:report",))
 
 
@@ -41,9 +40,9 @@ def _route_source(observation: str, start: int) -> TopologySource:
     return TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=locators)
 
 
-def _captured(prefix: str, source: TopologySource, *, hop: str | None = None) -> RouteHintItem:
-    return RouteHintItem(
-        value=RouteHintValue(
+def _captured(prefix: str, source: TopologySource, *, hop: str | None = None) -> SourcedRouteObservation:
+    return SourcedRouteObservation(
+        value=RouteObservation(
             prefix=prefix, routing_context="default", out_interface="Vlanif202", next_hop=hop,
         ),
         sources=(source,),
@@ -141,49 +140,37 @@ def test_open_contracts_cannot_shadow_canonical_type_or_fabricate_owner() -> Non
 
 def test_repair_one_route_preserves_siblings_and_progress_while_sources_version() -> None:
     graph = TopologyPool(case_id=CASE)
-    anchor = lambda _: None  # noqa: E731
     original = _route_source("original", 425)
     sibling = _route_source("original", 4279)
     first = _captured("0.0.0.0/0", original, hop="10.1.200.5")
     second = _captured("10.1.200.4/30", sibling)
-    seeded = graph.ingest((), attributes=[
-        (_interface(), {TABLE: [first.model_dump(mode="json", exclude_none=True)]}, original),
-        (_interface(), {TABLE: [second.model_dump(mode="json", exclude_none=True)]}, sibling),
-    ], locate=anchor)
-    nid = seeded.node_id(_interface())
-    saved = seeded.nodes[nid]
-    assert len(saved.sources) == 2 and TABLE not in saved.attribute_sources
+    node = graph.put_node(_interface(), sibling)
+    other = graph.put_route_observation(node.id, second)
+    saved = graph.put_route_observation(node.id, first)
     witness = first.model_copy(update={"sources": (_verified(original, "span:first", 0),)})
-    assert seeded.put_route_hint(nid, TABLE, witness) == saved
-    assert seeded.put_route_hint(nid, TABLE, first) == saved
+    assert graph.put_route_observation(node.id, witness) == saved
+    assert graph.put_route_observation(node.id, first) == saved
 
-    # Only the tested row is absent; the sibling and its own source remain.
-    missing = graph.ingest((), attributes=[
-        (_interface(), {TABLE: [second.model_dump(mode="json", exclude_none=True)]}, sibling),
-    ], locate=anchor)
-    restored = missing.put_route_hint(nid, TABLE, witness)
-    assert restored.attributes[TABLE][0] == saved.attributes[TABLE][1]
-    assert restored.sources == (sibling,)
-    assert restored.attributes[TABLE][1]["sources"][0]["origin"] == "AGENT_PROPOSED"
-    assert missing.put_route_hint(
-        nid, TABLE, first.model_copy(update={"sources": (_verified(original, "span:overlap", 1),)}),
+    missing = TopologyPool(case_id=CASE)
+    missing.put_node(_interface(), sibling)
+    assert missing.put_route_observation(node.id, second) == other
+    restored = missing.put_route_observation(node.id, witness)
+    assert missing.edges[other.id] == other and restored.id == saved.id
+    assert restored.sources[0].origin == "AGENT_PROPOSED"
+    assert missing.put_route_observation(
+        node.id, first.model_copy(update={"sources": (_verified(original, "span:overlap", 1),)}),
     ) == restored
-
-    independently_observed = _verified(_route_source("new-observation", 425), "span:second", 2)
+    independent = _verified(_route_source("new-observation", 425), "span:second", 2)
     before = missing.fingerprints()
-    semantics = semantic_attributes(restored)
-    updated = missing.put_route_hint(
-        nid, TABLE, first.model_copy(update={"sources": (independently_observed,)}),
+    updated = missing.put_route_observation(
+        node.id, first.model_copy(update={"sources": (independent,)}),
     )
-    assert missing.fingerprints() != before
-    assert semantic_attributes(updated) == semantics
-    assert updated.attributes[TABLE][0] == restored.attributes[TABLE][0]
-    assert len(updated.attributes[TABLE][1]["sources"]) == 2
-    with pytest.raises(ContractViolation, match="ROUTE_CONTEXT_MISMATCH"):
-        missing.put_route_hint(nid, "route_hints:blue", witness)
+    assert missing.fingerprints() != before and semantic_attributes(updated) == semantic_attributes(restored)
+    assert len(updated.sources) == 2 and missing.edges[other.id] == other
+    assert not missing.nodes[node.id].attributes
 
 
-def test_new_topology_graph_reopens_from_v14_sqlite_and_v13_files_are_untouched(
+def test_new_topology_graph_reopens_from_v15_sqlite_and_v14_files_are_untouched(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "case.sqlite3"
@@ -201,8 +188,8 @@ def test_new_topology_graph_reopens_from_v14_sqlite_and_v13_files_are_untouched(
         "OPEN", iface.id, obj.id, material,
         open_semantics=OpenTopologyRelation(label="reports_contract", scope={"vrf": "blue"}),
     )
-    graph.put_route_hint(
-        iface.id, TABLE, _captured("0.0.0.0/0", material, hop="10.1.200.5"),
+    graph.put_route_observation(
+        iface.id, _captured("0.0.0.0/0", material, hop="10.1.200.5"),
     )
     with store.transaction() as tx:
         tx.create(CaseRecord(case_id=CASE, task=task))
@@ -211,36 +198,28 @@ def test_new_topology_graph_reopens_from_v14_sqlite_and_v13_files_are_untouched(
         assert tx.topology(CASE) == graph
         assert tx.topology(CASE).fingerprints() == graph.fingerprints()
     with sqlite3.connect(path) as db:
-        assert db.execute("pragma user_version").fetchone() == (SCHEMA_VERSION,) == (14,)
+        assert db.execute("pragma user_version").fetchone() == (SCHEMA_VERSION,) == (15,)
 
     legacy = tmp_path / "legacy.sqlite3"
     with sqlite3.connect(legacy) as db:
         db.execute("create table archived_evidence (data text)")
         db.execute("insert into archived_evidence values ('existing bytes')")
-        db.execute("pragma user_version=13")
+        db.execute("pragma user_version=14")
     before = legacy.read_bytes()
     for read_only in (True, False):
-        with pytest.raises(ContractViolation, match="version 13; expected 14"):
+        with pytest.raises(ContractViolation, match="version 14; expected 15"):
             SQLiteDomainStore(legacy, read_only=read_only)
         assert legacy.read_bytes() == before
 
 
-def test_parser_snapshot_with_definitely_newer_version_replaces_only_its_own_list() -> None:
-    initial_time = datetime(2026, 1, 1, tzinfo=UTC)
-
-    def locate(ref: str) -> VersionAnchor:
-        return VersionAnchor(
-            observed_at=initial_time + (timedelta(seconds=1) if ":new:" in ref else timedelta()),
-            config_epoch="test", state_epoch="test", version_scope="CORE/public-route-table",
-        )
-
+def test_reported_rib_changes_retain_independent_original_facts() -> None:
     graph = TopologyPool(case_id=CASE)
+    values = []
     for mark, gateway in (("old", "10.1.200.1"), ("new", "10.1.200.5")):
         src = _route_source(mark, 425)
-        value = _captured("0.0.0.0/0", src, hop=gateway)
-        graph = graph.ingest((), attributes=[
-            (_interface(), {TABLE: [value.model_dump(mode="json", exclude_none=True)]}, src),
-        ], locate=locate)
-    nid = graph.node_id(_interface())
-    rows = semantic_attributes(graph.nodes[nid])[TABLE]
-    assert [row["next_hop"] for row in rows] == ["10.1.200.5"]
+        node = graph.put_node(_interface(), src)
+        values.append(graph.put_route_observation(node.id, _captured("0.0.0.0/0", src, hop=gateway)))
+    assert len(graph.edges) == 2 and all(graph.edges[entry.id] == entry for entry in values)
+    assert {row.value.next_hop for row in graph.route_observations(node.id)} == {
+        "10.1.200.1", "10.1.200.5",
+    }

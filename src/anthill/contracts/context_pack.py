@@ -391,7 +391,7 @@ class ContextPack(StrictModel):
     capability_transparency: PackCapabilityTransparency = PackCapabilityTransparency()
     """L1 能力透明投影：区分模型可表达 / 适配器可读 / 策略允许 / 案例已观察到。"""
     budget_stage: Literal["INITIALIZATION", "VERIFICATION"]
-    remaining_budget: dict[BudgetResource, int]
+    remaining_budget: dict[BudgetResource, int | None]
     read_feedback: ReadFeedback | None = None
     authorized_investigation: dict[str, JsonValue] = {}
     observation_summary: tuple[ObservationSummary, ...] = ()

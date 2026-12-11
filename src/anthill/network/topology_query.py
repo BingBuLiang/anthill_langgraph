@@ -26,12 +26,14 @@ from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, Versio
 from anthill.contracts.observations import ObservationRecord, observation_version_scope
 from anthill.contracts.relations import (
     RELATION_SPECS,
-    ROUTE_HINT_PREFIX,
     OpenTopologyRelation,
-    RouteHintItem,
+    EndpointRef,
     TopologyNode,
     TopologyObjectRef,
     TopologySource,
+    RouteNextHopRef,
+    UnresolvedEndpoint,
+    UnresolvedRef,
     NetworkRelationType,
     ObjectFingerprint,
     RelationOrigin,
@@ -83,10 +85,10 @@ class EdgeUse:
     source: TopologySupport
     key: RelationSemanticKey
     left: TopologyObjectRef
-    right: TopologyObjectRef
+    right: EndpointRef
     evidence: tuple[EvidenceRecord, ...]
     original_source: TopologyObjectRef
-    original_target: TopologyObjectRef
+    original_target: EndpointRef
     attributes: Mapping[str, JsonValue]
     attribute_sources: Mapping[str, tuple[TopologySource, ...]]
     anchor: VersionAnchor | None = None
@@ -94,6 +96,8 @@ class EdgeUse:
 
     trusted: bool = False
     open_semantics: OpenTopologyRelation | None = None
+    resolves: str | None = None
+    binding_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +168,26 @@ class TopologySelection:
                 })
         return matches
 
+    def find_reported_next_hops(
+        self, address: str, device: str | None, routing_context: str | None,
+    ) -> list[TopologyEdgeDetail]:
+        """Return scoped reference reports, separately from established address attributes."""
+        try:
+            wanted = str(ip_address(address))
+        except ValueError:
+            return []
+        matches = []
+        for group in self.edges:
+            current = tuple(row for row in group.rows if row.source.applicability is CURRENT)
+            if not current or not isinstance(ref := current[0].original_target, RouteNextHopRef):
+                continue
+            if (
+                ref.next_hop == wanted and (device is None or device == ref.observer)
+                and (routing_context is None or routing_context == ref.routing_context)
+            ):
+                matches.append(edge_detail(current, (), ()))
+        return matches
+
     def select_edges(
         self, *, mode: str, device: str | None, relation_type: str | None,
         offset: int, edge_ref: str | None,
@@ -177,7 +201,7 @@ class TopologySelection:
             if device and not any(
                 endpoint.identity.get(key, "").upper() == device
                 for endpoint in (detail.source_object, detail.target_object)
-                for key in ("device", "reported_device")
+                for key in ("device", "reported_device", "reporter")
             ):
                 return False
             kind = detail.relation_type
@@ -216,14 +240,32 @@ class TopologySelection:
         )
 
 
+def original_report_proof(row: dict) -> dict:
+    """Drop only derived resolution from an independently cited raw report."""
+    original = row.get("reported_target") or row.get("target_object")
+    if not isinstance(original, dict) or original.get("kind") not in {
+        "REPORTED_ENDPOINT", "RIB_NEXT_HOP",
+    }:
+        return row
+    return {
+        **{key: value for key, value in row.items()
+           if key not in {"reported_target", "resolution", "binding_refs"}},
+        "target_object": original,
+    }
+
+
 def object_within_devices(
-    endpoint: TopologyObjectRef, devices: frozenset[str], *, known_devices: frozenset[str] | None = None,
+    endpoint: EndpointRef, devices: frozenset[str], *, known_devices: frozenset[str] | None = None,
 ) -> bool:
     # A reporter-scoped label can describe an unresolved external endpoint.
     # A known device still requires device authority even when named in a local report.
     external_label = (
-        known_devices is not None and endpoint.object_type is ObjectType.INTERFACE
-        and endpoint.identity.keys() == {"reporter", "reported_device", "name"}
+        known_devices is not None and (
+            isinstance(endpoint, UnresolvedRef) or (
+                endpoint.object_type is ObjectType.INTERFACE
+                and endpoint.identity.keys() == {"reporter", "reported_device", "name"}
+            )
+        )
         and endpoint.identity["reported_device"].upper() not in known_devices
     )
     return all(
@@ -413,9 +455,9 @@ def select_topology(
         raise AssertionError("unrecognized relation applicability")
 
     def project_endpoint(
-        endpoint: TopologyObjectRef, roots: tuple[str, ...],
-    ) -> tuple[TopologyObjectRef, tuple[str, ...], bool]:
-        if endpoint.object_type is not ObjectType.INTERFACE:
+        endpoint: EndpointRef, roots: tuple[str, ...],
+    ) -> tuple[EndpointRef, tuple[str, ...], bool]:
+        if not isinstance(endpoint, UnresolvedRef) and endpoint.object_type is not ObjectType.INTERFACE:
             return endpoint, (), False
         identity = endpoint.identity
         targets: dict[tuple[str, str], set[str]] = {}
@@ -433,14 +475,10 @@ def select_topology(
                 (len(targets) > 1),
             )
         (device, interface), refs = next(iter(targets.items()))
-        return (
-            ObjectRef(
-                object_type=ObjectType.INTERFACE,
-                identity={"device": device, "name": interface},
-            ),
-            tuple(sorted(refs)),
-            False,
+        resolved = ObjectRef(
+            object_type=ObjectType.INTERFACE, identity={"device": device, "name": interface},
         )
+        return resolved, tuple(sorted(refs)), False
 
     def material_status(
         material: TopologySource, *, config_only: bool,
@@ -501,27 +539,10 @@ def select_topology(
                 )) is not None
                 and status[3] is CURRENT
             )
-            for name in entity.attributes if not name.startswith(ROUTE_HINT_PREFIX)
+            for name in entity.attributes
         }
         visible = {name: support for name, support in sources.items() if support}
         attributes.update({name: entity.attributes[name] for name in visible})
-        for name, value in entity.attributes.items():
-            if not name.startswith(ROUTE_HINT_PREFIX) or not isinstance(value, list):
-                continue
-            current_items = []
-            for raw in value:
-                item = RouteHintItem.model_validate(raw)
-                applicable = tuple(
-                    material for material in item.sources
-                    if (status := material_status(material, config_only=False)) is not None
-                    and status[3] is CURRENT
-                )
-                if applicable:
-                    current_items.append(item.model_copy(update={"sources": applicable}).model_dump(
-                        mode="json", exclude_none=True,
-                    ))
-            if current_items:
-                attributes[name] = current_items
         return attributes, visible
 
     rows: list[EdgeUse] = []
@@ -563,16 +584,40 @@ def select_topology(
                 trusted=edge.open_semantics is None and _is_trusted(
                     edge.semantic_relation, source, evidence, initial_left, initial_right,
                 ),
-                open_semantics=edge.open_semantics,
+                open_semantics=edge.open_semantics, resolves=edge.resolves,
             ))
 
     if devices is not None:
         rows = [
             row for row in rows
             if all(object_within_devices(endpoint, devices, known_devices=known_devices) for endpoint in (
-                row.left, row.right,
+                row.left, row.right, row.original_target,
             ))
         ]
+
+    bindings: dict[str, list[EdgeUse]] = defaultdict(list)
+    for row in rows:
+        if row.resolves is not None and row.source.applicability is CURRENT:
+            bindings[row.resolves].append(row)
+    resolved_rows = []
+    for row in rows:
+        candidates = bindings.get(row.source.edge_ref, ())
+        if not candidates or not isinstance(row.original_target, UnresolvedEndpoint):
+            resolved_rows.append(row)
+            continue
+        choices = {object_fingerprint(entry.right): entry.right for entry in candidates}
+        if not isinstance(row.right, UnresolvedEndpoint):
+            choices[object_fingerprint(row.right)] = row.right
+        refs = tuple(dict.fromkeys(entry.source.edge_ref for entry in candidates))
+        chosen = next(iter(choices.values())) if len(choices) == 1 else row.original_target
+        source = row.source if len(choices) == 1 else row.source.model_copy(update={
+            "reasons": tuple(dict.fromkeys((*row.source.reasons, "IDENTITY_CONFLICT"))),
+        })
+        resolved_rows.append(replace(
+            row, right=chosen, source=source,
+            key=(row.key[0], row.key[1], object_fingerprint(chosen)), binding_refs=refs,
+        ))
+    rows = resolved_rows
 
     usable_evidence = (
         row
@@ -780,7 +825,7 @@ def _is_trusted(
     source: TopologySupport,
     evidence: Sequence[EvidenceRecord],
     original_source: TopologyObjectRef,
-    original_target: TopologyObjectRef,
+    original_target: EndpointRef,
 ) -> bool:
     if (
         source.origin is not RelationOrigin.OBSERVATION_DERIVED
@@ -1042,6 +1087,14 @@ def edge_detail(
 ) -> TopologyEdgeDetail:
     ordered = sorted(rows, key=lambda row: (row.source.applicability is not CURRENT, not row.trusted))
     first = ordered[0]
+    report = first.original_target if isinstance(first.original_target, UnresolvedEndpoint) else None
+    resolution = None
+    if report is not None:
+        resolution = (
+            "AMBIGUOUS" if "IDENTITY_CONFLICT" in first.source.reasons
+            else "UNRESOLVED" if isinstance(first.right, UnresolvedEndpoint)
+            else "RESOLVED"
+        )
     stop = offset + limit if limit is not None else max(len(ordered), len(conflicts), len(compositions))
     return TopologyEdgeDetail(
         id=first.source.edge_ref,
@@ -1049,6 +1102,17 @@ def edge_detail(
         open_semantics=first.open_semantics,
         source_object=first.left.model_copy(deep=True),
         target_object=first.right.model_copy(deep=True),
+        reported_target=report if resolution != "UNRESOLVED" else None,
+        resolution=resolution,
+        basis=(
+            "DERIVED" if first.resolves else "REPORTED" if report is not None else
+            "DECLARED" if (
+                first.source.origin in {RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED}
+                or first.key[0] in {BINDING.value, NetworkRelationType.VLAN_CONFIGURED_ON_INTERFACE}
+            ) else None
+        ),
+        resolves=first.resolves,
+        binding_refs=first.binding_refs,
         attributes=first.attributes,
         attribute_sources=first.attribute_sources,
         sources=tuple(row.source for row in ordered[offset:stop]),

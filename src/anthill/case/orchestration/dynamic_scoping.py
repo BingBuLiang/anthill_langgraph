@@ -16,6 +16,7 @@ from anthill.case.references import ReferenceIssue
 from anthill.contracts.case import TaskContract
 from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
+from anthill.case.budget import wire_balance
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
 from anthill.contracts.evidence_access import EvidenceAction
@@ -133,8 +134,7 @@ def _invalid_assertion(index: int, error: ValueError) -> StructuralAssertionOutc
             path += ".attributes.<key>"
             detail = (
                 "Attribute key: use 1–64 characters, starting with an ASCII letter, followed by "
-                "letters, digits or underscores. Only route_hints:<context> may contain a colon; "
-                "its context allows letters, digits, underscores, dots and hyphens. Put addresses "
+                "letters, digits or underscores. Put addresses "
                 "or prefixes in an attribute value, not in a key."
             )
         elif any(issue["loc"] for issue in locations):
@@ -197,13 +197,6 @@ def _present_parser_updates(updates: dict, basis: dict, observation_id: str) -> 
                 field for field, sources in row.get("attribute_sources", {}).items()
                 if fullmatch(r"[a-z][a-z0-9_]{0,47}", field) and any(derived_here(s) for s in sources)
             }
-            if any(
-                name.startswith("route_hints:") and isinstance(items, list)
-                and any(isinstance(item, dict) and any(derived_here(s) for s in item.get("sources", ()))
-                        for item in items)
-                for name, items in row.get("attributes", {}).items()
-            ):
-                fields.add("route_hints")
             if not fields and not any(derived_here(source) for source in row.get("sources", ())):
                 continue
             samples.append({"id": ref, "category": kind, "fields": sorted(fields)[:_PARSER_UPDATE_EXAMPLES]})
@@ -229,11 +222,11 @@ def _issue_code(feedback: JsonValue | None) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class ScopingLimits:
-    max_reads: int = 12
-    max_calls: int = 18
-    max_accesses: int = 24
-    max_raw_bytes: int = 64 * 1024
-    seconds: float = 180
+    max_reads: int | None = 12
+    max_calls: int | None = 18
+    max_accesses: int | None = 24
+    max_raw_bytes: int | None = 64 * 1024
+    seconds: float | None = 180
     case_reserve: tuple[tuple[BudgetResource, int], ...] = (
         (BudgetResource.LLM_CALL, 3),
         (BudgetResource.NETWORK_READ, 2),
@@ -250,13 +243,15 @@ class ScopingLimits:
     working_set_bytes: int | None = None
 
     def __post_init__(self) -> None:
-        if min(self.max_reads, self.max_calls, self.max_accesses, self.max_raw_bytes) < 0:
+        if any(value is not None and (type(value) is not int or value < 0) for value in (
+            self.max_reads, self.max_calls, self.max_accesses, self.max_raw_bytes,
+        )):
             raise ValueError("Scoping limits must be nonnegative")
         if self.working_set_bytes is not None and (
             type(self.working_set_bytes) is not int or self.working_set_bytes <= 0
         ):
             raise ValueError("Scoping working_set_bytes must be a positive integer")
-        if not isfinite(self.seconds) or self.seconds <= 0:
+        if self.seconds is not None and (not isfinite(self.seconds) or self.seconds <= 0):
             raise ValueError("Scoping needs a positive time limit")
         for reserve in (self.case_reserve, self.parent_reserve):
             if len(dict(reserve)) != len(reserve) or any(amount < 0 for _, amount in reserve):
@@ -264,6 +259,10 @@ class ScopingLimits:
 
 
 INITIAL_SCOPING_LIMITS = ScopingLimits(max_reads=8, max_calls=8, max_raw_bytes=24 * 1024)
+
+RESEARCH_SCOPING_LIMITS = ScopingLimits(
+    max_reads=None, max_calls=None, max_accesses=None, max_raw_bytes=None, seconds=None,
+)
 
 DELEGATED_SCOPING_LIMITS = ScopingLimits(
     max_reads=4, max_calls=12, max_accesses=12, seconds=60,
@@ -378,7 +377,7 @@ async def investigate_structure(
         [Collection[str], str, str], Callable[[StructuralAssertion, int], dict[str, JsonValue]]
     ] | None = None,
     evidence_delivered: Callable[[Collection[str]], None] = lambda _: None,
-    available: Callable[[BudgetResource], int],
+    available: Callable[[BudgetResource], int | float],
     seconds: Callable[[], float],
     audit: Callable[[str, dict[str, JsonValue]], None],
     check_retry: Callable[[], None] = lambda: None,
@@ -386,9 +385,12 @@ async def investigate_structure(
     current_read_operations: Callable[[], dict[str, list[str]]] | None = None,
     material_refs: Callable[[], Collection[str]] | None = None,
     topology_delivered: Callable[[Collection[str]], None] = lambda _: None,
+    named_topology: Callable[[str], None] = lambda _: None,
+    research_topology: bool = False,
     knowledge_delivered: Callable[[Collection[str]], None] = lambda _: None,
     semantic_state: Callable[[], object] = lambda: None,
     material_identity: Callable[[str], object] = lambda ref: ref,
+    original_task: str | None = None,
     bind_history_authority: Callable[[list[dict]], Callable[[], None]] | None = None,
     delegated_archive: LocalGroupedInteractionArchive | None = None,
     removal_feedback: Callable[[tuple[dict, ...]], tuple[dict, Callable[[], None]] | None] | None = None,
@@ -400,7 +402,8 @@ async def investigate_structure(
     no_progress = calls = 0
     initial = goal.mode == "INITIAL_SCOPE"
     initial_assertions = initial and prepare_assertions is not None
-    max_archive_records = scoping_archive_record_limit(available(BudgetResource.LLM_CALL)) if initial else 0
+    attempts = wire_balance(available(BudgetResource.LLM_CALL))
+    max_archive_records = scoping_archive_record_limit(attempts) if initial and attempts is not None else None
     messages: list[dict] = []
     # 'messages' is the current exchange's disposable projection. Confirmed
     # historical tool content comes from the actual wire, not its pending plan.
@@ -427,6 +430,7 @@ async def investigate_structure(
     confirmed_coverage: dict[tuple, list[list[int]]] = {}
     coverage_changes = 0
     topology_confirmations = 0
+    confirmed_catalog_entries: set[tuple[str, str]] = set()
     pending_tool_deliveries = []
     pending_hints = []
     correction = None
@@ -435,7 +439,7 @@ async def investigate_structure(
 
     def remaining_resources() -> dict:
         return {
-            resource.value: available(resource)
+            resource.value: wire_balance(available(resource))
             for resource in (BudgetResource.LLM_CALL, BudgetResource.NETWORK_READ,
                              BudgetResource.EVIDENCE_ACCESS, BudgetResource.ARCHIVE_SCAN_BYTES,
                              BudgetResource.MODEL_RAW_BYTES)
@@ -522,6 +526,7 @@ async def investigate_structure(
         material_count = len(confirmed_material)
         coverage_before = coverage_changes
         topology_before = topology_confirmations
+        catalog_before = len(confirmed_catalog_entries)
         knowledge_count = len(confirmed_knowledge)
         state_before = semantic_state()
         new_observation = False
@@ -616,7 +621,8 @@ async def investigate_structure(
                     if task_message is None:
                         task_message = {
                             "role": "user", "content": dumps(agent.project_payload({
-                                key: payload[key] for key in ("mode", "scoping_goal")
+                                **{key: payload[key] for key in ("mode", "scoping_goal")},
+                                **({"original_user_task": original_task} if original_task is not None else {}),
                             }), ensure_ascii=False),
                         }
                     del payload["mode"], payload["scoping_goal"]
@@ -828,11 +834,54 @@ async def investigate_structure(
                         slices = current["context_pack"].get("knowledge_slices", [])
                         while slices and not fits(encode([])):
                             slices.pop(0)  # Skill sessions project in LRU order.
+                    # The complete authorized rows are in relevance order. Only
+                    # give up rows under measured wire pressure, not a byte guess.
+                    # In particular, expanded background cannot starve an explicit
+                    # restore or a fresh tool delivery from this same response.
+                    graph = current["context_pack"].get("topology", {})
+                    originals = {k: tuple(graph.get(k, ())) for k in ("edges", "nodes")}
+                    omitted = {k: graph.get("omitted_" + k, 0) for k in originals}
+                    immediate = {(w.get("observation_id"), w.get("stream"), w.get("start_byte"))
+                                 for _, _, body in entries for w in body.get("windows", ())}
+
+                    def choose_graph(windows: list[dict]) -> bool:
+                        if not research_topology or fits(encode(windows)):
+                            return fits(encode(windows)) if not research_topology else True
+                        if windows and not any((w.get("observation_id"), w.get("stream"), w.get("start_byte"))
+                                               in immediate for w in windows):
+                            return False
+                        before = {k: graph.get(k, []) for k in originals}
+                        def show(key, count):
+                            graph[key] = list(originals[key][:count])
+                            graph["omitted_" + key] = omitted[key] + len(originals[key]) - count
+                        # Keep each edge as a whole (including typed endpoints).
+                        for key in ("nodes", "edges"):
+                            count = len(graph.get(key, ()))
+                            if not count:
+                                continue
+                            show(key, 0)
+                            if fits(encode(windows)):
+                                low, high = 0, count
+                                while low < high:
+                                    mid = (low + high + 1) // 2
+                                    show(key, mid)
+                                    if fits(encode(windows)):
+                                        low = mid
+                                    else:
+                                        high = mid - 1
+                                show(key, low)
+                                return True
+                        for key, rows in before.items():
+                            show(key, len(rows))
+                        return False
+
+                    if research_topology:
+                        choose_graph([])
                     if access is None:
                         return encode([])
                     windows = access.select_working_set(
                         [result for _, _, result in entries],
-                        fits=lambda windows: fits(encode(windows)), handoff=terminal,
+                        fits=choose_graph, current_stdout_only=terminal,
                     )
                     return encode(windows)
 
@@ -878,6 +927,14 @@ async def investigate_structure(
                                     confirmed_coverage[key] = merged
                                     coverage_changes += 1
                         for row in batch:
+                            if (
+                                initial and row.get("status") == "OK"
+                                and row.get("operation") == "query_topology"
+                                and row.get("mode") == "LIST_COMMANDS"
+                            ):
+                                confirmed_catalog_entries.update(
+                                    (row["device"], command) for command in row.get("commands", ())
+                                )
                             if row.get("operation") == "query_topology" and access.topology_progress(row):
                                 topology_confirmations += 1
                             if row.get("operation") == "restore":
@@ -1262,7 +1319,7 @@ async def investigate_structure(
                     {"delegation_id": delegation_id, "invocation": invocation, "round": calls},
                     tool_id, count,
                 )
-                if bounded is None or room is not None and (room[0] < count + 1 or room[1] < bounded):
+                if bounded is None or room is not None and ((room[0] is not None and room[0] < count + 1) or room[1] < bounded):
                     audit("scoping_tool_result", {
                         "invocation": invocation, "tool_call_id": tool_id,
                         "status": "NOT_EXECUTED", "code": "SCOPING_INTERACTION_RECORD_FAILED",
@@ -1465,6 +1522,10 @@ async def investigate_structure(
                         raw_capacity=raw_room,
                     )
                     rejection = access.rejection_code
+                    if not rejection and turn.request.operation == "query_topology":
+                        query = turn.request.root
+                        if (ref := query.relation_ref or query.node_ref) is not None:
+                            named_topology(ref)
                     feedback = None if rejection is None else _scoping_issue(rejection)
                     state = access.detach_feedback()
                     if rejection and (resource := _EVIDENCE_BUDGET_ERRORS.get(rejection)):
@@ -1587,6 +1648,7 @@ async def investigate_structure(
             ("DELIVERED_FACT", len(confirmed_material) != material_count),
             ("DELIVERED_RAW", coverage_changes != coverage_before),
             ("DELIVERED_TOPOLOGY", topology_confirmations != topology_before),
+            ("DELIVERED_COMMAND_CATALOG", len(confirmed_catalog_entries) != catalog_before),
             ("DELIVERED_SKILL", len(confirmed_knowledge) != knowledge_count),
             ("COMMITTED_OBSERVATION", new_observation),
             ("COMMITTED_TOPOLOGY", semantic_state() != state_before),
@@ -1624,6 +1686,7 @@ def build_scoping_result(
     local_access_available: bool,
     read_limitations: tuple[str, ...] = (),
     relevant_topology: bool = False,
+    research_topology: bool = False,
     delivered_material: bool = False,
     return_trigger: ScopingReturnTrigger | None = None,
 ) -> ScopingResult:
@@ -1653,7 +1716,7 @@ def build_scoping_result(
         budget_used=budget_used,
         observation_refs=observations, evidence_refs=evidence, span_refs=spans,
         summary=returned.summary if returned else None,
-        topology_refs=references[:RESULT_RELATION_LIMIT],
+        topology_refs=references if research_topology else references[:RESULT_RELATION_LIMIT],
         agent_sufficiency=returned.sufficiency if returned else None,
         unresolved=unresolved,
         limitations=tuple(dict.fromkeys((

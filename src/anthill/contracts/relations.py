@@ -73,6 +73,7 @@ class NetworkRelationKind(StrEnum):
     PHYSICAL = "PHYSICAL"
     LOGICAL = "LOGICAL"
     CONFIG_DEPENDENCY = "CONFIG_DEPENDENCY"
+    CONTROL = "CONTROL"
     UNSPECIFIED = "UNSPECIFIED"
 
 
@@ -196,6 +197,8 @@ class NetworkRelationType(StrEnum):
     BGP_PEER_ON_DEVICE = "BGP_PEER_ON_DEVICE"
     ROUTE_MAP_BOUND_TO_PEER = "ROUTE_MAP_BOUND_TO_PEER"
     VLAN_CONFIGURED_ON_INTERFACE = "VLAN_CONFIGURED_ON_INTERFACE"
+    ROUTE_NEXT_HOP = "ROUTE_NEXT_HOP"
+    REFERENCE_BINDING = "REFERENCE_BINDING"
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +227,18 @@ class RelationSpec:
 
 
 RELATION_SPECS: dict[NetworkRelationType, RelationSpec] = {
+    NetworkRelationType.REFERENCE_BINDING: RelationSpec(
+        kind=NetworkRelationKind.CONTROL, directed=True,
+        source_types=frozenset({ObjectType.DEVICE, ObjectType.INTERFACE}),
+        target_types=frozenset({ObjectType.INTERFACE}),
+        caveat="An independently sourced identity binding; not a topology or forwarding hop.",
+    ),
+    NetworkRelationType.ROUTE_NEXT_HOP: RelationSpec(
+        kind=NetworkRelationKind.CONTROL, directed=True,
+        source_types=frozenset({ObjectType.DEVICE, ObjectType.INTERFACE}),
+        target_types=frozenset(),
+        caveat="A scoped RIB report; not an installed FIB entry or actual forwarding.",
+    ),
     NetworkRelationType.REPORTED_CONNECTIVITY: RelationSpec(
         kind=NetworkRelationKind.UNSPECIFIED,
         directed=False,
@@ -359,6 +374,78 @@ class OpenTopologyObject(StrictModel):
 
 
 type TopologyObjectRef = ObjectRef | OpenTopologyObject
+
+
+class UnresolvedRef(StrictModel):
+    """A source-scoped reported identity, never a canonical topology node."""
+
+    kind: Literal["REPORTED_ENDPOINT"]
+    observer: str = Field(pattern=r"^[A-Z0-9][A-Z0-9_.:-]{0,119}$")
+    local_interface: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,79}$")
+    reported_device: str = Field(pattern=r"^[A-Z0-9][A-Z0-9_.:-]{0,119}$")
+    reported_interface: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,79}$")
+
+    @property
+    def identity(self) -> dict[str, str]:
+        return {
+            "reporter": self.observer, "reported_device": self.reported_device,
+            "local_interface": self.local_interface, "name": self.reported_interface,
+        }
+
+    @property
+    def object_type(self) -> None:
+        return None
+
+
+class RouteObservation(StrictModel):
+    """The normalized meaning of one observed route, independent of its sources."""
+
+    prefix: str = Field(min_length=1, max_length=64)
+    routing_context: str = Field(min_length=1, max_length=160)
+    next_hop: str | None = Field(default=None, max_length=160)
+    out_interface: str | None = Field(default=None, max_length=80)
+
+    @model_validator(mode="after")
+    def normalize(self) -> Self:
+        if self.next_hop is None and self.out_interface is None:
+            raise ValueError("route observation must report a next hop or interface")
+        if not fullmatch(_TOPOLOGY_LABEL, self.routing_context) or (
+            self.out_interface is not None and not fullmatch(_TOPOLOGY_LABEL, self.out_interface)
+        ):
+            raise ValueError("invalid route context or interface")
+        prefix = ip_network(self.prefix, strict=False)
+        object.__setattr__(self, "prefix", str(prefix))
+        if self.next_hop is not None:
+            address = ip_address(self.next_hop)
+            if address.version != prefix.version:
+                raise ValueError("route prefix and next hop address families differ")
+            object.__setattr__(self, "next_hop", str(address))
+        return self
+
+
+class RouteNextHopRef(RouteObservation):
+    """One positively reported RIB route scoped to its observing device."""
+
+    kind: Literal["RIB_NEXT_HOP"]
+    observer: str = Field(pattern=r"^[A-Z0-9][A-Z0-9_.:-]{0,119}$")
+
+    @property
+    def identity(self) -> dict[str, str]:
+        return {
+            "reporter": self.observer,
+            **{name: value for name, value in self.model_dump(
+                exclude={"observer", "kind"}, exclude_none=True,
+            ).items()},
+        }
+
+    @property
+    def object_type(self) -> None:
+        return None
+
+
+type EndpointRef = TopologyObjectRef | UnresolvedRef | RouteNextHopRef
+UnresolvedEndpoint = UnresolvedRef | RouteNextHopRef
+
 type TopologyRelationType = NetworkRelationType | Literal["OPEN"]
 
 
@@ -382,8 +469,10 @@ class OpenTopologyRelation(StrictModel):
         return f"open:{self.label}:" + dumps(self.scope, sort_keys=True, separators=(",", ":"))
 
 
-def object_fingerprint(ref: TopologyObjectRef) -> ObjectFingerprint:
-    """Use exact canonical or open identity; never guess or fill missing keys."""
+def object_fingerprint(ref: EndpointRef) -> ObjectFingerprint:
+    """Use exact identity; never equate a reported endpoint with a canonical object."""
+    if isinstance(ref, UnresolvedEndpoint):
+        return ("unresolved:" + ref.kind, tuple(sorted(ref.identity.items())))
     if isinstance(ref, OpenTopologyObject):
         return ("open:" + ref.domain_type, tuple(sorted((
             *ref.identity.items(), *((f"$scope.{key}", value) for key, value in ref.scope.items()),
@@ -453,39 +542,10 @@ class TopologySource(StrictModel):
         return result
 
 
-ROUTE_HINT_PREFIX = "route_hints:"
-
-
-class RouteHintValue(StrictModel):
-    """The normalized meaning of one observed route, independent of its sources."""
-
-    prefix: str = Field(min_length=1, max_length=64)
-    routing_context: str = Field(min_length=1, max_length=160)
-    next_hop: str | None = Field(default=None, max_length=160)
-    out_interface: str | None = Field(default=None, max_length=80)
-
-    @model_validator(mode="after")
-    def normalize(self) -> Self:
-        if self.next_hop is None and self.out_interface is None:
-            raise ValueError("route hint must report a next hop or interface")
-        if not fullmatch(_TOPOLOGY_LABEL, self.routing_context) or (
-            self.out_interface is not None and not fullmatch(_TOPOLOGY_LABEL, self.out_interface)
-        ):
-            raise ValueError("invalid route context or interface")
-        prefix = ip_network(self.prefix, strict=False)
-        object.__setattr__(self, "prefix", str(prefix))
-        if self.next_hop is not None:
-            address = ip_address(self.next_hop)
-            if address.version != prefix.version:
-                raise ValueError("route prefix and next hop address families differ")
-            object.__setattr__(self, "next_hop", str(address))
-        return self
-
-
-class RouteHintItem(StrictModel):
+class SourcedRouteObservation(StrictModel):
     """One row and the independent, alternative supports of that row."""
 
-    value: RouteHintValue
+    value: RouteObservation
     sources: tuple[TopologySource, ...] = Field(min_length=1)
 
 
@@ -500,9 +560,10 @@ class TopologyNode(StrictModel):
 class TopologyEdge(StrictModel):
     id: str
     source: str
-    target: str
+    target: str | UnresolvedEndpoint
     relation_type: TopologyRelationType
     open_semantics: OpenTopologyRelation | None = None
+    resolves: str | None = None
     attributes: dict[str, JsonValue] = Field(default_factory=dict)
     sources: tuple[TopologySource, ...] = Field(min_length=1)
     attribute_sources: dict[str, tuple[TopologySource, ...]] = Field(default_factory=dict)
@@ -511,6 +572,8 @@ class TopologyEdge(StrictModel):
     def tagged_semantics(self) -> Self:
         if (self.relation_type == "OPEN") != (self.open_semantics is not None):
             raise ValueError("only OPEN relationships require an open semantics descriptor")
+        if (self.relation_type is NetworkRelationType.REFERENCE_BINDING) != bool(self.resolves):
+            raise ValueError("binding requires a specific reported relation")
         return self
 
     @model_serializer(mode="wrap")
@@ -518,7 +581,13 @@ class TopologyEdge(StrictModel):
         result = serialize(self)
         if self.open_semantics is None:
             result.pop("open_semantics", None)
+        if self.resolves is None:
+            result.pop("resolves", None)
         return result
+
+    @property
+    def node_refs(self) -> tuple[str, ...]:
+        return (self.source, self.target) if isinstance(self.target, str) else (self.source,)
 
     @property
     def directed(self) -> bool:
@@ -540,18 +609,35 @@ class TopologyEdge(StrictModel):
 
 
 def require_relation_endpoints(
-    relation_type: NetworkRelationType, source: ObjectRef, target: ObjectRef,
+    relation_type: NetworkRelationType, source: ObjectRef, target: ObjectRef | UnresolvedEndpoint,
 ) -> None:
+    if isinstance(target, RouteNextHopRef):
+        if (
+            relation_type is not NetworkRelationType.ROUTE_NEXT_HOP
+            or source.identity.get("device", "").upper() != target.observer
+            or source.object_type is not (
+                ObjectType.INTERFACE if target.out_interface else ObjectType.DEVICE
+            )
+            or (target.out_interface and source.identity.get("name") != target.out_interface)
+        ):
+            raise ValueError("a RIB report requires its actual observer and egress context")
+        return
+    if relation_type is NetworkRelationType.ROUTE_NEXT_HOP:
+        raise ValueError("a RIB report must keep its original scoped next hop reference")
+    if isinstance(target, UnresolvedRef):
+        if (
+            relation_type is not NetworkRelationType.NEIGHBOR_REPORTED
+            or source.object_type is not ObjectType.INTERFACE
+            or source.identity.get("device", "").upper() != target.observer
+            or source.identity.get("name", "").casefold() != target.local_interface.casefold()
+        ):
+            raise ValueError("unresolved endpoint requires its reporting interface and NEIGHBOR_REPORTED")
+        return
     spec = RELATION_SPECS[relation_type]
     if source.object_type not in spec.source_types or target.object_type not in spec.target_types:
         raise ValueError(f"{relation_type.value} requires {spec.endpoint_signature()}")
-    if "reported_device" in source.identity or (
-        "reported_device" in target.identity and (
-            relation_type is not NetworkRelationType.NEIGHBOR_REPORTED
-            or target.identity.get("reporter") != source.identity.get("device")
-        )
-    ):
-        raise ValueError("a report-local endpoint requires its reporting interface")
+    if "reported_device" in source.identity or "reported_device" in target.identity:
+        raise ValueError("reported endpoint is not a canonical object")
     if object_fingerprint(source) == object_fingerprint(target):
         raise ValueError("a topology edge requires distinct endpoints")
     if any(not value.strip() for obj in (source, target) for value in obj.identity.values()):
@@ -564,7 +650,7 @@ class RelationInput(StrictModel):
     case_id: str
     relation_type: NetworkRelationType
     source_object: ObjectRef
-    target_object: ObjectRef
+    target_object: ObjectRef | UnresolvedEndpoint
     material: TopologySource
 
     @model_validator(mode="after")

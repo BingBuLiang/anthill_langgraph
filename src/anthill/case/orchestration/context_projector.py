@@ -143,7 +143,9 @@ class DiagnosisContextProjector:
         return topology_source_lookup(
             session.store, session.case, session.trace, session.epochs,
             allow_text=session.allow_model_raw_output and permitted is None,
-            scan_limit=session.budget.limits.get(BudgetResource.ARCHIVE_SCAN_BYTES, MAX_CAPTURE_BYTES),
+            scan_limit=MAX_CAPTURE_BYTES
+            if session.budget.limits.get(BudgetResource.ARCHIVE_SCAN_BYTES) is None
+            else session.budget.limits[BudgetResource.ARCHIVE_SCAN_BYTES],
             permits_observation=permitted or session.permits_relation_source,
         )
 
@@ -611,17 +613,54 @@ class DiagnosisContextProjector:
             if report.target_ref == canonical and report.report_ref:
                 self._recall_cognition(report.report_ref, put)
 
-    def replay_commands(self, devices: Collection[str], *, cli_allowed: bool) -> dict[str, JsonValue] | None:
+    def exact_replay_commands(
+        self, device: str, permits: Callable[[ReadRequest], bool] | None = None,
+    ) -> tuple[str, ...] | None:
+        """Existing replay metadata, checked against the current actual read policy."""
+        adapter = getattr(self.probe_gw, "_adapter", None)
+        catalog = getattr(adapter, "command_catalog", None)
+        if catalog is None:
+            return None
+        session = self.session
+        if (
+            device not in session.readable_devices()
+            or READ_CLI not in (
+                session.case.task.allowed_operations - session.case.task.denied_operations
+            )
+            or READ_CLI not in getattr(adapter, "supported_operations", ())
+        ):
+            return ()
+        allowed = []
+        for command in catalog.get(device, ()):
+            try:
+                admitted, _ = self.probe_gw.admit_cli_request(ReadRequest(
+                    case_id=session.case.case_id, request_id="command-catalog-check",
+                    device=device, operation=READ_CLI, args={"command": command},
+                ))
+            except (PermissionDenied, ContractViolation, UnsupportedCapability):
+                continue
+            if permits is None or permits(admitted):
+                allowed.append(admitted.args["command"])
+        return tuple(dict.fromkeys(allowed))
+
+    def replay_commands(
+        self, authorized_devices: Collection[str], *, cli_allowed: bool,
+        projected_devices: Collection[str] | None = None,
+    ) -> dict[str, JsonValue] | None:
         adapter = getattr(self.probe_gw, "_adapter", None)
         catalog = getattr(adapter, "command_catalog", None)
         if catalog is None:
             return None
         eligible = sorted(
-            device for device in devices
+            device for device in authorized_devices
             if cli_allowed and self.session.case.task.can_read(device)
             and device in self.session.inventory.devices and device in catalog
         )
-        selected = eligible[:12]
+        eligible_set = frozenset(eligible)
+        candidates = eligible if projected_devices is None else [
+            device for device in projected_devices if device in eligible_set
+        ]
+        selected = sorted(candidates[:12])
         commands = {device: list(catalog[device][:32]) for device in selected}
         return {
             "commands_by_device": commands,
@@ -630,7 +669,10 @@ class DiagnosisContextProjector:
                 device: len(catalog[device]) - len(commands[device]) for device in selected
                 if len(catalog[device]) > len(commands[device])
             },
-            "description": "Exact static replay commands; omission does not imply unavailable.",
+            "description": (
+                "Exact static replay commands. omitted_devices counts authorized replay devices "
+                "not shown in this command directory; omission does not imply unavailable."
+            ),
         }
 
     def pack(
@@ -638,6 +680,7 @@ class DiagnosisContextProjector:
         goal: ScopingGoal | None = None,
         *,
         relation_refs: tuple[str, ...] = (),
+        acquired_topology: Collection[str] = (),
         evidence_refs: tuple[str, ...] = (),
         skills: SkillSessionState | None = None,
         role_access: EvidenceAccess | None = None,
@@ -791,6 +834,12 @@ class DiagnosisContextProjector:
             read_feedback=feedback,
             observations=observations,
             relation_projection=projection,
+            research_topology=(
+                ((goal is not None and goal.mode == "INITIAL_SCOPE") or
+                 (handoff is not None and handoff.goal.mode == "INITIAL_SCOPE"))
+                and session.budget.limits.get(BudgetResource.LLM_CALL, 0) is None
+            ),
+            acquired_topology=acquired_topology,
             permitted_context_material=context_material_visible,
             skill_catalog=skill_catalog,
             omitted_skills=omitted_skills,
@@ -820,8 +869,9 @@ class DiagnosisContextProjector:
             supported = frozenset(supported)
             allowed = supported & (session.case.task.allowed_operations - session.case.task.denied_operations)
             replay = self.replay_commands(
-                set(visible_devices),
+                session.readable_devices(),
                 cli_allowed=READ_CLI in allowed,
+                projected_devices=visible_devices,
             )
             summaries = tuple(row for row in result.available_capabilities if row.operation in allowed)
             if READ_CLI in allowed:
@@ -843,7 +893,7 @@ class DiagnosisContextProjector:
             # projection authorizes the relationship and both selected endpoints.
             for ref in tuple(handoff_refs):
                 if (edge := session.network_context.edges.get(ref)) is not None and (
-                    edge.source not in handoff_refs or edge.target not in handoff_refs
+                    any(node not in handoff_refs for node in edge.node_refs)
                 ):
                     handoff_refs.remove(ref)
         return result.model_copy(

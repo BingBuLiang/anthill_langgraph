@@ -19,6 +19,7 @@ from test_causal_reasoning_e0_worlds import CLIENT, COMMON, EDGE, GAP, MATERIAL,
 from test_p3_s5_verification import s5 as s5
 from test_p3_s5_verification import sdk_role, working_windows
 
+from anthill.case.sqlite_schema import SCHEMA_VERSION
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.sdk_audit import archive_sdk_http
@@ -358,7 +359,7 @@ async def test_c2_p0_independent_prefixes(s5, tmp_path):
         catalog.add(json.dumps(p["context_pack"]["authorized_investigation"], sort_keys=True))
         summary.append({k: probe[k] for k in ("case_id", "measured_sha256", "request_bytes",
                                              "fixture_sha256", "slot")})
-    assert schemas == {14}
+    assert schemas == {SCHEMA_VERSION}
     assert len(prompt_hashes) == len(menu_hashes) == len(catalog) == 1
     assert all(len(set(repeats)) == 1 for repeats in canonical.values())
     (root / "comparison.json").write_text(json.dumps({

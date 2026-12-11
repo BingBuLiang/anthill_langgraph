@@ -18,7 +18,7 @@ from anthill.evidence.ledger import InvalidationKind
 from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
 from anthill.network.cli_topology import source_locator
 from anthill.network.raw_outputs import RawOutputError
-from anthill.network.topology_query import TopologySelection
+from anthill.network.topology_query import TopologySelection, original_report_proof
 
 
 def bind_disclosed_sources(
@@ -95,6 +95,8 @@ def bind_disclosed_sources(
         "source_ref",
         "report_ref",
         "anchor_refs",
+        "binding_refs",
+        "resolves",
         "target_ref",
         "reviewed_refs",
         "observation",
@@ -197,6 +199,7 @@ def bind_disclosed_sources(
     # than treating an unchanged node ID as proof for a historical attribute.
     basis = relations().citation_basis() if topology else {}
     pinned_exact = {}
+    report_only = set()
     unbound = set()
     inventory_bound = False
     for key, versions in tuple(topology.items()):
@@ -207,14 +210,7 @@ def bind_disclosed_sources(
         supports = (
             *row.get("sources", ()),
             *(support for group in row.get("attribute_sources", {}).values() for support in group),
-            *(
-                support
-                for name, hints in row.get("attributes", {}).items()
-                if name.startswith("route_hints:") and isinstance(hints, list)
-                for hint in hints
-                if isinstance(hint, dict)
-                for support in hint.get("sources", ())
-            ),
+
         )
         known = True
         for support in supports:
@@ -235,7 +231,10 @@ def bind_disclosed_sources(
                     topology_sources.add(ref)
                 elif not source(ref):
                     known = False
-        if not supports or not known:
+        if row.get("resolution") == "UNRESOLVED":
+            report_only.add(key)
+            pinned_exact[key] = original_report_proof(row)
+        elif row.get("binding_refs") or not supports or not known:
             pinned_exact[key] = row
 
     def denied() -> Never:
@@ -308,6 +307,8 @@ def bind_disclosed_sources(
             or proposal_uncertain
         ):
             denied()
+        if access is not None:
+            access.require_command_disclosures((payload, *results))
         if snapshot() != original:
             denied()
         for row in original[0].values():
@@ -325,7 +326,10 @@ def bind_disclosed_sources(
             live = relations().citation_basis()
             if (
                 not topology.keys() <= live.keys()
-                or any(row != live[key] for key, row in pinned_exact.items())
+                or any(
+                    row != (original_report_proof(live[key]) if key in report_only else live[key])
+                    for key, row in pinned_exact.items()
+                )
                 or (inventory_bound and inventory != session.inventory)
             ):
                 denied()

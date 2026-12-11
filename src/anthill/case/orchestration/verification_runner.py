@@ -507,6 +507,11 @@ class _VerificationAssignmentSession:
         if self.verifier_access is not None:
             self.verifier_access.topology_devices = lambda: self.host.investigation_scope(self.assignment).devices
             self.verifier_access.path_query = lambda goal: self.verifier_path(goal)
+            self.verifier_access.replay_commands = lambda device: (
+                self.runner.projector.exact_replay_commands(
+                    device, lambda request: self.host.permits_observation(self.assignment, request),
+                )
+            )
             self.verifier_access.relations = self.verifier_relations
             self.verifier_access.topology_query_stamp = lambda: self.runner.projector.topology_query_stamp(
                 self.verifier_access, lambda row: self.permits_observation(row) and self.observation_is_fresh(row),

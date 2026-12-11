@@ -7,6 +7,7 @@ import pytest
 import test_runtime_p01 as runtime_fixture
 from gda_fixtures import sdk_feedback, verifier_evidence_feedback
 from test_runtime_p01 import completion, events, run_case, tools_reply
+from test_p3_s5_verification import claim
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration import read_coordinator
@@ -168,7 +169,7 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
             assert {row["object"]["identity"]["device"] for row in rows} == {CLIENT, PEER}
             assert all(row["attribute_sources"]["ip_addresses"] for row in rows)
             return tools_reply("explore", {"mode": "FIND_PATH", "path_query": {
-                "kind": "TOPOLOGICAL", "start": {"object_type": "DEVICE", "identity": {"device": CLIENT}},
+                "kind": "STRUCTURAL", "start": {"object_type": "DEVICE", "identity": {"device": CLIENT}},
                 "target": {"object_type": "DEVICE", "identity": {"device": PEER}},
             }})
         if turn == 3:
@@ -198,9 +199,29 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
             rejected = verifier_evidence_feedback(payload, messages)
             assert rejected.get("code") == "TOPOLOGY_DEVICE_OUTSIDE_SCOPE", rejected
             return tools_reply("explore", {"mode": "GET_NEIGHBORS", "device": CLIENT})
-        [edge] = verifier_evidence_feedback(payload, messages)["edges"]
-        assert edge["id"] == seen["edge"]
-        assert all(item["receipt_id"] != seen["scoping_receipt"] for item in payload.get("evidence_working_set", ()))
+        if turn == 3:
+            [edge] = verifier_evidence_feedback(payload, messages)["edges"]
+            assert edge["id"] == seen["edge"]
+            assert all(item["receipt_id"] != seen["scoping_receipt"]
+                       for item in payload.get("evidence_working_set", ()))
+            return tools_reply("explore", {
+                "mode": "GET_RELATIONS", "device": CLIENT, "relation_type": "ROUTE_NEXT_HOP",
+            })
+        if turn == 4:
+            [route] = verifier_evidence_feedback(payload, messages)["edges"]
+            assert route["basis"] == "REPORTED" and route["resolution"] == "UNRESOLVED"
+            assert route["target_object"]["next_hop"] == ADDRESS
+            assert route["target_object"]["observer"] == CLIENT
+            return tools_reply("claim", {"claims": [claim(
+                "Scoping's local remote-port text establishes the upstream interface.",
+                basis=[f"receipt:{seen['scoping_receipt']}"], verdict="SUPPORTED",
+                rationale="Attempt to cite the Scoping actor's receipt as the Verifier.",
+            )]})
+        assert turn == 5
+        issues = payload["progress"]["reference_issues"]
+        assert any(issue["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
+                   and f"receipt:{seen['scoping_receipt']}" in issue["invalid_refs"] for issue in issues)
+        assert not any(row.get("kind") == "claim" for row in payload["context"]["cognition_graph"]["nodes"])
         seen["hva_challenged"] = True
         return tools_reply("report", {"status": "UNDETERMINED", "rationale": "The path has an unresolved endpoint.",
                                       "unresolved": ["Independent remote identity is missing."]})
@@ -246,7 +267,7 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
         local = topology.nodes[seen["local"]]
         assert local.object.identity == {"device": CLIENT, "name": "eth0"}
         assert local.attributes["ip_addresses"][0]["address"] == f"{ADDRESS}/24"
-        assert local.attributes["route_hints:main"][0]["value"]["next_hop"] == ADDRESS
+        assert any(row.value.next_hop == ADDRESS for row in topology.route_observations(local.id))
         expected = {"OBSERVATION_DERIVED"}
         if assistance in {"none", "agent-first"}:
             expected.add("AGENT_PROPOSED")
@@ -255,7 +276,8 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
         )} == expected
         if seen["initial_interface"]:
             assert local.id == seen["initial_interface"]
-        assert len(topology.nodes) == 5 and len(topology.edges) == 1
+        assert len(topology.nodes) == 5
+        assert {edge.relation_type for edge in topology.edges.values()} == {"OPEN", "ROUTE_NEXT_HOP"}
         edge = topology.edges[seen["edge"]]
         assert edge.source == local.id and edge.relation_type == "OPEN"
         assert edge.open_semantics.label == "reported_remote_port"

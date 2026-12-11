@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 """Current Case topology. Previous Case schemas require their original Anthill version."""
 
 SCHEMA = """
@@ -74,11 +74,12 @@ SCHEMA = """
         case_id TEXT NOT NULL REFERENCES cases(case_id),
         edge_id TEXT NOT NULL,
         source_id TEXT NOT NULL,
-        target_id TEXT NOT NULL,
+        target_id TEXT,
         payload TEXT NOT NULL,
         PRIMARY KEY (case_id, edge_id),
         FOREIGN KEY (case_id, source_id) REFERENCES topology_nodes(case_id, node_id),
         FOREIGN KEY (case_id, target_id) REFERENCES topology_nodes(case_id, node_id),
-        CHECK (source_id <> target_id)
+        CHECK ((target_id IS NOT NULL AND source_id <> target_id)
+            OR (target_id IS NULL AND json_type(payload, '$.target') IS 'object'))
     );
 """

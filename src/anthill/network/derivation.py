@@ -116,6 +116,7 @@ from anthill.contracts.relations import (
     NetworkRelationType,
     RelationOrigin,
     TopologySource,
+    UnresolvedRef,
 )
 from anthill.evidence.observations import ObservationRecord
 from anthill.network.capabilities import (
@@ -433,7 +434,7 @@ def relations_from_observation(
                 raise ValueError("LLDP reporting endpoint does not match the queried device")
             remote = _interface_endpoint(adjacency.remote_device, adjacency.remote_interface)
             if lldp:
-                remote = unresolved_neighbor(remote, observation)
+                remote = unresolved_neighbor(remote, observation, adjacency.local_interface)
             relation = RelationInput(
                 case_id=observation.case_id,
                 relation_type=(
@@ -1075,15 +1076,14 @@ def _interface_endpoint(device: str, interface: str) -> ObjectRef:
     )
 
 
-def unresolved_neighbor(ref: ObjectRef, observation: ObservationRecord) -> ObjectRef:
-    """Keep a remote LLDP name scoped to the report that supplied it."""
-    return ObjectRef(
-        object_type=ref.object_type,
-        identity={
-            "reported_device": ref.identity.get("reported_device", ref.identity.get("device", "")),
-            "name": ref.identity["name"],
-            "reporter": observation.device.strip().upper(),
-        },
+def unresolved_neighbor(
+    ref: ObjectRef, observation: ObservationRecord, local_interface: str,
+) -> UnresolvedRef:
+    """Keep the remote LLDP name scoped to its actual reporting endpoint."""
+    return UnresolvedRef(
+        kind="REPORTED_ENDPOINT", observer=observation.device.strip().upper(),
+        local_interface=local_interface.strip(),
+        reported_device=ref.identity["device"].upper(), reported_interface=ref.identity["name"],
     )
 
 

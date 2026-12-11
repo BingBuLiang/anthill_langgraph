@@ -94,7 +94,7 @@ async def test_empty_query_reuse_then_fresh_observation_and_structure_reset_prog
         feedback = sdk_feedback(messages)
         if phase == 1:
             return tools_reply("explore", {"mode": "FIND_PATH", "path_query": {
-                "kind": "TOPOLOGICAL",
+                "kind": "STRUCTURAL",
                 "start": {"object_type": "DEVICE", "identity": {"device": SEED}},
                 "target": {"object_type": "DEVICE", "identity": {"device": TRANSIT[0]}},
             }}, repeated)

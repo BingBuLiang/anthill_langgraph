@@ -226,9 +226,9 @@ class LocalModelDebugArchive:
     """Private execution records, never Case evidence, delivery receipts or a resume log."""
 
     def __init__(
-        self, root: Path, case_id: str, api_key: str | None, *, max_records: int = 32,
+        self, root: Path, case_id: str, api_key: str | None, *, max_records: int | None = 32,
     ) -> None:
-        if type(max_records) is not int or max_records < 1:
+        if max_records is not None and (type(max_records) is not int or max_records < 1):
             raise ValueError("max_records must be a positive integer")
         self._root = root
         self._case = _digest(case_id.encode())
@@ -238,9 +238,10 @@ class LocalModelDebugArchive:
         self._records = 0
         self._max_records = max_records
 
-    def scoping_interaction_room(self) -> tuple[int, int]:
+    def scoping_interaction_room(self) -> tuple[int | None, int]:
         """Return remaining record slots and compact private JSON bytes for this run."""
-        return self._max_records - self._records, MAX_RUN_BYTES - self._used
+        return (None if self._max_records is None else self._max_records - self._records,
+                MAX_RUN_BYTES - self._used)
 
     def write_call(
         self, binding: dict[str, JsonValue], system: str, payload: bytes,
@@ -248,7 +249,7 @@ class LocalModelDebugArchive:
         proposal: dict[str, JsonValue] | None = None,
     ) -> dict[str, JsonValue]:
         try:
-            if self._records >= self._max_records or self._used >= MAX_RUN_BYTES:
+            if (self._max_records is not None and self._records >= self._max_records) or self._used >= MAX_RUN_BYTES:
                 return {"status": "RUN_LIMIT"}
             names, literals = schema_vocabulary(json.loads(schema))
             projected = _safe_structure(json.loads(payload), names | _PAYLOAD_KEYS, literals)
@@ -289,7 +290,7 @@ class LocalModelDebugArchive:
             return {"status": "UNAVAILABLE"}
 
     def _write_record(self, record: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        if self._records >= self._max_records or self._used >= MAX_RUN_BYTES:
+        if (self._max_records is not None and self._records >= self._max_records) or self._used >= MAX_RUN_BYTES:
             return {"status": "RUN_LIMIT"}
         data = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
         if self._secret and self._secret.encode() in data:
@@ -328,7 +329,7 @@ class LocalModelDebugArchive:
         payload: dict[str, JsonValue],
     ) -> dict[str, JsonValue]:
         """Keep safe public messages intact. Return only audit metadata on every path."""
-        if self._records >= self._max_records or self._used >= MAX_RUN_BYTES:
+        if (self._max_records is not None and self._records >= self._max_records) or self._used >= MAX_RUN_BYTES:
             return {"status": "RUN_LIMIT"}
         return _write_public_interaction(
             kind,

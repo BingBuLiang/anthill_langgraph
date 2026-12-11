@@ -11,6 +11,8 @@ from anthill.contracts.relations import (
     RELATION_SPECS,
     OpenTopologyRelation,
     TopologyObjectRef,
+    EndpointRef,
+    UnresolvedEndpoint,
     TopologyRelationType,
     TopologySource,
 )
@@ -185,7 +187,12 @@ class TopologyEdgeDetail(StrictModel):
     relation_type: TopologyRelationType
     open_semantics: OpenTopologyRelation | None = None
     source_object: TopologyObjectRef
-    target_object: TopologyObjectRef
+    target_object: EndpointRef
+    reported_target: UnresolvedEndpoint | None = None
+    resolution: Literal["UNRESOLVED", "RESOLVED", "AMBIGUOUS"] | None = None
+    basis: Literal["REPORTED", "DECLARED", "DERIVED"] | None = None
+    resolves: str | None = None
+    binding_refs: tuple[str, ...] = ()
     attributes: dict[str, JsonValue] = Field(default_factory=dict)
     attribute_sources: dict[str, tuple[TopologySource, ...]] = Field(default_factory=dict)
     sources: tuple[TopologySupport, ...]

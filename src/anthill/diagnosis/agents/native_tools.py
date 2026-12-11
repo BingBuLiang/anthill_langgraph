@@ -578,12 +578,6 @@ def project_topology_material(view: dict, *, compact: bool = True) -> None:
         }
         if open_support:
             row["open_attribute_support"] = open_support
-        for name, items in row.get("attributes", {}).items():
-            if not name.startswith("route_hints:") or not isinstance(items, list):
-                continue
-            for item in items:
-                if isinstance(item, dict) and "sources" in item:
-                    item["sources"] = [bounded_support(source) for source in item["sources"]]
         if compact or row.get("open_semantics") is not None or open_support:
             proposed = sorted(name for name, entries in attributes.items()
                               if any(source.get("origin") == "AGENT_PROPOSED" for source in entries))
@@ -641,6 +635,7 @@ _BASE_TOOLS = {
 # Allowed native selectors, including optional filters, and required selectors by mode.
 _TOPOLOGY_SELECTORS = {
     "LIST_DEVICES": (("device", "cursor"), ()),
+    "LIST_COMMANDS": (("device", "cursor"), ("device",)),
     "GET_RELATIONS": (("device", "relation_type", "cursor"), ()),
     "GET_DEPENDENCIES": (("device", "relation_type", "cursor"), ()),
     "GET_NEIGHBORS": (("device", "relation_type", "cursor"), ("device",)),
@@ -665,7 +660,8 @@ def base_native_tool(
         schema.pop("description", None)
         if name == "explore":
             tool["function"]["description"] = (
-                "Query current structural knowledge in scope. A candidate path does not establish forwarding."
+                "Query current structure in scope; a candidate path does not establish forwarding. "
+                "LIST_COMMANDS finds exact static replay commands for an authorized device."
             )
     if name == "explore":
         schema["$defs"]["ObjectRef"]["description"] = "Network object type and its identifying keys."

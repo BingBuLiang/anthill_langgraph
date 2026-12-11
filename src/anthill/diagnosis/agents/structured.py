@@ -589,7 +589,7 @@ class StructuredModel(Protocol):
 
 
 def scoping_interaction_archive(
-    trace: object, api_key: str | None, *, max_records: int,
+    trace: object, api_key: str | None, *, max_records: int | None,
 ) -> LocalModelDebugArchive | None:
     database = getattr(getattr(trace, "store", None), "path", None)
     case_id = getattr(trace, "case_id", None)
@@ -651,7 +651,7 @@ class MeteredStructuredModel:
         return self._model_payload(value)
 
     def store_scoping_interaction(
-        self, kind: str, binding: dict, payload: dict, *, max_records: int,
+        self, kind: str, binding: dict, payload: dict, *, max_records: int | None,
     ) -> dict:
         store = getattr(self._model, "store_scoping_interaction", None)
         if store is not None:
@@ -660,14 +660,14 @@ class MeteredStructuredModel:
         return ({"status": "ARCHIVE_UNAVAILABLE"} if archive is None
                 else archive.write_scoping_interaction(kind, binding, payload))
 
-    def _local_scoping_archive(self, max_records: int) -> LocalModelDebugArchive | None:
+    def _local_scoping_archive(self, max_records: int | None) -> LocalModelDebugArchive | None:
         if self._scoping_archive is None:
             self._scoping_archive = scoping_interaction_archive(
                 self._trace, None, max_records=max_records,
             )
         return self._scoping_archive
 
-    def scoping_interaction_room(self, *, max_records: int) -> tuple[int, int] | None:
+    def scoping_interaction_room(self, *, max_records: int | None) -> tuple[int | None, int] | None:
         room = getattr(self._model, "scoping_interaction_room", None)
         if room is not None:
             return room(max_records=max_records)

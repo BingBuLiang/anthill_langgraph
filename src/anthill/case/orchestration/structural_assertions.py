@@ -14,7 +14,7 @@ from anthill.contracts.errors import ContractViolation, PermissionDenied, Unsupp
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
 from anthill.contracts.relations import (
     NetworkRelationType, OpenTopologyObject, OpenTopologyRelation, RelationOrigin,
-    RouteHintItem, RouteHintValue, TopologyNode, TopologyObjectRef, TopologyProducer,
+    SourcedRouteObservation, RouteObservation, TopologyNode, TopologyObjectRef, TopologyProducer,
     TopologySource, TopologyValidation, require_relation_endpoints, topology_domain_label,
 )
 from anthill.contracts.scopes import InvestigationScope
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from anthill.case.orchestration.session import DiagnosisSession
     from anthill.case.sqlite_store import DomainTransaction
 
-_ROUTES = {"reported_route", "observed_route", "route_hints"}
+_ROUTES = {"reported_route", "observed_route"}
 # Host-controlled keys, including current consumers' identity/address/path vocabulary.
 _RESERVED_ATTRIBUTES = frozenset("""
     id ref device reporter reported_device owner kind type object object_type identity name local_id
@@ -278,17 +278,10 @@ def _mentions(ref: TopologyObjectRef, line: str, *, existence: bool) -> bool:
 
 
 def _route_label(key: str) -> str | None:
-    key_name, separator, context = key.partition(":")
-    key_name = key_name.lower()
-    if not separator and key_name in _ROUTES:
-        return key_name
-    if key_name == "route_hints" and separator and context:
-        return f"route_hints:{context}"
-    return None
+    return key.lower() if key.lower() in _ROUTES else None
 
 
-
-def _route(node: TopologyObjectRef, name: str, value: JsonValue) -> RouteHintValue:
+def _route(node: TopologyObjectRef, value: JsonValue) -> RouteObservation:
     if not isinstance(value, dict) or node.object_type != ObjectType.INTERFACE:
         raise ValueError("a single reported route must use its actual egress interface")
     fields = dict(value)
@@ -300,11 +293,9 @@ def _route(node: TopologyObjectRef, name: str, value: JsonValue) -> RouteHintVal
     # assumption enters the topology until the actual cited Public header
     # and row independently prove this routing context.
     fields.setdefault("routing_context", "default")
-    route = RouteHintValue.model_validate(fields)
+    route = RouteObservation.model_validate(fields)
     if route.out_interface != node.identity.get("name"):
         raise ValueError("route egress and subject disagree")
-    if name.startswith("route_hints:") and name.partition(":")[2] != route.routing_context:
-        raise ValueError("route key and reported context disagree")
     return route
 
 
@@ -575,21 +566,18 @@ def commit_structural_assertion(
             ):
                 continue
             name = ref.identity["name"]
-            for table in ("main", "default"):
-                values = candidate.attributes.get(f"route_hints:{table}")
-                if not isinstance(values, list):
+            for hint in original.route_observations(candidate.id):
+                if (
+                    hint.value.prefix != "0.0.0.0/0"
+                    or hint.value.routing_context not in {"main", "default"}
+                    or hint.value.out_interface != name
+                ):
                     continue
-                for raw in values:
-                    hint = RouteHintItem.model_validate(raw)
-                    if (hint.value.prefix, hint.value.routing_context, hint.value.out_interface) != (
-                        "0.0.0.0/0", table, name,
-                    ):
-                        continue
-                    support: set[str] = set()
-                    for entry in hint.sources:
-                        qualified_parser(entry, consume=False, matched=support)
-                    if support:
-                        routes[name, hint.value.next_hop].update(support)
+                support: set[str] = set()
+                for entry in hint.sources:
+                    qualified_parser(entry, consume=False, matched=support)
+                if support:
+                    routes[name, hint.value.next_hop].update(support)
         return routes
 
     def cited_neighbor_macs(node: TopologyObjectRef, ip: str) -> dict[str, set[str]]:
@@ -891,7 +879,10 @@ def commit_structural_assertion(
         for key, raw in (item.attributes or {}).items():
             if (field := _VRRP_ALIASES.get(key.casefold())) is None:
                 return _failure("INVALID_ARGUMENTS", "STRUCTURAL_VRRP_MIXED_OWNERS", "attributes",
-                                "Submit interface and VRRP-instance properties in separate assertions.")
+                                "Interface addresses and VRRP attributes have different owners. Use the "
+                                "interface for a reported address; locate the VRRP instance by its "
+                                "evidenced interface, VRID and family for role/VIP. Query these objects "
+                                "or submit separate assertions with owner-specific sources.")
             val = _vr_value(field, raw)
             if val is None or (field in expected and expected[field] != val):
                 return _failure("INVALID_ARGUMENTS", "STRUCTURAL_VRRP_INVALID_VALUE", "attributes",
@@ -1000,7 +991,7 @@ def commit_structural_assertion(
             return verified
         vrrp_owner, vrrp_updates = verified
         left = vrrp_owner.object
-    route_checks: list[tuple[RouteHintValue, tuple[str, ...], tuple[str, ...]]] = []
+    route_checks: list[tuple[RouteObservation, tuple[str, ...], tuple[str, ...]]] = []
     if item.kind == "relation":
         assert right is not None
         lnode, rnode = ensure(left), ensure(right)
@@ -1084,7 +1075,7 @@ def commit_structural_assertion(
             if route_checks:
                 return _failure("INVALID_ARGUMENTS", "STRUCTURAL_ROUTE_ALIAS_CONFLICT", "attributes")
             try:
-                route = _route(left, route_key, value)
+                route = _route(left, value)
             except (ValueError, ValidationError):
                 return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_ROUTE_SHAPE", "attributes")
             if access is None:
@@ -1142,7 +1133,9 @@ def commit_structural_assertion(
         assert entity is not None
         if left.object_type != ObjectType.INTERFACE or item.kind == "relation":
             return _failure("AMBIGUOUS_SUBJECT", "STRUCTURAL_INTERFACE_OWNER_REQUIRED", "subject",
-                            "This reported property belongs to an interface, not a device or a relation.")
+                            f"{key} belongs to a particular interface, not a device or relation. "
+                            "Use explore to locate the evidenced interface on its owning device; "
+                            "cite that interface's address/route rows, not a remote role.")
         if not local_basis(left):
             return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_ATTRIBUTE_OWNER_BASIS", "basis_refs",
                             "Cite an observation from the device that owns this interface.")
@@ -1171,7 +1164,12 @@ def commit_structural_assertion(
                 known_properties["reported_ip_prefix"] = [prefix]
             if not known_properties:
                 return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_IP_ADDRESS_SOURCE_REQUIRED", "basis_refs",
-                                "Cite interface address output; a routing-table row is not an interface address record.")
+                                ("ip_addresses asserts the complete interface set. An interface brief "
+                                 "can establish a member, not completeness. Query the existing interface "
+                                 "or use ip_address for a single evidenced prefix. A RIB or VRRP role "
+                                 "alone is not interface address evidence." if collection else
+                                 "ip_address asserts one interface member. Cite that interface's "
+                                 "address report; a RIB or VRRP role alone is insufficient."))
             matching = [
                 field for field, values in known_properties.items()
                 if all(any(_matches_address(want, have) for have in values) for want in members)
@@ -1180,8 +1178,12 @@ def commit_structural_assertion(
                 ))
             ]
             if not matching:
-                return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_IP_ADDRESS_VALUE_MISMATCH", "attributes",
-                                "The address or complete address collection disagrees with current interface facts.")
+                return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_IP_ADDRESS_VALUE_MISMATCH", f"attributes.{key}",
+                                ("ip_addresses asserts all addresses, including other families, not "
+                                 "append. The proposed set does not match. Query the existing interface "
+                                 "or use ip_address for a single evidenced member." if collection else
+                                 "The proposed ip_address member does not match this interface. "
+                                 "Check its family, prefix length and cited row."))
             if any((not collection or complete_address_capture(entry)) and qualified_parser(entry)
                    for field in matching for entry in entity.attribute_sources.get(field, ())):
                 return None
@@ -1192,7 +1194,11 @@ def commit_structural_assertion(
                         used.update(refs)
                         return None
             return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_IP_ADDRESS_FIELD_UNCOVERED", "basis_refs",
-                            "Cite the address row and interface heading, or the complete collection if asserted.")
+                            ("ip_addresses requires a supported complete all-family address capture "
+                             "and coverage of its rows. Even the whole brief cannot prove completeness. "
+                             "Query the interface or cite a reported prefix as one ip_address member."
+                             if collection else "ip_address needs the interface heading and matching "
+                             "address row in the cited material; another interface's row is insufficient."))
         if key == "mac_address":
             wanted = _mac(value)
             if wanted is not None and wanted == _mac(entity.attributes.get("mac_address")):
@@ -1215,9 +1221,9 @@ def commit_structural_assertion(
                     matches = fact.get("prefix") == "0.0.0.0/0" and fact.get("next_hop") == wanted
                 else:
                     matches = fact.get("prefix") == wanted and not fact.get("next_hop") and wanted != "0.0.0.0/0"
-                current_routes = entity.attributes.get("route_hints:main")
-                if matches and isinstance(current_routes, list) and any(
-                    isinstance(record, dict) and record.get("value") == fact for record in current_routes
+                if matches and any(
+                    record.value.model_dump(exclude_none=True) == fact
+                    for record in original.route_observations(entity.id)
                 ):
                     used.update(refs)
                     return None
@@ -1309,10 +1315,31 @@ def commit_structural_assertion(
                                 "Cite the exact observation that supports this property on this subject.")
             known_attributes_verified += 1
             continue  # Existing direct parser support is already authoritative.
-        compatible = tuple(
-            ref for ref in snapshots if ref in local_basis(left)
-            and explicit(left, ref, existence=False)
-        )
+        # Do not write a second, unscoped account of a report or binding as
+        # a device flag. Unknown semantics remain expressible with provenance.
+        if (lowered == "has_default_route" or lowered.startswith("has_route_to_")
+                or lowered in {"default_route_proto", "default_route_protocol"}
+                or re.fullmatch(r"default_route_next_hops?(?:_alt|_[0-9]+)?", lowered)):
+            return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_ROUTE_REQUIRES_CANONICAL_KEY",
+                            "attributes", "Query the existing ROUTE_NEXT_HOP reports for the device "
+                            "and routing context. A local route is not a separate device attribute. "
+                            "Absence from a partial view does not prove no route.")
+        if lowered in {"gateway_role", "gateway_owner", "gateway_is_vrrp_vip"}:
+            return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_GATEWAY_RELATION_REQUIRED",
+                            "attributes", "A local default route reports a next hop, not its remote "
+                            "owner or role. Query the existing report and cite local and remote "
+                            "material for a gateway relation rather than an owner attribute.")
+        endpoints = (left, right) if right is not None else (left,)
+        compatible = tuple(ref for ref in snapshots if any(
+            ref in local_basis(endpoint) and explicit(endpoint, ref, existence=False)
+            for endpoint in endpoints
+        ))
+        if any(ref not in compatible and any(roots[obs].device.upper() != _owner(left)
+                                              for obs in ids) for ref, ids in snapshots.items()):
+            return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_OPEN_REMOTE_SUBJECT_REQUIRED", "basis_refs",
+                            "This interpretation cites a different device without a grounded endpoint. "
+                            "Use a relation with the evidenced endpoints and both sources, or submit "
+                            "only a locally evidenced property. A remote owner has not been established.")
         if not compatible or not reason():
             return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_ATTRIBUTE_LINK_REQUIRED", "basis_refs")
         assurance = "GROUNDED_INTERPRETATION"
@@ -1327,8 +1354,9 @@ def commit_structural_assertion(
         validation = TopologyValidation(
             rule=SCOPED_ROUTE_RULE, fields=tuple(route.model_dump(exclude_none=True)), locators=locators,
         )
-        entity = graph.put_route_hint(entity.id, f"route_hints:{route.routing_context}",
-                                      RouteHintItem(value=route, sources=(source(support, validation),)))
+        graph.put_route_observation(entity.id, SourcedRouteObservation(
+            value=route, sources=(source(support, validation),),
+        ))
 
     changed = [
         ref for previous, after in ((original.nodes, graph.nodes), (original.edges, graph.edges))

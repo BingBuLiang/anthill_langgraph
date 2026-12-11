@@ -214,9 +214,10 @@ def scoping_native_tools(
         tool["function"]["description"] += (
             " Queries cover currently accessible, applicable topology knowledge under supplied"
             " filters, not the full authorized network. LIST_DEVICES lists established devices;"
+            " LIST_COMMANDS finds exact static replay commands for an authorized device;"
             " FIND_ADDRESS finds known matching address attributes; GET_NODE, GET_RELATIONS and"
-            " GET_NEIGHBORS retrieve established objects or relationships. FIND_PATH traverses"
-            " established relationships. Empty results do not prove absence or forwarding failure."
+            " GET_NEIGHBORS retrieve authorized relationships and unresolved references. FIND_PATH separates"
+            " structure and scoped RIB candidates from actual data-plane behavior. Empty results do not prove absence."
             " Address results may have multiple candidates; routing context and filters matter."
         )
         definitions.append(tool)
