@@ -8,7 +8,7 @@ from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
-from anthill.case.orchestration.report_admission import report_ref, report_wire
+from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches, report_ref, report_wire
 from anthill.case.references import ReferenceIssue
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -86,10 +86,11 @@ async def test_live_gda_recovers_same_durable_report_only_on_trusted_delivery(tm
         with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(write=False) as tx:
             assert tx.get(CASE).status is CaseStatus.RUNNING
             journal = tx.diagnosis_events(CASE)
-        [saved] = [row for row in journal if row["kind"] == "verification_report"]
-        assert saved["epistemic_commit"]["assignment"]["assignment_ref"] == saved["payload"]["assignment_ref"]
-        assert sum(row["kind"] == "verification_report_delivered" for row in journal) == int(delivered)
-        return VerificationReport.model_validate(saved["payload"])
+            [saved] = [row for row in journal if row["kind"] == "verification_report"]
+            assert saved["epistemic_commit"]["assignment"]["assignment_ref"] == saved["payload"]["assignment_ref"]
+            assert sum(row["kind"] == "verification_report_delivered" for row in journal) == int(delivered)
+            assert "rationale" not in saved["payload"]
+            return committed_report(tx, CASE, saved["payload"])
 
     def lookup(needle):
         return tools_reply("look", {"request": inspect_stdout(seen["observation"], needle)["request"]})
@@ -241,12 +242,12 @@ async def test_live_gda_recovers_same_durable_report_only_on_trusted_delivery(tm
         assert budget.used[BudgetResource.NETWORK_READ] == 1
         assert len(tx.observations(CASE)) == 1
         journal = tx.diagnosis_events(CASE)
-    [created] = [row for row in journal if row["kind"] == "verification_report"]
-    assert VerificationReport.model_validate(created["payload"]) == seen["report"]
+        [created] = [row for row in journal if row["kind"] == "verification_report"]
+        assert committed_report(tx, CASE, created["payload"]) == seen["report"]
     received = [row for row in journal if row["kind"] == "verification_report_delivered"]
     if positive:
         [receipt] = [row["payload"] for row in received]
-        assert {k: v for k, v in receipt.items() if k != "invocation"} == report_wire(seen["report"])
+        assert report_delivery_record_matches(seen["report"], receipt)
         [ack] = [row for row in journal if row["kind"] == "model_response_acknowledged"
                  and row["payload"]["invocation"] == receipt["invocation"]]
         assert journal.index(created) < journal.index(ack) < journal.index(received[0])

@@ -1,5 +1,6 @@
 """P01 regressions through the production Case, OpenAI SDK, and SQLite."""
 
+from native_tool_fixture import scoping_handoff
 import json
 from dataclasses import replace
 from hashlib import sha256
@@ -297,7 +298,7 @@ async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch):
                 })
             [window] = payload["evidence_working_set"]
             sent.append(window)
-            return tools_reply("return_result", {"summary": "Configuration window collected."})
+            return tools_reply("handoff", scoping_handoff(statements=(("Local configuration window collected.", (window["evidence_ref"],)),)))
         [window] = payload["evidence_working_set"]
         sent.append(window)
         return tools_reply("abstain", {"reason": "Configuration alone leaves the fault unresolved."})

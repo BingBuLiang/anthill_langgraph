@@ -12,6 +12,7 @@ from gda_fixtures import sdk_feedback
 from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.orchestration.report_admission import project_report_audit_events
 from anthill.contracts.goals import VerificationReport
 from anthill.contracts.network import READ_CLI
 from anthill.network.containerlab import Capture, DockerExecTransport
@@ -313,7 +314,8 @@ async def test_gda_optionally_delegates_and_hva_returns_bounded_report(tmp_path,
     )
     assert result.status is CaseStatus.ABSTAINED
     with store.transaction(write=False) as tx:
-        persisted = tx.diagnosis_events(result.case_id)
+        journal = tx.diagnosis_events(result.case_id)
+        persisted = project_report_audit_events(tx, result.case_id, journal)
         _, budget = tx.budget(result.case_id, "VERIFICATION")
     assert not budget.reservations and all(budget.used.get(resource, 0) <= limit
                                            for resource, limit in budget.limits.items())
@@ -585,7 +587,8 @@ async def test_hva_closing_delivers_formal_report(
     assert result.status is CaseStatus.ABSTAINED
     assert hva_turns == expected_turns
     with store.transaction(write=False) as tx:
-        persisted = tx.diagnosis_events(result.case_id)
+        journal = tx.diagnosis_events(result.case_id)
+        persisted = project_report_audit_events(tx, result.case_id, journal)
         assert len(tx.observations(result.case_id)) == 1
     assert sum(row["kind"] == "verification_assignment" for row in persisted) == 1
     [report] = [row["payload"] for row in persisted if row["kind"] == "verification_report"]

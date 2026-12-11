@@ -11,6 +11,8 @@ from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.policies.resolution import HostPolicy
+from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
+from anthill.contracts.communication import AgentEndpoint, CommunicationAction, communication_message_id
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import OutputSpec
 from anthill.contracts.context_pack import ContextEpochs
@@ -82,9 +84,12 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                     "device": "CE", "command": "show ip ospf neighbor json",
                     "purpose": "Observe the initial environment.",
                 })
-            return tools_reply("return_result", {
-                "summary": "A local neighbor has been observed.",
-                "unresolved": ["The actual communication path is not fully known."],
+            return tools_reply("handoff", {
+                "handoff_readiness": "PARTIAL",
+                "unresolved_premises": [{
+                    "premise": "The actual communication path is not fully known.",
+                    "impact_on_diagnosis": "The peer has not been investigated.",
+                }],
                 "limitations": ["The peer has not been investigated."],
             })
         assert not {"submit_reasoning_update", "submit_verification_update"} & tools.keys()
@@ -185,9 +190,8 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                     refs["wrong_target"] = other["ref"]
                 else:
                     refs["competitor"] = other["ref"]
-                    assert pack["scoping_result"]["unresolved"] == [
-                        "The actual communication path is not fully known.",
-                    ]
+                    [premise] = pack["initial_handoff"]["payload"]["unresolved_premises"]
+                    assert premise["premise"] == "The actual communication path is not fully known."
             refs["hypothesis"] = node["ref"]
             assert "observe" in tools
             goal = (
@@ -342,6 +346,15 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         with store.transaction(write=False) as tx:
             journal = tx.diagnosis_events(result.case_id)
             assert not any(event["kind"] == "verification_report" for event in journal)
+            [attempt] = [event["payload"] for event in journal
+                         if event["kind"] == "verification_action_result"
+                         and event["payload"].get("outcome") == "STOPPED"
+                         and event["payload"].get("action_kind") == "REPORT_VERIFICATION"]
+            sender = AgentEndpoint(role="diagnosis.verifier", execution_ref=attempt["assignment_ref"])
+            formal_id = communication_message_id("REPORT", result.case_id, sender, CommunicationAction(
+                invocation=attempt["native_invocation"], call_id=attempt["native_call_id"],
+            ))
+            assert tx.communication_sent(result.case_id, formal_id, sender=sender) is None
             cognition = [event["payload"] for event in journal
                          if event["kind"] == "cognition_committed"]
             assert cognition[-1]["claims"][0]["ref"] == refs["claim"]
@@ -422,9 +435,15 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
     with store.transaction(write=False) as tx:
         journal = tx.diagnosis_events(result.case_id)
         [durable] = [row for row in journal if row["kind"] == "verification_report"]
-        assert durable["payload"] == report
+        assert "rationale" not in durable["payload"] and "basis_refs" not in durable["payload"]
+        assert committed_report(tx, result.case_id, durable["payload"]).model_dump(
+            mode="json", exclude_defaults=True,
+        ) == report
         assert durable["epistemic_commit"]["assignment"]["assignment_ref"] == report["assignment_ref"]
-        assert [row["payload"] for row in journal if row["kind"] == "verification_report_delivered"] == deliveries
+        recorded_delivery = [row["payload"] for row in journal if row["kind"] == "verification_report_delivered"]
+        assert len(recorded_delivery) == len(deliveries)
+        assert all(report_delivery_record_matches(committed_report(tx, result.case_id, durable["payload"]), row)
+                   for row in recorded_delivery)
         observation = tx.observation(result.case_id, refs["observation"])
         if scenario == "scope_revised":
             assert tx.scope(result.case_id).revision > report["scope_revision"]
@@ -688,8 +707,9 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
         if errors:
             raise errors[0]
         with store.transaction(write=False) as tx:
-            [report] = [event["payload"] for event in tx.diagnosis_events(result.case_id)
-                        if event["kind"] == "verification_report"]
+            [pointer] = [event["payload"] for event in tx.diagnosis_events(result.case_id)
+                         if event["kind"] == "verification_report"]
+            report = committed_report(tx, result.case_id, pointer).model_dump(mode="json")
         assert report["conclusion"] == status
         assert report["basis_refs"] == [refs["hva_basis"]]
         if open_question:

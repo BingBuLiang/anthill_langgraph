@@ -14,6 +14,7 @@ from test_runtime_p01 import completion, events, run_case, tools_reply
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource
@@ -24,6 +25,7 @@ from anthill.network.capabilities import CapabilityRegistry
 
 SEED = "SEED_CLIENT"
 TRANSIT = ("TRANSIT_A", "TRANSIT_B")
+DENIED = "OUTSIDE_DELEGABLE_SCOPE"
 COMMAND = "display diagnostic detail"
 CAPTURES = {
     SEED: "Observed symptom: neither service channel reaches the far end.\n",
@@ -120,8 +122,7 @@ async def test_empty_query_reuse_then_fresh_observation_and_structure_reset_prog
         updated = feedback["call-0"]["evidence_access_feedback"]
         assert updated["status"] == "OK"
         assert [row["object"]["identity"]["device"] for row in updated["devices"]] == [SEED]
-        return tools_reply("handoff", {"sufficiency": "PARTIAL",
-                                       "summary": "The local source has an archived observation."})
+        return tools_reply("handoff", {"handoff_readiness": "PARTIAL"})
 
     dispatch, errors = _checked_wire(provider, tmp_path)
     result, _ = await run_case(
@@ -148,7 +149,7 @@ async def test_empty_query_reuse_then_fresh_observation_and_structure_reset_prog
 
 @pytest.mark.parametrize("decision", ["complete", "partial"])
 async def test_two_unseeded_mechanisms_are_independently_investigated_and_recoverable(decision, tmp_path, monkeypatch):
-    env = _environment(CAPTURES)
+    env = _environment(CAPTURES | {DENIED: "This capture must not be read.\n"})
     monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: env)
     turns = Counter()
     answers = {}
@@ -160,31 +161,38 @@ async def test_two_unseeded_mechanisms_are_independently_investigated_and_recove
     def provider(messages, payload):
         role = messages[0]["content"].splitlines()[0]
         if role == "# Scoping Agent":
+            if "scoping_request" in payload:
+                turns["directed"] += 1
+                assert payload["scoping_request"]["focus_devices"] == [TRANSIT[1]]
+                if turns["directed"] == 1:
+                    return tools_reply(*_observe(DENIED))
+                assert "DISCOVER_DEVICE_NOT_AUTHORIZED" in json.dumps(messages)
+                return tools_reply("report", {"answer_status": "UNANSWERED"})
             turns[role] += 1
             if turns[role] == 1:
                 return tools_reply(*_observe(SEED))
-            return tools_reply("handoff", {"sufficiency": "PARTIAL",
-                                           "summary": "Both service channels are reported unreachable."})
+            return tools_reply("handoff", {"handoff_readiness": "PARTIAL"})
         if role == "# Hypothesis Verification Agent":
-            [target] = payload["exact_targets"]
-            device = target["device"]
+            [device] = payload["goal"]["mechanism_fault_targets"]
+            assert payload["goal"]["investigation_focus"] == [{"device": device}]
+            assert {target["device"] for target in payload["exact_targets"]} == {SEED, *TRANSIT}
             assert device in TRANSIT
             turns[device] += 1
             round_in_assignment = turns[device]
             if device == TRANSIT[0]:
                 if round_in_assignment == 1:
                     return tools_reply("request_discovery", {
-                        "objective": "Trace the other transit device.",
-                        "known_objects": [{"object_type": "DEVICE", "identity": {"device": TRANSIT[1]}}],
-                        "structural_unknowns": ["The far attachment is unresolved."],
-                        "boundary_devices": [TRANSIT[1]],
+                        "question": "What can be established about the far attachment?",
+                        "purpose": "Consider alternative evidence without changing the parent grant.",
+                        "focus_devices": [TRANSIT[1]],
                     })
                 round_in_assignment -= 1
             if round_in_assignment == 1:
-                assert all(row["device"] == device for row in payload["context"].get("observation_summary", []))
+                visible = {row["device"] for row in payload["context"]["observation_summary"]}
+                assert SEED in visible and DENIED not in visible
                 return tools_reply(*_observe(device))
             if round_in_assignment == 2:
-                [window] = working_windows(payload, COMMAND)
+                [window] = [row for row in working_windows(payload, COMMAND) if row["device"] == device]
                 assert window["device"] == device and window["text"] == CAPTURES[device]
                 return tools_reply("claim", {"claims": [claim(
                     f"{device} reports disposal of its service channel.",
@@ -258,10 +266,22 @@ async def test_two_unseeded_mechanisms_are_independently_investigated_and_recove
     assert result.diagnostic_decision == decision
     assert set(answers) == set(TRANSIT)
     assert len(events(result, "verification_report_delivered")) == 2
-    assert any("DISCOVER_OUTSIDE_PARENT_SCOPE" in row["reason_codes"]
-               for row in events(result, "verification_action_result"))
-    assert result.termination["verification_budget_used"].get("SCOPE_PIVOT", 0) == 0
+    assert any(row.get("code") == "DISCOVER_DEVICE_NOT_AUTHORIZED" and row["parent_assignment_ref"]
+               for row in events(result, "scoping_tool_result"))
+    used = result.termination["verification_budget_used"]
+    assert used.get("SCOPE_PIVOT", 0) == 0 and used["NETWORK_READ"] == 3
     with store.transaction(write=False) as tx:
+        journal = tx.diagnosis_events(result.case_id)
+        commits = [row for row in journal if row["kind"] == "verification_report"]
+        confirmations = [row["payload"] for row in journal if row["kind"] == "verification_report_delivered"]
+        assert len(commits) == len(confirmations) == 2
+        for event, confirmation in zip(commits, confirmations, strict=True):
+            pointer = event["payload"]
+            assert "rationale" not in pointer and "basis_refs" not in pointer
+            formal = committed_report(tx, result.case_id, pointer)
+            assert formal.report_ref in answers.values()
+            assert report_delivery_record_matches(formal, confirmation)
+            assert event["epistemic_commit"]["communication_sources"]["communications"]
         assert tx.scope(result.case_id).observation_targets == {SEED}
         assert {row.device for row in tx.observations(result.case_id)} == {SEED, *TRANSIT}
         seed = tx.observations(result.case_id)[0]

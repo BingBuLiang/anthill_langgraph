@@ -15,8 +15,11 @@ SKILL = "diagnostic.l3_reachability"
 OTHER = ("diagnostic.arp_nd", "diagnostic.interface_address")
 QUERY = ("explore", {"mode": "FIND_ADDRESS", "address": "192.0.2.1"})
 HANDOFF = ("handoff", {
-    "summary": "The endpoint reports its local address.",
-    "unresolved": ["The gateway owner remains unknown."],
+    "handoff_readiness": "PARTIAL",
+    "unresolved_premises": [{
+        "premise": "The gateway owner remains unknown.",
+        "impact_on_diagnosis": "A local interface address does not identify the gateway.",
+    }],
 })
 
 

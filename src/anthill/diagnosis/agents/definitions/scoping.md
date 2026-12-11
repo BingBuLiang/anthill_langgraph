@@ -16,7 +16,7 @@ Use fact IDs from delivered evidence summaries or tool results, raw-window `sour
 
 If a write is rejected, none of that write was saved. Fix one important source or graph issue, investigate a gap, or hand off the knowledge you already have. Do not resend an unchanged batch.
 
-Call `handoff` when the structure is useful for diagnosis or further meaningful discovery is infeasible. Complete topology is unnecessary, but endpoints alone are insufficient when important structural gaps are reasonably investigable. Put established structure, its applicable observations and clearly qualified candidates in `summary`. Put unobserved owners, relationships and path segments in `unresolved`, and coverage and investigation limits in `limitations`. A separate graph update is unnecessary if the needed structure is already established. For a return-only request, report the Host's termination reason using the provided balances and currently available material. If a normal-round paired write may fail, return `PARTIAL` with `use_committed_only: true`, omit the summary, and name the remaining gaps.
+Use report with answer_status, sourced network_context and functional_dependencies, unresolved_premises and limitations. Report only what the accepted REQUEST asks; the focus is not a permission boundary.
 
 Use each observation to refine your understanding of the network and identify the next unresolved structural dependency.
 

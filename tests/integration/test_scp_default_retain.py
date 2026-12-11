@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
 from test_causal_reasoning_c1_h_offline import LOCAL, make_fixture, run_offline
 from test_causal_reasoning_e0_worlds import GAP, MATERIAL, RIB, TABLE
 from test_p3_s5_verification import events, sdk_role, working_windows
@@ -91,6 +92,12 @@ async def test_scp_preserves_historical_capture_through_real_host(s5, tmp_path, 
     wires = list(sdk_role(directory, "# Hypothesis Verification Agent"))
     with store.transaction(write=False) as tx:
         journal = tx.diagnosis_events(result.case_id)
+        [pointer] = [row["payload"] for row in journal
+                     if row["kind"] == "verification_report" and row["payload"].get("report_ref")]
+        assert "rationale" not in pointer and "basis_refs" not in pointer
+        persisted = committed_report(tx, result.case_id, pointer)
+        [confirmation] = [row["payload"] for row in journal if row["kind"] == "verification_report_delivered"]
+        assert report_delivery_record_matches(persisted, confirmation)
     summaries = []
     sizes = [
         x["body_bytes"] for f in sorted((directory / "sdk").glob("*-request.json"))
@@ -115,8 +122,7 @@ async def test_scp_preserves_historical_capture_through_real_host(s5, tmp_path, 
         restores = [p for p in events(result, "evidence_access")
                     if p.get("operation") == "restore" and p.get("status") == "ALREADY_IN_CONTEXT"]
         assert len(restores) == (1 if case == "04" else 2)
-    [report] = [r["payload"] for r in journal if r["kind"] == "verification_report"
-                and r["payload"]["agent_reported"]]
+    report = persisted.model_dump(mode="json", exclude_defaults=True)
     assert report["conclusion"] == ("SUPPORTED" if case == "05" else "PROVISIONAL" if case == "06" else "REFUTED")
     assert set(report["basis_refs"]) == {ref(RIB), ref(MATERIAL)}
     [delivery] = events(result, "verification_report_delivered")
@@ -205,7 +211,7 @@ async def test_scp_claim_can_raise_complete_request_cost_without_becoming_an_evi
     fixture = make_fixture(s5, 2)
     unrestricted = tmp_path / "claim-no-pressure"
     baseline, _, _ = await run_offline(s5, fixture, unrestricted, acts)
-    assert any(p["agent_reported"] for p in events(baseline, "verification_report"))
+    assert any(p.get("report_ref") for p in events(baseline, "verification_report"))
     before, after = list(sdk_role(unrestricted, "# Hypothesis Verification Agent"))[:2]
     wire, payload = after
     def size(body, current):
@@ -230,10 +236,17 @@ async def test_scp_claim_can_raise_complete_request_cost_without_becoming_an_evi
         return await original(self, role, *args, **kwargs)
 
     monkeypatch.setattr(structured_openai.OpenAIStructuredModel, "_propose_once", cut)
-    result, _, _ = await run_offline(s5, make_fixture(s5, 2), tmp_path / "claim-pressure", acts)
-    [report] = [p for p in events(result, "verification_report") if p["agent_reported"]]
-    assert report["conclusion"] == "PROVISIONAL"
-    assert report["basis_refs"][0].startswith("claim:")
+    result, store, _ = await run_offline(s5, make_fixture(s5, 2), tmp_path / "claim-pressure", acts)
+    with store.transaction(write=False) as tx:
+        journal = tx.diagnosis_events(result.case_id)
+        [pointer] = [row["payload"] for row in journal
+                     if row["kind"] == "verification_report" and row["payload"].get("report_ref")]
+        persisted = committed_report(tx, result.case_id, pointer)
+        [confirmation] = [row["payload"] for row in journal
+                          if row["kind"] == "verification_report_delivered"]
+        assert report_delivery_record_matches(persisted, confirmation)
+    assert persisted.conclusion == "PROVISIONAL"
+    assert persisted.basis_refs[0].startswith("claim:")
     omitted = [w for e in events(result, "evidence_working_set_dispatched") for w in e["omitted_windows"]]
     assert any(w["code"] == "MODEL_INPUT_CAPACITY" and w["reason"] == "CAPACITY_PRESSURE" for w in omitted)
     assert all(w.get("reason") != "CLAIM_COMMITTED" for w in omitted)

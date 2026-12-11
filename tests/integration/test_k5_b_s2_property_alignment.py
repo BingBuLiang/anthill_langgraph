@@ -1,5 +1,6 @@
 """K5-B T2/T5: authentic Retest inputs on production native HTTP, plus one scoped control."""
 
+from native_tool_fixture import scoping_handoff
 import json
 from hashlib import sha256
 from types import SimpleNamespace
@@ -108,7 +109,7 @@ def _item(subject, key, value, cite):
 
 
 def _finish():
-    return [("handoff", {"sufficiency": "PARTIAL", "unresolved": ["Forwarding remains unproven."]})]
+    return [("handoff", scoping_handoff(("Forwarding remains unproven.", "Configuration does not prove packet forwarding.")))]
 
 
 def _result(wire, turn, expected, sent):

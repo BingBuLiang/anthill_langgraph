@@ -153,9 +153,17 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
         }
         assert edge["relationship_guarantee"] == "OPEN_ASSOCIATION"
         assert edge["target_object"]["object_type"] == "OPEN"
-        return tools_reply("handoff", {"sufficiency": "PARTIAL",
-                                       "summary": "The local interface reports an unresolved peer.",
-                                       "unresolved": ["The adjacency beyond the reported remote label is unknown."]})
+        return tools_reply("handoff", {
+            "handoff_readiness": "PARTIAL",
+            "network_context": [{
+                "statement": "The local interface reports an unresolved peer.",
+                "epistemic_status": "OBSERVED", "source_refs": [edge["version_ref"]],
+            }],
+            "unresolved_premises": [{
+                "premise": "The adjacency beyond the reported remote label is unknown.",
+                "impact_on_diagnosis": "Local port labels do not prove upstream identity.",
+            }],
+        })
 
     def gda(turn, payload, messages):
         if turn == 1:
@@ -197,7 +205,9 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
             return tools_reply("explore", {"mode": "FIND_ADDRESS", "address": ADDRESS, "device": PEER})
         if turn == 2:
             rejected = verifier_evidence_feedback(payload, messages)
-            assert rejected.get("code") == "TOPOLOGY_DEVICE_OUTSIDE_SCOPE", rejected
+            # PEER is within the true delegated ACL, even if CLIENT is the focus.
+            assert rejected["status"] == "OK", rejected
+            assert [node["object"]["identity"]["device"] for node in rejected["nodes"]] == [PEER]
             return tools_reply("explore", {"mode": "GET_NEIGHBORS", "device": CLIENT})
         if turn == 3:
             [edge] = verifier_evidence_feedback(payload, messages)["edges"]

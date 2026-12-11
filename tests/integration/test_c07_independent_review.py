@@ -6,6 +6,7 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import CONFIG, SCOPING, completion, run_case, tools_reply
 
+from anthill.case.orchestration.report_admission import project_report_audit_events
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
 ACTIVE_DENY = "route-map FROM-ISP deny 5"
@@ -175,7 +176,8 @@ async def test_current_refutation_requires_review_on_real_sdk_wire(tmp_path, mon
 
     with store.transaction(write=False) as tx:
         case = tx.get(result.case_id)
-        saved = tx.diagnosis_events(result.case_id)
+        journal = tx.diagnosis_events(result.case_id)
+        saved = project_report_audit_events(tx, result.case_id, journal)
         observations = tx.observations(result.case_id)
         _, budget = tx.budget(result.case_id, "VERIFICATION")
 

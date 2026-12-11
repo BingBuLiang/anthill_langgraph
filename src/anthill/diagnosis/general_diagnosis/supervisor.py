@@ -13,6 +13,7 @@ from pydantic import Field, JsonValue, model_validator
 from pydantic_core import PydanticCustomError, to_json
 
 from anthill.case.orchestration.report_admission import report_matches_delivery, report_wire
+from anthill.contracts.scoping import ScopingResult
 from anthill.contracts.base import StrictModel
 from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
 from anthill.contracts.context_pack import ContextPack
@@ -448,7 +449,7 @@ class GeneralDiagnosisAgent:
         read_cli: Callable[[CliReadProposal], Awaitable[None]] | None = None,
         load_skill: Callable[[SkillLoadProposal], str | None] | None = None,
         inspect_evidence: Callable[[EvidenceAction], None] | None = None,
-        delegate_scoping: Callable[[ScopingProposal], Awaitable[None]] | None = None,
+        delegate_scoping: Callable[[ScopingProposal], Awaitable[ScopingResult]] | None = None,
         evidence_input: Callable[[], dict[str, JsonValue] | None] = lambda: None,
         evidence_delivered: Callable[[dict, str, tuple[dict, ...]], None] = lambda *_: None,
         evidence_prepare: Callable[[dict, str, Callable[[dict], bool], list[dict]], dict] | None = None,
@@ -783,7 +784,12 @@ class GeneralDiagnosisAgent:
                         "final_turn": stop_code is not None,
                         **({"replanning": True} if replanning else {}),
                         "required_stop": stop_code,
-                        "feedback": None if hidden_report else feedback,
+                        "feedback": ({
+                            "goal_id": feedback.goal_id,
+                            "assignment_ref": feedback.assignment_ref,
+                            "execution_outcome": feedback.execution_outcome,
+                            "stop_reason": "VERIFICATION_REPORT_DISCLOSURE_UNPROVEN",
+                        } if hidden_report else feedback),
                         "admission_feedback": admission_feedback,
                         "admission_correction": correction,
                         "committed_hypothesis_refs": committed_hypothesis_refs(),
@@ -943,8 +949,10 @@ class GeneralDiagnosisAgent:
                     sent = current.get("feedback")
                     if isinstance(feedback, VerificationReport) and isinstance(sent, dict):
                         if (
-                            report_matches_delivery(feedback, sent) if feedback.report_ref
-                            else sent.get("goal_id") == feedback.goal_id
+                            sent.get("goal_id") == feedback.goal_id if (
+                                not feedback.report_ref
+                                or sent.get("stop_reason") == "VERIFICATION_REPORT_DISCLOSURE_UNPROVEN"
+                            ) else report_matches_delivery(feedback, sent)
                         ):
                             feedback = None
 
@@ -1515,7 +1523,11 @@ class GeneralDiagnosisAgent:
                 elif isinstance(action, DelegateScopingAction):
                     if delegate_scoping is None:
                         raise RuntimeError("Scoping dispatcher is unavailable")
-                    await delegate_scoping(action.goal)
+                    result = await delegate_scoping(action.goal)
+                    actual_outcome = {
+                        "request_ref": result.request_ref, "communication_ref": result.communication_ref,
+                        "status": result.outcome, "code": result.stop_reason,
+                    }
                     feedback = None
                 elif isinstance(action, CognitionRecorded):
                     feedback = None

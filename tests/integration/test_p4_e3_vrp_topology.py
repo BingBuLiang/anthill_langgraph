@@ -1,4 +1,5 @@
 """Exercise the frozen P4-E3 read, submit and handoff contracts."""
+from native_tool_fixture import scoping_handoff
 from pathlib import Path
 import json
 from hashlib import sha256
@@ -151,7 +152,7 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
             assert confirmed["basis_indices"] == [0] and "changes" not in confirmed
             return tools_reply("structure_update", {"assertions": [
                 {"kind": "attribute", "subject": node["id"], "attributes": attrs,
-                 "basis_refs": ["ev:undelivered"]}
+                 "basis_refs": ["ev:undelivered"], "reason": "Verify refusal of a nonexistent source."}
                 for attrs in ({"state": "Master"}, {"uncommitted_field": "value"})
             ]})
         [feedback] = list(sdk_feedback(wire["messages"]).values())
@@ -163,9 +164,9 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
         assert "state" not in node.get("agent_proposed_attributes", ())
         assert node["version_ref"].startswith(node["id"] + "@")
         assert "uncommitted_field" not in node["attributes"]
-        return tools_reply("return_result", {
-            "unresolved": ["Whether peer traffic reaches the bound interface."],
-        })
+        return tools_reply("handoff", scoping_handoff((
+            "Whether peer traffic reaches the bound interface.", "The local capture does not observe peer traffic.",
+        )))
 
     fixture_errors = []
 
@@ -186,7 +187,9 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
     assert physical == [command] and rounds == 4, events(result, "scoping_turn")
     pack = result.context_pack.model_dump(mode="json") if scoping_only else receiver[0]
     assert pack["topology"]["nodes"] and pack["topology"]["edges"] and not pack.get("leads")
-    assert pack["scoping_result"]["topology_refs"] and pack["scoping_result"].get("unresolved")
+    assert pack["scoping_result"]["topology_refs"]
+    body = pack["scoping_result"]["local_payload"] if scoping_only else pack["initial_handoff"]["payload"]
+    assert body["unresolved_premises"][0]["premise"] == "Whether peer traffic reaches the bound interface."
     with store.transaction(write=False) as tx:
         graph = tx.topology(result.case_id)
         case = tx.get(result.case_id)

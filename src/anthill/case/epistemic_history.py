@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import Field
 
 from anthill.case.sqlite_store import DomainTransaction
+from anthill.contracts.communication import CommunicationSourceProof
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import TaskContract
 from anthill.contracts.context_pack import ContextEpochs, KnowledgeSlice
@@ -53,6 +54,7 @@ class EpistemicCommit(StrictModel):
     knowledge: tuple[KnowledgeProjection, ...] = ()
     knowledge_deliveries: tuple[tuple[str, ...], ...] = ()
     visible_observation_refs: tuple[str, ...] = ()
+    communication_sources: CommunicationSourceProof | None = None
     available_resources: dict[str, int]
     committed_at: datetime
     termination: Literal["REPORTED", "INTERRUPTED"]

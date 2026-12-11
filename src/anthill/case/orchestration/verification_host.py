@@ -49,7 +49,6 @@ class VerificationHost:
         self.budget = budget
         self.permissions = permissions
         self.capabilities = capabilities
-        self._added_targets: dict[str, tuple[InvestigationTarget, ...]] = {}
         self.now = now
         self._protected_lease = dict(protected_lease or {})
         self._access_budgets: dict[str, BudgetLedger] = {}
@@ -117,48 +116,6 @@ class VerificationHost:
         )
         return max(0.0, (deadline - self.now()).total_seconds())
 
-    def investigation_targets(self, assignment: VerificationAssignment) -> tuple[InvestigationTarget, ...]:
-        return (*assignment.granted_scope.targets, *self._added_targets.get(assignment.assignment_ref, ()))
-
-    def investigation_scope(self, assignment: VerificationAssignment) -> InvestigationScope:
-        targets = self.investigation_targets(assignment)
-        return assignment.granted_scope.model_copy(update={
-            "targets": targets, "observation_targets": frozenset(target.device for target in targets),
-        })
-
-    def can_expand(self, assignment: VerificationAssignment) -> bool:
-        scope = self.investigation_scope(assignment)
-        return self._remaining(assignment, BudgetResource.SCOPE_PIVOT) > 0 and any(
-            self.case.task.can_read(device) for device in self.active_scope.observation_targets - scope.devices
-        )
-
-    def expand_scope(
-        self, assignment: VerificationAssignment, devices: Collection[str],
-        persist: Callable[[tuple[InvestigationTarget, ...], int], None],
-    ) -> tuple[str, ...]:
-        self.authorize_turn(assignment)
-        current = self.investigation_scope(assignment)
-        requested = frozenset(device.upper() for device in devices)
-        if any(not self.case.task.can_read(device) or not self.active_scope.observes(device) for device in requested):
-            raise PermissionDenied("VERIFICATION_SCOPE_OUTSIDE_PARENT")
-        new_devices = requested - current.devices
-        if not new_devices:
-            return ()
-        added = tuple(target for target in self.active_scope.targets if target.device in new_devices)
-        if not self.active_scope.targets:
-            added = tuple(InvestigationTarget(device=device) for device in sorted(new_devices))
-        if {target.device for target in added} != new_devices:
-            raise PermissionDenied("VERIFICATION_SCOPE_OUTSIDE_PARENT")
-        self._charge(assignment, BudgetResource.SCOPE_PIVOT)
-        prior = self._added_targets.get(assignment.assignment_ref, ())
-        try:
-            persist(added, len(prior) + len(added))
-        except BaseException:
-            self._usage[assignment.budget.lease_ref][BudgetResource.SCOPE_PIVOT] -= 1
-            raise
-        self._added_targets[assignment.assignment_ref] = (*prior, *added)
-        return tuple(sorted(new_devices))
-
     def permits_observation(
         self, assignment: VerificationAssignment, request: ReadRequest,
     ) -> bool:
@@ -181,20 +138,20 @@ class VerificationHost:
             request.operation == READ_DEVICE_CONFIG and target is not None
             and request.args == {"section": "bgp"}
             and (request.device in assignment.normalized_config_devices
-                 or target in self.investigation_targets(assignment))
+                 or target in assignment.granted_scope.targets)
         ):
             return self.active_scope.observes(request.device)
         if target is None or not self.active_scope.observes(target.device):
             return False
         device_target = InvestigationTarget(device=target.device)
         if (
-            device_target in self.investigation_targets(assignment)
+            device_target in assignment.granted_scope.targets
             and self.active_scope.admits(device_target)
         ):
             return True
         return any(
             observation_grant_target(request.operation, granted).matches_exactly(target)
-            for granted in self.investigation_targets(assignment)
+            for granted in assignment.granted_scope.targets
         ) and (
             not self.active_scope.targets or any(
                 observation_grant_target(request.operation, granted).matches_exactly(target)
@@ -214,8 +171,8 @@ class VerificationHost:
         for operation in sorted(assignment.observation_operations):
             if operation == READ_CLI and admit_cli is not None:
                 options = []
-                for device in sorted(self.investigation_scope(assignment).devices):
-                    if InvestigationTarget(device=device) not in self.investigation_targets(assignment):
+                for device in sorted(assignment.granted_scope.devices):
+                    if InvestigationTarget(device=device) not in assignment.granted_scope.targets:
                         continue
                     commands = cli_candidates(device)
                     for command in dict.fromkeys(commands):
@@ -235,7 +192,7 @@ class VerificationHost:
                 if options:
                     result[operation] = options
                 continue
-            targets = self.investigation_targets(assignment)
+            targets = assignment.granted_scope.targets
             if operation == READ_DEVICE_CONFIG:
                 targets = (*targets, *(InvestigationTarget(device=device)
                                       for device in sorted(assignment.normalized_config_devices)))

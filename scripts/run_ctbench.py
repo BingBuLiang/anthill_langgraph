@@ -109,12 +109,13 @@ class CTBenchModel(OpenAIStructuredModel):
     def __init__(
         self, trace: DiagnosisTrace, *, api_key: str, base_url: str | None,
         model: str | None, deepseek_thinking: bool, replay_guidance: str,
-        context_limit_tokens: int | None = None, stage_transport=None,
+        context_limit_tokens: int | None = None, max_input_bytes: int | None = None, stage_transport=None,
         gda_instructions: str | None = None,
     ) -> None:
         super().__init__(
             trace, api_key=api_key, base_url=base_url, model=model,
             deepseek_thinking=deepseek_thinking, context_limit_tokens=context_limit_tokens,
+            max_input_bytes=max_input_bytes,
         )
         self._replay_guidance = replay_guidance
         self._stage_transport = stage_transport
@@ -221,6 +222,7 @@ async def _diagnose(
     *, scoping_only: bool = False, scoping_research: bool = False, scoping_limits: ScopingLimits = INITIAL_SCOPING_LIMITS,
     quotas=DEFAULT_QUOTAS, wall_time_seconds: int = 600, stage_transport=None,
     gda_instructions: str | None = None,
+    verification_research: bool = False,
 ) -> CaseRunResult:
     api_key = config.get("OPENAI_API_KEY")
     if not api_key:
@@ -230,6 +232,7 @@ async def _diagnose(
     readable_devices = frozenset(environment.command_catalog)
     guidance = _replay_guidance()
     context_limit = config.get("ANTHILL_MODEL_CONTEXT_TOKENS")
+    app_input_limit = config.get("ANTHILL_MAX_INPUT_BYTES")
 
     def backend(trace: DiagnosisTrace) -> OpenAIStructuredModel:
         if bind_trace := getattr(stage_transport, "bind_trace", None):
@@ -238,6 +241,7 @@ async def _diagnose(
             trace, api_key=api_key, base_url=base_url, model=args.model, deepseek_thinking=thinking,
             replay_guidance=guidance,
             context_limit_tokens=int(context_limit) if context_limit else None,
+            max_input_bytes=int(app_input_limit) if app_input_limit is not None else None,
             stage_transport=stage_transport,
             gda_instructions=gda_instructions,
         )
@@ -252,6 +256,7 @@ async def _diagnose(
         allow_model_raw_output=True, model_factory=backend,
         scoping_only=scoping_only, scoping_research=scoping_research, scoping_limits=scoping_limits,
         quotas=quotas, wall_time_seconds=wall_time_seconds,
+        verification_research=verification_research,
         trace_action_tags=trace_action_tags_enabled(config),
     )
     return await app.start(StartDiagnosisCommand(

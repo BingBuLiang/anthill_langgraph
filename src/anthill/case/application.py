@@ -202,7 +202,8 @@ class VerificationCaseApplication:
         host_policy: HostPolicy | None = None,
         quotas: Mapping[BudgetResource, int] = DEFAULT_QUOTAS,
         wall_time_seconds: int = 600,
-        max_rounds: int = 20,
+        max_rounds: int | None = 20,
+        verification_research: bool = False,
         capabilities: CapabilityRegistry | None = None,
         domain_store: SQLiteDomainStore | None = None,
         allow_model_raw_output: bool = False,
@@ -224,7 +225,10 @@ class VerificationCaseApplication:
         self._host_policy = host_policy
         self._quotas = dict(quotas)
         self._wall_time_seconds = wall_time_seconds
-        self._max_rounds = max_rounds
+        self._max_rounds = None if verification_research else max_rounds
+        self._verification_research = verification_research
+        if verification_research and scoping_only:
+            raise ContractViolation("Verification research requires the diagnostic pipeline")
         if scoping_only and (model_factory is None or domain_store is None):
             raise ContractViolation("Scoping-only requires a model and a SQLite store")
         self._domain_store = domain_store
@@ -777,12 +781,11 @@ class VerificationCaseApplication:
         protected = protected_resources(budget, "verification")
         settlement = protected_resources(budget, "settlement")
         resources = {*self._quotas, *ACCESS_LIMITS, *protected, BudgetResource.LLM_CALL}
+        resources.discard(BudgetResource.SCOPE_PIVOT)  # Case/GDA only; no HVA lease.
         local_quotas = {
             resource: amount for resource in sorted(resources)
             if (amount := budget.available(resource) + protected.get(resource, 0)) > 0
         }
-        if budget.available(BudgetResource.SCOPE_PIVOT) and scope.observation_targets - granted_scope.devices:
-            local_quotas[BudgetResource.SCOPE_PIVOT] = 1
         calls = local_quotas.get(BudgetResource.LLM_CALL, 0)
         combined_calls = calls + settlement.get(BudgetResource.LLM_CALL, 0)
         if not calls or combined_calls < 2:
@@ -794,10 +797,17 @@ class VerificationCaseApplication:
             raise BudgetExceeded("MODEL_RAW_BYTES")
         # Two calls can fund a report using existing material and a parent decision.
         # A third call adds one investigation or independent evaluation opportunity.
-        parent_calls = 2 if combined_calls >= 4 else 1
-        local_quotas[BudgetResource.LLM_CALL] = min(
-            calls, combined_calls - parent_calls, 2 * combined_calls // 3,
-        )
+        if self._verification_research:
+            # No independent HVA call ceiling: the lease mirrors the finite
+            # Case balance, minus the actual GDA decision opportunity.
+            if BudgetResource.LLM_CALL not in budget.limits:
+                raise BudgetExceeded("VERIFICATION_REQUIRES_FINITE_CASE_MODEL_BUDGET")
+            local_quotas[BudgetResource.LLM_CALL] = min(calls, combined_calls - 1)
+        else:
+            parent_calls = 2 if combined_calls >= 4 else 1
+            local_quotas[BudgetResource.LLM_CALL] = min(
+                calls, combined_calls - parent_calls, 2 * combined_calls // 3,
+            )
         source = {resource: min(amount, local_quotas.get(resource, 0)) for resource, amount in protected.items()}
         set_protected_resources(budget, "verification", {
             resource: amount - source[resource] for resource, amount in protected.items()

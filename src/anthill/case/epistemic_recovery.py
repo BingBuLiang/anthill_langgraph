@@ -17,9 +17,9 @@ from anthill.case.orchestration.epistemic_state import (
     EpistemicState,
 )
 from anthill.case.orchestration.report_admission import (
-    hypothesis_report_pin, independent_report_gate, matches_assignment, native_report_action,
+    committed_report, hypothesis_report_pin, independent_report_gate, matches_assignment, native_report_action,
     report_assignment_started,
-    report_audit, report_is_current, report_wire,
+    report_audit, report_is_current, report_delivery_record_matches,
 )
 from anthill.case.orchestration.verification_admission import read_option_key
 from anthill.case.policies.permissions import ReadPermissionPolicy
@@ -34,6 +34,7 @@ from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.evidence.interpreter import RAW_CLI_PARSER_VERSION
 from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.topology_query import select_topology
 from anthill.network.raw_outputs import RawOutputError
@@ -85,7 +86,7 @@ def recover_epistemic_projection(
             started_assignments.add(ref)
         if kind == "verification_report_delivered":
             delivered = independent_reports.get(payload.get("report_ref"))
-            if delivered and {key: value for key, value in payload.items() if key != "invocation"} == report_wire(delivered):
+            if delivered is not None and report_delivery_record_matches(delivered, payload):
                 delivered_reports.add(delivered.report_ref)
         if kind == "cognition_committed":
             try:
@@ -117,8 +118,9 @@ def recover_epistemic_projection(
             if not isinstance(raw_commit, dict):
                 raise ContractViolation("EPISTEMIC_INVALID_COMMIT")
             report = (
-                VerificationReport.model_validate(payload) if kind == "verification_report"
-                else None
+                (committed_report(tx, case_id, payload) if payload.get("report_ref")
+                 else VerificationReport.model_validate(payload))
+                if kind == "verification_report" else None
             )
             checkpoint = EpistemicCommit.model_validate(raw_commit)
             assignment = checkpoint.assignment
@@ -327,7 +329,11 @@ def recover_epistemic_projection(
         authority_context = SimpleNamespace(
             store=store, case=case, scope=scope, epochs=epochs, epistemic=state,
             completed_reports=independent_reports, trace=SimpleNamespace(events=events),
-            capabilities=capabilities, inventory=SimpleNamespace(devices=devices),
+            capabilities=capabilities, inventory=SimpleNamespace(
+                devices=devices, source_ref=inventories[-1].source_ref if inventories else None,
+            ),
+            permits_relation_source=lambda row: observation_issue(row.observation_id, freshness_seconds) is None,
+            allow_model_raw_output=allow_raw, skill_state=SimpleNamespace(registry=DEFAULT_SKILL_REGISTRY),
             readable_devices=lambda: original_readable,
         )
         for target in {report.target_ref for report in independent_reports.values()

@@ -8,6 +8,7 @@ import openai
 import pytest
 from gda_fixtures import sdk_feedback
 from test_ca_a_structural_discovery import ARCHIVES, QUESTION, ROOT, archived_envelopes
+from native_tool_fixture import scoping_handoff
 from test_runtime_p01 import events, tools_reply
 
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -62,8 +63,8 @@ async def test_q37_attested_vrp_and_wide_tables_with_exact_sources(
             wire = json.loads(request.content)
             requests.append(wire)
             prompt = wire["messages"][0]["content"]
-            assert "reported attributes, candidate interpretations" in prompt
-            assert "report the Host's termination reason" in prompt
+            assert prompt.startswith("# Scoping Agent")
+            assert {"observe", "explore", "handoff"} <= {tool["function"]["name"] for tool in wire["tools"]}
             payload = user_payload(wire)
             pack = payload["context_pack"]
             assert pack["device_platforms"][CORE] == PLATFORM
@@ -111,11 +112,10 @@ async def test_q37_attested_vrp_and_wide_tables_with_exact_sources(
                 return tools_reply(*observe(AGG[0], VRRP))
             assert turn == 5
             assert any(row["device"] == AGG[0] and row["command"] == VRRP for row in windows)
-            return tools_reply("handoff", {
-                "summary": "The CORE_SW_01 table reports 10.1.110.253/24 on Vlanif110. "
-                           "The AGG tables report port state. Gateway ownership remains open.",
-                "unresolved": ["Gateway ownership and actual forwarding remain open."],
-            })
+            return tools_reply("handoff", scoping_handoff((
+                "Gateway ownership and actual forwarding remain open.",
+                "Interface addresses and local port state are not forwarding observations.",
+            )))
         except Exception as exc:
             errors.append(exc)
             raise
@@ -178,4 +178,10 @@ async def test_q37_attested_vrp_and_wide_tables_with_exact_sources(
     assert first["parameters_sha256"] == recheck["parameters_sha256"]
     assert recheck["backend_executed"] and recheck["status"] == "OK"
     [handoff] = events(result, "scoping_result")
-    assert handoff["outcome"] == "PARTIAL" and handoff["unresolved"] and handoff["model_calls"] == 5
+    assert handoff["outcome"] == "PARTIAL" and handoff["model_calls"] == 5
+    with store.transaction(write=False) as tx:
+        [saved] = tx.scoping_results(result.case_id)
+        assert saved.communication_ref is None
+        assert saved.local_payload.unresolved_premises[0].premise == (
+            "Gateway ownership and actual forwarding remain open."
+        )

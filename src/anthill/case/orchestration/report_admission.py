@@ -3,6 +3,7 @@
 from collections.abc import Callable, Collection, Iterable
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from json import dumps
 from sqlite3 import Error as SQLiteError
 from typing import TYPE_CHECKING, Literal
 
@@ -10,8 +11,9 @@ from pydantic import ValidationError
 
 from anthill.case.references import require_reference, topology_version
 from anthill.contracts.cognition import BoundRef
+from anthill.contracts.communication import AgentEndpoint, CommunicationSourceProof, ReportEnvelope, VerificationReportPayload
 from anthill.contracts.enums import BudgetResource, CaseStatus, ObservationStatus
-from anthill.contracts.errors import ContractViolation, DomainError
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.goals import VerificationAssignment, VerificationReport
 
 if TYPE_CHECKING:
@@ -41,8 +43,64 @@ def report_wire(report: VerificationReport) -> dict:
         "material_refs": [pin.ref for pin in report.material],
         "observation_refs": list(report.observation_refs),
         "unresolved": list(report.unresolved_conditions),
+        **({"limitations": list(report.limitations)} if report.limitations else {}),
         "reviewed_report_refs": list(report.reviewed_report_refs),
     }
+
+
+def committed_report(tx: "DomainTransaction", case_id: str, pointer: dict) -> VerificationReport:
+    try:
+        if pointer["case_id"] != case_id:
+            raise ValueError("case mismatch")
+        envelope = tx.communication(
+            case_id, pointer["communication_ref"],
+            receiver=AgentEndpoint(role="diagnosis.general", execution_ref=pointer["receiver_ref"]),
+        )
+        if not isinstance(envelope, ReportEnvelope) or not isinstance(envelope.payload, VerificationReportPayload):
+            raise ValueError("not a verification report")
+        report = VerificationReport.model_validate(envelope.payload.model_dump(exclude={"kind"}))
+        if any(getattr(report, key) != pointer[key] for key in (
+            "report_ref", "assignment_ref", "goal_id", "target_ref", "conclusion", "execution_outcome",
+        )):
+            raise ValueError("report pointer mismatch")
+        return report
+    except (KeyError, ValueError, TypeError) as exc:
+        raise ContractViolation("VERIFICATION_REPORT_ENVELOPE_MISMATCH") from exc
+
+
+def report_delivery_digest(report: VerificationReport) -> str:
+    return sha256(dumps(report_wire(report), sort_keys=True).encode()).hexdigest()
+
+
+def report_delivery_record_matches(report: VerificationReport, payload: dict) -> bool:
+    return (
+        report.report_ref is not None and payload.get("report_ref") == report.report_ref
+        and payload.get("assignment_ref") == report.assignment_ref
+        and payload.get("goal_id") == report.goal_id
+        and payload.get("wire_digest") == report_delivery_digest(report)
+    )
+
+
+def project_report_audit_events(tx: "DomainTransaction", case_id: str, events: tuple[dict, ...]) -> tuple[dict, ...]:
+    """Read-only export; raw SQLite events never store another copy of REPORT prose."""
+    out = []
+    reports = {}
+    for entry in events:
+        row = entry["payload"]
+        if entry["kind"] == "verification_report" and row.get("report_ref"):
+            try:
+                report = committed_report(tx, case_id, row)
+            except ContractViolation:
+                out.append(entry)
+                continue
+            reports[report.report_ref] = report
+            row = report.model_dump(mode="json", exclude_defaults=True)
+        elif entry["kind"] == "verification_report_delivered":
+            report = reports.get(row.get("report_ref"))
+            if report and report_delivery_record_matches(report, row):
+                row = {**report_wire(report), "invocation": row["invocation"]}
+        out.append({**entry, "payload": row} if row is not entry["payload"] else entry)
+    return tuple(out)
 
 
 def report_matches_delivery(report: VerificationReport, payload: dict) -> bool:
@@ -181,6 +239,106 @@ def report_is_current(report, state, scope_revision, task_revision, material: Ca
     )
 
 
+def require_report_disclosure_sources(
+    session, tx: "DomainTransaction", events: tuple[dict, ...],
+    report_ref: str, material: Callable,
+) -> None:
+    """Check immutable actual-disclosure pins, separately from cited basis."""
+    from anthill.case.orchestration.history_authority import material_digest
+    from anthill.evidence.ledger import InvalidationKind
+
+    def deny() -> None:
+        raise PermissionDenied("VERIFICATION_REPORT_DISCLOSURE_UNPROVEN")
+
+    case_id = session.case.case_id
+    if tx.get(case_id).task != session.case.task:
+        deny()
+    recipient = getattr(material, "__self__", None)
+    permit = getattr(recipient, "permits_observation", None) or getattr(session, "permits_relation_source", None)
+    if permit is None:
+        deny()
+    visited: set[str] = set()
+    active: set[str] = set()
+    records = {row.evidence_id: row for row in tx.evidence(case_id, include_invalid=True)}
+    claims = {
+        key: entry
+        for entry in events if isinstance(payload := entry.get("payload"), dict)
+        if entry["kind"] in ("verification_report", "scoping_result", "scoping_request_committed", "diagnosis_turn", "verification_assignment")
+        if isinstance(key := payload.get("report_ref") or payload.get("communication_ref") or entry.get("communication_ref"), str)
+    }
+    store = session.store
+    registry = getattr(getattr(session, "skill_state", None), "registry", None)
+
+    def check(ref: str) -> None:
+        if ref in visited:
+            return
+        if ref in active or len(active) >= 32 or ref not in claims:
+            deny()
+        entry = claims[ref]
+        checkpoint = entry.get("epistemic_commit") or {}
+        raw = checkpoint.get("communication_sources") or entry.get("communication_sources")
+        if raw is None:
+            deny()
+        proof = CommunicationSourceProof.model_validate(raw)
+        active.add(ref)
+        if proof.inventory and proof.inventory != getattr(session.inventory, "source_ref", None):
+            deny()
+        current_observations = {}
+        for key, digest in proof.observations:
+            row = tx.observation(case_id, key)
+            if (
+                row is None or row.request is None or not row.matches_request(row.request)
+                or material_digest(row) != digest or not permit(row)
+                or any(value is not None and row.payload.get(key) not in (None, value)
+                       for key, value in session.epochs.model_dump().items())
+            ):
+                deny()
+            current_observations[key] = row
+        for key, digest in proof.evidence:
+            row = records.get(key)
+            if row is None or row.observation_id not in current_observations or material_digest(row) != digest:
+                deny()
+            if any(event.kind is not InvalidationKind.SUPERSEDED
+                   for event in tx.invalidations(case_id, key)):
+                deny()
+        for obs, stream, digest, length in proof.archives:
+            row = current_observations.get(obs)
+            if row is None or not getattr(session, "allow_model_raw_output", False) or not any(
+                item.stream == stream and item.digest == digest and item.captured_bytes == length
+                for item in row.raw_output_refs
+            ) or any(event.kind is not InvalidationKind.SUPERSEDED
+                     for event in tx.invalidations(case_id, f"ev:{obs}:raw-cli")):
+                deny()
+            if length:
+                store.raw_outputs(case_id).read_capture(digest, length, account=lambda _: None)
+            elif digest != sha256(b"").hexdigest():
+                deny()
+        for key, version, original_only in proof.topology:
+            if original_only:
+                projector = getattr(recipient, "read_relation_projection", None) or getattr(recipient, "verifier_relations", None)
+                if projector is None:
+                    deny()
+                from anthill.network.topology_query import original_report_proof
+                row = projector().citation_basis().get(key)
+                if row is None or topology_version(original_report_proof(row)) != version:
+                    deny()
+            elif material(key, "communication_sources") != version:
+                deny()
+        for skill, section, version, digest in proof.skills:
+            document = registry.get(skill) if registry is not None else None
+            if document is None or document.metadata.version != version or digest != (
+                document.metadata.content_digest if section == "SKILL"
+                else document.reference_bodies.get(section, ("", "", ""))[1]
+            ):
+                deny()
+        for other in proof.communications:
+            check(other)
+        active.remove(ref)
+        visited.add(ref)
+
+    check(report_ref)
+
+
 def report_disclosable(session, report: VerificationReport, material: Callable) -> bool:
     """Check a recipient, including the counter-reports named by a support report."""
     from anthill.case.orchestration.cognition import material_binding
@@ -209,7 +367,19 @@ def report_disclosable(session, report: VerificationReport, material: Callable) 
         verified.add(ref)
         return True
 
-    return check(report)
+    try:
+        if not check(report) or session.store is None:
+            return False
+        with session.store.transaction(write=False) as tx:
+            events = tx.diagnosis_events(session.case.case_id)
+            [pointer] = [e["payload"] for e in events if e["kind"] == "verification_report"
+                         and e["payload"].get("report_ref") == report.report_ref]
+            if committed_report(tx, session.case.case_id, pointer) != report:
+                return False
+            require_report_disclosure_sources(session, tx, events, report.report_ref, material)
+        return True
+    except (DomainError, ValidationError, SQLiteError, OSError, KeyError, ValueError, TypeError):
+        return False
 
 
 def hypothesis_report_pin(
@@ -351,7 +521,7 @@ def _report_authority(
     journal = events[:index]
     checkpoint = EpistemicCommit.model_validate(event.get("epistemic_commit"))
     if (
-        VerificationReport.model_validate(event["payload"]) != report
+        committed_report(tx, case_id, event["payload"]) != report
         or checkpoint.termination != "REPORTED" or checkpoint.task != session.case.task
         or checkpoint.assignment.granted_scope.revision != report.scope_revision
         or not matches_assignment(report, checkpoint.assignment)
@@ -553,8 +723,10 @@ def independent_report_gate(
         if payload.get("target_ref") != hypothesis_ref or not payload.get("report_ref"):
             continue
         try:
-            candidate = VerificationReport.model_validate(payload)
-        except ValidationError:
+            if tx is None:
+                raise ContractViolation("VERIFICATION_REPORT_AUTHORITY_UNAVAILABLE")
+            candidate = committed_report(tx, case_id, payload)
+        except (ContractViolation, ValidationError):
             blocked |= payload.get("conclusion") == "REFUTED"
             continue
         candidates[candidate.report_ref] = candidate
@@ -564,9 +736,7 @@ def independent_report_gate(
     delivered = {
         report.report_ref for event in events if event["kind"] == "verification_report_delivered"
         and (report := candidates.get(event["payload"].get("report_ref"))) is not None
-        and report_matches_delivery(
-            report, {key: value for key, value in event["payload"].items() if key != "invocation"},
-        )
+        and report_delivery_record_matches(report, event["payload"])
     }
     for report in candidates.values():
         if not _is_independent(report, case_id, hypothesis_ref):

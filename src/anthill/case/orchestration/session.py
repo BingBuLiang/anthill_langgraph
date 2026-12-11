@@ -25,6 +25,7 @@ from anthill.case.policies.fault_targets import fault_search_targets
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.contracts.communication import AgentEndpoint, CommunicationSourceProof, RequestEnvelope
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextEpochs,
@@ -101,6 +102,7 @@ class DiagnosisSession:
     allow_model_raw_output: bool
     validate_read_request: Callable[[ReadRequest], None]
     epistemic: EpistemicState = field(init=False)
+    general_endpoint: AgentEndpoint | None = None
     budget_revision: int = 0
     case_skill_loads: int = 0
     access: EvidenceAccess | None = None
@@ -117,7 +119,10 @@ class DiagnosisSession:
     pending_cli_read: tuple[CliReadProposal, AdmittedDiagnosisRead] | None = None
     pending_skill_load: SkillLoadProposal | None = None
     pending_access: tuple[EvidenceAction, tuple[str, str] | None] | None = None
-    pending_scoping: tuple[ScopingGoal, int, str] | None = None
+    pending_scoping: tuple[ScopingGoal, RequestEnvelope] | None = None
+    general_source_proofs: list[CommunicationSourceProof] = field(default_factory=list)
+    general_source_gap: bool = False
+    general_disclosures: list[Callable] = field(default_factory=list)
     delivered_material_refs: set[str] = field(default_factory=set)
     verification_cue_warnings: list[dict[str, JsonValue]] = field(default_factory=list)
     delivered_cognition_versions: dict[str, set[int | str]] = field(default_factory=dict)

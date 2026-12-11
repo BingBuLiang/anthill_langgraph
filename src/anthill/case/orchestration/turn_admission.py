@@ -25,10 +25,6 @@ from anthill.case.orchestration.decision_admission import (
 from anthill.case.orchestration.diagnosis_read import (
     DiagnosisReadAlreadyObserved,
 )
-from anthill.case.orchestration.dynamic_scoping import (
-    scoping_goal_key,
-    validate_scoping_goal,
-)
 from anthill.case.orchestration.progress import ProgressAndStallTracker
 from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
@@ -39,10 +35,11 @@ from anthill.case.orchestration.read_coordinator import (
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.budget import protected_resources, wire_balance
 from anthill.case.orchestration.report_admission import (
-    delivered_report_refs, report_matches_delivery, report_wire, require_independent_reports,
+    delivered_report_refs, report_delivery_digest, report_matches_delivery, require_independent_reports,
 )
 from anthill.case.references import ReferenceIssue, canonical_ref, note_topology_delivery
 from anthill.case.sqlite_store import DomainTransaction
+from anthill.contracts.communication import CommunicationAction
 from anthill.contracts.case import SymptomType
 from anthill.contracts.cognition import BoundRef, Producer, ProposeHypotheses, ReviseHypothesis
 from anthill.contracts.context_pack import (
@@ -61,15 +58,13 @@ from anthill.contracts.enums import (
 from anthill.contracts.errors import (
     BudgetExceeded,
     ContractViolation,
+    DomainError,
     PermissionDenied,
     UnsupportedCapability,
 )
 from anthill.contracts.goals import (
     VerificationGoalProposal,
     VerificationTargetBinding,
-)
-from anthill.contracts.scoping import (
-    ScopingGoal,
 )
 from anthill.diagnosis.agents.native_tools import project_topology_material, suppress_delivered_fact_duplicates
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
@@ -588,50 +583,42 @@ class TurnAdmissionService:
                         session.read_seconds(),
                         bind_hypothesis_version=self.bind_read_hypothesis_version,
                     )
+                scoping_request = None
+                scoping_proof = None
+                scoping_action = None
                 if isinstance(action, DelegateScopingAction):
-                    goal = ScopingGoal(
-                        **action.goal.model_dump(exclude={"expected_result"}),
-                        expected_result=action.goal.expected_result or action.goal.objective,
-                        hypothesis_refs=tuple(sorted(session.epistemic.hypothesis_refs))[:4],
+                    if tool_call is None or session.general_endpoint is None or session.store is None:
+                        raise ContractViolation("SCOPING_REQUEST_REQUIRES_NATIVE_AUTHORITY")
+                    self.scoping.require_request_sources(
+                        action.goal, session.general_disclosures, self.scoping.delegation_source_allowed,
                     )
-                    scoped_refs = self.projector.structural_projection().citation_basis()
-                    visible_observations = {
-                        row.observation_id
-                        for row in session.committed_observations
-                        if session.permits_relation_source(row)
-                    }
-                    validate_scoping_goal(
-                        goal,
-                        session.case.task,
-                        session.epistemic.hypothesis_refs,
-                        visible_observations,
-                        set(scoped_refs),
-                        {
-                            ref
-                            for ref in goal.evidence_refs
-                            if (record := session.ledger.get(ref)) is not None
-                            and record.case_id == session.case.case_id
-                            and record.observation_id in visible_observations
-                        },
-                        session.access,
-                    )
+                    goal = self.scoping.directed_goal(action.goal)
                     if session.read_seconds() <= 0:
                         raise ContractViolation("SCOPING_DEADLINE")
                     remaining = self.model_calls_remaining()
                     if remaining is not None and remaining < 2:
                         raise ContractViolation("SCOPING_REQUIRES_DIAGNOSIS_FOLLOW_UP")
-                    previous_snapshot = self.scoping.previous_delegations.get(
-                        scoping_goal_key(goal)
+                    delegation_id = f"scoping:{session.case.case_id}:{session.case.revision + 1}"
+                    scoping_action = CommunicationAction(invocation=tool_call[0], call_id=tool_call[1])
+                    scoping_request = self.scoping.request_for(
+                        action.goal, sender=session.general_endpoint, action=scoping_action,
+                        delegation_id=delegation_id, revision=session.case.revision + 1,
                     )
-                    if (
-                        previous_snapshot is not None
-                        and previous_snapshot == self.scoping.scoping_snapshot()
-                    ):
+                    if self.scoping.previous_delegations.get(
+                        scoping_request.payload.model_dump_json(),
+                    ) == self.scoping.scoping_snapshot():
                         raise ContractViolation("SCOPING_GOAL_ALREADY_INVESTIGATED")
-                    payload["scoping_delegation_id"] = (
-                        f"scoping:{session.case.case_id}:{session.case.revision + 1}"
-                    )
-                    payload["parent_action_id"] = f"diagnosis:{revision}"
+                    from anthill.case.orchestration.history_authority import combine_source_proofs
+
+                    try:
+                        scoping_proof = combine_source_proofs(tuple(
+                            proof for proof in session.general_source_proofs
+                        )) if session.general_source_proofs and not session.general_source_gap else None
+                    except (DomainError, AttributeError, KeyError, ValueError):
+                        scoping_proof = None
+                    payload["scoping_delegation_id"] = delegation_id
+                    payload["communication_ref"] = scoping_request.message_id
+                    payload["action"] = {"kind": action.kind, "communication_ref": scoping_request.message_id}
                 successor = session.case.advance(CaseStatus.RUNNING)
 
                 def commit_turn(tx: DomainTransaction) -> None:
@@ -643,6 +630,9 @@ class TurnAdmissionService:
                         )
                         session.require_current_read_context(tx, evidence_refs)
                     tx.replace(successor, session.case.revision)
+                    if scoping_request is not None:
+                        assert scoping_action is not None
+                        tx.append_communication(scoping_request, action=scoping_action)
                     if admitted_read is not None and admitted_read.reused_from is None:
                         session.budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
                     session.persist_budget(tx)
@@ -667,7 +657,10 @@ class TurnAdmissionService:
                         session.budget.reserve(
                             admitted_read.lease, {BudgetResource.NETWORK_READ: 1}
                         )
-                    session.trace.append("diagnosis_turn", payload, commit=commit_turn)
+                    session.trace.append(
+                    "diagnosis_turn", payload, commit=commit_turn,
+                    communication_sources=scoping_proof.model_dump(mode="json") if scoping_proof else None,
+                )
                 except Exception:
                     session.budget.__dict__.update(deepcopy(budget_before_commit.__dict__))
                     session.budget_revision = previous_budget_revision
@@ -678,11 +671,8 @@ class TurnAdmissionService:
                 if admitted_read is not None and isinstance(action, ReadCliDiagnosisAction):
                     session.pending_cli_read = (action.request, admitted_read)
                 if isinstance(action, DelegateScopingAction):
-                    session.pending_scoping = (
-                        goal,
-                        successor.revision,
-                        f"diagnosis:{revision}",
-                    )
+                    assert scoping_request is not None
+                    session.pending_scoping = goal, scoping_request
             except (
                 BudgetExceeded,
                 ContractViolation,
@@ -977,6 +967,7 @@ class TurnAdmissionService:
         self, payload: dict, invocation: str, tool_results: tuple[dict, ...] = (),
     ) -> None:
         session = self.session
+        session.general_disclosures.append(self.bind_general_history(payload, tool_results))
         wire = payload.get("context_pack", {})
         session.request_cognition_versions.clear()
         note_cognition_delivery(
@@ -1005,6 +996,27 @@ class TurnAdmissionService:
                 },
             )
             self.scoping.delivered_scoping_id = self.projector.general_scoping.delegation_id
+        initial_handoff = wire.get("initial_handoff")
+        if initial_handoff:
+            envelope = self.projector.initial_handoff()
+            if envelope is None or envelope.model_dump(mode="json", exclude_none=True) != initial_handoff:
+                raise PermissionDenied("SCOPING_HANDOFF_DISCLOSURE_CHANGED")
+            if not any(event["kind"] == "scoping_handoff_delivered"
+                       and event["payload"].get("communication_ref") == envelope.message_id
+                       for event in session.trace.events):
+                session.trace.append("scoping_handoff_delivered", {
+                    "invocation": invocation, "communication_ref": envelope.message_id,
+                    "receiver": envelope.receiver.execution_ref,
+                })
+        self.require_directed_reports(payload)
+        for report in wire.get("directed_scoping_reports", ()):
+            ref = report["message_id"]
+            if not any(event["kind"] == "scoping_report_delivered"
+                       and event["payload"].get("communication_ref") == ref for event in session.trace.events):
+                session.trace.append("scoping_report_delivered", {
+                    "communication_ref": ref, "invocation": invocation,
+                    "receiver": session.general_endpoint.execution_ref,
+                })
         delivered_feedback = [feedback]
         if session.access is not None:
             if self.progress.verification_settlement is not None:
@@ -1112,11 +1124,13 @@ class TurnAdmissionService:
             if not isinstance(report, dict) or report.get("report_ref") in reported:
                 continue
             persisted = session.completed_reports.get(report.get("goal_id"))
-            if persisted and persisted.report_ref and report_matches_delivery(
+            if persisted and persisted.report_ref and self.projector.can_disclose_report(persisted) and report_matches_delivery(
                 persisted, {key: value for key, value in report.items() if key != "applicable"},
             ):
                 session.trace.append("verification_report_delivered", {
-                    **report_wire(persisted), "invocation": invocation,
+                    "report_ref": persisted.report_ref, "assignment_ref": persisted.assignment_ref,
+                    "goal_id": persisted.goal_id, "wire_digest": report_delivery_digest(persisted),
+                    "invocation": invocation,
                 })
                 reported.add(persisted.report_ref)
         if isinstance(report := report_feedback, dict):
@@ -1171,6 +1185,15 @@ class TurnAdmissionService:
             session.observe_window_pins[:] = [
                 ref for ref in session.observe_window_pins if ref not in presented
             ]
+
+        try:
+            session.general_source_proofs.append(session.general_disclosures[-1].freeze())
+        except (DomainError, AttributeError, KeyError, ValueError) as exc:
+            session.general_source_gap = True
+            session.trace.append("diagnosis_disclosure_unresolved", {
+                "invocation": invocation, "failure_type": type(exc).__name__,
+                "reason": str(exc).partition(":")[0] if isinstance(exc, DomainError) else "UNPROVEN",
+            })
 
     def take_general_evidence(self) -> dict[str, JsonValue] | None:
         access = self.session.access
@@ -1570,7 +1593,19 @@ class TurnAdmissionService:
         if coverage and (scoping := payload.get("context_pack", {}).get("scoping_result")):
             scoping["coverage_scope"] = "AT_SCOPING_HANDOFF"
 
+    def require_directed_reports(self, payload: dict) -> None:
+        for report in payload.get("context_pack", {}).get("directed_scoping_reports", ()):
+            ref = report.get("message_id")
+            load = self.projector.scoping.directed_reports.get(ref)
+            if load is None or load() != report:
+                raise PermissionDenied("SCOPING_REPORT_DISCLOSURE_CHANGED")
+
     def authorize_general_material(self, payload: dict, results: tuple[dict, ...]) -> None:
+        if handoff := payload.get("context_pack", {}).get("initial_handoff"):
+            envelope = self.projector.initial_handoff()
+            if envelope is None or envelope.model_dump(mode="json", exclude_none=True) != handoff:
+                raise PermissionDenied("SCOPING_HANDOFF_DISCLOSURE_CHANGED")
+        self.require_directed_reports(payload)
         self.projector.authorize_report_wire(payload, results)
         if self.session.access is not None:
             self.session.access.authorize_wire(payload, results)
@@ -1580,12 +1615,39 @@ class TurnAdmissionService:
         from anthill.case.orchestration.history_authority import bind_disclosed_sources
 
         session = self.session
-        return bind_disclosed_sources(
+        authorize_sources = bind_disclosed_sources(
             session, payload, results, permitted=session.permits_relation_source,
             relations=self.projector.read_relation_projection, access=session.access,
             skills=session.skill_state, report_material=self.projector.cognition_material,
             archive_proofs=self.history_archive_proofs,
         )
+
+        handoff = payload.get("context_pack", {}).get("initial_handoff")
+        directed = payload.get("context_pack", {}).get("directed_scoping_reports")
+        if not handoff and not directed:
+            return authorize_sources
+
+        def validate(recipient=None) -> None:
+            authorize_sources(recipient)
+            self.require_directed_reports(payload)
+            if recipient is not None and directed:
+                sender = session.general_endpoint
+                if sender is None or any(
+                    self.scoping.directed_report(row["message_id"], sender, recipient) is None
+                    for row in directed
+                ):
+                    raise PermissionDenied("SCOPING_REPORT_FURTHER_DISCLOSURE_UNPROVEN")
+            if not handoff:
+                return
+            authorize_handoff = self.projector.scoping.handoff_authority
+            envelope = self.projector.initial_handoff()
+            if recipient is not None and envelope is not None and authorize_handoff is not None:
+                authorize_handoff(envelope, recipient)
+            if envelope is None or envelope.model_dump(mode="json", exclude_none=True) != handoff:
+                raise PermissionDenied("SCOPING_HANDOFF_DISCLOSURE_CHANGED")
+
+        validate.freeze = authorize_sources.freeze
+        return validate
 
     def authorize_general_wire(self) -> None:
         access = self.session.access

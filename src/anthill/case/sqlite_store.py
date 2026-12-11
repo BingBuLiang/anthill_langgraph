@@ -26,6 +26,17 @@ from anthill.case.inventory import AttestedInventory
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.sqlite_schema import SCHEMA, SCHEMA_VERSION
 from anthill.contracts.case import CaseRecord
+from anthill.contracts.communication import (
+    AgentEndpoint,
+    CommunicationAction,
+    CommunicationEnvelope,
+    ReportEnvelope,
+    RequestEnvelope,
+    VerificationReportPayload,
+    VerificationRequestPayload,
+    communication_message_id,
+    root_task_ref,
+)
 from anthill.contracts.enums import BudgetResource, CaseStatus, DiagnosisDecision
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
@@ -44,6 +55,7 @@ from anthill.network.raw_outputs import (
 )
 
 _BUDGET = TypeAdapter(BudgetLedger)
+_COMMUNICATION = TypeAdapter(CommunicationEnvelope)
 _BUSY_TIMEOUT_SECONDS = 5
 
 
@@ -582,6 +594,89 @@ class DomainTransaction:
             (case_id,),
         )
         return tuple(loads(row["payload"]) for row in rows)
+
+    def communication(
+        self, case_id: str, message_id: str, *, receiver: AgentEndpoint,
+    ) -> CommunicationEnvelope | None:
+        """Read the named authoritative record for one actual receiver.
+
+        This lookup is not disclosure authorization or proof of delivery.
+        """
+        row = self._db.execute(
+            """SELECT payload FROM communication_envelopes
+               WHERE case_id = ? AND message_id = ? AND receiver_role = ? AND receiver_ref = ?""",
+            (case_id, message_id, receiver.role, receiver.execution_ref),
+        ).fetchone()
+        return _COMMUNICATION.validate_json(row["payload"]) if row is not None else None
+
+    def communication_sent(
+        self, case_id: str, message_id: str, *, sender: AgentEndpoint,
+    ) -> CommunicationEnvelope | None:
+        """Lookup for Host deduplication by original actor, not recipient delivery."""
+        row = self._db.execute(
+            """SELECT payload FROM communication_envelopes
+               WHERE case_id = ? AND message_id = ? AND sender_role = ? AND sender_ref = ?""",
+            (case_id, message_id, sender.role, sender.execution_ref),
+        ).fetchone()
+        return _COMMUNICATION.validate_json(row["payload"]) if row is not None else None
+
+    def append_communication(
+        self, envelope: CommunicationEnvelope, *, action: CommunicationAction,
+    ) -> CommunicationEnvelope:
+        """Commit a Host-authorized action in the caller's domain transaction."""
+        envelope = _COMMUNICATION.validate_json(envelope.model_dump_json())
+        case_id = envelope.case_ref
+        if envelope.message_id != communication_message_id(
+            envelope.primitive, case_id, envelope.sender, action,
+        ):
+            raise ContractViolation("COMMUNICATION_ACTION_ID_MISMATCH")
+        existing = self._db.execute(
+            "SELECT payload FROM communication_envelopes WHERE case_id = ? AND message_id = ?",
+            (case_id, envelope.message_id),
+        ).fetchone()
+        if existing is not None:
+            saved = _COMMUNICATION.validate_json(existing["payload"])
+            if saved != envelope:
+                raise ContractViolation("COMMUNICATION_ACTION_CONFLICT")
+            return saved
+        case = self.get(case_id)
+        scope = self.scope(case_id)
+        if envelope.task_ref != root_task_ref(case_id, case.task.revision):
+            raise ContractViolation("COMMUNICATION_TASK_MISMATCH")
+        if (
+            case.status is not CaseStatus.RUNNING
+            or case.revision != envelope.case_revision
+            or scope.revision != envelope.scope_revision
+            or scope.task_contract_revision != case.task.revision
+        ):
+            raise ContractViolation("COMMUNICATION_ACCEPTANCE_CONTEXT_CHANGED")
+        if isinstance(envelope, ReportEnvelope):
+            request = self.communication(case_id, envelope.correlation_ref, receiver=envelope.sender)
+            if (
+                not isinstance(request, RequestEnvelope)
+                or request.sender != envelope.receiver
+                or request.task_ref != envelope.task_ref
+                or request.payload.kind != envelope.payload.kind
+            ):
+                raise ContractViolation("COMMUNICATION_REQUEST_MISMATCH")
+            if isinstance(envelope.payload, VerificationReportPayload):
+                assert isinstance(request.payload, VerificationRequestPayload)
+                if envelope.payload.goal_id != request.payload.goal_id:
+                    raise ContractViolation("COMMUNICATION_VERIFICATION_GOAL_MISMATCH")
+        self._db.execute(
+            """INSERT INTO communication_envelopes (
+                case_id, message_id, primitive, sender_role, sender_ref, receiver_role,
+                receiver_ref, invocation, call_id, correlation_ref, payload
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                case_id, envelope.message_id, envelope.primitive,
+                envelope.sender.role, envelope.sender.execution_ref,
+                envelope.receiver.role, envelope.receiver.execution_ref,
+                action.invocation, action.call_id, envelope.correlation_ref,
+                envelope.model_dump_json(),
+            ),
+        )
+        return envelope
 
     def scoping_results(self, case_id: str) -> tuple[ScopingResult, ...]:
         """Read committed results from the existing diagnosis event log."""

@@ -78,8 +78,11 @@ async def test_sparse_rib_and_real_static_nat_do_not_make_flow_findings(tmp_path
             assert all(not row.get("paths") and not row.get("route_candidates")
                        and row["gaps"][0]["reason"] == "CAPABILITY_GAP" for row in results[2:])
             return runtime.tools_reply("handoff", {
-                "sufficiency": "PARTIAL", "summary": "Configuration and positive RIB reports only.",
-                "unresolved": ["Actual address translation and flow traversal are not established."],
+                "handoff_readiness": "PARTIAL", "limitations": ["Configuration and positive RIB reports only."],
+                "unresolved_premises": [{
+                    "premise": "Actual address translation and flow traversal are not established.",
+                    "impact_on_diagnosis": "Treat these as configuration and control-plane observations.",
+                }],
             })
         except Exception as exc:
             errors.append(exc)
@@ -112,10 +115,11 @@ async def test_sparse_rib_and_real_static_nat_do_not_make_flow_findings(tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("content_bytes", "context_limit"), [(200_001, 1_000_000), (25_000, 30_000)],
+    ("content_bytes", "context_limit", "trusted_tokens"),
+    [(2_000_001, 1_000_000, None), (25_000, 30_000, 25_000)],
     ids=["absolute-wire-content-cap", "provider-context-with-output-reserve"],
 )
-async def test_scoping_sdk_capacity_fails_before_http_or_debit(monkeypatch, content_bytes, context_limit):
+async def test_scoping_sdk_capacity_fails_before_http_or_debit(monkeypatch, content_bytes, context_limit, trusted_tokens):
     from types import SimpleNamespace
 
     from anthill.diagnosis.agents.exceptions import ModelCallFailed
@@ -131,10 +135,11 @@ async def test_scoping_sdk_capacity_fails_before_http_or_debit(monkeypatch, cont
     monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: sdk(
         **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(refuse), trust_env=False),
     ))
+    meter = None if trusted_tokens is None else lambda _messages, _tools: trusted_tokens
     backend = OpenAIStructuredModel(
         SimpleNamespace(case_id="case:p22-input-limit", append=lambda *_: None),
         api_key="fixture", base_url="https://fixture.invalid/v1", model="deepseek-flash",
-        deepseek_thinking=False, context_limit_tokens=context_limit,
+        deepseek_thinking=False, context_limit_tokens=context_limit, provider_input_token_count=meter,
     )
     with pytest.raises(ModelCallFailed, match="LLM_INPUT_LIMIT"):
         await backend.propose_tools(
@@ -194,8 +199,11 @@ async def test_cross_vendor_candidates_reach_production_mock_wire_and_sqlite(tmp
                 assert entry["binding_refs"] and entry["observation_refs"]
                 resolved.append((entry["report_ref"], entry["binding_refs"][0]))
             return runtime.tools_reply("handoff", {
-                "sufficiency": "PARTIAL", "summary": "Two scoped next-hop owners resolved from observed material.",
-                "unresolved": ["No actual packet forwarding or end-to-end routing view is established."],
+                "handoff_readiness": "PARTIAL",
+                "unresolved_premises": [{
+                    "premise": "No actual packet forwarding or end-to-end routing view is established.",
+                    "impact_on_diagnosis": "Local resolved next hops do not establish end-to-end forwarding.",
+                }],
             })
         except Exception as exc:
             errors.append(exc)

@@ -143,10 +143,9 @@ async def test_rejections_use_a_bounded_closing_round(tmp_path, monkeypatch, mod
 
 
 @pytest.mark.usefixtures("named_reasoning_refs")
-@pytest.mark.parametrize("allowed", [True, False])
-async def test_hva_scope_expansion_preserves_case_authority(tmp_path, monkeypatch, allowed):
+@pytest.mark.parametrize("focus,selected", [("CE", "ISP"), ("ISP", "ISP"), (None, "ISP"), ("CE", "UNAUTHORIZED")])
+async def test_hva_real_authority_independent_of_focus(tmp_path, monkeypatch, focus, selected):
     verifier = 0
-    selected = "ISP" if allowed else "UNAUTHORIZED"
     command = "show ip route"
 
     def provider(request):
@@ -159,21 +158,14 @@ async def test_hva_scope_expansion_preserves_case_authority(tmp_path, monkeypatc
         names = {tool["function"]["name"] for tool in wire["tools"]}
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
+            assert "request_scope" not in names and "request_scope" not in messages[0]["content"]
+            assert {row["device"] for row in payload["exact_targets"]} == {"CE", "ISP"}
+            assert payload["goal"].get("investigation_focus", []) == ([{"device": focus}] if focus else [])
             if verifier == 1:
-                assert {"observe", "request_scope"} <= names
-                assert {row["device"] for row in payload["exact_targets"]} == {"CE"}
-                return tools_reply("request_scope", {
-                    "devices": [selected], "rationale": "Check the relevant adjacent routing state.",
-                })
-            if verifier == 2:
-                [feedback] = list(sdk_feedback(messages).values())
-                assert feedback["status"] == ("GRANTED" if allowed else "REJECTED")
-                assert {row["device"] for row in payload["exact_targets"]} == (
-                    {"CE", "ISP"} if allowed else {"CE"}
-                )
+                assert "observe" in names
                 return tools_reply("read_cli", {"request": {
-                    "device": "ISP" if allowed else "CE", "command": command,
-                    "purpose": "Check alternate route.",
+                    "device": selected, "command": command,
+                    "purpose": "Seek counterevidence: check the alternate route.",
                 }})
             return tools_reply("report", {"status": "UNDETERMINED", "rationale": "Capture needs corroboration."})
         hypotheses = payload["context_pack"].get("epistemic_state", {}).get("hypotheses", ())
@@ -184,25 +176,33 @@ async def test_hva_scope_expansion_preserves_case_authority(tmp_path, monkeypatc
             }]})
         if not payload.get("feedback"):
             return tools_reply("verify", {
-                "target_hypotheses": [hypotheses[0]["version_ref"]],
+                "target_hypotheses": [hypotheses[0]["version_ref"]], "purpose": "confirm",
                 "question": "Which interface path is available?", "rationale": "Check a routing premise.",
+                "focus_devices": [focus] if focus else [],
             })
         assert payload["feedback"]["status"] == "UNDETERMINED"
         return tools_reply("abstain", {"reason": "The local premise needs corroboration."})
 
     result, store = await run_case(
         tmp_path, monkeypatch, provider, operations={"READ_CLI"}, devices=("CE", "ISP"),
+        quotas={BudgetResource.LLM_CALL:24, BudgetResource.NETWORK_READ:12,
+                BudgetResource.SCOPE_PIVOT:5},
     )
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-    assert verifier == 3
-    assert len(events(result, "verification_scope_extended")) == int(allowed)
+    assert verifier == 2
+    assert not events(result, "verification_scope_extended")
+    [assigned] = events(result, "verification_assignment")
+    assert "SCOPE_PIVOT" not in {item["resource"] for item in assigned["budget"]["quotas"]}
     with store.transaction(write=False) as tx:
-        [observation] = tx.observations(result.case_id)
+        observations = tx.observations(result.case_id)
         _, budget = tx.budget(result.case_id, "VERIFICATION")
-    assert observation.request.args == {"command": command}
-    assert observation.request.device == ("ISP" if allowed else "CE")
-    assert budget.used.get(BudgetResource.SCOPE_PIVOT, 0) == int(allowed)
-
+    if selected == "UNAUTHORIZED":
+        assert not observations
+    else:
+        [observation] = observations
+        assert observation.request.args == {"command": command}
+        assert observation.request.device == selected
+    assert not budget.used.get(BudgetResource.SCOPE_PIVOT, 0)
 
 
 @pytest.mark.usefixtures("named_reasoning_refs")
@@ -396,5 +396,5 @@ async def test_verifier_keeps_valid_observation_with_invalid_archive_sibling(tmp
     assert receipts["call-1"]["status"] != "REJECTED"
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 1
-        assert any(row["kind"] == "verification_report" and row["payload"]["agent_reported"]
+        assert any(row["kind"] == "verification_report" and row["payload"].get("communication_ref")
                    for row in tx.diagnosis_events(result.case_id))

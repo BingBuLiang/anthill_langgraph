@@ -117,8 +117,7 @@ class ModelVerificationPlanner:
         reported_symptoms: tuple[ReportedSymptom, ...] = (),
         discovery_available: bool = False,
         evidence_available: bool = True,
-        scope_expansion_available: Callable[[], bool] = lambda: False,
-        investigation_targets: Callable[[], tuple] | None = None,
+        investigation_focus: tuple = (),
         preflight_reads: Callable[[VerificationAction, bool], None] = lambda *_: None,
         prepare_closing_report: Callable[[ReportVerification, int], VerificationReport] | None = None,
         bind_history: Callable[[dict, tuple[dict, ...]], Callable[[], None]] | None = None,
@@ -147,8 +146,7 @@ class ModelVerificationPlanner:
         self._reported_symptoms = reported_symptoms
         self._discovery_available = discovery_available
         self._evidence_available = evidence_available
-        self._scope_expansion_available = scope_expansion_available
-        self._investigation_targets = investigation_targets or (lambda: self._assignment.granted_scope.targets)
+        self._investigation_focus = investigation_focus
         self._preflight_reads = preflight_reads
         self._prepare_closing_report = prepare_closing_report
         self._record = record
@@ -241,7 +239,7 @@ class ModelVerificationPlanner:
         invocation, call_id = self._terminal_call
         self._terminal_call = None
         result = (
-            {"status": "COMMITTED", "executed": True, "report": report.model_dump(mode="json")}
+            {"status": "COMMITTED", "executed": True, "report_ref": report.report_ref}
             if report is not None else {"status": "INTERRUPTED", "committed": False}
         )
         self._record_outcome(invocation, call_id, result)
@@ -432,7 +430,6 @@ class ModelVerificationPlanner:
                     closing=progress.closing_reason is not None,
                     network_reads=resources.get("NETWORK_READ") != 0,
                     read_operations=self._read_targets().keys() if self._constrain_reads else None,
-                    scope_expansion=self._scope_expansion_available(),
                 )
                 exposed = exposed_tools(tools)
                 correction = self._correction_text(corrections)
@@ -500,11 +497,11 @@ class ModelVerificationPlanner:
                         self._current, self._current_invocation = (), None
                     for result in results:
                         report = result.get("discovery_report")
-                        if isinstance(report, dict) and "delegation_id" in report:
+                        if isinstance(report, dict) and "message_id" in report:
                             self._record("scoping_report_delivered", {
                                 **binding, "invocation": invocation,
-                                "delegation_id": report["delegation_id"],
-                                "outcome": report.get("outcome"),
+                                "communication_ref": report["message_id"],
+                                "request_ref": report.get("correlation_ref"),
                             })
 
                 delivery = ModelDelivery(
@@ -757,6 +754,10 @@ class ModelVerificationPlanner:
             goal_view["hypothesis_refs"] = [row["version_ref"] for row in bindings]
         if goal.question != goal.proposition:
             goal_view["question"] = goal.question
+        if self._investigation_focus:
+            goal_view["investigation_focus"] = [
+                item.model_dump(mode="json", exclude_none=True) for item in self._investigation_focus
+            ]
         context.pop("diagnosis_goal", None)
         goal_material = context.get("evidence_access_options", {}).get("goal_material_access", {})
         visible_evidence = {row["evidence_id"] for row in context.get("evidence_summary", ())}
@@ -781,7 +782,7 @@ class ModelVerificationPlanner:
             "execution_phase": "CLOSING" if progress.closing_reason else "INVESTIGATION",
             "exact_targets": [
                 target.model_dump(mode="json", exclude_none=True)
-                for target in self._investigation_targets()
+                for target in self._assignment.granted_scope.targets
             ],
             "context": project_workbench(context),
             "progress": replace(

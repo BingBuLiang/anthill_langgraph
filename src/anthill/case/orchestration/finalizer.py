@@ -122,6 +122,12 @@ def finalize_diagnosis(
         if result is None:
             raise
         termination["audit_error"] = f"{type(exc).__name__}: {exc}"
+    audit_events = tuple(session.trace.events)
+    if session.store is not None:
+        from anthill.case.orchestration.report_admission import project_report_audit_events
+
+        with session.store.transaction(write=False) as tx:
+            audit_events = project_report_audit_events(tx, session.case.case_id, audit_events)
     return CaseRunResult(
         case_id=session.case.case_id,
         status=status,
@@ -133,5 +139,5 @@ def finalize_diagnosis(
         investigation_snapshot=snapshot,
         rendered_answer=rendered,
         context_pack=final_pack,
-        diagnosis_trace=tuple(session.trace.events),
+        diagnosis_trace=audit_events,
     )

@@ -1,6 +1,7 @@
 """Offline C1-H transport qualification; fixture decisions never run against a provider."""
 
 import json
+from dataclasses import replace
 from collections import Counter
 from hashlib import sha256
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from test_causal_reasoning_e0_worlds import (
 from test_p3_s5_verification import events, sdk_role, working_windows
 from test_p3_s5_verification import s5 as s5
 
+from anthill.case.orchestration.report_admission import committed_report
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.cognition import CognitionCommit
@@ -114,7 +116,19 @@ def make_fixture(s5, slot):
     )
 
 
+def current_protocol_fixture(fixture):
+    """A fresh production Mock uses today's typed HANDOFF, not the frozen request."""
+    return replace(fixture, handoff={
+        "handoff_readiness": "PARTIAL",
+        "unresolved_premises": [{
+            "premise": "The fault mechanism is not established.",
+            "impact_on_diagnosis": "Independent verification remains necessary.",
+        }],
+    })
+
+
 async def run_offline(s5, fixture, run_dir, offline_hva):
+    fixture = current_protocol_fixture(fixture)
     from run_ctbench import CTBenchModel, _diagnose
 
     class SeedBoth(s5.S5Stage):
@@ -387,6 +401,11 @@ async def test_c1_h_real_host_roundtrip(s5, tmp_path, slot, horizon):
     with store.transaction(write=False) as tx:
         journal = tx.diagnosis_events(result.case_id)
         observations = tx.observations(result.case_id)
+        reports = [
+            committed_report(tx, result.case_id, item["payload"]).model_dump(mode="json")
+            if item["payload"].get("report_ref") else item["payload"]
+            for item in journal if item["kind"] == "verification_report"
+        ]
     owned = [
         CognitionCommit.model_validate(x["payload"])
         for x in journal
@@ -396,7 +415,6 @@ async def test_c1_h_real_host_roundtrip(s5, tmp_path, slot, horizon):
     assert sum(len(c.claims) for c in owned) == (3 if horizon else 2)
     assert any(c.relations for c in owned)
     assert len(observations) == 3
-    reports = [x["payload"] for x in journal if x["kind"] == "verification_report"]
     print(
         "REPORT",
         slot,

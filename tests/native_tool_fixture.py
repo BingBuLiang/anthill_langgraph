@@ -9,7 +9,7 @@ def primitive_call(name, arguments):
     """Encode older scripted domain actions as provider-facing P1 calls."""
     renamed = {
         "load_skill": "learn", "inspect_evidence": "look", "query_topology": "explore",
-        "return_result": "handoff", "submit_topology_update": "structure_update",
+        "submit_topology_update": "structure_update",
         "revise_scope": "request_scope",
         "delegate_scoping": "request_discovery", "revise_hypothesis": "revise",
         "read_network": "observe", "read_cli": "observe", "submit_claims": "claim",
@@ -96,6 +96,22 @@ def primitive_call(name, arguments):
             for row in arguments["claims"]
         ]}
     return renamed.get(name, name), arguments
+
+
+def scoping_handoff(*premises, statements=(), limitations=(), readiness="PARTIAL"):
+    """Build a v16 HANDOFF proposal, never a persisted or delivered result."""
+    return {
+        "handoff_readiness": readiness,
+        "network_context": [
+            {"statement": statement, "epistemic_status": "OBSERVED", "source_refs": list(refs)}
+            for statement, refs in statements
+        ],
+        "unresolved_premises": [
+            {"premise": premise, "impact_on_diagnosis": impact}
+            for premise, impact in premises
+        ],
+        "limitations": list(limitations),
+    }
 
 
 def native_call(name: str, arguments: dict | str, *, call_id: str = "fixture-call") -> dict:

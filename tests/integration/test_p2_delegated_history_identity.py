@@ -34,7 +34,7 @@ async def test_two_hva_delegations_at_same_case_revision_use_separate_actors(tmp
                 if len(own) == 1:
                     return tools_reply(*_observe(SEED))
             else:
-                objective = payload["scoping_goal"]["objective"]
+                objective = payload["scoping_request"]["question"]
                 index = objectives.index(objective)
                 own = wires[objective]
                 own.append(messages)
@@ -48,7 +48,12 @@ async def test_two_hva_delegations_at_same_case_revision_use_separate_actors(tmp
                 assert [call["id"] for call in proposal["tool_calls"]] == ["call-0"]
                 assert len(results) == 1
                 assert markers[1 - index] not in json.dumps(messages)
-            return tools_reply("handoff", {"unresolved": ["The larger path is still unresolved."]})
+                return tools_reply("report", {
+                    "answer_status": "UNANSWERED",
+                    "unresolved_premises": [{"premise": "The larger path is still unresolved.",
+                                             "impact_on_diagnosis": "A path cannot yet be established."}],
+                })
+            return tools_reply("handoff", {"handoff_readiness": "PARTIAL"})
 
         if role == "# Hypothesis Verification Agent":
             own = wires["hva"]
@@ -56,10 +61,9 @@ async def test_two_hva_delegations_at_same_case_revision_use_separate_actors(tmp
             assert not any(marker in json.dumps(messages) for marker in markers)
             if len(own) in {1, 2}:
                 return tools_reply("request_discovery", {
-                    "objective": objectives[len(own) - 1],
-                    "known_objects": [{"object_type": "DEVICE", "identity": {"device": device}}],
-                    "structural_unknowns": ["The local structure is unresolved."],
-                    "boundary_devices": [device],
+                    "question": objectives[len(own) - 1],
+                    "purpose": "Investigate a currently unresolved structural dependency.",
+                    "focus_devices": [device],
                 })
             if len(own) == 3:
                 return tools_reply(*_observe(device))

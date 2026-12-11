@@ -185,11 +185,21 @@ def tool_reply(name, arguments, call_id):
     }
 
 
-def handoff_reply():
+def handoff_reply(wire, call_id="offline-handoff"):
+    """Mock the current termination proposal; the recorded prefix remains untouched."""
+    current = json.loads(wire["messages"][-1]["content"])
+    ref = next(row["evidence_ref"] for row in current["evidence_working_set"] if row.get("evidence_ref"))
     return tool_reply("handoff", {
-        "sufficiency": "PARTIAL", "summary": "Local readings provide an investigation starting point.",
-        "unresolved": ["Ownership and end-to-end forwarding are not established."],
-    }, "offline-handoff")
+        "handoff_readiness": "PARTIAL",
+        "network_context": [{
+            "statement": "Local readings provide an investigation starting point.",
+            "epistemic_status": "OBSERVED", "source_refs": [ref],
+        }],
+        "unresolved_premises": [{
+            "premise": "Ownership and end-to-end forwarding are not established.",
+            "impact_on_diagnosis": "Do not infer an actual forwarding path.",
+        }],
+    }, call_id)
 
 
 async def run_case(tmp_path, monkeypatch, fixture_case, choose, *, additional=(), scoping_only=True):
@@ -274,8 +284,10 @@ def assert_business_facts(result, store, replay, expected_reads):
 @pytest.mark.parametrize("scoping_only", [True, False], ids=["scoping-only", "normal-initial"])
 async def test_run03_history_reaches_http_without_redelivery(tmp_path, monkeypatch, fixture_case, scoping_only):
     def choose(round_no, wire):
-        if round_no <= 7:
+        if round_no < 7:
             return sdk("response", round_no)
+        if round_no == 7:
+            return handoff_reply(wire, named_calls(assistant(sdk("response", round_no)))[0][0])
         assert not scoping_only
         assert round_no == 8 and wire["messages"][0]["content"].startswith("# General Diagnosis Agent")
         return tool_reply("respond", {
@@ -295,7 +307,7 @@ async def test_run03_history_reaches_http_without_redelivery(tmp_path, monkeypat
     assert all_batches[0] == []
     task_messages = [json.loads(wire["messages"][1]["content"]) for wire in scope_wires]
     assert all(task == task_messages[0] for task in task_messages)
-    assert set(task_messages[0]) == {"mode", "scoping_goal"}
+    assert set(task_messages[0]) == {"mode", "scoping_goal", "original_user_task"}
     assert task_messages[0]["mode"] == "INITIAL_SCOPE"
     workbenches = [json.loads(wire["messages"][-1]["content"]) for wire in scope_wires]
     assert all("context_pack" in wb and "remaining_resources" in wb for wb in workbenches)
@@ -396,7 +408,7 @@ async def test_frozen_nonseed_batch_uses_only_two_physical_reads(
                 assert all(device not in seeds for device, _ in requested)
             return frozen
         assert round_no == turn + 1
-        return handoff_reply()
+        return handoff_reply(wire)
 
     result, store, replay, received, _ = await run_case(
         tmp_path, monkeypatch, fixture_case, choose, additional=requested,
@@ -447,9 +459,11 @@ async def test_frozen_nonseed_batch_uses_only_two_physical_reads(
         record = tmp_path / "case.sqlite3.model_debug" / metadata["ref"]
         assert record.name == "0033.json"
         assert sha256(record.read_bytes()).hexdigest() == metadata["record_sha256"]
-        assert json.loads(read_json(record)["payload"]["content"]) == {"status": "ACCEPTED"}
+        assert json.loads(read_json(record)["payload"]["content"]) == {"status": "VALIDATED"}
         assert handoff["stop_reason"] == "RETURN_RESULT" and handoff["outcome"] == "PARTIAL"
-        assert handoff["summary"] == "Local readings provide an investigation starting point."
+        assert handoff["local_payload"]["network_context"][0]["statement"] == (
+            "Local readings provide an investigation starting point."
+        )
         assert result.termination["stop_code"] == "SCOPING_ONLY"
 
         opening_workbench = json.loads(received[0][0]["messages"][-1]["content"])
@@ -781,9 +795,9 @@ async def test_cross_batch_reused_provider_id_preserves_original_identity(
     duplicate_id = named_calls(assistant(earlier))[0][0]
     assistant(later)["tool_calls"][0]["id"] = duplicate_id
 
-    def choose(round_no, _):
+    def choose(round_no, wire):
         assert round_no in {1, 2, 3}
-        return (earlier, later, handoff_reply())[round_no - 1]
+        return (earlier, later)[round_no - 1] if round_no < 3 else handoff_reply(wire)
 
     result, store, replay, received, confirmed = await run_case(tmp_path, monkeypatch, fixture_case, choose)
     assert len(received) == 3

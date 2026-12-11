@@ -65,13 +65,13 @@ Function Calling 是 Agent 与 Host 的交互接口，不是认知角色或第�
 - 任务解释属于 Case 初始化，只能提出任务及种子候选，由 Host 依据用户约束和可信清单核定。正常模型 Case 执行一次初始 Scoping；独立 Scoping 使用同一生产执行、持久化和交接链，交接后结束。
 - 区分结构信息、运行状态、候选关系与因果推断。接口 DOWN 是状态；接口 DOWN 导致当前业务故障是待验证的因果解释。
 - 交接分别表达实际报送属性、带理由的候选解释、已有来源的结构和未决边界。已报下一跳、缓存映射、同网段和虚拟 MAC 都可作为调查线索，远端身份、实际物理连接及转发仍各需适用材料。
-- 初始 Scoping 通过 `ScopingResult.summary`、`unresolved`、`limitations` 交接环境认识、未解问题及调查限制；不恢复 `record_lead`、`record_unknown` 新建入口，不写 Claim、Hypothesis 或 Relation。
+- 初始 Scoping 以正式 HANDOFF 交接结构化环境认识、功能依赖、未决条件及限制。ScopingResult 只记录执行及通信引用；Scoping-only 无接收者时保存互斥的本地认知产物。强停无合法提交时不伪造二者。不恢复 `record_lead`、`record_unknown`，不写 Claim、Hypothesis 或 Relation。
 - `ScopingResult` 是交接时的历史认识，不是 GDA 必须逐项完成的任务表。符合现有材料与完整性判据的 `PARTIAL` 可进入 GDA。纯自由文本、未交付或失效材料不能冒充合法交接依据。保留既有完成条件及 `AUTONOMOUS_RETURN`、`HOST_ASSISTED_RETURN`、`HOST_FORCED_STOP` 三种退出审计。
 - Scoping 的只交接请求只开放 `handoff`。Host 投影触发器、原因及本次请求扣费前的余额，保留当前合法的有界原文和查询反馈。交接摘要和 Host 记录的停止事实各自保存，Receipt 仍以确认发送的内容为准。
 - 不因读取成功、预算耗尽或一次图提交成功就宣称拓扑完整。并非所有 Case 都需要还原全网或端到端路径。
 - 旧规则驱动 Context Discovery 不得作为并行调查决策主体。启动阶段使用可信清单及静态能力；确需实际读取确认能力时，走现有授权、预算、归档及交付链。
 
-**P0-A 范围。** 初始与定向 Scoping 使用同一结构提交和自然语言交接契约。旧 ContextNeed、
+**现行交接。** 初始与定向 Scoping 共享结构提交语义；跨角色认知通过正式 HANDOFF 或 REQUEST–REPORT 的各自类型化载荷交付。旧 ContextNeed、
 CaseLead、PathGoal 管理及 ScopePrior 机制退出生产。合法定向发现任务、即时路径查询、
 操作者协议域输入与真实授权继续使用各自的既有入口。
 
@@ -450,3 +450,13 @@ C05/C08 直接涉及近期上下文工程，不能延期其安全约束。C01–
 
 
 **工程要求：以真实证据、清晰职责和可核查验收交付工作，不以文档规模、代码增量或测试数量替代实际正确性。**
+
+
+## 现行 P2.7 通信合同（SQLite v16）
+
+正式规范见 [统一多 Agent 通信协议](docs/Anthill_Unified_Inter_Agent_Communication_Protocol_Specification.md)，验收见 [P2.7 最终离线验收](docs/Anthill_P2_7_Unified_Communication_Final_Acceptance_Report.md)。
+
+- 新 Case 的 HANDOFF、REQUEST、REPORT 使用同一正式 SQLite 通信权威，绑定真实角色执行、Case、任务版本及动作身份。REPORT 的语义 ID 与信封 ID 分离；journal 保留引用，可信实际 SDK 反馈另行确认。执行 STATUS 与 Agent 认识评价分别记录，强停不伪造评价。
+- 授权范围、任务评价对象、调查焦点相互独立。HVA 按真实可委托只读范围（含精确选择器）签发，保留撤权、有效期与独立 Receipt；HVA 的焦点切换不走 request_scope 或本地 SCOPE_PIVOT，Case/GDA 的真实扩域合同不变。
+- 来源证明来自实际确认 Wire 和递归上游通信，不等于 Agent 声明的 basis_refs。发送及重投影须按当前收件人权限、版本、适用性核定；无法证明时只记录/返回真实 STATUS，不确认 REPORT Delivery 或 RCA 引用资格。旧档案用原版本只读审查。
+- 保留 SCP 和真实 Provider 资源约束；Anthill 自设默认输入门为 2,000,000 B，不把字节数当 Token 数。HVA 研究配置使用应用的 verification_research，不设独立调用、规划轮次人工门，仍受有限 Case 账本、真实父租约、时间和出站约束。接受嵌套委派前必须有真实的后续父决策机会。

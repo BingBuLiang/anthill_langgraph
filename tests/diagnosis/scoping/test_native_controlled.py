@@ -256,6 +256,15 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
             assert all(len(batch[0]["text"]) == 4096 for batch in (first, second, omitted))
             feedbacks[2].update(code="WORKING_SET_CAPACITY", undelivered_ranges=[[0, 4096]])
             return first + second
+        def authorize_wire(self, payload, results):
+            # Stand-in for EvidenceAccess in this focused delivery timing test.
+            # Accept only the two exact synthetic candidates selected above.
+            windows = payload.get("evidence_working_set", ())
+            assert {row["observation_id"] for row in windows} <= {"obs:1", "obs:2"}
+            assert all(row["text"] == "x" * 4096 and row["stream"] == "stdout"
+                       and (row["start_byte"], row["end_byte"]) == (0, 4096)
+                       for row in windows)
+            assert all("windows" not in row.get("evidence_access_feedback", {}) for row in results)
         def take_feedback(self): return None
         def cursor_refs(self): return frozenset()
         def spans(self, **_): return ()

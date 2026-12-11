@@ -2,7 +2,7 @@
 
 import json
 from contextlib import closing, contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime
 from hashlib import sha256
 from os import environ
 from pathlib import Path
@@ -23,7 +23,6 @@ from anthill.case.orchestration.decision_admission import admit_response, eviden
 from anthill.case.orchestration.epistemic_state import EpistemicState
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.case.presentation import render_diagnosis_result
 from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import OutputSpec
@@ -38,9 +37,11 @@ from anthill.diagnosis.general_diagnosis.native_tools import (
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
-ARCHIVE = (Path(__file__).resolve().parents[2] /
-           ".anthill/ctbench/20261208-p2-ca3-strategy-live/baseline-01")
-MANUAL_RUN = ARCHIVE.parents[1] / "20261208-210334-Q1"
+ARCHIVE_ROOT = Path(environ.get(
+    "ANTHILL_READONLY_CT_ARCHIVES", Path(__file__).resolve().parents[2] / ".anthill/ctbench",
+))
+ARCHIVE = ARCHIVE_ROOT / "20261208-p2-ca3-strategy-live/baseline-01"
+MANUAL_RUN = ARCHIVE_ROOT / "20261208-210334-Q1"
 RECORDED_TURNS = [(14, 369), (15, 404), (16, 439), (17, 450)]
 if environ.get("ANTHILL_STABILIZATION_Q1_REPLAY") == "1":
     RECORDED_TURNS.extend(((21, 545), (22, 577)))
@@ -48,6 +49,22 @@ if environ.get("ANTHILL_STABILIZATION_Q1_REPLAY") == "1":
 
 def body(sequence, direction, archive=ARCHIVE):
     return json.loads((archive / "sdk" / f"{sequence:04d}-{direction}.json").read_text())["body"]
+
+
+class _HistoricalPrefix(DomainTransaction):
+    """Real read-only SQLite material/authority; only the journal view is pinned."""
+
+    def __init__(self, db, *, raw_for, case_id, through, history):
+        super().__init__(db, raw_for=raw_for)
+        self._selected_case = case_id
+        self._through = through
+        self._history = tuple(history)
+
+    def diagnosis_events(self, requested_case_id):
+        assert requested_case_id == self._selected_case
+        prefix = super().diagnosis_events(requested_case_id)[:self._through]
+        assert prefix == self._history
+        return prefix
 
 
 def translated(arguments):
@@ -155,11 +172,33 @@ async def test_recorded_response_uses_confirmed_historical_scope(
     if not manual and not archive.is_dir():
         pytest.skip("The private baseline-01 capture is required for historical replay.")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
-    from ctbench_p2_inputs import RecordedMaterialFixture
+    from ctbench_p2_inputs import RecordedMaterialFixture, recorded_fixture_db
 
-    store = RecordedMaterialFixture(archive / "state.sqlite3")
+    class ImmutableArchive(RecordedMaterialFixture):
+        @contextmanager
+        def transaction(self, *, write=True):
+            if write:
+                raise ValueError("Cannot write to the historical replay")
+            with recorded_fixture_db(self.path) as (db, version):
+                assert version == 13
+                assert not db.execute(
+                    "select name from sqlite_master where name = 'communication_envelopes'"
+                ).fetchone(), "Legacy recordings did not contain v16 envelope authority"
+                db.execute("BEGIN")
+                yield DomainTransaction(db, raw_for=self.raw_outputs)
+
+    store = ImmutableArchive(archive / "state.sqlite3")
     result_path = archive / (f"{archive.name}.json" if manual else "result.json")
     case_id = json.loads(result_path.read_text())["case_id"]
+    archive_files = (
+        store.path, result_path, *(archive / "sdk" / f"{sequence:04d}-{kind}.json"
+                                   for kind in ("request", "response")),
+    )
+    fingerprints = {path: sha256(path.read_bytes()).hexdigest() for path in archive_files}
+
+    def assert_original_unchanged():
+        assert {path: sha256(path.read_bytes()).hexdigest() for path in archive_files} == fingerprints
+
     with store.transaction(write=False) as tx:
         archived = tx.get(case_id)
         scope = tx.scope(case_id)
@@ -279,14 +318,11 @@ async def test_recorded_response_uses_confirmed_historical_scope(
             # Do not replace the historical Task with the mapped scoring contract.
             if write:
                 raise ValueError("Cannot write to the frozen baseline replay")
-            with store.transaction(write=False) as tx:
-                def prefix(requested_case_id: str):
-                    assert requested_case_id == case_id
-                    durable_prefix = tx.diagnosis_events(requested_case_id)[:through]
-                    assert durable_prefix == history
-                    return durable_prefix
-
-                yield SimpleNamespace(**(vars(tx) | {"diagnosis_events": prefix}))
+            with recorded_fixture_db(store.path) as (db, version):
+                assert version == 13
+                db.execute("BEGIN")
+                yield _HistoricalPrefix(db, raw_for=store.raw_outputs, case_id=case_id,
+                                        through=through, history=history)
 
         archived_store.transaction = archived_prefix_transaction
         archived_store.raw_outputs = store.raw_outputs
@@ -371,20 +407,14 @@ async def test_recorded_response_uses_confirmed_historical_scope(
         checkpoint = EpistemicCommit.model_validate(report_event["epistemic_commit"])
         assert checkpoint.task == session.case.task
         with replay.transaction(write=False) as tx:
+            # v13 never issued a formal v16 envelope. An authentic and once
+            # delivered historic body is not an alternate RCA authority.
+            with pytest.raises(report_admission.ContractViolation, match="VERIFICATION_REPORT_ENVELOPE_MISMATCH"):
+                report_admission.committed_report(tx, case_id, report_event["payload"])
+            assert not report_admission.report_disclosable(session, report, material)
             assert report_admission.independent_report_gate(
                 session, report.target_ref, material, tx=tx,
-            ) == ({report.report_ref}, set(), False)
-            # Control: the same durable prefix still exists, but this report
-            # cannot support complete RCA after its original freshness window.
-            try:
-                HistoricalClock.instant = cutoff_clock + timedelta(
-                    seconds=checkpoint.freshness_seconds + 1,
-                )
-                assert report_admission.independent_report_gate(
-                    session, report.target_ref, material, tx=tx,
-                ) == (set(), set(), False)
-            finally:
-                HistoricalClock.instant = cutoff_clock
+            ) == (set(), set(), False)
 
         candidate, issue = admit(action)
         with replay.transaction(write=False) as tx:
@@ -392,47 +422,36 @@ async def test_recorded_response_uses_confirmed_historical_scope(
         record_property("historical_sdk", sequence)
         record_property("historical_cut_event_sequence", through)
         record_property("authority_clock", cutoff_clock.isoformat())
-        record_property("as_of_report_verdict", "CURRENT_THEN_STALE_AFTER_ORIGINAL_FRESHNESS")
+        record_property("as_of_report_verdict", "LEGACY_NO_V16_AUTHORITY")
         record_property("candidate_present", candidate is not None)
         record_property("candidate_persisted", False)
         record_property("response_admission", json.dumps(issue, ensure_ascii=False))
+        assert candidate is None and issue is not None
+        codes = {row["code"] for row in issue["errors"]}
         if sequence == 21:
-            assert not candidate
-            assert {row["code"] for row in issue["errors"]} == {
-                "DIAGNOSIS_BASIS_WRONG_TYPE", "RCA_INVALID_SYMPTOM",
-            }
-            assert issue["unchecked"][0]["field"] == "explained_symptoms"
-            return
-        [item] = action.selected
-        simplified = action.model_copy(update={
-            "selected": (item.model_copy(update={"anchor": item.anchor.model_copy(update={"fault_port": None})}),),
-            "explained_symptoms": (action.explained_symptoms[0].explanation,),
-        })
-        derived, issue = admit(simplified)
-        assert issue is None and derived is not None and candidate is not None
-        assert derived.proposal.anchors == candidate.proposal.anchors
-        assert derived.proposal.symptom_explanations == candidate.proposal.symptom_explanations
-        assert render_diagnosis_result(derived, output, case.task) == "CORE_SW_01;Vlanif120;interface IP error"
-        [anchor] = derived.anchor_bindings.values()
-        assert anchor.span is not None
-        record_property("candidate_rendered_answer", render_diagnosis_result(
-            derived, output, case.task,
-        ))
-        record_property("candidate_anchor_span", anchor.span.span_id)
-        record_property("candidate_citation_receipts", json.dumps(anchor.citation_receipt_ids))
-        assert anchor.citation_receipt_ids and anchor.span.receipt_id not in anchor.citation_receipt_ids
-        conflicting = item.model_copy(update={"anchor": item.anchor.model_copy(update={"fault_port": "Vlanif121"})})
-        assert admit(action.model_copy(update={"selected": (conflicting,)}))[1]["field_path"] == "selected[0].anchor.fault_port"
-        ambiguous = item.model_copy(update={"anchor": item.anchor.model_copy(update={
-            "fault_reason": "OSPF configuration error", "fault_port": None, "destination": None,
-        })})
-        assert admit(action.model_copy(update={"selected": (ambiguous,)}))[1]["field_path"] == "selected[0].anchor.fault_reason"
+            assert {"DIAGNOSIS_BASIS_WRONG_TYPE", "RCA_INVALID_SYMPTOM"} <= codes
+        else:
+            assert codes == {"RCA_INDEPENDENT_HVA_REPORT_REQUIRED"}
+            [item] = action.selected
+            conflicting = item.model_copy(update={"anchor": item.anchor.model_copy(
+                update={"fault_port": "Vlanif121"},
+            )})
+            _, conflict = admit(action.model_copy(update={"selected": (conflicting,)}))
+            assert any(row["field"] == "selected[0].anchor.fault_port" for row in conflict["errors"])
+            ambiguous = item.model_copy(update={"anchor": item.anchor.model_copy(update={
+                "fault_reason": "OSPF configuration error", "fault_port": None, "destination": None,
+            })})
+            _, ambiguity = admit(action.model_copy(update={"selected": (ambiguous,)}))
+            assert any(row["field"] == "selected[0].anchor.fault_reason" for row in ambiguity["errors"])
+            access.receipts.clear()
+            _, no_receipt = admit(action)
+            assert "EVIDENCE_SPAN_NOT_DELIVERED" in {row["code"] for row in no_receipt["errors"]}
         recovered = recover_diagnosis_trace(store, case_id)
+        assert recovered["diagnostic_decision"] == "complete"
         assert recovered["rendered_answer"] == "CORE_SW_01;Vlanif120;interface IP error"
         assert "causal_adequacy" not in recovered["diagnosis_result"]["proposal"]
         assert "investigation_value" not in recovered["diagnosis_result"]["proposal"]
-        access.receipts.clear()
-        assert admit(action)[1]["code"] == "EVIDENCE_SPAN_NOT_DELIVERED"
+        assert_original_unchanged()
         return
     review = TurnAdmissionService(session, projector, None, None, None, lambda: 0, set(), None)
     issue = review.review_native_decision(
@@ -457,3 +476,4 @@ async def test_recorded_response_uses_confirmed_historical_scope(
     ) for row in issue["errors"])
     historical = recover_diagnosis_trace(store, case_id)
     assert historical["diagnostic_decision"] is None and historical["execution_status"] == "STOPPED"
+    assert_original_unchanged()

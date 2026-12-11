@@ -146,6 +146,8 @@ async def test_native_input_fit_accounts_for_tool_history_and_output_tokens(monk
     backend = OpenAIStructuredModel(
         Trace(), api_key="fixture", base_url="https://api.deepseek.com", model="fixture",
         context_limit_tokens=17000,
+        provider_input_token_count=lambda messages, tools: 1001 if "界" in messages[-1]["content"] else 1000,
+
     )
     role = "diagnosis.scoping"
     tools = [{"type": "function", "function": {"name": "read", "description": "read" * 50,
@@ -167,3 +169,51 @@ async def test_native_input_fit_accounts_for_tool_history_and_output_tokens(monk
     with pytest.raises(ModelCallFailed, match="LLM_INPUT_LIMIT"):
         await backend.propose_tools(role, instructions, [{"role": "user", "content": "界" * 400}], tools)
     assert len(requests) == 1
+
+@pytest.mark.parametrize("body_len, limit, provider_error", [
+    (200_001, None, False), (200_001, 200_000, False), (2_000_001, None, False),
+    (200_001, None, True),
+])
+async def test_application_bytes_independent_of_unavailable_provider_count(
+    monkeypatch, body_len, limit, provider_error,
+):
+    trace = Trace()
+    sent = []
+
+    def handler(request):
+        sent.append(len(request.content))
+        if provider_error:
+            return httpx.Response(400, json={"error": {
+                "code": "context_length_exceeded", "message": "fixture provider limit",
+            }})
+        return httpx.Response(200, json={
+            "id": "result", "object": "chat.completion", "created": 1, "model": "fixture",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "done"}}],
+        })
+
+    client = openai.AsyncOpenAI
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **options: client(
+        **options, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False),
+    ))
+    backend = OpenAIStructuredModel(
+        trace, api_key="fixture", base_url="https://mock.invalid", model="fixture",
+        max_input_bytes=limit, context_limit_tokens=1,
+    )
+    message = [{"role": "user", "content": "x" * body_len}]
+    if limit is not None or body_len > 2_000_000:
+        with pytest.raises(ModelCallFailed, match="LLM_INPUT_LIMIT"):
+            await backend.propose_tools("diagnosis.scoping", "instructions", message, [])
+        assert not sent
+    elif provider_error:
+        with pytest.raises(ModelCallFailed, match="PROVIDER_CONTEXT_LIMIT") as exc:
+            await backend.propose_tools("diagnosis.scoping", "instructions", message, [])
+        assert not exc.value.retryable
+        assert len(sent) == 1
+    else:
+        await backend.propose_tools("diagnosis.scoping", "instructions", message, [])
+        assert len(sent) == 1
+        [started] = [payload for kind, payload in trace.events if kind == "llm_started"]
+        assert started["provider_preflight"] == "UNKNOWN"
+        assert started["application_limit_bytes"] == 2_000_000
+        assert 200_000 < started["application_measured_bytes"] < sent[0]

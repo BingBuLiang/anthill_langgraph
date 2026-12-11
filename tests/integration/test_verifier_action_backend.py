@@ -275,4 +275,5 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     assert all(state in request["messages"][0]["content"] for state in states)
     assert set(properties) == {
         "status", "basis_refs", "rationale", "unresolved", "incomplete", "reviewed_report_refs",
+        "limitations",
     }
