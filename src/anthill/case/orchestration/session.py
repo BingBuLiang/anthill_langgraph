@@ -178,7 +178,7 @@ class DiagnosisSession:
         raw_turn_bytes: int | None = None,
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
-        availability: Callable[[BudgetResource], int] | None = None,
+        availability: Callable[[BudgetResource], int | float | None] | None = None,
         relations: Callable[[], TopologySelection] | None = None,
         query_path: _QueryPath | None = None,
         observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,

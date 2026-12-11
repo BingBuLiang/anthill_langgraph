@@ -17,11 +17,14 @@ from types import SimpleNamespace
 
 import httpx
 import openai
+from dataclasses import replace
+
 import pytest
 
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.scoping_runner import _ScopingPass
+from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import ContractViolation
@@ -251,6 +254,8 @@ async def run_case(tmp_path, monkeypatch, fixture_case, choose, *, additional=()
         quotas={BudgetResource(key): value for key, value in frozen["case_limits"].items()
                 if key != "WALL_TIME_SECONDS"},
         wall_time_seconds=frozen["case_runner_effective_wall_ceiling"],
+        # Preserve the finite C0 replay contract explicitly, not as a P3 default.
+        scoping_limits=replace(INITIAL_SCOPING_LIMITS, max_reads=8, max_accesses=24),
     )
     if errors:
         raise errors[0]

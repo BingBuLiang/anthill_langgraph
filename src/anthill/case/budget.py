@@ -3,9 +3,9 @@ from uuid import uuid4
 from math import inf
 
 
-def wire_balance(value: int | float) -> int | None:
+def wire_balance(value: int | float | None) -> int | None:
     """Represent uncapped availability without emitting non-JSON Infinity."""
-    return None if value == inf else int(value)
+    return None if value is None or value == inf else int(value)
 
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
@@ -18,7 +18,7 @@ def reservation_key(case_id: str, request_id: str) -> str:
 
 def protected_resources(budget: "BudgetLedger", purpose: str) -> dict[BudgetResource, int]:
     prefix = f"case-protection:{purpose}:"
-    return next((amounts.copy() for key, amounts in budget.reservations.items()
+    return next(({r: n for r, n in amounts.items() if n is not None} for key, amounts in budget.reservations.items()
                  if key.startswith(prefix)), {})
 
 
@@ -173,9 +173,9 @@ class BudgetLedger:
 
     limits: dict[BudgetResource, int | None]
     used: dict[BudgetResource, int] = field(default_factory=dict)
-    reservations: dict[str, dict[BudgetResource, int]] = field(default_factory=dict)
+    reservations: dict[str, dict[BudgetResource, int | None]] = field(default_factory=dict)
     completed: dict[str, dict[BudgetResource, int]] = field(default_factory=dict)
-    planned: dict[str, dict[BudgetResource, int]] = field(default_factory=dict)
+    planned: dict[str, dict[BudgetResource, int | None]] = field(default_factory=dict)
     released: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
@@ -200,16 +200,21 @@ class BudgetLedger:
             positive=False,
         )
         self._validate_amounts("used", self.used, positive=False)
-        for label, payloads, positive in (
-            ("reservations", self.reservations, True),
-            ("completed", self.completed, False),
-            ("planned", self.planned, True),
+        for label, payloads in (
+            ("reservations", self.reservations),
+            ("completed", self.completed),
+            ("planned", self.planned),
         ):
             for key, amounts in payloads.items():
                 if not isinstance(key, str) or not key:
                     raise ContractViolation(f"{label} contains an invalid key: {key!r}")
-                self._validate_amounts(f"{label}[{key}]", amounts, positive=positive)
-                if positive and not amounts:
+                if label == "completed":
+                    self._validate_amounts(f"{label}[{key}]", amounts, positive=False)
+                else:
+                    self._validate_amounts(f"{label}[{key}]", {
+                        r: 0 if v is None else v for r, v in amounts.items()
+                    }, positive=False)
+                if label != "completed" and not amounts:
                     raise ContractViolation(f"{label}[{key}] must not be empty")
 
         if not self.reservations.keys() <= self.planned.keys():
@@ -226,7 +231,7 @@ class BudgetLedger:
                     raise ContractViolation(
                         f"completed usage contains unplanned resource for {key}"
                     )
-                if amount > self.planned[key][resource]:
+                if (limit := self.planned[key][resource]) is not None and amount > limit:
                     raise ContractViolation(f"completed usage exceeds planned for {key}")
 
         if self.reservations.keys() & self.completed.keys():
@@ -243,11 +248,13 @@ class BudgetLedger:
             raise ContractViolation("planned key is not pending, completed, or released")
 
         for resource in self.limits.keys() | self.used.keys():
-            if self.used.get(resource, 0) > self._ceiling(resource):
+            limit = self.limits.get(resource, 0)
+            if limit is not None and self.used.get(resource, 0) > limit:
                 raise ContractViolation(f"used budget exceeds limit for {resource.value}")
         for key, amounts in self.planned.items():
             for resource, amount in amounts.items():
-                if amount > self._ceiling(resource):
+                ceiling = self.limits.get(resource, 0)
+                if resource not in self.limits or (ceiling is not None and (amount is None or amount > ceiling)):
                     raise ContractViolation(
                         f"planned budget exceeds limit for {key}/{resource.value}"
                     )
@@ -255,8 +262,9 @@ class BudgetLedger:
             resource for payload in self.reservations.values() for resource in payload
         }
         for resource in reserved_resources:
-            reserved = sum(payload.get(resource, 0) for payload in self.reservations.values())
-            if self.used.get(resource, 0) + reserved > self._ceiling(resource):
+            reserved = sum(payload.get(resource, 0) or 0 for payload in self.reservations.values())
+            limit = self.limits.get(resource, 0)
+            if limit is not None and self.used.get(resource, 0) + reserved > limit:
                 raise ContractViolation(f"reserved budget exceeds limit for {resource.value}")
 
     @staticmethod
@@ -291,10 +299,6 @@ class BudgetLedger:
             if not positive and amount < 0:
                 raise ContractViolation(f"{label} contains a negative amount for {resource.value}")
 
-    def _ceiling(self, resource: BudgetResource) -> int | float:
-        limit = self.limits.get(resource, 0)
-        return inf if limit is None else limit
-
     def available(self, resource: BudgetResource) -> int | float:
         r"""返回某资源当前可预留的额度。
 
@@ -312,8 +316,45 @@ class BudgetLedger:
         Notes:
             本方法只读，不修改账本。
         """
-        reserved = sum(payload.get(resource, 0) for payload in self.reservations.values())
-        return self._ceiling(resource) - self.used.get(resource, 0) - reserved
+        remaining = self.remaining(resource)
+        return inf if remaining is None else remaining
+
+    def remaining(self, resource: BudgetResource) -> int | None:
+        """Native nullable balance; None is allocated, metered and uncapped."""
+        ceiling = self.limits.get(resource, 0)
+        if ceiling is None:
+            return None
+        reserved = sum(payload.get(resource, 0) or 0 for payload in self.reservations.values())
+        return ceiling - self.used.get(resource, 0) - reserved
+
+    def reserve_lease(self, key: str, request: dict[BudgetResource, int | None]) -> None:
+        """Reserve a child grant, including explicit zero or uncapped dimensions."""
+        if not request:
+            raise ContractViolation("lease request must not be empty")
+        self._validate_amounts("lease", {
+            r: 0 if n is None else n for r, n in request.items()
+        }, positive=False)
+        self._reserve(key, request)
+
+    def _reserve(self, key: str, request: dict[BudgetResource, int | None]) -> None:
+        if not isinstance(key, str) or not key:
+            raise ContractViolation("reservation key must be non-empty")
+        if key in self.completed:
+            raise ContractViolation("reservation already committed")
+        if key in self.released:
+            raise ContractViolation("released reservation key cannot be reused")
+        if key in self.planned:
+            if self.planned[key] != request:
+                raise ContractViolation("idempotency key reused with different payload")
+            if key not in self.reservations:
+                raise ContractViolation("reservation is not pending")
+            return
+        for resource, amount in request.items():
+            remaining = self.remaining(resource)
+            if resource not in self.limits or (remaining is not None and (amount is None or amount > remaining)):
+                raise BudgetExceeded(f"{resource.value} exhausted")
+        self.reservations[key] = dict(request)
+        self.planned[key] = dict(request)
 
     def reserve(self, key: str, request: dict[BudgetResource, int]) -> None:
         """为一次操作预留预算。
@@ -334,28 +375,10 @@ class BudgetLedger:
             BudgetExceeded: 任一资源可用额度不足，包括未在 `limits` 中
                 声明而按零额度处理的资源。
         """
-        if not isinstance(key, str) or not key:
-            raise ContractViolation("reservation key must be non-empty")
-        if key in self.completed:
-            raise ContractViolation("reservation already committed")
-        if key in self.released:
-            raise ContractViolation("released reservation key cannot be reused")
-        if key in self.planned:
-            if self.planned[key] != request:
-                raise ContractViolation("idempotency key reused with different payload")
-            if key not in self.reservations:
-                raise ContractViolation("reservation is not pending")
-            return
-
         if not request:
             raise ContractViolation("reservation request must not be empty")
         self._validate_amounts("reservation", request, positive=True)
-        for resource, amount in request.items():
-            if amount > self.available(resource):
-                raise BudgetExceeded(f"{resource.value} exhausted")
-
-        self.reservations[key] = dict(request)
-        self.planned[key] = dict(request)
+        self._reserve(key, request)
 
     def commit(self, key: str, actual: dict[BudgetResource, int]) -> None:
         """提交一次预留的实际消耗。
@@ -392,14 +415,15 @@ class BudgetLedger:
                 raise ContractViolation(
                     f"actual usage contains unplanned resource: {resource.value}"
                 )
-            if amount > planned[resource]:
+            if (limit := planned[resource]) is not None and amount > limit:
                 raise ContractViolation("actual usage exceeds reservation")
 
         updated_used = dict(self.used)
         for resource, amount in actual.items():
             updated_used[resource] = updated_used.get(resource, 0) + amount
         for resource, amount in updated_used.items():
-            if amount > self._ceiling(resource):
+            limit = self.limits.get(resource, 0)
+            if limit is not None and amount > limit:
                 raise ContractViolation(f"committed usage exceeds limit for {resource.value}")
 
         self.used = updated_used

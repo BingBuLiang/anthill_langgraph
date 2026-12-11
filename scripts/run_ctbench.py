@@ -84,7 +84,8 @@ def _configure_scoping(args: argparse.Namespace, config: dict[str, str | None]) 
 
 
 def _configure_verification(args: argparse.Namespace, config: dict[str, str | None]) -> None:
-    setting = config.get("verification_research", "false")
+    default = "false" if args.scoping_only or args.probe or args.p1_stage else "true"
+    setting = config.get("verification_research", default)
     if setting is None or setting.strip().lower() not in {"true", "false"}:
         raise ValueError("verification_research must be True or False.")
     args.verification_research = setting.strip().lower() == "true"
@@ -268,7 +269,7 @@ async def _diagnose(
     *, scoping_only: bool = False, scoping_research: bool = False, scoping_limits: ScopingLimits = INITIAL_SCOPING_LIMITS,
     quotas=DEFAULT_QUOTAS, wall_time_seconds: int = 600, stage_transport=None,
     gda_instructions: str | None = None,
-    verification_research: bool = False,
+    verification_research: bool | None = None,
 ) -> CaseRunResult:
     api_key = config.get("OPENAI_API_KEY")
     if not api_key:
@@ -358,7 +359,7 @@ async def run(
         # Only explicit --scoping-only may use the uncapped research Case.
         scoping_research=getattr(args, "scoping_research", False) and args.scoping_only,
         scoping_limits=_initial_scoping_limits(args),
-        verification_research=getattr(args, "verification_research", False),
+        verification_research=getattr(args, "verification_research", None),
         **({"stage_transport": stage_transport} if stage_transport is not None else {}),
     )
     answer = result.rendered_answer if result.diagnostic_decision == "complete" else None

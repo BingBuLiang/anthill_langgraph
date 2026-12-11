@@ -304,8 +304,8 @@ class DiagnosisReadCoordinator:
                 raise DiagnosisReadAlreadyObserved(reusable.evidence_refs)
             return replace(admitted, reused_from=reusable)
         if available_reads is None:
-            available_reads = session.budget.available(BudgetResource.NETWORK_READ)
-        if available_reads <= 0:
+            available_reads = session.budget.remaining(BudgetResource.NETWORK_READ)
+        if available_reads is not None and available_reads <= 0:
             raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
         return admitted
 
@@ -370,7 +370,7 @@ class DiagnosisReadCoordinator:
                     "remaining_network_reads": (
                         host.remaining_budget(assignment).get(BudgetResource.NETWORK_READ.value, 0)
                         if host is not None and assignment is not None
-                        else wire_balance(session.budget.available(BudgetResource.NETWORK_READ))
+                        else wire_balance(session.budget.remaining(BudgetResource.NETWORK_READ))
                     ),
                 },
                 commit=persist_reuse if scope != session.scope else None,
@@ -512,7 +512,7 @@ class DiagnosisReadCoordinator:
                     "remaining_network_reads": (
                         host.remaining_budget(assignment).get(BudgetResource.NETWORK_READ.value, 0)
                         if host is not None and assignment is not None
-                        else wire_balance(session.budget.available(BudgetResource.NETWORK_READ))
+                        else wire_balance(session.budget.remaining(BudgetResource.NETWORK_READ))
                     ),
                 },
                 commit=persist_read,

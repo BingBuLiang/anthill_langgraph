@@ -69,7 +69,7 @@ class VerificationProgress:
     gaps: tuple[str, ...]
     read_statuses: tuple[str, ...] = ()
     reference_issues: tuple[VerificationReferenceIssue, ...] = ()
-    remaining_budget: dict[str, int] = field(default_factory=dict)
+    remaining_budget: dict[str, int | None] = field(default_factory=dict)
     investigation: InvestigationProgress | None = None
     remaining_seconds: float | None = None
     closing_reason: str | None = None
@@ -110,9 +110,9 @@ class ModelVerificationPlanner:
         check_dispatch: Callable[[], None] = lambda: None,
         annotate_wire: Callable[[dict, tuple[dict, ...]], None] | None = None,
         authorize_wire_material: Callable[[dict, tuple[dict, ...]], None] | None = None,
-        remaining_assignment_resources: Callable[[], dict[str, int]] | None = None,
+        remaining_assignment_resources: Callable[[], dict[str, int | None]] | None = None,
         remaining_seconds: Callable[[], float] | None = None,
-        remaining_case_resources: Callable[[], dict[str, int]] = dict,
+        remaining_case_resources: Callable[[], dict[str, int | None]] = dict,
         read_targets: Callable[[], dict[str, list[dict]]] | None = None,
         reported_symptoms: tuple[ReportedSymptom, ...] = (),
         discovery_available: bool = False,
@@ -426,9 +426,11 @@ class ModelVerificationPlanner:
                         "EVIDENCE_ACCESS",
                         int(self._remaining_assignment_resources is None),
                     )
-                    > 0,
+                    != 0,
                     closing=progress.closing_reason is not None,
-                    network_reads=resources.get("NETWORK_READ") != 0,
+                    network_reads=resources.get(
+                        "NETWORK_READ", int(self._remaining_assignment_resources is None),
+                    ) != 0,
                     read_operations=self._read_targets().keys() if self._constrain_reads else None,
                 )
                 exposed = exposed_tools(tools)
@@ -690,7 +692,7 @@ class ModelVerificationPlanner:
             if confirmed:
                 self._evidence_cleanup()
 
-    def _assignment_resources(self, progress: VerificationProgress) -> dict[str, int]:
+    def _assignment_resources(self, progress: VerificationProgress) -> dict[str, int | None]:
         if self._remaining_assignment_resources is None:
             return progress.remaining_budget
         return self._remaining_assignment_resources()

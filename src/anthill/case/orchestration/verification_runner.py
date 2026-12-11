@@ -15,7 +15,7 @@ from typing import Literal, cast
 from anthill.case.assembly import AssembleDelegation, Assembly
 from anthill.case.context_pack import build_context_pack
 from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
-from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
+from anthill.case.evidence_access import ACCESS_RESOURCES, EvidenceAccess
 from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,
     require_shareable_report_wire,
@@ -513,7 +513,7 @@ class _VerificationAssignmentSession:
             self.verifier_actor,
             self.verifier_seconds,
             raw_role="verifier",
-            access_budget=self.host.access_budget(self.assignment, ACCESS_LIMITS)
+            access_budget=self.host.access_budget(self.assignment, ACCESS_RESOURCES)
             if session.store
             else None,
             permits_observation=self.permits_observation,
@@ -791,7 +791,7 @@ class _VerificationAssignmentSession:
         return min(session.read_seconds(), self.host.remaining_seconds(self.assignment))
 
     def executable_read_targets(self) -> dict[str, list[dict]]:
-        if not self.host.remaining_budget(self.assignment).get("NETWORK_READ", 0):
+        if self.host.remaining_budget(self.assignment).get("NETWORK_READ", 0) == 0:
             return {}
         gateway = self.runner.probe_gw
         return self.host.executable_read_targets(
@@ -802,12 +802,12 @@ class _VerificationAssignmentSession:
 
     def executable_path(self) -> bool:
         resources = self.host.remaining_budget(self.assignment)
-        if resources.get("NETWORK_READ", 0) and self.executable_read_targets():
+        if resources.get("NETWORK_READ", 0) != 0 and self.executable_read_targets():
             return True
         records = self.visible_evidence()
         if any(row.fact.get("kind") not in {"raw_cli", *ROUTE_PROJECTION_KINDS} for row in records):
             return True
-        if not self.verifier_access or not resources.get("EVIDENCE_ACCESS", 0):
+        if not self.verifier_access or resources.get("EVIDENCE_ACCESS", 0) == 0:
             return False
         if self.verifier_relations().edges:
             return True
@@ -1845,15 +1845,16 @@ class _VerificationAssignmentSession:
         return rejection or changed
 
 
-    def remaining_case_resources(self) -> dict[str, int]:
+    def remaining_case_resources(self) -> dict[str, int | None]:
         session = self.runner.session
         local = self.host.remaining_budget(self.assignment)
         return {
-            resource.value: session.budget.available(resource) + local.get(resource.value, 0)
+            resource.value: None if case_left is None or child_left is None else case_left + child_left
             for resource in session.budget.limits
+            for case_left, child_left in [(session.budget.remaining(resource), local.get(resource.value, 0))]
         }
 
-    def remaining_assignment_resources(self) -> dict[str, int]:
+    def remaining_assignment_resources(self) -> dict[str, int | None]:
         remaining = self.host.remaining_budget(self.assignment)
         limit = getattr(self.runner.model, "role_call_limit", lambda _: None)("diagnosis.verifier")
         if limit is not None:
@@ -1979,7 +1980,7 @@ class _VerificationAssignmentSession:
                 if self.actual_source_proofs and not self.disclosure_gap else None
             ),
             available_resources={
-                key.value: session.budget.available(key) for key in session.budget.limits
+                key.value: session.budget.remaining(key) for key in session.budget.limits
             },
             committed_at=now,
             termination=termination,

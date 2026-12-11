@@ -2,6 +2,7 @@
 
 import json
 from argparse import Namespace
+from dataclasses import replace
 
 import httpx
 import openai
@@ -11,7 +12,9 @@ from test_ca_a_structural_discovery import ARCHIVES, QUESTION, ROOT, archived_en
 from test_runtime_p01 import events, tools_reply
 from native_tool_fixture import scoping_handoff
 
+from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.enums import BudgetResource
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment, capture_commands
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES
@@ -124,6 +127,10 @@ async def test_archived_scoping_closing_request(
         Namespace(model="deepseek-flash"), CTBenchCase.load(QUESTION), SQLiteDomainStore(path),
         {"OPENAI_API_KEY": "fixture", "OPENAI_BASE_URL": "https://fixture.invalid/v1"},
         CTBenchEnvironment(replay, 37, catalog), "case:ca-a-fix-b:", scoping_only=True,
+        # This is a historical cutpoint replay of the finite baseline, not a
+        # test of the new default. Keep its actual historical resources explicit.
+        scoping_limits=replace(INITIAL_SCOPING_LIMITS, max_reads=8, max_accesses=24),
+        quotas={BudgetResource.NETWORK_READ: 24, BudgetResource.EVIDENCE_ACCESS: 64},
     )
     if errors:
         raise errors[0]

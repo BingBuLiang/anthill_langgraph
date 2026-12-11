@@ -52,7 +52,7 @@ async def test_initial_scoping_bounded_handoff_preserves_small_captures_and_fold
                 remaining = payload["remaining_resources"]
                 if scoping == 1:
                     assert {key: remaining[key] for key in ("LLM_CALL", "NETWORK_READ", "MODEL_RAW_BYTES")} == {
-                        "LLM_CALL": 8, "NETWORK_READ": 8, "MODEL_RAW_BYTES": 24576,
+                        "LLM_CALL": 8, "NETWORK_READ": None, "MODEL_RAW_BYTES": 24576,
                     }
                     assert json.loads(wire["messages"][1]["content"])["mode"] == "INITIAL_SCOPE"
                     return tools_reply(*_observe(SEED))
@@ -68,7 +68,7 @@ async def test_initial_scoping_bounded_handoff_preserves_small_captures_and_fold
                         (_observe(HOPS[6]), _observe(HOPS[7])) if scoping == 7 else ()
                     ))
                 assert scoping == 8 and remaining["LLM_CALL"] == 1 and names == {"handoff"}
-                assert remaining["NETWORK_READ"] == 0
+                assert remaining["NETWORK_READ"] is None
                 # A closing decision does not turn six resident slices back into
                 # one first-delivery preview or grant any missing archive suffix.
                 assert {w["receipt_id"] for w in windows} == saved["scoping_receipts"]
@@ -119,14 +119,14 @@ async def test_initial_scoping_bounded_handoff_preserves_small_captures_and_fold
     assert (scoping, general, result.diagnostic_decision) == (8, 2, "abstain")
     [handoff] = events(result, "scoping_result")
     assert handoff["handoff_mode"] == "HOST_ASSISTED_RETURN"
-    assert handoff["budget_used"]["NETWORK_READ"] == 8
+    assert handoff["budget_used"]["NETWORK_READ"] == 9
     assert handoff["budget_used"]["MODEL_RAW_BYTES"] == 24576
     with store.transaction(write=False) as tx:
         assert tx.scoping_results(result.case_id)[0].local_payload is None
     assert saved["gda_handoff"]["payload"]["unresolved_premises"][0]["premise"] == "Remote forwarding path remains unknown."
     assert result.termination["verification_budget_limits"] == {
-        "LLM_CALL": 36, "NETWORK_READ": 24, "MODEL_RAW_BYTES": 131072,
-        "EVIDENCE_ACCESS": 64, "ARCHIVE_SCAN_BYTES": 67108864, "SCOPE_PIVOT": 2,
+        "LLM_CALL": 36, "NETWORK_READ": None, "MODEL_RAW_BYTES": 131072,
+        "EVIDENCE_ACCESS": None, "ARCHIVE_SCAN_BYTES": 67108864, "SCOPE_PIVOT": 2,
     }
     [protection] = events(result, "collaboration_budget")[:1]
     assert protection["verification"] == {"LLM_CALL": 2, "MODEL_RAW_BYTES": 24576}

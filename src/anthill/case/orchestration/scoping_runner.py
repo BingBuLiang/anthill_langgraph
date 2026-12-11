@@ -15,7 +15,7 @@ from pydantic import JsonValue
 
 from anthill.case.budget import wire_balance
 from anthill.case.context_pack import _epoch_match
-from anthill.case.evidence_access import ACCESS_LIMITS
+from anthill.case.evidence_access import ACCESS_RESOURCES
 from anthill.case.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.diagnosis_read import diagnosis_read_key
@@ -476,7 +476,7 @@ class _ScopingPass:
             relations=self.relation_projection,
             raw_role="scoping",
             raw_turn_bytes=self.limits.working_set_bytes,
-            access_budget=(self.parent[1].access_budget(self.parent[0], ACCESS_LIMITS)
+            access_budget=(self.parent[1].access_budget(self.parent[0], ACCESS_RESOURCES)
                            if self.parent is not None else None),
         )
         if self.child_access is not None:
@@ -889,7 +889,7 @@ class _ScopingPass:
             raise PermissionDenied("SCOPING_HANDOFF_DISCLOSURE_UNPROVEN")
         self.validate_handoff_sources(envelope.payload)
 
-    def parent_budget(self, resource: BudgetResource) -> int:
+    def parent_budget(self, resource: BudgetResource) -> int | None:
         assert self.parent is not None
         assignment, host = self.parent
         return host.remaining_budget(assignment).get(resource.value, 0)
@@ -1525,21 +1525,25 @@ class _ScopingPass:
             seconds = min(seconds, host.remaining_seconds(assignment))
         return seconds
 
-    def scoping_availability(self, resource: BudgetResource) -> int | float:
+    def scoping_availability(self, resource: BudgetResource) -> int | float | None:
         case = self.runner.session.budget
-        case_available = case.available(resource)
+        counter = resource in (BudgetResource.NETWORK_READ, BudgetResource.EVIDENCE_ACCESS)
+        case_available = case.remaining(resource) if counter else case.available(resource)
         used = case.used.get(resource, 0) - self.initial_budget.get(resource, 0)
         parent_available = None
         if self.parent:
             assignment, host = self.parent
             parent_used = host.resource_usage(assignment).get(resource.value, 0)
             used = parent_used - self.initial_parent_usage.get(resource.value, 0)
-            case_available += case.reservations.get(assignment.budget.lease_ref, {}).get(resource, 0)
-            case_available -= parent_used
-            parent_available = self.parent_budget(resource) - self.parent_reserve.get(resource, 0)
-        available = case_available - self.case_reserve.get(resource, 0)
+            reserved = case.reservations.get(assignment.budget.lease_ref, {}).get(resource, 0)
+            if case_available is not None:
+                case_available += (reserved or 0) - parent_used
+            parent_balance = self.parent_budget(resource)
+            if parent_balance is not None:
+                parent_available = parent_balance - self.parent_reserve.get(resource, 0)
+        available = None if case_available is None else case_available - self.case_reserve.get(resource, 0)
         if parent_available is not None:
-            available = min(available, parent_available)
+            available = parent_available if available is None else min(available, parent_available)
         if resource is BudgetResource.LLM_CALL:
             if self.parent:
                 # remaining_calls() reports the unreserved Case balance. A
@@ -1558,7 +1562,9 @@ class _ScopingPass:
             BudgetResource.EVIDENCE_ACCESS: self.limits.max_accesses,
             BudgetResource.MODEL_RAW_BYTES: self.limits.max_raw_bytes,
         }.get(resource)
-        return max(0, min(available, local - used) if local is not None else available)
+        if local is not None:
+            available = local - used if available is None else min(available, local - used)
+        return None if available is None else max(0, available)
 
     def initial_block(self) -> str | None:
         session = self.runner.session
@@ -1572,7 +1578,7 @@ class _ScopingPass:
             return "MODEL_TOOLS_UNSUPPORTED"
         if not self.initial:
             return None
-        if self.scoping_availability(BudgetResource.NETWORK_READ) and any(self.read_operations().values()):
+        if self.scoping_availability(BudgetResource.NETWORK_READ) != 0 and any(self.read_operations().values()):
             return None
         pack = self.child_pack()
         if pack.topology.nodes or pack.topology.edges or any(
@@ -1580,7 +1586,7 @@ class _ScopingPass:
             for row in pack.evidence_summary
         ) or (
             self.child_access is not None
-            and self.scoping_availability(BudgetResource.EVIDENCE_ACCESS)
+            and self.scoping_availability(BudgetResource.EVIDENCE_ACCESS) != 0
             and self.child_access.raw_turn_capacity()
             and any(self.child_access.archived_stdout_hint(row.observation_id)
                     for row in pack.observation_summary)

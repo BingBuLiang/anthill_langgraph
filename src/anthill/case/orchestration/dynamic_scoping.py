@@ -225,9 +225,9 @@ def _issue_code(feedback: JsonValue | None) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class ScopingLimits:
-    max_reads: int | None = 12
+    max_reads: int | None = None
     max_calls: int | None = 18
-    max_accesses: int | None = 24
+    max_accesses: int | None = None
     max_raw_bytes: int | None = 64 * 1024
     seconds: float | None = 180
     case_reserve: tuple[tuple[BudgetResource, int], ...] = (
@@ -262,14 +262,14 @@ class ScopingLimits:
                 raise ValueError("Scoping reserves must be unique and nonnegative")
 
 
-INITIAL_SCOPING_LIMITS = ScopingLimits(max_reads=8, max_calls=8, max_raw_bytes=24 * 1024)
+INITIAL_SCOPING_LIMITS = ScopingLimits(max_calls=8, max_raw_bytes=24 * 1024)
 
 RESEARCH_SCOPING_LIMITS = ScopingLimits(
     max_reads=None, max_calls=None, max_accesses=None, max_raw_bytes=None, seconds=None, wide_topology=True,
 )
 
 DELEGATED_SCOPING_LIMITS = ScopingLimits(
-    max_reads=4, max_calls=12, max_accesses=12, seconds=60,
+    max_calls=12, seconds=60,
     case_reserve=((BudgetResource.LLM_CALL, 1),),
 )
 
@@ -381,7 +381,7 @@ async def investigate_structure(
         [Collection[str], str, str], Callable[[StructuralAssertion, int], dict[str, JsonValue]]
     ] | None = None,
     evidence_delivered: Callable[[Collection[str]], None] = lambda _: None,
-    available: Callable[[BudgetResource], int | float],
+    available: Callable[[BudgetResource], int | float | None],
     seconds: Callable[[], float],
     audit: Callable[[str, dict[str, JsonValue]], None],
     check_retry: Callable[[], None] = lambda: None,
@@ -593,9 +593,9 @@ async def investigate_structure(
                     topology_update_available=initial_assertions or submit is not None,
                     cli_available=any("READ_CLI" in ops for ops in operations.values()),
                     cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
-                    evidence_available=accesses_left > 0,
+                    evidence_available=accesses_left != 0,
                     relations_available=(
-                        accesses_left > 0 and getattr(access, "relations", None) is not None
+                        accesses_left != 0 and getattr(access, "relations", None) is not None
                     ),
                     skills_available=True,
                 )
@@ -1353,7 +1353,7 @@ async def investigate_structure(
             parser_updates = None
             raw_room = access.raw_turn_capacity() if access else None
             unavailable_resource = None
-            if action == "INSPECT_EVIDENCE" and accesses_left <= 0:
+            if action == "INSPECT_EVIDENCE" and accesses_left == 0:
                 unavailable_resource = BudgetResource.EVIDENCE_ACCESS
             elif raw_room == 0 and access and access.allow_text and (
                 isinstance(turn, ScopingInspectEvidence)
@@ -1588,7 +1588,7 @@ async def investigate_structure(
             elif isinstance(turn, ScopingInspectEvidence):
                 if access is None:
                     feedback = _scoping_issue("EVIDENCE_ACCESS_UNAVAILABLE")
-                elif accesses_left <= 0:
+                elif accesses_left == 0:
                     feedback = _scoping_issue("SCOPING_EVIDENCE_ACCESS_LIMIT")
                 else:
                     progress = access.execute(
@@ -1619,7 +1619,7 @@ async def investigate_structure(
                 proposal = proposal_type.model_validate(turn.model_dump(exclude={"kind"}))
                 reused_read = None
                 try:
-                    read_result = await read(proposal, reads_left > 0)
+                    read_result = await read(proposal, reads_left != 0)
                     progress, feedback = read_result[:2]
                     observation_id = read_result[2] if len(read_result) > 2 else None
                     parser_updates = read_result[3] if len(read_result) > 3 else None
@@ -1655,7 +1655,7 @@ async def investigate_structure(
                     hint = access.archived_stdout_hint(observation_id, include_incomplete=True)
                     if hint is not None:
                         evidence_feedback = {"status": "AVAILABLE", "archive": hint}
-                        if raw_room and accesses_left > 0:
+                        if raw_room and accesses_left != 0:
                             request = EvidenceAction.model_validate({
                                 "operation": "restore", "observation_ids": [observation_id],
                                 "stream": "stdout",
@@ -1675,7 +1675,7 @@ async def investigate_structure(
                                     auto_state = (evidence_feedback, *state[1:])
                         else:
                             resource = (
-                                BudgetResource.EVIDENCE_ACCESS if accesses_left <= 0
+                                BudgetResource.EVIDENCE_ACCESS if accesses_left == 0
                                 else BudgetResource.MODEL_RAW_BYTES
                             )
                             evidence_feedback.update(

@@ -55,7 +55,7 @@ class EpistemicCommit(StrictModel):
     knowledge_deliveries: tuple[tuple[str, ...], ...] = ()
     visible_observation_refs: tuple[str, ...] = ()
     communication_sources: CommunicationSourceProof | None = None
-    available_resources: dict[str, int]
+    available_resources: dict[str, int | None]
     committed_at: datetime
     termination: Literal["REPORTED", "INTERRUPTED"]
 
