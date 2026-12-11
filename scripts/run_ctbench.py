@@ -6,6 +6,7 @@ import re
 import sys
 from datetime import datetime
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from tempfile import mkdtemp
@@ -20,7 +21,9 @@ from anthill.case.agent_trajectory import export_agent_trajectory
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS, ScopingLimits
+from anthill.case.orchestration.dynamic_scoping import (
+    INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits,
+)
 from anthill.case.policies.resolution import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import OutputSpec
@@ -56,6 +59,48 @@ CONCLUDE_GUIDANCE = (
 SCOPING_REQUEST_LIMIT = 8
 
 
+def _configure_scoping(args: argparse.Namespace, config: dict[str, str | None]) -> None:
+    setting = config.get("scoping_research", "false")
+    if setting is None or setting.strip().lower() not in {"true", "false"}:
+        raise ValueError("scoping_research must be True or False.")
+    args.scoping_research = setting.strip().lower() == "true"
+    wide = config.get("scoping_wide_topology", "false")
+    if wide is None or wide.strip().lower() not in {"true", "false"}:
+        raise ValueError("scoping_wide_topology must be True or False.")
+    args.scoping_wide_topology = wide.strip().lower() == "true"
+    if (args.scoping_only or args.scoping_research or args.scoping_wide_topology) and (args.probe or args.p1_stage):
+        raise ValueError("Scoping-only or research cannot be combined with probe or controlled P1 stages.")
+
+    args.scoping_request_limit = SCOPING_REQUEST_LIMIT
+    if args.scoping_research and "scoping_research_max_requests" in config:
+        value = config["scoping_research_max_requests"]
+        try:
+            limit = int(value or "")
+        except ValueError:
+            limit = 0
+        if limit < 1:
+            raise ValueError("scoping_research_max_requests must be a positive integer.")
+        args.scoping_request_limit = limit
+
+
+def _configure_verification(args: argparse.Namespace, config: dict[str, str | None]) -> None:
+    setting = config.get("verification_research", "false")
+    if setting is None or setting.strip().lower() not in {"true", "false"}:
+        raise ValueError("verification_research must be True or False.")
+    args.verification_research = setting.strip().lower() == "true"
+    if args.verification_research and (args.scoping_only or args.probe or args.p1_stage):
+        raise ValueError("verification_research requires end-to-end CTBench diagnosis.")
+
+
+def _initial_scoping_limits(args: argparse.Namespace) -> ScopingLimits:
+    wide = getattr(args, "scoping_wide_topology", False)
+    if not getattr(args, "scoping_research", False):
+        return replace(INITIAL_SCOPING_LIMITS, wide_topology=True) if wide else INITIAL_SCOPING_LIMITS
+    # End-to-end research relaxes only the Initial Scoping lease, not the Case
+    # ledger; existing reserve rules leave GDA/HVA and settlement capacity.
+    return replace(RESEARCH_SCOPING_LIMITS, max_calls=args.scoping_request_limit, wide_topology=wide)
+
+
 def _scoping_sdk_guard(args: argparse.Namespace, config: dict[str, str | None], directory: Path):
     """Archive and bound provider sends after the production Host admits each request."""
     from openai import _base_client
@@ -67,6 +112,7 @@ def _scoping_sdk_guard(args: argparse.Namespace, config: dict[str, str | None], 
     if endpoint.scheme != "https" or not endpoint.host or endpoint.userinfo or endpoint.query:
         raise ValueError("Scoping-only requires an explicit HTTPS provider endpoint.")
     role = "diagnosis.scoping"
+    request_limit = args.scoping_request_limit
     model = AgentRoleRegistry.from_package().blueprint(role, model=args.model).model
     archive = CTBenchSDKArchive(directory, config.get("OPENAI_API_KEY"))
     send = http.AsyncHTTPTransport.handle_async_request
@@ -76,11 +122,11 @@ def _scoping_sdk_guard(args: argparse.Namespace, config: dict[str, str | None], 
         if (
             request.method != "POST" or request.url != endpoint
             or delivery is None or delivery.role != role
-            or archive.count >= SCOPING_REQUEST_LIMIT
+            or archive.count >= request_limit
         ):
             with (directory / "scoping-blocked.jsonl").open("a", encoding="utf-8") as log:
                 log.write(json.dumps({"role": delivery.role if delivery else None,
-                                      "reserved_requests": archive.count}) + "\n")
+                                      "reserved_requests": archive.count, "request_limit": request_limit}) + "\n")
             raise http.ProtocolError("Request outside the authorized Scoping-only experiment")
         wire = json.loads(request.content)
         if wire.get("model") != model or not wire.get("tools"):
@@ -309,6 +355,10 @@ async def run(
     result = await _diagnose(
         args, case, SQLiteDomainStore(db_path), config, environment, case_prefix,
         scoping_only=getattr(args, "scoping_only", False),
+        # Only explicit --scoping-only may use the uncapped research Case.
+        scoping_research=getattr(args, "scoping_research", False) and args.scoping_only,
+        scoping_limits=_initial_scoping_limits(args),
+        verification_research=getattr(args, "verification_research", False),
         **({"stage_transport": stage_transport} if stage_transport is not None else {}),
     )
     answer = result.rendered_answer if result.diagnostic_decision == "complete" else None
@@ -350,11 +400,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--search", help="Search the archived stdout in probe mode")
     args = parser.parse_args(argv)
     try:
-        if args.scoping_only and (args.probe or args.p1_stage):
-            raise ValueError("Scoping-only cannot be combined with probe or controlled P1 stages.")
         if args.p1_max_paid_requests < 0 or args.p1_max_paid_requests and not args.p1_stage:
             raise ValueError("A nonnegative paid request limit is only available in a controlled P1 stage.")
         config = load_pipeline_config(args.dotenv)
+        _configure_scoping(args, config)
+        _configure_verification(args, config)
         if not args.probe and not diagnosis_enabled(config):
             print("CTBench diagnosis is disabled.")
             return 0

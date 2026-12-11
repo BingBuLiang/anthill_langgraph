@@ -13,12 +13,11 @@ from ctbench_p2_inputs import StaticReplay, user_payload
 from gda_fixtures import sdk_feedback
 
 from anthill.case import application
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment, capture_commands
-from scripts.run_ctbench import _diagnose
+from scripts.run_ctbench import _configure_scoping, _diagnose, _initial_scoping_limits
 
 CORPUS = Path(__file__).resolve().parents[2] / "CTBench_question"
 CORE, FW, OTHER, CSR, PUBLIC = (
@@ -55,11 +54,12 @@ def query(device):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("research", "consume"), [
-    (True, False), (False, True), (True, True),
-], ids=["uncapped-scoping-only", "production-gda-consumer", "uncapped-local-gda-consumer"])
+@pytest.mark.parametrize(("research", "consume", "wide"), [
+    (True, False, False), (False, True, False), (True, True, True), (False, True, True),
+], ids=["uncapped-scoping-only", "production-gda-consumer", "uncapped-local-gda-consumer",
+        "finite-wide-gda-consumer"])
 async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota(
-    tmp_path, monkeypatch, research, consume,
+    tmp_path, monkeypatch, research, consume, wide,
 ):
     question = CTBenchCase.load(CORPUS / "q37_full_question_information.json")
     catalog = capture_commands(CORPUS / "37")
@@ -100,7 +100,7 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
                 csr = [row for row in payload["evidence_working_set"] if row.get("device", "").upper() == CSR]
                 assert csr and all(row["receipt_id"] and row["observation_id"] for row in csr)
                 gda_wire_receipts.update(row["receipt_id"] for row in csr)
-                if research:
+                if wide:
                     # Canonical positives remain scoped to each observing table.
                     # A binding never overwrites its source report or proves a packet path.
                     handed = set(context["scoping_result"]["topology_refs"])
@@ -120,6 +120,7 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
                             assert edge["target_object"]["identity"]["device"] == (FW if observer == CORE.upper() else CSR)
                         else:
                             assert not edge.get("binding_refs")
+                if research:
                     assert payload["remaining_llm_calls"] == 2
                     balance = payload["remaining_after_planned_dispatch"]
                     assert balance["LLM_CALL"] == 1
@@ -207,13 +208,18 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
 
         bounded_stage = SimpleNamespace(role_call_limit=local_role_call_limit)
 
+    args = Namespace(model="deepseek-flash", scoping_only=research, probe=None, p1_stage=None)
+    _configure_scoping(args, {
+        "scoping_research": "True", "scoping_research_max_requests": "24",
+        "scoping_wide_topology": str(wide),
+    })
     result = await _diagnose(
-        Namespace(model="deepseek-flash"), question, store,
+        args, question, store,
         {"OPENAI_API_KEY": "fixture", "OPENAI_BASE_URL": "https://api.deepseek.com/v1",
          "ANTHILL_MODEL_CONTEXT_TOKENS": "1000000", "ANTHILL_DEEPSEEK_THINKING": "false"},
         CTBenchEnvironment(replay, 37, catalog), "case:p2-q37:",
         scoping_only=research, scoping_research=research, stage_transport=bounded_stage,
-        scoping_limits=ScopingLimits(max_reads=20, max_calls=24, max_accesses=36),
+        scoping_limits=_initial_scoping_limits(args),
     )
     for n, wire in enumerate(requests, start=1):
         (tmp_path / f"sdk-{n:02}.json").write_text(json.dumps(wire, ensure_ascii=False))
@@ -260,6 +266,7 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
         assert not ({"summary", "unresolved", "limitations", "agent_sufficiency"} & serialized.keys())
         if consume:
             assert persisted.local_payload is None
+            assert (len(persisted.topology_refs) > 16) is wide
             envelope = tx.communication(
                 result.case_id, persisted.communication_ref,
                 receiver=AgentEndpoint.model_validate(started["reserved_receiver"]),

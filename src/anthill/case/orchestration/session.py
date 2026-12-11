@@ -103,6 +103,7 @@ class DiagnosisSession:
     validate_read_request: Callable[[ReadRequest], None]
     epistemic: EpistemicState = field(init=False)
     general_endpoint: AgentEndpoint | None = None
+    wide_initial_topology: bool = False
     budget_revision: int = 0
     case_skill_loads: int = 0
     access: EvidenceAccess | None = None

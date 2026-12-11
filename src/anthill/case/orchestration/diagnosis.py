@@ -126,6 +126,7 @@ async def run_diagnosis(
         model_seconds=getattr(model, "remaining_seconds", lambda: None),
         allow_model_raw_output=allow_model_raw_output,
         validate_read_request=probe_gw.validate_request,
+        wide_initial_topology=scoping_limits.wide_topology,
         general_endpoint=(
             None if scoping_only else AgentEndpoint(
                 role="diagnosis.general", execution_ref=f"diagnosis.general:{uuid4().hex}",

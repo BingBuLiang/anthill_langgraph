@@ -1309,14 +1309,14 @@ class TurnAdmissionService:
         if terminal and remaining.get("LLM_CALL", 0) < 1 and payload.get("settlement"):
             payload["settlement"]["response_correction_available"] = False
 
-        # A wide research Handoff is a source of authorized references, not an
+        # A wide Handoff is a source of authorized references, not an
         # instruction to serialize the entire graph into a single SDK request.
         # Keep its formal record unchanged; only the current ranked view may shrink.
         topology = wire.get("topology", {})
         handoff = wire.get("scoping_result") or {}
         bounded_handoff_view = (
             not terminal and (handoff.get("goal") or {}).get("mode") == "INITIAL_SCOPE"
-            and self.session.budget.limits.get(BudgetResource.LLM_CALL, 0) is None
+            and self.session.wide_initial_topology
         )
         edges = tuple(topology.get("edges", ()))
         nodes = tuple(topology.get("nodes", ()))

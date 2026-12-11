@@ -244,6 +244,7 @@ class ScopingLimits:
         (BudgetResource.MODEL_RAW_BYTES, 4 * 1024),
     )
     working_set_bytes: int | None = None
+    wide_topology: bool = False
 
     def __post_init__(self) -> None:
         if any(value is not None and (type(value) is not int or value < 0) for value in (
@@ -264,7 +265,7 @@ class ScopingLimits:
 INITIAL_SCOPING_LIMITS = ScopingLimits(max_reads=8, max_calls=8, max_raw_bytes=24 * 1024)
 
 RESEARCH_SCOPING_LIMITS = ScopingLimits(
-    max_reads=None, max_calls=None, max_accesses=None, max_raw_bytes=None, seconds=None,
+    max_reads=None, max_calls=None, max_accesses=None, max_raw_bytes=None, seconds=None, wide_topology=True,
 )
 
 DELEGATED_SCOPING_LIMITS = ScopingLimits(

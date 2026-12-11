@@ -841,7 +841,7 @@ class DiagnosisContextProjector:
             research_topology=(
                 ((goal is not None and goal.mode == "INITIAL_SCOPE") or
                  (handoff is not None and handoff.goal.mode == "INITIAL_SCOPE"))
-                and session.budget.limits.get(BudgetResource.LLM_CALL, 0) is None
+                and session.wide_initial_topology
             ),
             acquired_topology=acquired_topology,
             show_reference_associations=True,

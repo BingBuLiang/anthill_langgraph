@@ -555,7 +555,7 @@ class _ScopingPass:
                     confirm_directed_wire=self.confirm_directed_wire if self.request else None,
                     topology_delivered=self.delivered_topology.update,
                     named_topology=lambda ref: self.queried_topology.add(canonical_ref(ref)),
-                    research_topology=self.initial and self.limits.max_calls is None,
+                    research_topology=self.initial and self.runner.session.wide_initial_topology,
                     knowledge_delivered=self.child_skills.confirm_delivery,
                     semantic_state=self.semantic_state,
                     material_identity=self.material_identity,
@@ -628,7 +628,7 @@ class _ScopingPass:
             }
         remaining = self.runner.model_calls_remaining()
         successor = session.case
-        research_topology = self.initial and self.limits.max_calls is None
+        research_topology = self.initial and self.runner.session.wide_initial_topology
         handoff_view = self.child_pack().topology if research_topology else None
         result = build_scoping_result(
             delegation_id=self.delegation_id,

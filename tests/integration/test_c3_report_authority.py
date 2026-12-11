@@ -1,5 +1,6 @@
 """Independent verification through the native SDK, Host, and SQLite."""
 
+from argparse import Namespace
 import json
 
 import httpx
@@ -23,7 +24,7 @@ from anthill.network.environment import LabEnvironment
 @pytest.mark.parametrize("scenario", [
     "supported", "refuted", "undetermined", "premise", "revised", "stale", "forged", "commit_failed",
     "claim_basis", "wrong_target", "forged_citation", "id_only", "scope_revised", "relation_only", "scoping_history", "unexplained",
-    "delivery_retry", "delivery_interrupted", "aggregated", "partial_report",
+    "delivery_retry", "delivery_interrupted", "aggregated", "partial_report", "ctbench_research_e2e",
 ])
 async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenario):
     refs = {}
@@ -223,7 +224,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             refs["report"] = report["report_ref"]
             revise = {"ref": refs["hypothesis"], "status": independent_status, "rationale": rationale,
                       "basis_refs": [refs["gda_receipt"]]}
-            if scenario == "supported":
+            if scenario in {"supported", "ctbench_research_e2e"}:
                 revise["report_refs"] = [refs["report"]]
             if scenario == "revised":
                 revise["mechanism"] = "A different ingress policy stage rejects the route."
@@ -327,6 +328,17 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             raise
 
     options = {"scoping_limits": ScopingLimits(max_calls=3, case_reserve=())} if scenario == "scoping_history" else {}
+    if scenario == "ctbench_research_e2e":
+        from anthill.case.application import DEFAULT_QUOTAS
+        from anthill.case.evidence_access import ACCESS_LIMITS
+        from anthill.diagnosis.agents.structured import CASE_MODEL_CALL_LIMIT
+        from scripts.run_ctbench import _configure_scoping, _initial_scoping_limits
+
+        args = Namespace(scoping_only=False, probe=None, p1_stage=None)
+        _configure_scoping(args, {"scoping_research": "True", "scoping_research_max_requests": "24"})
+        assert not args.scoping_only
+        options["scoping_limits"] = _initial_scoping_limits(args)
+        options["quotas"] = {**ACCESS_LIMITS, **DEFAULT_QUOTAS, BudgetResource.LLM_CALL: CASE_MODEL_CALL_LIMIT}
     if scenario == "scope_revised":
         options["devices"] = ("CE", "ISP")
     if scenario == "unexplained":
@@ -338,6 +350,16 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         )
     result, store = await run_case(tmp_path, monkeypatch, provider, config=config, **options)
     (tmp_path / "c3-events.json").write_text(json.dumps(result.diagnosis_trace, indent=2))
+    if scenario == "ctbench_research_e2e":
+        [handoff] = events(result, "scoping_result")
+        assert handoff["handoff_mode"] == "AUTONOMOUS_RETURN"
+        assert events(result, "scoping_handoff_delivered")
+        assert general and verifier
+        assert events(result, "verification_report_delivered")
+        with store.transaction(write=False) as tx:
+            _, budget = tx.budget(result.case_id, "VERIFICATION")
+        assert budget.limits[BudgetResource.LLM_CALL] == 36
+        assert budget.limits[BudgetResource.NETWORK_READ] is not None
     if errors:
         raise errors[0]
     if scenario == "commit_failed":
@@ -386,7 +408,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         "role": "diagnosis.verifier", "assignment_ref": report["assignment_ref"],
     }
     assert audit["delivered"] == bool(deliveries)
-    assert audit["adopted_in_revise"] is (scenario == "supported")
+    assert audit["adopted_in_revise"] is (scenario in {"supported", "ctbench_research_e2e"})
     assert audit["adopted_in_response"] == bool(
         result.diagnosis_result and report["report_ref"] in result.diagnosis_result.proposal.report_refs
     )
@@ -472,7 +494,9 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         assert result.status == CaseStatus.COMPLETED and result.diagnostic_decision == "partial"
         assert result.diagnosis_result.proposal.report_refs == (refs["report"],)
         assert not result.diagnosis_result.proposal.anchors
-    elif scenario in {"supported", "forged", "claim_basis", "scoping_history", "delivery_retry", "aggregated"}:
+    elif scenario in {
+        "supported", "forged", "claim_basis", "scoping_history", "delivery_retry", "aggregated", "ctbench_research_e2e",
+    }:
         assert result.status == CaseStatus.COMPLETED, result.rendered_answer
         assert result.diagnosis_result.proposal.report_refs == (refs["report"],)
         assert result.diagnosis_result.anchor_bindings[refs["hypothesis"]].span is not None
@@ -531,7 +555,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
     assert projection["eligible_for_rca"] is (scenario in {
         "supported", "forged", "claim_basis", "scoping_history", "unexplained",
         "wrong_target", "forged_citation",
-        "delivery_retry", "aggregated",
+        "delivery_retry", "aggregated", "ctbench_research_e2e",
     })
     if scenario == "aggregated":
         assert result.rendered_answer == "CE;10.10.10.1;import-policy"
