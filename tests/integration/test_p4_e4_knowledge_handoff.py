@@ -96,7 +96,7 @@ async def test_authorized_config_assertions_and_partial_handoff(tmp_path, monkey
             }]})
         if rounds == 4:
             assert feedback["call-0"]["results"][0]["outcome"] == "INSUFFICIENT_BASIS"
-            assert feedback["call-0"]["results"][0]["code"] == "STRUCTURAL_ATTRIBUTE_LINK_REQUIRED"
+            assert feedback["call-0"]["results"][0]["code"] == "STRUCTURAL_OPEN_REMOTE_SUBJECT_REQUIRED"
             paired = {"sufficiency": "PARTIAL", "use_committed_only": True,
                       "unresolved": ["The paired rejected item remains uncommitted."]}
             missing = {

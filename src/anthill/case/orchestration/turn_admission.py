@@ -37,7 +37,7 @@ from anthill.case.orchestration.read_coordinator import (
     _cli_admission_issue as _cli_admission_issue,
 )
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.case.budget import protected_resources
+from anthill.case.budget import protected_resources, wire_balance
 from anthill.case.orchestration.report_admission import (
     delivered_report_refs, report_matches_delivery, report_wire, require_independent_reports,
 )
@@ -1012,6 +1012,7 @@ class TurnAdmissionService:
             first_event = len(session.trace.events)
             windows = payload.get("evidence_working_set", [])
             new_refs = list(session.access.confirm_working_set(invocation, windows))
+            session.access.confirm_topology_versions(wire.get("topology") or {})
             new_refs.extend(session.access.delivered(feedback, invocation))
             metadata_delivered = (
                 self.progress.pending_metadata_delivery and isinstance(feedback, dict)
@@ -1233,7 +1234,6 @@ class TurnAdmissionService:
             remaining["LLM_CALL"] = max(0, calls - 1)
         terminal = payload.get("final_turn") is True
         self.observe_preparation.clear()
-        payload["remaining_after_planned_dispatch"] = remaining
         access_options = wire.get("evidence_access_options")
         if isinstance(access_options, dict):
             wire["evidence_access_options"] = access_options = {
@@ -1286,12 +1286,75 @@ class TurnAdmissionService:
         if terminal and remaining.get("LLM_CALL", 0) < 1 and payload.get("settlement"):
             payload["settlement"]["response_correction_available"] = False
 
+        # A wide research Handoff is a source of authorized references, not an
+        # instruction to serialize the entire graph into a single SDK request.
+        # Keep its formal record unchanged; only the current ranked view may shrink.
+        topology = wire.get("topology", {})
+        handoff = wire.get("scoping_result") or {}
+        bounded_handoff_view = (
+            not terminal and (handoff.get("goal") or {}).get("mode") == "INITIAL_SCOPE"
+            and self.session.budget.limits.get(BudgetResource.LLM_CALL, 0) is None
+        )
+        edges = tuple(topology.get("edges", ()))
+        nodes = tuple(topology.get("nodes", ()))
+        associations = tuple(topology.get("reference_associations", ()))
+        omitted = {k: topology.get("omitted_" + k, 0)
+                   for k in ("edges", "nodes", "reference_associations")}
+
+        def graph_view(edge_count: int, node_count: int) -> None:
+            shown = edges[:edge_count]
+            anchors = {row["id"] for row in shown}
+            for key, whole, chosen in (
+                ("edges", edges, shown), ("nodes", nodes, nodes[:node_count]),
+                ("reference_associations", associations,
+                 tuple(row for row in associations if row["report_ref"] in anchors)),
+            ):
+                if chosen:
+                    topology[key] = list(chosen)
+                else:
+                    topology.pop(key, None)
+                if count := omitted[key] + len(whole) - len(chosen):
+                    topology["omitted_" + key] = count
+                else:
+                    topology.pop("omitted_" + key, None)
+
         def fits_windows(windows: list[dict]) -> bool:
             if windows:
                 payload["evidence_working_set"] = windows
             else:
                 payload.pop("evidence_working_set", None)
-            return fits(payload)
+            if not bounded_handoff_view or not edges and not nodes:
+                return fits(payload)
+            graph_view(len(edges), len(nodes))
+            if fits(payload):
+                return True
+            # Preserve the highest-ranked whole relationship (with its own
+            # typed endpoints / sources) when trying a raw window. No budget
+            # increase or bypass if even the minimal authorized projection fails.
+            floor = min(1, len(edges))
+            graph_view(floor, 0)
+            if not fits(payload):
+                graph_view(len(edges), len(nodes))
+                return False
+            low, high = floor, len(edges)
+            while low < high:
+                mid = (low + high + 1) // 2
+                graph_view(mid, 0)
+                if fits(payload):
+                    low = mid
+                else:
+                    high = mid - 1
+            kept = low
+            low, high = 0, len(nodes)
+            while low < high:
+                mid = (low + high + 1) // 2
+                graph_view(kept, mid)
+                if fits(payload):
+                    low = mid
+                else:
+                    high = mid - 1
+            graph_view(kept, low)
+            return True
 
         from anthill.case.evidence_access import projection_basis
 
@@ -1306,6 +1369,8 @@ class TurnAdmissionService:
             all_feedback, fits=fits_windows, confirmed_only=terminal, retain_unconfirmed=True,
             terminal=terminal, decision_refs=decisions, associated_refs=associated,
         )
+        if bounded_handoff_view:
+            fits_windows(windows)
         if windows:
             payload["evidence_working_set"] = windows
         else:
@@ -1354,6 +1419,9 @@ class TurnAdmissionService:
                     )
                 )
             )
+        payload["remaining_after_planned_dispatch"] = {
+            name: wire_balance(balance) for name, balance in remaining.items()
+        }
         return payload
 
     def settle_unconfirmed_progress(self) -> None:
@@ -1548,7 +1616,7 @@ class TurnAdmissionService:
             "action_availability": (payload.get("context_pack") or {}).get("action_availability"),
             "planned_remaining": payload.get("remaining_after_planned_dispatch"),
             "actual_remaining": {
-                resource.value: self.session.budget.available(resource)
+                resource.value: wire_balance(self.session.budget.available(resource))
                 for resource in self.session.budget.limits
             },
         })

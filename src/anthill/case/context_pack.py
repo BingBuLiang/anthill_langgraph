@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from ipaddress import ip_address, ip_network
+from collections.abc import Callable, Collection, Sequence
 from typing import Literal, Protocol
 
 from pydantic import JsonValue
 
-from anthill.case.budget import BudgetLedger
+from anthill.case.budget import BudgetLedger, wire_balance
 from anthill.case.intent import derive_network_intents
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import ObjectRef
@@ -37,7 +38,7 @@ from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, Versio
 from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import (
-    RELATION_SPECS, OpenTopologyObject, RelationOrigin, TopologyObjectRef, object_fingerprint,
+    RELATION_SPECS, EndpointRef, OpenTopologyObject, RelationOrigin, RouteNextHopRef, object_fingerprint,
 )
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import PremiseStatus, RelationApplicability, TopologySupport
@@ -76,6 +77,9 @@ def build_context_pack(
     read_feedback: ReadFeedback | None = None,
     observations: Sequence[ObservationRecord] = (),
     relation_projection: TopologySelection | None = None,
+    research_topology: bool = False,
+    show_reference_associations: bool = False,
+    acquired_topology: Collection[str] = (),
     skill_catalog: tuple[SkillCatalogEntry, ...] = (),
     omitted_skills: int = 0,
     knowledge_slices: tuple[KnowledgeSlice, ...] = (),
@@ -123,7 +127,7 @@ def build_context_pack(
             "UNKNOWN_EVIDENCE_DETAIL: " + ", ".join(sorted(unknown_detail))
         )
     requested_relations = set(selection.topology_refs)
-    recent_read_refs = set(read_feedback.evidence_refs) if read_feedback else set()
+    recent_read_refs = {read_feedback.observation_id, *read_feedback.evidence_refs} if read_feedback else set()
     projection = relation_projection or select_topology(
         topology=network_view,
         observations=observations, ledger=ledger, capabilities=capabilities, epochs=target,
@@ -132,6 +136,9 @@ def build_context_pack(
     specific_topology_hints = (hints | symptom_hints) - _normalized(tuple(case.task.readable_devices))
     selected_groups = _select_relation_groups(
         projection, hints, requested_relations, recent_read_refs, specific_topology_hints,
+        acquired=set(acquired_topology), task_hints=symptom_hints, research=research_topology,
+        observers=_normalized(tuple(scope.observation_targets)),
+        route_scopes={(item.device.casefold(), item.vrf, item.interface) for item in scope.targets},
     )
     observation_by_ref = {row.observation_id: row for row in observations}
 
@@ -144,7 +151,7 @@ def build_context_pack(
             source.reasons,
         )
 
-    visible_groups = selected_groups[:limit]
+    visible_groups = selected_groups if research_topology else selected_groups[:limit]
     relations = tuple(
         edge_detail(
             sorted(
@@ -156,6 +163,13 @@ def build_context_pack(
         )
         for group in visible_groups
     )
+    associations = []
+    if show_reference_associations and relations:
+        matches = projection.reference_association_view()
+        associations = [
+            item for row in relations
+            if (item := matches.reference_associations(row.id, limit=2)) is not None and item.matches
+        ]
     nodes = sorted(
         projection.nodes,
         key=lambda row: (
@@ -360,8 +374,12 @@ def build_context_pack(
         topology=PackTopology(
             nodes=tuple(nodes[:limit]),
             edges=relations,
+            reference_associations=tuple(associations[:4]),
+            omitted_reference_associations=max(0, len(associations) - 4),
             omitted_nodes=max(0, len(nodes) - limit),
-            omitted_edges=max(0, len(selected_groups) - limit),
+            omitted_edges=(sum(any(row.source.applicability is RelationApplicability.CURRENT
+                                   for row in group.rows) for group in projection.edges) - len(relations)
+                           if research_topology else len(selected_groups) - len(relations)),
         ),
         network_intents=derive_network_intents(task) if scoped_operations is None else (),
         evidence_summary=visible_evidence,
@@ -378,7 +396,7 @@ def build_context_pack(
         capability_transparency=capability_transparency,
         budget_stage=budget_stage,
         remaining_budget={
-            resource: budget.available(resource) for resource in sorted(budget.limits)
+            resource: wire_balance(budget.available(resource)) for resource in sorted(budget.limits)
         } if scoped_operations is None else {},
         read_feedback=read_feedback,
         observation_summary=summaries,
@@ -410,7 +428,7 @@ def _has_relation_conflict(group: EdgeQuery) -> bool:
     )
 
 
-def _selection_tokens(endpoint: TopologyObjectRef) -> set[str]:
+def _selection_tokens(endpoint: EndpointRef) -> set[str]:
     tokens = tuple(
         value for key, value in endpoint.identity.items()
         if key not in {"observation", "vrf", "afi_safi", "stage"}
@@ -422,51 +440,88 @@ def _selection_tokens(endpoint: TopologyObjectRef) -> set[str]:
 
 def _select_relation_groups(
     projection: TopologySelection, hints: set[str], requested: set[str],
-    recent: set[str], specific_hints: set[str],
+    recent: set[str], specific_hints: set[str], *, acquired: set[str] | None = None,
+    task_hints: set[str] | None = None, research: bool = False,
+    observers: set[str] | None = None,
+    route_scopes: set[tuple[str, str | None, str | None]] | None = None,
 ) -> list[EdgeQuery]:
-    direct, nearby = [], []
+    """Rank already authorized positive reports; selection is never route computation."""
+    acquired = acquired or set()
+    task_hints = task_hints or set()
+    addresses = set()
+    for value in task_hints | specific_hints:
+        try:
+            addresses.add(ip_address(value))
+        except ValueError:
+            pass
+    current = [g for g in projection.edges if any(
+        row.source.applicability is RelationApplicability.CURRENT for row in g.rows
+    )]
+    # Scope continuity is observer-local. An identical VRF name on another
+    # device (or the same address in another VRF) does not join two reports.
+    coverage, via, bindings, locality = set(), {}, set(), {}
+    observers = (observers or set()) | hints | task_hints
+    route_scopes = route_scopes or set()
+    for group in current:
+        detail = group.summary
+        report = detail.reported_target or detail.target_object
+        if detail.relation_type == "ROUTE_NEXT_HOP" and isinstance(report, RouteNextHopRef):
+            matching_observer = report.observer.casefold() in observers
+            matching_scope = any(device == report.observer.casefold() and vrf is not None
+                                 and vrf == report.routing_context and (iface is None or iface == report.out_interface)
+                                 for device, vrf, iface in route_scopes)
+            recent_source = any(recent.intersection((*row.source.evidence_refs, *row.source.observation_refs))
+                                for row in group.rows)
+            locality[detail.id] = (0 if matching_scope else 1 if matching_observer else
+                                   2 if detail.id in acquired or recent_source else 3)
+            if (not research or locality[detail.id] < 3) and any(
+                address in ip_network(report.prefix) for address in addresses
+            ):
+                coverage.add(detail.id)
+                bindings.update(detail.binding_refs)
+                if report.next_hop:
+                    via.setdefault((report.observer, report.routing_context), set()).add(ip_address(report.next_hop))
+
+    ranked = {}
     neighborhood = set()
-    directly_matched = set()
-    for group in projection.edges:
-        if not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows):
-            continue
-        endpoints = set(group.rows[0].key[1:])
-        explicit = any(row.source.edge_ref in requested for row in group.rows)
-        just_read = any(recent.intersection(row.source.evidence_refs) for row in group.rows)
-        summary = group.summary
-        related = bool(hints & (
-            _selection_tokens(summary.source_object) | _selection_tokens(summary.target_object)
-        ))
-        current = any(
-            row.source.applicability is RelationApplicability.CURRENT for row in group.rows
+    for group in current:
+        detail = group.summary
+        tokens = _selection_tokens(detail.source_object) | _selection_tokens(detail.target_object)
+        report = detail.reported_target or detail.target_object
+        explicit = detail.id in requested
+        corrected = _has_relation_conflict(group)
+        acquired_here = detail.id in acquired or any(recent.intersection((*row.source.evidence_refs, *row.source.observation_refs))
+                                                     for row in group.rows)
+        transit = isinstance(report, RouteNextHopRef) and any(
+            addr in ip_network(report.prefix) for addr in via.get((report.observer, report.routing_context), ())
         )
-        leads = any(
-            row.source.origin in (
-                RelationOrigin.USER_REPORTED, RelationOrigin.LAB_DECLARED,
-            ) for row in group.rows
-        )
-        if explicit or just_read or (related and (current or leads)):
-            direct.append(group)
-            directly_matched.add(group.rows[0].key)
-            neighborhood.update(endpoints)
-    for group in projection.edges:
-        if not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows):
+        specific = bool(specific_hints & tokens)
+        direct = bool(hints & tokens)
+        rib = isinstance(report, RouteNextHopRef)
+        # Outside research the existing item limit still applies. Inside it,
+        # unmatched bulk RIB rows remain queryable rather than consuming the
+        # whole wire merely because their capture just arrived.
+        if explicit: rank = 0
+        elif corrected: rank = 1
+        elif detail.id in coverage or detail.id in bindings: rank = 2
+        elif specific or transit: rank = 3
+        elif not rib and (direct or acquired_here): rank = 4
+        elif not research and (direct or acquired_here): rank = 5
+        else: continue
+        ranked[detail.id] = rank
+        neighborhood.update(group.rows[0].key[1:])
+    for group in current:
+        detail = group.summary
+        if detail.id in ranked or not neighborhood.intersection(group.rows[0].key[1:]):
             continue
-        if (
-            group.rows[0].key not in directly_matched
-            and neighborhood.intersection(group.rows[0].key[1:])
-            and any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows)
-        ):
-            nearby.append(group)
-    return sorted([*direct, *nearby], key=lambda group: (
-        not any(row.source.edge_ref in requested for row in group.rows),
-        not _has_relation_conflict(group),
+        if research and isinstance(detail.reported_target or detail.target_object, RouteNextHopRef):
+            continue
+        ranked[detail.id] = 6
+    return sorted((group for group in current if group.summary.id in ranked), key=lambda group: (
+        ranked[group.summary.id],
+        locality.get(group.summary.id, 1),
         not any(composition.unmet_premises for composition in group.summary.compositions),
-        not bool(specific_hints & (
-            _selection_tokens(group.summary.source_object) | _selection_tokens(group.summary.target_object)
-        )),
-        not any(row.source.applicability is RelationApplicability.CURRENT for row in group.rows),
-        not any(recent.intersection(row.source.evidence_refs) for row in group.rows),
+        not any(recent.intersection((*row.source.evidence_refs, *row.source.observation_refs)) for row in group.rows),
         group.rows[0].key,
         tuple(sorted(map(object_fingerprint, (
             group.rows[0].original_source, group.rows[0].original_target,

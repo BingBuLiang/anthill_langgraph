@@ -162,14 +162,14 @@ def test_topology_query_uses_shared_evidence_access():
         action = scoping_native_action("explore", args, state)
         assert action.kind == "INSPECT_EVIDENCE"
         assert action.request.operation == "query_topology"
-    goal = {"kind": "TOPOLOGICAL", "start": {"object_type": "DEVICE", "identity": {"device": "CE"}},
+    goal = {"kind": "STRUCTURAL", "start": {"object_type": "DEVICE", "identity": {"device": "CE"}},
             "target": {"object_type": "DEVICE", "identity": {"device": "ISP"}}, "max_hops": 3}
     path = scoping_native_action("explore", {"mode": "FIND_PATH", "path_query": goal}, state)
     assert path.request.root.path_query.max_hops == 3
     with pytest.raises(ModelCallFailed):
         scoping_native_action("explore", {"mode": "GET_RELATION_DETAIL"}, state)
     with pytest.raises(ModelCallFailed):
-        scoping_native_action("explore", {"mode": "FIND_PATH", "path_query": {"kind": "TOPOLOGICAL"}}, state)
+        scoping_native_action("explore", {"mode": "FIND_PATH", "path_query": {"kind": "STRUCTURAL"}}, state)
     with pytest.raises(ModelCallFailed) as failure:
         scoping_native_action("explore", {"operation": "reconstruct_path"}, state)
     assert failure.value.code == "HOST_BOUND_FIELD"

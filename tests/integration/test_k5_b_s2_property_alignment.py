@@ -360,7 +360,7 @@ async def test_retest01_rib_only_original_does_not_become_an_interface_address(
         for n in graph.nodes.values()
         if n.object.identity == {"device": CORE, "name": "Vlanif110"}
     ]
-    assert any(key.startswith("route_hints:") for key in node.attributes)
+    assert graph.route_observations(node.id)
     assert (
         not {"ip_address", "ip_addresses", "open:connected_prefix", "reported_ip_prefix"}
         & node.attributes.keys()

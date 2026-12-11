@@ -194,6 +194,7 @@ async def run_diagnosis(
             )
             if session.access is not None:
                 session.access.topology_devices = session.readable_devices
+                session.access.replay_commands = projector.exact_replay_commands
                 session.access.permits_observation = session.permits_relation_source
                 session.access.recall_rows = projector.recall_rows
                 session.access.topology_query_stamp = lambda: projector.topology_query_stamp(

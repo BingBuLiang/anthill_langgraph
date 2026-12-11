@@ -213,10 +213,21 @@ def test_scoping_fixed_64_record_boundary_does_not_change_verifier_default(tmp_p
     assert not (verifier_dir / "0033.json").exists()
 
 
-@pytest.mark.parametrize("invalid", [0, -1, True, 1.0, None])
+@pytest.mark.parametrize("invalid", [0, -1, True, 1.0])
 def test_private_archive_requires_a_positive_integer_record_limit(tmp_path, invalid):
     with pytest.raises(ValueError, match="positive integer"):
         LocalModelDebugArchive(tmp_path / "debug", "case/c0", None, max_records=invalid)
+
+
+def test_research_archive_unbounded_slots_does_not_bypass_byte_guard(tmp_path, monkeypatch):
+    root = tmp_path / "research"
+    sink = LocalModelDebugArchive(root, "case:c0", None, max_records=None)
+    assert sink.scoping_interaction_room() == (None, model_debug.MAX_RUN_BYTES)
+    result = sink.write_scoping_interaction("tool_outcome", {}, outcome())
+    size = (root / result["ref"]).stat().st_size
+    monkeypatch.setattr(model_debug, "MAX_RUN_BYTES", size + 1)
+    assert sink.scoping_interaction_room() == (None, 1)
+    assert sink.write_scoping_interaction("tool_outcome", {}, outcome()) == {"status": "RUN_LIMIT"}
 
 
 def test_larger_fixed_count_does_not_relax_record_or_run_byte_limit(tmp_path, monkeypatch):

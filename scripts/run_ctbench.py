@@ -218,7 +218,7 @@ async def _probe(
 async def _diagnose(
     args: argparse.Namespace, case: CTBenchCase, store: SQLiteDomainStore,
     config: dict[str, str | None], environment: CTBenchEnvironment, case_prefix: str,
-    *, scoping_only: bool = False, scoping_limits: ScopingLimits = INITIAL_SCOPING_LIMITS,
+    *, scoping_only: bool = False, scoping_research: bool = False, scoping_limits: ScopingLimits = INITIAL_SCOPING_LIMITS,
     quotas=DEFAULT_QUOTAS, wall_time_seconds: int = 600, stage_transport=None,
     gda_instructions: str | None = None,
 ) -> CaseRunResult:
@@ -250,7 +250,7 @@ async def _diagnose(
         ),
         domain_store=store,
         allow_model_raw_output=True, model_factory=backend,
-        scoping_only=scoping_only, scoping_limits=scoping_limits,
+        scoping_only=scoping_only, scoping_research=scoping_research, scoping_limits=scoping_limits,
         quotas=quotas, wall_time_seconds=wall_time_seconds,
         trace_action_tags=trace_action_tags_enabled(config),
     )

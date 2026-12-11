@@ -105,7 +105,7 @@ async def test_k5b_relation_meaning_and_field_owners_with_retest_bytes(tmp_path,
         if turn == 7:
             assert open_edges(feedback, "observed_neighbor_corroboration")
             return [("explore", {"mode": "FIND_PATH", "path_query": {
-                "kind": "TOPOLOGICAL", "start": canonical_interface(CLIENT, "eth0"),
+                "kind": "STRUCTURAL", "start": canonical_interface(CLIENT, "eth0"),
                 "target": canonical_interface(CORE, "Vlanif110"),
             }})]
         assert turn == 8

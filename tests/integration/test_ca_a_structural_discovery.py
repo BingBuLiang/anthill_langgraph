@@ -10,6 +10,8 @@ import openai
 import pytest
 import test_runtime_p01 as runtime
 from gda_fixtures import sdk_feedback
+from test_p3_s5_verification import s5 as s5
+from test_p3_s5_verification import sdk_role, working_windows
 from test_r1_multihop_integration import SEED, TRANSIT, _checked_wire, _environment, _observe
 
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
@@ -162,13 +164,13 @@ async def test_ca_a_archived_negative_prefix_reaches_production_wire(
     assert result.diagnostic_decision is None
     with store.transaction(write=False) as tx:
         topology = tx.topology(result.case_id)
-    assert not topology.edges
+    assert all(edge.relation_type == 'ROUTE_NEXT_HOP' for edge in topology.edges.values())
     if run == "run-01":
         [loopback] = [
             row for row in topology.nodes.values()
             if row.object.identity == {"device": AGG, "name": "InLoop0"}
         ]
-        assert loopback.attributes["route_hints:default"]
+        assert topology.route_observations(loopback.id)
 
 
 async def test_scoping_refines_an_address_from_delivered_material_after_empty_query(
@@ -183,7 +185,7 @@ async def test_scoping_refines_an_address_from_delivered_material_after_empty_qu
     find = ("explore", {"mode": "FIND_ADDRESS", "address": address, "routing_context": "blue"})
     relations = ("explore", {"mode": "GET_RELATIONS", "device": SEED})
     path = ("explore", {"mode": "FIND_PATH", "path_query": {
-        "kind": "TOPOLOGICAL", "start": {"object_type": "DEVICE", "identity": {"device": SEED}},
+        "kind": "STRUCTURAL", "start": {"object_type": "DEVICE", "identity": {"device": SEED}},
         "target": {"object_type": "DEVICE", "identity": {"device": peer}},
     }})
     turn = 0
@@ -258,3 +260,318 @@ async def test_scoping_refines_an_address_from_delivered_material_after_empty_qu
     }
     assert progress[3]["progress_effect"] == "INCREMENT"
     assert "COMMITTED_TOPOLOGY" in progress[4]["progress_basis"]
+
+
+async def test_gda_replay_catalog_counts_devices_outside_workbench_page(tmp_path, monkeypatch):
+    # The command directory and inventory are separately bounded views of
+    # the same authorized Case. None of these transit devices has been read.
+    devices = (SEED, *(f"TRANSIT_{index:02d}" for index in range(47)))
+    env = _environment({device: "Available in replay.\n" for device in devices})
+    monkeypatch.setattr(runtime, "LabEnvironment", lambda **_: env)
+    seen = []
+
+    def provider(messages, payload):
+        if messages[0]["content"].startswith("# Scoping Agent"):
+            return runtime.tools_reply("handoff", {
+                "sufficiency": "PARTIAL", "summary": "The transit path remains unknown.",
+                "unresolved": ["The next hop is not yet established."],
+            })
+        context = payload["context_pack"]
+        directory = context["authorized_investigation"]["static_replay"]
+        visible = directory["commands_by_device"]
+        assert set(visible) <= set(devices)
+        assert len(visible) == 12
+        assert directory["omitted_devices"] == len(devices) - len(visible)
+        assert directory["omitted_commands_by_device"] == {}
+        seen.append(directory)
+        return runtime.tools_reply("respond", {
+            "decision": "abstain", "summary": "No transit observation was collected.",
+        })
+
+    mock, errors = _checked_wire(provider, tmp_path)
+    result, store = await runtime.run_case(
+        tmp_path, monkeypatch, mock, operations={READ_CLI}, devices=devices,
+        scoping_limits=ScopingLimits(max_reads=2, max_calls=4, case_reserve=()),
+        first_action_batch=True,
+    )
+    if errors:
+        raise errors[0]
+    assert len(seen) == 1
+    assert result.diagnostic_decision == "abstain"
+    with store.transaction(write=False) as tx:
+        assert tx.observations(result.case_id) == ()
+
+
+@pytest.mark.parametrize("role", ["scoping", "gda"])
+async def test_explore_returns_authorized_replay_commands_before_topology_exists(
+    role, tmp_path, monkeypatch,
+):
+    from test_r1_multihop_integration import COMMAND
+
+    devices = (SEED, *(f"TRANSIT_{index:02d}" for index in range(47)))
+    target = devices[-1]
+    outside = "OUTSIDE_ASSIGNMENT"
+    env = _environment({device: "Mock capture.\n" for device in (*devices, outside)})
+    monkeypatch.setattr(runtime, "LabEnvironment", lambda **_: env)
+    seen = []
+    handoff = {
+        "sufficiency": "PARTIAL", "summary": "The transit path remains unknown.",
+        "unresolved": ["The next hop is not yet established."],
+    }
+
+    def provider(messages, payload):
+        scoping = messages[0]["content"].startswith("# Scoping Agent")
+        if role == "gda" and scoping:
+            return runtime.tools_reply("handoff", handoff)
+        context = payload["context_pack"]
+        if len(seen) == 0:
+            replay_catalog = context["authorized_investigation"]["static_replay"]
+            assert target not in replay_catalog["commands_by_device"]
+            assert all(row["object"]["identity"].get("device") != target
+                       for row in context.get("topology", {}).get("nodes", ()))
+        seen.append(payload)
+        if len(seen) == 1:
+            return runtime.tools_reply("explore", {"mode": "LIST_COMMANDS", "device": target})
+        feedback = sdk_feedback(messages)["call-0"]
+        if len(seen) == 2:
+            directory = (
+                feedback.get("evidence_access_feedback") or context["evidence_access_feedback"]
+            )
+            assert directory["status"] == "OK"
+            assert directory["coverage"] == "AUTHORIZED_STATIC_REPLAY_CATALOG"
+            assert directory["device"] == target and directory["commands"] == [COMMAND]
+            assert directory["new_knowledge"] is False and not directory.get("next_cursor")
+            return runtime.tools_reply("explore", {"mode": "LIST_COMMANDS", "device": outside})
+        assert "TOPOLOGY_DEVICE_OUTSIDE_SCOPE" in json.dumps([feedback, context])
+        assert "AUTHORIZED_STATIC_REPLAY_CATALOG" not in json.dumps(feedback)
+        if scoping:
+            return runtime.tools_reply("handoff", handoff)
+        return runtime.tools_reply("respond", {
+            "decision": "abstain", "summary": "No transit observation was collected.",
+        })
+
+    mock, errors = _checked_wire(provider, tmp_path)
+    result, store = await runtime.run_case(
+        tmp_path, monkeypatch, mock, operations={READ_CLI}, devices=devices,
+        scoping_limits=ScopingLimits(max_reads=2, max_calls=5, case_reserve=()),
+        first_action_batch=True, scoping_only=role == "scoping",
+    )
+    if errors:
+        raise errors[0]
+    assert len(seen) == 3
+    [summary] = runtime.events(result, "scoping_result")
+    assert summary["physical_reads"] == 0
+    with store.transaction(write=False) as tx:
+        assert not tx.observations(result.case_id)
+
+
+async def test_q37_lldp_and_rib_reach_gda_as_typed_candidates(tmp_path, monkeypatch):
+    from ctbench_p2_inputs import StaticReplay, user_payload
+
+    capture_root = QUESTION.parent / "37"
+    catalog = capture_commands(capture_root)
+    core, firewall = "Core_SW_01", "FW_02"
+    lldp, addresses = "display lldp neighbor brief", "display ip interface brief"
+    rib, interfaces = "display ip routing-table", "display interface brief"
+    ospf = "display ospf peer"
+    captures = {
+        (device, command): (capture_root / device / filename).read_bytes().decode()
+        for device, command, filename in (
+            (core, lldp, "display_lldp_neighbor_brief.txt"),
+            (core, rib, "display_ip_routing-table.txt"),
+            (core, ospf, "display_ospf_peer.txt"),
+            (firewall, addresses, "display_ip_interface_brief.txt"),
+            (firewall, interfaces, "display_interface_brief.txt"),
+            (firewall, ospf, "display_ospf_peer.txt"),
+        )
+    }
+    names = {device.upper(): device for device, _ in captures}
+    replay = StaticReplay({
+        (device, command): json.dumps({
+            "status": "success", "device_name": device, "command_executed": command, "result": raw,
+        }).encode()
+        for (device, command), raw in captures.items()
+    }, question_number=37, devices=tuple(names.get(device, device) for device in catalog))
+    wire = []
+    errors = []
+    seen = {}
+    route_query = {"mode": "FIND_PATH", "path_query": {
+        "kind": "ROUTE_CANDIDATE", "routing_context": "default", "destination": "114.114.114.114",
+        "start": {"object_type": "DEVICE", "identity": {"device": core.upper()}},
+    }}
+
+    def peer_view(edges):
+        [edge] = [row for row in edges if (
+            row.get("reported_target") or row["target_object"]
+        ).get("reported_device") == firewall]
+        assert edge["relation_type"] == "NEIGHBOR_REPORTED" and edge["basis"] == "REPORTED"
+        return edge
+
+    def check_route(row, *, resolved=False):
+        assert row["completeness"] == "PARTIAL" and not row.get("paths")
+        [route] = [entry for entry in row["route_candidates"] if entry["report"]["prefix"] == "0.0.0.0/0"]
+        assert route["report"]["next_hop"] == "10.1.200.5"
+        assert route["resolution"] == ("RESOLVED" if resolved else "UNRESOLVED")
+        if resolved:
+            assert route["resolved_endpoint"]["identity"] == {"device": firewall, "name": "Eth-Trunk3"}
+            assert route["binding_refs"]
+        return route["report_ref"]
+
+    def provider(request):
+        try:
+            body = json.loads(request.content)
+            wire.append(body)
+            payload = user_payload(body)
+            turn = len(wire)
+            topology = payload["context_pack"].get("topology", {})
+            if turn == 1:
+                return runtime.tools_reply("observe", {
+                    "device": core.upper(), "command": lldp, "purpose": "Look for CORE neighbor reports.",
+                }, ("observe", {
+                    "device": core.upper(), "command": rib, "purpose": "Check the reported route candidates.",
+                }), ("observe", {
+                    "device": core.upper(), "command": ospf, "purpose": "Observe CORE's scoped OSPF peers.",
+                }))
+            if turn == 2:
+                assert any("GE1/0/9" in row["text"] and firewall in row["text"]
+                           for row in payload.get("evidence_working_set", ()))
+                return runtime.tools_reply(
+                    "explore", {"mode": "GET_NEIGHBORS", "device": core.upper()},
+                    ("explore", {"mode": "LIST_COMMANDS", "device": firewall}),
+                    ("explore", route_query),
+                )
+            if turn == 3:
+                feedback = sdk_feedback(body["messages"])
+                directory = feedback["call-1"]["evidence_access_feedback"]
+                peer = peer_view(feedback["call-0"]["evidence_access_feedback"]["edges"])
+                seen["peer"] = peer["id"]
+                assert peer["resolution"] == "UNRESOLVED"
+                assert peer["target_object"]["kind"] == "REPORTED_ENDPOINT"
+                assert "object_type" not in peer["target_object"]
+                assert peer["target_object"]["local_interface"] == "GE1/0/9"
+                assert not any(node["object"]["identity"].get("device") == firewall
+                               for node in topology["nodes"])
+                seen["route"] = check_route(feedback["call-2"]["evidence_access_feedback"]["path_result"])
+                assert directory["device"] == firewall
+                assert {addresses, interfaces, ospf} <= set(directory["commands"])
+                return runtime.tools_reply("observe", {
+                    "device": firewall, "command": addresses, "purpose": "Check the reported interface IPs.",
+                }, ("observe", {
+                    "device": firewall, "command": interfaces, "purpose": "Verify the reported peer interface.",
+                }), ("observe", {
+                    "device": firewall, "command": ospf, "purpose": "Check the independently reported reverse peer.",
+                }))
+            if turn == 4:
+                assert any("Eth-Trunk3" in row["text"] and "10.1.200.5/30" in row["text"]
+                           for row in payload.get("evidence_working_set", ()))
+                return runtime.tools_reply(
+                    "explore", {"mode": "GET_NEIGHBORS", "device": core.upper()},
+                    ("explore", route_query),
+                )
+            if turn == 5:
+                peer = peer_view(
+                    sdk_feedback(body["messages"])["call-0"]["evidence_access_feedback"]["edges"],
+                )
+                assert peer["id"] == seen["peer"] and peer["resolution"] == "RESOLVED"
+                assert peer["target_object"]["identity"]["device"] == firewall
+                assert peer["binding_refs"]
+                assert peer["reported_target"]["kind"] == "REPORTED_ENDPOINT"
+                candidate = sdk_feedback(body["messages"])["call-1"]["evidence_access_feedback"]["path_result"]
+                assert check_route(candidate, resolved=True) == seen["route"]
+                return runtime.tools_reply("handoff", {
+                    "sufficiency": "PARTIAL",
+                    "summary": "CORE reports a firewall neighbor; FW_02 reports the .5 address.",
+                    "unresolved": ["Actual packet forwarding and policy behavior remain unobserved."],
+                })
+            assert body["messages"][0]["content"].startswith("# General Diagnosis Agent")
+            if turn == 6:
+                report = peer_view(topology["edges"])
+                assert report["id"] == seen["peer"] and report["resolution"] == "RESOLVED"
+                assert report["id"] in payload["context_pack"]["scoping_result"]["topology_refs"]
+                return runtime.tools_reply("explore", route_query)
+            assert turn == 7
+            candidate = payload["context_pack"]["evidence_access_feedback"]["path_result"]
+            assert check_route(candidate, resolved=True) == seen["route"]
+            return runtime.tools_reply("respond", {
+                "decision": "abstain", "summary": "Scoped RIB evidence does not prove actual forwarding.",
+            })
+        except Exception as exc:
+            errors.append(exc)
+            raise
+
+    sdk = openai.AsyncOpenAI
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: sdk(
+        **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
+    ))
+    store = SQLiteDomainStore(tmp_path / "q37-catalog.sqlite3")
+    result = await _diagnose(
+        Namespace(model="deepseek-flash"), CTBenchCase.load(QUESTION), store,
+        {"OPENAI_API_KEY": "fixture", "OPENAI_BASE_URL": "https://fixture.invalid/v1"},
+        CTBenchEnvironment(replay, 37, catalog), "case:p1-q37-catalog:",
+    )
+    for turn, request in enumerate(wire, start=1):
+        (tmp_path / f"sdk-{turn:02d}.json").write_text(json.dumps(request))
+    if errors:
+        raise errors[0]
+    assert replay.reads == [
+        (core, lldp), (core, rib), (core, ospf), (firewall, addresses), (firewall, interfaces),
+        (firewall, ospf),
+    ]
+    [handoff] = runtime.events(result, "scoping_result")
+    assert handoff["outcome"] == "PARTIAL" and handoff["physical_reads"] == 6
+    assert result.diagnostic_decision == "abstain"
+    with store.transaction(write=False) as tx:
+        assert len(tx.observations(result.case_id)) == 6
+        graph = tx.topology(result.case_id)
+        report = graph.edges[seen["peer"]]
+        assert report.id in handoff["topology_refs"] and report.source in handoff["topology_refs"]
+        assert report.target.reported_interface == "GigabitEthernet1/0/1"
+        assert any(binding.resolves == report.id for binding in graph.edges.values())
+        assert graph.edges[seen["route"]].target.next_hop == "10.1.200.5"
+        assert any(binding.resolves == seen["route"] for binding in graph.edges.values())
+        assert not any(edge.relation_type == "PHYSICAL_LINK" for edge in graph.edges.values())
+
+
+async def test_hva_replay_command_discovery_respects_assignment(s5, tmp_path):
+    from dataclasses import replace
+
+    fixture = s5.synthetic_fixture("atomic")
+    other = "OTHER_ROUTER"
+    fixture = replace(
+        fixture, catalog=fixture.catalog | {other: (s5.INITIAL_COMMAND,)},
+        replies=fixture.replies | {
+            (other, s5.INITIAL_COMMAND): json.dumps({
+                "status": "success", "device_name": other, "command_executed": s5.INITIAL_COMMAND,
+                "result": "Unused replay capture outside the HVA Assignment.",
+            }).encode(),
+        },
+    )
+    phases = []
+
+    def hva(turn, payload, tools):
+        phases.append(turn)
+        if turn == 1:
+            assert "explore" in tools
+            return [("explore", {"mode": "LIST_COMMANDS", "device": s5.DEVICE})]
+        wire, _ = list(sdk_role(tmp_path / "catalog-hva", "# Hypothesis Verification Agent"))[-1]
+        feedback = payload.get("evidence_access_feedback") or next(
+            row["evidence_access_feedback"] for row in sdk_feedback(wire["messages"]).values()
+            if "evidence_access_feedback" in row
+        )
+        if turn == 2:
+            assert feedback["device"] == s5.DEVICE
+            assert feedback["commands"] == [s5.INITIAL_COMMAND]
+            return [("explore", {"mode": "LIST_COMMANDS", "device": other})]
+        assert turn == 3 and feedback["code"] == "TOPOLOGY_DEVICE_OUTSIDE_SCOPE"
+        assert "commands" not in feedback
+        [window] = working_windows(payload, s5.INITIAL_COMMAND)
+        return [("report", {
+            "status": "SUPPORTED", "basis_refs": [window["evidence_ref"]],
+            "rationale": "The named peer is recorded in Init by the original observation.",
+        })]
+
+    result, _ = await s5.run(fixture, tmp_path / "catalog-hva", offline_hva=hva)
+    assert phases == [1, 2, 3]
+    assert not runtime.events(result, "verification_read")
+    [report] = runtime.events(result, "verification_report")
+    assert report["conclusion"] == "SUPPORTED"

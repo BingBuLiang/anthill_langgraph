@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 from pydantic import JsonValue, ValidationError
 
+from anthill.case.budget import wire_balance
 from anthill.case.orchestration.diagnosis_read import (
     AdmittedDiagnosisRead,
     DiagnosisReadAlreadyObserved,
@@ -369,7 +370,7 @@ class DiagnosisReadCoordinator:
                     "remaining_network_reads": (
                         host.remaining_budget(assignment).get(BudgetResource.NETWORK_READ.value, 0)
                         if host is not None and assignment is not None
-                        else session.budget.available(BudgetResource.NETWORK_READ)
+                        else wire_balance(session.budget.available(BudgetResource.NETWORK_READ))
                     ),
                 },
                 commit=persist_reuse if scope != session.scope else None,
@@ -447,6 +448,8 @@ class DiagnosisReadCoordinator:
 
         before = session.network_context
         topology = before.ingest(derivation.relations, attributes=attributes, locate=locate)
+        if topology is not before:
+            topology = topology.bind_corroborated_endpoints(session.inventory.devices, locate)
         successor = session.case.advance(CaseStatus.RUNNING)
         physical_reads = (
             feedback.adapter_calls if feedback.physical_reads is None else feedback.physical_reads
@@ -509,7 +512,7 @@ class DiagnosisReadCoordinator:
                     "remaining_network_reads": (
                         host.remaining_budget(assignment).get(BudgetResource.NETWORK_READ.value, 0)
                         if host is not None and assignment is not None
-                        else session.budget.available(BudgetResource.NETWORK_READ)
+                        else wire_balance(session.budget.available(BudgetResource.NETWORK_READ))
                     ),
                 },
                 commit=persist_read,

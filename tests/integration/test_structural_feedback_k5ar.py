@@ -53,17 +53,20 @@ async def test_actual_native_validation_feedback_and_parser_reuse(tmp_path, monk
         }
         if turn == 2:
             parser_feedback = current[f"{call_id}0"]["committed_parser_updates"]
-            nodes = parser_feedback["nodes"]
-            assert 0 < len(nodes["examples"]) <= min(4, nodes["count"])
-            assert all(set(row) == {"id", "category", "fields"} for row in nodes["examples"])
-            sample = next(row for row in nodes["examples"] if row["category"] == "INTERFACE"
-                          and "route_hints" in row["fields"])
+            edges = parser_feedback["edges"]
+            assert 0 < len(edges["examples"]) <= 4
+            assert all(set(row) == {"id", "category", "fields"} for row in edges["examples"])
+            sample = next(row for row in edges["examples"] if row["category"] == "ROUTE_NEXT_HOP")
             update_ref = sample["id"]
-            assert nodes["query"] == {"tool": "explore", "mode": "GET_NODE", "ref_field": "node_ref"}
-            assert all(secret not in json.dumps(nodes) for secret in (
-                "10.1.200.5", "route_hints:default", "cli-topology-v1:", "producer", "locators",
+            assert edges["query"] == {
+                "tool": "explore", "mode": "GET_RELATION_DETAIL", "ref_field": "relation_ref",
+            }
+            assert all(secret not in json.dumps(edges) for secret in (
+                "10.1.200.5", "cli-topology-v1:", "producer", "locators",
             ))
-            return [oversized(valid, 6), ("explore", {"mode": "GET_NODE", "node_ref": update_ref})]
+            return [oversized(valid, 6), ("explore", {
+                "mode": "GET_RELATION_DETAIL", "relation_ref": update_ref,
+            })]
         if turn in {3, 4, 5}:
             result = current[f"{call_id}0"]
             count = {3: 6, 4: 7, 5: 0}[turn]
@@ -118,8 +121,8 @@ async def test_actual_native_validation_feedback_and_parser_reuse(tmp_path, monk
     ]
     assert privately_supplied_key not in json.dumps(result.diagnosis_trace)
     with store.transaction(write=False) as tx:
-        node = tx.topology(result.case_id).nodes[update_ref]
-        assert node.attributes["route_hints:default"]
+        edge = tx.topology(result.case_id).edges[update_ref]
+        assert edge.relation_type == "ROUTE_NEXT_HOP"
         assert not runtime.events(result, "scoping_structural_assertion_committed")
 
 

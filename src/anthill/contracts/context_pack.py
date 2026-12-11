@@ -20,7 +20,7 @@ from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.intent import NetworkIntent
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ArchiveStatus, NormalizationStatus, RawOutputRef
-from anthill.contracts.relations import TopologyNode
+from anthill.contracts.relations import ReferenceAssociations, TopologyNode
 from anthill.contracts.scopes import ScopeReadiness
 from anthill.contracts.scoping import ScopingResult, TopologyEdgeDetail
 
@@ -80,6 +80,8 @@ class PackTopology(StrictModel):
     edges: tuple[TopologyEdgeDetail, ...] = ()
     omitted_nodes: int = 0
     omitted_edges: int = 0
+    reference_associations: tuple[ReferenceAssociations, ...] = ()
+    omitted_reference_associations: int = 0
 
 
 class EvidenceSummary(StrictModel):
@@ -391,7 +393,7 @@ class ContextPack(StrictModel):
     capability_transparency: PackCapabilityTransparency = PackCapabilityTransparency()
     """L1 能力透明投影：区分模型可表达 / 适配器可读 / 策略允许 / 案例已观察到。"""
     budget_stage: Literal["INITIALIZATION", "VERIFICATION"]
-    remaining_budget: dict[BudgetResource, int]
+    remaining_budget: dict[BudgetResource, int | None]
     read_feedback: ReadFeedback | None = None
     authorized_investigation: dict[str, JsonValue] = {}
     observation_summary: tuple[ObservationSummary, ...] = ()

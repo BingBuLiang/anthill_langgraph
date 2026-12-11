@@ -312,7 +312,7 @@ def test_p1c_path_honors_joint_time_and_bounds():
     b = lldp("B", "b2", "C", "c1", observed_at=NOW + timedelta(minutes=2))
     _, projection = project_lldp((a, b), (inventory((a, "B", "b1", "B"), (b, "C", "c1", "C")),))
     goal = PathQuery.model_validate({
-        "kind": "TOPOLOGICAL",
+        "kind": "STRUCTURAL",
         "start": {"object_type": "DEVICE", "identity": {"device": "C"}},
         "target": {"object_type": "DEVICE", "identity": {"device": "A"}},
     })
@@ -337,13 +337,12 @@ def test_p1c_same_name_without_attestation_never_joins():
     b = lldp("B", "b2", "C", "c1")
     _, projection = project_lldp((a, b), (inventory((b, "C", "c1", "C")),))
     goal = PathQuery.model_validate({
-        "kind": "TOPOLOGICAL",
+        "kind": "STRUCTURAL",
         "start": {"object_type": "DEVICE", "identity": {"device": "A"}},
         "target": {"object_type": "DEVICE", "identity": {"device": "C"}},
     })
     partial = reconstruct_path(goal, projection, lambda _: None)
-    assert partial.completeness == "PARTIAL"
-    assert len(partial.paths[0].hops) == 1 and not partial.paths[0].reaches_target
+    assert partial.completeness == "UNKNOWN" and not partial.paths
     assert any(gap.reason == "IDENTITY_GAP" for gap in partial.gaps)
 
 
@@ -357,7 +356,7 @@ def test_p1_observed_reciprocal_path_retains_sources_and_operational_uncertainty
         (a, b), (inventory((a, "B", "b1", "B"), (b, "A", "a1", "A")),)
     )
     goal = PathQuery.model_validate({
-        "kind": "TOPOLOGICAL",
+        "kind": "STRUCTURAL",
         "start": {"object_type": "DEVICE", "identity": {"device": "A"}},
         "target": {"object_type": "DEVICE", "identity": {"device": "B"}},
     })
@@ -372,10 +371,9 @@ def test_p1_observed_reciprocal_path_retains_sources_and_operational_uncertainty
     assert result.paths[0].root_observation_count == 2
 
     behavior = reconstruct_path(
-        goal.model_copy(update={"kind": PathKind.BEHAVIOR_CANDIDATE}), projection, lambda _: None
+        goal.model_copy(update={"kind": PathKind.DATA_DERIVED}), projection, lambda _: None
     )
-    assert behavior.completeness == "PARTIAL"
-    assert behavior.paths[0].reaches_target
+    assert behavior.completeness == "UNKNOWN" and not behavior.paths
     assert any(gap.reason == "CAPABILITY_GAP" for gap in behavior.gaps)
     assert behavior.operational_status == "UNVERIFIED"
 
@@ -429,7 +427,7 @@ def test_physical_paths_keep_alternatives_when_forwarding_is_unknown():
         ),),
     )
     goal = PathQuery.model_validate({
-        "kind": "TOPOLOGICAL",
+        "kind": "STRUCTURAL",
         "start": {"object_type": "DEVICE", "identity": {"device": "A"}},
         "target": {"object_type": "DEVICE", "identity": {"device": "B"}},
         "max_paths": 5,
@@ -439,9 +437,9 @@ def test_physical_paths_keep_alternatives_when_forwarding_is_unknown():
     assert any(a_to_b.observation_id in path.hops[0].observation_refs for path in physical.paths)
     assert any(c_to_b.observation_id in hop.observation_refs for path in physical.paths for hop in path.hops)
     forwarding = reconstruct_path(
-        goal.model_copy(update={"kind": PathKind.BEHAVIOR_CANDIDATE}), projection, lambda _: None,
+        goal.model_copy(update={"kind": PathKind.DATA_DERIVED}), projection, lambda _: None,
     )
-    assert forwarding.completeness == "PARTIAL" and forwarding.operational_status == "UNVERIFIED"
+    assert forwarding.completeness == "UNKNOWN" and forwarding.operational_status == "UNVERIFIED"
     assert any(gap.reason == "CAPABILITY_GAP" for gap in forwarding.gaps)
     assert not any(hop.end is not None and hop.end.identity.get("device") == "unattested"
                    for path in forwarding.paths for hop in path.hops)
@@ -472,7 +470,7 @@ def test_path_no_physical_connectivity_for_logical_configuration():
                       target_object=right, material=declared)
         for kind, left, right in pairs
     ))
-    goal = PathQuery(kind="TOPOLOGICAL", start=endpoint("DEVICE", "A"), target=endpoint("DEVICE", "B"))
+    goal = PathQuery(kind="STRUCTURAL", start=endpoint("DEVICE", "A"), target=endpoint("DEVICE", "B"))
 
     def path(topology):
         selection = select_topology(
@@ -507,9 +505,9 @@ def test_path_state_budget_and_required_target(monkeypatch):
     ),))
     start = ObjectRef(object_type="DEVICE", identity={"device": "A"})
     with pytest.raises(ValidationError, match="Provide either target"):
-        PathQuery(kind="TOPOLOGICAL", start=start)
+        PathQuery(kind="STRUCTURAL", start=start)
     goal = PathQuery(
-        kind="TOPOLOGICAL", start=start, target=ObjectRef(object_type="DEVICE", identity={"device": "X"}),
+        kind="STRUCTURAL", start=start, target=ObjectRef(object_type="DEVICE", identity={"device": "X"}),
     )
     monkeypatch.setattr(path_reconstruction, "_MAX_STATES", 1)
     limited = path_reconstruction.reconstruct_path(goal, selection, lambda _: None)
@@ -537,7 +535,7 @@ def test_path_refuses_proposal_only_and_preserves_independent_current_support():
         TopologySource(origin=RelationOrigin.AGENT_PROPOSED, refs=(f"observation:{source.observation_id}",)),
     )
     goal = PathQuery(
-        kind=PathKind.TOPOLOGICAL,
+        kind=PathKind.STRUCTURAL,
         start=ObjectRef(object_type="DEVICE", identity={"device": "A"}),
         target=ObjectRef(object_type="DEVICE", identity={"device": "B"}),
     )
@@ -558,10 +556,11 @@ def test_path_refuses_proposal_only_and_preserves_independent_current_support():
         mode="GET_RELATIONS", device="A", relation_type=None, offset=0, edge_ref=None,
     )
     assert [item.origin for item in visible.sources] == [RelationOrigin.AGENT_PROPOSED]
-    for kind in (PathKind.TOPOLOGICAL, PathKind.BEHAVIOR_CANDIDATE):
+    for kind in (PathKind.STRUCTURAL, PathKind.DATA_DERIVED):
         path = reconstruct_path(goal.model_copy(update={"kind": kind}), proposal_only, ledger.get)
         assert path.completeness == "UNKNOWN" and not path.paths
-        assert any(gap.reason == "EVIDENCE_GAP" for gap in path.gaps)
+        expected = "EVIDENCE_GAP" if kind is PathKind.STRUCTURAL else "CAPABILITY_GAP"
+        assert any(gap.reason == expected for gap in path.gaps)
         assert path.operational_status == "UNVERIFIED"
 
 
@@ -597,7 +596,7 @@ def test_proposed_alias_cannot_veto_independently_supported_path():
     assert "UNQUALIFIED_IDENTITY_CONFLICT" in proposed.reasons
     for target, completeness in (("B", "COMPLETE"), ("C", "PARTIAL")):
         result = reconstruct_path(PathQuery(
-            kind="TOPOLOGICAL", start=ObjectRef(object_type="DEVICE", identity={"device": "A"}),
+            kind="STRUCTURAL", start=ObjectRef(object_type="DEVICE", identity={"device": "A"}),
             target=ObjectRef(object_type="DEVICE", identity={"device": target}),
         ), projection, ledger.get)
         assert result.completeness == completeness
@@ -666,7 +665,7 @@ def test_open_association_is_citable_in_authorized_queries_without_path_or_addre
         mode="GET_RELATIONS", device="A", relation_type=None, offset=0, edge_ref=None,
     )
     assert visible.find_interface_address("192.0.2.8", None, None) == []
-    for kind in (PathKind.TOPOLOGICAL, PathKind.BEHAVIOR_CANDIDATE):
+    for kind in (PathKind.STRUCTURAL, PathKind.DATA_DERIVED):
         result = reconstruct_path(PathQuery(kind=kind, start=device_a.object, target=device_b.object),
                                   visible, lambda _: None)
         assert result.completeness == "UNKNOWN" and not result.paths
@@ -690,7 +689,7 @@ def test_inline_routes_prune_only_affected_support_and_project_no_private_locato
 
     from anthill.case.evidence_access import EvidenceAccess
     from anthill.contracts.evidence_access import QueryTopologyAction
-    from anthill.contracts.relations import RouteHintItem, RouteHintValue, TopologySource
+    from anthill.contracts.relations import SourcedRouteObservation, RouteObservation, TopologySource
     from anthill.diagnosis.agents.native_tools import project_topology_material
 
     first = lldp("A", "a1", "B", "b1")
@@ -708,8 +707,8 @@ def test_inline_routes_prune_only_affected_support_and_project_no_private_locato
     graph = TopologyPool(case_id=CASE)
     node = graph.put_node(ObjectRef(object_type="INTERFACE", identity={"device": "A", "name": "a1"}), parsed)
     for prefix, material in (("0.0.0.0/0", agent), ("192.0.2.0/24", parsed)):
-        graph.put_route_hint(node.id, "route_hints:default", RouteHintItem(
-            value=RouteHintValue(prefix=prefix, routing_context="default", out_interface="a1"),
+        graph.put_route_observation(node.id, SourcedRouteObservation(
+            value=RouteObservation(prefix=prefix, routing_context="default", out_interface="a1"),
             sources=(material,),
         ))
 
@@ -724,16 +723,14 @@ def test_inline_routes_prune_only_affected_support_and_project_no_private_locato
 
     full = project(first_available=True)
     surviving = project(first_available=False)
-    hints = "route_hints:default"
-    assert [r["value"]["prefix"] for r in full.nodes[0].attributes[hints]] == ["0.0.0.0/0", "192.0.2.0/24"]
-    assert [r["value"]["prefix"] for r in surviving.nodes[0].attributes[hints]] == ["192.0.2.0/24"]
+    assert {row.summary.target_object.prefix for row in full.edges} == {
+        "0.0.0.0/0", "192.0.2.0/24",
+    }
+    assert [row.summary.target_object.prefix for row in surviving.edges] == ["192.0.2.0/24"]
     assert surviving.nodes[0].id == full.nodes[0].id == node.id
     assert surviving.citation_basis() != full.citation_basis()
-    view = {"node": full.nodes[0].model_dump(mode="json")}
+    view = {"edges": [row.summary.model_dump(mode="json") for row in full.edges]}
     project_topology_material(view)
-    assert view["node"]["attributes"][hints][0]["sources"] == [
-        {"origin": "AGENT_PROPOSED", "validation": {"rule": "cli_route_record:v1", "fields": ["prefix"]}},
-    ]
     assert "span:route-wrapper" not in str(view) and "private-actor" not in str(view)
     assert first_line not in str(view) and second_line not in str(view)
 
@@ -741,13 +738,11 @@ def test_inline_routes_prune_only_affected_support_and_project_no_private_locato
     access.relations = lambda: full
     access.topology_devices = lambda: frozenset({"A"})
     access._presented = set()
-    feedback = access._topology(
-        QueryTopologyAction(operation="query_topology", mode="GET_NODE", node_ref=node.id), "test", 0,
-    )
-    assert feedback["node"]["attributes"] == view["node"]["attributes"]
-    assert feedback["node"]["version_ref"].startswith(node.id + "@")
+    feedback = access._topology(QueryTopologyAction(
+        operation="query_topology", mode="GET_RELATIONS", device="A",
+        relation_type="ROUTE_NEXT_HOP",
+    ), "test", 0)
+    assert {row["target_object"]["prefix"] for row in feedback["edges"]} == {
+        "0.0.0.0/0", "192.0.2.0/24",
+    }
     assert "private-actor" not in str(feedback) and first_line not in str(feedback)
-    assert access.topology_progress(feedback, confirm=True)
-    additional_support = deepcopy(feedback)
-    additional_support["node"]["attributes"][hints][0]["sources"].append({"origin": "OBSERVATION_DERIVED"})
-    assert not access.topology_progress(additional_support)

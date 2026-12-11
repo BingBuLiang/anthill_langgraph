@@ -25,7 +25,7 @@ from anthill.case.references import ReferenceIssue
 from anthill.contracts.case import OutputSpec, TaskContract
 from anthill.contracts.diagnosis import DiagnosisResult, FaultAnchor, ResponseAnchor
 from anthill.contracts.enums import CaseStatus
-from anthill.contracts.relations import RELATION_SPECS, OpenTopologyObject, TopologyObjectRef
+from anthill.contracts.relations import RELATION_SPECS, EndpointRef, OpenTopologyObject
 from anthill.contracts.scopes import InvestigationScope
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.context import TopologyPool
@@ -157,13 +157,13 @@ def _network_context_lines(
     return lines
 
 
-def _ref_line(ref: TopologyObjectRef) -> str:
+def _ref_line(ref: EndpointRef) -> str:
     r"""把一个对象引用渲染成 `TYPE(key=value, ...)`；缺失的身份键不补。"""
     identity = ", ".join(f"{key}={value}" for key, value in sorted(ref.identity.items()))
     if isinstance(ref, OpenTopologyObject):
         scope = ", ".join(f"{key}={value}" for key, value in sorted(ref.scope.items()))
         return f"open:{ref.domain_type}({identity})" + (f" [{scope}]" if scope else "")
-    return f"{ref.object_type.value}({identity})"
+    return f"{ref.object_type.value if ref.object_type else 'UNRESOLVED'}({identity})"
 
 
 def _intent_lines(task: TaskContract) -> list[str]:

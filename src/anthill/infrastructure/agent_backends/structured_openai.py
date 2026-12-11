@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, JsonValue, ValidationError
 from pydantic_core import to_json
 
-from anthill.case.budget import BudgetLedger
+from anthill.case.budget import BudgetLedger, wire_balance
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.contracts.enums import BudgetResource
 from anthill.diagnosis.agents.exceptions import AgentBackendUnavailable, ModelCallFailed
@@ -222,21 +222,21 @@ class OpenAIStructuredModel:
         self._call_count = 0
 
     def store_scoping_interaction(
-        self, kind: str, binding: dict, payload: dict, *, max_records: int,
+        self, kind: str, binding: dict, payload: dict, *, max_records: int | None,
     ) -> dict:
         """Write scoped public exchange data to the existing private archive boundary."""
         archive = self._private_scoping_archive(max_records)
         return ({"status": "ARCHIVE_UNAVAILABLE"} if archive is None
                 else archive.write_scoping_interaction(kind, binding, payload))
 
-    def _private_scoping_archive(self, max_records: int) -> LocalModelDebugArchive | None:
+    def _private_scoping_archive(self, max_records: int | None) -> LocalModelDebugArchive | None:
         if self._scoping_archive is None:
             self._scoping_archive = scoping_interaction_archive(
                 self._trace, self._api_key, max_records=max_records,
             )
         return self._scoping_archive
 
-    def scoping_interaction_room(self, *, max_records: int) -> tuple[int, int]:
+    def scoping_interaction_room(self, *, max_records: int | None) -> tuple[int | None, int]:
         """No archive (for example no Case store) has no writable capacity."""
         archive = self._private_scoping_archive(max_records)
         return (0, 0) if archive is None else archive.scoping_interaction_room()
@@ -311,7 +311,7 @@ class OpenAIStructuredModel:
                     raise
                 self._trace.append("llm_retry", {
                     "role": role, "attempt": attempt + 1, "delay_seconds": delay,
-                    "code": exc.code, "remaining_calls": self.remaining_calls(),
+                    "code": exc.code, "remaining_calls": wire_balance(self.remaining_calls()),
                 })
                 await sleep(delay)
                 if delivery and delivery.retry:
@@ -766,7 +766,7 @@ class OpenAIStructuredModel:
                     } else None,
                     "usage": usage,
                     "elapsed_seconds": round(monotonic() - started, 3),
-                    "remaining_calls": self.remaining_calls(),
+                    "remaining_calls": wire_balance(self.remaining_calls()),
                     **({"detail": list(failure.detail)} if failure and failure.detail else {}),
                     **debug,
                 })

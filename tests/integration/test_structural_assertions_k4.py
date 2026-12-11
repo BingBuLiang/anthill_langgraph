@@ -285,7 +285,7 @@ async def test_k4_c07_real_ospf_submits_with_new_actor_receipts_and_reaches_gda(
     fw = locus(FW, "interface", "Eth-Trunk2")
     relations = {"mode": "GET_RELATIONS", "relation_type": f"open:{C07_RELATION}"}
     path = {"mode": "FIND_PATH", "path_query": {
-        "kind": "TOPOLOGICAL", "start": canonical_interface(CORE, "Vlanif201"),
+        "kind": "STRUCTURAL", "start": canonical_interface(CORE, "Vlanif201"),
         "target": canonical_interface(FW, "Eth-Trunk2"),
     }}
 
@@ -506,7 +506,7 @@ async def test_k4_mixed_known_true_false_withheld_and_unanticipated_open_relatio
     assert all(node.object.identity.get("local_id") != "Withheld-Meter" for node in graph.nodes.values())
     [interface] = [row for row in graph.nodes.values()
                    if row.object.identity == {"device": CORE, "name": "Vlanif202"}]
-    routes = [item["value"] for item in interface.attributes["route_hints:default"]]
+    routes = [row.value.model_dump() for row in graph.route_observations(interface.id)]
     assert any(item["prefix"] == "0.0.0.0/0" and item["next_hop"] == "10.1.200.5" for item in routes)
     assert all(item.get("next_hop") != "10.1.200.252" for item in routes)
     true_index = [row["payload"] for row in private_index if row["kind"] == "scoping_structural_assertion_committed"]
@@ -635,21 +635,22 @@ async def test_k4_real_default_route_gap_is_repaired_through_native_item(tmp_pat
     envelopes = {(CORE, RIB): CORE_RIB.body()}
     replay = ReplayOnly(question=1, devices=("Core_SW_01",), envelopes=envelopes)
     monkeypatch.setattr(runtime, "LabEnvironment", lambda **_: CTBenchEnvironment(replay, 1, {CORE: (RIB,)}))
-    original_put = TopologyPool.put_route_hint
+    original_put = TopologyPool.put_edge
     omitted = []
 
-    def omit_only_parser_default(pool, node_id, key, item):
-        actual = pool.nodes[node_id]
+    def omit_only_parser_default(pool, kind, node_id, target, material, **kwargs):
+        from anthill.contracts.relations import RouteNextHopRef
         if (
-            actual.object.identity == {"device": CORE, "name": "Vlanif202"} and key == "route_hints:default"
-            and item.value.prefix == "0.0.0.0/0" and item.value.next_hop == "10.1.200.5"
-            and all(source.origin is RelationOrigin.OBSERVATION_DERIVED for source in item.sources)
+            isinstance(target, RouteNextHopRef) and target.observer == CORE
+            and target.out_interface == "Vlanif202" and target.routing_context == "default"
+            and target.prefix == "0.0.0.0/0" and target.next_hop == "10.1.200.5"
+            and material.origin is RelationOrigin.OBSERVATION_DERIVED
         ):
-            omitted.append(item.model_dump(mode="json", exclude_none=True))
-            return actual
-        return original_put(pool, node_id, key, item)
+            omitted.append(target.model_dump(mode="json", exclude_none=True))
+            return None  # The parser branch does not use the return value.
+        return original_put(pool, kind, node_id, target, material, **kwargs)
 
-    monkeypatch.setattr(TopologyPool, "put_route_hint", omit_only_parser_default)
+    monkeypatch.setattr(TopologyPool, "put_edge", omit_only_parser_default)
     source_node = None
     received = {}
     original_rows = []
@@ -671,10 +672,10 @@ async def test_k4_real_default_route_gap_is_repaired_through_native_item(tmp_pat
                 pool = tx.topology("case:p01")
                 [original] = [node for node in pool.nodes.values()
                               if node.object.identity == {"device": CORE, "name": "Vlanif202"}]
-                original_rows.extend(original.attributes["route_hints:default"])
+                original_rows.extend(pool.route_observations(original.id))
                 source_node = original.id
             assert len(original_rows) == 3
-            assert all(row["value"]["prefix"] != "0.0.0.0/0" for row in original_rows)
+            assert all(row.value.prefix != "0.0.0.0/0" for row in original_rows)
             return [("structure_update", {"assertions": [{
                 "kind": "attribute", "subject": locus(CORE, "interface", "Vlanif202"),
                 "attributes": {"reported_route": {
@@ -689,16 +690,15 @@ async def test_k4_real_default_route_gap_is_repaired_through_native_item(tmp_pat
             assert outcome["assurance"] == "DETERMINISTIC" and "ATTRIBUTES" in outcome["changes"]
             node = target_node(workbench(wire)["context_pack"]["topology"]["nodes"])
             assert node["id"] == source_node
-            assert len(node["attributes"]["route_hints:default"]) == 4
-            return [("explore", {"mode": "GET_NODE", "node_ref": source_node})]
+            return [("explore", {"mode": "GET_RELATIONS", "device": CORE, "relation_type": "ROUTE_NEXT_HOP"})]
         [feedback] = current_feedback(wire)
-        node = feedback["evidence_access_feedback"]["node"]
-        [route] = [row for row in node["attributes"]["route_hints:default"]
-                   if row["value"]["prefix"] == "0.0.0.0/0"]
+        [route] = [row for row in feedback["evidence_access_feedback"]["edges"]
+                   if row["target_object"]["prefix"] == "0.0.0.0/0"]
         [support] = route["sources"]
-        assert route["value"]["next_hop"] == "10.1.200.5" and support["origin"] == "AGENT_PROPOSED"
-        assert support["validation"]["rule"] and "next_hop" in support["validation"]["fields"]
-        assert "producer" not in support and "locators" not in support["validation"]
+        assert route["target_object"]["next_hop"] == "10.1.200.5"
+        assert support["origin"] == "AGENT_PROPOSED"
+        assert support["validation_rule"] and "next_hop" in support["validated_fields"]
+        assert "producer" not in support and "locators" not in support
         return [("handoff", {"sufficiency": "PARTIAL", "unresolved": ["Forwarding remains unverified."]})]
 
     provider = ScriptedProvider(reply)
@@ -714,16 +714,16 @@ async def test_k4_real_default_route_gap_is_repaired_through_native_item(tmp_pat
     with store.transaction(write=False) as tx:
         graph = tx.topology(result.case_id)
         [original_capture] = tx.observations(result.case_id)
-    node = graph.nodes[source_node]
-    rows = node.attributes["route_hints:default"]
+    rows = graph.route_observations(source_node)
     assert len(rows) == 4
-    assert [row for row in rows if row["value"]["prefix"] != "0.0.0.0/0"] == original_rows
-    [restored] = [row for row in rows if row["value"]["prefix"] == "0.0.0.0/0"]
-    assert restored["value"] == omitted[0]["value"]
-    [support] = restored["sources"]
-    assert support["origin"] == "AGENT_PROPOSED"
-    assert support["producer"]["tool_call_id"] == item_id
-    assert {source_locator(ref) for ref in support["validation"]["locators"]} == {
+    assert [row for row in rows if row.value.prefix != "0.0.0.0/0"] == original_rows
+    [restored] = [edge for edge in graph.edges.values() if edge.source == source_node
+                  and getattr(edge.target, "prefix", None) == "0.0.0.0/0"]
+    assert restored.target.model_dump(mode="json", exclude_none=True) == omitted[0]
+    [support] = restored.sources
+    assert support.origin == "AGENT_PROPOSED"
+    assert support.producer.tool_call_id == item_id
+    assert {source_locator(ref) for ref in support.validation.locators} == {
         (original_capture.observation_id, CORE_RIB.stdout_digest, 243, 268),
         (original_capture.observation_id, CORE_RIB.stdout_digest, 425, 527),
     }

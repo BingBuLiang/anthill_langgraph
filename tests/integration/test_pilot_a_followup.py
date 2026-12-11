@@ -124,7 +124,7 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors() -> None:
         {"operation": "restore", "observation_ids": ["obs:1"], "stream": "stdout", "byte_range": [0, 800]},
         {"operation": "query_topology", "mode": "GET_RELATION_DETAIL", "relation_ref": "rel:1"},
         {"operation": "query_topology", "mode": "GET_RELATIONS", "device": "CE"},
-        {"operation": "query_topology", "mode": "FIND_PATH", "path_query": {"kind": "TOPOLOGICAL", "start": {"object_type": "DEVICE", "identity": {"device": "CE"}}, "target": {"object_type": "DEVICE", "identity": {"device": "ORIGIN"}}}},
+        {"operation": "query_topology", "mode": "FIND_PATH", "path_query": {"kind": "STRUCTURAL", "start": {"object_type": "DEVICE", "identity": {"device": "CE"}}, "target": {"object_type": "DEVICE", "identity": {"device": "ORIGIN"}}}},
     ):
         action = EvidenceAction.model_validate(payload)
         assert action.operation == payload["operation"]

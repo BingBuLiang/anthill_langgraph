@@ -13,6 +13,7 @@ from time import monotonic
 
 from pydantic import JsonValue
 
+from anthill.case.budget import wire_balance
 from anthill.case.context_pack import _epoch_match
 from anthill.case.evidence_access import ACCESS_LIMITS
 from anthill.case.inventory import DeviceCapabilityApplicability
@@ -38,7 +39,7 @@ from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.topology_update import commit_topology_update
 from anthill.case.orchestration.verification_admission import observation_target
 from anthill.case.orchestration.verification_host import VerificationHost
-from anthill.case.references import topology_version
+from anthill.case.references import canonical_ref, topology_version
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import (
@@ -73,6 +74,7 @@ from anthill.contracts.scoping import (
     ScopingRawCoverage,
     ScopingResult,
     ScopingTopologyUpdate,
+    TopologyEdgeDetail,
 )
 from anthill.contracts.topology_update import StructuralAssertion
 from anthill.diagnosis.agents.structured import StructuredModel
@@ -87,7 +89,9 @@ from anthill.network.context import TopologyPool, semantic_attributes
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.raw_outputs import RawOutputError
-from anthill.network.topology_query import TopologySelection, object_within_devices
+from anthill.network.topology_query import (
+    TopologySelection, object_within_devices, original_report_proof,
+)
 
 
 def _initial_handoff_refs(
@@ -98,12 +102,14 @@ def _initial_handoff_refs(
     footprint: Collection[str],
     committed: Collection[str],
     delivered: Collection[str],
+    *, task_edges: tuple[TopologyEdgeDetail, ...] = (),
+    focus_nodes: Collection[str] = (), research: bool = False,
 ) -> tuple[str, ...]:
     """Select complete relationship bundles from the current authorized projection."""
     nodes = graph.nodes.keys() & current
     edges = {
         ref: edge for ref, edge in graph.edges.items()
-        if ref in candidates and ref in current and edge.source in nodes and edge.target in nodes
+        if ref in candidates and ref in current and all(node in nodes for node in edge.node_refs)
     }
     anchors = {graph.node_id(obj) for obj in goal.known_objects} & nodes
     seed_devices = set(goal.boundary_devices)
@@ -114,8 +120,9 @@ def _initial_handoff_refs(
     # not adjacency, forwarding, or a claim that a path exists.
     neighbors: dict[str, set[str]] = defaultdict(set)
     for edge in edges.values():
-        neighbors[edge.source].add(edge.target)
-        neighbors[edge.target].add(edge.source)
+        if isinstance(edge.target, str):
+            neighbors[edge.source].add(edge.target)
+            neighbors[edge.target].add(edge.source)
     distance = dict.fromkeys(
         (ref for ref, device in devices.items() if device in seed_devices or ref in anchors), 0,
     )
@@ -131,15 +138,33 @@ def _initial_handoff_refs(
 
     def take(bundle: tuple[str, ...]) -> None:
         missing = tuple(ref for ref in dict.fromkeys(bundle) if ref not in selected)
-        if len(selected) + len(missing) <= RESULT_RELATION_LIMIT:
+        if research or len(selected) + len(missing) <= RESULT_RELATION_LIMIT:
             selected.update(dict.fromkeys(missing))
+
+    # Use the same current, task-relative rows as the Workbench. A reported
+    # target needs no fictional canonical owner. A resolved interpretation
+    # also carries its present binding(s) and their real endpoint identities.
+    for detail in task_edges:
+        ref = detail.id
+        if ref not in edges:
+            continue
+        related = tuple(dict.fromkeys((ref, *detail.binding_refs, *((detail.resolves,) if detail.resolves else ()))))
+        if any(key not in current or key not in graph.edges
+               or any(node not in nodes for node in graph.edges[key].node_refs) for key in related):
+            continue
+        take(tuple(value for key in related for value in (key, *graph.edges[key].node_refs)))
+    if research:
+        for ref in sorted((anchors | set(focus_nodes) | set(committed)) & nodes & candidates,
+                          key=graph.semantic_key):
+            take((ref,))
+        return tuple(selected)
 
     def edge_rank(ref: str) -> tuple:
         edge = edges[ref]
         return (
             ref not in goal.relation_refs,
-            min(distance.get(edge.source, len(nodes)), distance.get(edge.target, len(nodes))),
-            devices[edge.source] not in focus and devices[edge.target] not in focus,
+            min(distance.get(node, len(nodes)) for node in edge.node_refs),
+            all(devices[node] not in focus for node in edge.node_refs),
             ref not in committed,
             ref not in delivered,
             graph.semantic_key(ref),
@@ -147,12 +172,13 @@ def _initial_handoff_refs(
 
     pertinent = (
         ref for ref, edge in edges.items()
-        if ref in goal.relation_refs or edge.source in distance or edge.target in distance
-        or devices[edge.source] in focus or devices[edge.target] in focus
+        if ref in goal.relation_refs or any(
+            node in distance or devices[node] in focus for node in edge.node_refs
+        )
     )
     for ref in sorted(pertinent, key=edge_rank):
         edge = edges[ref]
-        take((ref, edge.source, edge.target))
+        take((ref, *edge.node_refs))
     for ref in sorted(nodes.intersection(candidates),
                       key=lambda ref: (ref not in anchors, devices[ref] not in seed_devices,
                                        devices[ref] not in focus, graph.semantic_key(ref))):
@@ -308,7 +334,7 @@ class _ScopingPass:
             create_archive = getattr(self.runner.model, "grouped_interaction_archive", None)
             if create_archive is not None:
                 archive = create_archive(SCOPING_ROLE, actor)
-        self.deadline = monotonic() + self.limits.seconds
+        self.deadline = None if self.limits.seconds is None else monotonic() + self.limits.seconds
         self.initial_budget = dict(session.budget.used)
         self.initial_parent_usage = self.parent[1].resource_usage(self.parent[0]) if self.parent else {}
         authorized = session.readable_devices()
@@ -334,6 +360,9 @@ class _ScopingPass:
         if self.child_access is not None:
             self.child_access.permits_observation = self.permits_observation
             self.child_access.topology_devices = lambda: frozenset(self.boundary_devices)
+            self.child_access.replay_commands = lambda device: (
+                self.runner.projector.exact_replay_commands(device, self.permits_catalog_request)
+            )
             self.child_access.path_query = self.query_path
             self.child_access.topology_query_stamp = lambda: self.runner.projector.topology_query_stamp(
                 self.child_access, self.permits_observation,
@@ -341,6 +370,7 @@ class _ScopingPass:
         self.initial_topology = session.network_context.fingerprints()
         self.topology_refs: set[str] = set()
         self.delivered_topology: set[str] = set()
+        self.queried_topology: set[str] = set()
         self._removal_event: tuple[int, dict, dict] | None = None
         initial_spans = (
             {row.span_id for row in self.child_access.spans()} if self.child_access else set()
@@ -393,9 +423,12 @@ class _ScopingPass:
                     current_read_operations=self.read_operations,
                     material_refs=self.material_refs,
                     topology_delivered=self.delivered_topology.update,
+                    named_topology=lambda ref: self.queried_topology.add(canonical_ref(ref)),
+                    research_topology=self.initial and self.limits.max_calls is None,
                     knowledge_delivered=self.child_skills.confirm_delivery,
                     semantic_state=self.semantic_state,
                     material_identity=self.material_identity,
+                    original_task=session.case.task.question if self.initial else None,
                     bind_history_authority=self.bind_history_authority if self.initial else None,
                     delegated_archive=archive,
                     removal_feedback=None if self.initial else self.committed_removal_feedback,
@@ -464,6 +497,8 @@ class _ScopingPass:
             }
         remaining = self.runner.model_calls_remaining()
         successor = session.case
+        research_topology = self.initial and self.limits.max_calls is None
+        handoff_view = self.child_pack().topology if research_topology else None
         result = build_scoping_result(
             delegation_id=self.delegation_id,
             goal=self.goal,
@@ -477,11 +512,15 @@ class _ScopingPass:
                 _initial_handoff_refs(
                     session.network_context, handoff_topology, refs, self.goal,
                     session.scope.observation_targets, self.topology_refs, self.delivered_topology,
+                    task_edges=handoff_view.edges if handoff_view else (),
+                    focus_nodes=tuple(node.id for node in handoff_view.nodes) if handoff_view else (),
+                    research=research_topology,
                 )
                 if self.initial
                 else tuple(sorted(handoff_topology, key=session.network_context.semantic_key))
             ),
             relevant_topology=relevant_topology,
+            research_topology=research_topology,
             observation_operations={row.observation_id: row.operation for row in rows},
             new_evidence=new_evidence,
             new_spans=new_spans,
@@ -518,7 +557,7 @@ class _ScopingPass:
                 "primitive": "REPORT" if self.parent or self.parent_action_id else None,
                 "task_type": "DISCOVER",
                 "role": SCOPING_ROLE,
-                "remaining_llm_calls": remaining,
+                "remaining_llm_calls": wire_balance(remaining) if remaining is not None else None,
                 "handoff_mode": (
                     "HOST_ASSISTED_RETURN" if stop_reason == "RETURN_RESULT_ASSISTED"
                     else "AUTONOMOUS_RETURN" if returned is not None
@@ -630,6 +669,27 @@ class _ScopingPass:
                 if obj.get("operation") == "query_topology" and isinstance(path := obj.get("path_result"), dict):
                     # Gap references are not positive support. Bind the
                     # actual committed sources asserted by disclosed hops.
+                    related = path.get("related_route_segments", ())
+                    for segment in related:
+                        predecessor = segment["after_report_ref"]
+                        topology.setdefault(predecessor, [])
+                        for ref in segment["ingress_binding_refs"]:
+                            topology.setdefault(ref, []).append({
+                                "resolves": predecessor, "target_object": segment["ingress_endpoint"],
+                            })
+                    for candidate in (
+                        *path.get("route_candidates", ()), *(segment["candidate"] for segment in related),
+                    ):
+                        report = topology.setdefault(candidate["report_ref"], [])
+                        if candidate["resolution"] == "RESOLVED":
+                            report.append({
+                                "reported_target": candidate["report"],
+                                "target_object": candidate["resolved_endpoint"],
+                                "binding_refs": candidate["binding_refs"],
+                            })
+                        for ref in candidate.get("binding_refs", ()):
+                            topology.setdefault(ref, [])
+                        observations.update(candidate.get("observation_refs", ()))
                     for candidate in path.get("paths", ()):
                         for hop in candidate.get("hops", ()):
                             path_sources.update(
@@ -644,11 +704,12 @@ class _ScopingPass:
                     if key != "text":
                         scan(value, structure or key in {"topology", "committed_parser_updates"}
                              or obj.get("operation") == "query_topology" and key in {
-                                 "node", "edge", "nodes", "edges", "devices"
+                                 "node", "edge", "nodes", "edges", "devices", "references"
                              })
 
-        for message in messages:
-            scan(loads(message["content"]))
+        disclosed_messages = [loads(message["content"]) for message in messages]
+        for message in disclosed_messages:
+            scan(message)
 
         def current_material() -> tuple[dict, dict, dict, set]:
             if session.store is not None:
@@ -738,6 +799,7 @@ class _ScopingPass:
             raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
         _, _, basis, _ = current_material()
         selected = {}
+        report_only = set()
         for key, disclosed_rows in topology.items():
             row = basis.get(key)
             if row is None:
@@ -749,14 +811,22 @@ class _ScopingPass:
                     ("version_ref" in disclosed
                      and disclosed["version_ref"] != f"{key}@{topology_version(row)}")
                     or any(name in disclosed and name in row and not contains(row[name], disclosed[name])
-                           for name in ("object", "source_object", "target_object",
-                                        "attributes", "attribute_sources"))
+                           for name in (
+                               "object", "source_object", "target_object", "reported_target",
+                               "binding_refs", "resolves", "attributes", "attribute_sources",
+                           ))
                 ):
                     raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
             # Independently bind each known historical source. Only cells
             # supported by those proofs may differ from today's Workbench.
             # If the provenance cannot be checked independently, retain the
             # exact source/value proof in the live check, not merely the ID.
+            if row.get("resolution") == "UNRESOLVED":
+                report_only.add(key)
+                row = original_report_proof(row)
+            for binding in row.get("binding_refs", ()):
+                if binding not in basis:
+                    raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
             attr_sources = row.get("attribute_sources", {})
             fixed = {}
             versioned = set()
@@ -778,15 +848,7 @@ class _ScopingPass:
             for name, value in row.get("attributes", {}).items():
                 if name in versioned:
                     continue
-                if name.startswith("route_hints:") and isinstance(value, list):
-                    unbound = [
-                        item for item in value
-                        if not isinstance(item, dict) or not bind_support(item.get("sources", ()))
-                    ]
-                    if unbound:
-                        attributes[name] = unbound
-                else:
-                    attributes[name] = value
+                attributes[name] = value
             selected[key] = {
                 **{name: value for name, value in row.items() if name not in (
                     "attribute_sources", "attributes",
@@ -806,6 +868,8 @@ class _ScopingPass:
                 or inventory_bound and inventory != session.inventory
             ):
                 raise PermissionDenied("SCOPING_HISTORY_AUTHORITY_CHANGED")
+            if access is not None:
+                access.require_command_disclosures(disclosed_messages)
             live_observations, live_facts, live_basis, live_skills = current_material()
             if (
                 not observations <= live_observations.keys()
@@ -814,8 +878,12 @@ class _ScopingPass:
                 or any(live_facts[key] != row for key, row in previous_facts.items())
                 or any(live_observations[ref].status is not ObservationStatus.SUCCEEDED
                        for ref in topology_observations)
-                or any(key not in live_basis or not contains(live_basis[key], row)
-                       for key, row in selected.items())
+                or any(
+                    key not in live_basis or not contains(
+                        original_report_proof(live_basis[key]) if key in report_only else live_basis[key],
+                        row,
+                    ) for key, row in selected.items()
+                )
                 or not skills <= live_skills
             ):
                 raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
@@ -1096,13 +1164,15 @@ class _ScopingPass:
 
     def seconds(self) -> float:
         session = self.runner.session
-        seconds = min(self.deadline - monotonic(), session.read_seconds())
+        seconds = session.read_seconds()
+        if self.deadline is not None:
+            seconds = min(seconds, self.deadline - monotonic())
         if self.parent is not None:
             assignment, host = self.parent
             seconds = min(seconds, host.remaining_seconds(assignment))
         return seconds
 
-    def scoping_availability(self, resource: BudgetResource) -> int:
+    def scoping_availability(self, resource: BudgetResource) -> int | float:
         case = self.runner.session.budget
         case_available = case.available(resource)
         used = case.used.get(resource, 0) - self.initial_budget.get(resource, 0)
@@ -1180,6 +1250,14 @@ class _ScopingPass:
             "readiness": ScopeReadiness.READY,
             "readiness_detail": "",
         })
+
+    def permits_catalog_request(self, request: ReadRequest) -> bool:
+        if not self.permits_scope_request(request):
+            return False
+        if self.parent is not None:
+            assignment, host = self.parent
+            return host.permits_observation(assignment, request)
+        return True
 
     def permits_scope_request(self, request: ReadRequest) -> bool:
         if self.parent is not None:
@@ -1273,14 +1351,14 @@ class _ScopingPass:
         observed = {
             row.observation_id for row in session.committed_observations[self.first_observation :]
         }
+        acquired = self.topology_refs | {
+            ref for ref, fingerprint in session.network_context.fingerprints().items()
+            if self.initial_topology.get(ref) != fingerprint
+        }
         return self.runner.projector.pack(
             self.goal,
-            relation_refs=tuple(sorted(
-                self.topology_refs | {
-                    ref for ref, fingerprint in session.network_context.fingerprints().items()
-                    if self.initial_topology.get(ref) != fingerprint
-                }
-            )),
+            relation_refs=tuple(sorted(self.queried_topology if self.initial else acquired)),
+            acquired_topology=acquired if self.initial else (),
             evidence_refs=tuple(
                 row.evidence_id
                 for row in session.ledger.active_for_case(session.case.case_id)

@@ -195,7 +195,7 @@ def commit_topology_update(
         for name, value in proposal.attributes.items():
             if not name.strip():
                 raise ContractViolation(f"TOPOLOGY_ATTRIBUTE_EMPTY at {field}.attributes")
-            if name.strip().casefold().startswith(("route_hints:", "open:")):
+            if name.strip().casefold().startswith("open:"):
                 raise ContractViolation(f"TOPOLOGY_ATTRIBUTE_RESERVED at {field}.attributes.{name}")
             evidence_source = (
                 basis(proposal.attribute_basis[name], f"{field}.attributes.{name}")

@@ -186,9 +186,44 @@ def test_closing_workbench_rechecks_current_authority_and_applicability(archive)
     session.observation_is_fresh = lambda row: row.device != "CE3"
     stale_search, *_ = session.revalidate_detached(state, current_only=True)
     assert stale_search["status"] == "REJECTED" and "matches" not in stale_search
-    [retained] = session.select_working_set([stale_search], handoff=True)
+    [retained] = session.select_working_set([stale_search], current_stdout_only=True)
     assert retained["observation_id"] == "obs:CE"
     assert len(session.receipts) == 3
+
+
+@pytest.mark.parametrize("limit,via_wire", [(8192, False), (2500, False), (2500, True)])
+def test_scoping_closing_retains_multiple_slices_and_never_grants_undelivered(archive, limit, via_wire):
+    record, access, _, _ = archive
+    oid = "obs:two-windows"
+    data = b"default route via the unresolved next hop\n" + b"x" * 6100
+    record(oid, data)
+    record("obs:never-presented", b"available in archive, never delivered")
+    session = access(actor="diagnosis.scoping:initial")
+    session.epochs = ContextEpochs(config_epoch="old")
+    original = send(session, "investigate", *restore_span(session, oid, len(data)))
+    assert len(original) == 2
+    prior = set(session.receipts)
+    if not via_wire:
+        session.raw_turn_bytes = limit
+    def fits(rows):
+        return not via_wire or sum(len(w["text"].encode()) for w in rows) <= limit
+    windows = session.select_working_set([], current_stdout_only=True, fits=fits)
+    session.dispatch_working_set("closing", windows)
+    event = session.trace.events[-1]["payload"]
+    assert event["charged_bytes"] == 0
+    assert {w["receipt_id"] for w in event["windows"]} == {w["receipt_id"] for w in windows}
+    assert {w["observation_id"] for w in windows} == {oid}
+    if limit >= len(data):
+        assert b"".join(w["text"].encode() for w in windows) == data
+        assert event["omitted_windows"] == []
+    else:
+        assert [(w["start_byte"], w["end_byte"]) for w in windows] == [(MAX_WINDOW_BYTES, len(data))]
+        [omission] = event["omitted_windows"]
+        assert (omission["start_byte"], omission["end_byte"]) == (0, MAX_WINDOW_BYTES)
+        assert omission["reason"] == "CAPACITY_PRESSURE" and omission["was_active"]
+        assert omission["code"] == ("MODEL_INPUT_CAPACITY" if via_wire else "WORKING_SET_CAPACITY")
+    session.confirm_working_set("closing", windows)
+    assert set(session.receipts) == prior
 
 
 def test_topology_reuse_requires_same_authority_and_visible_result(archive):

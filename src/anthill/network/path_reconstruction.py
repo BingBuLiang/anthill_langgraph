@@ -3,13 +3,16 @@
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from ipaddress import ip_address, ip_network
 from time import monotonic
 
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType
 from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.paths import PathGap, PathQuery, PathHop, PathKind, PathResult, StructuralPath
-from anthill.contracts.relations import RelationOrigin, object_fingerprint
+from anthill.contracts.paths import (
+    PathGap, PathQuery, PathHop, PathKind, PathResult, RelatedRouteSegment, RouteCandidate, StructuralPath,
+)
+from anthill.contracts.relations import RelationOrigin, RouteNextHopRef, UnresolvedRef, object_fingerprint
 from anthill.contracts.scoping import RelationApplicability
 from anthill.evidence.applicability import (
     EvidenceApplicability,
@@ -80,7 +83,7 @@ def _index(
     lookup: Callable[[str], EvidenceRecord | None],
     deadline: float,
 ) -> tuple[dict[tuple, list[_Edge]], dict[tuple, list[PathGap]], bool]:
-    config = query.kind is PathKind.CONFIGURATION_DEPENDENCY
+    config = query.is_config_dependency
     relation_rows: dict[str, list[EdgeUse]] = defaultdict(list)
     for group in projection.edges:
         for row in group.rows:
@@ -106,6 +109,17 @@ def _index(
             if config and query.policy_stage and row.left.identity.get("stage") != query.policy_stage:
                 continue
             source = row.source
+            if isinstance(row.right, UnresolvedRef):
+                key = _node(row.left, not config)
+                if len(gaps[key]) < _MAX_GAPS:
+                    gaps[key].append(PathGap(
+                        reason="IDENTITY_GAP", frontier=row.left,
+                        detail="A reported endpoint is not resolved to an established interface.",
+                        relation_refs=(source.edge_ref,),
+                        evidence_refs=source.evidence_refs,
+                        observation_refs=source.observation_refs,
+                    ))
+                continue
             if "UNQUALIFIED_IDENTITY_CONFLICT" in source.reasons:
                 continue
             # A competing proposal can remain visible, but cannot veto
@@ -117,7 +131,7 @@ def _index(
             established = row.trusted and (kind == _BINDING if config else kind in _ADJACENCY)
             declared_hint = (
                 not config and source.origin in _DECLARED
-                and (kind in _ADJACENCY or query.kind is PathKind.TOPOLOGICAL and kind == _REPORTED)
+                and (kind in _ADJACENCY or query.kind is PathKind.STRUCTURAL and kind == _REPORTED)
             )
             config_forward = (
                 query.start.object_type is ObjectType.ROUTING_POLICY
@@ -304,10 +318,9 @@ def _path(
     query: PathQuery,
     reached: bool,
 ) -> StructuralPath:
-    verdict = _joint(edges, query.kind is PathKind.CONFIGURATION_DEPENDENCY)
+    verdict = _joint(edges, query.is_config_dependency)
     complete = (
         reached
-        and query.kind is not PathKind.BEHAVIOR_CANDIDATE
         and not any(edge.blocked for edge in edges)
         and verdict is EvidenceApplicability.APPLICABLE
     )
@@ -320,6 +333,144 @@ def _path(
     )
 
 
+def _route_rank(item: RouteCandidate) -> tuple[int, str]:
+    # Ordering is for a bounded display, not a longest-prefix FIB lookup.
+    return -ip_network(item.report.prefix).prefixlen, item.report_ref
+
+
+def _related_route_segments(
+    query: PathQuery,
+    page: list[RouteCandidate],
+    by_observer: dict[str, list[RouteCandidate]],
+    verified_bindings: dict[tuple[str, tuple], set[str]],
+    deadline: float | None,
+) -> tuple[tuple[RelatedRouteSegment, ...], bool]:
+    """Only disclose independent positive RIB segments after an identity proof.
+
+    There is no general ingress-to-route-lookup contract in the current graph.
+    A bound neighbor is an observer worth displaying, not a forwarding step.
+    In particular, a matching routing instance name is not transition evidence.
+    """
+    stop = min(monotonic() + 0.25, deadline) if deadline is not None else monotonic() + 0.25
+    queue = deque((item, 1, frozenset({item.report.observer})) for item in page)
+    segments: list[RelatedRouteSegment] = []
+    seen: set[tuple[str, str]] = set()
+    limited = False
+    while queue:
+        if monotonic() >= stop:
+            return tuple(segments), True
+        before, depth, visited = queue.popleft()
+        endpoint = before.resolved_endpoint
+        if before.resolution != "RESOLVED" or endpoint is None:
+            continue
+        remote = endpoint.identity.get("device")
+        if not remote or remote in visited:
+            continue
+        supports = verified_bindings.get((before.report_ref, object_fingerprint(endpoint)), ())
+        refs = tuple(ref for ref in before.binding_refs if ref in supports)
+        if not refs:
+            continue
+        downstream = by_observer.get(remote, ())
+        if depth >= query.max_hops:
+            limited |= bool(downstream)
+            continue
+        for candidate in downstream:
+            if monotonic() >= stop:
+                return tuple(segments), True
+            if candidate.report.routing_context.casefold() in {"unknown", "unspecified"}:
+                continue
+            key = before.report_ref, candidate.report_ref
+            if key in seen:
+                continue
+            if len(segments) >= query.max_paths:
+                return tuple(segments), True
+            seen.add(key)
+            segments.append(RelatedRouteSegment(
+                after_report_ref=before.report_ref, ingress_endpoint=endpoint,
+                ingress_binding_refs=refs, continuity="LOOKUP_CONTEXT_UNVERIFIED",
+                candidate=candidate,
+            ))
+            queue.append((candidate, depth + 1, visited | {remote}))
+    return tuple(segments), limited
+
+
+def _route_candidates(
+    query: PathQuery, projection: TopologySelection, deadline: float | None,
+) -> PathResult:
+    """Positive matches in an explicit local scope, never a FIB lookup."""
+    destination = ip_address(query.destination)
+    candidates: list[RouteCandidate] = []
+    by_observer: dict[str, list[RouteCandidate]] = defaultdict(list)
+    verified_bindings: dict[tuple[str, tuple], set[str]] = defaultdict(set)
+    for group in projection.edges:
+        detail = group.summary
+        if detail.relation_type == "REFERENCE_BINDING" and detail.resolves is not None:
+            endpoint = detail.target_object
+            if isinstance(endpoint, ObjectRef) and any(
+                row.right == endpoint and row.resolves == detail.resolves
+                and row.source.origin is RelationOrigin.OBSERVATION_DERIVED
+                and row.source.applicability is RelationApplicability.CURRENT
+                and row.source.material_refs and row.source.observation_refs
+                for row in group.rows
+            ):
+                verified_bindings[(detail.resolves, object_fingerprint(endpoint))].add(detail.id)
+            continue
+        ref = detail.reported_target or detail.target_object
+        current = tuple(
+            row for row in group.rows
+            if row.source.applicability is RelationApplicability.CURRENT
+        )
+        if (
+            detail.relation_type != "ROUTE_NEXT_HOP" or not isinstance(ref, RouteNextHopRef)
+            or destination not in ip_network(ref.prefix) or not current
+        ):
+            continue
+        candidate = RouteCandidate(
+            report_ref=detail.id, report=ref, resolution=detail.resolution or "UNRESOLVED",
+            resolved_endpoint=detail.target_object if isinstance(detail.target_object, ObjectRef) else None,
+            binding_refs=detail.binding_refs,
+            observation_refs=tuple(dict.fromkeys(obs for row in current for obs in row.source.observation_refs)),
+        )
+        if any(row.source.origin is RelationOrigin.OBSERVATION_DERIVED
+               and row.source.observation_refs for row in current):
+            by_observer[ref.observer].append(candidate)
+        if (
+            ref.observer == query.start.identity.get("device", "").upper()
+            and ref.routing_context == query.routing_context
+            and (query.start.object_type is ObjectType.DEVICE
+                 or query.start.identity.get("name") == ref.out_interface)
+        ):
+            candidates.append(candidate)
+    candidates.sort(key=_route_rank)
+    page = candidates[:query.max_paths]
+    for local in by_observer.values():
+        local.sort(key=_route_rank)
+    related, limited = _related_route_segments(query, page, by_observer, verified_bindings, deadline)
+    gaps = [PathGap(
+        reason="EVIDENCE_GAP", frontier=query.start,
+        detail=(
+            "Only positive reports in a sparse RIB view: coverage, selected FIB route, "
+            "downstream table context and actual forwarding are not established."
+        ),
+    )]
+    if not candidates:
+        gaps.append(PathGap(
+            reason="RELATION_GAP", frontier=query.start,
+            detail="MISSING_KNOWLEDGE: there is no visible matching report, not a table no-match.",
+        ))
+    elif any(item.resolution != "RESOLVED" for item in page):
+        gaps.append(PathGap(
+            reason="IDENTITY_GAP", frontier=query.start,
+            detail="Some reported next hops are unresolved or ambiguous; do not select a branch.",
+            relation_refs=tuple(item.report_ref for item in page if item.resolution != "RESOLVED"),
+        ))
+    return PathResult(
+        query=query, route_candidates=tuple(page), related_route_segments=related, gaps=tuple(gaps),
+        completeness="PARTIAL" if candidates else "UNKNOWN",
+        search_limited=limited or len(candidates) > len(page),
+    )
+
+
 def reconstruct_path(
     query: PathQuery,
     projection: TopologySelection,
@@ -327,9 +478,16 @@ def reconstruct_path(
     *,
     deadline: float | None = None,
 ) -> PathResult:
-    """Bounded typed BFS over the full authorized projection, with open-world gaps."""
+    """Bounded structural search or explicitly scoped positive RIB candidates."""
+    if query.kind is PathKind.ROUTE_CANDIDATE:
+        return _route_candidates(query, projection, deadline)
+    if query.kind is not PathKind.STRUCTURAL:
+        return PathResult(query=query, gaps=(PathGap(
+            reason="CAPABILITY_GAP", frontier=query.start,
+            detail=f"{query.kind.value} unavailable: no audited data-plane composition.",
+        ),))
     stop = min(monotonic() + 0.25, deadline) if deadline is not None else monotonic() + 0.25
-    topology = query.kind is not PathKind.CONFIGURATION_DEPENDENCY
+    topology = not query.is_config_dependency
     adjacency, rejected, timed_out = _index(projection, query, lookup, stop)
     start = _node(query.start, topology)
     queue: deque[tuple[ObjectRef, tuple[_Edge, ...], frozenset[tuple]]] = deque(
@@ -469,26 +627,13 @@ def reconstruct_path(
             )
         if examined >= _MAX_STATES:
             break
-    if query.kind is PathKind.BEHAVIOR_CANDIDATE:
-        remember(
-            (
-                PathGap(
-                    reason="CAPABILITY_GAP",
-                    frontier=query.start,
-                    detail="The available structural observations establish no per-flow behavior.",
-                ),
-            )
-        )
     limited |= len(complete) >= query.max_paths and bool(queue)
     if limited or timed_out:
-        gaps.append(
-            PathGap(
-                reason="DEADLINE_EXCEEDED" if timed_out else "SEARCH_LIMIT_REACHED",
-                frontier=query.start,
-                detail="The bounded structural search left states unexplored.",
-            )
-        )
-    paths = tuple((complete + sorted(partial, key=lambda path: -len(path.hops)))[: query.max_paths])
+        gaps.append(PathGap(
+            reason="DEADLINE_EXCEEDED" if timed_out else "SEARCH_LIMIT_REACHED",
+            frontier=query.start, detail="The bounded structural search left states unexplored.",
+        ))
+    paths = tuple((complete + sorted(partial, key=lambda path: -len(path.hops)))[:query.max_paths])
     return PathResult(
         query=query,
         paths=paths,

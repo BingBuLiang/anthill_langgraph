@@ -72,7 +72,7 @@ from anthill.case.interpretation import (
 from anthill.case.inventory import attested_inventory
 from anthill.case.orchestration.diagnosis import run_diagnosis
 from anthill.case.orchestration.dynamic_scoping import (
-    DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, ScopingLimits,
+    DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits,
 )
 from anthill.case.orchestration.verification_admission import (
     issue_verification_assignment,
@@ -208,6 +208,7 @@ class VerificationCaseApplication:
         allow_model_raw_output: bool = False,
         model_factory: Callable[[DiagnosisTrace], StructuredModel] | None = None,
         scoping_only: bool = False,
+        scoping_research: bool = False,
         scoping_limits: ScopingLimits = INITIAL_SCOPING_LIMITS,
         delegated_scoping_limits: ScopingLimits = DELEGATED_SCOPING_LIMITS,
         trace_action_tags: bool = False,
@@ -229,8 +230,11 @@ class VerificationCaseApplication:
         self._domain_store = domain_store
         self._model_factory = model_factory
         self._allow_model_raw_output = allow_model_raw_output
+        if scoping_research and not scoping_only:
+            raise ContractViolation('Uncapped research is Initial Scoping-only')
+        self._scoping_research = scoping_research
         self._scoping_only = scoping_only
-        self._scoping_limits = scoping_limits
+        self._scoping_limits = RESEARCH_SCOPING_LIMITS if scoping_research else scoping_limits
         self._delegated_scoping_limits = delegated_scoping_limits
         self._trace_action_tags = trace_action_tags
         self._first_action_batch = first_action_batch
@@ -293,6 +297,11 @@ class VerificationCaseApplication:
                 BudgetResource.LLM_CALL: CASE_MODEL_CALL_LIMIT,
                 **self._quotas,
                 BudgetResource.SCOPE_PIVOT: 2,
+                **({resource: None for resource in (
+                    BudgetResource.LLM_CALL, BudgetResource.NETWORK_READ,
+                    BudgetResource.EVIDENCE_ACCESS, BudgetResource.ARCHIVE_SCAN_BYTES,
+                    BudgetResource.MODEL_RAW_BYTES,
+                )} if self._scoping_research else {}),
             })
             model = MeteredStructuredModel(
                 model, case_budget, deadline,

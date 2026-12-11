@@ -217,7 +217,7 @@ def test_existing_parser_vocabulary_does_not_downgrade_to_open(transaction, key)
     assert not session.network_context.nodes
 
 
-@pytest.mark.parametrize("key", ["REPORTED_ROUTE", "observed_route", "ROUTE_HINTS:default"])
+@pytest.mark.parametrize("key", ["REPORTED_ROUTE", "observed_route"])
 def test_actual_public_route_aliases_go_to_the_rule_not_open(transaction, key):
     session, deliver, submit = transaction
     basis = deliver("first", A, "Local config for interface eth1 with 192.0.2.1, not a RIB.\n")

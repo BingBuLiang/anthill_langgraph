@@ -9,14 +9,17 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
-from anthill.case.budget import BudgetLedger
+from anthill.case.budget import BudgetLedger, wire_balance
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.references import (
     ReferenceIssue,
+    bind_delivered_version,
+    note_topology_delivery,
     present_topology_versions,
     require_reference,
     resolve_evidence,
+    topology_version,
 )
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
@@ -40,8 +43,9 @@ from anthill.contracts.evidence_access import (
     SearchEvidenceAction,
 )
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
+from anthill.contracts.relations import ReferenceAssociations
 from anthill.contracts.paths import PathQuery, PathResult
-from anthill.contracts.relations import RouteHintValue
+from anthill.contracts.relations import RouteObservation
 from anthill.diagnosis.agents.native_tools import project_topology_material
 from anthill.evidence.ledger import InvalidationKind
 from anthill.evidence.observations import observation_version_scope
@@ -50,7 +54,6 @@ from anthill.network.cli_topology import (
     scoped_public_ipv4_route,
     source_locator,
 )
-from anthill.network.context import semantic_attribute_values
 from anthill.network.raw_outputs import (
     MAX_CAPTURE_BYTES,
     MAX_WINDOW_BYTES,
@@ -310,6 +313,7 @@ class EvidenceAccess:
         self.path_query = path_query
         self.publish_evidence = publish_evidence
         self.topology_devices: Callable[[], frozenset[str]] | None = None
+        self.replay_commands: Callable[[str], tuple[str, ...] | None] | None = None
         self.topology_query_stamp: Callable[[], object] | None = None
         self.permits_observation = permits_observation
         self.permits_raw = permits_raw
@@ -331,6 +335,7 @@ class EvidenceAccess:
         self._unavailable_windows: set[tuple[object, ...]] = set()
         self._retained_deliveries: dict[str, bool] = {}
         self.used_spans: set[str] = set()
+        self._delivered_topology_versions: dict[str, set[int | str]] = {}
         self.receipts: dict[str, Receipt] = {}
         self._pending: dict[str, Receipt] = {}
         self._pending_raw: dict[str, int] = {}
@@ -876,7 +881,7 @@ class EvidenceAccess:
         )
 
     def scoping_route_support(
-        self, refs: Collection[str], expected: RouteHintValue, device: str, cache: dict, *,
+        self, refs: Collection[str], expected: RouteObservation, device: str, cache: dict, *,
         recheck_only: bool = False,
     ) -> tuple[str, ...]:
         """Return exact parser locators for a route proven by cited current stdout."""
@@ -991,7 +996,9 @@ class EvidenceAccess:
     def topology_sources(self) -> Callable[[str], str | None]:
         return topology_source_lookup(
             self.store, self.case(), self.trace, self.epochs, allow_text=self.allow_text,
-            scan_limit=self.budget.limits.get(BudgetResource.ARCHIVE_SCAN_BYTES, MAX_CAPTURE_BYTES),
+            scan_limit=MAX_CAPTURE_BYTES
+            if self.budget.limits.get(BudgetResource.ARCHIVE_SCAN_BYTES) is None
+            else self.budget.limits[BudgetResource.ARCHIVE_SCAN_BYTES],
             permits_observation=self.permits_observation, permits_raw=self.permits_raw,
             observation_is_fresh=self.observation_is_fresh,
         )
@@ -1280,7 +1287,7 @@ class EvidenceAccess:
         fits: Callable[[list[dict]], bool] = lambda _: True,
         terminal: bool = False,
         confirmed_only: bool = False,
-        handoff: bool = False,
+        current_stdout_only: bool = False,
         retain_unconfirmed: bool = False,
         decision_refs: Collection[str] = (),
         associated_refs: Collection[str] = (),
@@ -1452,7 +1459,7 @@ class EvidenceAccess:
             receipt = self.receipts[identity]
             try:
                 # Eligibility is evaluated before priority, even when the window cannot fit.
-                if (confirmed_only or handoff) and receipt.stream == "stdout":
+                if (confirmed_only or current_stdout_only) and receipt.stream == "stdout":
                     self._require_current_stdout(receipt.observation_id)
                 require_current(receipt)
             except _ACCESS_ERRORS as exc:
@@ -1519,13 +1526,10 @@ class EvidenceAccess:
                     for gap in self._range_gaps(permitted, ranges)
                 ]:
                     selected_end = right
-                    room = capacity
-                    if handoff:
-                        # Carry a bounded preview per capture into the closing request.
-                        covered = sum(end - start for start, end, _ in ranges)
-                        room = min(room, MAX_WINDOW_BYTES - covered)
-                    if right - left > room:
-                        prefix = left + room if pressure and priority == 0 else left
+                    # First-delivery previews are bounded when staged. Confirmed,
+                    # resident slices compete only for the actual turn capacities.
+                    if right - left > capacity:
+                        prefix = left + capacity if pressure and priority == 0 else left
                         if prefix > left and isinstance(candidate, dict) and not candidate.get("text_lossy"):
                             data = candidate["text"].encode()
                             offset = candidate["start_byte"]
@@ -2302,6 +2306,20 @@ class EvidenceAccess:
             if isinstance(recall, dict) and recall.get("operation") == "recall":
                 if recall.get("status") == "OK":
                     self._revalidate_recall(recall)
+        views = (workbench, *(item.get("evidence_access_feedback") or {}
+                              for item in (payload, workbench, *results)))
+        associations = [
+            row for view in views for row in
+            (view.get("topology", view)).get("reference_associations", ())
+        ]
+        if associations:
+            if self.relations is None:
+                raise PermissionDenied("TOPOLOGY_ASSOCIATION_UNAVAILABLE")
+            allowed = self.relations().reference_association_view()
+            for raw in associations:
+                row = ReferenceAssociations.model_validate(raw)
+                if row != allowed.reference_associations(row.report_ref, limit=len(row.matches)):
+                    raise PermissionDenied("TOPOLOGY_ASSOCIATION_UNAVAILABLE")
         _, observations, windows = self._wire_archives(payload, results)
         if options := payload.get("settlement", {}).get("restore_options"):
             current = self.settlement_restore_options(payload.get("evidence_working_set", []))
@@ -2458,7 +2476,7 @@ class EvidenceAccess:
         return self._epoch(row), tuple(row.payload.get(key) for key in ContextEpochs.model_fields)
 
     def remaining(self) -> dict[str, JsonValue]:
-        return {key.value: self.available(key) for key in ACCESS_LIMITS}
+        return {key.value: wire_balance(self.available(key)) for key in ACCESS_LIMITS}
 
     @property
     def rejection_code(self) -> str | None:
@@ -2644,7 +2662,7 @@ class EvidenceAccess:
                     return {**feedback, "remaining": self.remaining()}
                 result = self._topology(inner, key, offset)
                 result["new_knowledge"] = self.topology_progress(result)
-                if not result["new_knowledge"]:
+                if not result["new_knowledge"] and inner.mode != "LIST_COMMANDS":
                     result["meaning"] = "This query added no new topology. Use the returned structure where applicable."
             else:
                 raise ContractViolation("EVIDENCE_FEEDBACK_REVALIDATION_UNAVAILABLE")
@@ -2779,6 +2797,10 @@ class EvidenceAccess:
             return windows[0]["observation_id"]
         return None
 
+    def confirm_topology_versions(self, view: dict) -> None:
+        # Only Host-confirmed Wire rows are versions; candidate metadata never grants authority.
+        note_topology_delivery(self._delivered_topology_versions, view)
+
     def delivered(self, feedback: object, invocation: str) -> tuple[str, ...]:
         """Acknowledge the matching windows in the confirmed Provider request."""
         if not isinstance(feedback, dict):
@@ -2806,6 +2828,9 @@ class EvidenceAccess:
                 new_refs.append(fact["evidence_id"])
         windows = feedback.get("windows")
         if feedback.get("operation") == "query_topology" and feedback.get("status") == "OK":
+            self.confirm_topology_versions(feedback)
+            if references := feedback.get("references"):
+                self.confirm_topology_versions({"edges": references})
             novel = self.topology_progress(feedback, confirm=True)
             self.trace.append("topology_delivered", {
                 "actor": self.actor, "invocation": invocation, "case_revision": self.case().revision,
@@ -3050,6 +3075,31 @@ class EvidenceAccess:
             raise ContractViolation("PEER_VIEW_PROJECTION_TOO_LARGE")
         return len(dumps(feedback["normalized_evidence"]["fact"], ensure_ascii=False).encode())
 
+    def require_command_disclosures(self, value: object) -> None:
+        """Recheck catalog metadata carried in a previously emitted model batch."""
+        if isinstance(value, (list, tuple)):
+            for row in value:
+                self.require_command_disclosures(row)
+        elif isinstance(value, dict):
+            if (
+                value.get("operation") == "query_topology"
+                and value.get("mode") == "LIST_COMMANDS"
+                and value.get("coverage") == "AUTHORIZED_STATIC_REPLAY_CATALOG"
+            ):
+                device, shown = value.get("device"), value.get("commands")
+                if (
+                    not isinstance(device, str) or not isinstance(shown, list)
+                    or self.topology_devices is None or device not in self.topology_devices()
+                    or self.replay_commands is None
+                    or (permitted := self.replay_commands(device)) is None
+                    or any(
+                        not isinstance(command, str) or command not in permitted for command in shown
+                    )
+                ):
+                    raise PermissionDenied("REPLAY_CATALOG_AUTHORITY_CHANGED")
+            for row in value.values():
+                self.require_command_disclosures(row)
+
     def _topology(
         self, query: QueryTopologyAction, key: str, offset: int,
     ) -> dict[str, JsonValue]:
@@ -3059,6 +3109,23 @@ class EvidenceAccess:
         device = query.device.upper() if query.device else None
         if device and device not in devices:
             raise PermissionDenied("TOPOLOGY_DEVICE_OUTSIDE_SCOPE")
+        if query.mode == "LIST_COMMANDS":
+            assert device is not None
+            commands = self.replay_commands(device) if self.replay_commands is not None else None
+            if commands is None:
+                raise ContractViolation("STATIC_REPLAY_CATALOG_UNAVAILABLE")
+            end = offset + 32
+            return {
+                "mode": query.mode, "device": device,
+                "coverage": "AUTHORIZED_STATIC_REPLAY_CATALOG",
+                "commands": list(commands[offset:end]),
+                "omitted_commands": max(0, len(commands) - end),
+                "next_cursor": self._cursor(key, 0, end) if len(commands) > end else None,
+                "interpretation": (
+                    "Authorized replay catalog metadata, not an observation "
+                    "or a guarantee of read availability."
+                ),
+            }
         coverage = "CURRENT_CASE_STRUCTURAL_KNOWLEDGE"
         if query.path_query is not None:
             if not all(object_within_devices(obj, devices) for obj in (
@@ -3068,7 +3135,17 @@ class EvidenceAccess:
             if self.path_query is None:
                 raise ContractViolation("PATH_QUERY_UNAVAILABLE")
             path = self.path_query(query.path_query)
-            if path.completeness == "COMPLETE":
+            if query.path_query.kind.value == "ROUTE_CANDIDATE":
+                interpretation = (
+                    "Positive scoped RIB candidates, not a forwarding path or negative lookup. "
+                    "Related route segments are separate local reports; a verified interface identity "
+                    "does not establish which routing instance would be used on ingress."
+                ) if path.related_route_segments else (
+                    "Positive scoped RIB candidates, not a forwarding path or negative lookup."
+                )
+            elif query.path_query.kind.value.startswith("DATA_"):
+                interpretation = "This data-plane query mode is not implemented; no structural fallback."
+            elif path.completeness == "COMPLETE":
                 interpretation = "This query found a structural path. Forwarding requires separate evidence."
             elif any(chain.reaches_target for chain in path.paths):
                 interpretation = (
@@ -3105,22 +3182,44 @@ class EvidenceAccess:
         if query.mode == "FIND_ADDRESS":
             assert query.address is not None
             rows = selection.find_interface_address(query.address, device, query.routing_context)
-            result = {
+            reports = selection.find_reported_next_hops(query.address, device, query.routing_context)
+            combined = [
+                *(("nodes", row) for row in rows),
+                *(("references", report.model_dump(mode="json", exclude_defaults=True))
+                  for report in reports),
+            ]
+            page = combined[offset:offset + 12]
+            result = present_topology_versions({
                 "mode": query.mode, "coverage": coverage,
-                "nodes": rows[offset:offset + 12],
+                "nodes": [row for kind, row in page if kind == "nodes"],
+                **({"references": [row for kind, row in page if kind == "references"]}
+                   if reports else {}),
                 "next_cursor": (
-                    self._cursor(key, 0, offset + 12) if len(rows) > offset + 12 else None
+                    self._cursor(key, 0, offset + 12) if len(combined) > offset + 12 else None
                 ),
-                "gap": None if rows else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
+                "gap": None if combined else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
                 "interpretation": (
-                    "Reported local address candidates. "
-                    "Use GET_NODE for a citable topology view."
+                    "Local addresses and scoped next-hop reports are separate. A next-hop reference "
+                    "is not a proven local address or a forwarding decision."
+                    if reports else "Reported local address candidates. Use GET_NODE for a citable topology view."
                     if rows else
                     "No matching local address is known in the currently accessible topology "
                     "under the supplied filters and routing context. The address owner may "
                     "still be unknown or uninvestigated."
                 ),
-            }
+            }, selection.citation_basis())
+            if "references" in result:
+                associations = selection.reference_association_view()
+                rows = [
+                    row.model_dump(mode="json", exclude_defaults=True)
+                    for report in result["references"]
+                    if (row := associations.reference_associations(report["id"])) is not None
+                ]
+                if rows:
+                    result["reference_associations"] = rows
+                reports_view = {"edges": result["references"]}
+                present_topology_versions(reports_view, selection.citation_basis())
+                project_topology_material(reports_view, compact=False)
             project_topology_material(result, compact=False)
             return result
         if query.mode == "GET_NODE":
@@ -3135,10 +3234,33 @@ class EvidenceAccess:
             }, selection.citation_basis())
             project_topology_material(result, compact=False)
             return result
+        edge_ref = query.relation_ref
+        if query.mode == "GET_RELATION_DETAIL" and edge_ref and "@" in edge_ref:
+            canonical, _, _ = edge_ref.rpartition("@")
+            if not fullmatch(r"topology:edge:[a-f0-9]{32}", canonical):
+                raise ReferenceIssue("TOPOLOGY", "WRONG_TYPE", "relation_ref", edge_ref)
+            # Filter authority before comparing the requested stamp. Never expose a
+            # hidden row's version, and never substitute a newer version for the requested one.
+            visible = selection.select_edges(
+                mode=query.mode, device=None, relation_type=None, offset=0, edge_ref=canonical,
+            )
+            basis = selection.citation_basis().get(canonical) if visible else None
+            if basis is None:
+                if canonical in self._delivered_topology_versions:
+                    problem = ("STALE" if any(group.summary.id == canonical for group in selection.edges)
+                               else "OUTSIDE_SCOPE")
+                    raise ReferenceIssue("TOPOLOGY", problem, "relation_ref", edge_ref)
+                # An unrecognized version must not become an existence oracle for inaccessible rows.
+                return {"mode": query.mode, "coverage": coverage,
+                        "gap": "NO_MATCH_IN_VISIBLE_KNOWLEDGE", "edges": [], "next_cursor": None}
+            edge_ref = bind_delivered_version(
+                edge_ref, "relation_ref", current=topology_version(basis),
+                delivered=self._delivered_topology_versions, request={}, kind="TOPOLOGY",
+            )
         rows = selection.select_edges(
             mode=query.mode, device=device,
             relation_type=query.relation_type,
-            offset=offset, edge_ref=query.relation_ref,
+            offset=offset, edge_ref=edge_ref,
         )
         more = (
             bool(rows and any((rows[0].omitted_sources, rows[0].omitted_conflicts, rows[0].omitted_compositions)))
@@ -3459,9 +3581,13 @@ class EvidenceAccess:
 
             if "path_result" in details:
                 path = PathResult.model_validate(details["path_result"])
-                path_relation_refs: list[JsonValue] = list(dict.fromkeys(
-                    ref for chain in path.paths for hop in chain.hops for ref in hop.edge_refs
-                ))
+                path_relation_refs: list[JsonValue] = list(dict.fromkeys((
+                    *(ref for chain in path.paths for hop in chain.hops for ref in hop.edge_refs),
+                    *(ref for segment in path.related_route_segments for ref in (
+                        segment.after_report_ref, *segment.ingress_binding_refs,
+                        segment.candidate.report_ref, *segment.candidate.binding_refs,
+                    )),
+                )))
                 path_gaps: list[JsonValue] = [gap.reason for gap in path.gaps]
                 event.update(
                     structural_completeness=path.completeness,
@@ -3551,11 +3677,15 @@ class EvidenceAccess:
             self._feedback["new_knowledge"] = progress
         if op == "query_topology" and not progress and not reused:
             path = details.get("path_result")
-            if details.get("gap") == "NO_MATCH_IN_VISIBLE_KNOWLEDGE" or (path and not path.get("paths")):
+            if details.get("gap") == "NO_MATCH_IN_VISIBLE_KNOWLEDGE" or (
+                path and not any(path.get(field) for field in (
+                    "paths", "route_candidates", "related_route_segments",
+                ))
+            ):
                 self._feedback["meaning"] = (
                     "The requested structure is still unknown in the available topology."
                 )
-            else:
+            elif not isinstance(inner, QueryTopologyAction) or inner.mode != "LIST_COMMANDS":
                 self._feedback["meaning"] = "This query added no new topology. Use the returned structure where applicable."
         return progress
 
@@ -3563,19 +3693,34 @@ class EvidenceAccess:
         """Count new structural content, independently of which selector returned it."""
         if details.get("status", "OK") != "OK":
             return False
-        rows = [*details.get("devices", ()), *details.get("edges", ()), *details.get("nodes", ())]
+        rows = [
+            *details.get("devices", ()), *details.get("edges", ()), *details.get("nodes", ()),
+            *details.get("references", ()),
+        ]
         if node := details.get("node"):
             rows.append(node)
         keys = {
             ("topology_entity", row["id"], dumps({name: (
-                semantic_attribute_values(row[name]) if name == "attributes" else row[name]
+                row[name]
             ) for name in (
                 "object", "source_object", "target_object", "relation_type", "open_semantics", "attributes",
-                "conflicting_relation_refs", "compositions",
+                "conflicting_relation_refs", "compositions", "resolution", "reported_target",
             ) if name in row}, sort_keys=True))
             for row in rows
         }
-        if (path := details.get("path_result")) and path.get("paths"):
+        if path := details.get("path_result"):
+            related = path.get("related_route_segments", ())
+            keys.update((
+                "route_candidate", row["report_ref"], row["resolution"],
+                dumps(row.get("resolved_endpoint"), sort_keys=True),
+            ) for row in (
+                *path.get("route_candidates", ()), *(segment["candidate"] for segment in related),
+            ))
+            keys.update((
+                "related_route_segment", segment["after_report_ref"], segment["candidate"]["report_ref"],
+                dumps(segment["ingress_endpoint"], sort_keys=True), segment["continuity"],
+            ) for segment in related)
+        if path and path.get("paths"):
             result = PathResult.model_validate(path)
             keys.add(("topology_path", result.completeness, tuple(
                 (chain.completeness, chain.joint_applicability, tuple(

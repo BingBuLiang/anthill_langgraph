@@ -68,6 +68,11 @@ async def test_initial_scoping_bounded_handoff_preserves_small_captures_and_fold
                     ))
                 assert scoping == 8 and remaining["LLM_CALL"] == 1 and names == {"handoff"}
                 assert remaining["NETWORK_READ"] == 0
+                # A closing decision does not turn six resident slices back into
+                # one first-delivery preview or grant any missing archive suffix.
+                assert {w["receipt_id"] for w in windows} == saved["scoping_receipts"]
+                assert "".join(w["text"] for w in windows) == LARGE[:24576]
+                assert remaining["MODEL_RAW_BYTES"] == 0
                 return tools_reply("handoff", {"sufficiency": "PARTIAL", "summary": "Local context captured.",
                                               "unresolved": ["Remote forwarding path remains unknown."]})
 
