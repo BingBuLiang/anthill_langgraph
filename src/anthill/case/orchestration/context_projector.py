@@ -647,38 +647,6 @@ class DiagnosisContextProjector:
                 allowed.append(admitted.args["command"])
         return tuple(dict.fromkeys(allowed))
 
-    def replay_commands(
-        self, authorized_devices: Collection[str], *, cli_allowed: bool,
-        projected_devices: Collection[str] | None = None,
-    ) -> dict[str, JsonValue] | None:
-        adapter = getattr(self.probe_gw, "_adapter", None)
-        catalog = getattr(adapter, "command_catalog", None)
-        if catalog is None:
-            return None
-        eligible = sorted(
-            device for device in authorized_devices
-            if cli_allowed and self.session.case.task.can_read(device)
-            and device in self.session.inventory.devices and device in catalog
-        )
-        eligible_set = frozenset(eligible)
-        candidates = eligible if projected_devices is None else [
-            device for device in projected_devices if device in eligible_set
-        ]
-        selected = sorted(candidates[:12])
-        commands = {device: list(catalog[device][:32]) for device in selected}
-        return {
-            "commands_by_device": commands,
-            "omitted_devices": len(eligible) - len(selected),
-            "omitted_commands_by_device": {
-                device: len(catalog[device]) - len(commands[device]) for device in selected
-                if len(catalog[device]) > len(commands[device])
-            },
-            "description": (
-                "Exact static replay commands. omitted_devices counts authorized replay devices "
-                "not shown in this command directory; omission does not imply unavailable."
-            ),
-        }
-
     def pack(
         self,
         goal: ScopingGoal | None = None,
@@ -864,20 +832,9 @@ class DiagnosisContextProjector:
         )
         per_device_platform = getattr(self.probe_gw, "_device_platforms", {})
         supported = getattr(getattr(self.probe_gw, "_adapter", None), "supported_operations", None)
-        replay = None
-        if goal is not None and scoped_read_operations is not None:
-            replay = self.replay_commands(
-                {device for device, ops in scoped_read_operations.items() if READ_CLI in ops},
-                cli_allowed=True,
-            )
-        elif goal is None and supported is not None:
+        if goal is None and supported is not None:
             supported = frozenset(supported)
             allowed = supported & (session.case.task.allowed_operations - session.case.task.denied_operations)
-            replay = self.replay_commands(
-                session.readable_devices(),
-                cli_allowed=READ_CLI in allowed,
-                projected_devices=visible_devices,
-            )
             summaries = tuple(row for row in result.available_capabilities if row.operation in allowed)
             if READ_CLI in allowed:
                 summaries += (CapabilitySummary(operation=READ_CLI,
@@ -924,7 +881,6 @@ class DiagnosisContextProjector:
                 },
                 "epistemic_state": state,
                 "authorized_investigation": {
-                    **({"static_replay": replay} if replay is not None else {}),
                     "network_view_capabilities": session.network_view_capabilities(permitted),
                     "readable_devices": sorted(
                         session.case.task.readable_devices - session.case.task.denied_read_devices
@@ -946,7 +902,6 @@ class DiagnosisContextProjector:
                     ),
                 }
                 if goal is None else {
-                    **({"static_replay": replay} if replay is not None else {}),
                     "network_read_operations_by_device": scoped_read_operations or {},
                     "seeds": sorted({item.upper() for item in goal.boundary_devices} & boundary),
                     "footprint": sorted((scope or session.scope).observation_targets & boundary),
@@ -1095,7 +1050,7 @@ class DiagnosisContextProjector:
             "investigation_scope": True,
             "inventory_devices": True, "omitted_inventory_devices": True,
             "device_platforms": True, "device_capabilities": True,
-            "authorized_investigation": {"static_replay", "network_view_capabilities", "comparison_only_devices"},
+            "authorized_investigation": {"network_view_capabilities", "comparison_only_devices"},
             "topology": True, "scoping_result": {
                 "outcome": True, "summary": True, "unresolved": True, "limitations": True,
                 "delegation_id": True, "topology_refs": True, "observation_refs": True,
@@ -1373,7 +1328,7 @@ class DiagnosisContextProjector:
             return True
         if READ_CLI not in allowed:
             return False
-        replay = "static_replay" in context.authorized_investigation
+        replay = getattr(adapter, "command_catalog", None) is not None
         observed = {
             (row.device, row.request.args.get("command"))
             for row in session.committed_observations

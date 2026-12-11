@@ -277,9 +277,8 @@ async def test_scoping_refines_an_address_from_delivered_material_after_empty_qu
     assert "COMMITTED_TOPOLOGY" in progress[4]["progress_basis"]
 
 
-async def test_gda_replay_catalog_counts_devices_outside_workbench_page(tmp_path, monkeypatch):
-    # The command directory and inventory are separately bounded views of
-    # the same authorized Case. None of these transit devices has been read.
+async def test_gda_workbench_omits_truncated_replay_directory(tmp_path, monkeypatch):
+    # Exact replay strings stay on LIST_COMMANDS / Host admit, not a Workbench menu.
     devices = (SEED, *(f"TRANSIT_{index:02d}" for index in range(47)))
     env = _environment({device: "Available in replay.\n" for device in devices})
     monkeypatch.setattr(runtime, "LabEnvironment", lambda **_: env)
@@ -295,13 +294,8 @@ async def test_gda_replay_catalog_counts_devices_outside_workbench_page(tmp_path
                 }],
             })
         context = payload["context_pack"]
-        directory = context["authorized_investigation"]["static_replay"]
-        visible = directory["commands_by_device"]
-        assert set(visible) <= set(devices)
-        assert len(visible) == 12
-        assert directory["omitted_devices"] == len(devices) - len(visible)
-        assert directory["omitted_commands_by_device"] == {}
-        seen.append(directory)
+        assert "static_replay" not in context["authorized_investigation"]
+        seen.append(context["authorized_investigation"])
         return runtime.tools_reply("respond", {
             "decision": "abstain", "summary": "No transit observation was collected.",
         })
@@ -346,8 +340,7 @@ async def test_explore_returns_authorized_replay_commands_before_topology_exists
             return runtime.tools_reply("handoff", handoff)
         context = payload["context_pack"]
         if len(seen) == 0:
-            replay_catalog = context["authorized_investigation"]["static_replay"]
-            assert target not in replay_catalog["commands_by_device"]
+            assert "static_replay" not in context["authorized_investigation"]
             assert all(row["object"]["identity"].get("device") != target
                        for row in context.get("topology", {}).get("nodes", ()))
         seen.append(payload)

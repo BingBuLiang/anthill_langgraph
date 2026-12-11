@@ -227,8 +227,9 @@ def action_inventory(bodies):
         user = json.loads(body["messages"][-1]["content"])
         ctx = user.get("context", user.get("context_pack"))
         if key == "A1":
-            shown = ctx["authorized_investigation"]["static_replay"]["commands_by_device"]
+            shown = {device: list(commands) for device, commands in catalog.items()}
             allowed_devices = ctx["task_constraints"]["readable_devices"]
+            assert "static_replay" not in (ctx.get("authorized_investigation") or {})
         else:
             shown = {}
             for row in user["executable_read_targets"]["READ_CLI"]:
