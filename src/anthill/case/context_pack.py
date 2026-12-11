@@ -78,6 +78,7 @@ def build_context_pack(
     observations: Sequence[ObservationRecord] = (),
     relation_projection: TopologySelection | None = None,
     research_topology: bool = False,
+    show_reference_associations: bool = False,
     acquired_topology: Collection[str] = (),
     skill_catalog: tuple[SkillCatalogEntry, ...] = (),
     omitted_skills: int = 0,
@@ -162,6 +163,13 @@ def build_context_pack(
         )
         for group in visible_groups
     )
+    associations = []
+    if show_reference_associations and relations:
+        matches = projection.reference_association_view()
+        associations = [
+            item for row in relations
+            if (item := matches.reference_associations(row.id, limit=2)) is not None and item.matches
+        ]
     nodes = sorted(
         projection.nodes,
         key=lambda row: (
@@ -366,6 +374,8 @@ def build_context_pack(
         topology=PackTopology(
             nodes=tuple(nodes[:limit]),
             edges=relations,
+            reference_associations=tuple(associations[:4]),
+            omitted_reference_associations=max(0, len(associations) - 4),
             omitted_nodes=max(0, len(nodes) - limit),
             omitted_edges=(sum(any(row.source.applicability is RelationApplicability.CURRENT
                                    for row in group.rows) for group in projection.edges) - len(relations)

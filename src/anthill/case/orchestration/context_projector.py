@@ -840,6 +840,7 @@ class DiagnosisContextProjector:
                 and session.budget.limits.get(BudgetResource.LLM_CALL, 0) is None
             ),
             acquired_topology=acquired_topology,
+            show_reference_associations=True,
             permitted_context_material=context_material_visible,
             skill_catalog=skill_catalog,
             omitted_skills=omitted_skills,

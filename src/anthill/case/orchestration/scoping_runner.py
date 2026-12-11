@@ -669,8 +669,25 @@ class _ScopingPass:
                 if obj.get("operation") == "query_topology" and isinstance(path := obj.get("path_result"), dict):
                     # Gap references are not positive support. Bind the
                     # actual committed sources asserted by disclosed hops.
-                    for candidate in path.get("route_candidates", ()):
-                        for ref in (candidate["report_ref"], *candidate.get("binding_refs", ())):
+                    related = path.get("related_route_segments", ())
+                    for segment in related:
+                        predecessor = segment["after_report_ref"]
+                        topology.setdefault(predecessor, [])
+                        for ref in segment["ingress_binding_refs"]:
+                            topology.setdefault(ref, []).append({
+                                "resolves": predecessor, "target_object": segment["ingress_endpoint"],
+                            })
+                    for candidate in (
+                        *path.get("route_candidates", ()), *(segment["candidate"] for segment in related),
+                    ):
+                        report = topology.setdefault(candidate["report_ref"], [])
+                        if candidate["resolution"] == "RESOLVED":
+                            report.append({
+                                "reported_target": candidate["report"],
+                                "target_object": candidate["resolved_endpoint"],
+                                "binding_refs": candidate["binding_refs"],
+                            })
+                        for ref in candidate.get("binding_refs", ()):
                             topology.setdefault(ref, [])
                         observations.update(candidate.get("observation_refs", ()))
                     for candidate in path.get("paths", ()):

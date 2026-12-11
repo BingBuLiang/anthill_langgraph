@@ -1228,6 +1228,7 @@ class _VerificationAssignmentSession:
         for ref, versions in self.request_cognition_versions.items():
             self.delivered_cognition_versions.setdefault(ref, set()).update(versions)
         if self.verifier_access is not None:
+            self.verifier_access.confirm_topology_versions(topology)
             windows = payload.get("evidence_working_set", [])
             new_refs = list(self.verifier_access.confirm_working_set(
                 invocation, windows,

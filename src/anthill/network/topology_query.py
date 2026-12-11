@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from ipaddress import ip_address, ip_interface
 from itertools import islice
@@ -32,6 +32,8 @@ from anthill.contracts.relations import (
     TopologyObjectRef,
     TopologySource,
     RouteNextHopRef,
+    ReferenceAddressMatch,
+    ReferenceAssociations,
     UnresolvedEndpoint,
     UnresolvedRef,
     NetworkRelationType,
@@ -106,12 +108,141 @@ class EdgeQuery:
     rows: tuple[EdgeUse, ...]
 
 
+_ADDRESS_FIELDS = ("ip_addresses", "ip_address", "reported_ip_prefix", "configured_ip_prefixes")
+
+
+def _local_context(label: str | None) -> str | None:
+    if label is None or label.casefold() in {"unknown", "unspecified", "--", ""}:
+        return None
+    return label
+
+
+@dataclass(frozen=True, slots=True)
+class _ObservedAddress:
+    node: TopologyNode
+    reported_address: str
+    context: str | None
+    observations: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ReferenceAssociationView:
+    """An index scoped to a single already-authorized topology selection."""
+
+    reports: Mapping[str, tuple[RouteNextHopRef, TopologyObjectRef, tuple[str, ...]]]
+    addresses: Mapping[str, tuple[_ObservedAddress, ...]]
+
+    def reference_associations(
+        self, report_ref: str, *, limit: int = 4,
+    ) -> ReferenceAssociations | None:
+        """No result for unavailable, unaddressed, resolved or formally ambiguous reports."""
+        item = self.reports.get(report_ref)
+        if item is None:
+            return None
+        report, source, roots = item
+        assert report.next_hop is not None
+        local = _local_context(report.routing_context)
+        matches = [
+            match for match in self.addresses.get(report.next_hop, ())
+            if match.node.object != source
+        ]
+
+        def status(match: _ObservedAddress):
+            remote = _local_context(match.context)
+            if remote is None or local is None:
+                return "UNKNOWN"
+            if remote == local:
+                return "LOCAL_LABELS_EQUAL_UNVERIFIED"
+            if match.node.object.identity.get("device") == report.observer:
+                return "INCOMPATIBLE_LOCAL_CONTEXT"
+            # Routing-instance labels belong to observers, not to a global namespace.
+            return "LOCAL_LABELS_DIFFER_UNVERIFIED"
+
+        matches.sort(key=lambda m: (
+            status(m) == "INCOMPATIBLE_LOCAL_CONTEXT", object_fingerprint(m.node.object),
+            m.context or "", m.reported_address,
+        ))
+        count = len({match.node.id for match in matches})
+        selected = []
+        for match in matches[:max(0, min(limit, 4))]:
+            assert isinstance(match.node.object, ObjectRef)
+            selected.append(ReferenceAddressMatch(
+                endpoint=match.node.object.model_copy(deep=True), endpoint_ref=match.node.id,
+                basis="ADDRESS_EQUALITY",
+                reported_address=match.reported_address, endpoint_routing_context=match.context,
+                scope_status=status(match), address_observation_refs=match.observations[:4],
+                omitted_address_sources=max(0, len(match.observations) - 4),
+            ))
+        return ReferenceAssociations(
+            report_ref=report_ref, reference=report.model_copy(deep=True), resolution="UNRESOLVED",
+            match_status=(
+                "NO_VISIBLE_MATCH" if count == 0 else
+                "ONE_ADDRESS_MATCH" if count == 1 else "MULTIPLE_ADDRESS_MATCHES"
+            ),
+            report_observation_refs=roots[:4], omitted_report_sources=max(0, len(roots) - 4),
+            matches=tuple(selected), omitted_matches=len(matches) - len(selected),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class TopologySelection:
     """One authorized query of the current graph, including transient premises."""
 
     edges: tuple[EdgeQuery, ...]
     nodes: tuple[TopologyNode, ...] = ()
+
+    # Populated only by select_topology after per-attribute source and applicability checks.
+    address_observations: Mapping[tuple[str, str], tuple[str, ...]] = field(default_factory=dict)
+
+    def reference_association_view(self) -> ReferenceAssociationView:
+        """Derive weak matches without registering graph or citation identities."""
+        reports = {}
+        for group in self.edges:
+            if group.summary.resolution != "UNRESOLVED":
+                continue
+            current = tuple(
+                row for row in group.rows if row.source.applicability is CURRENT
+                and row.source.edge_ref == group.summary.id
+            )
+            if not current:
+                continue
+            first = current[0]
+            roots = tuple(sorted({root for row in current for root in row.source.observation_refs}))
+            if roots and isinstance(first.original_target, RouteNextHopRef) and first.original_target.next_hop:
+                reports[group.summary.id] = first.original_target, first.original_source, roots
+
+        index: dict[str, list[_ObservedAddress]] = defaultdict(list)
+        if reports:
+            gateways = {report.next_hop for report, _, _ in reports.values()}
+            for node in self.nodes:
+                if not isinstance(node.object, ObjectRef) or node.object.object_type is not ObjectType.INTERFACE:
+                    continue
+                values: dict[tuple[str, str, str | None], set[str]] = defaultdict(set)
+                for name in _ADDRESS_FIELDS:
+                    sources = self.address_observations.get((node.id, name), ())
+                    if not sources:
+                        continue
+                    value = node.attributes.get(name)
+                    for item in value if isinstance(value, list) else (value,):
+                        address = item.get("address") if isinstance(item, dict) else item
+                        if not isinstance(address, str):
+                            continue
+                        try:
+                            ip = str(ip_interface(address).ip)
+                        except ValueError:
+                            continue
+                        if ip not in gateways:
+                            continue
+                        scope = item.get("routing_context") if isinstance(item, dict) else None
+                        values[ip, address, scope if isinstance(scope, str) else None].update(sources)
+                for (ip, address, context), roots in values.items():
+                    index[ip].append(_ObservedAddress(node, address, context, tuple(sorted(roots))))
+        return ReferenceAssociationView(reports, {ip: tuple(entries) for ip, entries in index.items()})
+
+    def reference_associations(
+        self, report_ref: str, *, limit: int = 4,
+    ) -> ReferenceAssociations | None:
+        return self.reference_association_view().reference_associations(report_ref, limit=limit)
 
     def citation_basis(self) -> dict[str, dict]:
         basis = {node.id: node.model_dump(mode="json", exclude={"id"}) for node in self.nodes}
@@ -128,7 +259,7 @@ class TopologySelection:
     ) -> list[dict]:
         try:
             wanted = str(ip_address(address))
-            fields = ("ip_addresses", "ip_address", "reported_ip_prefix", "configured_ip_prefixes")
+            fields = _ADDRESS_FIELDS
         except ValueError:
             if not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", address):
                 raise ContractViolation("INVALID_TOPOLOGY_ADDRESS") from None
@@ -529,20 +660,20 @@ def select_topology(
         )
         return evidence, roots, anchor, status, reasons
 
-    def visible_attributes(entity, *, config_only: bool = False):
-        attributes = {}
-        sources = {
-            name: tuple(
-                source for source in entity.attribute_sources.get(name, ())
-                if (status := material_status(
-                    source, config_only=config_only and name != "reported_port_state",
-                )) is not None
-                and status[3] is CURRENT
-            )
-            for name in entity.attributes
-        }
-        visible = {name: support for name, support in sources.items() if support}
-        attributes.update({name: entity.attributes[name] for name in visible})
+    def visible_attributes(entity, *, config_only: bool = False, observed_addresses=None):
+        attributes, visible = {}, {}
+        for name, value in entity.attributes.items():
+            sources = []
+            for source in entity.attribute_sources.get(name, ()):
+                status = material_status(source, config_only=config_only and name != "reported_port_state")
+                if status is None or status[3] is not CURRENT:
+                    continue
+                sources.append(source)
+                if observed_addresses is not None and name in _ADDRESS_FIELDS and status[1]:
+                    observed_addresses.setdefault((entity.id, name), set()).update(status[1])
+            if sources:
+                attributes[name] = value
+                visible[name] = tuple(sources)
         return attributes, visible
 
     rows: list[EdgeUse] = []
@@ -646,6 +777,7 @@ def select_topology(
         ):
             lldp_evidence[record.observation_id].append(record)
     nodes = []
+    address_observations = {}
     for node in topology.nodes.values():
         if devices is not None and not object_within_devices(node.object, devices, known_devices=known_devices):
             continue
@@ -654,11 +786,14 @@ def select_topology(
             if (status := material_status(source, config_only=False)) is not None and status[3] is CURRENT
         )
         if sources:
-            attributes, attribute_sources = visible_attributes(node)
+            attributes, attribute_sources = visible_attributes(node, observed_addresses=address_observations)
             nodes.append(node.model_copy(deep=True, update={
                 "attributes": attributes, "sources": sources, "attribute_sources": attribute_sources,
             }))
-    return TopologySelection(_organize(rows, usable_evidence, reverse_reads, lldp_evidence), tuple(nodes))
+    return TopologySelection(
+        _organize(rows, usable_evidence, reverse_reads, lldp_evidence), tuple(nodes),
+        {key: tuple(sorted(roots)) for key, roots in address_observations.items()},
+    )
 
 
 def material_anchor(root: ObservationRecord) -> VersionAnchor:

@@ -443,6 +443,36 @@ class RouteNextHopRef(RouteObservation):
         return None
 
 
+
+class ReferenceAddressMatch(StrictModel):
+    """A current address match, not a bound reference or citation."""
+
+    endpoint: ObjectRef
+    endpoint_ref: str
+    reported_address: str
+    endpoint_routing_context: str | None
+    scope_status: Literal[
+        "UNKNOWN", "LOCAL_LABELS_EQUAL_UNVERIFIED", "LOCAL_LABELS_DIFFER_UNVERIFIED",
+        "INCOMPATIBLE_LOCAL_CONTEXT",
+    ]
+    address_observation_refs: tuple[str, ...] = Field(min_length=1, max_length=4)
+    omitted_address_sources: int = Field(ge=0)
+    basis: Literal["ADDRESS_EQUALITY"]
+
+
+class ReferenceAssociations(StrictModel):
+    """Transient view of an unresolved route report and independently reported addresses."""
+
+    report_ref: str
+    reference: RouteNextHopRef
+    report_observation_refs: tuple[str, ...] = Field(min_length=1, max_length=4)
+    omitted_report_sources: int = Field(ge=0)
+    match_status: Literal["NO_VISIBLE_MATCH", "ONE_ADDRESS_MATCH", "MULTIPLE_ADDRESS_MATCHES"]
+    matches: tuple[ReferenceAddressMatch, ...] = Field(max_length=4)
+    omitted_matches: int = Field(ge=0)
+    resolution: Literal["UNRESOLVED"]
+
+
 type EndpointRef = TopologyObjectRef | UnresolvedRef | RouteNextHopRef
 UnresolvedEndpoint = UnresolvedRef | RouteNextHopRef
 

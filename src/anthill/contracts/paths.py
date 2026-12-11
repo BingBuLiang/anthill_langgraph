@@ -130,10 +130,25 @@ class RouteCandidate(StrictModel):
     observation_refs: tuple[str, ...] = ()
 
 
+class RelatedRouteSegment(StrictModel):
+    """A local RIB report on an independently identified adjacent observer.
+
+    The binding identifies the interface, not the routing instance used on
+    ingress. This view never asserts a continuation or a selected route.
+    """
+
+    after_report_ref: str
+    ingress_endpoint: ObjectRef
+    ingress_binding_refs: tuple[str, ...]
+    continuity: Literal["LOOKUP_CONTEXT_UNVERIFIED"]
+    candidate: RouteCandidate
+
+
 class PathResult(StrictModel):
     query: PathQuery
     paths: tuple[StructuralPath, ...] = ()
     route_candidates: tuple[RouteCandidate, ...] = ()
+    related_route_segments: tuple[RelatedRouteSegment, ...] = ()
     gaps: tuple[PathGap, ...] = ()
     completeness: Literal["COMPLETE", "PARTIAL", "UNKNOWN"] = "UNKNOWN"
     operational_status: Literal["UNVERIFIED"] = "UNVERIFIED"

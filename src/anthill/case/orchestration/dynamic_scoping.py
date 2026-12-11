@@ -841,19 +841,46 @@ async def investigate_structure(
                     graph = current["context_pack"].get("topology", {})
                     originals = {k: tuple(graph.get(k, ())) for k in ("edges", "nodes")}
                     omitted = {k: graph.get("omitted_" + k, 0) for k in originals}
+                    associations = tuple(graph.get("reference_associations", ()))
+                    omitted_associations = graph.get("omitted_reference_associations", 0)
+
+                    def show_associations(count):
+                        anchors = {edge["id"] for edge in graph.get("edges", ())}
+                        rows = [row for row in associations[:count] if row["report_ref"] in anchors]
+                        if rows:
+                            graph["reference_associations"] = rows
+                        else:
+                            graph.pop("reference_associations", None)
+                        count_omitted = omitted_associations + len(associations) - len(rows)
+                        if count_omitted:
+                            graph["omitted_reference_associations"] = count_omitted
+                        else:
+                            graph.pop("omitted_reference_associations", None)
                     immediate = {(w.get("observation_id"), w.get("stream"), w.get("start_byte"))
                                  for _, _, body in entries for w in body.get("windows", ())}
 
                     def choose_graph(windows: list[dict]) -> bool:
-                        if not research_topology or fits(encode(windows)):
-                            return fits(encode(windows)) if not research_topology else True
-                        if windows and not any((w.get("observation_id"), w.get("stream"), w.get("start_byte"))
-                                               in immediate for w in windows):
+                        if fits(encode(windows)):
+                            return True
+                        if not research_topology or (windows and not any(
+                            (w.get("observation_id"), w.get("stream"), w.get("start_byte"))
+                            in immediate for w in windows
+                        )):
+                            # The new optional association view may not displace
+                            # otherwise fitting evidence in an ordinary bounded pass.
+                            shown = len(graph.get("reference_associations", ()))
+                            if shown:
+                                show_associations(0)
+                                if fits(encode(windows)):
+                                    return True
+                                show_associations(shown)
                             return False
                         before = {k: graph.get(k, []) for k in originals}
                         def show(key, count):
                             graph[key] = list(originals[key][:count])
                             graph["omitted_" + key] = omitted[key] + len(originals[key]) - count
+                            if key == "edges":
+                                show_associations(len(associations))
                         # Keep each edge as a whole (including typed endpoints).
                         for key in ("nodes", "edges"):
                             count = len(graph.get(key, ()))
@@ -871,8 +898,14 @@ async def investigate_structure(
                                         high = mid - 1
                                 show(key, low)
                                 return True
+                        # Matching groups are optional views; they cannot block an
+                        # otherwise admissible request. Never send an orphan association.
+                        show_associations(0)
+                        if fits(encode(windows)):
+                            return True
                         for key, rows in before.items():
                             show(key, len(rows))
+                        show_associations(len(associations))
                         return False
 
                     if research_topology:
@@ -911,6 +944,7 @@ async def investigate_structure(
                         refs = access.confirm_working_set(invocation, windows)
                         # A committed change already counted at execution. Remember
                         # Workbench rows so an explore echo cannot count them again.
+                        access.confirm_topology_versions(wire.get("topology") or {})
                         access.topology_progress(wire.get("topology") or {}, confirm=True)
                         for ref in refs:
                             receipt = access.confirmed_stdout_receipt(ref)

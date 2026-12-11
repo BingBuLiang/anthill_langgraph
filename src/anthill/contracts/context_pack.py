@@ -20,7 +20,7 @@ from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.intent import NetworkIntent
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ArchiveStatus, NormalizationStatus, RawOutputRef
-from anthill.contracts.relations import TopologyNode
+from anthill.contracts.relations import ReferenceAssociations, TopologyNode
 from anthill.contracts.scopes import ScopeReadiness
 from anthill.contracts.scoping import ScopingResult, TopologyEdgeDetail
 
@@ -80,6 +80,8 @@ class PackTopology(StrictModel):
     edges: tuple[TopologyEdgeDetail, ...] = ()
     omitted_nodes: int = 0
     omitted_edges: int = 0
+    reference_associations: tuple[ReferenceAssociations, ...] = ()
+    omitted_reference_associations: int = 0
 
 
 class EvidenceSummary(StrictModel):
