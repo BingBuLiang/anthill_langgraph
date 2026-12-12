@@ -11,6 +11,7 @@ eligible even when actually delivered.
 
 import json
 
+from native_tool_fixture import stored_material
 import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
@@ -81,7 +82,7 @@ async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
                 assert envelope.sender.execution_ref == report.assignment_ref
                 proof = event["epistemic_commit"]["communication_sources"]
                 assert envelope.correlation_ref in proof["communications"]
-                assert refs["observation"] in {pin[0] for pin in proof["observations"]}
+                assert stored_material(session.store, session.case.case_id)[refs["observation"]] in {pin[0] for pin in proof["observations"]}
                 [basis] = report.material
                 assert basis.ref.startswith("receipt:")
                 sources.append(basis.ref)

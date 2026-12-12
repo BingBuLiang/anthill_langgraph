@@ -2,24 +2,22 @@
 
 from native_tool_fixture import scoping_handoff
 import json
-from dataclasses import replace
-from hashlib import sha256
-from sqlite3 import OperationalError
 
 import httpx
 import openai
 from native_tool_fixture import primitive_call
+from native_tool_fixture import stored_material
 import pytest
 from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT, ENDPOINT, LAB, _fake_docker, inspect_stdout
 
-from gda_fixtures import material_index, verifier_evidence_feedback, sdk_feedback
+from gda_fixtures import sdk_feedback
 
 from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import DELEGATED_SCOPING_LIMITS, ScopingLimits
 from anthill.case.policies.resolution import HostPolicy
-from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.infrastructure.agent_backends import structured_openai
@@ -164,7 +162,7 @@ async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp
             assert not feedback["evidence_access_feedback"].get("windows")
             [window] = material_ranges(json.loads(messages[-1]["content"]))
             assert PREFIX in window["text"]
-            receipt = window["source_ref"].removeprefix("receipt:")
+            receipt = window["source_ref"]
             calls = [
                 {"id": "duplicate", "type": "function",
                  "function": {"name": "handoff", "arguments": "{}"}}
@@ -173,7 +171,7 @@ async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp
             return completion(calls=calls)
         pytest.fail("Malformed duplicate IDs must not enter a new Initial request")
 
-    result, _ = await run_case(
+    result, store = await run_case(
         tmp_path, monkeypatch, provider,
         scoping_limits=ScopingLimits(max_calls=4, case_reserve=()),
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
@@ -181,7 +179,7 @@ async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp
     assert scoping == 2, result.rendered_answer
     [delivered] = [row for row in events(result, "evidence_window_delivered")
                    if row["actor"].startswith("diagnosis.scoping:")]
-    assert delivered["receipt_id"] == receipt
+    assert "receipt:" + delivered["receipt_id"] == stored_material(store, result.case_id)[receipt]
     [stopped] = events(result, "scoping_interaction_stopped")
     assert stopped["code"] == "INVALID_TOOL_CALL_ID" and stopped["assistant_received"]
     assert not any(row["invocation"] == stopped["invocation"]
@@ -313,10 +311,13 @@ async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch):
     scoping_window, handoff_window = sent
     assert "projection_source" not in handoff_window
     assert handoff_window["text"] == scoping_window["text"]
-    assert handoff_window["source_ref"].removeprefix("receipt:") != scoping_window["source_ref"].removeprefix("receipt:")
+    index = stored_material(store, result.case_id)
+    assert scoping_window["ref"] == handoff_window["ref"]
+    assert scoping_window["evidence_ref"] == handoff_window["evidence_ref"]
+    assert handoff_window["source_ref"] != scoping_window["source_ref"]
     deliveries = events(result, "evidence_window_delivered")
     assert {row["receipt_id"] for row in deliveries} == {
-        scoping_window["source_ref"].removeprefix("receipt:"), handoff_window["source_ref"].removeprefix("receipt:"),
+        index[row["source_ref"]].removeprefix("receipt:") for row in sent
     }
     assert {row["actor"].split(":")[0] for row in deliveries} == {"diagnosis.scoping", "diagnosis.general"}
     with store.transaction(write=False) as tx:

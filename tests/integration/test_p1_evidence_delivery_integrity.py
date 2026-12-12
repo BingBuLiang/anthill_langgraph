@@ -4,6 +4,7 @@ from native_tool_fixture import scoping_handoff
 from asyncio import CancelledError
 import json
 
+from native_tool_fixture import stored_material
 import pytest
 import test_runtime_p01 as runtime_fixture
 from gda_fixtures import sdk_feedback
@@ -119,11 +120,11 @@ async def test_observe_presents_short_stdout_once_and_only_confirms_received_ran
 
     for messages, payload in attempts[1:]:
         [item] = sdk_feedback(messages).values()
-        assert item["observation_id"] == observation.observation_id
+        assert stored_material(store, result.case_id)[item["observation_id"]] == observation.observation_id
         assert item["executed"] is True
         assert item["execution_status"] == "SUCCEEDED"
         [window] = material_ranges(payload)
-        assert window["ref"] == observation.observation_id
+        assert stored_material(store, result.case_id)[window["ref"]] == observation.observation_id
         assert window["text"] == SHORT[:shown]
         assert (window["start_byte"], window["end_byte"]) == (0, shown)
         assert _matches_in_wire(messages, SHORT[:shown]) == 1
@@ -226,7 +227,7 @@ async def test_unresolved_delivery_neither_donates_raw_lease_nor_admits_unconfir
         assert _matches_in_wire(attempts[1]["messages"], SHORT) == 1
         assert _matches_in_wire(attempts[-1]["messages"], SHORT) == 0
         [row] = sdk_feedback(attempts[-1]["messages"]).values()
-        assert row["observation_id"] == observation.observation_id
+        assert stored_material(store, result.case_id)[row["observation_id"]] == observation.observation_id
         raw = _check_raw_delivery(row, complete=True, shown=0, captured=31, status="OMITTED")
         assert raw["code"] == "PREVIOUS_DELIVERY_UNCONFIRMED"
         assert raw["restore_available"] is False and raw["capture_ref"]
@@ -268,7 +269,7 @@ async def test_observe_does_not_turn_failed_truncated_capture_into_successful_pa
     archive = store.raw_outputs(result.case_id)
     assert archive.read_range(stdout.digest, stdout.captured_bytes, 0, len(capture)).data == capture
     [item] = sdk_feedback(requests[-1]["messages"]).values()
-    assert item["observation_id"] == observation.observation_id
+    assert stored_material(store, result.case_id)[item["observation_id"]] == observation.observation_id
     assert item["executed"] is True and item["execution_status"] == "FAILED"
     assert item["code"] == "OUTPUT_TRUNCATED"
     assert "raw_delivery" not in item  # Opening a failed capture is not a successful observe delivery.
@@ -326,7 +327,7 @@ async def test_each_observe_batch_item_retains_actual_result_and_current_coverag
 
     for call, device in zip(("call-0", "call-1", "call-2"), (long_device, short_device, SEED), strict=True):
         row = outcomes[call]
-        assert row["observation_id"] == observations[device].observation_id
+        assert stored_material(store, result.case_id)[row["observation_id"]] == observations[device].observation_id
         assert row["execution_status"] == "SUCCEEDED"
         assert row["executed"] is (device != SEED)
         raw = row["raw_delivery"]
@@ -338,7 +339,7 @@ async def test_each_observe_batch_item_retains_actual_result_and_current_coverag
             assert raw["status"] in {"OMITTED", "PARTIAL"}
             assert raw["code"] and raw["restore_available"] and raw["capture_ref"]
         if device != SEED:
-            confirmed = _receiver_confirmations(store, result, row["observation_id"])
+            confirmed = _receiver_confirmations(store, result, observations[device].observation_id)
             assert [[window["start_byte"], window["end_byte"]] for window in confirmed] == actual
     assert any(outcomes[call]["raw_delivery"]["status"] in {"OMITTED", "PARTIAL"} for call in ("call-0", "call-1"))
 
@@ -382,17 +383,19 @@ async def test_historical_scoping_limits_do_not_overwrite_current_gda_observatio
     assert first_message == last_message
     assert historical["communication_ref"] == first_message["message_id"]
     assert tuple(row["premise"] for row in first_message["payload"]["unresolved_premises"]) == open_at_handoff
-    assert first["observation_refs"] == last["observation_refs"] == historical["observation_refs"]
+    index = stored_material(store, result.case_id)
+    assert first["observation_refs"] == last["observation_refs"]
+    assert [index[r] for r in first["observation_refs"]] == historical["observation_refs"]
     with store.transaction(write=False) as tx:
         observations = {row.device: row for row in tx.observations(result.case_id)}
     assert observations[SEED].initiator == "diagnosis.scoping"
     assert observations[next_hop].initiator == "diagnosis.general"
     next_obs = observations[next_hop].observation_id
     assert next_obs not in historical["observation_refs"]
-    current = next(row for row in material_ranges(gda[-1][1]) if row["ref"] == next_obs)
+    current = next(row for row in material_ranges(gda[-1][1]) if index[row["ref"]] == next_obs)
     assert current["text"] == captures[next_hop]
     current_feedback = sdk_feedback(gda[-1][0])["call-0"]
-    assert current_feedback["observation_id"] == next_obs
+    assert index[current_feedback["observation_id"]] == next_obs
     _check_raw_delivery(current_feedback, complete=True, shown=len(captures[next_hop].encode()),
                         captured=len(captures[next_hop].encode()), status="OK")
     assert result.diagnosis_result.proposal.unresolved == (open_at_handoff[1],)

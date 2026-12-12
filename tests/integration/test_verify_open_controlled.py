@@ -27,9 +27,9 @@ async def test_direct_report_supports_non_configuration_conclusion(tmp_path, mon
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(
                     refs["observation"], PREFIX,
                 )["request"]})
-            receipt = next(row["source_ref"].removeprefix("receipt:") for row in material_ranges(payload)
+            receipt = next(row["source_ref"] for row in material_ranges(payload)
                            if PREFIX in row["text"])
-            return tools_reply("report", {"status": "SUPPORTED", "basis_refs": ["receipt:" + receipt],
+            return tools_reply("report", {"status": "SUPPORTED", "basis_refs": [receipt],
                                           "rationale": "The local route is present with a selected next hop."})
         gda.append(payload)
         pack = payload["context_pack"]

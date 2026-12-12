@@ -11,7 +11,7 @@ import pytest
 from native_tool_fixture import scoping_handoff
 from test_structural_assertions_k4 import (
     CORE, OFFLINE_ORIGIN, Q37, QUOTAS, ROOT, FrozenCapture, ReplayOnly,
-    ScriptedProvider, assert_committed_reads, collect_windows, locus, native_aggregate,
+    ScriptedProvider, assert_committed_reads, collect_windows, native_aggregate,
     observe, receipt,
 )
 
@@ -57,15 +57,14 @@ def _run03():
         [actual] = [c for c in calls if c["function"]["name"] == "structure_update"]
         original_locators.append(json.loads(actual["function"]["arguments"])["assertions"][0]["target"])
     compound_vip, compound = original_locators
-    assert compound_vip == locus(CORE, "vrrp_instance", f"{INTERFACE}/VRID{VRID}") | {
-        "context": {"virtual_ip": VIP},
-    }
-    assert compound == locus(CORE, "vrrp_instance", f"{INTERFACE}/VRID{VRID}")
-    return captures, compound_vip, compound
+    assert compound == {"device": CORE, "type": "vrrp_instance", "name": f"{INTERFACE}/VRID{VRID}"}
+    assert compound_vip == {**compound, "context": {"virtual_ip": VIP}}
+    name = f"{CORE} {INTERFACE} VRRP group {VRID}"
+    return captures, f"{name} vip {VIP}", name
 
 
 def _assertion(subject, source):
-    return {"kind": "object", "subject": subject, "basis_refs": [source]}
+    return {"subject": subject, "basis_refs": [source]}
 
 
 def _node_id(case, family):
@@ -122,8 +121,8 @@ async def test_initial_vrrp_locator_uses_authorized_candidates_and_preserves_exi
     store = SQLiteDomainStore(tmp_path / "k5-b-s1.sqlite3")
     case = f"case:ctbench-q37:k5b-s1-{scenario}-"
     collected = {}
-    partial = locus(CORE, "vrrp_instance", INTERFACE) | {"context": {"vrid": VRID}}
-    explicit = partial | {"context": {"vrid": VRID, "family": "IPv4"}}
+    partial = f"{CORE} {INTERFACE} VRRP group {VRID}"
+    explicit = f"{partial} IPv4"
     unresolved = ("AMBIGUOUS_SUBJECT", "STRUCTURAL_SUBJECT_UNRESOLVED")
     missing_basis = ("SOURCE_NOT_AUTHORIZED", "STRUCTURAL_SOURCE_UNAVAILABLE")
     success = ("ALREADY_EXISTS", None)
@@ -197,24 +196,23 @@ async def test_initial_vrrp_locator_uses_authorized_candidates_and_preserves_exi
                     assert not any(ref in item["detail"] for ref in ids)
             if scenario == "original-run03":
                 controls = [
-                    _assertion(partial | {"context": {"vrid": "255"}}, owner),
-                    _assertion(partial | {"name": "Vlanif999"}, owner),
-                    _assertion(original_compound | {"context": {"vrid": "6"}}, owner),
-                    _assertion(explicit | {"device": "UNKNOWN"}, owner),
+                    _assertion(f"{CORE} {INTERFACE} VRRP group 255", owner),
+                    _assertion(partial.replace(INTERFACE, "Vlanif999"), owner),
+                    _assertion(original_compound + " VRID 6", owner),
+                    _assertion(explicit.replace(CORE, "UNKNOWN"), owner),
                 ]
             elif dual_family:
                 controls = [
                     _assertion(partial, client),
-                    _assertion(explicit | {"device": CLIENT}, client),
+                    _assertion(explicit.replace(CORE, CLIENT), client),
                     _assertion(_node_id("case:another-case", "ipv4"), owner),
-                    _assertion(explicit | {"context": {"vrid": VRID, "family": "ipv4",
-                                                      "virtual_ip": "2001:db8:110::fe"}}, owner),
+                    _assertion(explicit + " vip 2001:db8:110::fe", owner),
                 ]
             else:
                 controls = [
-                    _assertion(explicit | {"context": {"vrid": VRID, "family": "ipv4", "vrf": "private"}}, owner),
-                    _assertion(original_compound | {"context": {"interface": "Vlanif120"}}, owner),
-                    _assertion(original_compound | {"context": {"virtual_ip": "10.1.110.253"}}, owner),
+                    _assertion(explicit + " vrf private", owner),
+                    _assertion(original_compound + " interface Vlanif120", owner),
+                    _assertion(original_compound + " vip 10.1.110.253", owner),
                     _assertion(explicit, "receipt:missing-k5b-domain-proof"),
                 ]
             return [("structure_update", {"assertions": controls})]

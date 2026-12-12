@@ -9,6 +9,7 @@ import httpx
 import openai
 import pytest
 import test_runtime_p01 as runtime
+from native_tool_fixture import stored_material, canonical_values
 from ctbench_p2_inputs import StaticReplay, user_payload
 from gda_fixtures import sdk_feedback
 
@@ -232,6 +233,7 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
         raise errors[0]
     assert len(requests) == len(REPLAY_SEQUENCE) + (4 if consume else 3)
     assert replay.reads == [(device, command) for device, command, _ in REPLAY_SEQUENCE]
+    index = stored_material(store, result.case_id)
     [handoff] = runtime.events(result, "scoping_result")
     assert handoff["outcome"] == "PARTIAL" and handoff["physical_reads"] == len(replay.reads)
     assert handoff["handoff_mode"] == "AUTONOMOUS_RETURN"
@@ -251,7 +253,7 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
         delivered = runtime.events(result, "evidence_window_delivered")
         general = {row["receipt_id"] for row in delivered if row["actor"].startswith("diagnosis.general:")}
         scoping = {row["receipt_id"] for row in delivered if row["actor"].startswith("diagnosis.scoping:")}
-        assert gda_wire_receipts and gda_wire_receipts <= general
+        assert gda_wire_receipts and {index[r].removeprefix("receipt:") for r in gda_wire_receipts} <= general
         assert {row["actor"] for row in delivered if row["receipt_id"] in general} == {
             started["reserved_receiver"]["execution_ref"],
         }
@@ -276,19 +278,21 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
                 result.case_id, persisted.communication_ref,
                 receiver=AgentEndpoint.model_validate(started["reserved_receiver"]),
             )
-            assert envelope.payload.model_dump(mode="json") == handoff_payload
+            assert envelope.payload.model_dump(mode="json") == canonical_values(index, handoff_payload)
             assert len(runtime.events(result, "scoping_handoff_delivered")) == 1
         else:
             assert persisted.communication_ref is None
-            assert persisted.local_payload.model_dump(mode="json") == handoff_payload
+            assert persisted.local_payload.model_dump(mode="json") == canonical_values(index, handoff_payload)
             assert not runtime.events(result, "scoping_handoff_delivered")
             with pytest.raises(ValidationError, match="mutually exclusive"):
                 ScopingResult.model_validate(serialized | {"communication_ref": "communication:invalid"})
         assert len(tx.observations(result.case_id)) == len(replay.reads)
         _, budget = tx.budget(result.case_id, "VERIFICATION")
-        assert all(budget.limits[BudgetResource(r)] is None for r in ("NETWORK_READ", "EVIDENCE_ACCESS"))
+        # Fresh raw delivery is metered per principal. A Case cap is opt-in.
+        assert all(budget.limits[BudgetResource(r)] is None for r in
+                   ("NETWORK_READ", "EVIDENCE_ACCESS", "MODEL_RAW_BYTES"))
         assert all((budget.limits[BudgetResource(r)] is None) == research for r in
-                   ("LLM_CALL", "MODEL_RAW_BYTES", "ARCHIVE_SCAN_BYTES"))
+                   ("LLM_CALL", "ARCHIVE_SCAN_BYTES"))
         assert budget.used[BudgetResource.NETWORK_READ] == len(replay.reads)
         assert budget.used[BudgetResource.LLM_CALL] == len(requests)
         assert budget.used[BudgetResource.MODEL_RAW_BYTES] > 24 * 1024

@@ -338,6 +338,7 @@ def diagnosis_native_actions(
     calls: list[dict], tools: list[dict], *, audit: Callable[[dict], None] | None = None,
     first_action: bool = False, case_id: str | None = None,
     capabilities: CapabilityRegistry | None = None, allow_pool_queries: bool = False,
+    resolve_material: Callable[[dict], dict] | None = None,
     rejected: dict[str, dict] | None = None,
 ) -> tuple[NativeDiagnosisCall | None, ...]:
     special = {"respond", *_GRAPH_TOOLS}
@@ -352,7 +353,7 @@ def diagnosis_native_actions(
     return validate_native_actions(
         calls, exposed_tools(tools),
         lambda name, args: bind_diagnosis_action(name, args, allow_recall=recall_exposed),
-        first_action=first_action, role="diagnosis", audit=audit,
+        first_action=first_action, role="diagnosis", audit=audit, resolve_material=resolve_material,
         case_id=case_id, capabilities=capabilities,
         check_batch=(
             lambda actions: _check_reasoning_batch(

@@ -8,6 +8,7 @@ oracle is test-only, not a production inference rule or a live model response.
 import json
 from ipaddress import ip_address, ip_network
 
+from native_tool_fixture import stored_material
 import pytest
 from test_p3_s5_verification import events, sdk_role, working_windows
 from test_p3_s5_verification import s5 as s5
@@ -162,7 +163,7 @@ async def test_q37_return_route_requires_actual_lookup_destination(
         })]
 
     directory = tmp_path / "nat-return"
-    result, _ = await s5.run(
+    result, store = await s5.run(
         fixture, directory, calls=4, live=False, offline_hva=checked(hva), offline_gda=checked(gda),
     )
     if errors:
@@ -171,6 +172,8 @@ async def test_q37_return_route_requires_actual_lookup_destination(
     [delivery] = events(result, "verification_report_delivered")
     [assignment] = events(result, "verification_assignment")
     assert report["conclusion"] == delivery["status"] == expected
+    index = stored_material(store, result.case_id)
+    observed["refs"] = [index[ref] for ref in observed["refs"]]
     assert set(observed["refs"]) == {item["ref"] for item in report["material"]}
     assert set(observed["refs"]) <= {
         row["evidence_ref"] for row in events(result, "evidence_window_delivered")

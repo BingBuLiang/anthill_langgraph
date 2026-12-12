@@ -44,18 +44,20 @@ def _object(device: str, kind: ObjectType, **identity: str) -> ObjectRef:
     return ObjectRef(object_type=kind, identity={"device": device, **identity})
 
 
+def interface_state(token: str) -> tuple[str, str | None] | None:
+    """Split a reported state and its flag identically for parsing and comparison."""
+    if token == "--" or not re.fullmatch(_STATE, token):
+        return None
+    state, _, flag = token.partition("(")
+    markers = {"*": "administratively_down", "^": "standby", "!": "fib_overload"}
+    return state.lstrip("*^!"), markers.get(state[0], flag.rstrip(")") or None)
+
+
 def _states(physical: str, protocol: str) -> dict[str, JsonValue]:
     values: dict[str, JsonValue] = {}
     for key, token in (("physical", physical), ("protocol", protocol)):
-        if token == "--":
-            continue
-        state, _, flag = token.partition("(")
-        values[f"{key}_state"] = state.lstrip("*^!")
-        markers = {"*": "administratively_down", "^": "standby", "!": "fib_overload"}
-        if marker := markers.get(state[0]):
-            values[f"{key}_marker"] = marker
-        else:
-            values[f"{key}_marker"] = flag.rstrip(")") or None
+        if parts := interface_state(token):
+            values[f"{key}_state"], values[f"{key}_marker"] = parts
     return values
 
 

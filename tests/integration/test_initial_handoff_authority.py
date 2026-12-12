@@ -4,6 +4,7 @@ import json
 import sqlite3
 
 import httpx
+from native_tool_fixture import stored_material
 import pytest
 import test_runtime_p01 as runtime
 from ctbench_p2_inputs import user_payload
@@ -44,7 +45,7 @@ async def test_initial_local_cognition_terminal_controls(tmp_path, monkeypatch, 
                 runtime_store = SQLiteDomainStore(tmp_path / "p01.db")
                 with runtime_store.transaction() as tx:
                     tx.mark_evidence_invalid(
-                        "case:p01", f"ev:{window['ref']}:raw-cli", "Synthetic source revocation.",
+                        "case:p01", f"ev:{stored_material(runtime_store, 'case:p01')[window['ref']]}:raw-cli", "Synthetic source revocation.",
                     )
             submitted = {
                 "handoff_readiness": "SUFFICIENT",
@@ -83,6 +84,8 @@ async def test_initial_local_cognition_terminal_controls(tmp_path, monkeypatch, 
         [row] = tx.scoping_results(result.case_id)
         assert row.communication_ref is None
         if mode == "SUFFICIENT":
+            sources = submitted["network_context"][0]["source_refs"]
+            sources[0] = stored_material(store, result.case_id)[sources[0]]
             assert row.local_payload.model_dump(mode="json") == submitted
             assert row.stop_reason in {"RETURN_RESULT", "RETURN_RESULT_ASSISTED"}
         else:

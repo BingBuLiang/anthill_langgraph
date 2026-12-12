@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import httpx
 import openai
+from native_tool_fixture import stored_material
 import pytest
 from run_causal_e3_c1_h import scan
 from run_ctbench import CTBenchModel, _diagnose
@@ -258,7 +259,11 @@ async def test_c2_p0_real_host(s5, tmp_path, slot, arm):
     assert feedback["proposition"] == report["mechanism"] == target["mechanism"]
     assert report["target_ref"] == target["hypothesis"]["ref"]
     assert report["target_version"] == target["mechanism_version"] == 1
-    assert set(report["basis_refs"]) == {hva_window["evidence_ref"], rib(hva[1][1])["evidence_ref"]}
+    db = SQLiteDomainStore(directory / "state.sqlite3", read_only=True)
+    with db.transaction(write=False) as tx:
+        [case_id] = tx.case_ids()
+    index = stored_material(db, case_id)
+    assert set(report["basis_refs"]) == {index[hva_window["evidence_ref"]], index[rib(hva[1][1])["evidence_ref"]]}
     assert delivery["invocation"] == "diagnosis:2"
     [ack] = [x for x in rows("model_response_acknowledged") if x["invocation"] == "diagnosis:2"]
     assert ack["sdk_body_sha256"] == sha256((directory / "measured-request.bin").read_bytes()).hexdigest()
@@ -267,8 +272,8 @@ async def test_c2_p0_real_host(s5, tmp_path, slot, arm):
     assert audit["applicable"] and audit["delivered"]
     assert audit["eligible_for_rca"] == (slot == 1)
     [confirmation] = [x for x in rows("evidence_working_set_confirmed") if x["invocation"] == "diagnosis:2"]
-    assert window["source_ref"].removeprefix("receipt:") in confirmation["receipt_ids"]
-    assert window["source_ref"].removeprefix("receipt:") not in report["material_receipts"][hva_window["evidence_ref"]]
+    assert index[window["source_ref"]].removeprefix("receipt:") in confirmation["receipt_ids"]
+    assert index[window["source_ref"]].removeprefix("receipt:") not in report["material_receipts"][index[hva_window["evidence_ref"]]]
     assert not any(x.get("invocation") == "diagnosis:3" for x in rows("llm_started"))
     assert feedback["report_ref"] == report["report_ref"] == delivery["report_ref"]
     assert feedback["rationale"] == REASONS[slot]

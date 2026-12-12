@@ -2,6 +2,7 @@
 from native_tool_fixture import scoping_handoff
 import json
 from pathlib import Path
+from native_tool_fixture import stored_material
 import pytest
 import test_runtime_p01 as runtime
 from test_runtime_p01 import completion, events, run_case, tools_reply
@@ -9,7 +10,7 @@ from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import HTTPReply
-from anthill.ctbench.session import CONFIG_CAPTURE, SCOPED_CONFIG, CTBenchEnvironment
+from anthill.ctbench.session import SCOPED_CONFIG, CTBenchEnvironment
 from gda_fixtures import sdk_feedback
 DEVICES = ('CORE_SW_01', 'CORE_SW_02')
 COMMANDS = (SCOPED_CONFIG, 'display ip interface brief')
@@ -78,12 +79,12 @@ async def test_authorized_config_assertions_and_partial_handoff(tmp_path, monkey
             return tools_reply('read_cli', read(DEVICES[0], SCOPED_CONFIG), ('read_cli', read(DEVICES[1], SCOPED_CONFIG)))
         if rounds == 2:
             for window in material_ranges(payload):
-                assert window["source_ref"].startswith("receipt:")
-                saved[window['device']] = window["source_ref"].removeprefix("receipt:")
+                assert window["source_ref"].startswith("E")
+                saved[window['device']] = window["source_ref"]
             saved['node'] = next((n['id'] for n in pack['topology']['nodes'] if n['object'] == endpoint(DEVICES[0])))
             return tools_reply("structure_update", {"assertions": [{
-                "kind": "attribute", "subject": saved["node"], "attributes": {"dhcp_mode": "relay"},
-                "basis_refs": ["receipt:" + saved[DEVICES[0]]],
+                "subject": saved["node"], "attributes": {"dhcp_mode": "relay"},
+                "basis_refs": [saved[DEVICES[0]]],
                 "reason": "Vlanif120's scoped configuration explicitly says dhcp select relay.",
             }]})
         feedback = sdk_feedback(json.loads(request.content)["messages"])
@@ -92,8 +93,8 @@ async def test_authorized_config_assertions_and_partial_handoff(tmp_path, monkey
             assert any(n["id"] == saved["node"] and n["attributes"]["open:dhcp_mode"] == "relay"
                        for n in pack["topology"]["nodes"])
             return tools_reply("structure_update", {"assertions": [{
-                "kind": "attribute", "subject": saved["node"], "attributes": {"incorrect_source": True},
-                "basis_refs": ["receipt:" + saved[DEVICES[1]]],
+                "subject": saved["node"], "attributes": {"incorrect_source": True},
+                "basis_refs": [saved[DEVICES[1]]],
                 "reason": "A different device's local configuration cannot establish this attribute.",
             }]})
         if rounds == 4:
@@ -103,13 +104,13 @@ async def test_authorized_config_assertions_and_partial_handoff(tmp_path, monkey
                 "The paired rejected item remains uncommitted.", "A rejected assertion cannot support the handoff.",
             ))
             missing = {
-                "kind": "attribute", "subject": saved["node"], "attributes": {"uncommitted_field": True},
-                "basis_refs": [saved[DEVICES[0]]],
-                "reason": "A receipt ID without its public source_ref is not an admissible citation.",
+                "subject": saved["node"], "attributes": {"uncommitted_field": True},
+                "basis_refs": ["receipt:unknown"],
+                "reason": "An unknown receipt is not an admissible citation.",
             }
             good = {
-                "kind": "attribute", "subject": saved["node"], "attributes": {"dhcp_relay_server": "10.1.50.1"},
-                "basis_refs": ["receipt:" + saved[DEVICES[0]]],
+                "subject": saved["node"], "attributes": {"dhcp_relay_server": "10.1.50.1"},
+                "basis_refs": [saved[DEVICES[0]]],
                 "reason": "The local Vlanif120 configuration explicitly binds the DHCP relay server.",
             }
             if unsafe_return:
@@ -146,14 +147,14 @@ async def test_authorized_config_assertions_and_partial_handoff(tmp_path, monkey
         assert "open:uncommitted_field" not in node.attributes
         assert "open:incorrect_source" not in node.attributes
         assert node.attribute_sources["open:dhcp_mode"][0].refs == (
-            "receipt:" + saved[DEVICES[0]],
+            stored_material(store, result.case_id)[saved[DEVICES[0]]],
         )
         if unsafe_return:
             assert "open:dhcp_relay_server" not in node.attributes
         else:
             assert node.attributes["open:dhcp_relay_server"] == "10.1.50.1"
             assert node.attribute_sources["open:dhcp_relay_server"][0].refs == (
-                "receipt:" + saved[DEVICES[0]],
+                stored_material(store, result.case_id)[saved[DEVICES[0]]],
             )
 
 

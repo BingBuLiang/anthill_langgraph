@@ -99,12 +99,12 @@ def transaction(tmp_path):
 
 
 def locator(device, kind, name):
-    return {"device": device, "type": kind, "name": name}
+    return f"{device} {kind} {name}"
 
 
 def relation(left, right, refs):
     return {
-        "kind": "relation", "subject": left, "target": right,
+        "subject": left, "target": right,
         "relation": "publishes_holdoff_events_to", "basis_refs": refs,
         "reason": "Source inventory names the sink, and sink inventory reports accepting these events.",
     }
@@ -164,7 +164,7 @@ def test_open_attribute_not_a_canonical_route_and_can_be_added_separately(transa
     name = locator(A, "holdoff_publisher", "Fast-1")
     basis = deliver("first", A, "Local holdoff publisher Fast-1 reports burst class limited.\n")
     item = {
-        "kind": "attribute", "subject": name, "basis_refs": [basis],
+        "subject": name, "basis_refs": [basis],
         "attributes": {"burst_class": "limited"}, "reason": "The report names this publisher and its burst class.",
     }
     result = submit(item)
@@ -210,7 +210,7 @@ def test_existing_parser_vocabulary_does_not_downgrade_to_open(transaction, key)
     name = locator(A, "holdoff_publisher", "Fast-1")
     basis = deliver("first", A, "Local holdoff publisher Fast-1 reports state ready.\n")
     result = submit({
-        "kind": "attribute", "subject": name, "basis_refs": [basis],
+        "subject": name, "basis_refs": [basis],
         "attributes": {key: "ready"}, "reason": "The report names this publisher and its state.",
     })
     assert result["code"] == "STRUCTURAL_ATTRIBUTE_NOT_ESTABLISHED"
@@ -222,8 +222,22 @@ def test_actual_public_route_aliases_go_to_the_rule_not_open(transaction, key):
     session, deliver, submit = transaction
     basis = deliver("first", A, "Local config for interface eth1 with 192.0.2.1, not a RIB.\n")
     result = submit({
-        "kind": "attribute", "subject": locator(A, "interface", "eth1"), "basis_refs": [basis],
+        "subject": locator(A, "interface", "eth1"), "basis_refs": [basis],
         "attributes": {key: {"prefix": "0.0.0.0/0", "interface": "eth1", "next_hop": "192.0.2.1"}},
     })
     assert result["code"] == "STRUCTURAL_RULE_NO_MATCH"
     assert not session.network_context.nodes
+
+
+def test_bare_subject_only_resolves_a_permitted_inventory_device(transaction):
+    session, deliver, submit = transaction
+    ref = deliver("local", A, "interface eth0 up")
+    for subject in ("eth0", "UNKNOWN", "192.0.2.1", "EDGE_C"):
+        assert submit({"subject": subject, "basis_refs": [ref]})["status"] == "AMBIGUOUS_SUBJECT"
+    assert submit({"subject": B, "basis_refs": [ref]})["status"] == "INSUFFICIENT_BASIS"
+    assert not session.network_context.nodes
+    assert submit({"subject": A, "basis_refs": [ref]})["status"] == "COMMITTED"
+    [device] = session.network_context.nodes.values()
+    assert device.object.object_type == "DEVICE" and device.object.identity == {"device": A}
+    assert submit({"subject": f"{A} interface eth0", "basis_refs": [ref]})["status"] == "COMMITTED"
+    assert {n.object.object_type for n in session.network_context.nodes.values()} == {"DEVICE", "INTERFACE"}

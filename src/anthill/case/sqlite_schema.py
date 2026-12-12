@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 """Current Case topology and formal communication. Previous Case schemas require their original Anthill version."""
 
 SCHEMA = """
@@ -8,6 +8,12 @@ SCHEMA = """
         case_id TEXT PRIMARY KEY NOT NULL,
         revision INTEGER NOT NULL CHECK (revision >= 0),
         payload TEXT NOT NULL
+    );
+    CREATE TABLE material_names (
+        case_id TEXT NOT NULL REFERENCES cases(case_id),
+        ordinal INTEGER NOT NULL CHECK (ordinal > 0),
+        material_ref TEXT NOT NULL,
+        PRIMARY KEY (case_id, ordinal), UNIQUE (case_id, material_ref)
     );
     CREATE TABLE communication_envelopes (
         case_id TEXT NOT NULL REFERENCES cases(case_id),

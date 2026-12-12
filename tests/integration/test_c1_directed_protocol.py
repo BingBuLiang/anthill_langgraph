@@ -12,13 +12,23 @@ from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI
 from ctbench_p2_inputs import user_payload
-from test_r1_multihop_integration import COMMAND, SEED, TRANSIT, _environment, _observe
+from test_r1_multihop_integration import SEED, TRANSIT, _environment, _observe
 from test_realignment_p2_native_history import SEED_RAW, _user_field
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["same", "wider_background", "open", "unauthorized", "unproven", "forced"])
 async def test_c1_authority_contract(tmp_path, monkeypatch, scenario):
+    from anthill.diagnosis.scoping.agent import ModelScopingAgent
+
+    agents = []
+    propose = ModelScopingAgent.propose_tools
+
+    async def track_agent(self, *args, **kwargs):
+        agents.append(self)
+        return await propose(self, *args, **kwargs)
+
+    monkeypatch.setattr(ModelScopingAgent, "propose_tools", track_agent)
     marker = "SYNTHETIC-AUTHORITY-88"
     opaque = "UNVERIFIABLE-CLAUSE-621"
     child = TRANSIT[0]
@@ -72,7 +82,6 @@ async def test_c1_authority_contract(tmp_path, monkeypatch, scenario):
                 })
             if role == "gda" and steps.count(role) == 1:
                 origin = next(row["ref"] for row in windows if marker in row.get("text", ""))
-                literal = {"unauthorized_prose": marker, "unverifiable_prose": opaque}.get(scenario, "")
                 return runtime.tools_reply("request_discovery", {"goal": {
                     "question": "Which attachment serves this transit?",
                     "purpose": "Verify the structural dependency.",
@@ -127,6 +136,8 @@ async def test_c1_authority_contract(tmp_path, monkeypatch, scenario):
     if errors:
         raise errors[0]
     assert result.diagnostic_decision == "abstain", result.termination
+    assert len(agents) == steps.count("initial") + steps.count("directed")
+    assert agents and all(agent is agents[0] for agent in agents)
     with store.transaction(write=False) as tx:
         results = tx.scoping_results(result.case_id)
         observations = [row.device for row in tx.observations(result.case_id)]

@@ -2,13 +2,13 @@
 
 import json
 
+from native_tool_fixture import stored_material
 import pytest
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 from gda_fixtures import sdk_feedback
 
 from anthill.diagnosis.agents.workbench import material_ranges
-from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
@@ -172,7 +172,7 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(tmp_pat
     graph = result.context_pack.cognition_graph
     if explicit_link:
         [relation] = graph["relations"]
-        assert relation["source"]["ref"] == basis and relation["target"]["ref"] == "H"
+        assert relation["source"]["ref"] == stored_material(store, result.case_id)[basis] and relation["target"]["ref"] == "H"
         assert relation["relation"] == "SUPPORTS"
         [report] = events(result, "verification_report")
         assert relation["producer"]["assignment_ref"] == report["assignment_ref"]

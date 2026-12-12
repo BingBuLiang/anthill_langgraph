@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import httpx
 import openai
+from native_tool_fixture import stored_material
 import pytest
 from test_causal_reasoning_e0_worlds import (
     CLIENT,
@@ -394,7 +395,8 @@ async def test_c1_h_real_host_roundtrip(s5, tmp_path, slot, horizon):
     read = next(x for x in calls if x["action_kind"] == "READ_CLI")
     assert read["resources"]["NETWORK_READ"] == 1
     [assignment] = events(result, "verification_assignment")
-    assert initial_refs <= {
+    index = stored_material(store, result.case_id)
+    assert {index[ref] for ref in initial_refs} <= {
         x["evidence_ref"]
         for x in events(result, "evidence_window_delivered")
         if x["actor"] == assignment["assignment_ref"]

@@ -423,7 +423,10 @@ async def run(
 
 
 def audit(directory, store, case, requests):
+    from anthill.case.short_references import restore_material_ids
+
     with store.transaction(write=False) as tx:
+        index = tx.material_index(case)
         events = project_report_audit_events(tx, case, tx.diagnosis_events(case))
         observations = tx.observations(case)
     by_kind = {}
@@ -453,7 +456,7 @@ def audit(directory, store, case, requests):
             if invocation:
                 raise
             reply = {}
-        payload = user_payload(sent["body"])
+        payload = restore_material_ids(user_payload(sent["body"]), index)
         row = {**entry, "invocation": invocation, "response_sha256": reply.get("body_sha256"),
                "request_bytes": sent["body_bytes"],
                "tools": [name for name, _ in tool_calls(reply.get("body", {}))]}

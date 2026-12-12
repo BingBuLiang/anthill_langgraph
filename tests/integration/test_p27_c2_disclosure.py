@@ -4,6 +4,7 @@ import json
 import socket
 from datetime import UTC, datetime
 
+from native_tool_fixture import stored_material
 import pytest
 import test_runtime_p01 as runtime
 from anthill.diagnosis.agents.workbench import material_ranges
@@ -35,7 +36,7 @@ async def test_hva_disclosure_uses_acknowledged_inputs_not_basis(tmp_path, monke
     def deny_receiver(self, row):
         return not (
             scenario in {"denied", "folded"} and "origin" in seen
-            and row.observation_id == seen["origin"]
+            and row.observation_id == stored_material(self.store, self.case.case_id)[seen["origin"]]
         ) and original(self, row)
 
     async def execute_then_revoke(self, action):
@@ -44,7 +45,7 @@ async def test_hva_disclosure_uses_acknowledged_inputs_not_basis(tmp_path, monke
             assert report.report_ref
             with self.session.store.transaction() as tx:
                 tx.append_invalidation(report.case_id, EvidenceInvalidation(
-                    evidence_id=f"ev:{seen['origin']}:raw-cli", kind=InvalidationKind.RELIABILITY,
+                    evidence_id=f"ev:{stored_material(self.session.store, report.case_id)[seen['origin']]}:raw-cli", kind=InvalidationKind.RELIABILITY,
                     reason="Synthetic source revocation before recipient projection.",
                     recorded_at=datetime.now(UTC),
                 ))
@@ -113,7 +114,7 @@ async def test_hva_disclosure_uses_acknowledged_inputs_not_basis(tmp_path, monke
         assert MARKER not in json.dumps(commit)
         assert "rationale" not in pin and "basis_refs" not in pin
         actual = commit["epistemic_commit"]["communication_sources"]
-        assert seen["origin"] in {row[0] for row in actual["observations"]}
+        assert stored_material(store, result.case_id)[seen["origin"]] in {row[0] for row in actual["observations"]}
         saved = committed_report(tx, result.case_id, pin)
         assert saved.rationale == MARKER and saved.limitations == (MARKER,)
         assert saved.basis_refs == ()

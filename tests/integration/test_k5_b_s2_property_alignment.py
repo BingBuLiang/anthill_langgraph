@@ -101,7 +101,6 @@ def _saved_item(run, round_):
 
 def _item(subject, key, value, cite):
     return {
-        "kind": "attribute",
         "subject": subject,
         "attributes": {key: value},
         "basis_refs": [cite],
@@ -183,7 +182,9 @@ async def test_retest03_exact_address_attribute_and_scoped_negatives(
 ):
     original = _saved_item(3, historical_round)
     subject = locus(CORE, "interface", "Vlanif110")
-    assert original["subject"] == subject
+    assert original["subject"] == {"device": CORE, "type": "interface", "name": "Vlanif110"}
+    original.pop("kind")
+    original["subject"] = subject
     assert original["attributes"] == {
         "ip_address": ADDRESS,
         "physical_state": "up",
@@ -324,6 +325,8 @@ async def test_retest01_rib_only_original_does_not_become_an_interface_address(
     tmp_path, monkeypatch
 ):
     original = _saved_item(1, 6)
+    original.pop("kind")
+    original["subject"] = locus(CORE, "interface", "Vlanif110")
     assert original["attributes"] == {"ip_address": ADDRESS, "connected_prefix": "10.1.110.0/24"}
     collected = {}
     pending = []
@@ -471,7 +474,6 @@ async def test_synthetic_existing_vrp_scoped_row_and_admin_down_do_not_expand_se
                 _item(subject, "ip_address", {**scoped, "routing_context": "WAN_OTHER"}, ref),
                 _item(subject, "ip_addresses", [scoped], ref),
                 {
-                    "kind": "attribute",
                     "subject": subject,
                     "basis_refs": [ref],
                     "attributes": {

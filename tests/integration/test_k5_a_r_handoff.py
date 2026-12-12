@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import httpx
 import openai
+from native_tool_fixture import stored_material
 import pytest
 from native_tool_fixture import scoping_handoff
 from test_structural_assertions_k4 import (
@@ -325,6 +326,8 @@ async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, generation,
     [edge] = [e for e in graph.edges.values() if e.relation_label == f"open:{GATEWAY}"]
     assert {edge.id, edge.source, edge.target} <= set(result_refs)
     if generation == "k5b":
+        index = stored_material(store, result.case_id)
+        refs = [index[ref] for ref in refs]
         assert set(edge.sources[0].refs) == set(refs)
         assert edge.attributes["open:via_vip"] == "10.1.110.254"
         assert set(edge.attribute_sources["open:vrid"][0].refs) == {refs[2]}

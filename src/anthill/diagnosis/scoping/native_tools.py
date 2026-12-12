@@ -11,12 +11,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
-from pydantic import Field
-
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import ObjectType
 from anthill.contracts.evidence_access import QueryTopologyAction
-from anthill.contracts.relations import RELATION_SPECS
 from anthill.contracts.scoping import (
     ScopingEvidenceRequest,
     ScopingInspectEvidence,
@@ -26,16 +22,12 @@ from anthill.contracts.scoping import (
     ScopingReturnResult,
     InitialScopingHandoff,
     DirectedScopingReturn,
-    ScopingTopologyUpdate,
+    ScopingRemoval,
 )
 from anthill.contracts.topology_update import (
-    TOPOLOGY_BASIS,
-    MaterialRefs,
+    DirectedRemovals,
     ScopingStructuralAssertions,
     StructuralAssertionArguments,
-    TopologyObjectUpdate,
-    TopologyRelationUpdate,
-    TopologyRemoval,
 )
 from anthill.diagnosis.agents.native_tools import (
     base_native_request,
@@ -46,7 +38,6 @@ from anthill.diagnosis.agents.native_tools import (
     restrict_look_request,
     tool_failure,
 )
-from anthill.network.objects import ObjectSchemaRegistry
 
 
 @dataclass(frozen=True)
@@ -70,24 +61,19 @@ class ScopingToolAvailability:
 
 type ScopingAction = (
     ScopingReadNetwork | ScopingReadCli | ScopingLoadSkill | ScopingInspectEvidence
-    | ScopingReturnResult | InitialScopingHandoff | DirectedScopingReturn | ScopingTopologyUpdate | ScopingStructuralAssertions
+    | ScopingReturnResult | InitialScopingHandoff | DirectedScopingReturn | ScopingRemoval | ScopingStructuralAssertions
 )
-
-class _GraphUpdate(StrictModel):
-    basis_refs: MaterialRefs = Field(default=(), description="Default for objects and relations. " + TOPOLOGY_BASIS)
-    objects: tuple[TopologyObjectUpdate, ...] = Field(default=(), max_length=12)
-    relations: tuple[TopologyRelationUpdate, ...] = Field(default=(), max_length=12)
-    removals: tuple[TopologyRemoval, ...] = Field(default=(), max_length=8)
-
 
 _TOOLS: dict[str, tuple[str, type[StrictModel], str]] = {
     "read_network": ("READ_NETWORK", ScopingReadNetwork, "Read an authorized network capability."),
     "read_cli": ("READ_CLI", ScopingReadCli, "Run an authorized read-only CLI command."),
     "learn": ("LOAD_SKILL", ScopingLoadSkill, "Discover or load a relevant skill."),
     "structure_update": (
-        "SUBMIT_TOPOLOGY_UPDATE",
-        _GraphUpdate,
-        "Supplement or correct committed topology. Reuse known structural references from the Workbench or explore.",
+        "SUBMIT_STRUCTURAL_ASSERTIONS",
+        StructuralAssertionArguments,
+        "Share only missing structure from delivered sources. Name a device, a visible node, "
+        "or a network object (device interface name, device interface-name VRRP group number, "
+        "or device type name). For unmapped observations use the sourced handoff or report.",
     ),
     "handoff": (
         "RETURN_RESULT",
@@ -117,30 +103,8 @@ def _enabled(availability: ScopingToolAvailability) -> set[str]:
     return names
 
 
-def _describe_topology_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    definitions = schema["$defs"]
-    for name in ("NetworkRelationType", "ObjectType"):
-        definitions[name].pop("description", None)
-    catalog = ObjectSchemaRegistry()
-    definitions["TopologyObjectUpdate"]["description"] = (
-        "Identify a new object by type and identity, or update an existing object using node_ref."
-    )
-    properties = definitions["TopologyObjectUpdate"]["properties"]
-    properties["identity"]["description"] = "; ".join(
-        f"{kind.value}: {', '.join(cast(list[str], catalog.identity_schema(kind)['required']))}"
-        for kind in sorted({ObjectType.DEVICE, *(item for rule in RELATION_SPECS.values()
-                                              for item in rule.source_types | rule.target_types)})
-    )
-    relation = definitions["TopologyRelationUpdate"]
-    relation["description"] = (
-        "Endpoints use topology:node IDs or same-update object aliases. Match the ordered types. "
-        + "; ".join(f"{kind.value}: {spec.endpoint_signature()}" for kind, spec in RELATION_SPECS.items())
-    )
-    return schema
-
-
 def scoping_native_tools(
-    availability: ScopingToolAvailability, *, initial_assertions: bool = False, initial_handoff: bool = False, directed_report: bool = False,
+    availability: ScopingToolAvailability, *, initial_handoff: bool = False, directed_report: bool = False,
 ) -> list[dict[str, Any]]:
     """Return OpenAI-compatible function definitions for this host snapshot."""
     enabled = _enabled(availability)
@@ -157,14 +121,7 @@ def scoping_native_tools(
             continue
         if name not in enabled:
             continue
-        if initial_assertions and name == "structure_update":
-            model = StructuralAssertionArguments
-            description = (
-                "Submit independently supported network structure assertions. Host processes each item "
-                "in order; each item's own changes are atomic. Cite material already delivered. "
-                "Review the ordered results for what was actually accepted."
-            )
-        elif initial_handoff and name == "handoff":
+        if initial_handoff and name == "handoff":
             model = InitialScopingHandoff
             description = (
                 "Submit structured context and dependencies with already delivered sources. "
@@ -192,8 +149,10 @@ def scoping_native_tools(
             parameters.pop("description", None)
             observations.append(parameters)
             continue
-        if name == "structure_update" and not initial_assertions:
-            parameters = _describe_topology_schema(parameters)
+        if name == "structure_update" and directed_report:
+            removal = compact_schema(DirectedRemovals.model_json_schema())
+            definitions_by_name = {**parameters.pop("$defs", {}), **removal.pop("$defs", {})}
+            parameters = {"type": "object", "oneOf": [parameters, removal], "$defs": definitions_by_name}
         definitions.append({"type": "function", "function": {
             "name": name, "description": description, "parameters": parameters,
         }})
@@ -239,7 +198,7 @@ def scoping_native_tools(
 
 def scoping_native_action(
     name: str, arguments: Mapping[str, Any], availability: ScopingToolAvailability,
-    *, initial_assertions: bool = False, initial_handoff: bool = False, directed_report: bool = False,
+    *, initial_handoff: bool = False, directed_report: bool = False,
 ) -> ScopingAction:
     """Validate a function call and convert it to the existing host action.
 
@@ -258,7 +217,9 @@ def scoping_native_action(
         raise ValueError("Use report for directed discovery")
     if name not in _enabled(availability):
         raise ValueError(f"Scoping tool unavailable: {name}")
-    if initial_assertions and name == "structure_update":
+    if name == "structure_update":
+        if directed_report and "removals" in arguments:
+            return ScopingRemoval(kind="REMOVE_TOPOLOGY", **DirectedRemovals.model_validate(arguments).model_dump())
         return ScopingStructuralAssertions.model_validate(arguments)
     if "kind" in arguments:
         raise ValueError("kind is supplied by the host")
@@ -279,9 +240,6 @@ def scoping_native_action(
             raise ValueError("look only searches or restores archived capture windows")
         return action
     kind, model, _ = _TOOLS[name]
-    if name == "structure_update":
-        update = _GraphUpdate.model_validate(arguments)
-        return ScopingTopologyUpdate(kind="SUBMIT_TOPOLOGY_UPDATE", **update.model_dump(exclude_unset=True))
     action = model.model_validate({**arguments, "kind": kind})
     if isinstance(action, ScopingLoadSkill):
         base_native_request(name, dict(arguments))

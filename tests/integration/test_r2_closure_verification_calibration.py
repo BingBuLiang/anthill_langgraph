@@ -1,5 +1,6 @@
 """Drive production REPORT admission with materially different verification inputs."""
 
+from native_tool_fixture import stored_material
 import pytest
 from test_p3_s5_verification import (
     claim,
@@ -239,11 +240,12 @@ async def test_hva_calibrates_report_on_distinct_delivered_material(
         "FULL_MECHANISM" if coverage == "full_mechanism" else "PREMISE_ONLY"
     )
     assert len(report["claims"]) == 1
-    assert {pin["ref"] for pin in report["material"]} == {ref for ref, _ in evidence.values()}
+    index = stored_material(store, result.case_id)
+    assert {pin["ref"] for pin in report["material"]} == {index[ref] for ref, _ in evidence.values()}
     [assignment] = events(result, "verification_assignment")
     assert all(
         any(
-            row["actor"] == assignment["assignment_ref"] and row["evidence_ref"] == ref
+            row["actor"] == assignment["assignment_ref"] and row["evidence_ref"] == index[ref]
             for row in events(result, "evidence_window_delivered")
         )
         for ref, _ in evidence.values()

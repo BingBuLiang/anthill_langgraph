@@ -55,7 +55,7 @@ from anthill.diagnosis.agents.structured import (
 from anthill.network.capabilities import CapabilityRegistry
 
 TERMINAL_TOOL_GUIDANCE = (
-    "Call respond alone. Cite a delivered raw window's span: evidence_ref or other current substantive "
+    "Call respond alone. Cite a delivered raw window's evidence_ref or other current substantive "
     "basis for partial. Use complete for an independently supported diagnosis. Use abstain to explain "
     "what remains unresolved when you cannot establish a substantive finding; abstain needs no fault evidence."
 )
@@ -302,7 +302,7 @@ class ConcludeAction(StrictModel):
     selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=16)
     basis: tuple[DirectBasisRef, ...] = Field(
         min_length=1, max_length=32,
-        description="Direct citations: delivered span:, substantive ev:, or claim:. Adopt REPORT: IDs in selected[].reports.",
+        description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID. Adopt REPORT: IDs in selected[].reports.",
     )
     explained_symptoms: tuple[Text | SymptomExplanation, ...] = Field(
         min_length=1, max_length=32,
@@ -325,7 +325,7 @@ class PartialAction(StrictModel):
     kind: Literal["PARTIAL"] = "PARTIAL"
     summary: Text
     basis: tuple[DirectBasisRef, ...] = Field(
-        default=(), max_length=32, description="Direct citations: delivered span:, substantive ev:, or claim:.",
+        default=(), max_length=32, description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID.",
     )
     hypotheses: tuple[HypothesisRef, ...] = Field(default=(), max_length=16)
     reports: tuple[ReportRef, ...] = Field(
@@ -1153,7 +1153,7 @@ class GeneralDiagnosisAgent:
                                 terminal_native_tool = "INSPECT_EVIDENCE"
                     try:
                         actions = diagnosis_native_actions(
-                            calls, tools,
+                            calls, tools, resolve_material=delivery.resolve_material,
                             audit=lambda data, dispatch=delivery: record_tool_arguments({
                                 "invocation": dispatch.invocation, **data,
                             }), first_action=self._first_action_batch,

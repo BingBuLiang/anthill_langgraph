@@ -10,7 +10,6 @@ def primitive_call(name, arguments):
     """Encode older scripted domain actions as provider-facing P1 calls."""
     renamed = {
         "load_skill": "learn", "inspect_evidence": "look", "query_topology": "explore",
-        "submit_topology_update": "structure_update",
         "revise_scope": "request_scope",
         "delegate_scoping": "request_discovery", "revise_hypothesis": "revise",
         "read_network": "observe", "read_cli": "observe", "submit_claims": "claim",
@@ -178,3 +177,25 @@ class ScriptedVerificationFixture:
                 return native_action(value["action"])
 
         return await self.propose(role, instructions, payload, Script)
+
+
+def stored_material(store, case_id=None):
+    """Read the real Case index independently of the projection under test."""
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(f"{store.path.as_uri()}?mode=ro", uri=True)) as db:
+        if case_id is None:
+            [(case_id,)] = db.execute("SELECT case_id FROM cases")
+        return {f"E{i}": ref for i, ref in db.execute(
+            "SELECT ordinal, material_ref FROM material_names WHERE case_id = ?", (case_id,),
+        )}
+
+
+def canonical_values(index, value):
+    """Compare provider JSON to persisted data without changing either record."""
+    if isinstance(value, list):
+        return [canonical_values(index, item) for item in value]
+    if isinstance(value, dict):
+        return {k: canonical_values(index, item) for k, item in value.items()}
+    return index.get(value, value) if isinstance(value, str) else value

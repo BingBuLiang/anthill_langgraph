@@ -245,6 +245,7 @@ class ModelDelivery:
     charge: Callable[[], None] | None = None
     retry_available: Callable[[], bool] | None = None
     confirmed: bool = False
+    resolve_material: Callable[[dict], dict] | None = None
     allow_pool_batch: bool = False
     prepare: Callable[[object, Callable[[object], bool]], object] | None = None
     on_dispatch: Callable[[dict, tuple[dict, ...], str], None] | None = None
@@ -267,6 +268,7 @@ class ModelDelivery:
     _sent_batches: tuple[NativeHistoryBatch, ...] = dataclass_field(
         default=(), init=False, repr=False,
     )
+    _short_wire: tuple[dict, ...] = dataclass_field(default=(), init=False, repr=False)
     _rendered_wire: tuple[dict, ...] = dataclass_field(default=(), init=False, repr=False)
     _bound_material: tuple[dict, tuple[dict, ...]] | None = dataclass_field(
         default=None, init=False, repr=False,
@@ -351,13 +353,22 @@ class ModelDelivery:
             return [*messages[:positions[0] - 1], workbench]
         return list(messages)
 
+    def bind_short_wire(self, messages: Sequence[dict], projected: Sequence[dict]) -> None:
+        if tuple(messages[1:]) != self._rendered_wire:
+            raise ContractViolation("MODEL_WIRE_HISTORY_CHANGED")
+        self._short_wire = tuple(deepcopy(projected[1:]))
+
+    def _check_rendered(self, messages: Sequence[dict]) -> None:
+        start = int(bool(messages) and messages[0].get("role") == "system")
+        sent = tuple(messages[start:])
+        if sent != self._rendered_wire and (not self._short_wire or sent != self._short_wire):
+            raise ContractViolation("MODEL_WIRE_HISTORY_CHANGED")
+
     def sent_history(self, messages: Sequence[dict]) -> tuple[NativeHistoryBatch, ...]:
         """Return only the frames selected for this exact rendered SDK wire."""
         if self.history is None:
             return ()
-        start = int(bool(messages) and messages[0].get("role") == "system")
-        if tuple(messages[start:]) != self._rendered_wire:
-            raise ContractViolation("MODEL_WIRE_HISTORY_CHANGED")
+        self._check_rendered(messages)
         return self._sent_batches
 
     @property
@@ -366,9 +377,7 @@ class ModelDelivery:
 
     def current_material(self, messages: Sequence[dict]) -> tuple[dict, tuple[dict, ...]]:
         if self._bound_material is not None:
-            start = int(bool(messages) and messages[0].get("role") == "system")
-            if tuple(messages[start:]) != self._rendered_wire:
-                raise ContractViolation("MODEL_WIRE_HISTORY_CHANGED")
+            self._check_rendered(messages)
             return deepcopy(self._bound_material)
         if self.history is not None:
             current = (
@@ -390,6 +399,7 @@ class ModelDelivery:
         history_selection: tuple[NativeHistoryBatch, ...] | None = None,
     ) -> list[dict]:
         """Annotate the selected, encoded delivery regardless of its message layout."""
+        self._short_wire = ()
         self._bound_material = None
         projected = list(messages)
         if not self.explicit_native and self.history is None:

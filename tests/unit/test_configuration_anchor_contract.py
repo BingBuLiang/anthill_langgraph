@@ -23,7 +23,7 @@ MISSING = {
     "fault_kind": "MISSING",
     "object": "global",
     "entry": None,
-    "evidence": "span:config",
+    "evidence": "E1",
     "expected_spec": {"match": "EXACT_ENTRY", "tokens": ["vlan", "120"]},
 }
 
@@ -88,7 +88,7 @@ def test_anchor_native_schema_and_binder_agree(change, accepted):
         "decision": "complete",
         "summary": "Controlled example.",
         "selected": [{"hypothesis": "hyp:edge@1", "reports": [], "anchor": MISSING | change}],
-        "basis": ["span:config"],
+        "basis": ["E1"],
         "explained_symptoms": ["The control failed."],
     }
     assert schema_library.Draft202012Validator(tool["parameters"]).is_valid(use) is accepted

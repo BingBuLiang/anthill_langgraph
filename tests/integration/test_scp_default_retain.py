@@ -4,6 +4,7 @@ import os
 from hashlib import sha256
 from pathlib import Path
 
+from native_tool_fixture import stored_material
 import pytest
 from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
@@ -114,7 +115,7 @@ async def test_scp_preserves_historical_capture_through_real_host(s5, tmp_path, 
         for w in rows:
             assert "slice_digest" not in w
             assert any(entry["kind"] == "evidence_window_delivered"
-                       and entry["payload"]["receipt_id"] == w["source_ref"].removeprefix("receipt:")
+                       and "receipt:" + entry["payload"]["receipt_id"] == stored_material(store, result.case_id)[w["source_ref"]]
                        and entry["payload"]["slice_digest"] == sha256(w["text"].encode()).hexdigest()
                        for entry in journal)
         for message in wire["messages"][1:-1]:
@@ -130,7 +131,7 @@ async def test_scp_preserves_historical_capture_through_real_host(s5, tmp_path, 
         assert len(restores) == (1 if case == "04" else 2)
     report = persisted.model_dump(mode="json", exclude_defaults=True)
     assert report["conclusion"] == ("SUPPORTED" if case == "05" else "PROVISIONAL" if case == "06" else "REFUTED")
-    assert set(report["basis_refs"]) == {ref(RIB), ref(MATERIAL)}
+    assert set(report["basis_refs"]) == {stored_material(store, result.case_id)[ref(cmd)] for cmd in (RIB, MATERIAL)}
     [delivery] = events(result, "verification_report_delivered")
     assert delivery["report_ref"] == report["report_ref"]
     if case == "05":
@@ -143,7 +144,7 @@ async def test_scp_preserves_historical_capture_through_real_host(s5, tmp_path, 
     [assignment] = events(result, "verification_assignment")
     deliveries = [e for e in events(result, "evidence_window_delivered")
                   if e["actor"] == assignment["assignment_ref"]]
-    assert {e["receipt_id"] for e in deliveries} == {item["source_ref"].removeprefix("receipt:") for item in seen.values()}
+    assert {e["receipt_id"] for e in deliveries} == {stored_material(store, result.case_id)[item["source_ref"]].removeprefix("receipt:") for item in seen.values()}
     (directory / "witness.json").write_text(json.dumps(summaries, indent=2))
 
 
@@ -306,7 +307,8 @@ async def test_report_restores_context_beyond_cited_tail_to_gda(s5, tmp_path, mo
         [pointer] = [row["payload"] for row in tx.diagnosis_events(result.case_id)
                      if row["kind"] == "verification_report"]
         persisted = committed_report(tx, result.case_id, pointer)
-    assert persisted.basis_refs == (wires[-1][-1]["evidence_ref"],)
+    index = stored_material(store, result.case_id)
+    assert persisted.basis_refs == (index[wires[-1][-1]["evidence_ref"]],)
     assert any(p["actor"].startswith("diagnosis.general:") and p["substantive"]
-               and p["evidence_ref"] == wires[-1][1]["evidence_ref"]
+               and p["evidence_ref"] == index[wires[-1][1]["evidence_ref"]]
                for p in events(result, "evidence_window_delivered"))

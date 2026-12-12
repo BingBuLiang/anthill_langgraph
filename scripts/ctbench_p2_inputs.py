@@ -55,7 +55,7 @@ def recorded_fixture_db(path: Path):
         db.execute("PRAGMA query_only = ON")
         db.row_factory = Row
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in {13, 14, 16, SCHEMA_VERSION}:
+        if version not in {13, 14, 16, 17, SCHEMA_VERSION}:
             raise ValueError(f"Unsupported offline fixture schema: {version}")
         yield db, version
 
@@ -174,7 +174,7 @@ class ArchivedFeedback:
         rationale = self.report["rationale"]
         for old, current_ref in refs.items():
             # The recorded model abbreviated eight span identifiers in prose.
-            rationale = rationale.replace(old[:13] + "…", current_ref[:13] + "…")
+            rationale = rationale.replace(old[:13] + "…", current_ref)
         return {**self.report, "rationale": rationale,
                 "basis_refs": [refs[ref] for ref in self.report["basis_refs"]]}
 

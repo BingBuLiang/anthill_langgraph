@@ -5,6 +5,7 @@ from argparse import Namespace
 from pathlib import Path
 
 import pytest
+from native_tool_fixture import stored_material
 
 from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
@@ -67,7 +68,9 @@ async def test_q37_stalled_prefix_can_submit_a_grounded_response(
             "basis": [route["evidence_ref"]],
         }
         if turn == 1:
-            return [("respond", {**fields, "basis": [f"ev:{route['ref']}:raw-cli"]})]
+            index = stored_material(SQLiteDomainStore(directory / "state.sqlite3", read_only=True))
+            observation = index[route["ref"]]
+            return [("respond", {**fields, "basis": [f"ev:{observation}:raw-cli"]})]
         if turn == 2:
             issue = payload["admission_feedback"]
             assert issue["code"] == "EVIDENCE_QUOTE_REQUIRED"

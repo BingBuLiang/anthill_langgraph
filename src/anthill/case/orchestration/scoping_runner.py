@@ -36,7 +36,7 @@ from anthill.case.orchestration.read_coordinator import (
     _complete_stdout_digest,
 )
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.case.orchestration.topology_update import commit_topology_update
+from anthill.case.orchestration.topology_update import commit_topology_removals
 from anthill.case.orchestration.verification_admission import observation_target
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.case.references import canonical_ref, resolve_evidence, topology_version
@@ -82,7 +82,7 @@ from anthill.contracts.scoping import (
     DirectedScopingReturn,
     ScopingRawCoverage,
     ScopingResult,
-    ScopingTopologyUpdate,
+    ScopingRemoval,
     TopologyEdgeDetail,
 )
 from anthill.contracts.topology_update import StructuralAssertion
@@ -210,6 +210,12 @@ class ScopingRunner:
     delivered_scoping_id: str | None = None
     previous_delegations: dict[str, tuple[object, ...]] = field(default_factory=dict)
     report_authority: dict[str, Callable[..., None]] = field(default_factory=dict)
+
+    agent: ModelScopingAgent = field(init=False)
+
+    def __post_init__(self) -> None:
+        # Case-owned role. Each invocation keeps its own authority, history and deliveries.
+        self.agent = ModelScopingAgent(self.model)
 
     def directed_report(
         self, ref: str | None, receiver: AgentEndpoint, recipient_permits=None,
@@ -531,7 +537,7 @@ class _ScopingPass:
                 returned, stop_reason, calls, trigger = None, block, 0, None
             else:
                 returned, stop_reason, calls, trigger = await investigate_structure(
-                    agent=ModelScopingAgent(self.runner.model),
+                    agent=self.runner.agent,
                     delegation_id=self.delegation_id,
                     goal=self.goal,
                     pack=self.prepare_model_pack,
@@ -540,8 +546,8 @@ class _ScopingPass:
                     load_skill=self.child_load,
                     access=self.child_access,
                     check_retry=self.check_action_context,
-                    submit=self.submit_topology if not self.initial and session.store is not None else None,
-                    prepare_assertions=self.prepare_assertions if self.initial and session.store is not None else None,
+                    remove=self.submit_removals if not self.initial and session.store is not None else None,
+                    prepare_assertions=self.prepare_assertions if session.store is not None else None,
                     evidence_delivered=self.delivered_evidence.update,
                     available=self.scoping_availability,
                     seconds=self.seconds,
@@ -1273,14 +1279,14 @@ class _ScopingPass:
         validate()
         return validate
 
-    def submit_topology(
-        self, update: ScopingTopologyUpdate, delivered: Collection[str],
+    def submit_removals(
+        self, update: ScopingRemoval, delivered: Collection[str],
     ) -> dict[str, JsonValue]:
         selection = self.relation_projection()
         events = self.runner.session.trace.events
         start = len(events)
         self._removal_event = None
-        receipt = commit_topology_update(
+        receipt = commit_topology_removals(
             self.runner.session, update, access=self.child_access,
             delivered_evidence=delivered,
             visible_refs=selection.citation_basis().keys(),

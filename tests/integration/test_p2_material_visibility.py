@@ -3,6 +3,7 @@
 import json
 from hashlib import sha256
 
+from native_tool_fixture import stored_material
 import pytest
 from httpx import Response
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
@@ -54,7 +55,8 @@ def restore(ref, **selectors):
 
 def assert_confirmed_wire(result, store, wire_windows, actor):
     assert wire_windows
-    by_id = {window["source_ref"].removeprefix("receipt:"): window for window in wire_windows}
+    index = stored_material(store, result.case_id)
+    by_id = {index[window["source_ref"]].removeprefix("receipt:"): window for window in wire_windows}
     with store.transaction(write=False) as tx:
         rows = tx.diagnosis_events(result.case_id)
     dispatches = {row["payload"]["invocation"]: row["payload"] for row in rows
@@ -71,7 +73,7 @@ def assert_confirmed_wire(result, store, wire_windows, actor):
     for sent in dispatch["windows"]:
         wire = by_id[sent["receipt_id"]]
         assert sent["slice_digest"] == sha256(wire["text"].encode()).hexdigest()
-        assert wire["ref"] == sent["observation_id"] and "blob_digest" not in wire
+        assert index[wire["ref"]] == sent["observation_id"] and "blob_digest" not in wire
         assert all(wire[key] == sent[key] for key in (
             "stream", "start_byte", "end_byte",
         ))
@@ -176,7 +178,7 @@ async def test_full_restore_distinguishes_folded_and_visible_on_wire(tmp_path, m
     restores = [row for row in events(result, "evidence_access") if row["operation"] == "restore"]
     assert [row["status"] for row in restores] == ["OK", "ALREADY_IN_CONTEXT"]
     assert len([row for row in events(result, "evidence_window_delivered")
-                if row["observation_id"] == first_id]) == 2
+                if row["observation_id"] == stored_material(store, result.case_id)[first_id]]) == 2
     dispatches = events(result, "evidence_working_set_dispatched")
     assert [row["charged_bytes"] for row in dispatches if row["raw_bytes"]] == [4785, 4785, 0, 0]
     with store.transaction(write=False) as tx:
@@ -242,7 +244,7 @@ async def test_hva_discovers_and_restores_a_capture_outside_the_goal_cues(tmp_pa
     assert len(verifier) == 2 and events(result, "verification_report_delivered")
     window = next(row for row in material_ranges(verifier[-1]) if row["command"] == INTERFACES)
     assert_confirmed_wire(result, store, material_ranges(verifier[-1]), "assignment:")
-    assert any(row["receipt_id"] == window["source_ref"].removeprefix("receipt:") and row["actor"].startswith("assignment:")
+    assert any("receipt:" + row["receipt_id"] == stored_material(store, result.case_id)[window["source_ref"]] and row["actor"].startswith("assignment:")
                for row in events(result, "evidence_window_delivered"))
 
 
@@ -611,7 +613,8 @@ async def test_hva_closing_delivers_formal_report(
     assert report["conclusion"] == received["status"] == judgment
     assert VerificationReport.model_validate(report).rationale == rationale
     assert report["rationale"] == report["answer"] == received["rationale"] == delivered["rationale"] == rationale
-    assert report["basis_refs"] == received["basis_refs"] == [used_claim if version_case else basis]
+    assert received["basis_refs"] == [used_claim if version_case else basis]
+    assert report["basis_refs"] == [used_claim if version_case else stored_material(store, result.case_id)[basis]]
     assert report["unresolved_conditions"] == received["unresolved"] == [unresolved]
     if stalled and not version_case:
         accesses = [row for row in events(result, "verification_action_result")

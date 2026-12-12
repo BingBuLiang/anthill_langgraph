@@ -143,7 +143,7 @@ async def exercise(pack, model, read, *, max_no_progress=3, read_budget=8,
             else ledger.available(r) if ledger is not None
             else read_budget if r is BudgetResource.NETWORK_READ else 0
         ), seconds=lambda: 30,
-        submit=submit, check_retry=check_retry, project=DiagnosisContextProjector.scoping_model_input,
+        prepare_assertions=submit, check_retry=check_retry, project=DiagnosisContextProjector.scoping_model_input,
         audit=lambda name, data: events.append((name, data)),
     )
     return result, events

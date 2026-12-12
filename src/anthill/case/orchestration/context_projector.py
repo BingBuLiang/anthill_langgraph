@@ -443,6 +443,8 @@ class DiagnosisContextProjector:
                     args = loads(call["function"]["arguments"])
                     request = args.get("request", {}) if isinstance(args, dict) else {}
                     has_recall |= isinstance(request, dict) and request.get("operation") == "recall"
+                    if isinstance(args, dict):
+                        args = session.trace.material_refs.history_arguments(args)
                     found.update(self._interaction_selectors(args))
                 except JSONDecodeError:
                     pass

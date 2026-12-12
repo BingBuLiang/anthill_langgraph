@@ -45,8 +45,7 @@ async def test_actual_native_validation_feedback_and_parser_reuse(tmp_path, monk
         if turn == 1:
             return [observe(CORE, RIB)]
         valid = {
-            "kind": "attribute",
-            "subject": {"device": CORE, "type": "interface", "name": "Vlanif202"},
+            "subject": f"{CORE} interface Vlanif202",
             "attributes": {"reported_route": {
                 "prefix": "0.0.0.0/0", "next_hop": "10.1.200.5", "interface": "Vlanif202",
             }},
@@ -86,11 +85,14 @@ async def test_actual_native_validation_feedback_and_parser_reuse(tmp_path, monk
             if turn == 4:
                 return [oversized(valid, 0)]
             actual_mixed = [valid, {**valid, "attributes": {privately_supplied_key: "opaque-value"}}]
+            actual_mixed.append({**valid, "basis_refs": ["E999999"]})
             return [("structure_update", {"assertions": actual_mixed})]
         assert turn == 6
         result = current[f"{call_id}0"]
         assert result["status"] == "PARTIAL"
-        require, invalid = result["results"]
+        require, invalid, missing = result["results"]
+        assert missing["index"] == 2 and missing["code"] == "REFERENCE_NOT_FOUND"
+        assert "E999999" in missing["detail"] and "visible references" in missing["detail"]
         assert require["index"] == 0 and require["outcome"] == "ALREADY_EXISTS"
         assert require["assurance"] == "DETERMINISTIC"
         assert invalid["index"] == 1 and invalid["outcome"] == "INVALID_ARGUMENTS"
@@ -118,7 +120,7 @@ async def test_actual_native_validation_feedback_and_parser_reuse(tmp_path, monk
     assert_committed_reads(result, store, replay)
     outcomes = runtime.events(result, "scoping_interaction_structure_item_outcome")
     assert [(row["tool_call_id"], row["item_index"]) for row in outcomes] == [
-        ("k4-scoping-5-0", 0), ("k4-scoping-5-0", 1),
+        ("k4-scoping-5-0", 0), ("k4-scoping-5-0", 1), ("k4-scoping-5-0", 2),
     ]
     assert privately_supplied_key not in json.dumps(result.diagnosis_trace)
     with store.transaction(write=False) as tx:
@@ -210,3 +212,104 @@ async def test_run01_parser_vrrp_metadata_has_a_queryable_current_relation(tmp_p
     provider.require_transport_evidence(result)
     assert provider.turns["scoping"] == 3 and replay.calls == [row]
     assert_committed_reads(result, store, replay)
+
+
+@pytest.mark.parametrize("run", ["20261209-005213-Q1", "20261212-180304-Q1", "20261212-182059-Q1"])
+async def test_q1_sourced_discoveries_reuse_parser_without_duplicate_writes(tmp_path, monkeypatch, run):
+    """Only replay shared HTTP bodies. No prior delivery, graph or model answer is imported."""
+    from hashlib import sha256
+    from test_structural_assertions_k4 import ROOT
+    from anthill.network.vrp_topology import PLATFORM
+
+    archive = ROOT / ".anthill/ctbench" / run / "state.sqlite3.raw_outputs"
+    vrrp, ip, brief = "display vrrp verbose", "display ip interface brief", "display interface brief"
+    commands = {
+        vrrp: "42d5b77c218187e1e22bc673c6feaadd8751be2ac67c6fc4482f2dd2cbd3f430",
+        ip: "b960349d8fddace8e8be38db03398f0ef751e4316083349401c84b8207776151",
+        brief: "7a0db3fef19d907e14e3c73b832840496bb3a6e5fe861a22155adf21a8aaa603",
+    }
+    if not archive.is_dir():
+        pytest.skip("Q1 archive unavailable")
+    envelopes = {}
+    for command, digest in commands.items():
+        [path] = archive.glob(f"*/sha256/{digest[:2]}/{digest}")
+        data = path.read_bytes()
+        assert sha256(data).hexdigest() == digest
+        envelopes[CORE, command] = data
+    replay = ReplayOnly(question=1, devices=("Core_SW_01",), envelopes=envelopes)
+    env = CTBenchEnvironment(replay, 1, {CORE: tuple(commands)}, replay_platforms={CORE: PLATFORM})
+    monkeypatch.setattr(runtime, "LabEnvironment", lambda **_: env)
+    received = {}
+
+    def reply(role, turn, wire):
+        assert role == "scoping"
+        collect_windows(wire, received)
+        if turn == 1:
+            return [observe(CORE, command) for command in commands]
+        if turn == 2:
+            def finding(subject, command, **properties):
+                return {"subject": f"{CORE} {subject}", "attributes": properties,
+                        "basis_refs": [receipt(received, CORE, command)]}
+
+            return [("structure_update", {"assertions": [
+                finding("Vlanif120 VRRP group 6", vrrp, state="Master", PriorityConfig=120, PriorityRun=120),
+                finding("interface Vlanif120", ip, reported_ip_prefix="10.1.120.253/24",
+                        physical_state="up", protocol_state="up"),
+                finding("interface GE1/0/5", brief, Protocol="up(sd)",
+                        protocol_marker="STP instance discarding"),
+                finding("interface GE1/0/5", ip, protocol_state="up(sd)"),
+            ]})]
+        [result] = sdk_feedback(wire["messages"]).values()
+        assert [row["outcome"] for row in result["results"]] == [
+            "ALREADY_EXISTS", "ALREADY_EXISTS", "ALREADY_EXISTS", "INSUFFICIENT_BASIS",
+        ], result
+        return [("handoff", scoping_handoff(("Forwarding path", "Delivery remains unknown.")))]
+
+    provider = ScriptedProvider(reply)
+    result, store = await runtime.run_case(
+        tmp_path, monkeypatch, provider, devices=(CORE,), operations={READ_CLI}, scoping_only=True,
+        scoping_limits=ScopingLimits(max_calls=5, max_reads=4, case_reserve=()), quotas=QUOTAS,
+        question=f"Inspect VRRP on {CORE}.",
+    )
+    provider.require_transport_evidence(result)
+    assert provider.turns["scoping"] == 3
+    assert_committed_reads(result, store, replay)
+    assert not runtime.events(result, "scoping_structural_assertion_committed")
+
+
+@pytest.mark.parametrize(("run", "turn"), [
+    ("20261209-005213-Q1", 9), ("20261212-180304-Q1", 24), ("20261212-182059-Q1", 24),
+])
+def test_q1_handoff_wire_material_roundtrip(run, turn):
+    """Only reproject archived inputs. Actual role authorization is tested on fresh Cases."""
+    import re
+    from pydantic_core import to_json
+    from anthill.case.short_references import CaseReferences, restore_material_ids
+    from test_structural_assertions_k4 import ROOT
+
+    sdk = ROOT / ".anthill/ctbench" / run / "sdk"
+    if not sdk.is_dir():
+        pytest.skip("Q1 SDK archive unavailable")
+    refs = CaseReferences(run, None)
+    for i in range(1, turn + 1):
+        request = json.loads((sdk / f"{i:04d}-request.json").read_bytes())["body"]
+        original = request["messages"]
+        projected, resolve = refs.project(original)
+        for row, sent in zip(original, projected, strict=True):
+            if row != sent:
+                assert row["role"] in {"tool", "user"}
+                assert restore_material_ids(json.loads(sent["content"]), refs._originals) == json.loads(row["content"])
+
+    def contents(batch):
+        return to_json([json.loads(row["content"]) for row in batch if row["role"] in {"user", "tool"}])
+
+    short = contents(projected)
+    assert len(short) < len(contents(original))
+    assert not re.search(rb"(?:span|receipt|obs):[0-9a-f-]{24,}", short)
+    if run == "20261212-182059-Q1":
+        [call] = json.loads((sdk / f"{turn:04d}-response.json").read_bytes())["body"]["choices"][0]["message"]["tool_calls"]
+        cited = set(re.findall(r"span:[0-9a-f]{64}", call["function"]["arguments"]))
+        # The mistyped reference was never shown. Only nine of ten have a name.
+        assert len(cited) == 10
+        [unknown] = cited.difference(refs._names)
+        assert resolve({"source_refs": [unknown]})["source_refs"] == [unknown]

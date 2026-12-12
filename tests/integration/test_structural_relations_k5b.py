@@ -1,4 +1,5 @@
 """K5-B relation semantics through the actual SDK on immutable Retest Run 01 bytes."""
+from native_tool_fixture import stored_material
 from types import SimpleNamespace
 
 import httpx
@@ -62,7 +63,7 @@ async def test_k5b_relation_meaning_and_field_owners_with_retest_bytes(tmp_path,
                        virtual_ip="10.1.110.254", virtual_mac="00:00:5e:00:01:05", vrid=5),
                 relate(client, GATEWAY, service, full,
                        via_vip="10.1.110.254", virtual_mac="0000-5e00-0105", vrid="5"),
-                relate({"device": SERVER, "type": "device"}, "default_gateway_via", server, [server_route, server_neighbor],
+                relate(SERVER, "default_gateway_via", server, [server_route, server_neighbor],
                        next_hop="114.114.114.254", next_hop_mac="38:1f:00:11:12:00"),
                 relate(client, "next_hop_is", service, full),
             )
@@ -138,6 +139,8 @@ async def test_k5b_relation_meaning_and_field_owners_with_retest_bytes(tmp_path,
                                   "open:vrid": 5}
     assert graph.nodes[gateway.target].object.identity == {"device": CORE, "name": "Vlanif110"}
     assert "open:via_vip" not in graph.nodes[gateway.target].attributes
+    index = stored_material(store, result.case_id)
+    saved_refs = {k: index[ref] for k, ref in saved_refs.items()}
     assert set(gateway.sources[0].refs) == {saved_refs[k] for k in ("route", "neighbor", "owner")}
     assert set(gateway.attribute_sources["open:virtual_mac"][0].refs) == {
         saved_refs[k] for k in ("neighbor", "owner")

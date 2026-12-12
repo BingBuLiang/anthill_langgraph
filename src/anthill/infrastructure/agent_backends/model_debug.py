@@ -574,6 +574,20 @@ class LocalGroupedInteractionArchive:
             return 0, 0
         return _MAX_INTERACTION_GROUPS - len(self._groups), MAX_RUN_BYTES - self._used
 
+    def can_record_discovery(self, binding: dict[str, JsonValue], call_id: str, count: int) -> bool:
+        if (self._failed or self._binding["role"] != "diagnosis.scoping" or not self._active
+                or self._active[0] != binding["invocation"] or call_id not in self._submission):
+            return False
+        bound = scoping_assertion_private_bound({**binding, **self._binding}, call_id, count)
+        # Each frame includes its predecessor digest, arrival index and LF.
+        # The aggregate additionally binds the provider ID and submission position.
+        if bound is None:
+            return False
+        framing = len(json.dumps({"arrival_index": self._arrival + count, "prefix_sha256": _digest(b"")}))
+        aggregate = len(json.dumps({"tool_call_id": call_id, "submission_index": self._submission[call_id]}))
+        return bound + (count + 1) * framing + aggregate <= min(MAX_RECORD_BYTES - self._size,
+                                                               MAX_RUN_BYTES - self._used)
+
     def append(
         self,
         kind: str,
@@ -582,7 +596,7 @@ class LocalGroupedInteractionArchive:
     ) -> dict[str, JsonValue]:
         if self._failed:
             return {"status": "UNAVAILABLE"}
-        if kind not in {"assistant_received", "tool_outcome", "tools_sent"}:
+        if kind not in {"assistant_received", "tool_outcome", "tools_sent", "structure_item_outcome"}:
             return {"status": "UNSAFE_KIND"}
         if (
             not isinstance(binding, dict)
@@ -628,6 +642,12 @@ class LocalGroupedInteractionArchive:
         kind = record["kind"]
         payload, binding = record["payload"], record["binding"]
         outcome_id = sent_attempt = None
+        if kind == "structure_item_outcome":
+            if self._binding["role"] != "diagnosis.scoping":
+                return {"status": "UNSAFE_BINDING"}
+            call_id = binding["tool_call_id"]
+            if call_id not in self._submission or call_id in self._outcomes or self._sent_attempts:
+                return {"status": "UNSAFE_BINDING"}
         if kind == "tool_outcome":
             outcome_id = payload["tool_call_id"]
             index = self._submission.get(outcome_id)

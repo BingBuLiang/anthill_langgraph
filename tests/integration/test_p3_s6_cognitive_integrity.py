@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 
+from native_tool_fixture import stored_material
 import pytest
 
 import test_p3_s5_verification as s5_support
@@ -282,6 +283,10 @@ async def test_latest_q1_controlled_graph_report_and_formal_projection(s5, s6_ar
         assert result.rendered_answer == f"{device};Vlanif120;interface IP error"
     lookup = {row.reference: row for row in diagnosis.basis_bindings}
     assert len(lookup) == len(diagnosis.basis_bindings)
+    index = stored_material(store, result.case_id)
+    original_span = index[original_span]
+    original_hva_id = index[original_hva_id].removeprefix("receipt:")
+    actual_gda_ids = {index[ref].removeprefix("receipt:") for ref in actual_gda_ids}
     direct, claim_binding, adopted = lookup[original_span], lookup[claim_ref], lookup[report_ref]
     assert direct.claims == claim_binding.claims
     assert direct.sources[0].citation_receipt_ids

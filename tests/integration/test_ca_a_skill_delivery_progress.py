@@ -79,7 +79,7 @@ async def test_scoping_skill_delivery_and_progress(branch, tmp_path, monkeypatch
             assert payload["context_pack"]["knowledge_slices"][0]["skill_id"] == SKILL
             assert "final_instruction" not in payload
             return runtime.tools_reply("structure_update", {"assertions": [{
-                "kind": "object", "subject": {"device": SEED, "type": "interface", "name": "eth0"},
+                "subject": f"{SEED} interface eth0",
                 "basis_refs": [window["source_ref"]],
             }]})
         return runtime.tools_reply(*response)
@@ -122,3 +122,43 @@ async def test_scoping_skill_delivery_and_progress(branch, tmp_path, monkeypatch
         else:
             assert len(delivered) == 3
             assert sum(row["progress_basis"] == ["DELIVERED_SKILL"] for row in progress) == 3
+
+
+@pytest.mark.asyncio
+async def test_repeated_invalid_discovery_leaves_reads_and_handoff_available(tmp_path, monkeypatch):
+    from test_r1_multihop_integration import CAPTURES
+
+    peer = TRANSIT[0]
+    monkeypatch.setattr(runtime, "LabEnvironment", lambda **_: _environment({
+        SEED: CAPTURES[SEED], peer: CAPTURES[peer],
+    }))
+    steps = []
+
+    def provider(messages, payload):
+        steps.append(payload)
+        if len(steps) == 1:
+            return runtime.tools_reply(*_observe(SEED))
+        if len(steps) in (2, 3, 4):
+            return runtime.tools_reply("structure_update", {"assertions": [
+                {"subject": {"device": SEED}, "basis_refs": ["span:missing"], "reason": f"Attempt {len(steps)}"},
+            ]})
+        if len(steps) == 5:
+            return runtime.tools_reply(*_observe(peer))
+        return runtime.tools_reply(*HANDOFF)
+
+    mock, errors = _checked_wire(provider, tmp_path)
+    result, _ = await runtime.run_case(
+        tmp_path, monkeypatch, mock, operations={READ_CLI}, devices=(SEED, peer),
+        scoping_limits=ScopingLimits(max_calls=9, case_reserve=()), scoping_only=True,
+    )
+    if errors:
+        raise errors[0]
+    def menu(turn):
+        wire = json.loads((tmp_path / f"sdk-{turn:02d}.json").read_text())
+        return {tool["function"]["name"] for tool in wire["tools"]}
+    assert "Repeated structure" in steps[4]["investigation_feedback"]
+    assert "structure_update" not in menu(5)
+    assert {"observe", "handoff"} <= menu(5)
+    assert "structure_update" in menu(6)
+    [summary] = runtime.events(result, "scoping_result")
+    assert summary["handoff_mode"] == "AUTONOMOUS_RETURN"

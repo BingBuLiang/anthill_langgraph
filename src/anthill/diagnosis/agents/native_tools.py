@@ -121,6 +121,7 @@ def require_exposed(names: tuple[str, ...], exposed: set[str]) -> None:
 
 def tool_arguments(
     call: dict, exposed: set[str], *, audit: Callable[[dict], None] | None = None,
+    resolve_material: Callable[[dict], dict] | None = None,
     allow_trailing_comma: bool = True,
 ) -> tuple[str, dict]:
     function = call["function"]
@@ -161,6 +162,8 @@ def tool_arguments(
         if not isinstance(arguments, dict):
             raise tool_failure("ARGUMENT_OBJECT_REQUIRED", "$", "Supply an argument object.",
                                stage="TOOL_ARGUMENT_VALIDATION")
+        if resolve_material is not None:
+            arguments = resolve_material(arguments)
     except ModelCallFailed as exc:
         outcome = exc.code
         raise
@@ -282,11 +285,12 @@ def validate_native_actions[T](
     check_batch: Callable[[tuple[T, ...]], None] | None = None,
     split_hint: str = "",
     rejected: dict[str, dict] | None = None,
+    resolve_material: Callable[[dict], dict] | None = None,
     preflight: Callable[[T], None] | None = None,
 ) -> tuple[T | None, ...]:
     """Bind the complete, protocol-valid response before any Host admission."""
     if len(calls) == 1:
-        return (bind(*tool_arguments(calls[0], exposed, audit=audit)),)
+        return (bind(*tool_arguments(calls[0], exposed, audit=audit, resolve_material=resolve_material)),)
 
     names = tuple(call["function"]["name"] for call in calls)
     terminal = bool({"respond", "report"}.intersection(names))
@@ -306,7 +310,7 @@ def validate_native_actions[T](
         raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", rejection)
 
     def bind_item(index: int, call: dict) -> T:
-        name, arguments = tool_arguments(call, exposed, audit=audit)
+        name, arguments = tool_arguments(call, exposed, audit=audit, resolve_material=resolve_material)
         if terminal and name not in {"look", "explore"}:
             raise tool_failure("TERMINAL_CALL_MUST_BE_ALONE", "tool_calls",
                                "Submit the terminal decision in a separate response.")

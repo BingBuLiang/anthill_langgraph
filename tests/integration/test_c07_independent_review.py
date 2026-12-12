@@ -2,6 +2,7 @@
 
 import json
 
+from native_tool_fixture import stored_material
 import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import CONFIG, SCOPING, completion, run_case, tools_reply
@@ -186,7 +187,8 @@ async def test_current_refutation_requires_review_on_real_sdk_wire(tmp_path, mon
         return [event["payload"] for event in saved if event["kind"] == kind]
 
     assert len(observations) == 1
-    assert observations[0].observation_id == refs["observation"]
+    index = stored_material(store, result.case_id)
+    assert observations[0].observation_id == index[refs["observation"]]
     assert budget.used[BudgetResource.NETWORK_READ] == 1
     assert budget.used[BudgetResource.LLM_CALL] == (11 if review == "explicit" else 12)
     assert case.diagnosis_result == result.diagnosis_result
@@ -199,7 +201,7 @@ async def test_current_refutation_requires_review_on_real_sdk_wire(tmp_path, mon
     assert [row["target_version"] for row in states] == [1, 1]
     assert [row["coverage"] for row in states] == ["FULL_MECHANISM"] * 2
     assert len({row["assignment_ref"] for row in states}) == 2
-    assert [row["basis_refs"] for row in states] == [[receipt_refs[0]], [receipt_refs[1]]]
+    assert [row["basis_refs"] for row in states] == [[index[receipt_refs[0]]], [index[receipt_refs[1]]]]
     assert receipt_refs[0] != receipt_refs[1]
     delivered_receipts = {
         (row["actor"], f"receipt:{row['receipt_id']}")

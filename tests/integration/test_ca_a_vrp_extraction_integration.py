@@ -5,6 +5,7 @@ from argparse import Namespace
 
 import httpx
 import openai
+from native_tool_fixture import stored_material
 import pytest
 from gda_fixtures import sdk_feedback
 from test_ca_a_structural_discovery import ARCHIVES, QUESTION, ROOT, archived_envelopes
@@ -103,13 +104,15 @@ async def test_q37_attested_vrp_and_wide_tables_with_exact_sources(
                 [match] = evidence["nodes"]
                 assert match["object"]["identity"] == {"device": CORE, "name": "Vlanif110"}
                 [source] = match["attribute_sources"]["reported_ip_prefix"]
-                assert source_locator(source["refs"][0])
+                with store.transaction(write=False) as tx:
+                    [case_id] = tx.case_ids()
+                assert source_locator(stored_material(store, case_id)[source["refs"][0]])
                 [tail] = [
                     row for row in windows if row["ref"] == tail_ref[0]
                     and row["start_byte"] == tail_ref[1]
                 ]
                 assert tail["text"].encode() == tail_ref[3]
-                assert tail["source_ref"].startswith("receipt:")
+                assert tail["source_ref"].startswith("E")
                 return tools_reply(*observe(AGG[0], VRRP))
             assert turn == 5
             assert any(row["device"] == AGG[0] and row["command"] == VRRP for row in windows)
@@ -167,7 +170,7 @@ async def test_q37_attested_vrp_and_wide_tables_with_exact_sources(
         assert (capture, digest) == (obs.observation_id, raw.digest)
         assert data[start:end].startswith(b"MGE0/0/0")
     delivered = events(result, "evidence_window_delivered")
-    tail_receipts = [row for row in delivered if row["observation_id"] == tail_ref[0]]
+    tail_receipts = [row for row in delivered if row["observation_id"] == stored_material(store, result.case_id)[tail_ref[0]]]
     assert {(row["start_byte"], row["end_byte"]) for row in tail_receipts} == {
         (0, MAX_WINDOW_BYTES), tail_ref[1:3],
     }

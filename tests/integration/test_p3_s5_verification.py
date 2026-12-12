@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import httpx
+from native_tool_fixture import stored_material
 import pytest
 
 from anthill.diagnosis.agents.workbench import material_ranges
@@ -174,6 +175,8 @@ async def test_s5_t2_claim_update_uses_the_new_observation(s5, tmp_path, scenari
     [report] = events(result, "verification_report")
     assert report["execution_outcome"] == "COMPLETED" and report["conclusion"] == status
     assert {row["version"] for row in report["claims"]} == {1, 2}
+    index = stored_material(store, result.case_id)
+    initial_basis, new_basis = index[initial_basis], index[new_basis]
     assert {pin["ref"] for pin in report["material"]} == {initial_basis, new_basis}
     assert all(any(row["actor"] == identity and row.get("evidence_ref") == pin["ref"]
                for row in events(result, "evidence_window_delivered")) for pin in report["material"])
@@ -332,12 +335,12 @@ async def test_s5_gda_window_requires_independent_hva_delivery(s5, tmp_path):
         return [("report", {"status": "PROVISIONAL", "basis_refs": [window["evidence_ref"]],
                             "rationale": "The interface block confirms only a local fact."})]
 
-    result, _ = await s5.run(s5.q1_fixture(), directory, offline_hva=hva)
+    result, store = await s5.run(s5.q1_fixture(), directory, offline_hva=hva)
     [rejected] = [row for row in events(result, "verification_action_result")
                   if row["outcome"] == "REJECTED"]
     assert any("NOT_DELIVERED" in code for code in rejected["reason_codes"])
     [report] = events(result, "verification_report")
-    assert report["material"][0]["ref"] == gda_window["evidence_ref"]
+    assert report["material"][0]["ref"] == stored_material(store, result.case_id)[gda_window["evidence_ref"]]
 
 
 async def test_s5_t1_t3_q1_investigation_and_missing_causal_link(s5, tmp_path):
@@ -458,8 +461,9 @@ async def test_s5_report_closure_uses_latest_evaluation_for_same_statement(s5, t
         return [("report", {"status": "SUPPORTED", "basis_refs": [current["version_ref"]],
                             "rationale": "The current Claim cites the receive-handler decision."})]
 
-    result, _ = await s5.run(fixture, tmp_path / "current-basis", offline_hva=hva)
+    result, store = await s5.run(fixture, tmp_path / "current-basis", offline_hva=hva)
     [report] = events(result, "verification_report")
-    assert report["material"] == [{"ref": latest, "version": latest}]
+    latest_ref = stored_material(store, result.case_id)[latest]
+    assert report["material"] == [{"ref": latest_ref, "version": latest_ref}]
     assert report["claims"][0]["version"] == 1
     assert initial is not None and initial != latest

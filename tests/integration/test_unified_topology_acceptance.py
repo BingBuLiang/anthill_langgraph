@@ -3,6 +3,7 @@
 import json
 from hashlib import sha256
 
+from native_tool_fixture import stored_material
 import pytest
 import test_runtime_p01 as runtime
 
@@ -102,8 +103,8 @@ async def diagnose(tmp_path, monkeypatch, provide, *, max_turns=12, max_reads=6,
             if directed and role == "scoping":
                 tools = {item["function"]["name"]: item["function"] for item in wire["tools"]}
                 if "structure_update" in tools:
-                    properties = tools["structure_update"]["parameters"]["properties"]
-                    assert "removals" in properties and "assertions" not in properties
+                    choices = tools["structure_update"]["parameters"]["oneOf"]
+                    assert [list(option["properties"]) for option in choices] == [["assertions"], ["removals"]]
             name, args, *extra = provide(role, payload, prior)
             assert primitive_call(name, args)[0] in {row["function"]["name"] for row in wire["tools"]}
             replies.append({
@@ -253,7 +254,7 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
 
     def assert_attribute(key, value, command):
         return {"assertions": [{
-            "kind": "attribute", "subject": {"device": "CE", "type": "interface", "name": "eth0"},
+            "subject": "CE interface eth0",
             "attributes": {key: value}, "basis_refs": [source_refs[command]],
             "reason": "The cited capture explicitly reports this local observation.",
         }]}
@@ -314,6 +315,7 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
         )
 
     result, store, replies = await diagnose(tmp_path, monkeypatch, provide)
+    index = stored_material(store, result.case_id)
     assert calls == [("CE", old), ("ISP", other), ("CE", new)]
     scoped = [reply for reply in replies if reply["role"] == "scoping"]
     starts = [event for event in runtime.events(result, "llm_started")
@@ -336,12 +338,21 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
     assert current_down.get("delivery_context") != "HISTORICAL_REQUEST"
     assert prior_up["node"]["id"] == current_down["node"]["id"] == ids["ce"]
     assert prior_up["node"]["version_ref"] != current_down["node"]["version_ref"]
+    def canonical(node):
+        from copy import deepcopy
+        copy = deepcopy(node)
+        for sources in [copy["sources"], *copy["attribute_sources"].values()]:
+            for source in sources:
+                source["refs"] = [index.get(ref, ref) for ref in source["refs"]]
+        return copy
+
     for feedback, value, command in ((historical_up, "UP", old), (current_down, "DOWN", new)):
         actual = feedback["node"]
         assert actual["attributes"]["oper_status"] == value
         [support] = actual["attribute_sources"]["oper_status"]
-        assert support == {"origin": "OBSERVATION_DERIVED", "refs": [parsed_refs[command]]}
-        assert parsed_refs[command].startswith(f"cli-topology-v1:{raw[command]}:")
+        assert support["origin"] == "OBSERVATION_DERIVED"
+        assert [index[ref] for ref in support["refs"]] == [parsed_refs[command]]
+        assert parsed_refs[command].startswith(f"cli-topology-v1:{index[raw[command]]}:")
         assert actual["attribute_sources"]["open:panel_description"] == [
             {"origin": "AGENT_PROPOSED", "refs": [source_refs[old]]},
         ]
@@ -359,13 +370,13 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
     assert sha256(old_file.read_bytes()).hexdigest() == record["record"]["record_sha256"]
     old_response = [json.loads(message["content"]) for message in
                     json.loads(old_file.read_bytes())["payload"]["messages"]]
-    assert any(row.get("evidence_access_feedback") == prior_up for row in old_response)
+    assert any(row.get("evidence_access_feedback") == {**prior_up, "node": canonical(prior_up["node"])} for row in old_response)
 
     # Both intended GET_NODE submissions were confirmed once. Replaying old
     # results never reruns the query, recounts growth or spends raw coverage.
     assert confirmed_nodes == [
-        (starts[3]["invocation"], prior_up["node"], None),
-        (starts[6]["invocation"], current_down["node"], None),
+        (starts[3]["invocation"], canonical(prior_up["node"]), None),
+        (starts[6]["invocation"], canonical(current_down["node"]), None),
     ]
     [stale_round] = [row for row in runtime.events(result, "scoping_turn")
                      if row["round"] == 6 and "progress_effect" in row]
@@ -373,7 +384,7 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
     scoping_ids = {event["invocation"] for event in starts}
     receipts = [row for row in runtime.events(result, "evidence_window_delivered")
                 if row["invocation"] in scoping_ids]
-    assert {row["observation_id"] for row in receipts} == set(raw.values())
+    assert {row["observation_id"] for row in receipts} == {index[ref] for ref in raw.values()}
     assert len({row["receipt_id"] for row in receipts}) == len(receipts) == 3
     charges = {row["invocation"]: row["committed_first_delivery_bytes"]
                for row in runtime.events(result, "evidence_working_set_confirmed")
@@ -394,7 +405,7 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
         assert node.attributes["open:panel_description"] == "uplink"
         assert node.attributes["open:panel_port_report"] == "ISP eth1"
         assert node.attribute_sources["oper_status"][0].refs == (parsed_refs[new],)
-        assert node.attribute_sources["open:panel_description"][0].refs == (source_refs[old],)
+        assert node.attribute_sources["open:panel_description"][0].refs == (index[source_refs[old]],)
         assert ids["initial"] in graph.edges and len(graph.edges) == 2
         assert len(tx.observations(result.case_id)) == 3
         _, budget = tx.budget(result.case_id, "VERIFICATION")
@@ -430,27 +441,33 @@ async def test_p2_t12_explicit_current_removal_cascades_without_inventing_absenc
         for window in material_ranges(payload):
             text = window["text"]
             if text.startswith("Patch record"):
-                sources[window["device"]] = window["ref"]
+                sources[window["device"]] = window["source_ref"]
             elif text.startswith("New patch record"):
                 sources["removed"] = window["ref"]
         step += 1
-        if step <= 2:
-            return read(DEVICES[step - 1], connected)
+        if step == 1:
+            return read("ISP", connected)
+        if step == 2:
+            return "structure_update", {"assertions": [
+                {"subject": "ISP interface eth0", "basis_refs": [sources["ISP"]]},
+            ]}, read("CE", connected)
         if step == 3:
-            return "submit_topology_update", {
-                "objects": [{**obj("INTERFACE", device, name="eth0"), "ref": device,
-                             "basis_refs": [sources[device]]} for device in DEVICES],
-                "relations": [{
-                    "ref": "wire", "source": "CE", "target": "ISP", "relation_type": "PHYSICAL_LINK",
-                    "basis_refs": [sources["CE"]],
-                }],
-            }
+            return "structure_update", {"assertions": [{
+                "subject": "CE interface eth0", "relation": "patch_connection",
+                "target": "ISP interface eth0", "basis_refs": [sources["CE"]],
+                "reason": "The CE patch record names the already observed ISP port.",
+            }]}
         if step == 4:
-            refs.update(prior[-1]["refs"])
+            [discovery] = prior[-1]["results"]
+            assert discovery["outcome"] == "WRITTEN"
+            with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(write=False) as tx:
+                graph = tx.topology("case:p01")
+                refs.update({node.object.identity["device"]: node.id for node in graph.nodes.values()})
+                [refs["wire"]] = graph.edges
             return read("CE", unrelated)
         if step == 5:
             return (
-                "submit_topology_update", action(refs["wire"], sources["CE"]),
+                "structure_update", action(refs["wire"], sources["CE"]),
                 ("query_topology", {"mode": "GET_RELATIONS", "device": "CE"}),
                 read("CE", removed),
             )
@@ -462,10 +479,10 @@ async def test_p2_t12_explicit_current_removal_cascades_without_inventing_absenc
         if step == 7:
             with SQLiteDomainStore(tmp_path / "p01.db", read_only=True).transaction(write=False) as tx:
                 [incomplete] = [row for row in tx.observations("case:p01") if row.truncated]
-            return "submit_topology_update", action(refs["wire"], incomplete.observation_id)
+            return "structure_update", action(refs["wire"], incomplete.observation_id)
         if step == 8:
             assert prior[-1]["feedback"]["code"] == "TOPOLOGY_SOURCE_UNAVAILABLE"
-            return "submit_topology_update", action(refs[target_kind], sources["removed"])
+            return "structure_update", action(refs[target_kind], sources["removed"])
         if step == 9:
             assert not prior  # The previous pair's older topology pins no longer resolve.
             assert payload["interaction_history_omission"]["current_exchange_unavailable"] == 1
@@ -488,13 +505,17 @@ async def test_p2_t12_explicit_current_removal_cascades_without_inventing_absenc
         row["wire"] for row in replies if row["role"] == "scoping"
         and "topology_mutation_feedback" in json.loads(row["wire"]["messages"][-1]["content"])["context_pack"]
     ]
-    assert not any(
-        call["function"]["name"] == "structure_update"
-        for row in ack_wire["messages"] if row["role"] == "assistant"
-        for call in row.get("tool_calls", ())
-    )
+    # The independent ISP discovery remains valid. No deleted edge or removal may replay.
+    for row in ack_wire["messages"]:
+        if row["role"] != "assistant":
+            continue
+        for call in row.get("tool_calls", ()):
+            if call["function"]["name"] == "structure_update":
+                assert json.loads(call["function"]["arguments"]) == {
+                    "assertions": [{"subject": "ISP interface eth0", "basis_refs": [sources["ISP"]]}]
+                }
     assert calls == [
-        ("CE", connected), ("ISP", connected), ("CE", unrelated), ("CE", removed), ("CE", truncated),
+        ("ISP", connected), ("CE", connected), ("CE", unrelated), ("CE", removed), ("CE", truncated),
     ]
     with store.transaction(write=False) as tx:
         graph = tx.topology(result.case_id)

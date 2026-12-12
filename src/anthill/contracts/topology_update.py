@@ -1,4 +1,4 @@
-"""Topology write contracts for directed Scoping and Initial assertions."""
+"""Shared Scoping discoveries and directed-only removals."""
 
 from json import dumps
 from typing import Annotated, ClassVar, Literal, Self
@@ -11,78 +11,24 @@ from pydantic import (
     FiniteFloat,
     JsonValue,
     TypeAdapter,
+    field_validator,
     model_validator,
 )
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import ObjectType
 from anthill.contracts.goals import ProposalText
-from anthill.contracts.relations import NetworkRelationType
-
-type MaterialRefs = Annotated[tuple[ProposalText, ...], Field(max_length=8)]
-TOPOLOGY_BASIS = (
-    "Use delivered normalized Evidence IDs, stdout source_ref (receipt:), or retained span: IDs. "
-    "Match the device and assertion. Bare raw-cli IDs and provenance-only IDs are locators."
-)
-
-
-class TopologyObjectUpdate(StrictModel):
-    ref: ProposalText | None = Field(
-        default=None,
-        description="Same-update alias matching [A-Za-z][A-Za-z0-9_-]{0,63}.",
-    )
-    node_ref: ProposalText | None = None
-    object_type: ObjectType | None = None
-    identity: dict[str, str] = Field(default_factory=dict, max_length=12)
-    basis_refs: MaterialRefs = Field(default=(), description="Overrides the shared basis_refs.")
-    attributes: dict[str, JsonValue] = Field(default_factory=dict, max_length=12)
-    attribute_basis: dict[str, MaterialRefs] = Field(
-        default_factory=dict,
-        max_length=12,
-        description="Sources by attribute name.",
-    )
-
-    @model_validator(mode="after")
-    def select_identity(self) -> Self:
-        if self.node_ref is not None:
-            if self.object_type is not None or self.identity:
-                raise ValueError("Use node_ref or object_type and identity.")
-        elif self.object_type is None or not self.identity:
-            raise ValueError("Supply object_type and identity for a new object.")
-        return self
-
-
-class TopologyRelationUpdate(StrictModel):
-    ref: ProposalText | None = None
-    source: ProposalText
-    target: ProposalText
-    relation_type: NetworkRelationType
-    basis_refs: MaterialRefs = Field(default=(), description="Overrides the shared basis_refs.")
-    attributes: dict[str, JsonValue] = Field(default_factory=dict, max_length=12)
-    attribute_basis: dict[str, MaterialRefs] = Field(
-        default_factory=dict,
-        max_length=12,
-        description="Sources by attribute name.",
-    )
-
 
 class TopologyRemoval(StrictModel):
     ref: ProposalText
     reason: ProposalText = Field(max_length=400)
-    basis_refs: MaterialRefs
+    basis_refs: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
     attribute: ProposalText | None = None
 
 
-class TopologyUpdate(StrictModel):
-    basis_refs: MaterialRefs = ()
-    objects: tuple[TopologyObjectUpdate, ...] = Field(default=(), max_length=12)
-    relations: tuple[TopologyRelationUpdate, ...] = Field(default=(), max_length=12)
-    removals: tuple[TopologyRemoval, ...] = Field(default=(), max_length=8)
+class DirectedRemovals(StrictModel):
+    removals: tuple[TopologyRemoval, ...] = Field(min_length=1, max_length=8)
 
 
-# Bounded public assertion grammar for Initial Scoping. The outer action retains
-# raw decoded items; the very same item models describe the provider-facing
-# schema and serve as the authority for each independent item.
 MAX_STRUCTURAL_ASSERTIONS = 4
 MAX_STRUCTURAL_ITEM_BYTES = 12 * 1024
 MAX_STRUCTURAL_RESULT_BYTES = 8 * 1024
@@ -109,19 +55,15 @@ def _as_float(value: object) -> object:
 
 
 _Ref = Annotated[str, Field(min_length=1, max_length=256), AfterValidator(_bounded_utf8(256))]
-_SubjectRef = Annotated[str, Field(min_length=1, max_length=96), AfterValidator(_bounded_utf8(96))]
-_Device = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$")]
 _Label = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")]
 # Case-insensitive known attribute aliases are narrowed by semantic admission.
 _AttributeKey = Annotated[
-    str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z][A-Za-z0-9_]*$"),
+    str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z][A-Za-z0-9_]*( [A-Za-z0-9_]+)*$"),
 ]
-_Name = Annotated[str, Field(min_length=1, max_length=128), AfterValidator(_bounded_utf8(128))]
 _Text = Annotated[str, Field(min_length=1, max_length=512), AfterValidator(_bounded_utf8(512))]
 _Number = Annotated[int, Field(ge=-(2**63), le=2**63 - 1)]
 _Float = Annotated[FiniteFloat, BeforeValidator(_as_float)]
-_Scalar = _Text | _Number | _Float | bool | None
-_ContextScalar = _Name | _Number | bool
+type _Scalar = _Text | _Number | _Float | bool | None
 _Identifier = Annotated[str, Field(min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_.:@/-]+$")]
 _Code = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Z][A-Z0-9_]*$")]
 _FieldPath = Annotated[
@@ -133,8 +75,8 @@ _ScalarMap = Annotated[
     dict[_Label, _Scalar],
     Field(min_length=1, max_length=8, json_schema_extra=_ClosedKeys),
 ]
-_Value1 = _Scalar | _ScalarArray | _ScalarMap
-_Value2 = (
+type _Value1 = _Scalar | _ScalarArray | _ScalarMap
+type _Value2 = (
     _Scalar
     | Annotated[list[_Value1], Field(min_length=1, max_length=8)]
     | Annotated[
@@ -151,62 +93,39 @@ class _AssertionModel(StrictModel):
     model_config = ConfigDict(strict=True)
 
 
-class StructuralLocator(_AssertionModel):
-    """Real network subject located by an authorized device and domain identity."""
+class StructuralAssertion(_AssertionModel):
+    """One sourced network discovery. Supply both relation and target for a link."""
 
-    device: _Device
-    type: _Label
-    name: _Name | None = None
-    context: (
-        Annotated[
-            dict[_Label, _ContextScalar],
-            Field(max_length=8, json_schema_extra=_ClosedKeys),
-        ]
-        | None
-    ) = None
+    subject: _Text = Field(description="Device, visible node, or device and named network object.")
+    attributes: _Attributes | None = None
+    relation: _Label | None = None
+    target: _Text | None = None
+    basis_refs: Annotated[list[_Ref], Field(min_length=1, max_length=8)]
+    reason: _Text | None = None
 
+    @field_validator("attributes")
+    @classmethod
+    def normalize_labels(cls, attributes: dict | None) -> dict | None:
+        if not attributes:
+            return attributes
+        normalized = {key.lower().replace(" ", "_"): value for key, value in attributes.items()}
+        if len(normalized) != len(attributes):
+            raise ValueError("Specify each property once.")
+        return normalized
 
-type StructuralSubject = _SubjectRef | StructuralLocator
-
-
-class _StructuralAssertionBase(_AssertionModel):
-    subject: StructuralSubject = Field(
-        description="Authorized device name, visible object reference, or network locator."
-    )
-    basis_refs: Annotated[list[_Ref], Field(min_length=1, max_length=8, description=TOPOLOGY_BASIS)]
-    reason: _Text | None = Field(
-        default=None,
-        description="Explain how the material supports an open or cross-observation claim.",
-    )
+    @property
+    def kind(self) -> Literal["object", "attribute", "relation"]:
+        if self.relation:
+            return "relation"
+        return "attribute" if self.attributes else "object"
 
     @model_validator(mode="after")
-    def distinct_sources(self) -> Self:
+    def check_discovery(self) -> Self:
+        if bool(self.relation) != bool(self.target):
+            raise ValueError("Supply both the relationship and the other endpoint.")
         if len(self.basis_refs) != len(set(self.basis_refs)):
             raise ValueError("List each supporting reference only once.")
         return self
-
-
-class StructuralObjectAssertion(_StructuralAssertionBase):
-    kind: Literal["object"]
-    attributes: _Attributes | None = None
-
-
-class StructuralAttributeAssertion(_StructuralAssertionBase):
-    kind: Literal["attribute"]
-    attributes: _Attributes
-
-
-class StructuralRelationAssertion(_StructuralAssertionBase):
-    kind: Literal["relation"]
-    relation: _Label
-    target: StructuralSubject
-    attributes: _Attributes | None = None
-
-
-type StructuralAssertion = Annotated[
-    StructuralObjectAssertion | StructuralAttributeAssertion | StructuralRelationAssertion,
-    Field(discriminator="kind"),
-]
 
 
 class StructuralAssertionArguments(_AssertionModel):

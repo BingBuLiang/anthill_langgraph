@@ -345,6 +345,22 @@ class DomainTransaction:
         )
         _check_cas(result.rowcount, "SCOPE", scope.case_id)
 
+    def material_index(self, case_id: str) -> dict[str, str]:
+        return {f'E{row["ordinal"]}': row["material_ref"] for row in self._db.execute(
+            "SELECT ordinal, material_ref FROM material_names WHERE case_id = ?", (case_id,),
+        )}
+
+    def material_names(self, case_id: str, refs: list[str]) -> dict[str, str]:
+        """Allocate immutable presentation names in the caller's immediate transaction."""
+        names = {ref: name for name, ref in self.material_index(case_id).items()}
+        ordinal = max((int(name[1:]) for name in names.values()), default=0)
+        for ref in refs:
+            if ref not in names:
+                ordinal += 1
+                self._db.execute("INSERT INTO material_names VALUES (?, ?, ?)", (case_id, ordinal, ref))
+                names[ref] = f"E{ordinal}"
+        return names
+
     def material_watermarks(self, case_id: str) -> tuple[int, ...]:
         """Identify appends to the existing immutable material and invalidation tables."""
         return tuple(self._db.execute(

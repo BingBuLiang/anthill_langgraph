@@ -1,5 +1,6 @@
 """P2 continuity and isolation through the real Mock SDK/SQLite entry point."""
 
+from native_tool_fixture import stored_material
 import json
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
@@ -357,7 +358,7 @@ async def test_history_authority_loss_does_not_resend_or_rewrite_captured_prose_
         fresh = await original_read(coordinator, admitted, role, *args, **kwargs)
         if role == "diagnosis.general" and admitted.request.device == active_device:
             session = coordinator.session
-            ref = f"ev:{state['old_observation']}:raw-cli"
+            ref = f"ev:{stored_material(session.store, session.case.case_id)[state['old_observation']]}:raw-cli"
             with session.store.transaction() as tx:
                 tx.append_invalidation(session.case.case_id, EvidenceInvalidation(
                     evidence_id=ref, kind=InvalidationKind.RELIABILITY,
@@ -419,7 +420,7 @@ async def test_history_authority_loss_does_not_resend_or_rewrite_captured_prose_
     assert revoked_text not in json.dumps(result.diagnosis_trace)
     with store.transaction(write=False) as tx:
         [old] = [row for row in tx.observations(result.case_id) if row.device == SEED]
-        assert old.observation_id == state["old_observation"]
+        assert old.observation_id == stored_material(store, result.case_id)[state["old_observation"]]
         [withdrawal] = tx.invalidations(result.case_id, state["invalidated"])
         assert withdrawal.kind is InvalidationKind.RELIABILITY
         assert tx.observation(result.case_id, old.observation_id) == old

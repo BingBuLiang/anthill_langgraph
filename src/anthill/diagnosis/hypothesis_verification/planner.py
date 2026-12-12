@@ -533,7 +533,7 @@ class ModelVerificationPlanner:
                     observes = any(row["function"]["name"] == "observe" for row in calls)
                     actions = validate_native_actions(
                         calls, exposed, verification_native_action,
-                        first_action=True, role="verification",
+                        first_action=True, role="verification", resolve_material=delivery.resolve_material,
                         case_id=goal.case_id, capabilities=self._read_capabilities,
                         audit=lambda data, invocation=call.call_id: self._record(
                             "native_tool_arguments", {

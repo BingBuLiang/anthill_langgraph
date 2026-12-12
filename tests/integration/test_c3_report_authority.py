@@ -4,6 +4,7 @@ from argparse import Namespace
 import json
 
 import httpx
+from native_tool_fixture import stored_material
 import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import CONFIG, LOCALIZATION, SCOPING, completion, events, run_case, tools_reply
@@ -274,8 +275,9 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 readiness = payload["context_pack"]["conclusion_readiness"][refs["hypothesis"]]
                 assert readiness["eligible_hva_report_refs"] == []
             if scenario == "stale":
-                with SQLiteDomainStore(tmp_path / "p01.db").transaction() as tx:
-                    tx.mark_evidence_invalid("case:p01", refs["anchor"], "Configuration superseded")
+                db = SQLiteDomainStore(tmp_path / "p01.db")
+                with db.transaction() as tx:
+                    tx.mark_evidence_invalid("case:p01", stored_material(db, "case:p01")[refs["anchor"]], "Configuration superseded")
             selected = refs.get("wrong_target", refs["hypothesis"])
             if scenario == "unexplained":
                 return tools_reply("respond", {
@@ -395,7 +397,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             cognition = [event["payload"] for event in journal
                          if event["kind"] == "cognition_committed"]
             assert cognition[-1]["claims"][0]["ref"] == refs["claim"]
-            observation = tx.observation(result.case_id, refs["observation"])
+            observation = tx.observation(result.case_id, stored_material(store, result.case_id)[refs["observation"]])
         restarted = VerificationCaseApplication(
             environment=LabEnvironment(lab_name="offline", docker_endpoint="unused",
                                        docker_cli="/unavailable-device-transport"),
@@ -439,6 +441,8 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             assert len(report_attempts) > 1
             assert report_attempts == [report_attempts[0]] * len(report_attempts)
     assert report.get("conclusion") == independent_status and "accepted_assessments" not in report
+    index = stored_material(store, result.case_id)
+    refs = {k: index.get(v, v) if isinstance(v, str) else v for k, v in refs.items()}
     assert refs["hva_receipt"] != refs["gda_receipt"]
     if scenario == "relation_only":
         assert not report.get("basis_refs") and not report.get("material")
@@ -750,7 +754,7 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                          if event["kind"] == "verification_report"]
             report = committed_report(tx, result.case_id, pointer).model_dump(mode="json")
         assert report["conclusion"] == status
-        assert report["basis_refs"] == [refs["hva_basis"]]
+        assert report["basis_refs"] == [stored_material(store, result.case_id)[refs["hva_basis"]]]
         if open_question:
             assert result.diagnostic_decision == "partial"
             assert not result.diagnosis_result.proposal.report_refs

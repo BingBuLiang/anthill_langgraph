@@ -1,5 +1,6 @@
 """P3 typed recall through the actual Mock SDK, live Case authority, and SQLite."""
 
+from native_tool_fixture import stored_material
 import json
 
 from test_r1_multihop_integration import _checked_wire
@@ -214,15 +215,16 @@ async def test_oldest_of_49_current_refutations_recalled_on_production_wire(tmp_
                  for row in entry["relations"] if row["relation"] == "REFUTES"]
     assert len(relations) == 49
     e1 = captured["sources"][0]
+    index = stored_material(store, result.case_id)
     typed_links = {(row["source"]["ref"], row["target"]["ref"], row["relation"])
                    for entry in events(result, "cognition_committed") for row in entry["relations"]}
-    assert (e1, captured["known"][candidates[0]].split("@")[0], "REFUTES") in typed_links
-    assert (e1, captured["known"][candidates[1]].split("@")[0], "SUPPORTS") in typed_links
+    assert (index[e1], captured["known"][candidates[0]].split("@")[0], "REFUTES") in typed_links
+    assert (index[e1], captured["known"][candidates[1]].split("@")[0], "SUPPORTS") in typed_links
     for payload in gda:
         windows = material_ranges(payload)
         e1_windows = [row for row in windows if row.get("evidence_ref") == e1]
         assert len(e1_windows) <= 1
-    first, second = ({(row["source"]["ref"], row["relation"]) for row in page["relations"]}
+    first, second = ({(index.get(row["source"]["ref"], row["source"]["ref"]), row["relation"]) for row in page["relations"]}
                      for page in pages)
     assert first and second and not first & second
     assert (relations[0]["source"]["ref"], "REFUTES") in first
@@ -257,7 +259,7 @@ async def test_historical_hypothesis_does_not_reveal_revoked_producing_source(tm
         result = await original(coordinator, admitted, role, *args, **kwargs)
         if role == "diagnosis.general" and admitted.request.device == active:
             session = coordinator.session
-            ref = f"ev:{state['observation']}:raw-cli"
+            ref = f"ev:{stored_material(session.store, session.case.case_id)[state['observation']]}:raw-cli"
             with session.store.transaction() as tx:
                 tx.append_invalidation(session.case.case_id, EvidenceInvalidation(
                     evidence_id=ref, kind=InvalidationKind.RELIABILITY,
@@ -307,7 +309,7 @@ async def test_historical_hypothesis_does_not_reveal_revoked_producing_source(tm
     with store.transaction(write=False) as tx:
         _, budget = tx.budget(result.case_id, "VERIFICATION")
         assert budget.used[BudgetResource.NETWORK_READ] == 2
-        assert tx.invalidations(result.case_id, f"ev:{state['observation']}:raw-cli")
+        assert tx.invalidations(result.case_id, f"ev:{stored_material(store, result.case_id)[state['observation']]}:raw-cli")
 
 
 async def test_capacity_omission_advertises_exact_authorized_recall_invocation(tmp_path, monkeypatch):

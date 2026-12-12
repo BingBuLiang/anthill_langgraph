@@ -2,15 +2,12 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.contracts.enums import ObjectType
-from anthill.contracts.relations import RELATION_SPECS
 from anthill.diagnosis.agents.native_tools import compact_schema
 from anthill.diagnosis.scoping.native_tools import (
     ScopingToolAvailability,
     scoping_native_action,
     scoping_native_tools,
 )
-from anthill.network.objects import ObjectSchemaRegistry
 
 
 def names(state):
@@ -104,24 +101,15 @@ def test_evidence_and_return_keep_existing_contract_validation():
     assert result.kind == "RETURN_RESULT"
 
 
-def test_topology_wire_exposes_compact_proposals_and_catalog_keys():
+def test_topology_wire_exposes_discoveries_without_storage_keys():
     tool = next(item["function"] for item in scoping_native_tools(ScopingToolAvailability({}))
                 if item["function"]["name"] == "structure_update")
     schema = tool["parameters"]
-    definitions = schema["$defs"]
-    assert "basis_refs" in schema["properties"]
-    assert not {"revision", "state_epoch", "config_epoch", "candidates"} & schema["properties"].keys()
-    identity = definitions["TopologyObjectUpdate"]["properties"]["identity"]["description"]
-    catalog = ObjectSchemaRegistry()
-    for kind in (ObjectType.DEVICE, ObjectType.INTERFACE, ObjectType.VLAN, ObjectType.VRRP_INSTANCE):
-        assert f"{kind.value}: {', '.join(catalog.identity_schema(kind)['required'])}" in identity
-    relation = definitions["TopologyRelationUpdate"]["description"]
-    assert "VRRP_INSTANCE_ON_INTERFACE: VRRP_INSTANCE -> INTERFACE" in relation
-    assert "PHYSICAL_LINK: INTERFACE <-> INTERFACE" in relation
-    assert set(definitions["NetworkRelationType"]["enum"]) == {kind.value for kind in RELATION_SPECS}
-    assert "CaseLeadProposal" not in definitions and "TopologyNeedProposal" not in definitions
-    assert not {"close_leads", "context_need_updates", "leads"} & schema["properties"].keys()
-    assert "EvidenceQuote" not in definitions
+    assert set(schema["properties"]) == {"assertions"}
+    item = schema["$defs"]["StructuralAssertion"]
+    assert set(item["properties"]) == {"subject", "attributes", "target", "relation", "reason", "basis_refs"}
+    assert set(item["required"]) == {"subject", "basis_refs"}
+    assert "identity" not in str(schema) and "StructuralLocator" not in str(schema)
 
 
 @pytest.mark.parametrize(("name", "args"), [

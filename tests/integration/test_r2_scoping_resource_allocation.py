@@ -1,6 +1,7 @@
 """Run the production CTBench defaults against an offline, mixed-size capture set."""
 
 from native_tool_fixture import scoping_handoff
+from native_tool_fixture import stored_material
 import json
 from argparse import Namespace
 from pathlib import Path
@@ -140,4 +141,4 @@ async def test_initial_scoping_bounded_handoff_preserves_small_captures_and_fold
         assert store.raw_outputs(result.case_id).read_capture(
             raw.digest, raw.captured_bytes, account=lambda _: None,
         ) == LARGE.encode()
-        assert tx.span(result.case_id, saved["large"]["evidence_ref"], include_delivered=True) is not None
+        assert tx.span(result.case_id, stored_material(store, result.case_id)[saved["large"]["evidence_ref"]], include_delivered=True) is not None

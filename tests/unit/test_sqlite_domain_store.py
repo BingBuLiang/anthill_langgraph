@@ -101,7 +101,7 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15])
+@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15, 17])
 @pytest.mark.parametrize("journal_mode", ["DELETE", "WAL"])
 def test_refuses_legacy_schema_without_touching_database_or_archive(
     tmp_path, legacy_version, journal_mode,
@@ -148,13 +148,13 @@ def test_new_schema_only_creates_current_tables(store):
         "cases", "scopes", "observations", "evidence",
         "evidence_invalidations", "topology_nodes", "topology_edges",
         "budget_ledgers", "case_inventories", "diagnosis_events", "evidence_spans",
-        "communication_envelopes",
+        "communication_envelopes", "material_names",
     }
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         assert tx.get(CASE_ID).status is CaseStatus.CREATED
 
 
-@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, SCHEMA_VERSION + 1])
+@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, 17, SCHEMA_VERSION + 1])
 def test_refuses_legacy_schema_still_in_wal_without_opening_for_write(tmp_path, monkeypatch, version):
     path = tmp_path / "legacy.db"
 
@@ -279,3 +279,86 @@ def test_conflicting_observation_rolls_back_transaction(store: SQLiteDomainStore
         tx.append_observation(record)
     with store.transaction(write=False) as tx:
         assert tx.observations(CASE_ID) == (record,)
+
+
+def test_material_names_are_case_stable_and_never_recycle(store):
+    from anthill.case.short_references import CaseReferences
+    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+
+    def wire(**body):
+        return [{"role": "user", "content": json.dumps(body)}]
+
+    first = CaseReferences(CASE_ID, store)
+    span = "span:" + "b" * 64
+    raw = f"interface E1\n description {span}"
+    original = wire(observation_id="obs:1", evidence_ref=span, source_ref="receipt:1", text=raw)
+    short, resolve = first.project(original)
+    assert json.loads(short[0]["content"]) == {
+        "observation_id": "E1", "evidence_ref": "E2", "source_ref": "E3", "text": raw,
+    }
+    assert json.loads(original[0]["content"])["evidence_ref"] == span
+    assert resolve({"device": "E1", "statement": "E2", "attributes": {"source": "E3"},
+                    "source_refs": [" e002 ", "E3"]}) == {
+        "device": "E1", "statement": "E2", "attributes": {"source": "E3"},
+        "source_refs": [span, "receipt:1"],
+    }
+    assert resolve({"request": {"observation_ids": ["E1"]}})["request"]["observation_ids"] == ["obs:1"]
+    assert resolve({"source": "E1", "quote": "E2"}) == {"source": "obs:1", "quote": "E2"}
+    history = {"request": {"observation_ids": [" e001 ", "E404"]}, "source": "E1"}
+    assert first.history_arguments(history) == {
+        "request": {"observation_ids": ["obs:1", "E404"]}, "source": "E1",
+    }
+    assert history["request"]["observation_ids"][0] == " e001 "
+    assert resolve({"basis_refs": ["E3"]})["basis_refs"] == ["receipt:1"]
+    reopened = CaseReferences(CASE_ID, SQLiteDomainStore(store.path))
+    projected, resolve = reopened.project(wire(evidence_ref="span:new"))
+    assert json.loads(projected[0]["content"]) == {"evidence_ref": "E4"}
+    assert resolve({"grounds": ["E2"]})["grounds"] == [span]
+    with pytest.raises(ModelCallFailed) as rejected:
+        resolve({"basis": ["E23"]})
+    assert rejected.value.code == "REFERENCE_NOT_FOUND"
+    assert rejected.value.detail[0]["candidates"] == [{"ref": "E4", "field": "evidence_ref"}]
+    with store.transaction() as tx:
+        tx.create(CaseRecord(case_id="case:second", task=tx.get(CASE_ID).task))
+    other = CaseReferences("case:second", store)
+    _, resolve = other.project(wire(evidence_ref="span:different"))
+    assert resolve({"evidence": "E1"}) == {"evidence": "span:different"}
+    with pytest.raises(ModelCallFailed):
+        resolve({"source_refs": ["E2"]})
+
+
+def test_material_preview_and_feedback_stay_with_visible_workbench(store):
+    from anthill.case.short_references import CaseReferences, restore_material_ids
+    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+
+    names = CaseReferences(CASE_ID, store)
+    unsent = [{"role": "user", "content": json.dumps({"evidence_id": "ev:discarded"})}]
+    assert json.loads(names.preview(unsent)[0]["content"]) == {"evidence_id": "E1"}
+    with store.transaction(write=False) as tx:
+        assert tx.material_index(CASE_ID) == {}
+
+    raw = "interface E1\n description span:unchanged"
+    material = {"ref": "obs:captured", "device": "EDGE", "command": "display interface",
+                "ranges": [{"evidence_ref": "span:confirmed", "source_ref": "receipt:own", "text": raw}]}
+    body = {"context_pack": {"materials": [material]}, "feedback": {"material_refs": ["span:confirmed"]}}
+    assistant = {"role": "assistant", "content": "E1", "tool_calls": []}
+    wire = [assistant, {"role": "user", "content": json.dumps(body)}]
+    preview = names.preview(wire)
+    sent, resolve = names.project(wire)
+    assert sent == preview and sent[0] == assistant
+    projected = json.loads(sent[1]["content"])
+    assert projected["feedback"]["material_refs"] == ["E2"]
+    with store.transaction(write=False) as tx:
+        index = tx.material_index(CASE_ID)
+    assert index == {"E1": "obs:captured", "E2": "span:confirmed", "E3": "receipt:own"}
+    assert restore_material_ids(projected, index) == body
+    assert resolve({"selected": [{"anchor": {"device": "E1", "evidence": "e02"}}]}) == {
+        "selected": [{"anchor": {"device": "E1", "evidence": "span:confirmed"}}],
+    }
+    with pytest.raises(ModelCallFailed) as rejected:
+        resolve({"source_refs": ["E23"]})
+    [issue] = rejected.value.detail
+    assert issue["submitted"] == "E23"
+    assert issue["candidates"][0] == {
+        "ref": "E2", "field": "evidence_ref", "description": "EDGE · display interface",
+    }

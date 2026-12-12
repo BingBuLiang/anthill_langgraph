@@ -19,6 +19,7 @@ import httpx
 import openai
 from dataclasses import replace
 
+from native_tool_fixture import stored_material, canonical_values
 import pytest
 
 from anthill.diagnosis.agents.workbench import material_ranges
@@ -372,7 +373,7 @@ async def test_run03_history_reaches_http_without_redelivery(tmp_path, monkeypat
             if batches else []
         )
         from anthill.diagnosis.agents.workbench import _present
-        assert _present(confirmed.get(event["invocation"], []), set()) == expected_feedback
+        assert _present(confirmed.get(event["invocation"], []), set()) == canonical_values(stored_material(store, result.case_id), expected_feedback)
     delivery = events(result, "evidence_window_delivered")
     first_receipts = [event["receipt_id"] for event in delivery if event["invocation"] in {
         row["invocation"] for row in scope_calls
@@ -443,7 +444,8 @@ async def test_frozen_nonseed_batch_uses_only_two_physical_reads(
     for key, returned in zip(requested, read_feedback, strict=True):
         if key in accepted:
             observation_id = by_read[key].observation_id
-            assert returned["observation_id"] == observation_id and observation_id in windows
+            assert stored_material(store, result.case_id)[returned["observation_id"]] == observation_id
+            assert returned["observation_id"] in windows
     [handoff] = events(result, "scoping_result")
     assert handoff["physical_reads"] == 8
     assert [row.get("code") for row in events(result, "scoping_tool_result")
@@ -733,6 +735,7 @@ async def test_live_initial_raw_policy_revocation_blocks_historical_disclosure(
         granted = original_confirm(access, invocation, windows, **kwargs)
         if invocation.endswith(":2"):
             [(observation_id, stream, text)] = disclosed
+            observation_id = stored_material(access.store, access.case().case_id)[observation_id]
             assert any(
                 (row["observation_id"], row["stream"], row["text"])
                 == (observation_id, stream, text)
@@ -750,6 +753,7 @@ async def test_live_initial_raw_policy_revocation_blocks_historical_disclosure(
     monkeypatch.setattr(EvidenceAccess, "confirm_working_set", revoke_after_confirm)
     result, store, replay, received, _ = await run_case(tmp_path, monkeypatch, fixture_case, choose)
     [(observation_id, stream, text)] = disclosed
+    observation_id = stored_material(store, result.case_id)[observation_id]
     assert len(received) == 2
     expected_reads = observations_proposed(sdk("response", 1))
     rows = assert_business_facts(result, store, replay, expected_reads)
@@ -817,7 +821,7 @@ async def test_cross_batch_reused_provider_id_preserves_original_identity(
     third_attempt = events(result, "llm_started")[-1]
     from anthill.diagnosis.agents.workbench import _present
     assert _present(confirmed[third_attempt["invocation"]], set()) == [
-        row["evidence_access_feedback"] for row in current[1]
+        canonical_values(stored_material(store, result.case_id), row["evidence_access_feedback"]) for row in current[1]
     ]
     [first, second] = [row for row in events(result, "scoping_interaction_tool_outcome")
                        if row["tool_call_id"] == duplicate_id]

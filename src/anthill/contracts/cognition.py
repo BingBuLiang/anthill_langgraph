@@ -16,7 +16,7 @@ LOCAL_ALIAS = (
     "letters, digits, underscores, dots or hyphens.)"
 )
 MATERIAL_BASIS = (
-    "Use delivered, applicable normalized Evidence IDs, stdout receipt: IDs or retained span: IDs, "
+    "Use delivered applicable evidence_ref, source_ref or substantive evidence_id values, "
     "or committed Claim IDs. Bare raw-cli and Observation IDs locate archives only."
 )
 NEUTRAL_BASIS = MATERIAL_BASIS + " Delivered topology node and edge IDs are neutral GROUNDS only."

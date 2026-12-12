@@ -416,6 +416,8 @@ class OpenAIStructuredModel:
 
                 active_delivery = delivery if delivery is not None and delivery.role == role else None
 
+                names = getattr(self._trace, "material_refs", None) if active_delivery and tools else None
+
                 def rendered(
                     candidate: object,
                     history_selection: tuple[NativeHistoryBatch, ...] | None = None,
@@ -429,10 +431,14 @@ class OpenAIStructuredModel:
                         [message] = active_delivery.bind_projection([{"role": "user"}], candidate, ())
                         candidate = json.loads(message["content"])
                     serialized = to_json(candidate)
+                    measured = messages_for(candidate, serialized)
+                    if names is not None and (len(serialized) > payload_capacity or self._provider_input_token_count):
+                        measured = names.preview(measured)
+                        serialized = to_json(measured[1:])
                     if len(serialized) > payload_capacity:
                         return None
                     if self._context_limit_tokens is not None and self._provider_input_token_count is not None:
-                        count = self._provider_input_token_count(messages_for(candidate, serialized), tools or [])
+                        count = self._provider_input_token_count(measured, tools or [])
                         if type(count) is not int or count < 0:
                             raise ModelCallFailed("PROVIDER_INPUT_TOKEN_COUNT_INVALID",
                                                   code="PROVIDER_INPUT_TOKEN_COUNT_INVALID")
@@ -526,19 +532,31 @@ class OpenAIStructuredModel:
                     active_delivery.authorize_wire is not None or active_delivery.explicit_native
                 ):
                     check_authority(messages)
+
+                # Bind the exact SDK projection to the authorized canonical messages.
+                # Delivery proofs and native history retain their original identities.
+                wire_messages = messages
+                if active_delivery is not None and tools is not None and names is not None:
+                    wire_messages, active_delivery.resolve_material = names.project(messages)
+                    if wire_messages != messages and active_delivery.history is not None:
+                        active_delivery.bind_short_wire(messages, wire_messages)
+                    content = to_json(wire_messages[1:])
+                    if len(content) > payload_capacity:
+                        raise ModelCallFailed("LLM_INPUT_LIMIT")
+
                 async def authorize_http(request: httpx.Request) -> None:
                     nonlocal dispatched, wire_block, sent_messages
                     if delivery is not None and delivery.role == role:
                         try:
                             actual = json.loads(request.content)
-                            if actual.get("messages") != messages or actual.get("tools") != tools:
+                            if actual.get("messages") != wire_messages or actual.get("tools") != tools:
                                 raise ModelCallFailed(
                                     "SDK_WIRE_CONTENT_CHANGED", code="SDK_WIRE_CONTENT_CHANGED",
                                     stage="HOST_DISPATCH",
                                 )
-                            check_authority(actual["messages"])
-                            delivery.record_wire(actual["messages"])
-                            sent_messages = actual["messages"]
+                            check_authority(messages)
+                            delivery.record_wire(messages)
+                            sent_messages = messages
                         except ModelCallFailed as exc:
                             wire_block = exc
                             self._trace.append("model_wire_blocked", {
@@ -651,7 +669,7 @@ class OpenAIStructuredModel:
                 client._client.event_hooks["request"].append(authorize_http)
                 completion = await client.chat.completions.create(
                     model=definition.model,
-                    messages=messages,
+                    messages=wire_messages,
                     response_format={"type": "json_object"} if schema else NOT_GIVEN,
                     tools=tools if tools is not None else NOT_GIVEN,
                     # The role's Host checks the permitted combinations on every endpoint.

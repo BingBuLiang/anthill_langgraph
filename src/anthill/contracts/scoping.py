@@ -27,7 +27,7 @@ from anthill.contracts.network import ReadScope
 from anthill.contracts.relations import RelationOrigin
 from anthill.contracts.relations import PremiseStatus as PremiseStatus
 from anthill.contracts.relations import RelationPremise as RelationPremise
-from anthill.contracts.topology_update import TopologyUpdate
+from anthill.contracts.topology_update import DirectedRemovals
 
 
 ScopingReturnTrigger = Literal["NO_PROGRESS", "MODEL_BUDGET"]
@@ -74,8 +74,8 @@ class DirectedScopingReturn(ScopingReportPayload):
     kind: Literal["RETURN_RESULT"]
 
 
-class ScopingTopologyUpdate(TopologyUpdate):
-    kind: Literal["SUBMIT_TOPOLOGY_UPDATE"]
+class ScopingRemoval(DirectedRemovals):
+    kind: Literal["REMOVE_TOPOLOGY"]
 
 
 class ScopingReadNetwork(StrictModel):

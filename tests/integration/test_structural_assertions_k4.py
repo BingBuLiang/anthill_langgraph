@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import httpx
 import openai
+from native_tool_fixture import stored_material
 import pytest
 import test_runtime_p01 as runtime
 from gda_fixtures import sdk_feedback
@@ -128,7 +129,7 @@ class ReplayOnly(CTBenchClient):
 
 
 def locus(device, kind, name):
-    return {"device": device, "type": kind, "name": name}
+    return f"{device} {kind} {name}"
 
 
 def canonical_interface(device, name):
@@ -140,7 +141,7 @@ def observe(device, command):
 
 
 def open_relation(subject, label, target, basis, reason):
-    return {"kind": "relation", "subject": subject, "relation": label, "target": target,
+    return {"subject": subject, "relation": label, "target": target,
             "basis_refs": basis, "reason": reason}
 
 
@@ -373,6 +374,8 @@ async def test_k4_c07_real_ospf_submits_with_new_actor_receipts_and_reaches_gda(
     [scope_result] = runtime.events(result, "scoping_result")
     delivered = runtime.events(result, "evidence_window_delivered")
     current = {f"receipt:{row['receipt_id']}": row for row in delivered}
+    index = stored_material(store, result.case_id)
+    asserted_refs = [index[ref] for ref in asserted_refs]
     assert set(asserted_refs) <= current.keys()
     for ref in asserted_refs:
         row = current[ref]
@@ -451,7 +454,7 @@ async def test_k4_mixed_known_true_false_withheld_and_unanticipated_open_relatio
             route_basis = receipt(received, CORE, RIB)
             refs.extend([receipt(received, CORE, SYNTHETIC_CONFIG),
                          receipt(received, MONITOR, SYNTHETIC_CONFIG)])
-            corrected = {"kind": "attribute", "subject": locus(CORE, "interface", "Vlanif202"),
+            corrected = {"subject": locus(CORE, "interface", "Vlanif202"),
                          "attributes": {"reported_route": real_route}, "basis_refs": [route_basis]}
             false = {**corrected, "attributes": {"reported_route": {**real_route, "next_hop": "10.1.200.252"}}}
             missing = open_relation(
@@ -499,6 +502,8 @@ async def test_k4_mixed_known_true_false_withheld_and_unanticipated_open_relatio
         graph = tx.topology(result.case_id)
         private_index = tx.diagnosis_events(result.case_id)
     [edge] = [edge for edge in graph.edges.values() if edge.relation_label == f"open:{NOVEL_RELATION}"]
+    index = stored_material(store, result.case_id)
+    refs = [index[ref] for ref in refs]
     assert_open_sources(edge, index=3, expected_id="k4-scoping-2-0", eligible_refs=refs)
     source = graph.nodes[edge.source].object
     target = graph.nodes[edge.target].object
@@ -686,7 +691,7 @@ async def test_k4_real_default_route_gap_is_repaired_through_native_item(tmp_pat
             assert len(original_rows) == 3
             assert all(row.value.prefix != "0.0.0.0/0" for row in original_rows)
             return [("structure_update", {"assertions": [{
-                "kind": "attribute", "subject": locus(CORE, "interface", "Vlanif202"),
+                "subject": locus(CORE, "interface", "Vlanif202"),
                 "attributes": {"reported_route": {
                     "prefix": "0.0.0.0/0", "next_hop": "10.1.200.5", "interface": "Vlanif202",
                 }},

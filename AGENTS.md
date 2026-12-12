@@ -26,6 +26,7 @@ Anthill 是面向网络故障诊断与未来自动修复研究的 evidence-drive
 - 当前一次只处理一个 Case。Case 独立，不建设跨 Case 共享认识库、全局拓扑历史或多 Case 并发体系。同一 Case 的异步结果写入使用现有事务或串行提交机制。
 - 保留 Python asyncio + Host + native Function Calling + SQLite 等基础设施。不得擅自引入 LangGraph、新编排框架或同职责第二套实现。
 - 简单数据结构能完成的工作，不应升级为独立 Manager、调度、状态机、版本历史及恢复协议。内部工程状态可以丰富，但 Agent 认知接口必须轻量。
+- **最小内部知识暴露（Minimum Internal Knowledge Exposure）。** Agent 表达观测、关系、判断、依据和待澄清的网络语义。Host 负责身份绑定、规范化、来源核验、去重、冲突处理与持久化。所有认知接口只要求完成当前认知任务所需的信息，机械错误反馈应指向可纠正的具体问题。
 - 分离 Cognitive Loop（观察、假设、验证、修订）与 Execution Loop（准入、执行、持久化、交付、选材与钉扎）。前者是自主认知关系，不是固定工作流；后者是确定性执行责任，不是新的编排框架。
 - Agent-facing Contract = Workbench + Cognitive Primitives；Internal Execution Contract = 身份、权限、预算、版本、事务、交付与准入。不得直接把内部账本 Schema 变成 Agent 的认知任务。
 - 先保证最小但完整的认知闭环；不为未出现的场景提前扩展机制。该原则不免除已冻结的证据、权限和结案保护，也不改变 §8 的七阶段顺序。
@@ -58,20 +59,22 @@ Function Calling 是 Agent 与 Host 的交互接口，不是认知角色或第�
 
 ### 3.1 Scoping：环境理解与交接
 
+每个 Case 只有一个 Scoping Agent。启动调查和后续按需补问复用同一角色、实例、发现接口与提交链，各次调用分别核定授权、来源、预算和收件人。已有结构直接使用。无法确定性定位的内容可通过带来源的交接或报告说明，结构补充失败不妨碍独立调查和合法交接。
+
 - 围绕当前任务与症状，自主选择相关设备、只读命令及调查对象。消费 Host 已钉在工作台的结构与原文，而不是查询 Evidence Pool。通过现有授权的 `structure_update` 补充 **topology 推导未覆盖** 且有来源的结构。
 - 用相关结构缺口指导后续调查。可解释已有观测、结合结构线索和授权设备目录选择调查候选、采集有判别价值的新材料，并复用已建立的结构。设备名称和角色只能提供线索。知识条件变化后可复查相同查询；不能继续有效调查时，在交接中记录未知边界。
-- 优先采集足以建立当前所需结构的最小观测，在路径仍有缺口时可形成有用交接。初始 Scoping 的局部额度服务于环境理解和交接。完整归档与活跃原文分开，容量紧张时一般交接可保留有界预览和定位信息，后续角色按自身授权恢复必要原文。
-- TaskConstraints 定义硬读取授权。初始种子与调查足迹用于定位、选材和交接。初始 Scoping 与 GDA 可直接读取 Task 和角色规则允许的相关中间设备，无需消耗 Scope Pivot。HVA 按实际 Assignment 执行，定向 Scoping 继承父级权限及适用精确选择器。新邻居的未解析身份保留来源与不确定性。读取权限与故障归因分别核定。
-- 任务解释属于 Case 初始化，只能提出任务及种子候选，由 Host 依据用户约束和可信清单核定。正常模型 Case 执行一次初始 Scoping；独立 Scoping 使用同一生产执行、持久化和交接链，交接后结束。
+- 优先采集足以建立当前所需结构的最小观测，在路径仍有缺口时可形成有用交接。Scoping 启动调查的局部额度服务于环境理解和交接。完整归档与活跃原文分开，容量紧张时一般交接可保留有界预览和定位信息，后续角色按自身授权恢复必要原文。
+- TaskConstraints 定义硬读取授权。初始种子与调查足迹用于定位、选材和交接。启动调查时，Scoping 与 GDA 可直接读取 Task 和角色规则允许的相关中间设备，无需消耗 Scope Pivot。HVA 按实际 Assignment 执行，Scoping 接受补问时继承父级权限及适用精确选择器。新邻居的未解析身份保留来源与不确定性。读取权限与故障归因分别核定。
+- 任务解释属于 Case 初始化，只能提出任务及种子候选，由 Host 依据用户约束和可信清单核定。正常模型 Case 启动时调用一次 Scoping；单独运行时使用同一生产执行、持久化和交接链，交接后结束。
 - 区分结构信息、运行状态、候选关系与因果推断。接口 DOWN 是状态；接口 DOWN 导致当前业务故障是待验证的因果解释。
 - 交接分别表达实际报送属性、带理由的候选解释、已有来源的结构和未决边界。已报下一跳、缓存映射、同网段和虚拟 MAC 都可作为调查线索，远端身份、实际物理连接及转发仍各需适用材料。
-- 初始 Scoping 以正式 HANDOFF 交接结构化环境认识、功能依赖、未决条件及限制。ScopingResult 只记录执行及通信引用；Scoping-only 无接收者时保存互斥的本地认知产物。强停无合法提交时不伪造二者。不恢复 `record_lead`、`record_unknown`，不写 Claim、Hypothesis 或 Relation。
+- Scoping 在启动调查结束时以正式 HANDOFF 交接结构化环境认识、功能依赖、未决条件及限制。ScopingResult 只记录执行及通信引用；Scoping-only 无接收者时保存互斥的本地认知产物。强停无合法提交时不伪造二者。不恢复 `record_lead`、`record_unknown`，不写 Claim、Hypothesis 或 Relation。
 - `ScopingResult` 是交接时的历史认识，不是 GDA 必须逐项完成的任务表。符合现有材料与完整性判据的 `PARTIAL` 可进入 GDA。纯自由文本、未交付或失效材料不能冒充合法交接依据。保留既有完成条件及 `AUTONOMOUS_RETURN`、`HOST_ASSISTED_RETURN`、`HOST_FORCED_STOP` 三种退出审计。
 - Scoping 的只交接请求只开放 `handoff`。Host 投影触发器、原因及本次请求扣费前的余额，保留当前合法的有界原文和查询反馈。交接摘要和 Host 记录的停止事实各自保存，Receipt 仍以确认发送的内容为准。
 - 不因读取成功、预算耗尽或一次图提交成功就宣称拓扑完整。并非所有 Case 都需要还原全网或端到端路径。
 - 旧规则驱动 Context Discovery 不得作为并行调查决策主体。启动阶段使用可信清单及静态能力；确需实际读取确认能力时，走现有授权、预算、归档及交付链。
 
-**现行交接。** 初始与定向 Scoping 共享结构提交语义；跨角色认知通过正式 HANDOFF 或 REQUEST–REPORT 的各自类型化载荷交付。旧 ContextNeed、
+**现行交接。** Scoping 启动调查后通过 HANDOFF 交接，收到后续 REQUEST 时通过 REPORT 答复。两种调用共享结构提交语义。旧 ContextNeed、
 CaseLead、PathGoal 管理及 ScopePrior 机制退出生产。合法定向发现任务、即时路径查询、
 操作者协议域输入与真实授权继续使用各自的既有入口。
 
@@ -220,7 +223,7 @@ Host 区分稳定对象身份、认识版本、机制版本与普通认识修订
 - 保留 REQUEST / REPORT / HANDOFF 和现有 asyncio/Host 调度。GDA 提出 Goal（验证什么、为什么）；HVA 决定 Investigation（怎样调查）；Host 签发 Assignment（执行身份、授权、资源及实际范围）。Assignment 不是调查剧本。已接受 Goal 必须实际派发 HVA 或明确 `BLOCKED`，不得静默丢弃；接受、签发、启动、报告保存、交付和采用是不同事实。
 - Goal 绑定已提交 H、明确命题及认知目的。区分 `premise` / `full_mechanism` 覆盖与 `confirm` / `challenge` / `distinguish` 目的；允许多个候选共享判别调查，不强制所有未知或每个假设均派发任务。
 - 区分 Case attribution scope、H 的 fault_targets、初始 focus、Assignment 实际调查范围与 Case readable scope。建议对象不是授权；不自动授权全部邻居，不将调查对端变为候选归因对象。可选材料线索用 Locate 核定而非 Cite；非必要线索失败不应阻塞合法 Goal，必要条件不可静默删减。必要范围字段的具体表达待 C02 修订。
-- P2 已移除普通 HVA 读取的逐命令 CLI grant。HVA 在合法 Assignment 内直接选择只读命令，由 Host 与 Gateway 逐次核定权限、命令安全、能力和预算。局部范围可经 `request_scope` 扩至实际父级已授权的设备；父级授权变化必须重新核定。父级精确选择器及定向 Scoping 的权限约束继续有效。 根级父权限从当前 Task 及可信清单核定。初始设备只用于调查焦点和启动线索。HVA 的局部扩域仍通过 Assignment 的实际授权与配额核定。
+- P2 已移除普通 HVA 读取的逐命令 CLI grant。HVA 在合法 Assignment 内直接选择只读命令，由 Host 与 Gateway 逐次核定权限、命令安全、能力和预算。局部范围可经 `request_scope` 扩至实际父级已授权的设备；父级授权变化必须重新核定。父级精确选择器及 Scoping 接受补问时的权限约束继续有效。 根级父权限从当前 Task 及可信清单核定。初始设备只用于调查焦点和启动线索。HVA 的局部扩域仍通过 Assignment 的实际授权与配额核定。
 - 方式 C 适用于 Scoping、GDA 和 HVA。Host 自动呈现当前任务或验证相关且获授权、适用的原文。HVA 开场获得目标、相关结构和当前验证所需的合法原文，按自身实际交付确认 Receipt；不复制 GDA 全部历史，不继承 GDA Receipt。HVA 自选材料、复用合法已采集内容或采集新材料；对其他 Agent 的 Claim 保留来源与认识属性，不以复述替代独立判断。
 - HVA 可增量提交有价值的 Claim 和 Relation；共享 E–C–H 不等于共享评价权威。GDA 消费 REPORT 后自行修订 H；Host 仅投影同目标、同范围、同适用版本的真实评价差异及理由，不自动覆盖 GDA 综合状态，不将未评价误作分歧。
 - VerificationReport 是完整机制独立评价唯一权威来源。04 的目标是一 Assignment 最多一份正式 REPORT，内含按目标、实际覆盖及版本绑定的评价条目；不是独立 Assessment/EvaluationPool 或新的图节点。具体子引用、条目选择和未完成字段在 C03/C04 合同闭合后实施。不得凭父报告 ID 授权未交付条目。

@@ -11,7 +11,6 @@ from pydantic import AwareDatetime, Field, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.claims import ObjectRef
 from anthill.contracts.cognition import EvidenceAssessment as EvidenceAssessment
 from anthill.contracts.cognition import BoundRef, SubmitClaims
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
@@ -357,7 +356,7 @@ class ReportVerification(StrictModel):
     )
     basis_refs: tuple[ProposalText, ...] = Field(
         default=(), max_length=12,
-        description="Use delivered applicable normalized Evidence, your own stdout receipt: or retained span: IDs, "
+        description="Use delivered applicable evidence_ref, your own source_ref or substantive evidence_id values, "
         "or delivered formal claim: IDs with a valid basis. Topology IDs are neutral only. "
         "Bare raw-cli IDs and local aliases cannot be cited.",
     )

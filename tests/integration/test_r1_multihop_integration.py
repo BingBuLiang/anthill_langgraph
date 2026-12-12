@@ -114,7 +114,7 @@ async def test_empty_query_reuse_then_fresh_observation_and_structure_reset_prog
             assert "final_instruction" not in payload
             [window] = material_ranges(payload)
             return tools_reply("structure_update", {"assertions": [{
-                "kind": "object", "subject": {"device": SEED, "type": "device"},
+                "subject": SEED,
                 "basis_refs": [window["source_ref"]],
             }]})
         if phase == 4:

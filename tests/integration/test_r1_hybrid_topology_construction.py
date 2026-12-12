@@ -3,6 +3,7 @@
 import json
 from collections import Counter
 
+from native_tool_fixture import stored_material
 import pytest
 import test_runtime_p01 as runtime_fixture
 from gda_fixtures import sdk_feedback, verifier_evidence_feedback
@@ -114,15 +115,11 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
             elif assistance == "partial":
                 assert "ip_addresses" not in known[CLIENT].get("attributes", {})
             seen["initial_interface"] = (known.get(CLIENT) or {}).get("id")
-            seen["scoping_receipt"] = unexpected["source_ref"].removeprefix("receipt:")
+            seen["scoping_receipt"] = unexpected["source_ref"]
             return tools_reply("structure_update", {"assertions": [{
-                "kind": "relation",
-                "subject": {"device": CLIENT, "type": "interface", "name": "eth0"},
+                "subject": f"{CLIENT} interface eth0",
                 "relation": "reported_remote_port",
-                "target": {
-                    "device": CLIENT, "type": "reported_port", "name": "xe7",
-                    "context": {"remote_label": "Unresolved-Appliance"},
-                },
+                "target": f"{CLIENT} reported_port xe7 on Unresolved-Appliance",
                 "reason": "The local interface reports that remote label without identifying its owner.",
                 "basis_refs": [unexpected["source_ref"]],
             }]})
@@ -213,7 +210,7 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
         if turn == 3:
             [edge] = verifier_evidence_feedback(payload, messages)["edges"]
             assert edge["id"] == seen["edge"]
-            assert all(item["source_ref"].removeprefix("receipt:") != seen["scoping_receipt"]
+            assert all(item["source_ref"] != seen["scoping_receipt"]
                        for item in material_ranges(payload))
             return tools_reply("explore", {
                 "mode": "GET_RELATIONS", "device": CLIENT, "relation_type": "ROUTE_NEXT_HOP",
@@ -225,13 +222,13 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
             assert route["source"] == CLIENT
             return tools_reply("claim", {"claims": [claim(
                 "Scoping's local remote-port text establishes the upstream interface.",
-                basis=[f"receipt:{seen['scoping_receipt']}"], verdict="SUPPORTED",
+                basis=[seen["scoping_receipt"]], verdict="SUPPORTED",
                 rationale="Attempt to cite the Scoping actor's receipt as the Verifier.",
             )]})
         assert turn == 5
         issues = payload["progress"]["reference_issues"]
         assert any(issue["code"] == "EVIDENCE_RECEIPT_NOT_DELIVERED"
-                   and f"receipt:{seen['scoping_receipt']}" in issue["invalid_refs"] for issue in issues)
+                   and seen["scoping_receipt"] in issue["invalid_refs"] for issue in issues)
         assert not any(row.get("kind") == "claim" for row in payload["context"]["cognition_graph"]["nodes"])
         seen["hva_challenged"] = True
         return tools_reply("report", {"status": "UNDETERMINED", "rationale": "The path has an unresolved endpoint.",
@@ -293,7 +290,7 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
         assert edge.source == local.id and edge.relation_type == "OPEN"
         assert edge.open_semantics.label == "reported_remote_port"
         assert edge.sources[0].origin == "AGENT_PROPOSED"
-        assert edge.sources[0].refs == (f"receipt:{seen['scoping_receipt']}",)
+        assert edge.sources[0].refs == (stored_material(store, result.case_id)[seen["scoping_receipt"]],)
         remote = topology.nodes[edge.target].object
         assert remote.identity == {"device": CLIENT, "local_id": "xe7"}
         assert remote.scope == {"remote_label": "Unresolved-Appliance"}

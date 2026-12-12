@@ -6,6 +6,7 @@ from argparse import Namespace
 from dataclasses import replace
 from pathlib import Path
 
+from native_tool_fixture import stored_material
 import pytest
 
 from anthill.diagnosis.agents.workbench import material_ranges
@@ -65,13 +66,13 @@ async def test_q37_archive_prefix_delivers_cross_scope_observations_on_request_t
             assert row.status == "SUCCEEDED"
             assert row.request.args == {"command": MID_HOPS[device]}
             assert row.raw_archive_status == "AVAILABLE"
-            assert windows[device]["ref"] == row.observation_id
+            assert stored_material(store, result.case_id)[windows[device]["ref"]] == row.observation_id
     receipts = [
         event["payload"] for event in result.diagnosis_trace
         if event["kind"] == "evidence_window_delivered"
         and event["payload"]["actor"].startswith("diagnosis.general:")
     ]
-    assert {window["ref"] for window in windows.values()} <= {
+    assert {stored_material(store, result.case_id)[window["ref"]] for window in windows.values()} <= {
         row["observation_id"] for row in receipts
     }
 

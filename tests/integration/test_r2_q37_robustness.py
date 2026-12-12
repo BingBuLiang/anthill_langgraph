@@ -1,5 +1,6 @@
 """Exercise settlement recovery and rejection against the production action space."""
 
+from native_tool_fixture import stored_material
 import pytest
 import test_runtime_p01 as runtime_fixture
 from test_p3_s5_verification import working_windows
@@ -107,7 +108,7 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(
         })
 
     dispatch, errors = _checked_wire(provider, tmp_path)
-    result, _ = await run_case(
+    result, store = await run_case(
         tmp_path, monkeypatch, dispatch, operations={READ_CLI}, devices=(SEED,),
         question=f"Can {SEED} reach the service?", scoping_limits=ScopingLimits(max_calls=0, case_reserve=()),
         quotas={BudgetResource.LLM_CALL: 24, BudgetResource.EVIDENCE_ACCESS: access_budget},
@@ -132,6 +133,6 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(
         [restore] = restores
         assert restore["status"] == "OK" and restore["usage"]["ARCHIVE_SCAN_BYTES"] == len(RAW)
         [basis] = result.diagnosis_result.basis_bindings
-        assert basis.reference == delivered["evidence_ref"]
+        assert basis.reference == stored_material(store, result.case_id)[delivered["evidence_ref"]]
     else:
         assert not restores

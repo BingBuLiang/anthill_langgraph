@@ -2,16 +2,16 @@
 
 import json
 
+from native_tool_fixture import stored_material
 import pytest
-from test_runtime_p01 import CONFIG, SCOPING, completion, events, run_case, tools_reply
-from test_runtime_p2a import CLI, HYPOTHESIS, verification_report
+from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
+from test_runtime_p2a import CLI, HYPOTHESIS
 
-from gda_fixtures import material_index, sdk_feedback
+from gda_fixtures import sdk_feedback
 
 from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.application import VerificationCaseApplication
-from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.contracts.enums import BudgetResource, CaseStatus, ObservationStatus
+from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.diagnosis.general_diagnosis.native_tools import bind_diagnosis_action
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisStop, GeneralDiagnosisAgent
 
@@ -373,7 +373,7 @@ async def test_two_normalized_facts_need_no_duplicate_claims(tmp_path, monkeypat
     [report] = events(result, "verification_report")
     assert "claims" not in report
     assert report["conclusion"] == "SUPPORTED"
-    assert set(report["basis_refs"]) == set(evidence_refs)
+    assert set(report["basis_refs"]) == {stored_material(store, result.case_id)[ref] for ref in evidence_refs}
     assert len(report["observation_refs"]) == 2
     with store.transaction(write=False) as tx:
         assert len(tx.observations(result.case_id)) == 2

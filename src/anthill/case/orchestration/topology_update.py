@@ -1,4 +1,4 @@
-"""Validate and commit one authorized Scoping update."""
+"""Validate directed removals of current, delivered topology."""
 
 import re
 from collections.abc import Callable, Collection
@@ -7,14 +7,14 @@ from typing import TYPE_CHECKING
 from pydantic import JsonValue
 
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import CaseStatus, ObjectType, ObservationStatus
+from anthill.contracts.enums import CaseStatus, ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import RelationOrigin, TopologyEdge, TopologyNode, TopologySource
 from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.topology_update import TopologyUpdate
+from anthill.contracts.topology_update import DirectedRemovals
 from anthill.evidence.ledger import source_observation_ids
-from anthill.network.context import canonical_object, compare_sources, update_attributes
+from anthill.network.context import compare_sources
 from anthill.network.topology_query import material_anchor, object_within_devices
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
@@ -24,8 +24,8 @@ if TYPE_CHECKING:
     from anthill.case.sqlite_store import DomainTransaction
 
 
-def commit_topology_update(
-    session: "DiagnosisSession", update: TopologyUpdate, *,
+def commit_topology_removals(
+    session: "DiagnosisSession", update: DirectedRemovals, *,
     access: "EvidenceAccess | None", delivered_evidence: Collection[str],
     visible_refs: Collection[str], devices: frozenset[str],
     permits: Callable[[ObservationRecord], bool], delegation_id: str,
@@ -36,20 +36,12 @@ def commit_topology_update(
     original = session.network_context
     graph = original.model_copy(deep=True)
     allowed = set(visible_refs)
-    aliases: dict[str, str] = {}
     observed = {row.observation_id: row for row in session.committed_observations}
     evidence = {row.evidence_id: row for row in session.ledger.active_for_case(graph.case_id)}
     material_roots: dict[str, tuple[str, ...]] = {}
     removed: list[str] = []
     removals: list[dict[str, JsonValue]] = []
     topology_sources = access.topology_sources() if access is not None else None
-
-    def bind(alias: str | None, ref: str, field: str) -> None:
-        if alias is None:
-            return
-        if not re.fullmatch("[A-Za-z][A-Za-z0-9_-]{0,63}", alias) or alias in aliases:
-            raise ContractViolation(f"TOPOLOGY_ALIAS_INVALID at {field}.ref")
-        aliases[alias] = ref
 
     def current(row: ObservationRecord | None) -> bool:
         return (
@@ -128,16 +120,6 @@ def commit_topology_update(
         }))
         return TopologySource(origin=RelationOrigin.AGENT_PROPOSED, refs=resolved)
 
-    def default_basis(proposal) -> Collection[str]:
-        return proposal.basis_refs if "basis_refs" in proposal.model_fields_set else update.basis_refs
-
-    def attributes_only(proposal) -> bool:
-        return (
-            "basis_refs" not in proposal.model_fields_set
-            and proposal.attributes.keys() <= proposal.attribute_basis.keys()
-            and (bool(proposal.attributes) or not update.basis_refs)
-        )
-
     def source_devices(source: TopologySource) -> set[str]:
         return {
             observed[root].device.upper()
@@ -156,125 +138,24 @@ def commit_topology_update(
         row = observed.get(roots[0]) if len(roots) == 1 else None
         return material_anchor(row) if row is not None else None
 
-    def lookup(ref: str, field: str) -> str:
-        actual = aliases.get(ref, ref)
-        if actual not in allowed:
-            raise ContractViolation(f"TOPOLOGY_REF_UNAVAILABLE at {field}")
-        return actual
-
-    def endpoints(refs: Collection[str], field: str) -> tuple[ObjectRef, ...]:
-        actual = tuple(lookup(ref, field) for ref in refs)
-        if any(ref not in graph.nodes for ref in actual):
-            raise ContractViolation(f"TOPOLOGY_NODE_REQUIRED at {field}")
-        return tuple(graph.nodes[ref].object for ref in actual)
-
     known_devices = session.inventory.devices | session.case.task.denied_read_devices
 
-    def check_scope(objects: tuple[ObjectRef, ...], source: TopologySource, field: str, *, local=False):
+    def check_scope(objects: tuple[ObjectRef, ...], source: TopologySource, field: str):
         owners = {owner for obj in objects if (owner := obj.identity.get("device") or obj.identity.get("reporter"))}
         roots = source_devices(source)
         if (
             any(not object_within_devices(obj, devices, known_devices=known_devices) for obj in objects)
             or not roots or not roots <= devices or (owners and not owners & roots)
-            or (local and owners != roots)
         ):
             expected = ", ".join(sorted(owners & devices))
             detail = f": basis_refs must match device(s) {expected}" if expected else ""
-            if local and expected and roots and roots <= devices:
-                detail += (". Cite this device for local attributes. Keep cross-device comparisons "
-                           "separate and cite both devices.")
             raise PermissionDenied(f"TOPOLOGY_SOURCE_SCOPE_MISMATCH at {field}{detail}")
-
-    def put_attributes(
-        entity: TopologyNode | TopologyEdge, proposal, source: TopologySource | None,
-        objects: tuple[ObjectRef, ...], field: str,
-    ) -> None:
-        if set(proposal.attribute_basis) - set(proposal.attributes):
-            raise ContractViolation(f"TOPOLOGY_ATTRIBUTE_UNKNOWN at {field}.attribute_basis")
-        updates = {}
-        for name, value in proposal.attributes.items():
-            if not name.strip():
-                raise ContractViolation(f"TOPOLOGY_ATTRIBUTE_EMPTY at {field}.attributes")
-            if name.strip().casefold().startswith("open:"):
-                raise ContractViolation(f"TOPOLOGY_ATTRIBUTE_RESERVED at {field}.attributes.{name}")
-            evidence_source = (
-                basis(proposal.attribute_basis[name], f"{field}.attributes.{name}")
-                if name in proposal.attribute_basis else source
-            )
-            if evidence_source is None:
-                raise ContractViolation(f"TOPOLOGY_SOURCE_REQUIRED at {field}.attributes.{name}")
-            check_scope(
-                objects, evidence_source, f"{field}.attributes.{name}",
-                local=isinstance(entity, TopologyNode),
-            )
-            updates[name] = (value, evidence_source)
-        attributes, sources, _ = update_attributes(entity, updates, locate)
-        replacement = entity.model_copy(update={"attributes": attributes, "attribute_sources": sources})
-        if isinstance(entity, TopologyNode):
-            graph.nodes[entity.id] = replacement
-        else:
-            graph.edges[entity.id] = replacement
-
-    for index, item in enumerate(update.objects):
-        field = f"objects[{index}]"
-        default_refs = default_basis(item)
-        if item.node_ref is not None:
-            [ref] = endpoints((item.node_ref,), f"{field}.node_ref")
-        else:
-            assert item.object_type is not None
-            ref = ObjectRef(object_type=item.object_type, identity=dict(item.identity))
-            if not ({"device", "reporter"} & ref.identity.keys()) and ref.object_type in (
-                ObjectType.INTERFACE, ObjectType.VLAN, ObjectType.VRRP_INSTANCE,
-            ):
-                owners = source_devices(basis(default_refs, field))
-                if len(owners) == 1:
-                    ref.identity["device"] = next(iter(owners))
-            try:
-                ref = canonical_object(ref)
-            except (ValueError, ContractViolation) as exc:
-                raise ContractViolation(f"TOPOLOGY_IDENTITY_INVALID at {field}: {exc}") from exc
-        node_id = graph.node_id(ref)
-        existing = graph.nodes.get(node_id) if node_id in allowed else None
-        if existing is not None and attributes_only(item):
-            node = existing
-            material = None
-        else:
-            if not default_refs:
-                owner = ref.identity.get("device") or ref.identity.get("reporter")
-                detail = f": basis_refs required for {owner}" if owner in devices else ""
-                raise ContractViolation(f"TOPOLOGY_SOURCE_REQUIRED at {field}{detail}")
-            material = basis(default_refs, field)
-            check_scope((ref,), material, field, local=True)
-            node = graph.put_node(ref, material)
-        allowed.add(node.id)
-        bind(item.ref, node.id, field)
-        put_attributes(node, item, material, (ref,), field)
-
-    for index, item in enumerate(update.relations):
-        field = f"relations[{index}]"
-        source, target = lookup(item.source, f"{field}.source"), lookup(item.target, f"{field}.target")
-        objects = endpoints((item.source, item.target), field)
-        edge_id = graph.edge_id(item.relation_type, source, target)
-        existing = graph.edges.get(edge_id) if edge_id in allowed else None
-        if existing is not None and attributes_only(item):
-            edge = existing
-            material = None
-        else:
-            material = basis(default_basis(item), field)
-            check_scope(objects, material, field)
-            try:
-                edge = graph.put_edge(item.relation_type, source, target, material)
-            except ValueError as exc:
-                raise ContractViolation(f"TOPOLOGY_ENDPOINT_INVALID at {field}: {exc}") from exc
-        allowed.add(edge.id)
-        bind(item.ref, edge.id, field)
-        put_attributes(edge, item, material, objects, field)
 
     for index, item in enumerate(update.removals):
         field = f"removals[{index}]"
-        ref = lookup(item.ref, field)
+        ref = item.ref
         entity = graph.nodes.get(ref) or graph.edges.get(ref)
-        if entity is None:
+        if ref not in allowed or entity is None:
             raise ContractViolation(f"TOPOLOGY_REF_UNAVAILABLE at {field}")
         material = basis(item.basis_refs, field)
         objects = (entity.object,) if isinstance(entity, TopologyNode) else graph.endpoints(entity)
@@ -326,7 +207,7 @@ def commit_topology_update(
         for ref, row in new.items() if old.get(ref) != row
     }
     receipt: dict[str, JsonValue] = {
-        "status": "COMMITTED", "refs": dict(aliases),
+        "status": "COMMITTED",
         "topology_refs": sorted(changed), "removed_refs": sorted(removed),
     }
     if graph == original:

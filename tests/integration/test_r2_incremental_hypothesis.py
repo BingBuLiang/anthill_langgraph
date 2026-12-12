@@ -2,6 +2,7 @@
 
 import json
 
+from native_tool_fixture import stored_material
 import pytest
 import test_runtime_p01 as runtime_fixture
 from test_p3_s5_verification import claim, claim_rows, working_windows
@@ -178,13 +179,14 @@ async def test_tentative_hypothesis_rejects_invalid_target_or_supplied_source(tm
 
         source, source_errors = _checked_wire(foreign_provider, origin)
         with monkeypatch.context() as source_patch:
-            historical, _ = await run_case(
+            historical, historical_store = await run_case(
                 origin, source_patch, source, operations={READ_CLI}, devices=(SEED,),
                 case_id="case:other-diagnosis", first_action_batch=True,
             )
         if source_errors:
             raise source_errors[0]
         assert historical.diagnostic_decision == "partial"
+        foreign_span = stored_material(historical_store, historical.case_id)[foreign_span]
         assert foreign_span.startswith("span:")
 
     def provider(_, payload):

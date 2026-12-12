@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 from hashlib import sha256
 
+from native_tool_fixture import stored_material
 import pytest
 import test_runtime_p01 as runtime_fixture
 from test_runtime_p01 import completion, events, run_case, tools_reply
@@ -140,7 +141,7 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
         if rounds == 2:
             return tools_reply("structure_update", {
                 "assertions": [{
-                    "kind": "attribute", "subject": node["id"], "attributes": {"state": "Master"},
+                    "subject": node["id"], "attributes": {"state": "Master"},
                     "basis_refs": [material["source_ref"]],
                 }],
             })
@@ -152,7 +153,7 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
             assert confirmed["assurance"] == "DETERMINISTIC"
             assert confirmed["basis_indices"] == [0] and "changes" not in confirmed
             return tools_reply("structure_update", {"assertions": [
-                {"kind": "attribute", "subject": node["id"], "attributes": attrs,
+                {"subject": node["id"], "attributes": attrs,
                  "basis_refs": ["ev:undelivered"], "reason": "Verify refusal of a nonexistent source."}
                 for attrs in ({"state": "Master"}, {"uncommitted_field": "value"})
             ]})
@@ -204,7 +205,7 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
         assert not any(key.endswith("uncommitted_field") for key in node.attributes)
     trace = DiagnosisTrace(result.case_id, store)
     trace.events[:] = list(result.diagnosis_trace)
-    ref = material["source_ref"]
+    ref = stored_material(store, result.case_id)[material["source_ref"]]
     epoch = ContextEpochs(config_epoch=observation.payload["config_epoch"], state_epoch=observation.payload["state_epoch"])
 
     def lookup(**settings):
@@ -220,7 +221,7 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
     assert lookup(permits_raw=lambda *_: False)(ref) is None
     assert lookup(epochs=epoch.model_copy(update={"state_epoch": "stale"}))(ref) is None
     entry = next(item for item in trace.events if item["kind"] == "evidence_window_delivered"
-                 and item["payload"]["receipt_id"] == material["source_ref"].removeprefix("receipt:"))
+                 and item["payload"]["receipt_id"] == ref.removeprefix("receipt:"))
     payload = entry["payload"]
     assert payload["observation_id"] == observation.observation_id
     for field, value in (("blob_digest", "0" * 64), ("slice_digest", "0" * 64), ("end_byte", 999_999)):

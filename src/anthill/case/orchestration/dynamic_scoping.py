@@ -30,7 +30,7 @@ from anthill.contracts.scoping import (
     DirectedScopingReturn,
     ScopingReturnResult,
     ScopingReturnTrigger,
-    ScopingTopologyUpdate,
+    ScopingRemoval,
 )
 from anthill.contracts.topology_update import (
     MAX_STRUCTURAL_ASSERTIONS,
@@ -72,6 +72,8 @@ from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 SCOPING_ROLE = "diagnosis.scoping"
 MAX_NO_PROGRESS = 3
+MAX_REJECTED_DISCOVERIES = 2
+MAX_DISCOVERY_CORRECTIONS = 4
 _SCOPING_BATCH_UPDATES = 1
 _SCOPING_BATCH_HANDOFFS = 1
 _SCOPING_BATCH_INDEPENDENT_ACTIONS = 4
@@ -129,14 +131,14 @@ def _invalid_assertion(index: int, error: ValueError) -> StructuralAssertionOutc
     if isinstance(error, ValidationError):
         locations = error.errors(include_input=False, include_url=False, include_context=False)
         if any(
-            len(issue["loc"]) == 4 and issue["loc"][-1:] == ("[key]",)
+            len(issue["loc"]) == 3 and issue["loc"][-1:] == ("[key]",)
             and "attributes" in issue["loc"][:2]
             for issue in locations
         ):
             path += ".attributes.<key>"
             detail = (
                 "Attribute key: use 1–64 characters, starting with an ASCII letter, followed by "
-                "letters, digits or underscores. Put addresses "
+                "letters, digits, spaces or underscores. Put addresses "
                 "or prefixes in an attribute value, not in a key."
             )
         elif any(issue["loc"] for issue in locations):
@@ -144,23 +146,10 @@ def _invalid_assertion(index: int, error: ValueError) -> StructuralAssertionOutc
             if issues:
                 field = str(issues[0]["field_path"])
                 if field != "$":
-                    # Pydantic's selected discriminator tag is not an input key.
-                    head, _, tail = field.partition(".")
-                    field = tail if head in {"object", "attribute", "relation"} else field
-                    if field:
-                        path += f".{field}"
-                if all(
-                    issue["type"] == "value_error"
-                    and issue["loc"] in {("object",), ("attribute",), ("relation",)}
-                    for issue in locations
-                ):
-                    path += ".basis_refs"
-                    detail = "List each supporting reference only once."
-                else:
-                    detail = "; ".join(
-                        f"{issue['field_path']} ({issue['constraint']}): {issue['message']}"
-                        for issue in issues
-                    )
+                    path += f".{field}"
+                detail = issues[0]["message"]
+        elif any(issue["type"] == "value_error" for issue in locations):
+            detail = "Pair each relation with its target. List each attribute and source once."
     return StructuralAssertionOutcome(
         index=index, outcome="INVALID_ARGUMENTS", code="INVALID_TOOL_ARGUMENTS",
         field_path=path[:128], detail=detail.encode()[:512].decode(errors="ignore"),
@@ -385,17 +374,9 @@ def _device_connections(graph: dict) -> list[dict]:
     return list(devices.values())
 
 
-def _write_rejected(feedback: dict, tool: str) -> None:
-    next_actions = "Correct this item if useful, or continue with committed knowledge."
-    if tool == "structure_update":
-        if feedback.get("code") in {"TOPOLOGY_ENDPOINT_INVALID", "TOPOLOGY_NODE_REQUIRED", "TOPOLOGY_REF_UNAVAILABLE"}:
-            next_actions = ("Use topology node IDs or same-update object aliases. Match the source and "
-                            "target types in the selected relation's signature. ")
-        else:
-            next_actions = ("For a needed graph change, cite a delivered fact ID, stdout source_ref "
-                            "or retained span for the relevant device and assertion. ")
-        next_actions += "You can return supported findings and describe remaining gaps."
-    feedback.update(status="REJECTED", knowledge_committed=False, next_actions=next_actions)
+def _removal_rejected(feedback: dict) -> None:
+    feedback.update(status="REJECTED", knowledge_committed=False,
+                    next_actions="Use current delivered material for a visible item, or report the remaining gap.")
 
 
 async def investigate_structure(
@@ -411,7 +392,7 @@ async def investigate_structure(
     ]],
     load_skill: Callable[[SkillLoadProposal], tuple[bool, str | None]],
     access: EvidenceAccess | None,
-    submit: Callable[[ScopingTopologyUpdate, Collection[str]], dict[str, JsonValue]] | None = None,
+    remove: Callable[[ScopingRemoval, Collection[str]], dict[str, JsonValue]] | None = None,
     prepare_assertions: Callable[
         [Collection[str], str, str], Callable[[StructuralAssertion, int], dict[str, JsonValue]]
     ] | None = None,
@@ -445,7 +426,7 @@ async def investigate_structure(
     no_progress = calls = 0
     initial = goal.mode == "INITIAL_SCOPE"
     terminal_tool = "report" if directed_payload is not None else "handoff"
-    initial_assertions = initial and prepare_assertions is not None
+    rejected_updates: dict[str, int] = {}
     attempts = wire_balance(available(BudgetResource.LLM_CALL))
     max_archive_records = scoping_archive_record_limit(attempts) if initial and attempts is not None else None
     messages: list[dict] = []
@@ -560,6 +541,10 @@ async def investigate_structure(
         elif remaining == 1:
             trigger = "MODEL_BUDGET"
         terminal = trigger is not None
+        discovery_paused = (
+            len(rejected_updates) >= MAX_DISCOVERY_CORRECTIONS
+            or any(n >= MAX_REJECTED_DISCOVERIES for n in rejected_updates.values())
+        )
         try:
             check_retry()
         except (ContractViolation, PermissionDenied, BudgetExceeded) as exc:
@@ -627,7 +612,7 @@ async def investigate_structure(
                 availability = ScopingToolAvailability(
                     device_operations=device_operations,
                     network_reads_available=True,
-                    topology_update_available=initial_assertions or submit is not None,
+                    topology_update_available=prepare_assertions is not None and not discovery_paused,
                     cli_available=any("READ_CLI" in ops for ops in operations.values()),
                     cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
                     evidence_available=accesses_left != 0,
@@ -872,6 +857,11 @@ async def investigate_structure(
                         current["investigation_feedback"] = (
                             f"Repeated material. Rounds without confirmed progress: {no_progress} "
                             f"of {MAX_NO_PROGRESS}. Investigation ends at the limit."
+                        )
+                    if discovery_paused and not terminal:
+                        current["investigation_feedback"] = (
+                            "Repeated structure submissions did not add knowledge. "
+                            "Continue with observations or share sourced findings and unresolved gaps."
                         )
                     include_connections = initial
 
@@ -1154,7 +1144,7 @@ async def investigate_structure(
                 )
                 tools = scoping_native_tools(
                     terminal_availability if terminal else availability,
-                    initial_assertions=initial_assertions, initial_handoff=initial and validate_handoff is not None, directed_report=directed_payload is not None,
+                    initial_handoff=initial and validate_handoff is not None, directed_report=directed_payload is not None,
                 )
                 managed = agent.manages_model_delivery
                 if not managed:
@@ -1303,6 +1293,7 @@ async def investigate_structure(
             return None, "SCOPING_INTERACTION_RECORD_FAILED", calls, trigger
         hard_stop = None
         update_issue = None
+        discovery_key = None
         correction = batch_issue
         mechanical_error = batch_issue is not None
         ending = any(call['function']['name'] == terminal_tool for call in calls_in_response)
@@ -1345,7 +1336,7 @@ async def investigate_structure(
                 device_operations={name: frozenset(op for op in ops if op != "READ_CLI")
                                    for name, ops in operations.items() if ops},
                 network_reads_available=True,
-                topology_update_available=initial_assertions or submit is not None,
+                topology_update_available=prepare_assertions is not None and not discovery_paused,
                 cli_available=any("READ_CLI" in ops for ops in operations.values()),
                 cli_devices=frozenset(name for name, ops in operations.items() if "READ_CLI" in ops),
                 evidence_available=access is not None, skills_available=True,
@@ -1362,12 +1353,23 @@ async def investigate_structure(
             try:
                 _, arguments = tool_arguments(
                     tool_call, exposed, allow_trailing_comma=False,
+                    resolve_material=None if name == "structure_update" else delivery.resolve_material,
                     audit=lambda data: audit("native_tool_arguments", {
                         "invocation": invocation, **data,
                     }),
                 )
+                if name == "structure_update":
+                    # A new call ID, JSON key order or rewritten explanation does not change the discovery.
+                    proposed = arguments.get("assertions")
+                    if "removals" in arguments and delivery.resolve_material:
+                        arguments = delivery.resolve_material(arguments)
+                    if isinstance(proposed, list):
+                        discovery_key = dumps([
+                            {k: v for k, v in row.items() if k != "reason"} if isinstance(row, dict) else row
+                            for row in proposed
+                        ], sort_keys=True)
                 turn = scoping_native_action(
-                    name, arguments, availability, initial_assertions=initial_assertions,
+                    name, arguments, availability,
                     initial_handoff=initial and validate_handoff is not None, directed_report=directed_payload is not None,
                 )
                 if isinstance(turn, ScopingInspectEvidence):
@@ -1400,7 +1402,9 @@ async def investigate_structure(
                 )
                 feedback = error_result(failure, tool=name)
                 if name == "structure_update":
-                    if initial_assertions:
+                    if not isinstance(arguments, dict) or "removals" not in arguments or initial:
+                        if discovery_key is None:
+                            discovery_key = "invalid envelope"
                         feedback["assertions_executed"] = 0
                         items = arguments.get("assertions") if isinstance(arguments, dict) else None
                         if isinstance(items, list):
@@ -1412,7 +1416,7 @@ async def investigate_structure(
                             elif count == 0:
                                 feedback["next_step"] = "Supply at least one assertion."
                     else:
-                        _write_rejected(feedback, name)
+                        _removal_rejected(feedback)
                     update_issue = feedback
                 if failure.code == "TOOL_ARGUMENTS_TOO_LARGE":
                     # Retain the provider's call ID without replaying the rejected oversized arguments.
@@ -1445,13 +1449,19 @@ async def investigate_structure(
                 outcomes: list[StructuralAssertionOutcome] = []
                 # Reserve room conceptually before any business writes. These are
                 # conservative ceilings for bounded emitted results, not new quota.
-                room = agent.scoping_interaction_room(max_records=max_archive_records)
                 count = len(turn.assertions)
-                bounded = scoping_assertion_private_bound(
-                    {"delegation_id": delegation_id, "invocation": invocation, "round": calls},
-                    tool_id, count,
-                )
-                if bounded is None or room is not None and ((room[0] is not None and room[0] < count + 1) or room[1] < bounded):
+                binding = {"delegation_id": delegation_id, "invocation": invocation, "round": calls}
+                if initial:
+                    room = agent.scoping_interaction_room(max_records=max_archive_records)
+                    bounded = scoping_assertion_private_bound(binding, tool_id, count)
+                    fits = bounded is not None and (room is None or (
+                        (room[0] is None or room[0] >= count + 1) and room[1] >= bounded
+                    ))
+                else:
+                    fits = delegated_archive is not None and delegated_archive.can_record_discovery(
+                        binding, tool_id, count,
+                    )
+                if not fits:
                     audit("scoping_tool_result", {
                         "invocation": invocation, "tool_call_id": tool_id,
                         "status": "NOT_EXECUTED", "code": "SCOPING_INTERACTION_RECORD_FAILED",
@@ -1475,7 +1485,15 @@ async def investigate_structure(
                         stopped_item = "NOT_EXECUTED"
                         break
                     try:
+                        if delivery.resolve_material and isinstance(raw_item, dict):
+                            raw_item = delivery.resolve_material(raw_item)
                         item = validate_structural_assertion(raw_item)
+                    except ModelCallFailed as exc:
+                        mechanical_error = True
+                        result = StructuralAssertionOutcome(
+                            index=index, outcome="INVALID_ARGUMENTS", code=exc.code,
+                            field_path=f"assertions[{index}].basis_refs", detail=exc.detail[0]["message"],
+                        )
                     except ValueError as exc:
                         mechanical_error = True
                         result = _invalid_assertion(index, exc)
@@ -1568,14 +1586,14 @@ async def investigate_structure(
                 if status != "COMPLETED":
                     update_issue = {"code": "SCOPING_ASSERTIONS_NOT_ALL_COMMITTED", "status": status}
                 continue
-            if action == "SUBMIT_TOPOLOGY_UPDATE":
-                assert not initial_assertions and submit is not None
+            if action == "REMOVE_TOPOLOGY":
+                assert not initial and remove is not None
                 try:
-                    receipt = submit(turn, retrieved)
+                    receipt = remove(turn, retrieved)
                 except ReferenceIssue as exc:
                     mechanical_error = True
                     feedback = {"stage": "HOST_ADMISSION", **exc.feedback()}
-                    _write_rejected(feedback, name)
+                    _removal_rejected(feedback)
                     update_issue = feedback
                 except (ContractViolation, PermissionDenied, BudgetExceeded, ValidationError, SQLiteError) as exc:
                     reason = (
@@ -1594,7 +1612,7 @@ async def investigate_structure(
                         resource = _EVIDENCE_BUDGET_ERRORS.get(code)
                         if resource is not None and access is not None:
                             feedback.update(resource=resource.value, available=access.available(resource))
-                    _write_rejected(feedback, name)
+                    _removal_rejected(feedback)
                     update_issue = feedback
                     if isinstance(exc, SQLiteError):
                         hard_stop = "TOPOLOGY_COMMIT_REJECTED"
@@ -1632,7 +1650,7 @@ async def investigate_structure(
                         "TOPOLOGY_CORRECTION_REQUIRED",
                         reason=(
                             "Some assertions did not succeed; earlier writes were not undone. "
-                            if initial_assertions else "The update was not saved. "
+                            if initial else "The update was not saved. "
                         ) + "For a partial handoff, set use_committed_only=true and put remaining gaps "
                             "in unresolved or limitations instead of summary.",
                     )
@@ -1645,7 +1663,7 @@ async def investigate_structure(
                 if update_issue is not None:
                     turn = turn.model_copy(update={
                         "limitations": (*turn.limitations, (
-                            "SAME_BATCH_ASSERTIONS_NOT_ALL_COMMITTED" if initial_assertions
+                            "SAME_BATCH_ASSERTIONS_NOT_ALL_COMMITTED" if initial
                             else "SAME_BATCH_TOPOLOGY_UPDATE_REJECTED"
                         )),
                     })
@@ -1805,6 +1823,11 @@ async def investigate_structure(
             ("COMMITTED_TOPOLOGY", semantic_state() != state_before),
         ) if changed]
         effect = "RESET" if sources else "FREEZE" if restored_folded or mechanical_error else "INCREMENT"
+        # Independent correction limit. Mechanical errors still freeze investigation progress.
+        if sources:
+            rejected_updates.clear()
+        elif update_issue is not None and discovery_key is not None:
+            rejected_updates[discovery_key] = rejected_updates.get(discovery_key, 0) + 1
         if effect == "RESET":
             no_progress = 0
         elif effect == "INCREMENT":

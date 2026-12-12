@@ -1,6 +1,6 @@
 """K5-A-R R2/R5: scoped proposition checks on original Q37 bytes via the actual SDK."""
+from native_tool_fixture import stored_material
 from native_tool_fixture import scoping_handoff
-import json
 from types import SimpleNamespace
 
 import httpx
@@ -23,7 +23,7 @@ CASE_ID = "case:ctbench-q37:k5-a-r-propositions-"
 
 
 def attribute(subject, key, value, cite, reason=None):
-    return {"kind": "attribute", "subject": subject, "attributes": {key: value}, "basis_refs": [cite],
+    return {"subject": subject, "attributes": {key: value}, "basis_refs": [cite],
             **({"reason": reason} if reason else {})}
 
 
@@ -67,7 +67,7 @@ async def test_r2_r5_actual_q37_wire_address_members_vrrp_and_negative_scope(tmp
         owner, rib, arp, agg = (receipt(collected, *key) for key in reads[4:])
         if turn == 4:
             def vr(attrs, ref=owner):
-                return {"kind": "attribute", "subject": core, "attributes": attrs, "basis_refs": [ref]}
+                return {"subject": core, "attributes": attrs, "basis_refs": [ref]}
 
             return [("structure_update", {"assertions": [
                 vr({"vrrp_vrid": 5, "vrrp_state": "mAsTeR", "vrrp_virtual_ip": "10.1.110.254"}),
@@ -190,8 +190,9 @@ async def test_p22_open_route_mirrors_and_two_sided_interpretation(tmp_path, mon
     with store.transaction(write=False) as tx:
         graph = tx.topology(result.case_id)
     [association] = [e for e in graph.edges.values() if e.relation_label == "open:shares_reported_service_context"]
+    index = stored_material(store, result.case_id)
     for sources in (association.sources, association.attribute_sources["open:interpretation_scope"]):
-        assert {x for source in sources for x in source.refs} == set(citations)
+        assert {x for source in sources for x in source.refs} == {index[ref] for ref in citations}
         assert all(source.validation is None for source in sources)
     forbidden = {"open:default_route_next_hop", "open:gateway_owner", "open:has_route_to_192_0_2_1",
                  "open:service_interpretation"}

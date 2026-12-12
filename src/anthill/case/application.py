@@ -186,8 +186,6 @@ class VerificationCaseApplication:
         plans: 开发用验证提案序列，可空。模型诊断由 General Diagnosis 产出 Goal。
         host_policy: 可信 Host 授权基线；默认使用个人实验环境的显式假设
             （已部署节点全部只读）。
-        scoping_agent: 自然语言兜底端口；为空时确定性解释处理不了的部分只能
-            记录缺口（缺症状则拒绝任务），不会伪造结论。
         quotas: 单个委派的局部预算配额。
         wall_time_seconds: 单个委派的墙钟时限。
         max_rounds: Verifier 的最大规划轮数。

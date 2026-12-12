@@ -12,7 +12,6 @@ from pydantic import ValidationError
 from anthill.contracts.topology_update import (
     MAX_STRUCTURAL_ITEM_BYTES,
     StructuralAssertionOutcome,
-    StructuralLocator,
     structural_assertion_result,
     validate_structural_assertion,
 )
@@ -34,8 +33,7 @@ from anthill.infrastructure.agent_backends.structured_openai import OpenAIStruct
 
 AVAILABLE = ScopingToolAvailability({}, evidence_available=True, relations_available=True)
 OBSERVED = {
-    "kind": "attribute",
-    "subject": {"device": "CORE_SW_01", "type": "interface", "name": "Vlanif202"},
+    "subject": "CORE_SW_01 interface Vlanif202",
     "attributes": {"reported_route": {"prefix": "0.0.0.0/0", "next_hop": "10.1.200.5"}},
     "basis_refs": ["span:" + "a" * 64],
 }
@@ -50,36 +48,22 @@ def _item_schema(parameters):
     return parameters["$defs"][items["$ref"].rsplit("/", 1)[-1]] if "$ref" in items else items
 
 
-def test_initial_tool_is_closed_and_directed_keeps_legacy_fields():
-    initial = scoping_native_tools(AVAILABLE, initial_assertions=True)
-    old = scoping_native_tools(AVAILABLE)
-    assert [t["function"]["name"] for t in initial] == [t["function"]["name"] for t in old]
-    schema = _write_tool(initial)["function"]["parameters"]
+def test_one_discovery_contract_with_directed_only_removal():
+    schema = _write_tool(scoping_native_tools(AVAILABLE))["function"]["parameters"]
     assert schema["additionalProperties"] is False
     assert schema["required"] == ["assertions"]
-    assert set(schema["properties"]) == {"assertions"}
-    assert schema["properties"]["assertions"]["minItems"] == 1
     assert schema["properties"]["assertions"]["maxItems"] == 4
-    choices = _item_schema(schema)["oneOf"]
-    assert len(choices) == 3
-    defs = [schema["$defs"][choice["$ref"].rsplit("/", 1)[-1]] for choice in choices]
-    assert {definition["properties"]["kind"]["const"] for definition in defs} == {
-        "object",
-        "attribute",
-        "relation",
-    }
-    assert all(definition["additionalProperties"] is False for definition in defs)
-    assert set(_write_tool(old)["function"]["parameters"]["properties"]) == {
-        "basis_refs",
-        "objects",
-        "relations",
-        "removals",
-    }
+    item = _item_schema(schema)
+    assert item["properties"]["subject"]["type"] == "string"
+    assert set(item["required"]) == {"subject", "basis_refs"}
+    assert "StructuralLocator" not in str(schema)
+    directed = _write_tool(scoping_native_tools(AVAILABLE, directed_report=True))["function"]["parameters"]
+    assert directed["oneOf"][0]["properties"] == schema["properties"]
+    assert set(directed["oneOf"][1]["properties"]) == {"removals"}
     assert [
         t["function"]["name"]
         for t in scoping_native_tools(
             ScopingToolAvailability({}, topology_update_available=False, skills_available=False),
-            initial_assertions=True,
         )
     ] == ["handoff"]
 
@@ -89,12 +73,10 @@ def test_good_items_survive_bad_siblings_only_after_strict_outer_admission():
         "structure_update",
         {"assertions": [OBSERVED, {**OBSERVED, "legacy_field": 3}, 98]},
         AVAILABLE,
-        initial_assertions=True,
     )
     assert admitted.kind == "SUBMIT_STRUCTURAL_ASSERTIONS"
     validated = validate_structural_assertion(admitted.assertions[0])
-    assert isinstance(validated.subject, StructuralLocator)
-    assert validated.subject.device == "CORE_SW_01"
+    assert validated.subject == "CORE_SW_01 interface Vlanif202"
     for wrong in admitted.assertions[1:]:
         with pytest.raises(ValidationError):
             validate_structural_assertion(wrong)
@@ -106,9 +88,9 @@ def test_good_items_survive_bad_siblings_only_after_strict_outer_admission():
         {"kind": "object", "assertions": [OBSERVED]},
     ):
         with pytest.raises(ValidationError):
-            scoping_native_action("structure_update", wrong, AVAILABLE, initial_assertions=True)
+            scoping_native_action("structure_update", wrong, AVAILABLE)
     with pytest.raises(ValidationError):
-        scoping_native_action("structure_update", {"assertions": [OBSERVED]}, AVAILABLE)
+        scoping_native_action("structure_update", {"objects": []}, AVAILABLE)
 
 
 def test_route_alias_and_bounded_nesting_are_schema_checked():
@@ -118,7 +100,11 @@ def test_route_alias_and_bounded_nesting_are_schema_checked():
             validate_structural_assertion({**OBSERVED, "attributes": {key: route}}).kind
             == "attribute"
         )
+    assert validate_structural_assertion({
+        **OBSERVED, "attributes": {"Master IP": "192.0.2.1"},
+    }).attributes == {"master_ip": "192.0.2.1"}
     for invalid in (
+        {**OBSERVED, "attributes": {"Master IP": "192.0.2.1", "master_ip": "192.0.2.2"}},
         {**OBSERVED, "attributes": {"arbitrary:key": 6}},
         {**OBSERVED, "attributes": {"route_hints:default": route}},
         {**OBSERVED, "attributes": {"name": "网" * 172}},
@@ -148,13 +134,11 @@ async def test_initial_and_directed_prompt_contracts_on_real_sdk_wire(monkeypatc
     seen = []
     old_client = openai.AsyncOpenAI
     raw_argument = json.dumps({"assertions": [OBSERVED]}, ensure_ascii=False, indent=2)
-    directed_argument = '{ "objects": [] }'
 
     async def respond(request):
         assert str(request.url) == "https://offline-assertions.invalid/chat/completions"
         seen.append(json.loads(request.content))
-        parameters = _write_tool(seen[-1]["tools"])["function"]["parameters"]
-        supplied = raw_argument if "assertions" in parameters["properties"] else directed_argument
+        supplied = raw_argument
         return httpx.Response(
             200,
             json={
@@ -199,17 +183,17 @@ async def test_initial_and_directed_prompt_contracts_on_real_sdk_wire(monkeypatc
     )
     for target in (False, False, True):
         agent = ModelScopingAgent(backend)
-        tools = scoping_native_tools(AVAILABLE, initial_assertions=target)
+        tools = scoping_native_tools(AVAILABLE, directed_report=not target)
         reply = await agent.propose_tools([{"role": "user", "content": "{}"}], tools)
         assert reply["tool_calls"][0]["function"]["arguments"] == (
-            raw_argument if target else directed_argument
+            raw_argument
         )
         assert seen[-1]["tools"] == tools
         assert seen[-1]["messages"][0]["role"] == "system"
     shared = AgentRoleRegistry.from_package().get("diagnosis.scoping").instructions
     assert {wire["messages"][0]["content"] for wire in seen} == {shared}
     assert "node_ref" not in shared and "answer_status" not in shared
-    assert "assertions" not in _write_tool(seen[0]["tools"])["function"]["parameters"]["properties"]
+    assert "assertions" in _write_tool(seen[0]["tools"])["function"]["parameters"]["oneOf"][0]["properties"]
     assert set(_write_tool(seen[2]["tools"])["function"]["parameters"]["properties"]) == {"assertions"}
     assert tool_arguments(reply["tool_calls"][0], {"structure_update"})[1] == {
         "assertions": [OBSERVED],
@@ -313,7 +297,7 @@ def test_actual_max_batch_private_preflight_uses_real_call_id_and_binding(tmp_pa
         "function": {"name": "structure_update", "arguments": raw.decode().ljust(65_536)},
     }
     _, args = tool_arguments(proposal, {"structure_update"}, allow_trailing_comma=False)
-    parsed = scoping_native_action("structure_update", args, AVAILABLE, initial_assertions=True)
+    parsed = scoping_native_action("structure_update", args, AVAILABLE)
     assert all(
         validate_structural_assertion(item).kind == "attribute" for item in parsed.assertions
     )

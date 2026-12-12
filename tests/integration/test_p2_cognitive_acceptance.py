@@ -120,7 +120,18 @@ async def test_frozen_pipeline(
         source = audit["source_report"]
         assert source["report_ref"] == private_inputs.SOURCE_REPORT != report["report_ref"]
         assert len(report["basis_refs"]) == 8
-        assert len(report["rationale"]) == len(source["delivery"]["rationale"]) == 2279
+        [hva] = [row for row in audit["wire"] if row["role"] == "hva"]
+        [(_, submitted)] = private_inputs.tool_calls(
+            private_inputs.sdk_record(directory, hva["sdk"], "response")["body"],
+        )
+        [(_, original)] = private_inputs.tool_calls(
+            private_inputs.sdk_record(private_inputs.ARCHIVE, 11, "response")["body"],
+        )
+        expected = source["delivery"]["rationale"]
+        for old, short in zip(original["basis_refs"], submitted["basis_refs"], strict=True):
+            assert short.startswith("E") and short[1:].isdigit()
+            expected = expected.replace(old[:13] + "…", short)
+        assert report["rationale"] == submitted["rationale"] == expected
         assert report["unresolved_conditions"] == source["delivery"]["unresolved"]
     assert all(ref.startswith("span:") for ref in report["basis_refs"])
     after = [row for row in audit["cognition"] if row["revision"] >= 2]

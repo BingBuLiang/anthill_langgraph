@@ -222,7 +222,7 @@ async def test_scoping_refines_an_address_from_delivered_material_after_empty_qu
             assert "currently accessible topology" in cached["interpretation"]
             [window] = material_ranges(payload)
             return runtime.tools_reply("structure_update", {"assertions": [{
-                "kind": "object", "subject": {"device": SEED, "type": "interface", "name": "eth0"},
+                "subject": f"{SEED} interface eth0",
                 "basis_refs": [window["source_ref"]],
                 "attributes": {"reported_local_address": f"{address}/24"},
                 "reason": "The cited observation explicitly states the local interface and address.",

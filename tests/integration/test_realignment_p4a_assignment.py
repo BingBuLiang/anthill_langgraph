@@ -3,6 +3,7 @@
 import json
 
 import httpx
+from native_tool_fixture import stored_material
 import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_realignment_p2_native_history import native_units, reply_with_prose
@@ -160,7 +161,7 @@ async def test_verification_assignment_has_bound_neutral_candidates_and_current_
                     counter["target_ref"] == state["initial_ref"] and counter["target_version"] == 1
                 )
                 assert counter["observation_refs"] == [state["source"]]
-                assert all(ref.startswith("span:") for ref in counter["basis_refs"])
+                assert all(ref.startswith("E") for ref in counter["basis_refs"])
                 assert not containing_paths(payload, state["counter_source"])
             else:
                 assert not counters
@@ -170,7 +171,7 @@ async def test_verification_assignment_has_bound_neutral_candidates_and_current_
                 assert not containing_paths(payload, state["gda_receipt"])
                 assert any(
                     row["producer"]["role"] == "diagnosis.general"
-                    and row["source"]["ref"].startswith("span:")
+                    and row["source"]["ref"].startswith("E")
                     for row in context["cognition_graph"]["relations"]
                 )
                 return tools_reply(
@@ -335,7 +336,7 @@ async def test_verification_assignment_has_bound_neutral_candidates_and_current_
         and assignments[0]["assignment_ref"] != assignments[1]["assignment_ref"]
     )
     with store.transaction(write=False) as tx:
-        assert [row.observation_id for row in tx.observations(result.case_id)] == [state["source"]]
+        assert [row.observation_id for row in tx.observations(result.case_id)] == [stored_material(store, result.case_id)[state["source"]]]
         journal = tx.diagnosis_events(result.case_id)
         pointers = [row["payload"] for row in journal
                     if row["kind"] == "verification_report" and row["payload"].get("report_ref")]
@@ -358,7 +359,7 @@ async def test_verification_assignment_has_bound_neutral_candidates_and_current_
         assert any("REPORT_NOT_DELIVERED" in row["reason_codes"] for row in rejected)
     counter, second = (report.model_dump(mode="json", exclude_defaults=True) for report in reports)
     assert counter["report_ref"] == state["counter"]
-    assert counter["material"][0]["ref"] != state["gda_receipt"]
+    assert counter["material"][0]["ref"] != stored_material(store, result.case_id)[state["gda_receipt"]]
     assert second.get("reviewed_report_refs", []) == ([] if updated else [state["counter"]])
     if coverage == "premise":
         assert second["coverage"] == "PREMISE_ONLY" and second["target_ref"] == second["goal_id"]

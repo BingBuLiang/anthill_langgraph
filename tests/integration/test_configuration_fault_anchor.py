@@ -4,6 +4,7 @@ import json
 from hashlib import sha256
 from pathlib import Path
 
+from native_tool_fixture import stored_material
 import pytest
 from test_p3_s5_verification import events, recover, sdk_role, working_windows
 from test_p3_s5_verification import s5 as s5
@@ -223,8 +224,9 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
                 # Simulate turn-capacity pressure at the existing selection gate. Real receipts,
                 # span resolver, request assembly and commit all remain on the production path.
                 prior = kwargs.get("fits", lambda _: True)
+                excluded = stored_material(access.store, access.case().case_id)[observed["omit_from_wire"]]
                 kwargs["fits"] = lambda windows: (
-                    all(row["observation_id"] != observed["omit_from_wire"] for row in windows)
+                    all(row["observation_id"] != excluded for row in windows)
                     and prior(windows)
                 )
             return select(access, feedbacks, **kwargs)
@@ -467,7 +469,7 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
     assert result.diagnostic_decision == "complete"
     [anchor] = committed.proposal.anchors
     [binding] = committed.anchor_bindings.values()
-    assert binding.span.span_id == observed["span"]
+    assert binding.span.span_id == stored_material(store, result.case_id)[observed["span"]]
     assert binding.citation_receipt_ids
     assert not binding.claims
     if scenario in {"incorrect", "extraneous"}:

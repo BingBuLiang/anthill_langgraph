@@ -13,7 +13,7 @@ from anthill.contracts.evidence_access import EvidenceQuote, EvidenceSpan
 from anthill.contracts.network import ReadScope
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1600)]
-DirectBasisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^(ev:|span:|claim:)"})]
+DirectBasisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^(E[1-9][0-9]*$|claim:)"})]
 ReportRef = Annotated[Text, Field(json_schema_extra={"pattern": "^REPORT:"})]
 HypothesisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^hyp:"})]
 

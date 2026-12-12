@@ -3,6 +3,7 @@
 import json
 from datetime import UTC, datetime
 
+from native_tool_fixture import stored_material
 import pytest
 from test_configuration_fault_anchor import (
     CONFIG,
@@ -221,8 +222,9 @@ async def test_missing_anchor_current_authority(s5, tmp_path, monkeypatch, scena
     def next_pack(projector, *args, **kwargs):
         if seen.pop("transition", False):
             session = projector.session
+            index = stored_material(session.store, session.case.case_id)
             source = next(
-                o for o in session.committed_observations if o.observation_id == seen["observation"]
+                o for o in session.committed_observations if o.observation_id == index[seen["observation"]]
             )
             if scenario == "epoch":
                 # Move the current runtime configuration epoch; never change the captured row
@@ -244,7 +246,7 @@ async def test_missing_anchor_current_authority(s5, tmp_path, monkeypatch, scena
                         tx.append_invalidation(
                             session.case.case_id,
                             EvidenceInvalidation(
-                                evidence_id=seen["evidence"],
+                                evidence_id=f"ev:{source.observation_id}:raw-cli",
                                 reason="R5b revoke unreliable archived config",
                                 kind=InvalidationKind.RELIABILITY,
                                 recorded_at=datetime.now(UTC),
@@ -254,7 +256,7 @@ async def test_missing_anchor_current_authority(s5, tmp_path, monkeypatch, scena
                         tx.append_invalidation(
                             session.case.case_id,
                             EvidenceInvalidation(
-                                evidence_id=seen["evidence"],
+                                evidence_id=f"ev:{source.observation_id}:raw-cli",
                                 reason="R5b newer capture supersedes original",
                                 kind=InvalidationKind.SUPERSEDED,
                                 recorded_at=datetime.now(UTC),
@@ -290,8 +292,8 @@ async def test_missing_anchor_current_authority(s5, tmp_path, monkeypatch, scena
                 seen.update(
                     observation=window["ref"],
                     span=window["evidence_ref"],
-                    evidence=f"ev:{window['ref']}:raw-cli",
-                    receipt=window["source_ref"].removeprefix("receipt:"),
+                    evidence=next(row["evidence_id"] for row in payload["context_pack"]["materials"] if row["ref"] == window["ref"]),
+                    receipt=window["source_ref"],
                 )
                 seen["saved_report"] = payload["feedback"]
                 seen["saved_basis"] = working_windows(payload, STATE_CMD)[0]["evidence_ref"]
@@ -307,7 +309,7 @@ async def test_missing_anchor_current_authority(s5, tmp_path, monkeypatch, scena
                     payload,
                     foreign
                     or (
-                        f"receipt:{seen['receipt']}"
+                        seen["receipt"]
                         if scenario == "local-receipt"
                         else seen["span"]
                     ),
@@ -377,7 +379,7 @@ async def test_missing_anchor_current_authority(s5, tmp_path, monkeypatch, scena
         [binding] = final.anchor_bindings.values()
         assert binding.anchor_object == ALT and binding.anchor_entry is None
         assert "Vlanif120" in next(iter(final.mechanisms.values()))
-        assert binding.subject_key and binding.observation_id == seen["observation"]
+        assert binding.subject_key and binding.observation_id == stored_material(store, result.case_id)[seen["observation"]]
     else:
         assert result.diagnostic_decision == "abstain"
         assert not final.anchor_bindings and not final.proposal.anchors

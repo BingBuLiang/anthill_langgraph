@@ -3,6 +3,7 @@
 import json
 
 import httpx
+from native_tool_fixture import stored_material
 import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
@@ -76,7 +77,7 @@ async def test_live_gda_recovers_same_durable_report_only_on_trusted_delivery(tm
         def receiver_material(self, ref, field, *, delivered=False):
             # The producer\'s actual durable full report remains authentic;
             # only this one exact basis receipt becomes non-shareable to GDA.
-            if seen.get("restrict_receiver") and ref == seen["hva_receipt"]:
+            if seen.get("restrict_receiver") and ref == stored_material(self.session.store, CASE)[seen["hva_receipt"]]:
                 seen["denied_checks"] = seen.get("denied_checks", 0) + 1
                 raise ReferenceIssue("EVIDENCE_RECEIPT", "OUTSIDE_SCOPE", field, ref)
             return material(self, ref, field, delivered=delivered)
@@ -130,7 +131,9 @@ async def test_live_gda_recovers_same_durable_report_only_on_trusted_delivery(tm
             assert not feedback.get("windows")
             [report] = feedback["verification_reports"]
             assert report.get("applicable", True) is True
-            assert {k: v for k, v in report.items() if k != "applicable"} == report_wire(seen["report"])
+            from native_tool_fixture import canonical_values
+            index = stored_material(SQLiteDomainStore(tmp_path / "p01.db", read_only=True), CASE)
+            assert canonical_values(index, {k: v for k, v in report.items() if k != "applicable"}) == report_wire(seen["report"])
             assert report["rationale"] == RATIONALE and report["unresolved"] == [LIMITATION]
             assert report["basis_refs"] == [seen["hva_receipt"]]
             assert pack["conclusion_readiness"][seen["hypothesis"]]["eligible_hva_report_refs"] == []

@@ -637,7 +637,8 @@ async def test_initial_scoping_handoff_without_automatic_probe(
         [evidence] = pack["evidence_summary"]
         return {
             "structure_update": {"assertions": [{
-                "kind": "object", "subject": {"device": "CE", "type": "device"},
+                "subject": "CE", "attributes": {"reported_peer_count": 1},
+                "reason": "The summary reports one peer.",
                 "basis_refs": [evidence["evidence_id"]],
             }]},
             "handoff": scoping_handoff(
@@ -950,7 +951,8 @@ async def test_initial_scoping_can_select_an_authorized_device_without_seeds(
 async def test_zero_remaining_reads_commits_discovery_and_rejects_fabricated_source(
     tmp_path, monkeypatch, fake_docker,
 ):
-    identity = {"kind": "object", "subject": {"device": "CE", "type": "device"}}
+    identity = {"subject": "CE", "attributes": {"reported_peer_count": 1},
+                "reason": "The summary reports one peer."}
 
     def submit_invalid(payload):
         assert payload["remaining_resources"]["NETWORK_READ"] == 0

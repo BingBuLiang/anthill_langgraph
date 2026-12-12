@@ -392,7 +392,10 @@ async def test_recorded_response_uses_confirmed_historical_scope(
     complete = tool["parameters"]["oneOf"][0]["properties"]
     assert complete["explained_symptoms"]["items"]["type"] == "string"
     assert complete["explained_symptoms"]["maxItems"] == 1
-    assert complete["basis"]["items"]["pattern"] == "^(ev:|span:|claim:)"
+    import re
+    basis = re.compile(complete["basis"]["items"]["pattern"])
+    assert basis.match("E12") and basis.match("claim:existing")
+    assert not basis.match("E12oops") and not basis.match("span:internal")
     action = diagnosis_native_action(returned, tools)
     if manual:
         turn = DiagnosisTurn(action=action)
