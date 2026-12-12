@@ -8,5 +8,5 @@ tool_tags = []
 max_turns = 12
 max_seconds = 240
 # 独立 HANDOFF 的超时秒数，仍受 Case 总截止时间约束。
-handoff_timeout_seconds = 90
+handoff_timeout_seconds = 120
 prompt_file = "scoping.md"

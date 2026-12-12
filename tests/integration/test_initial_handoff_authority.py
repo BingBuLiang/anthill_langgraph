@@ -248,3 +248,92 @@ async def test_gda_separates_execution_fallback_from_accepted_handoff(tmp_path, 
             )
         else:
             assert not workbench.get("materials")
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoping_only", [True, False], ids=["local", "gda-wire"])
+async def test_initial_handoff_preserves_independent_entries(tmp_path, monkeypatch, scoping_only):
+    frames, errors = [], []
+
+    def provider(request):
+        try:
+            body = json.loads(request.content)
+            payload = user_payload(body)
+            if body["messages"][0]["content"].startswith("# General Diagnosis Agent"):
+                frames.append(payload["context_pack"])
+                return runtime.tools_reply("respond", {
+                    "decision": "abstain", "summary": "The handoff is not proof of actual forwarding.",
+                })
+            if not material_ranges(payload):
+                return runtime.tools_reply("observe", {
+                    "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
+                    "purpose": "Observe the local routing configuration.",
+                })
+            [window] = material_ranges(payload)
+            source = window["evidence_ref"]
+            return runtime.tools_reply("handoff", {
+                "handoff_readiness": "SUFFICIENT",
+                "network_context": [
+                    {"statement": "Local routing configuration was inspected.",
+                     "epistemic_status": "OBSERVED", "source_refs": [source]},
+                    # A valid first reference is not a license to drop the second.
+                    {"statement": "PRIVATE_REJECTED_LOCATOR_TEXT", "epistemic_status": "OBSERVED",
+                     "source_refs": [source, window["ref"]]},
+                    {"statement": "PRIVATE_REJECTED_MALFORMED_TEXT", "epistemic_status": "CONFIRMED",
+                     "source_refs": [source]},
+                    {"statement": "PRIVATE_REJECTED_UNKNOWN_TEXT", "epistemic_status": "OBSERVED",
+                     "source_refs": ["E9999999"]},
+                ],
+                "unresolved_premises": [{
+                    "premise": "Actual forwarding was not established.",
+                    "impact_on_diagnosis": "No forwarding guarantee follows from this configuration.",
+                }],
+                "limitations": ["Only one configuration was examined."],
+            })
+        except Exception as exc:
+            errors.append(exc)
+            raise
+
+    result, store = await runtime.run_case(
+        tmp_path, monkeypatch, provider, scoping_only=scoping_only,
+        question="CE cannot reach the specified service.",
+        scoping_limits=ScopingLimits(max_calls=2, max_reads=1, case_reserve=()),
+    )
+    if errors:
+        raise errors[0]
+    [admission] = [row for row in runtime.events(result, "scoping_tool_result")
+                   if row["status"] == "PARTIAL_ADMISSION"]
+    assert admission["accepted_indices"] == {
+        "network_context": [0], "unresolved_premises": [0], "limitations": [0],
+    }
+    assert [entry["field_path"] for entry in admission["handoff_issues"]] == [
+        "network_context[1].source_refs[1]", "network_context[2].epistemic_status",
+        "network_context[3].source_refs[0]",
+    ]
+    assert "PRIVATE_REJECTED" not in json.dumps(admission)
+    with store.transaction(write=False) as tx:
+        [row] = tx.scoping_results(result.case_id)
+        assert row.handoff_admission_partial is True
+    if scoping_only:
+        assert row.communication_ref is None and row.local_payload is not None
+        cognitive = row.local_payload.model_dump(mode="json")
+        assert not frames and not runtime.events(result, "scoping_handoff_delivered")
+    else:
+        assert row.communication_ref and row.local_payload is None
+        [frame] = frames
+        assert frame["initial_handoff_status"] == "PARTIAL_ADMISSION"
+        assert frame["initial_handoff"]["message_id"] == row.communication_ref
+        assert "PRIVATE_REJECTED" not in json.dumps(frame)
+        cognitive = frame["initial_handoff"]["payload"]
+        [confirmation] = runtime.events(result, "scoping_handoff_delivered")
+        assert confirmation["communication_ref"] == row.communication_ref
+    assert cognitive["handoff_readiness"] == "SUFFICIENT"
+    assert [x["statement"] for x in cognitive["network_context"]] == [
+        "Local routing configuration was inspected.",
+    ]
+    assert cognitive["unresolved_premises"][0]["premise"] == "Actual forwarding was not established."
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("select count(*) from communication_envelopes").fetchone() == (
+            0 if scoping_only else 1,
+        )

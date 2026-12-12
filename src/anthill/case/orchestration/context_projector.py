@@ -1077,9 +1077,16 @@ class DiagnosisContextProjector:
         directed = [row for load in self.scoping.directed_reports.values() if (row := load()) is not None]
         if directed:
             view["directed_scoping_reports"] = directed
+        initial_result = self.scoping.initial_result
         if (envelope := self.initial_handoff()) is not None:
             view["initial_handoff"] = envelope.model_dump(mode="json", exclude_none=True)
-        elif (initial_result := self.scoping.initial_result) is not None:
+            if initial_result is not None and initial_result.handoff_admission_partial:
+                view["initial_handoff_status"] = "PARTIAL_ADMISSION"
+                view["initial_handoff_guidance"] = (
+                    "Some submitted entries were not accepted. Treat the delivered statements as "
+                    "a subset; sender readiness is not an assessment of this subset or proof of forwarding."
+                )
+        elif initial_result is not None:
             view["initial_handoff_status"] = (
                 "DISCLOSURE_UNAVAILABLE" if initial_result.communication_ref else "NO_ACCEPTED_HANDOFF"
             )

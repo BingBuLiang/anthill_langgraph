@@ -149,6 +149,7 @@ class ScopingResult(StrictModel):
     request_ref: str | None = None
     communication_ref: str | None = Field(default=None, min_length=1)
     local_payload: ScopingHandoffPayload | None = None
+    handoff_admission_partial: bool = False
 
     @model_validator(mode="after")
     def single_cognition_authority(self) -> Self:
@@ -159,6 +160,11 @@ class ScopingResult(StrictModel):
             or self.stop_reason not in {"RETURN_RESULT", "RETURN_RESULT_ASSISTED"}
         ):
             raise ValueError("local cognition requires an accepted Initial Scoping return")
+        if self.handoff_admission_partial and (
+            self.goal.mode != "INITIAL_SCOPE"
+            or self.communication_ref is None and self.local_payload is None
+        ):
+            raise ValueError("partial admission requires an accepted Initial Scoping handoff")
         return self
 
 

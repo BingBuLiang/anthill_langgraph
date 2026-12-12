@@ -11,7 +11,7 @@ from hashlib import sha256
 from json import dumps, loads
 from time import monotonic
 
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from anthill.case.budget import wire_balance
 from anthill.case.context_pack import _epoch_match
@@ -39,13 +39,14 @@ from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.topology_update import commit_topology_removals
 from anthill.case.orchestration.verification_admission import observation_target
 from anthill.case.orchestration.verification_host import VerificationHost
-from anthill.case.references import canonical_ref, resolve_evidence, topology_version
+from anthill.case.references import ReferenceIssue, canonical_ref, resolve_evidence, topology_version
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.communication import (
     CommunicationSourceProof,
     AgentEndpoint, CommunicationAction, HandoffEnvelope, ReportEnvelope, RequestEnvelope,
-    ScopingHandoffPayload, ScopingReportPayload, ScopingRequestPayload,
+    ContextStatement, NonBlank, ScopingHandoffPayload, ScopingReportPayload, ScopingRequestPayload,
+    UnresolvedPremise,
     communication_message_id, root_task_ref,
 )
 from anthill.contracts.context_pack import (
@@ -86,6 +87,7 @@ from anthill.contracts.scoping import (
     TopologyEdgeDetail,
 )
 from anthill.contracts.topology_update import StructuralAssertion
+from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
     ScopingProposal,
@@ -506,6 +508,7 @@ class _ScopingPass:
         self.handoff_action: CommunicationAction | None = None
         self.handoff_disclosures: tuple[Callable[[], None], ...] = ()
         self.handoff_source_proof: CommunicationSourceProof | None = None
+        self.handoff_partial = False
         self.first_observation = len(session.committed_observations)
         self.child_skills = SkillSessionState(
             registry=session.skill_state.registry,
@@ -557,6 +560,7 @@ class _ScopingPass:
                     current_read_operations=self.read_operations,
                     material_refs=self.material_refs,
                     validate_handoff=self.validate_handoff,
+                    prepare_initial_handoff=self.prepare_initial_handoff if self.initial else None,
                     directed_payload=self.request.payload if self.request else None,
                     validate_directed_wire=self.validate_directed_wire if self.request else None,
                     confirm_directed_wire=self.confirm_directed_wire if self.request else None,
@@ -683,7 +687,9 @@ class _ScopingPass:
             assert self.handoff_action is not None
             cognition = ScopingHandoffPayload.model_validate(returned.model_dump(exclude={"kind"}))
             if self.runner.scoping_only:
-                result = ScopingResult.model_validate(result.model_dump() | {"local_payload": cognition})
+                result = ScopingResult.model_validate(result.model_dump() | {
+                    "local_payload": cognition, "handoff_admission_partial": self.handoff_partial,
+                })
             else:
                 receiver = session.general_endpoint
                 if receiver is None:
@@ -695,7 +701,9 @@ class _ScopingPass:
                     task_ref=root_task_ref(session.case.case_id, session.case.task.revision),
                     case_revision=successor.revision, scope_revision=session.scope.revision, payload=cognition,
                 )
-                result = ScopingResult.model_validate(result.model_dump() | {"communication_ref": envelope.message_id})
+                result = ScopingResult.model_validate(result.model_dump() | {
+                    "communication_ref": envelope.message_id, "handoff_admission_partial": self.handoff_partial,
+                })
 
         if self.request is not None:
             result = ScopingResult.model_validate(result.model_dump() | {"request_ref": self.request.message_id})
@@ -810,11 +818,14 @@ class _ScopingPass:
             self.request_delivered = True
 
     def validate_handoff_sources(self, payload: ScopingHandoffPayload | ScopingReportPayload) -> None:
+        refs = {ref for item in (*payload.network_context, *payload.functional_dependencies,
+                                 *payload.unresolved_premises) for ref in item.source_refs}
+        self._validate_handoff_refs(refs)
+
+    def _validate_handoff_refs(self, refs: Collection[str]) -> None:
         session = self.runner.session
         if not session.store or not self.child_access:
             raise ContractViolation("SCOPING_HANDOFF_STORE_REQUIRED")
-        refs = {ref for item in (*payload.network_context, *payload.functional_dependencies,
-                                 *payload.unresolved_premises) for ref in item.source_refs}
         observations = {row.observation_id: row for row in session.committed_observations}
         topology_basis = (
             self.relation_projection().citation_basis()
@@ -848,6 +859,106 @@ class _ScopingPass:
                 self.child_access.bind_topology_citation(ref, topology_basis)
             else:
                 raise ContractViolation("SCOPING_HANDOFF_SOURCE_KIND_UNSUPPORTED")
+
+    def prepare_initial_handoff(
+        self, arguments: dict, resolve_material: Callable[[dict], dict] | None,
+    ) -> tuple[dict | None, dict]:
+        """Admit independent Initial entries without relaxing whole-message authority."""
+        self.handoff_partial = False
+        fields = {
+            "network_context": TypeAdapter(ContextStatement),
+            "functional_dependencies": TypeAdapter(ContextStatement),
+            "unresolved_premises": TypeAdapter(UnresolvedPremise),
+            "limitations": TypeAdapter(NonBlank),
+        }
+        # Unrecognized top-level fields, list shape or readiness remain ordinary
+        # envelope errors; never make them disappear by filtering.
+        if (arguments.keys() - (fields.keys() | {"handoff_readiness"})
+                or arguments.get("handoff_readiness") not in ("PARTIAL", "SUFFICIENT")
+                or any(field in arguments and not isinstance(arguments[field], list) for field in fields)):
+            return arguments, {}
+        self.check_action_context()
+        self.runner.session.refresh_projection_evidence()
+        screened = {"handoff_readiness": arguments["handoff_readiness"]}
+        accepted: dict[str, list[int]] = {}
+        issues = []
+        checked: dict[str, str | None] = {}
+        for field, adapter in fields.items():
+            approved, indices = [], []
+            for i, value in enumerate(arguments.get(field, ())):
+                path = f"{field}[{i}]"
+                try:
+                    entry = adapter.validate_python(value)
+                except ValidationError as exc:
+                    loc = exc.errors(include_input=False, include_context=False, include_url=False)[0]["loc"]
+                    safe_loc = "".join(
+                        f"[{p}]" if isinstance(p, int) else f".{p}" if p in {
+                            "source_refs", "statement", "epistemic_status", "premise", "impact_on_diagnosis",
+                        } else "" for p in loc
+                    )
+                    issues.append({"field_path": path + safe_loc, "code": "INVALID_HANDOFF_ENTRY",
+                                   "suggestion": "Correct or omit this complete entry."})
+                    continue
+                if field == "limitations":
+                    approved.append(entry)
+                    indices.append(i)
+                    continue
+                refs = []
+                for j, ref in enumerate(entry.source_refs):
+                    try:
+                        canonical = resolve_material({"source_refs": [ref]})["source_refs"][0] if resolve_material else ref
+                        if canonical not in checked:
+                            try:
+                                self._validate_handoff_refs((canonical,))
+                            except ReferenceIssue as exc:
+                                checked[canonical] = exc.code
+                            except (ContractViolation, PermissionDenied) as exc:
+                                code = str(exc)
+                                if code not in {
+                                    "SCOPING_HANDOFF_SOURCE_UNAVAILABLE", "SCOPING_HANDOFF_SOURCE_STALE",
+                                    "SCOPING_HANDOFF_SOURCE_STALE_OR_LOCATOR",
+                                    "SCOPING_HANDOFF_TOPOLOGY_VERSION_REQUIRED",
+                                    "SCOPING_HANDOFF_SOURCE_KIND_UNSUPPORTED",
+                                }:
+                                    raise
+                                checked[canonical] = code
+                            else:
+                                checked[canonical] = None
+                        code = checked[canonical]
+                    except ModelCallFailed as exc:
+                        code = exc.code
+                    if code is not None:
+                        issues.append({"field_path": f"{path}.source_refs[{j}]", "code": code,
+                                       "suggestion": (
+                                           "Use the supporting window's evidence_ref, a current delivered "
+                                           "fact, or a versioned node or edge; not an observation or receipt "
+                                           "locator. If unsupported, revise or omit the whole entry."
+                                       )})
+                        break
+                    refs.append(canonical)
+                else:
+                    approved.append(entry.model_dump(mode="json") | {"source_refs": refs})
+                    indices.append(i)
+            screened[field] = approved
+            if indices:
+                accepted[field] = indices
+        if not issues:
+            return screened, {}
+        feedback = {
+            "code": issues[0]["code"], "handoff_issues": issues[:16],
+            "rejected_entries": len(issues),
+            "accepted_indices": {field: indices[:32] for field, indices in accepted.items()},
+            "accepted_counts": {field: len(indices) for field, indices in accepted.items()},
+        }
+        core = bool(screened["network_context"] or screened["functional_dependencies"])
+        if (not core and (screened["handoff_readiness"] == "SUFFICIENT"
+                          or not screened["unresolved_premises"])):
+            return None, {**feedback, "reason": (
+                "No eligible sourced context or dependency remains. A partial return can state "
+                "specific unresolved premises; only the Agent can change its readiness."
+            )}
+        self.handoff_partial = True
+        return screened, feedback
 
     def validate_handoff(self, payload: InitialScopingHandoff | DirectedScopingReturn, invocation: str, call_id: str,
                          disclosed: tuple[Callable[[], None], ...]) -> None:

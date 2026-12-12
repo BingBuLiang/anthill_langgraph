@@ -413,6 +413,9 @@ async def investigate_structure(
     validate_directed_wire: Callable[[dict], None] | None = None,
     confirm_directed_wire: Callable[[dict, str], None] | None = None,
     validate_handoff: Callable[[InitialScopingHandoff | DirectedScopingReturn, str, str, tuple[Callable[[], None], ...]], None] | None = None,
+    prepare_initial_handoff: Callable[
+        [dict, Callable[[dict], dict] | None], tuple[dict | None, dict]
+    ] | None = None,
     knowledge_delivered: Callable[[Collection[str]], None] = lambda _: None,
     semantic_state: Callable[[], object] = lambda: None,
     material_identity: Callable[[str], object] = lambda ref: ref,
@@ -1386,10 +1389,13 @@ async def investigate_structure(
             read_recorded = False
             reused_read = None
             arguments = None
+            handoff_feedback = {}
             try:
                 _, arguments = tool_arguments(
                     tool_call, exposed, allow_trailing_comma=False,
-                    resolve_material=None if name == "structure_update" else delivery.resolve_material,
+                    resolve_material=None if name == "structure_update" or (
+                        name == "handoff" and prepare_initial_handoff is not None
+                    ) else delivery.resolve_material,
                     audit=lambda data: audit("native_tool_arguments", {
                         "invocation": invocation, **data,
                     }),
@@ -1404,6 +1410,20 @@ async def investigate_structure(
                             {k: v for k, v in row.items() if k != "reason"} if isinstance(row, dict) else row
                             for row in proposed
                         ], sort_keys=True)
+                if name == "handoff" and prepare_initial_handoff is not None:
+                    try:
+                        screened, handoff_feedback = prepare_initial_handoff(arguments, delivery.resolve_material)
+                    except (ContractViolation, PermissionDenied) as exc:
+                        screened = None
+                        handoff_feedback = _scoping_issue(str(exc))
+                    if screened is None:
+                        feedback = {"status": "REJECTED", "stage": "HOST_ADMISSION", **handoff_feedback}
+                        add_result(tool_result(tool_id, feedback), invocation)
+                        audit("scoping_tool_result", {
+                            "invocation": invocation, "tool_call_id": tool_id, **feedback,
+                        })
+                        continue
+                    arguments = screened
                 turn = scoping_native_action(
                     name, arguments, availability,
                     initial_handoff=initial and validate_handoff is not None, directed_report=directed_payload is not None,
@@ -1715,7 +1735,13 @@ async def investigate_structure(
                             "code": feedback["code"],
                         })
                         continue
-                    add_result(tool_result(tool_id, {"status": "VALIDATED"}), invocation)
+                    verdict = {"status": "PARTIAL_ADMISSION" if handoff_feedback else "VALIDATED",
+                               **handoff_feedback}
+                    add_result(tool_result(tool_id, verdict), invocation)
+                    if handoff_feedback:
+                        audit("scoping_tool_result", {
+                            "invocation": invocation, "tool_call_id": tool_id, **verdict,
+                        })
                     if record_failure:
                         return None, "SCOPING_INTERACTION_RECORD_FAILED", calls, trigger
                     return turn, "RETURN_RESULT_ASSISTED" if terminal else "RETURN_RESULT", calls, trigger
