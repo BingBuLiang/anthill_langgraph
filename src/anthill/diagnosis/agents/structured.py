@@ -274,6 +274,7 @@ class ModelDelivery:
         default=None, init=False, repr=False,
     )
     _current_withheld: bool = dataclass_field(default=False, init=False, repr=False)
+    _presented_workbench: dict | None = dataclass_field(default=None, init=False, repr=False)
 
     @property
     def explicit_native(self) -> bool:
@@ -357,6 +358,10 @@ class ModelDelivery:
         if tuple(messages[1:]) != self._rendered_wire:
             raise ContractViolation("MODEL_WIRE_HISTORY_CHANGED")
         self._short_wire = tuple(deepcopy(projected[1:]))
+
+    def rendered_workbench(self) -> dict | None:
+        """The Workbench actually presented for this confirmed native response."""
+        return _wire_object(self._presented_workbench) if self.confirmed and self._presented_workbench else None
 
     def _check_rendered(self, messages: Sequence[dict]) -> None:
         start = int(bool(messages) and messages[0].get("role") == "system")
@@ -560,10 +565,15 @@ class ModelDelivery:
         if self.on_release is not None and not self.confirmed:
             self.on_release()
 
-    def acknowledge(self, messages: Sequence[dict]) -> None:
+    def acknowledge(
+        self, messages: Sequence[dict], *, projected: Sequence[dict] | None = None,
+    ) -> None:
         if not self.confirmed:
             current, results = self.current_material(messages)
             self.confirm(current, results, self.invocation)
+            wire = projected if projected is not None else messages
+            if wire and wire[-1].get("role") == "user":
+                self._presented_workbench = dict(wire[-1])
             self.confirmed = True
 
 

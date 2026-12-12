@@ -981,7 +981,7 @@ class _ScopingPass:
                     evidence.add(ref)
                 if isinstance(ref := obj.get("id"), str) and structure:
                     topology.setdefault(ref, []).append(obj)
-                if obj.get("outcome") in ("WRITTEN", "ALREADY_EXISTS") and isinstance(obj.get("index"), int):
+                if obj.get("outcome") in ("WRITTEN", "ALREADY_EXISTS", "PARTIAL") and isinstance(obj.get("index"), int):
                     for ref in obj.get("refs", ()):
                         if isinstance(ref, str) and ref.startswith(("topology:node:", "topology:edge:")):
                             topology.setdefault(ref, [])
@@ -1374,21 +1374,31 @@ class _ScopingPass:
     def prepare_assertions(
         self, delivered: Collection[str], invocation: str, tool_call_id: str,
     ) -> Callable[[StructuralAssertion, int], dict[str, JsonValue]]:
-        from anthill.case.orchestration.structural_assertions import commit_structural_assertion
+        from anthill.case.orchestration.structural_assertions import (
+            commit_structural_assertion, independent_assertion_parts,
+        )
 
-        selection = self.relation_projection()
-        visible = frozenset(selection.citation_basis())
+        visible = frozenset(self.relation_projection().citation_basis())
         devices = frozenset(self.boundary_devices)
         material_cache: dict = {}
         session = self.runner.session
+        access = self.child_access
 
-        def apply(item: StructuralAssertion, index: int) -> dict[str, JsonValue]:
+        def bind_version(ref: str) -> str:
+            assert access is not None
+            # A prior item in this same batch may already have changed this node.
+            return access.bind_topology_citation(ref, self.relation_projection().citation_basis())
+
+        def evaluate(item: StructuralAssertion, index: int, *, component: str | None = None,
+                     interface_owner: str | None = None) -> dict[str, JsonValue]:
             receipt = commit_structural_assertion(
                 session, item, access=self.child_access, delivered_evidence=delivered,
                 visible_refs=visible, devices=devices, permits=self.permits_observation,
                 delegation_id=self.delegation_id, invocation=invocation,
                 tool_call_id=tool_call_id, item_index=index,
                 advance_footprint=self.advance_footprint, material_cache=material_cache,
+                bind_visible_version=bind_version if access is not None else None,
+                component=component, interface_owner=interface_owner,
             )
             if isinstance(items := receipt.get("topology_refs"), list):
                 if receipt["status"] == "COMMITTED":
@@ -1401,6 +1411,8 @@ class _ScopingPass:
             else:
                 refs = []
             status = receipt["status"]
+            if status == "PARTIAL":
+                return {"outcome": status, "refs": refs[:3], "parts": receipt["parts"]}
             if status not in ("COMMITTED", "NO_CHANGE"):
                 return {"outcome": status, **{
                     name: receipt[name] for name in ("code", "field_path", "detail") if name in receipt
@@ -1416,6 +1428,49 @@ class _ScopingPass:
             if indices := receipt.get("basis_indices"):
                 result["basis_indices"] = indices
             return result
+
+        def apply(item: StructuralAssertion, index: int) -> dict[str, JsonValue]:
+            original = evaluate(item, index)
+            if original.get("outcome") not in {
+                "AMBIGUOUS_SUBJECT", "INSUFFICIENT_BASIS", "INVALID_RELATION",
+                "INVALID_ARGUMENTS", "UNSUPPORTED_REPRESENTATION",
+            }:
+                return original
+            if original.get("code") == "STRUCTURAL_SUBJECT_UNRESOLVED" and original.get("field_path") == "subject":
+                return original
+            recovered = evaluate(item, index, component="ROUTE_PARTS") if (
+                item.relation in {"default_route_next_hop", "default_route_via", "route_next_hop", "next_hop_is"}
+                and (item.attributes or {}).keys() >= {"prefix", "next_hop"}
+            ) else None
+            if recovered and recovered.get("outcome") == "PARTIAL":
+                # The report and address are preserved as observations. The
+                # rejected cross-device ownership claim is not mutated.
+                detail = ("Reuse the accepted observations; a RIB report and an interface address "
+                          "do not establish a remote next-hop binding. Cite corroborating adjacency "
+                          "in the same routing context, or leave ownership unresolved.")
+                if any(part.get("fact") == "REMOTE_ADDRESS" and part.get("outcome") == "REJECTED"
+                       for part in recovered["parts"]):
+                    detail += " Cite the delivered remote interface address window for that separate fact."
+                return {**original, **recovered, "detail": detail}
+            parts, refs, changes = [], [], []
+            for fact, projected in independent_assertion_parts(item):
+                part = evaluate(projected, index, component=fact, interface_owner=(
+                    item.subject.strip().upper() if item.kind == "relation" else None
+                ))
+                outcome = part["outcome"]
+                if outcome not in ("WRITTEN", "ALREADY_EXISTS"):
+                    parts.append({"fact": fact, "outcome": "REJECTED", "code": part["code"]})
+                    continue
+                parts.append({"fact": fact, "outcome": outcome, **(
+                    {"basis_indices": part["basis_indices"]} if "basis_indices" in part else {}
+                )})
+                refs.extend(part.get("refs") or ())
+                changes.extend(part.get("changes") or ())
+            if not any(part["outcome"] != "REJECTED" for part in parts):
+                return original
+            return {**original, "outcome": "PARTIAL", "parts": parts,
+                    **({"refs": list(dict.fromkeys(refs))[:3]} if refs else {}),
+                    **({"changes": list(dict.fromkeys(changes))} if changes else {})}
 
         return apply
 

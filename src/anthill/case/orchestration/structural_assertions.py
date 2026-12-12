@@ -14,7 +14,7 @@ from anthill.contracts.errors import ContractViolation, PermissionDenied, Unsupp
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
 from anthill.contracts.relations import (
     NetworkRelationType, OpenTopologyObject, OpenTopologyRelation, RelationOrigin,
-    SourcedRouteObservation, RouteObservation, TopologyNode, TopologyObjectRef, TopologyProducer,
+    SourcedRouteObservation, RouteNextHopRef, RouteObservation, TopologyNode, TopologyObjectRef, TopologyProducer,
     TopologySource, TopologyValidation, require_relation_endpoints, topology_domain_label,
 )
 from anthill.contracts.scopes import InvestigationScope
@@ -83,6 +83,36 @@ _VRRP_SIGNAL = frozenset(key for key in _VRRP_ALIASES if "vrrp" in key) | {
 _NETWORK_VALUE_FIELDS = {
     "ip_address", "ip_addresses", "mac_address", "default_gateway", "connected_subnet", "oper_state",
 }
+_NEXT_HOP_LABELS = {"default_route_next_hop", "default_route_via", "route_next_hop", "next_hop_is"}
+_INTERFACE_PART_FIELDS = {
+    "INTERFACE_ADDRESS": {"ip_address", "ip_addresses"},
+    "INTERFACE_MAC": {"mac_address"},
+    "INTERFACE_STATE": {
+        "oper_state", "admin_state", "physical_state", "protocol_state",
+        "physical_marker", "protocol_marker", "phy", "physical", "protocol",
+    },
+    "VRRP_INSTANCE": _VRRP_ALIASES.keys(),
+}
+
+
+def independent_assertion_parts(item: StructuralAssertion) -> Iterator[tuple[str, StructuralAssertion]]:
+    """Split only known field ownership groups; never decompose a routing or VRRP record."""
+    attrs = item.attributes or {}
+    if not attrs:
+        return
+    subject = item.subject
+    if item.kind == "relation":
+        if item.relation != "has_interface" or not item.target or len(item.subject.split()) != 1:
+            return
+        subject = item.target
+    elif sum(bool(attrs.keys() & fields) for fields in _INTERFACE_PART_FIELDS.values()) <= 1:
+        return
+    for fact, fields in _INTERFACE_PART_FIELDS.items():
+        chosen = {key: value for key, value in attrs.items() if key in fields}
+        if chosen:
+            yield fact, item.model_copy(update={
+                "subject": subject, "target": None, "relation": None, "attributes": chosen,
+            })
 
 
 def _mac(value: JsonValue) -> str | None:
@@ -318,6 +348,9 @@ def commit_structural_assertion(
     permits: Callable[[ObservationRecord], bool], delegation_id: str,
     invocation: str, tool_call_id: str, item_index: int, material_cache: dict,
     advance_footprint: Callable[[tuple[ObservationRecord, ...]], InvestigationScope] | None = None,
+    bind_visible_version: Callable[[str], str] | None = None,
+    component: str | None = None,
+    interface_owner: str | None = None,
 ) -> dict[str, JsonValue]:
     """Evaluate an independently typed item; only successful graph deltas reach CAS."""
     if session.store is None:
@@ -356,30 +389,80 @@ def commit_structural_assertion(
 
     def locate(subject: str) -> TopologyObjectRef:
         if subject.startswith("topology:"):
+            if "@" in subject and bind_visible_version is not None:
+                subject = bind_visible_version(subject)
             if subject not in visible_refs or subject not in original.nodes:
                 raise IncompleteObjectIdentity(ObjectType.DEVICE, frozenset({"visible_ref"}))
             ref = original.nodes[subject].object
             if not object_within_devices(ref, devices, known_devices=known) or not real_device(_owner(ref)):
                 raise IncompleteObjectIdentity(ObjectType.DEVICE, frozenset({"observed_owner"}))
             return ref
+        parts = subject.split()
+        if len(parts) == 2 and real_device(parts[0].upper()):
+            device, name = parts
+            # This shorthand reuses an existing object only. It never creates an
+            # interface or guesses a type, routing context, or remote owner.
+            matches = [
+                row.object for ref in visible_refs if (row := original.nodes.get(ref)) is not None
+                and _owner(row.object) == device.upper()
+                and object_within_devices(row.object, devices, known_devices=known)
+                and any(row.object.identity.get(key) == name for key in ("name", "local_id"))
+            ]
+            if len(matches) == 1:
+                return matches[0]
+            raise ValueError("nonunique or unavailable local object name")
         ref = _locator(subject)
         if not real_device(_owner(ref)):
             raise IncompleteObjectIdentity(ObjectType.DEVICE, frozenset({"observed_owner"}))
         return ref
 
+    def locator_hint(value: str) -> str:
+        try:
+            ip_network(value, strict=False)
+        except ValueError:
+            if value.startswith("topology:"):
+                return "Use an exact current node reference from Workbench or explore, not an edge or stale version."
+            return ("Use a device, a uniquely visible 'DEVICE OBJECT_NAME', or an explicit "
+                    "'DEVICE OBJECT_TYPE OBJECT_NAME' (for example, 'DEVICE interface Vlanif100').")
+        return ("An address or prefix alone does not identify a topology object. "
+                "A missing route is a statement about a scoped routing table, not a link to a prefix. "
+                "Keep it as an observation or unresolved finding if it cannot be represented here.")
+
     try:
         left = locate(item.subject)
     except (ValueError, ContractViolation):
         return _failure("AMBIGUOUS_SUBJECT", "STRUCTURAL_SUBJECT_UNRESOLVED", "subject",
-                        "Identify the device and named object, or use a visible node.")
+                        locator_hint(item.subject))
+    if component in _INTERFACE_PART_FIELDS and (
+        left.object_type != ObjectType.INTERFACE
+        or interface_owner is not None and _owner(left) != interface_owner
+    ):
+        return _failure("AMBIGUOUS_SUBJECT", "STRUCTURAL_INTERFACE_OWNER_REQUIRED", "subject")
+    route_parts = component == "ROUTE_PARTS" and item.relation in _NEXT_HOP_LABELS
     right = None
     if item.kind == "relation":
         try:
             assert item.target is not None
             right = locate(item.target)
         except (ValueError, ContractViolation):
-            return _failure("AMBIGUOUS_SUBJECT", "STRUCTURAL_SUBJECT_UNRESOLVED", "target",
-                            "Identify the other device and named object, or use a visible node.")
+            # A reported next-hop address has no ownership dependency. Only
+            # an explicit address placeholder can be omitted here; never
+            # bypass an invalid device, unknown node, or stale version.
+            if not route_parts or not isinstance(hop := (item.attributes or {}).get("next_hop"), str) or (
+                item.target not in {hop, f"unknown {hop}"}
+            ):
+                return _failure("AMBIGUOUS_SUBJECT", "STRUCTURAL_SUBJECT_UNRESOLVED", "target",
+                                locator_hint(item.target))
+
+    def unavailable_source(field: str, ref: str) -> dict[str, JsonValue]:
+        hint = (
+            "This is an observation lookup reference, not the evidence for this item. "
+            "Use the matching window's evidence_ref/source_ref, or use look to restore the relevant range."
+            if ref.startswith("obs:") else
+            "Use a current, delivered normalized fact or an evidence_ref/source_ref for the supporting "
+            "stdout window. If it is not visible, use look to retrieve it before citing."
+        )
+        return _failure("SOURCE_NOT_AUTHORIZED", "STRUCTURAL_SOURCE_UNAVAILABLE", field, hint)
 
     for index, ref in enumerate(item.basis_refs):
         field = f"basis_refs[{index}]"
@@ -389,17 +472,17 @@ def commit_structural_assertion(
             except (ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
                 if str(exc).partition(":")[0] in _HARD_SOURCE_ERRORS:
                     raise
-                return _failure("SOURCE_NOT_AUTHORIZED", "STRUCTURAL_SOURCE_UNAVAILABLE", field)
+                return unavailable_source(field, ref)
             if not selected or any(
                 roots.get(row.observation_id) != row or not current(row) for row, *_ in selected
             ):
-                return _failure("SOURCE_NOT_AUTHORIZED", "STRUCTURAL_SOURCE_UNAVAILABLE", field)
+                return unavailable_source(field, ref)
             windows[ref] = selected
             snapshots[ref] = tuple(sorted({row.observation_id for row, *_ in selected}))
             continue
         record = active.get(ref)
         if ref not in delivered_evidence or record is None or record.fact.get("kind") == "raw_cli":
-            return _failure("SOURCE_NOT_AUTHORIZED", "STRUCTURAL_SOURCE_UNAVAILABLE", field)
+            return unavailable_source(field, ref)
         sources = tuple(sorted(source_observation_ids((record,))))
         if (
             not record.fact or not sources or not all(current(roots.get(root)) for root in sources)
@@ -407,14 +490,14 @@ def commit_structural_assertion(
                 before_epochs.config_epoch, before_epochs.state_epoch,
             )
         ):
-            return _failure("SOURCE_NOT_AUTHORIZED", "STRUCTURAL_SOURCE_UNAVAILABLE", field)
+            return unavailable_source(field, ref)
         raw_digest = record.fact.get("stdout_digest") or record.fact.get("archive_digest")
         if raw_digest is not None and (
             access is None or not isinstance(raw_digest, str)
             or not access.permits_topology_window(record.observation_id, raw_digest)
             or record.fact.get("archive_digest") is not None and not access.projection_is_current(record)
         ):
-            return _failure("SOURCE_NOT_AUTHORIZED", "STRUCTURAL_SOURCE_UNAVAILABLE", field)
+            return unavailable_source(field, ref)
         snapshots[ref] = sources
 
     def local_basis(ref: TopologyObjectRef) -> tuple[str, ...]:
@@ -508,6 +591,99 @@ def commit_structural_assertion(
         if consume:
             used.update(selected)
         return True
+
+    def check_sources(tx: "DomainTransaction") -> None:
+        if (
+            session.case != before_case or session.scope != before_scope or session.epochs != before_epochs
+            or session.allow_model_raw_output != before_raw
+        ):
+            raise ContractViolation("STRUCTURAL_CONTEXT_CHANGED")
+        if tx.get(graph.case_id) != before_case:
+            raise ContractViolation("STRUCTURAL_CONTEXT_CHANGED")
+        cited_evidence = {ref: active[ref] for ref in snapshots if ref in active}
+        session.require_current_read_context(tx, tuple(cited_evidence))
+        if cited_evidence and {
+            row.evidence_id: row for row in tx.evidence(graph.case_id) if row.evidence_id in cited_evidence
+        } != cited_evidence:
+            raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")
+        for ref, ids in snapshots.items():
+            if tx.invalidations(graph.case_id, ref) or any(
+                tx.observation(graph.case_id, oid) != roots[oid] or not current(roots[oid]) for oid in ids
+            ):
+                raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")
+        if access is not None and windows:
+            for ref, selected in windows.items():
+                if access.scoping_assertion_windows((ref,), material_cache, recheck_only=True) != selected:
+                    raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")
+
+    if route_parts:
+        attributes = item.attributes or {}
+        prefix, hop = attributes.get("prefix"), attributes.get("next_hop")
+        if left.object_type not in {ObjectType.DEVICE, ObjectType.INTERFACE} or (
+            not isinstance(prefix, str) or not isinstance(hop, str)
+        ):
+            return {"status": "NO_VERIFIED_PARTS"}
+        try:
+            prefix, hop = str(ip_network(prefix, strict=False)), str(ip_address(hop))
+        except ValueError:
+            return {"status": "NO_VERIFIED_PARTS"}
+        refs = []
+        parts = []
+
+        def reuse(fact: str, candidates: list[tuple[str, set[str]]], failure: str) -> None:
+            ids = {key for key, _ in candidates}
+            if len(ids) != 1:
+                parts.append({"fact": fact, "outcome": "REJECTED", "code": failure})
+                return
+            refs.append(next(iter(ids)))
+            matched = set().union(*(basis for _, basis in candidates))
+            parts.append({"fact": fact, "outcome": "ALREADY_EXISTS",
+                          "basis_indices": [i for i, ref in enumerate(item.basis_refs) if ref in matched]})
+
+        reports = []
+        egress = attributes.get("egress", attributes.get("out_interface"))
+        context = attributes.get("routing_context")
+        coherent_egress = True
+        if left.object_type == ObjectType.INTERFACE:
+            if egress is not None and egress != left.identity.get("name"):
+                coherent_egress = False
+            egress = left.identity.get("name")
+        for ref in visible_refs if coherent_egress else ():
+            edge = original.edges.get(ref)
+            if edge is None or not isinstance(route := edge.target, RouteNextHopRef) or (
+                route.observer != _owner(left) or route.prefix != prefix or route.next_hop != hop
+                or egress is not None and route.out_interface != egress
+                or context is not None and route.routing_context != context
+            ):
+                continue
+            basis: set[str] = set()
+            if any(qualified_parser(src, consume=False, matched=basis) for src in edge.sources):
+                reports.append((ref, basis))
+        reuse("LOCAL_RIB", reports, "STRUCTURAL_LOCAL_ROUTE_UNSUPPORTED")
+        if right is not None and right.object_type == ObjectType.INTERFACE:
+            owners = []
+            if (node := original.nodes.get(graph.node_id(right))) is not None and node.id in visible_refs:
+                points = [("reported_ip_prefix", node.attributes.get("reported_ip_prefix"))]
+                addresses = node.attributes.get("ip_addresses")
+                if (isinstance(addresses, list) and len(addresses) == 1
+                        and len(node.attribute_sources.get("ip_addresses", ())) == 1):
+                    points.append(("ip_addresses", addresses[0]))
+                # Do not attribute a member of a merged multi-address list
+                # to an unrelated source for that list.
+                for field, value in points:
+                    if ((fields := _address_fields(value)) is None
+                            or fields["address"].partition("/")[0] != hop):
+                        continue
+                    basis = set()
+                    if any(qualified_parser(src, consume=False, matched=basis)
+                           for src in node.attribute_sources.get(field, ())):
+                        owners.append((node.id, basis))
+            reuse("REMOTE_ADDRESS", owners, "STRUCTURAL_REMOTE_ADDRESS_BASIS_REQUIRED")
+        if not refs:
+            return {"status": "NO_VERIFIED_PARTS"}
+        with session.store.transaction(write=False) as tx:
+            check_sources(tx)
+        return {"status": "PARTIAL", "parts": parts, "topology_refs": refs}
 
     def cited_interface_state(field: str, value: JsonValue) -> bool:
         # A second brief table may have replaced the original attribute source.
@@ -763,7 +939,11 @@ def commit_structural_assertion(
             try:
                 require_relation_endpoints(relation, left, right)
             except ValueError:
-                return _failure("INVALID_RELATION", "STRUCTURAL_RELATION_ENDPOINTS", "relation")
+                return _failure("INVALID_RELATION", "STRUCTURAL_RELATION_ENDPOINTS", "relation",
+                                ("ROUTE_NEXT_HOP reports a scoped RIB next hop, not a remote interface. "
+                                 "Reuse the existing route report; matching addresses do not prove "
+                                 "ownership. Cite independent adjacency evidence to establish it.")
+                                if relation == NetworkRelationType.ROUTE_NEXT_HOP else None)
 
     def default_gateway() -> tuple[set[str], dict[str, tuple[JsonValue, set[str]]]] | dict[str, JsonValue]:
         if (
@@ -1024,12 +1204,31 @@ def commit_structural_assertion(
         vrrp_owner, vrrp_updates = verified
         left = vrrp_owner.object
     route_checks: list[tuple[RouteObservation, tuple[str, ...], tuple[str, ...]]] = []
+
+    def link_issue() -> dict[str, JsonValue] | None:
+        assert right is not None
+        if not reason():
+            return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_RELATION_LINK_REQUIRED", "reason",
+                            "Explain how the cited observations connect the subject and target.")
+        missing = [field for field, obj in (("subject", left), ("target", right))
+                   if not any(explicit(obj, ref, existence=False) for ref in snapshots)]
+        if not missing:
+            return None
+        sides = " and ".join(missing)
+        detail = f"The cited material does not identify the {sides}. Cite delivered evidence for that endpoint."
+        if label == "default_route_next_hop":
+            detail += (" A local route establishes a reported next-hop address, not remote ownership. "
+                       "Use explore to reuse the route report; keep the remote owner unresolved unless supported.")
+        return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_RELATION_LINK_REQUIRED", "basis_refs", detail)
+
     if item.kind == "relation":
         assert right is not None
         lnode, rnode = ensure(left), ensure(right)
         if lnode is None or rnode is None:
             return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_ENDPOINT_NOT_ESTABLISHED",
-                            "subject" if lnode is None else "target")
+                            "subject" if lnode is None else "target",
+                            "Use an existing visible object or cite evidence that establishes this endpoint. "
+                            "A separate failed assertion cannot establish it for this item.")
         if not local_basis(left) and not local_basis(right):
             return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_RELATION_SOURCE_SCOPE", "basis_refs")
         if relation is None:
@@ -1067,10 +1266,8 @@ def commit_structural_assertion(
                 if not reason():
                     return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_RELATION_LINK_REQUIRED", "reason",
                                     "Explain what ties these endpoints together in the cited material.")
-            elif not reason() or not all(
-                any(explicit(obj, ref, existence=False) for ref in snapshots) for obj in (left, right)
-            ):
-                return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_RELATION_LINK_REQUIRED", "basis_refs")
+            elif (issue := link_issue()) is not None:
+                return issue
             try:
                 scope = left.scope if isinstance(left, OpenTopologyObject) else {}
                 right_scope = right.scope if isinstance(right, OpenTopologyObject) else {}
@@ -1092,10 +1289,8 @@ def commit_structural_assertion(
                 if existing is None or not any(qualified_parser(entry) for entry in existing.sources):
                     return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_RULE_NO_MATCH", "basis_refs")
                 entity = existing
-            elif not reason() or not all(
-                any(explicit(obj, ref, existence=False) for ref in snapshots) for obj in (left, right)
-            ):
-                return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_RELATION_LINK_REQUIRED", "basis_refs")
+            elif (issue := link_issue()) is not None:
+                return issue
             else:
                 entity = graph.put_edge(relation, lnode.id, rnode.id, source(snapshots))
     else:
@@ -1428,28 +1623,8 @@ def commit_structural_assertion(
     }
 
     def check(tx: "DomainTransaction") -> None:
-        if (
-            session.case != before_case or session.scope != before_scope or session.epochs != before_epochs
-            or session.allow_model_raw_output != before_raw
-        ):
-            raise ContractViolation("STRUCTURAL_CONTEXT_CHANGED")
-        if tx.get(graph.case_id) != before_case:
-            raise ContractViolation("STRUCTURAL_CONTEXT_CHANGED")
-        cited_evidence = {ref: active[ref] for ref in snapshots if ref in active}
-        session.require_current_read_context(tx, tuple(cited_evidence))
-        if cited_evidence and {
-            row.evidence_id: row for row in tx.evidence(graph.case_id) if row.evidence_id in cited_evidence
-        } != cited_evidence:
-            raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")
-        for ref, ids in snapshots.items():
-            if tx.invalidations(graph.case_id, ref) or any(
-                tx.observation(graph.case_id, oid) != roots[oid] or not current(roots[oid]) for oid in ids
-            ):
-                raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")
+        check_sources(tx)
         if access is not None and windows:
-            for ref, selected in windows.items():
-                if access.scoping_assertion_windows((ref,), material_cache, recheck_only=True) != selected:
-                    raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")
             for route, locations, _ in route_checks:
                 if access.scoping_route_support(
                     tuple(windows), route, _owner(left), material_cache, recheck_only=True,
@@ -1480,6 +1655,7 @@ def commit_structural_assertion(
     session.trace.append("scoping_structural_assertion_committed", {
         "invocation": invocation, "tool_call_id": tool_call_id, "delegation_id": delegation_id,
         "index": item_index, "case_revision": successor.revision, "status": "COMMITTED",
+        **({"component": component} if component is not None else {}),
         "topology_refs": changed, "changes": changes, "assurance": assurance,
     }, commit=persist)
     session.case, session.network_context, session.scope = successor, graph, scope

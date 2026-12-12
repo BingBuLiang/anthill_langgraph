@@ -718,7 +718,7 @@ class OpenAIStructuredModel:
                         sent_messages, explicit_native=delivery.explicit_native,
                     ),
                 })
-                delivery.acknowledge(sent_messages)
+                delivery.acknowledge(sent_messages, projected=wire_messages)
                 confirming = False
             if completion_usage := getattr(completion, "usage", None):
                 usage = _usage_tokens(completion_usage)

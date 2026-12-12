@@ -92,6 +92,7 @@ async def test_actual_native_validation_feedback_and_parser_reuse(tmp_path, monk
         assert result["status"] == "PARTIAL"
         require, invalid, missing = result["results"]
         assert missing["index"] == 2 and missing["code"] == "REFERENCE_NOT_FOUND"
+        assert missing["field_path"] == "basis_refs[0]"
         assert "E999999" in missing["detail"] and "visible references" in missing["detail"]
         assert require["index"] == 0 and require["outcome"] == "ALREADY_EXISTS"
         assert require["assurance"] == "DETERMINISTIC"

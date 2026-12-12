@@ -86,12 +86,12 @@ def transaction(tmp_path):
         [window] = [window for window in windows if window['observation_id'] == row.observation_id]
         return "receipt:" + window["receipt_id"]
 
-    def submit(item, index=0, *, visible=None, material_cache=None):
+    def submit(item, index=0, *, visible=None, material_cache=None, call_id="producer-1"):
         return commit_structural_assertion(
             session, validate_structural_assertion(item), access=access, delivered_evidence=(),
             visible_refs=() if visible is None else visible, devices=frozenset({A, B}),
             permits=lambda row: row.device in {A, B}, delegation_id="fixture",
-            invocation="fixture:assert", tool_call_id="producer-1", item_index=index,
+            invocation="fixture:assert", tool_call_id=call_id, item_index=index,
             material_cache={} if material_cache is None else material_cache,
         )
 
@@ -241,3 +241,21 @@ def test_bare_subject_only_resolves_a_permitted_inventory_device(transaction):
     assert device.object.object_type == "DEVICE" and device.object.identity == {"device": A}
     assert submit({"subject": f"{A} interface eth0", "basis_refs": [ref]})["status"] == "COMMITTED"
     assert {n.object.object_type for n in session.network_context.nodes.values()} == {"DEVICE", "INTERFACE"}
+
+
+def test_two_word_locator_reuses_only_a_unique_visible_object(transaction):
+    session, deliver, submit = transaction
+    evidence = deliver("named", A, "Local interface eth0 and the holdoff publisher eth0 report ready.\n")
+    named = {"subject": f"{A} eth0", "basis_refs": [evidence],
+             "reason": "The source names this local object."}
+    assert submit(named)["code"] == "STRUCTURAL_SUBJECT_UNRESOLVED"
+    assert submit({**named, "subject": f"{A} interface eth0"}, index=1)["status"] == "COMMITTED"
+    visible = set(session.network_context.nodes)
+    assert submit(named, index=2)["code"] == "STRUCTURAL_SUBJECT_UNRESOLVED"
+    assert submit(named, index=3, visible=visible)["status"] == "NO_CHANGE"
+    opened = submit({**named, "subject": f"{A} holdoff_publisher eth0"}, call_id="producer-2")
+    assert opened["status"] == "COMMITTED"
+    previous = session.case.revision
+    ambiguous = submit(named, index=1, visible=session.network_context.nodes, call_id="producer-2")
+    assert ambiguous["code"] == "STRUCTURAL_SUBJECT_UNRESOLVED"
+    assert session.case.revision == previous

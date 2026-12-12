@@ -1520,15 +1520,22 @@ async def investigate_structure(
                         hard_stop = "SCOPING_ASSERTION_CONTEXT_FAILED"
                         stopped_item = "NOT_EXECUTED"
                         break
+                    basis_index = None
                     try:
-                        if delivery.resolve_material and isinstance(raw_item, dict):
-                            raw_item = delivery.resolve_material(raw_item)
+                        if (delivery.resolve_material and isinstance(raw_item, dict)
+                                and isinstance(raw_basis := raw_item.get("basis_refs"), list)):
+                            resolved_basis = []
+                            for basis_index, ref in enumerate(raw_basis):
+                                resolved = delivery.resolve_material({"basis_refs": [ref]})
+                                resolved_basis.append(resolved["basis_refs"][0])
+                            raw_item = {**raw_item, "basis_refs": resolved_basis}
                         item = validate_structural_assertion(raw_item)
                     except ModelCallFailed as exc:
                         mechanical_error = True
                         result = StructuralAssertionOutcome(
                             index=index, outcome="INVALID_ARGUMENTS", code=exc.code,
-                            field_path=f"assertions[{index}].basis_refs", detail=exc.detail[0]["message"],
+                            field_path=f"basis_refs[{basis_index}]" if basis_index is not None else "basis_refs",
+                            detail=exc.detail[0]["message"],
                         )
                     except ValueError as exc:
                         mechanical_error = True
@@ -1538,6 +1545,37 @@ async def investigate_structure(
                             # The pass registers committed refs before this separate
                             # private record append. The SQLite commit is authoritative.
                             actual = submit_item(item, index)
+                            # A raw capture locator has no citation authority.
+                            # Suggest only windows from that same observation
+                            # actually presented in this request; never substitute.
+                            if actual.get("code") == "STRUCTURAL_SOURCE_UNAVAILABLE" and (
+                                match := fullmatch(r"basis_refs\[(\d+)\]", str(actual.get("field_path")))
+                            ) and delivery.resolve_material and (
+                                rendered := delivery.rendered_workbench()
+                            ) is not None:
+                                from anthill.diagnosis.agents.workbench import material_ranges
+
+                                wrong = item.basis_refs[int(match[1])]
+                                observation = (wrong[3:-8] if wrong.startswith("ev:obs:")
+                                               and wrong.endswith(":raw-cli") else wrong)
+                                if observation.startswith("obs:"):
+                                    candidates = []
+                                    for row in material_ranges(rendered):
+                                        ref, citation = row.get("ref"), row.get("evidence_ref")
+                                        if (not isinstance(ref, str)
+                                                or not isinstance(citation, str)
+                                                or not fullmatch(r"E[0-9]+", citation)
+                                                or row.get("stream") != "stdout"):
+                                            continue
+                                        resolved = delivery.resolve_material({"observation_id": ref})
+                                        if resolved["observation_id"] == observation:
+                                            candidates.append(citation)
+                                    if candidates:
+                                        shown = ", ".join(dict.fromkeys(candidates[:3]))
+                                        actual["detail"] = (
+                                            "This observation lookup reference is not citable. For the same observation, "
+                                            f"choose the delivered window that covers your claim: {shown}."
+                                        )
                             try:
                                 result = StructuralAssertionOutcome.model_validate({"index": index, **actual})
                             except (ValidationError, ValueError):
@@ -1568,7 +1606,7 @@ async def investigate_structure(
                             hard_stop = "SCOPING_ASSERTION_COMMIT_FAILED"
                             stopped_item = "SYSTEM_FAILURE"
                             break
-                    committed_knowledge |= result.outcome == "WRITTEN"
+                    committed_knowledge |= bool(result.changes)
                     if record(
                         "structure_item_outcome",
                         {"result": result.model_dump(mode="json", exclude_none=True)},
@@ -1607,7 +1645,9 @@ async def investigate_structure(
                     })
                     return None, hard_stop, calls, trigger
                 passed = sum(row.outcome in {"WRITTEN", "ALREADY_EXISTS"} for row in outcomes)
-                status = "COMPLETED" if passed == count else "PARTIAL" if passed else "REJECTED"
+                status = ("COMPLETED" if passed == count else
+                          "PARTIAL" if passed or any(row.outcome == "PARTIAL" for row in outcomes)
+                          else "REJECTED")
                 try:
                     aggregate = structural_assertion_result(status, outcomes)
                 except (ValidationError, ValueError):
@@ -1617,7 +1657,7 @@ async def investigate_structure(
                     return None, "SCOPING_INTERACTION_RECORD_FAILED", calls, trigger
                 audit("scoping_tool_result", {
                     "invocation": invocation, "tool_call_id": tool_id, "status": status,
-                    "committed_items": sum(row.outcome == "WRITTEN" for row in outcomes),
+                    "committed_items": sum(bool(row.changes) for row in outcomes),
                 })
                 if status != "COMPLETED":
                     update_issue = {"code": "SCOPING_ASSERTIONS_NOT_ALL_COMMITTED", "status": status}
