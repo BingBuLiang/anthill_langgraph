@@ -38,11 +38,13 @@ from anthill.ctbench.session import CTBenchEnvironment
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import model_delivery, verification_model_call
 from anthill.entrypoints.pipeline import (
+    config_enabled,
     deepseek_thinking_enabled,
     load_pipeline_config,
     diagnosis_enabled,
     trace_action_tags_enabled,
 )
+from anthill.diagnosis.agents.structured import CASE_MODEL_SECONDS
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.raw_outputs import RawOutputStore
@@ -57,7 +59,33 @@ REPLAY_GUIDANCE = (
 CONCLUDE_GUIDANCE = (
     " For respond with complete, fill each anchor with the fields required by the public question."
 )
+DEFAULT_CASE_CALL_LIMIT = 70
 SCOPING_REQUEST_LIMIT = 8
+
+
+def _positive_int(config: dict[str, str | None], key: str, default: int) -> int:
+    if key not in config:
+        return default
+    value = (config[key] or "").strip()
+    if not re.fullmatch(r"[0-9]+", value) or int(value) < 1:
+        raise ValueError(f"{key} must be a positive integer.")
+    return int(value)
+
+
+def _configure_case(args: argparse.Namespace, config: dict[str, str | None]) -> None:
+    for name in ("archive_sdk", "topology_show"):
+        if getattr(args, name) is None:
+            setattr(args, name, config_enabled(config, f"CTBENCH_{name.upper()}", False))
+    if args.probe or args.scoping_only:
+        return
+    args.case_call_limit = _positive_int(config, "CTBENCH_CASE_CALL_LIMIT", DEFAULT_CASE_CALL_LIMIT)
+    args.case_timeout_seconds = _positive_int(config, "CTBENCH_CASE_TIMEOUT_SECONDS", CASE_MODEL_SECONDS)
+    args.no_case_call_limit = args.no_case_call_limit or not config_enabled(
+        config, "CTBENCH_CASE_CALL_LIMIT_ENABLED", True,
+    )
+    args.no_case_deadline = args.no_case_deadline or not config_enabled(
+        config, "CTBENCH_CASE_DEADLINE_ENABLED", True,
+    )
 
 
 def _configure_scoping(args: argparse.Namespace, config: dict[str, str | None]) -> None:
@@ -72,16 +100,10 @@ def _configure_scoping(args: argparse.Namespace, config: dict[str, str | None]) 
     if (args.scoping_only or args.scoping_research or args.scoping_wide_topology) and args.probe:
         raise ValueError("Scoping-only or research cannot be combined with probe.")
 
-    args.scoping_request_limit = SCOPING_REQUEST_LIMIT
-    if args.scoping_research and "scoping_research_max_requests" in config:
-        value = config["scoping_research_max_requests"]
-        try:
-            limit = int(value or "")
-        except ValueError:
-            limit = 0
-        if limit < 1:
-            raise ValueError("scoping_research_max_requests must be a positive integer.")
-        args.scoping_request_limit = limit
+    args.scoping_request_limit = (
+        _positive_int(config, "scoping_research_max_requests", SCOPING_REQUEST_LIMIT)
+        if args.scoping_research else SCOPING_REQUEST_LIMIT
+    )
 
 
 def _configure_verification(args: argparse.Namespace, config: dict[str, str | None]) -> None:
@@ -269,7 +291,7 @@ async def _diagnose(
     config: dict[str, str | None], environment: CTBenchEnvironment, case_prefix: str,
     *, scoping_only: bool = False, scoping_research: bool = False, scoping_limits: ScopingLimits = INITIAL_SCOPING_LIMITS,
     quotas=DEFAULT_QUOTAS, wall_time_seconds: int = 600, stage_transport=None,
-    case_deadline_enabled: bool = True,
+    case_deadline_enabled: bool = True, case_timeout_seconds: int | None = None,
     gda_instructions: str | None = None,
     verification_research: bool | None = None,
 ) -> CaseRunResult:
@@ -305,7 +327,7 @@ async def _diagnose(
         allow_model_raw_output=True, model_factory=backend,
         scoping_only=scoping_only, scoping_research=scoping_research, scoping_limits=scoping_limits,
         quotas=quotas, wall_time_seconds=wall_time_seconds,
-        case_deadline_enabled=case_deadline_enabled,
+        case_deadline_enabled=case_deadline_enabled, case_timeout_seconds=case_timeout_seconds,
         verification_research=verification_research,
         trace_action_tags=trace_action_tags_enabled(config),
     )
@@ -355,6 +377,11 @@ async def run(
 
     show_action_tags = trace_action_tags_enabled(config)
     db_path = directory / "state.sqlite3"
+    quotas = dict(DEFAULT_QUOTAS)
+    if not getattr(args, "scoping_only", False):
+        quotas[BudgetResource.LLM_CALL] = (
+            None if getattr(args, "no_case_call_limit", False) else args.case_call_limit
+        )
     result = await _diagnose(
         args, case, SQLiteDomainStore(db_path), config, environment, case_prefix,
         scoping_only=getattr(args, "scoping_only", False),
@@ -362,9 +389,9 @@ async def run(
         scoping_research=getattr(args, "scoping_research", False) and args.scoping_only,
         scoping_limits=_initial_scoping_limits(args),
         verification_research=getattr(args, "verification_research", None),
-        quotas=({**DEFAULT_QUOTAS, BudgetResource.LLM_CALL: None}
-                if getattr(args, "no_case_call_limit", False) else DEFAULT_QUOTAS),
+        quotas=quotas,
         case_deadline_enabled=not getattr(args, "no_case_deadline", False),
+        case_timeout_seconds=getattr(args, "case_timeout_seconds", None),
     )
     answer = result.rendered_answer if result.diagnostic_decision == "complete" else None
     (directory / f"{directory.name}.json").write_text(
@@ -399,14 +426,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--server", default="http://127.0.0.1:8030")
     parser.add_argument("--dotenv", type=Path, default=root / ".env")
     parser.add_argument("--run-dir", type=Path)
-    parser.add_argument("--topology-show", action="store_true",
+    parser.add_argument("--topology-show", action=argparse.BooleanOptionalAction,
                         help="Export the committed Topology Pool as JSON and SVG in the run directory")
-    parser.add_argument("--archive-sdk", action="store_true",
+    parser.add_argument("--archive-sdk", action=argparse.BooleanOptionalAction,
                         help="Keep private, redacted SDK HTTP samples in the fresh run directory")
     parser.add_argument("--scoping-only", action="store_true",
                         help="Save the production Scoping handoff and SDK audit, then stop")
     parser.add_argument("--no-case-call-limit", action="store_true",
-                        help="Disable the Case-wide LLM call count limit for end-to-end CTBench.")
+                        help="Disable the end-to-end LLM call limit set by CTBENCH_CASE_CALL_LIMIT.")
     parser.add_argument("--no-case-deadline", action="store_true",
                         help="Disable the Case-wide deadline, not per-operation or role timeouts.")
     parser.add_argument("--model")
@@ -414,10 +441,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--probe", nargs=2, metavar=("DEVICE", "COMMAND"))
     parser.add_argument("--search", help="Search the archived stdout in probe mode")
     args = parser.parse_args(argv)
-    if args.probe and args.topology_show:
-        parser.error("--topology-show requires a diagnosis run, not --probe")
     try:
         config = load_pipeline_config(args.dotenv)
+        _configure_case(args, config)
+        if args.probe and args.topology_show:
+            parser.error("--topology-show requires a diagnosis run, not --probe")
         _configure_scoping(args, config)
         _configure_verification(args, config)
         if (args.no_case_call_limit or args.no_case_deadline) and (args.probe or args.scoping_only):

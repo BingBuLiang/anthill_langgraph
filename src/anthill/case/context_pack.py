@@ -9,7 +9,7 @@ from typing import Literal, Protocol
 
 from pydantic import JsonValue
 
-from anthill.case.budget import BudgetLedger, wire_balance
+from anthill.case.budget import BudgetLedger
 from anthill.case.intent import derive_network_intents
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import ObjectRef
@@ -55,6 +55,9 @@ from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 # P0-2 按需明细的条目上限：比默认 `limit` 更宽，但仍是有界投影，绝不整块塞进 Pack。
 EVIDENCE_DETAIL_LIMIT = 200
+_CONNECTION_RELATIONS = {
+    "ROUTE_NEXT_HOP", "PHYSICAL_LINK", "NEIGHBOR_REPORTED", "REFERENCE_BINDING", "REPORTED_CONNECTIVITY",
+}
 
 
 class ContextPackEvidence(Protocol):
@@ -78,6 +81,7 @@ def build_context_pack(
     observations: Sequence[ObservationRecord] = (),
     relation_projection: TopologySelection | None = None,
     research_topology: bool = False,
+    focus_handoff: bool = False,
     show_reference_associations: bool = False,
     prioritize_connection_ports: bool = False,
     acquired_topology: Collection[str] = (),
@@ -153,6 +157,33 @@ def build_context_pack(
         )
 
     visible_groups = selected_groups if research_topology else selected_groups[:limit]
+    # A device match alone can fan out to every local port. Narrow the
+    # handoff only when an authorized object matches a more specific task hint.
+    # Keep the full exploration view and the underlying Pool intact.
+    node_candidates = projection.nodes
+    if focus_handoff and research_topology and specific_topology_hints:
+        focused_objects = {
+            object_fingerprint(node.object) for node in projection.nodes
+            if specific_topology_hints & _selection_tokens(node.object)
+        }
+        if focused_objects:
+            visible_groups = [
+                group for group in visible_groups
+                if group.summary.id in requested_relations
+                or group.summary.relation_type in _CONNECTION_RELATIONS
+                or _has_relation_conflict(group)
+                or any(object_fingerprint(obj) in focused_objects
+                       for obj in (group.summary.source_object, group.summary.target_object))
+            ]
+            focused_objects.update(
+                object_fingerprint(obj) for group in visible_groups
+                for obj in (group.summary.source_object, group.summary.target_object)
+            )
+            node_candidates = tuple(
+                node for node in projection.nodes
+                if node.id in requested_relations or object_fingerprint(node.object) in focused_objects
+                or (node.object.object_type == "DEVICE" and hints & _selection_tokens(node.object))
+            )
     relations = tuple(
         edge_detail(
             sorted(
@@ -178,8 +209,7 @@ def build_context_pack(
         connection_ports.update(
             object_fingerprint(endpoint)
             for row in relations[:4]
-            if row.relation_type in {"ROUTE_NEXT_HOP", "PHYSICAL_LINK", "NEIGHBOR_REPORTED",
-                                     "REFERENCE_BINDING", "REPORTED_CONNECTIVITY"}
+            if row.relation_type in _CONNECTION_RELATIONS
             for endpoint in (row.source_object, row.target_object)
             if getattr(endpoint, "object_type", None) == "INTERFACE"
         )
@@ -187,7 +217,7 @@ def build_context_pack(
             object_fingerprint(match.endpoint) for item in associations[:4] for match in item.matches
         )
     nodes = sorted(
-        projection.nodes,
+        node_candidates,
         key=lambda row: (
             row.id not in requested_relations,
             object_fingerprint(row.object) not in connection_ports,
@@ -393,7 +423,7 @@ def build_context_pack(
             edges=relations,
             reference_associations=tuple(associations[:4]),
             omitted_reference_associations=max(0, len(associations) - 4),
-            omitted_nodes=max(0, len(nodes) - limit),
+            omitted_nodes=len(projection.nodes) - min(len(nodes), limit),
             omitted_edges=(sum(any(row.source.applicability is RelationApplicability.CURRENT
                                    for row in group.rows) for group in projection.edges) - len(relations)
                            if research_topology else len(selected_groups) - len(relations)),

@@ -256,10 +256,8 @@ class OpenAIStructuredModel:
     def bind_case_budget(self, budget: BudgetLedger, deadline: float | None) -> None:
         self.budget = budget
         self._case_budget_bound = True
-        self._deadline = (
-            min(self._deadline, deadline)
-            if self._deadline is not None and deadline is not None else deadline
-        )
+        # The Host owns the bound Case deadline. The SDK default is for standalone use.
+        self._deadline = deadline
 
     def remaining_calls(self) -> int:
         return self.budget.available(BudgetResource.LLM_CALL)
@@ -355,7 +353,13 @@ class OpenAIStructuredModel:
         max_output_tokens = THINKING_MAX_OUTPUT_TOKENS if thinking else MAX_OUTPUT_TOKENS
         call = verification_model_call.get() if role == "diagnosis.verifier" else None
         left = self.remaining_seconds()
-        seconds = definition.max_seconds if left is None else min(definition.max_seconds, left)
+        limit = definition.max_seconds
+        if (
+            definition.handoff_timeout_seconds is not None
+            and tools and len(tools) == 1 and tools[0]["function"]["name"] == "handoff"
+        ):
+            limit = definition.handoff_timeout_seconds
+        seconds = limit if left is None else min(limit, left)
         if seconds <= 0:
             raise ModelCallFailed("LLM_CASE_DEADLINE")
         key = call.call_id if call else f"llm:{self._call_count + 1}"

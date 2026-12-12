@@ -111,3 +111,60 @@ async def test_cost_guard_blocks_the_second_real_sdk_transport_attempt(tmp_path,
                 await client.chat.completions.create(**args)
             assert "CTBENCH_CASE_COST_LIMIT" in str(blocked.value.__cause__)
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("key,value", [
+    ("CTBENCH_CASE_CALL_LIMIT", "0"), ("CTBENCH_CASE_CALL_LIMIT", "-1"),
+    ("CTBENCH_CASE_TIMEOUT_SECONDS", ""), ("CTBENCH_CASE_TIMEOUT_SECONDS", "0.5"),
+    ("CTBENCH_CASE_CALL_LIMIT_ENABLED", "off"), ("CTBENCH_CASE_DEADLINE_ENABLED", "maybe"),
+    ("CTBENCH_TOPOLOGY_SHOW", "2"), ("CTBENCH_ARCHIVE_SDK", "invalid"),
+])
+def test_invalid_case_config_fails_before_run(tmp_path, monkeypatch, capsys, key, value):
+    monkeypatch.delenv(key, raising=False)
+    config = tmp_path / "case.env"
+    config.write_text(f"{key}={value}\n")
+    directory = tmp_path / "run"
+    assert run_ctbench.main(["--dotenv", str(config), "--run-dir", str(directory)]) == 2
+    assert key in capsys.readouterr().err
+    assert not directory.exists()
+
+
+def test_case_env_overrides_and_guard(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "case.env"
+    config.write_text(
+        "CTBENCH_CASE_CALL_LIMIT=45\nCTBENCH_CASE_TIMEOUT_SECONDS=120\n"
+        "CTBENCH_TOPOLOGY_SHOW=true\nCTBENCH_ARCHIVE_SDK=true\n"
+        "CTBENCH_CASE_DEADLINE_ENABLED=false\nCTBENCH_CASE_CALL_LIMIT_ENABLED=false\n"
+        "verification_research=True\n"
+    )
+    monkeypatch.setenv("CTBENCH_CASE_CALL_LIMIT", "51")
+    monkeypatch.delenv("CTBENCH_MAX_MODEL_COST_USD", raising=False)
+    monkeypatch.setenv("ANTHILL_DIAGNOSE", "true")
+    base = ["--dotenv", str(config), "--no-topology-show", "--no-archive-sdk"]
+    with monkeypatch.context() as patch:
+        def check(args, *_args, **_kwargs):
+            assert not args.topology_show and not args.archive_sdk
+            assert args.no_case_call_limit and args.no_case_deadline
+            assert args.case_call_limit == 51 and args.case_timeout_seconds == 120
+            return 0
+
+        patch.setattr(run_ctbench, "_run_in_directory", check)
+        assert run_ctbench.main(base) == 0
+    assert run_ctbench.main([*base, "--run-dir", str(tmp_path / "run")]) == 2
+    assert "CTBENCH_MAX_MODEL_COST_USD" in capsys.readouterr().err
+
+
+def test_backend_respects_bound_case_deadline_beyond_standalone_default():
+    from time import monotonic
+
+    from anthill.case.budget import BudgetLedger
+    from anthill.case.diagnosis_trace import DiagnosisTrace
+    from anthill.contracts.enums import BudgetResource
+
+    model = run_ctbench.CTBenchModel(
+        DiagnosisTrace("case:custom-timeout", None), api_key="fixture", base_url="https://fixture.invalid/v1",
+        model="fixture", deepseek_thinking=False, replay_guidance="",
+    )
+    model.bind_case_budget(BudgetLedger({BudgetResource.LLM_CALL: 83}), monotonic() + 720)
+    assert 700 < model.remaining_seconds() <= 720
+    assert model.remaining_calls() == 83

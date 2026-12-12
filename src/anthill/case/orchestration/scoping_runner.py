@@ -551,6 +551,7 @@ class _ScopingPass:
                     evidence_delivered=self.delivered_evidence.update,
                     available=self.scoping_availability,
                     seconds=self.seconds,
+                    case_seconds=session.model_seconds,
                     audit=self.audit,
                     charge_model_call=self.charge_model_call if self.parent else None,
                     current_read_operations=self.read_operations,
@@ -635,7 +636,7 @@ class _ScopingPass:
         remaining = self.runner.model_calls_remaining()
         successor = session.case
         research_topology = self.initial and self.runner.session.wide_initial_topology
-        handoff_view = self.child_pack().topology if research_topology else None
+        handoff_view = self.child_pack(for_handoff=True).topology if research_topology else None
         result = build_scoping_result(
             delegation_id=self.delegation_id,
             goal=self.goal,
@@ -1719,7 +1720,7 @@ class _ScopingPass:
             if session.case.task.can_read(device)
         }
 
-    def child_pack(self, *, take_skill_feedback: bool = False) -> ContextPack:
+    def child_pack(self, *, take_skill_feedback: bool = False, for_handoff: bool = False) -> ContextPack:
         session = self.runner.session
         observed = {
             row.observation_id for row in session.committed_observations[self.first_observation :]
@@ -1739,6 +1740,7 @@ class _ScopingPass:
             focus_refs = focus_refs | self.topology_refs
         return self.runner.projector.pack(
             focus_goal,
+            for_handoff=for_handoff,
             relation_refs=tuple(sorted(focus_refs)),
             acquired_topology=acquired if self.initial else (),
             evidence_refs=tuple(

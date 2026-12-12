@@ -655,6 +655,7 @@ class DiagnosisContextProjector:
         *,
         relation_refs: tuple[str, ...] = (),
         acquired_topology: Collection[str] = (),
+        for_handoff: bool = False,
         evidence_refs: tuple[str, ...] = (),
         skills: SkillSessionState | None = None,
         role_access: EvidenceAccess | None = None,
@@ -808,6 +809,7 @@ class DiagnosisContextProjector:
             read_feedback=feedback,
             observations=observations,
             relation_projection=projection,
+            focus_handoff=for_handoff or handoff is not None,
             research_topology=(
                 ((goal is not None and goal.mode == "INITIAL_SCOPE") or
                  (handoff is not None and handoff.goal.mode == "INITIAL_SCOPE"))

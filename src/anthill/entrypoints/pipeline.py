@@ -16,7 +16,7 @@ def trace_action_tags_enabled(config: Mapping[str, str | None]) -> bool:
     return (config.get("TRACE_ACTION_TAGS") or "").strip().lower() in {"1", "true"}
 
 
-def _enabled(config: Mapping[str, str | None], key: str, default: bool) -> bool:
+def config_enabled(config: Mapping[str, str | None], key: str, default: bool) -> bool:
     if key not in config:
         return default
     value = (config[key] or "").strip().lower()
@@ -28,7 +28,7 @@ def _enabled(config: Mapping[str, str | None], key: str, default: bool) -> bool:
 
 
 def deepseek_thinking_enabled(config: Mapping[str, str | None]) -> bool:
-    return _enabled(config, "ANTHILL_DEEPSEEK_THINKING", True)
+    return config_enabled(config, "ANTHILL_DEEPSEEK_THINKING", True)
 
 def diagnosis_enabled(config: Mapping[str, str | None]) -> bool:
-    return _enabled(config, "ANTHILL_DIAGNOSE", True)
+    return config_enabled(config, "ANTHILL_DIAGNOSE", True)

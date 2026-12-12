@@ -142,6 +142,77 @@ async def run_case(
 
 
 
+@pytest.mark.parametrize("seconds", [1, 17])
+async def test_handoff_only_uses_scoping_toml_timeout(tmp_path, monkeypatch, seconds):
+    from asyncio import sleep
+    from pathlib import Path
+    from shutil import copytree
+
+    source = Path(__file__).resolve().parents[2] / "src/anthill/diagnosis/agents/definitions"
+    definitions = copytree(source, tmp_path / "definitions")
+    path = definitions / "scoping.toml"
+    path.write_text("\n".join(
+        f"handoff_timeout_seconds = {seconds}" if line.startswith("handoff_timeout_seconds") else line
+        for line in path.read_text().splitlines()
+    ))
+    monkeypatch.setattr("anthill.diagnosis.agents.registry.files", lambda _: tmp_path)
+    sent = []
+
+    async def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        payload = json.loads(wire["messages"][-1]["content"])
+        sent.append((payload["remaining_resources"]["seconds"], request.extensions["timeout"]["read"]))
+        if len(sent) == 1:
+            return completion(content="Informal summary")
+        if seconds == 1:
+            await sleep(3)
+            pytest.fail("The handoff deadline should cancel the slow request")
+        return tools_reply("handoff", scoping_handoff(("What is the route?", "No route capture.")))
+
+    result, _ = await run_case(
+        tmp_path, monkeypatch, provider, scoping_only=True,
+        scoping_limits=ScopingLimits(max_calls=4, seconds=5, case_reserve=()),
+    )
+    (investigation, _), (handoff, transport) = sent
+    assert 0 < investigation <= 5
+    assert 0 < handoff <= seconds and transport == seconds
+    [scope] = events(result, "scoping_result")
+    if seconds == 1:
+        assert scope["handoff_mode"] == "HOST_FORCED_STOP"
+        assert scope["stop_reason"] == "SCOPING_DEADLINE"
+    else:
+        assert handoff > 5
+        assert scope["handoff_mode"] == "HOST_ASSISTED_RETURN"
+
+
+@pytest.mark.parametrize("limit", [1, 4])
+async def test_text_response_cannot_create_or_extend_a_scoping_handoff(tmp_path, monkeypatch, limit):
+    menus = []
+
+    def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        menus.append([tool["function"]["name"] for tool in wire["tools"]])
+        return completion(content="Here is my informal summary.")
+
+    result, store = await run_case(
+        tmp_path, monkeypatch, provider, scoping_only=True,
+        scoping_limits=ScopingLimits(max_calls=limit, case_reserve=()),
+    )
+    assert len(menus) == min(limit, 2) and menus[-1] == ["handoff"]
+    [scope] = events(result, "scoping_result")
+    assert scope["model_calls"] == len(menus)
+    assert scope["handoff_mode"] == "HOST_FORCED_STOP"
+    assert scope["stop_reason"] == "TOOL_CALL_REQUIRED"
+    assert not events(result, "scoping_tool_result")
+    with store.transaction(write=False) as tx:
+        [saved] = tx.scoping_results(result.case_id)
+        assert saved.local_payload is None and saved.communication_ref is None
+
+
 async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp_path, monkeypatch):
     scoping = 0
     receipt = None

@@ -30,7 +30,7 @@ from anthill.contracts.relations import RelationPremise as RelationPremise
 from anthill.contracts.topology_update import DirectedRemovals
 
 
-ScopingReturnTrigger = Literal["NO_PROGRESS", "MODEL_BUDGET"]
+ScopingReturnTrigger = Literal["NO_PROGRESS", "MODEL_BUDGET", "TOOL_CALL_REQUIRED"]
 
 
 class ScopingGoal(StrictModel):

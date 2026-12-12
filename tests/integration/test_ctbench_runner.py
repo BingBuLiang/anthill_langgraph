@@ -1,12 +1,6 @@
 """Offline CTBench diagnosis and trajectory regression."""
 
 import json
-from asyncio import CancelledError
-from collections import Counter
-from contextlib import nullcontext
-from argparse import Namespace
-from functools import partial
-from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from xml.etree.ElementTree import parse
@@ -16,13 +10,10 @@ import openai
 import pytest
 from test_p4_a_1_vertical_slices import IndependentRouteModel, _app
 from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
-from test_runtime_p2a import verification_report
 
-from gda_fixtures import material_index, sdk_feedback
 
 from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.sqlite_store import SQLiteDomainStore
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import ContractViolation
@@ -232,8 +223,8 @@ def test_trajectory_action_tags_follow_configuration(tmp_path, setting):
 
 
 
-@pytest.mark.parametrize("show_topology", [False, True])
-def test_ctbench_topology_show_exports_committed_scoping_pool(tmp_path, monkeypatch, capsys, show_topology):
+@pytest.mark.parametrize(("show_topology", "scoping_only"), [(False, True), (True, True), (False, False), (True, False)])
+def test_ctbench_topology_show_exports_committed_scoping_pool(tmp_path, monkeypatch, capsys, show_topology, scoping_only):
     from anthill.ctbench.client import CTBenchClient
     from anthill.ctbench.session import CONFIG_CAPTURE, SCOPED_CONFIG, CTBenchEnvironment
 
@@ -260,6 +251,8 @@ def test_ctbench_topology_show_exports_committed_scoping_pool(tmp_path, monkeypa
                 "symptom_id": "scene", "description": "Inspect local interfaces",
                 "object_hints": [device],
             }]}, "seed_hints": [device]})
+        if wire["messages"][0]["content"].startswith("# General Diagnosis Agent"):
+            return tools_reply("abstain", {"reason": "Insufficient evidence for diagnosis."})
         if not reads:
             return tools_reply("observe", {"device": device, "command": SCOPED_CONFIG,
                                            "purpose": "Inspect the interface configuration."})
@@ -277,14 +270,32 @@ def test_ctbench_topology_show_exports_committed_scoping_pool(tmp_path, monkeypa
     monkeypatch.setenv("OPENAI_API_KEY", "offline-fixture")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://fixture.invalid/v1")
     run_dir = tmp_path / "run"
-    args = ["--dotenv", str(tmp_path / "empty.env"), "--model", "fixture",
-            "--scoping-only", "--run-dir", str(run_dir)]
-    if show_topology:
+    dotenv = tmp_path / "case.env"
+    custom = show_topology and not scoping_only
+    if custom:
+        dotenv.write_text(
+            "CTBENCH_CASE_CALL_LIMIT=83\nCTBENCH_CASE_TIMEOUT_SECONDS=720\n"
+            "CTBENCH_ARCHIVE_SDK=true\nCTBENCH_TOPOLOGY_SHOW=true\n"
+        )
+    args = ["--dotenv", str(dotenv), "--model", "fixture",
+            "--run-dir", str(run_dir)]
+    if scoping_only:
+        args.append("--scoping-only")
+    elif not custom:
+        args.extend(["--question", "1", "--archive-sdk"])
+    if show_topology and not custom:
         args.append("--topology-show")
     code = runner.main(args)
     output = capsys.readouterr()
     assert code == 0, output
     assert reads == [CONFIG_CAPTURE]
+    if not scoping_only:
+        result = json.loads((run_dir / "run.json").read_text())
+        assert result["termination"]["verification_budget_limits"]["LLM_CALL"] == (83 if custom else 70)
+        started = next(e["payload"] for e in result["diagnosis_trace"] if e["kind"] == "diagnosis_started")
+        assert started["case_wall_time_limit_seconds"] == (720 if custom else 480)
+        assert (run_dir / "sdk").is_dir()
+        assert result["diagnostic_decision"] == "abstain"
     topology_json = run_dir / "topology_pool.json"
     topology_svg = run_dir / "topology_pool.svg"
     if show_topology:

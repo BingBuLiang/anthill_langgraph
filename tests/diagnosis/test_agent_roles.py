@@ -184,3 +184,17 @@ next_agent = "diagnosis.ospf"
     )
     with pytest.raises(InvalidRoleConfiguration, match="unknown fields.*knowledge_routes"):
         AgentRoleRegistry.from_directory(definitions)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "true", "0.5", '"90"'])
+def test_scoping_handoff_timeout_requires_positive_seconds(tmp_path, value):
+    source = Path(__file__).resolve().parents[2] / "src/anthill/diagnosis/agents/definitions"
+    config = (source / "scoping.toml").read_text()
+    (tmp_path / "scoping.md").write_text("Scoping test")
+    path = tmp_path / "scoping.toml"
+    path.write_text("\n".join(
+        f"handoff_timeout_seconds = {value}" if line.startswith("handoff_timeout_seconds") else line
+        for line in config.splitlines()
+    ))
+    with pytest.raises(InvalidRoleConfiguration, match="handoff_timeout_seconds"):
+        AgentRoleRegistry.from_directory(tmp_path)

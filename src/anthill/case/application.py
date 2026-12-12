@@ -201,6 +201,7 @@ class VerificationCaseApplication:
         quotas: Mapping[BudgetResource, int | None] = DEFAULT_QUOTAS,
         wall_time_seconds: int = 600,
         case_deadline_enabled: bool = True,
+        case_timeout_seconds: int | None = None,
         max_rounds: int | None = 20,
         verification_research: bool | None = None,
         capabilities: CapabilityRegistry | None = None,
@@ -224,7 +225,11 @@ class VerificationCaseApplication:
         self._host_policy = host_policy
         self._quotas = dict(quotas)
         self._wall_time_seconds = wall_time_seconds
-        self._case_deadline_enabled = case_deadline_enabled
+        if case_timeout_seconds is None:
+            case_timeout_seconds = min(wall_time_seconds, CASE_MODEL_SECONDS)
+        if type(case_timeout_seconds) is not int or case_timeout_seconds <= 0:
+            raise ContractViolation("case_timeout_seconds must be a positive integer")
+        self._case_timeout_seconds = case_timeout_seconds if case_deadline_enabled else None
         # No standalone HVA ceiling by default in end-to-end diagnosis.
         verification_research = not scoping_only if verification_research is None else verification_research
         self._max_rounds = None if verification_research else max_rounds
@@ -286,8 +291,8 @@ class VerificationCaseApplication:
         draft = draft_interpretation(command.question)
         started = monotonic()
         case_budget = None
-        case_seconds = min(self._wall_time_seconds, CASE_MODEL_SECONDS)
-        deadline = started + case_seconds if self._case_deadline_enabled else None
+        case_seconds = self._case_timeout_seconds
+        deadline = started + case_seconds if case_seconds is not None else None
 
         # 2-3. 能力集合是本地注册表；连接已部署实验，取得可信节点清单。
         capabilities = self._capabilities

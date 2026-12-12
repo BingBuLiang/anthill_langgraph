@@ -1,5 +1,5 @@
 id = "diagnosis.scoping"
-version = 21
+version = 22
 name = "Diagnosis Scoping Agent"
 description = "Discover and refine network context, structural relationships, and dependencies relevant to diagnosis"
 model = "deepseek-flash"
@@ -7,4 +7,6 @@ capabilities = ["scenario_analysis", "task_planning"]
 tool_tags = []
 max_turns = 12
 max_seconds = 240
+# 独立 HANDOFF 的超时秒数，仍受 Case 总截止时间约束。
+handoff_timeout_seconds = 90
 prompt_file = "scoping.md"

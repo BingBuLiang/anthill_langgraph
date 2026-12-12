@@ -17,6 +17,11 @@ class ModelScopingAgent:
         return self._role.max_turns
 
     @property
+    def handoff_timeout_seconds(self) -> int:
+        assert self._role.handoff_timeout_seconds is not None
+        return self._role.handoff_timeout_seconds
+
+    @property
     def manages_model_delivery(self) -> bool:
         return getattr(self._model, "manages_model_delivery", False)
 

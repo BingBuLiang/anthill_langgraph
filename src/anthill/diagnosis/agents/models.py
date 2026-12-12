@@ -22,13 +22,19 @@ class AgentBlueprint:
     tool_tags: tuple[str, ...]
     max_turns: int
     max_seconds: int
+    handoff_timeout_seconds: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.definition_id, str) or not re.fullmatch(
             r"[a-z][a-z0-9_]*(?:[.-][a-z0-9_]+)*", self.definition_id
         ):
             raise InvalidRoleConfiguration("definition_id must be a lower-case role ID")
-        for field in ("definition_version", "max_turns", "max_seconds"):
+        limits = ("definition_version", "max_turns", "max_seconds")
+        if self.definition_id == "diagnosis.scoping":
+            limits += ("handoff_timeout_seconds",)
+        elif self.handoff_timeout_seconds is not None:
+            raise InvalidRoleConfiguration("handoff_timeout_seconds is only valid for Scoping")
+        for field in limits:
             value = getattr(self, field)
             if type(value) is not int or value <= 0:
                 raise InvalidRoleConfiguration(f"{field} must be a positive integer")
@@ -50,5 +56,8 @@ class AgentBlueprint:
     @property
     def configuration_fingerprint(self) -> str:
         """Identify the effective role configuration, including prompt contents."""
-        serialized = json.dumps(asdict(self), sort_keys=True, ensure_ascii=False)
+        config = asdict(self)
+        if self.handoff_timeout_seconds is None:
+            config.pop("handoff_timeout_seconds")
+        serialized = json.dumps(config, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()

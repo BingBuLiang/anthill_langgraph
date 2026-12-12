@@ -1,6 +1,6 @@
 """Host admission and bounded dispatch for the existing Scoping Agent."""
 
-from asyncio import timeout
+from asyncio import get_running_loop, timeout
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -322,6 +322,7 @@ _FINAL_INTERACTION = (
 )
 
 _RETURN_REASONS = {
+    "TOOL_CALL_REQUIRED": "The previous text response did not submit a handoff.",
     "NO_PROGRESS": "The investigation reached the consecutive no-progress limit.",
     "MODEL_BUDGET": "The last available Scoping model call is reserved for handoff.",
 }
@@ -399,6 +400,7 @@ async def investigate_structure(
     evidence_delivered: Callable[[Collection[str]], None] = lambda _: None,
     available: Callable[[BudgetResource], int | float | None],
     seconds: Callable[[], float],
+    case_seconds: Callable[[], float | None] = lambda: None,
     audit: Callable[[str, dict[str, JsonValue]], None],
     check_retry: Callable[[], None] = lambda: None,
     charge_model_call: Callable[[], None] | None = None,
@@ -462,13 +464,28 @@ async def investigate_structure(
     committed_knowledge = False
     record_failure = False
 
+    handoff_deadline: float | None = None
+    loop = get_running_loop()
+
+    def start_handoff() -> None:
+        nonlocal handoff_deadline
+        if initial and handoff_deadline is None:
+            handoff_deadline = loop.time() + agent.handoff_timeout_seconds
+
+    def time_left() -> float:
+        if handoff_deadline is None:
+            return seconds()
+        left = handoff_deadline - loop.time()
+        case_left = case_seconds()
+        return left if case_left is None else min(left, case_left)
+
     def remaining_resources() -> dict:
         return {
             resource.value: wire_balance(available(resource))
             for resource in (BudgetResource.LLM_CALL, BudgetResource.NETWORK_READ,
                              BudgetResource.EVIDENCE_ACCESS, BudgetResource.ARCHIVE_SCAN_BYTES,
                              BudgetResource.MODEL_RAW_BYTES)
-        } | {"seconds": max(0, seconds())}
+        } | {"seconds": max(0, time_left())}
 
     def record(kind: str, message: dict, invocation: str, **origin: JsonValue) -> dict:
         binding = {
@@ -524,7 +541,7 @@ async def investigate_structure(
     while True:
         if delegated_archive is not None and not all(delegated_archive.room()):
             return None, "SCOPING_INTERACTION_RECORD_FAILED", calls, None
-        if seconds() <= 0:
+        if time_left() <= 0:
             return None, "SCOPING_DEADLINE", calls, None
         remaining = available(BudgetResource.LLM_CALL)
         if remaining <= 0:
@@ -536,11 +553,15 @@ async def investigate_structure(
         ):
             return None, "SCOPING_NO_PROGRESS", calls, None
         trigger: ScopingReturnTrigger | None = None
-        if no_progress >= MAX_NO_PROGRESS:
+        if correction and correction.get("code") == "TOOL_CALL_REQUIRED":
+            trigger = "TOOL_CALL_REQUIRED"
+        elif no_progress >= MAX_NO_PROGRESS:
             trigger = "NO_PROGRESS"
         elif remaining == 1:
             trigger = "MODEL_BUDGET"
         terminal = trigger is not None
+        if terminal:
+            start_handoff()
         discovery_paused = (
             len(rejected_updates) >= MAX_DISCOVERY_CORRECTIONS
             or any(n >= MAX_REJECTED_DISCOVERIES for n in rejected_updates.values())
@@ -577,7 +598,7 @@ async def investigate_structure(
         batch_issue = None
         received: dict | None = None
         try:
-            async with timeout(max(0, seconds())):
+            async with timeout(max(0, time_left())) as turn_timeout:
                 payload = {
                     "mode": goal.mode,
                     "scoping_goal": goal.model_dump(
@@ -1098,7 +1119,7 @@ async def investigate_structure(
                 def retry(wire: object, attempt: int) -> object:
                     nonlocal invocation, terminal, trigger
                     left = available(BudgetResource.LLM_CALL)
-                    if left <= 0 or terminal or seconds() <= 0:
+                    if left <= 0 or terminal or time_left() <= 0:
                         raise ModelCallFailed("SCOPING_MODEL_BUDGET")
                     try:
                         check_retry()
@@ -1119,6 +1140,9 @@ async def investigate_structure(
                     if left == 1:
                         terminal = True
                         trigger = "MODEL_BUDGET"
+                        start_handoff()
+                        if handoff_deadline is not None:
+                            turn_timeout.reschedule(loop.time() + time_left())
                         tools[:] = scoping_native_tools(terminal_availability, initial_handoff=initial and validate_handoff is not None, directed_report=directed_payload is not None)
                         user_message.pop("investigation_feedback", None)
                         user_message.update(_return_only_input(trigger, directed=directed_payload is not None))
@@ -1267,6 +1291,18 @@ async def investigate_structure(
         except ModelCallFailed as exc:
             if str(exc) == "LLM_CASE_DEADLINE":
                 return None, "SCOPING_DEADLINE", calls, trigger
+            if (
+                initial and not terminal and exc.code == "TOOL_CALL_REQUIRED"
+                and received and isinstance(received.get("content"), str) and received["content"].strip()
+                and not received.get("refusal") and received.get("tool_calls") in (None, [])
+                and available(BudgetResource.LLM_CALL) > 0 and time_left() > 0
+            ):
+                # Keep the original response in the private archive. It has no
+                # tool call to pair and conveys no formal knowledge to the recipient.
+                producing_invocation = None
+                correction = error_result(exc)
+                audit("scoping_turn", {"round": calls, "status": "REJECTED", "reason": correction})
+                continue
             if initial:
                 audit("scoping_interaction_stopped", {
                     "invocation": invocation, "round": calls, "code": exc.code,
@@ -1311,7 +1347,7 @@ async def investigate_structure(
             tool_id = tool_call["id"]
             if hard_stop is None:
                 try:
-                    if seconds() <= 0:
+                    if time_left() <= 0:
                         raise ContractViolation("SCOPING_DEADLINE")
                     check_retry()
                 except (ContractViolation, PermissionDenied, BudgetExceeded) as exc:
@@ -1477,7 +1513,7 @@ async def investigate_structure(
                 stopped_item: str | None = None
                 for index, raw_item in enumerate(turn.assertions):
                     try:
-                        if seconds() <= 0:
+                        if time_left() <= 0:
                             raise ContractViolation("SCOPING_DEADLINE")
                         check_retry()
                     except (ContractViolation, PermissionDenied, BudgetExceeded, SQLiteError, OSError):
