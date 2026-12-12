@@ -67,6 +67,7 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import (
     BudgetExceeded,
+    CliCommandDenied,
     ContractViolation,
     DomainError,
     PermissionDenied,
@@ -532,7 +533,7 @@ class _ScopingPass:
                 returned, stop_reason, calls, trigger = None, block, 0, None
             else:
                 returned, stop_reason, calls, trigger = await investigate_structure(
-                    agent=ModelScopingAgent(self.runner.model, initial_assertions=self.initial),
+                    agent=ModelScopingAgent(self.runner.model),
                     delegation_id=self.delegation_id,
                     goal=self.goal,
                     pack=self.prepare_model_pack,
@@ -1793,6 +1794,16 @@ class _ScopingPass:
             UnsupportedCapability,
         ) as exc:
             issue = _cli_admission_issue(exc)
+            if issue and isinstance(exc, CliCommandDenied) and exc.allowed_commands and isinstance(read, CliReadProposal):
+                # Only surface a wider capture when this exact device lists the base command.
+                base, pipe, _ = read.command.partition("|")
+                wider = next((cmd for cmd in exc.allowed_commands
+                              if pipe and cmd.casefold() == base.strip().casefold()), None)
+                issue["reason"] = (
+                    f"The filtered command is unavailable on {exc.device}. The catalog lists '{wider}' "
+                    "without the filter. You can search captured text with look."
+                    if wider else f"Choose an exact command listed for {exc.device}."
+                )
             if issue is None:
                 text = str(exc)
                 issue = {

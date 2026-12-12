@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import httpx
 import openai
 import pytest
+from native_tool_fixture import scoping_handoff
 
 from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -23,7 +24,7 @@ from test_structural_assertions_k4 import (
 
 
 RETEST = ROOT / ".anthill/ctbench/k5-a-retest-live-20261209"
-PROMPT = ROOT / "src/anthill/diagnosis/agents/definitions/scoping_initial.md"
+PROMPT = ROOT / "src/anthill/diagnosis/agents/definitions/scoping.md"
 ORIGINAL_PROMPT_SHA = "48013dc95b5c40bfec793839f839f41db0a3357416b9f4d0dd8a0b56a1091509"
 ORIGINAL_WIRE_SHA = "a2d751a8ab855e57802d2c07e41a724f7302bcdaf26c2ff9ead32bfabaa4013c"
 CLIENT = "EMPLOYEE_WIFI_CLIENT02"
@@ -57,22 +58,19 @@ def retest_material():
                 row["payload"]["http_body_sha256"], stdout["digest"], stdout["captured_bytes"],
             ).body()
     assert captures.keys() == set(READS)
-    return old_prompt, replay_suffix, prior[0]["tools"], captures
+    return replay_suffix, captures
 
 
 async def test_k5_b_prompt_is_wire_exact_and_native_turn_order_remains_free(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     from run_ctbench import _diagnose
 
-    before, replay_suffix, baseline_tools, captures = retest_material()
+    replay_suffix, captures = retest_material()
     after = PROMPT.read_bytes()
-    old_sections = before.decode().strip().split("\n\n")
-    new_sections = after.decode().strip().split("\n\n")
-    assert new_sections[:2] == old_sections[:2]
-    assert new_sections[4:] == old_sections[4:-1]  # preserve known/unknown, citations, and handoff contracts
-    assert "without waiting for the investigation to finish" in new_sections[2]
-    assert "including its material qualifiers" in new_sections[2]
-    assert "without a fixed tool order" in new_sections[3]
+    assert after.startswith(b"# Scoping Agent")
+    assert b"Read configurations" in after and b"operational state" in after
+    assert b"actual forwarding" in after and b"Leave incident-level causation to diagnosis" in after
+    assert b"`structure_update`" in after and b"unresolved premises" in after
     assert not any(
         forbidden in after.decode().casefold() for forbidden in (
             "q37", "core_sw", "employee_wifi", "googlewebserver", "10.1.110.254", "vlanif110", "vrid",
@@ -96,7 +94,9 @@ async def test_k5_b_prompt_is_wire_exact_and_native_turn_order_remains_free(tmp_
         assert wire["messages"][0]["role"] == "system"
         system = wire["messages"][0]["content"].encode()
         assert system == after + replay_suffix
-        assert wire["tools"] == baseline_tools
+        menu = {tool["function"]["name"]: tool["function"] for tool in wire["tools"]}
+        assert {"observe", "explore", "structure_update", "handoff"} <= menu.keys()
+        assert "handoff_readiness" in menu["handoff"]["parameters"]["properties"]
         observed_system.add(sha256(system).hexdigest())
         collect_windows(wire, received)
         current = sdk_feedback(wire["messages"])
@@ -128,13 +128,13 @@ async def test_k5_b_prompt_is_wire_exact_and_native_turn_order_remains_free(tmp_
             assert outcome["outcome"] == "WRITTEN" and outcome["basis_indices"] == [0, 1, 2]
             committed_refs.extend(outcome["refs"])
             assert any(ref.startswith("topology:edge:") for ref in committed_refs)
-            assert workbench(wire)["remaining_resources"]["NETWORK_READ"] == 5
+            assert workbench(wire)["remaining_resources"]["NETWORK_READ"] == QUOTAS[BudgetResource.NETWORK_READ] - len(replay.calls)
             actions = [observe(*READS[3])]
         else:
             assert turn == 6
             assert replay.calls == list(READS)
             assert "0.0.0.0/0" in received[(*READS[3], 0)]["text"]
-            actions = [("handoff", {"sufficiency": "PARTIAL", "unresolved": ["End-to-end forwarding unverified."]})]
+            actions = [("handoff", scoping_handoff(("End-to-end forwarding unverified.", "Forwarding remains unverified.")))]
         ordered_actions.extend(name for name, _ in actions)
         return actions
 

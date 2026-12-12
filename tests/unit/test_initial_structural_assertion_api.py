@@ -198,7 +198,7 @@ async def test_initial_and_directed_prompt_contracts_on_real_sdk_wire(monkeypatc
         deepseek_thinking=False,
     )
     for target in (False, False, True):
-        agent = ModelScopingAgent(backend, initial_assertions=target)
+        agent = ModelScopingAgent(backend)
         tools = scoping_native_tools(AVAILABLE, initial_assertions=target)
         reply = await agent.propose_tools([{"role": "user", "content": "{}"}], tools)
         assert reply["tool_calls"][0]["function"]["arguments"] == (
@@ -206,15 +206,10 @@ async def test_initial_and_directed_prompt_contracts_on_real_sdk_wire(monkeypatc
         )
         assert seen[-1]["tools"] == tools
         assert seen[-1]["messages"][0]["role"] == "system"
-    directed = AgentRoleRegistry.from_package().get("diagnosis.scoping").instructions
-    assert seen[0]["messages"][0]["content"] == seen[1]["messages"][0]["content"] == directed
-    assert "`node_ref`" in directed
-    assert "`node_ref`" not in seen[2]["messages"][0]["content"]
-    initial = seen[2]["messages"][0]["content"]
-    assert all(f"## {part}\n" in initial for part in (
-        "Mission", "Investigation", "Knowledge construction", "Handoff",
-    ))
-    assert "A rejected item is not committed" in initial
+    shared = AgentRoleRegistry.from_package().get("diagnosis.scoping").instructions
+    assert {wire["messages"][0]["content"] for wire in seen} == {shared}
+    assert "node_ref" not in shared and "answer_status" not in shared
+    assert "assertions" not in _write_tool(seen[0]["tools"])["function"]["parameters"]["properties"]
     assert set(_write_tool(seen[2]["tools"])["function"]["parameters"]["properties"]) == {"assertions"}
     assert tool_arguments(reply["tool_calls"][0], {"structure_update"})[1] == {
         "assertions": [OBSERVED],

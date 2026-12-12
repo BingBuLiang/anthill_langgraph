@@ -395,8 +395,7 @@ def _write_rejected(feedback: dict, tool: str) -> None:
         else:
             next_actions = ("For a needed graph change, cite a delivered fact ID, stdout source_ref "
                             "or retained span for the relevant device and assertion. ")
-        next_actions += ("Use handoff to hand off comparisons in summary, open questions "
-                         "in unresolved, and coverage limits in limitations.")
+        next_actions += "You can return supported findings and describe remaining gaps."
     feedback.update(status="REJECTED", knowledge_committed=False, next_actions=next_actions)
 
 
@@ -864,6 +863,16 @@ async def investigate_structure(
                         current["context_pack"], *(result for _, _, result in entries),
                     )
 
+                    # A fresh catalog or window may be confirmed only after this send.
+                    # Show the existing counter when this exchange actually repeats material.
+                    if no_progress and not terminal and entries and all(
+                        outcome.get("status") in {"ALREADY_IN_CONTEXT", "REUSED_QUERY", "REUSED"}
+                        for _, _, outcome in entries
+                    ):
+                        current["investigation_feedback"] = (
+                            f"Repeated material. Rounds without confirmed progress: {no_progress} "
+                            f"of {MAX_NO_PROGRESS}. Investigation ends at the limit."
+                        )
                     include_connections = initial
 
                     def encode(windows: list[dict]) -> list[dict]:
@@ -1121,6 +1130,7 @@ async def investigate_structure(
                         terminal = True
                         trigger = "MODEL_BUDGET"
                         tools[:] = scoping_native_tools(terminal_availability, initial_handoff=initial and validate_handoff is not None, directed_report=directed_payload is not None)
+                        user_message.pop("investigation_feedback", None)
                         user_message.update(_return_only_input(trigger, directed=directed_payload is not None))
                     return [*wire[:-1], {**wire[-1], "content": dumps(user_message, ensure_ascii=False)}]
 
@@ -1347,6 +1357,7 @@ async def investigate_structure(
             auto_state = None
             observation_id = None
             read_recorded = False
+            reused_read = None
             arguments = None
             try:
                 _, arguments = tool_arguments(
@@ -1683,14 +1694,13 @@ async def investigate_structure(
             else:
                 proposal_type = CliReadProposal if action == "READ_CLI" else DiagnosisReadProposal
                 proposal = proposal_type.model_validate(turn.model_dump(exclude={"kind"}))
-                reused_read = None
                 try:
                     read_result = await read(proposal, reads_left != 0)
                     progress, feedback = read_result[:2]
                     observation_id = read_result[2] if len(read_result) > 2 else None
                     parser_updates = read_result[3] if len(read_result) > 3 else None
                     reused_read = read_result[4] if len(read_result) > 4 else None
-                    new_observation |= progress and feedback is None and observation_id is not None
+                    new_observation |= progress and not reused_read and feedback is None and observation_id is not None
                 except TimeoutError:
                     hard_stop = "SCOPING_DEADLINE"
                     feedback = _scoping_issue(hard_stop)
@@ -1753,6 +1763,7 @@ async def investigate_structure(
                                   "feedback": feedback,
                                   **({"knowledge_committed": False} if name == "structure_update" and feedback else {}),
                                   **({"observation_id": observation_id} if observation_id else {}),
+                                  **({"read_reused": reused_read} if reused_read is not None else {}),
                                   **({"committed_parser_updates": parser_updates} if parser_updates else {}),
                                   **({"evidence_access_feedback": evidence_feedback}
                                      if evidence_feedback is not None and auto_state is None else {})}), ensure_ascii=False),

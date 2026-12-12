@@ -1,7 +1,5 @@
 """Native model interface for environmental investigation."""
 
-from importlib.resources import files
-
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import StructuredModel
@@ -10,16 +8,9 @@ from anthill.diagnosis.agents.structured import StructuredModel
 class ModelScopingAgent:
     """Ask the Scoping role to select investigation tools."""
 
-    def __init__(self, model: StructuredModel, *, initial_assertions: bool = False) -> None:
+    def __init__(self, model: StructuredModel) -> None:
         self._model = model
         self._role = AgentRoleRegistry.from_package().get("diagnosis.scoping")
-        self._instructions = self._role.instructions
-        if initial_assertions:
-            self._instructions = (
-                files("anthill.diagnosis.agents")
-                .joinpath("definitions", "scoping_initial.md")
-                .read_text(encoding="utf-8")
-            )
 
     @property
     def max_investigation_turns(self) -> int:
@@ -57,4 +48,4 @@ class ModelScopingAgent:
         method = getattr(self._model, "propose_tools", None)
         if method is None:
             raise ModelCallFailed("MODEL_TOOLS_UNSUPPORTED")
-        return await method("diagnosis.scoping", self._instructions, messages, tools)
+        return await method("diagnosis.scoping", self._role.instructions, messages, tools)
