@@ -811,7 +811,7 @@ class _VerificationAssignmentSession:
         if self.verifier_relations().edges:
             return True
         scan_budget = resources.get("ARCHIVE_SCAN_BYTES", 0)
-        if not resources.get("MODEL_RAW_BYTES", 0) or not scan_budget:
+        if resources.get("MODEL_RAW_BYTES", 0) == 0 or not scan_budget:
             return False
         projection_sources = {row.observation_id for row in records
                               if row.fact.get("kind") in ROUTE_PROJECTION_KINDS}
@@ -2075,6 +2075,15 @@ class _VerificationAssignmentSession:
                         )
                         has_handoff = True
         if self.verifier_access is not None:
+            # A report may cite only the tail of a restored capture. Include
+            # confirmed surrounding windows too, without widening the report basis.
+            if report is not None and report.report_ref:
+                for locator, digest in self.verifier_access.confirmed_stdout_locators(
+                    set(report.observation_refs),
+                ).items():
+                    if (locator[0], 0, None) not in session.verification_handoff_windows:
+                        session.verification_handoff_windows[locator] = digest
+                        has_handoff = True
             self.verifier_access.release_working_set()
         if report is None:
             return

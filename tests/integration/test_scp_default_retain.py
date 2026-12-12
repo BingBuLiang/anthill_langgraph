@@ -262,3 +262,51 @@ async def test_scp_claim_can_raise_complete_request_cost_without_becoming_an_evi
     omitted = [w for e in events(result, "evidence_working_set_dispatched") for w in e["omitted_windows"]]
     assert any(w["code"] == "MODEL_INPUT_CAPACITY" and w["reason"] == "CAPACITY_PRESSURE" for w in omitted)
     assert all(w.get("reason") != "CLAIM_COMMITTED" for w in omitted)
+
+
+async def test_report_restores_context_beyond_cited_tail_to_gda(s5, tmp_path, monkeypatch):
+    from anthill.case.evidence_access import EvidenceAccess
+
+    fixture = make_fixture(s5, 0)
+    key = next(key for key in fixture.replies if key[1] == MATERIAL)
+    reply = json.loads(fixture.replies[key])
+    reply["result"] = "x" * 4096 + "visible middle\n" + "y" * 4081 + reply["result"]
+    fixture.replies[key] = json.dumps(reply).encode()
+    prepare = EvidenceAccess.prepare_handoff
+
+    def tail_only(self, observation_id, end, **kwargs):
+        # Reproduce an earlier incomplete Scoping handoff. Exact requests
+        # from verification still go through normal receiver authorization.
+        if self.actor.startswith("diagnosis.general:") and end is None:
+            size = self.archived_stdout_hint(observation_id)["captured_bytes"]
+            if size > 8192:
+                kwargs["start"] = 8192
+                end = size
+        return prepare(self, observation_id, end, **kwargs)
+
+    monkeypatch.setattr(EvidenceAccess, "prepare_handoff", tail_only)
+    directory = tmp_path / "source-context"
+
+    def report(turn, payload, tools):
+        windows = working_windows(payload, MATERIAL)
+        if len(windows) < 3 and turn == 1:
+            [source] = [m for m in payload["context"]["materials"] if m["command"] == MATERIAL]
+            return [("look", {"request": {"operation": "restore", "stream": "stdout",
+                                           "observation_ids": [source["ref"]]}})]
+        [_, middle, tail] = windows
+        assert "visible middle" in middle["text"]
+        return [("report", {"status": "PROVISIONAL", "rationale": "Limited to this capture.",
+                            "basis_refs": [tail["evidence_ref"]], "unresolved": [GAP]})]
+
+    result, store, _ = await run_offline(s5, fixture, directory, report)
+    wires = [working_windows(payload, MATERIAL)
+             for _, payload in sdk_role(directory, "# General Diagnosis Agent")]
+    assert [[w["start_byte"] for w in batch] for batch in wires] == [[8192], [8192], [0, 4096, 8192]]
+    with store.transaction(write=False) as tx:
+        [pointer] = [row["payload"] for row in tx.diagnosis_events(result.case_id)
+                     if row["kind"] == "verification_report"]
+        persisted = committed_report(tx, result.case_id, pointer)
+    assert persisted.basis_refs == (wires[-1][-1]["evidence_ref"],)
+    assert any(p["actor"].startswith("diagnosis.general:") and p["substantive"]
+               and p["evidence_ref"] == wires[-1][1]["evidence_ref"]
+               for p in events(result, "evidence_window_delivered"))

@@ -77,7 +77,9 @@ ACCESS_RESOURCES = (BudgetResource.EVIDENCE_ACCESS, BudgetResource.ARCHIVE_SCAN_
 ACCESS_LIMITS = {
     BudgetResource.EVIDENCE_ACCESS: None,
     BudgetResource.ARCHIVE_SCAN_BYTES: 64 * 1024 * 1024,
-    BudgetResource.MODEL_RAW_BYTES: 128 * 1024,
+    # Count fresh delivery per principal. A Case-wide cap is opt-in: the same
+    # capture may need independent delivery to Scoping, GDA and several HVAs.
+    BudgetResource.MODEL_RAW_BYTES: None,
 }
 ROLE_RAW_TURN_BYTES: dict[str, int | None] = dict.fromkeys(("scoping", "general", "verifier"))
 # Preserve the existing first-delivery reservation independently of the send cap.
@@ -796,6 +798,16 @@ class EvidenceAccess:
         if identity in self.receipts and self.delivered_answer_receipts(identity):
             return self.receipts[identity]
         return None
+
+    def confirmed_stdout_locators(
+        self, observations: Collection[str],
+    ) -> dict[tuple[str, int, int], str]:
+        """Locate confirmed context around report sources without transferring citation rights."""
+        return {
+            (row.observation_id, row.start, row.end): row.blob_digest
+            for identity, row in self.receipts.items()
+            if row.observation_id in observations and self.confirmed_stdout_receipt(identity) is not None
+        }
 
     def _scoping_assertion_material(
         self, refs: Collection[str], cache: dict, *, recheck_only: bool,
@@ -1897,10 +1909,10 @@ class EvidenceAccess:
 
     def preview_first_delivery_remaining(
         self, windows: list[dict], *, feedbacks: Collection[dict] = (),
-    ) -> int:
+    ) -> int | None:
         """MODEL_RAW_BYTES remaining after the planned first-delivery debit."""
         _, _, _, charged = self.first_delivery_charge(windows, feedbacks=feedbacks)
-        return max(0, self.available(BudgetResource.MODEL_RAW_BYTES) - charged)
+        return wire_balance(max(0, self.available(BudgetResource.MODEL_RAW_BYTES) - charged))
 
     def release_raw_dispatch(self, invocation: str) -> None:
         charged = self._pending_raw.pop(invocation, None)

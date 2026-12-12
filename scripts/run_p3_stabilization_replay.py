@@ -125,7 +125,13 @@ def _recorded_replay_inputs(path: Path, case_id: str):
 async def replay(args):
     archive = args.archive.resolve()
     args.run_dir.mkdir(mode=0o700)
-    original = json.loads((archive / f"{archive.name}.json").read_text())
+    final = archive / f"{archive.name}.json"
+    if not final.exists() and getattr(args, "stop_after", None) is not None:
+        with recorded_fixture_db(archive / "state.sqlite3") as (db, _):
+            [(case_id,)] = db.execute("SELECT case_id FROM cases")
+        original = {"case_id": case_id}
+    else:
+        original = json.loads(final.read_text())
     public = json.loads((archive / "public_question.json").read_text())
     case = CTBenchCase(public["question_number"], public["scenario_id"], public["question"],
                        tuple(public["excluded_fault_devices"]))
@@ -207,17 +213,19 @@ async def replay(args):
                 dump(args.run_dir / f"{sequence:04d}-request.json", wire)
                 dump(args.run_dir / f"{sequence:04d}-controlled-response.json", reply.json())
                 return reply
-            recorded_wire = sdk_record(archive, sequence, "request")["body"]
+            recorded_sequence = getattr(args, "recorded_sequence", {}).get(sequence, sequence)
+            recorded_wire = sdk_record(archive, recorded_sequence, "request")["body"]
             if role != recorded_wire["messages"][0]["content"].splitlines()[0]:
                 raise ValueError(f"Request {sequence}: role order changed ({role})")
             payload = json.loads(wire["messages"][-1]["content"])
-            response = sdk_record(archive, sequence, "response")["body"]
+            response = sdk_record(archive, recorded_sequence, "response")["body"]
             with target.transaction(write=False) as tx:
                 observations = {observation_key(row): row.observation_id
                                 for row in tx.observations(trace.case_id)}
                 topology = tx.topology(trace.case_id)
             refs = {ref: observations[observation_key(row)] for ref, row in original_observations.items()
                     if observation_key(row) in observations}
+            refs.update({f"ev:{old}:raw-cli": f"ev:{new}:raw-cli" for old, new in refs.items()})
             nodes = {row.object.model_dump_json(): row.id for row in topology.nodes.values()}
             refs.update({ref: nodes[obj] for ref, obj in original_nodes.items() if obj in nodes})
             windows = {

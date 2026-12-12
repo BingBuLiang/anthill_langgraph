@@ -28,6 +28,7 @@ from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.cognition import CognitionCommit
 from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.goals import VerificationReport
 from anthill.contracts.network import READ_CLI
@@ -166,7 +167,9 @@ def recover_epistemic_projection(
     material_started = perf_counter()
     archive_issues: dict[str, str | None] = {}
 
-    def observation_issue(ref: str) -> str | None:
+    evidence_sources = {row.observation_id for row in historical}
+
+    def observation_issue(ref: str, *, disclosure: bool = False) -> str | None:
         source = observations.get(ref)
         if source is None or source.case_id != case_id:
             return "OBSERVATION_NOT_COMMITTED"
@@ -189,6 +192,15 @@ def recover_epistemic_projection(
             return "OBSERVATION_EPOCH_NOT_CURRENT"
         if not observation_fresh(source, now):
             return "OBSERVATION_OUTSIDE_FRESHNESS_WINDOW"
+        # Communication provenance also pins unsuccessful tool attempts. A
+        # failure with no stream and no Evidence has only its execution record
+        # to authenticate. The disclosure gate checks that exact record digest.
+        if (
+            disclosure and source.status is ObservationStatus.FAILED
+            and source.raw_archive_status == "UNAVAILABLE" and not source.raw_output_refs
+            and ref not in evidence_sources
+        ):
+            return None
         if ref not in archive_issues:
             issue = None
             if source.raw_archive_status != "AVAILABLE" or not source.raw_output_refs:
@@ -331,7 +343,7 @@ def recover_epistemic_projection(
             capabilities=capabilities, inventory=SimpleNamespace(
                 devices=devices, source_ref=inventories[-1].source_ref if inventories else None,
             ),
-            permits_relation_source=lambda row: observation_issue(row.observation_id) is None,
+            permits_relation_source=lambda row: observation_issue(row.observation_id, disclosure=True) is None,
             report_topology_basis=current_structure,
             allow_model_raw_output=allow_raw, skill_state=SimpleNamespace(registry=DEFAULT_SKILL_REGISTRY),
             readable_devices=lambda: original_readable,

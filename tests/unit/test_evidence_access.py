@@ -1006,7 +1006,7 @@ def test_confirmed_range_is_not_recharged_across_same_principal_instances(archiv
     assert follow["unconfirmed_at_dispatch_bytes"] == 0
     assert replay.budget.used[BudgetResource.MODEL_RAW_BYTES] == 10
     preview = replay.preview_first_delivery_remaining(again)
-    assert preview == replay.budget.available(BudgetResource.MODEL_RAW_BYTES)
+    assert preview is None  # Unlimited balances serialize as JSON null.
 
 
 def test_overlap_charges_only_the_new_range(archive):
@@ -1303,3 +1303,36 @@ def test_retain_disjoint_and_adjacent_ranges_past_32k_until_actual_input_pressur
     assert "".join(r["text"] for r in restored if r["observation_id"] == route.observation_id) == (
         "A" * 4096 + "B" * 2332
     )
+
+
+def test_report_handoff_locates_confirmed_context_without_granting_receiver_citation(archive):
+    record, access, _, _ = archive
+    oid = "obs:report-source"
+    record(oid, b"0123456789abcdef")
+    record("obs:other", b"unrelated")
+    hva, gda = access(actor="assignment:one"), access(actor="diagnosis.general:one")
+    hva.epochs = gda.epochs = ContextEpochs(config_epoch="old")
+    for start in range(1, 11):
+        feedback = read(hva, oid, start, start + 1)
+        hva.delivered(feedback, f"hva:{start}")
+        if start == 2:
+            middle = cite(hva, feedback["windows"][0]["receipt_id"])
+    hva.delivered(read(hva, "obs:other", 0, 9), "other")
+    read(hva, oid, 11, 16)  # prepared only
+    gda.delivered(read(gda, oid, 10, 11), "gda:tail")
+
+    locators = hva.confirmed_stdout_locators({oid})
+    assert set(locators) == {(oid, i, i + 1) for i in range(1, 11)}
+    assert not gda.stdout_coverage(oid, expected_digest="wrong")
+    with pytest.raises(ReferenceIssue, match="EVIDENCE_SPAN_NOT_DELIVERED"):
+        gda.resolve_span(middle.span_id, "anchor", delivered=True)
+    gda.permits_observation = lambda _: False
+    assert gda.prepare_handoff(oid, 3, start=2)[0]["status"] == "REJECTED"
+    gda.permits_observation = None
+    state = gda.prepare_handoff(oid, 3, start=2)
+    with pytest.raises(ReferenceIssue, match="EVIDENCE_SPAN_NOT_DELIVERED"):
+        gda.resolve_span(middle.span_id, "anchor", delivered=True)
+    send(gda, "gda:middle", gda.revalidate_detached(state, "gda:middle")[0])
+    assert gda.resolve_span(middle.span_id, "anchor", delivered=True)[0] == middle
+    hva.permits_observation = lambda _: False
+    assert not hva.confirmed_stdout_locators({oid})

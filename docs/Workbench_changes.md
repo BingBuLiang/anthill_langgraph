@@ -1,5 +1,18 @@
 # Workbench 变更索引
 
+## 2026-12-12 原文首交与验证交接
+
+以下变更以 3c924b0 为基线。
+
+- **DELETE**　[evidence_access.py](../src/anthill/case/evidence_access.py) 去掉 Case 默认 128 KiB 的累计首交上限。保留按主体和区间的首交计量，未设上限时线上余额为 JSON null。
+- **REPLACE**　[verification_runner.py](../src/anthill/case/orchestration/verification_runner.py) 区分未设上限与余额为零。HVA 提交 REPORT 后，除本委派新采集的观测外，还把报告来源中本主体实际收到的有效 stdout 区间交给已有待交付队列。来源定位由 EvidenceAccess 按当前权限复核。GDA 依旧独立取得原文，未复制 HVA 的引用资格。
+- **修正恢复**　[epistemic_recovery.py](../src/anthill/case/epistemic_recovery.py) 区分失败的交互记录与实际证据。仅通信来源可核对没有输出流、没有 Evidence 的失败执行记录。用同库原权限和撤权对照检查。
+- **RETAIN**　[turn_admission.py](../src/anthill/case/orchestration/turn_admission.py) 的接收方权限、归档摘要、已读覆盖和发送确认，原有容量控制、显式预算、报告适用性、独立验证与 [decision_admission.py](../src/anthill/case/orchestration/decision_admission.py) 结案校验保持不变。
+- **回放**　[run_p3_stabilization_replay.py](../scripts/run_p3_stabilization_replay.py) 为中断归档从 SQLite 读取唯一 Case，按对应观测重绑 raw-cli 引用，支持显式选择录制序号。[replay_workbench_handoffs.py](../scripts/replay_workbench_handoffs.py) 运行三份录制及隔离对照。[audit_workbench_handoffs.py](../scripts/audit_workbench_handoffs.py) 核对请求、交付、拒绝与恢复结果。实验对象与纠正动作仅在离线脚本出现。
+- **测试**　[test_evidence_access.py](../tests/unit/test_evidence_access.py) 覆盖未设上限的余额、超过八个有效区间、未确认窗口、来源失权及接收方权限。[test_scp_default_retain.py](../tests/integration/test_scp_default_retain.py) 复现 GDA 仅有尾段、HVA 恢复全文却只引用尾段的情形。[test_r2_scoping_resource_allocation.py](../tests/integration/test_r2_scoping_resource_allocation.py) 核对默认 Case 余额和 Scoping 独立局部上限。
+
+## 前一阶段变更
+
 统计基于交付前工作树与 1a2518e 的逐文件差异，新增文件按实际行数计。共享工作树中部分文件也包含同期准入、时效及配置锚点修改，数字是文件差异，不能全部归因于 Workbench。包含共享文件的未提交差异。
 
 | 文件 | 增 | 删 |

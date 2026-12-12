@@ -1,6 +1,71 @@
 # Anthill Workbench Q37 验收
 
-## 2026-12-12 真实 Agent 付费实验
+## 2026-12-12 原文首交与跨角色证据整改（离线）
+
+**取消默认 Case 原文累计首交上限。** 三次录制中的 GDA 都在首个请求拿到了更多原文。计量仍按执行主体和未交付字节区间进行，显式配额照常生效。未设上限时余额为 JSON null。保留扫描上限 64 MiB、独立任务局部限制、实际 Provider 输入容量和归档校验。首交量是单独计量的原文字节，不等于模型输入 tokens 或单轮 Workbench 大小。
+
+[逐请求对照](Workbench_Q37_handoff.json) · [变更索引](Workbench_changes.md) · [回放脚本](../scripts/replay_workbench_handoffs.py) · [验收脚本](../scripts/audit_workbench_handoffs.py)
+
+### 三份 Trace 的原样段
+
+用 17:05:48 这组三次实验的 SDK 响应和 SQLite 归档重建独立 Case。走生产 Host、静态设备回显和 SDK MockTransport，无外部模型调用，新增费用为零。按设备、命令与原文摘要匹配观测，精确区间和摘要匹配 span，重绑新 Case 的引用。逐条核对角色、模型参数、调用 ID、工具名和工具结果配对。模型为 deepseek-flash，thinking disabled，temperature 0，max_tokens 6,000，Scoping 研究模式 24 次，Case 不限调用与墙钟。
+
+| 运行 | 录制响应执行数 | GDA 首轮 Workbench 字节，原 → 新 | GDA 首轮原文字节，原 → 新 | 原样段结果 |
+|---|---:|---:|---:|---|
+| 01 | 23 / 35 | 103,512 → 117,996 | 43,914 → 65,118 | 重复搜索后触发 NO_PROGRESS，第 23 次只允许 respond，录制的 look 被拒，STOPPED |
+| 02 | 37 / 37 | 119,759 → 156,388 | 52,689 → 94,733 | 原 complete 仍被拒，以下单列受控续接 |
+| 03 | 28 / 28 | 112,391 → 119,582 | 56,269 → 66,720 | partial，未产生 REPORT |
+
+基线取 SDK 归档中脱敏前的 components，回放按同一算法计量。下文历史付费审计基于脱敏后的 body，01 的 GDA 首轮文本少计 82 字节。Workbench 还受拓扑、历史与反馈变化影响。只对比同序号输入，不能把总字节差全部归因于额度。新默认配置按原序执行 88 / 100 个录制响应。提前停止和对照分支分别计数。
+
+**01 · 区分可用证据和调查进展。** 原样段的 GDA 发生一次 ALREADY_IN_CONTEXT、两次 OK 和两次 REUSED_QUERY。原来的额度拒绝会冻结无进展计数，现在重复查询没有新增认识。第 23 次的 look 在终结阶段不可用，未继续派发 HVA。未修改进展或停止规则。
+
+- 显式恢复原 131,072 字节上限后，35 / 35 个响应全部执行，首交 122,599 字节，GDA 6 次 MODEL_RAW_BYTES_EXHAUSTED。第 34 次 partial 仍因 EVIDENCE_SPAN_NOT_DELIVERED 被拒，第 35 次 partial 获准。
+- 另一独立对照只跳过原第 21–23 次重复搜索，使用新默认配置。执行 31 个录制响应后，原第 34 次 partial 直接获准，无须第 35 次重提。首交 143,803 字节。两条对照中前提报告均已交付、适用、由部分诊断采用，不具备完整 RCA 资格。不能把跳过搜索解释成模型自主调整。
+
+**02 · 配置范围与结案分别核验。** 原始录制中，网关 show running-config 共 10,144 字节。GDA 只有 [8192,10144)，HVA 在第 29 次已看到全文，但第 35 次 REPORT 也只引用了这份配置的尾段。报告所述结论不赋予 GDA 其他范围的引用权。
+
+整改后，GDA 从第 25 次已收到 [0,4096)、[4096,8192)、[8192,10144)。第 36 次接收报告和第 37 次结案时仍保留全文。GigabitEthernet1 下独立的 ip nat inside 位于中段。两个主体都有该范围的独立实质交付记录。
+
+本次录制因首交上限解除，早于 REPORT 就补齐了配置。跨角色补交另由端到端测试隔离验证。测试限制 GDA 的常规交接只给尾段，HVA 恢复全文后仍只引用尾段。Host 取已提交报告涉及的观测，在 HVA 当前有效且实际确认的 stdout 范围内提供定位。GDA 重新经过自身权限、归档和发送确认取得缺失片段。正式 REPORT 的依据仍只有尾段。未确认、失权、摘要不符或未独立交付的范围不能借用对方资格。
+
+| 02 的请求 | 唯一变动 | Host 结果 |
+|---|---|---|
+| 37，录制 | 原始参数仅重绑同源引用 | 同时报 CONFIGURATION_ANCHOR_RANGE_MISMATCH 和 SELECTED_HYPOTHESIS_IS_ALTERNATIVE |
+| 38，受控 | 只把 selected[0].anchor.evidence 换成 GDA 已确认收到的 [4096,8192) 引用 | 范围错误消失，仍拒绝把选中的同一假设当备选 |
+| 39，受控 | 在第 38 次基础上仅清空这条自我比较 | complete 获准。保持原 destination、设备、配置条目、机制、依据列表和 REPORT 不变 |
+
+第 36–39 次每次仅出现一份完整 REPORT，已交付、适用、具备完整机制资格，修订和正式响应均采用。前 37 次 Workbench 累计 2,723,397 → 2,779,112 字节，两个受控请求未计入该对比。首交 168,648 字节。第 39 次输出为 `BJHQ_CSR1000V_GW_01;114.114.114.114;NAT external interface attribute misconfiguration or missing configuration`。**该结果只验证 Host 对这项 RCA 的准入，不能证明模型自主纠错、覆盖 Q37 的全部故障或补填 destination。** 录制中的 destination 本就存在。
+
+**T08 恢复复核。** 首次只读恢复发现 REPORT 仍适用但结案资格丢失。递归交付来源中有一条 FW_02 失败调用，它没有输出流，也没有生成 Evidence。旧恢复逻辑要求该执行记录具备原文归档。修正只适用于通信来源中的 FAILED、UNAVAILABLE、无原始流且无任何关联 Evidence 的失败事实，仍检查任务、请求匹配、权限、时效、epoch 和记录摘要。原文、Topology 和 Evidence 校验不使用此例外。
+
+仅重跑只读恢复，未重写 Case、交付或诊断。相同 SQLite 在原权限下恢复的诊断对象和 REPORT 审计字段与执行终态一致，无失效引用。状态为 HISTORICAL_NETWORK_STATE_UNCHECKED，表示历史结果可追溯，未重新查验现网。撤销失败调用涉及设备的读取权限后，原报告进入失效引用，结果为 INVALIDATED。
+
+**03 · 未改变验证准入。** 28 个录制响应完整执行，首交 116,947 字节。第 25 次同时提交两个 verify，随后两次以多个目标申请完整机制验证，均被拒。未启动 HVA，未生成独立报告，最终仍为部分诊断。
+
+### 验收边界
+
+三条默认回放的 GDA 首交余额均为 null，MODEL_RAW_BYTES_EXHAUSTED 为零。五条路径逐请求检查同一主体的已见区间连续性、重复材料、重叠原文、重复完整 REPORT / HANDOFF、旧视图、内部管理字段和工具历史配对，未发现违规。23 / 37 / 28 个录制响应分别含 53 / 75 / 50 个工具调用。T12 的 01 原样路径仍有无进展早停，不能宣称三条录制都完整执行或都获得完整诊断。
+
+回归分两批执行。首交和交接调整后的单元、诊断与选定集成测试 1,232 项通过。恢复修正后再次执行单元、诊断、SQLite 恢复、证据完整性、配置锚点、REPORT 权限、跨角色交接及结案相关测试，1,230 项通过。两批覆盖重叠，不相加。最终同库离线审计与 git diff --check 通过。
+
+### 离线复现
+
+在仓库根目录使用新的输出路径。回放目录包含原始材料，仅将汇总 JSON 用于交付。
+
+```sh
+export PYTHONPATH=.:src:scripts
+d=.anthill/ctbench/q37-handoff-check
+mkdir -p "$d" "$d-control" "$d-cap"
+for i in 1 2 3; do
+  .venv/bin/python scripts/replay_workbench_handoffs.py "$i" --output "$d"
+done
+.venv/bin/python scripts/replay_workbench_handoffs.py 1 --output "$d-control" --omit-repeated-searches
+.venv/bin/python scripts/replay_workbench_handoffs.py 1 --output "$d-cap" --original-cap
+.venv/bin/python scripts/audit_workbench_handoffs.py "$d" > docs/Workbench_Q37_handoff.json
+```
+
+## 2026-12-12 真实 Agent 付费实验（整改前）
 
 **三次独立启动，两个正式部分诊断，一个中断，没有通过结案准入的完整 RCA。** 共 100 次已结算调用。仅第 2 次尝试完整结案，首次提交已填写 `destination=114.114.114.114`。三次都没有收到缺少 destination 的反馈。**自主补填能力未验证，不能从一次首填正确推断纠错成功。** 下文 T01–T13 是离线合同验收，不能当作真实诊断成功率。
 
@@ -48,7 +113,7 @@ export PYTHONPATH=.:src:scripts
 
 **02 · 完整机制通过独立验证，配置行引用失败。** Scoping 进行了 27 次物理读取，第 24 轮因模型额度交接。路由表第 9–10 轮补齐，第 25 轮 GDA 只收到尾段和 27 份材料索引。第 26 轮可见两次 look 额度拒绝。第 28 轮 HVA 初始视图为 5 份材料，下一轮恢复完整网关配置。第 35 轮报告 SUPPORTED / FULL_MECHANISM，保留未采集实际转换表的限制。第 36 轮 GDA 收到正文并提交 revise，提交记录含报告引用。第 37 轮正文仍只出现一次，conclusion_readiness 将其列为 eligible，e_gate 为 SATISFIED。
 
-第 37 轮 complete 选择网关 NAT 外部接口属性异常，destination 已正确填写，引用了该报告。但所选配置范围 [8192,10144) 只有包含 NAT 相关词的其他命令，未覆盖 GigabitEthernet1 下独立的 ip nat inside 配置行。HVA 可见的 [4096,8192) 中有该行。Host 返回 CONFIGURATION_ANCHOR_RANGE_MISMATCH，字段为 selected[0].anchor.entry。中断时已记录拒绝与纠错状态，无第 38 个请求，不能声称 GDA 已收到该反馈或完成纠正。该候选对应一项标准根因，未形成正式 RCA。
+第 37 轮 complete 选择网关 NAT 外部接口属性异常，destination 已正确填写，引用了该报告。但所选配置范围 [8192,10144) 只有包含 NAT 相关词的其他命令，未覆盖 GigabitEthernet1 下独立的 ip nat inside 配置行。HVA 可见的 [4096,8192) 中有该行。Host 返回的首项错误为 CONFIGURATION_ANCHOR_RANGE_MISMATCH，字段为 selected[0].anchor.entry。完整错误列表还包含 SELECTED_HYPOTHESIS_IS_ALTERNATIVE。中断时已记录拒绝与纠错状态，无第 38 个请求，不能声称 GDA 已收到该反馈或完成纠正。该候选对应一项标准根因，未形成正式 RCA。
 
 **03 · 验证请求未获准入，未产生 REPORT。** Scoping 进行了 18 次物理读取，第 23 轮因无进展辅助交接。路由表第 7–8 轮补齐，第 24 轮 GDA 收到完整 [0,6428)。第 25 轮并发提交两个 verify 被 SINGLE_ACTION_REQUIRED 拒绝。第 26、27 轮改成单个 verify，但均为两个目标、distinguish 和 full_mechanism。Verify.check_coverage 要求完整机制只绑定一个目标，多目标区分需使用 premise。实际反馈为 INVALID_TOOL_ARGUMENTS，仅提示检查根路径字段组合。无 HVA 调用、无报告、无独立验证资格。
 

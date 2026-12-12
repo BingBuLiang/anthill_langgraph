@@ -127,7 +127,7 @@ async def test_initial_scoping_bounded_handoff_preserves_small_captures_and_fold
         assert tx.scoping_results(result.case_id)[0].local_payload is None
     assert saved["gda_handoff"]["payload"]["unresolved_premises"][0]["premise"] == "Remote forwarding path remains unknown."
     assert result.termination["verification_budget_limits"] == {
-        "LLM_CALL": 36, "NETWORK_READ": None, "MODEL_RAW_BYTES": 131072,
+        "LLM_CALL": 36, "NETWORK_READ": None, "MODEL_RAW_BYTES": None,
         "EVIDENCE_ACCESS": None, "ARCHIVE_SCAN_BYTES": 67108864, "SCOPE_PIVOT": 2,
     }
     [protection] = events(result, "collaboration_budget")[:1]
