@@ -21,6 +21,7 @@ from dataclasses import replace
 
 import pytest
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.scoping_runner import _ScopingPass
@@ -191,7 +192,7 @@ def tool_reply(name, arguments, call_id):
 def handoff_reply(wire, call_id="offline-handoff"):
     """Mock the current termination proposal; the recorded prefix remains untouched."""
     current = json.loads(wire["messages"][-1]["content"])
-    ref = next(row["evidence_ref"] for row in current["evidence_working_set"] if row.get("evidence_ref"))
+    ref = next(row["evidence_ref"] for row in material_ranges(current) if row.get("evidence_ref"))
     return tool_reply("handoff", {
         "handoff_readiness": "PARTIAL",
         "network_context": [{
@@ -288,6 +289,8 @@ def assert_business_facts(result, store, replay, expected_reads):
 
 @pytest.mark.parametrize("scoping_only", [True, False], ids=["scoping-only", "normal-initial"])
 async def test_run03_history_reaches_http_without_redelivery(tmp_path, monkeypatch, fixture_case, scoping_only):
+    # Reproduce the archived return-only cut with its recorded progress threshold.
+    monkeypatch.setattr("anthill.case.orchestration.dynamic_scoping.MAX_NO_PROGRESS", 2)
     def choose(round_no, wire):
         if round_no < 7:
             return sdk("response", round_no)
@@ -331,8 +334,7 @@ async def test_run03_history_reaches_http_without_redelivery(tmp_path, monkeypat
         old = sdk("request", cut)
         assert [row["role"] for row in old["messages"]] == ["system", "user"]
         assert [row["role"] for row in actual["messages"]] == [row["role"] for row in reference["messages"]]
-        # K3 changes only Initial's effective structure contract and its
-        # corresponding prompt. All other controls and tools stay frozen.
+        # Keep provider controls and unchanged tools frozen across schema revisions.
         assert actual["messages"][0]["content"].startswith("# Scoping Agent")
         for key in ("model", "thinking", "temperature", "max_tokens"):
             assert actual[key] == reference[key]
@@ -341,7 +343,7 @@ async def test_run03_history_reaches_http_without_redelivery(tmp_path, monkeypat
         assert set(actual_tools) == set(reference_tools)
         if "structure_update" in actual_tools:
             assert "assertions" in actual_tools["structure_update"]["function"]["parameters"]["properties"]
-        for tool_name in set(actual_tools) - {"structure_update", "handoff", "explore"}:
+        for tool_name in set(actual_tools) - {"structure_update", "handoff", "explore", "look"}:
             assert actual_tools[tool_name] == reference_tools[tool_name]
         old_results = tool_rows(reference["messages"])
         new_results = tool_rows(actual["messages"])
@@ -356,9 +358,9 @@ async def test_run03_history_reaches_http_without_redelivery(tmp_path, monkeypat
             assert actual_feedback["status"] == reference_feedback["status"]
             assert not actual_feedback.get("windows")
         wb = workbenches[cut - 1]
-        assert len(wb["evidence_working_set"]) == 6
+        assert len(material_ranges(wb)) == 6
         assert wb["remaining_resources"]["NETWORK_READ"] == 2
-        assert {(window["device"], window["command"]) for window in wb["evidence_working_set"]} == {
+        assert {(window["device"], window["command"]) for window in material_ranges(wb)} == {
             item for rnd in (1, 3) for item in observations_proposed(sdk("response", rnd))
         }
 
@@ -369,7 +371,8 @@ async def test_run03_history_reaches_http_without_redelivery(tmp_path, monkeypat
             [row["evidence_access_feedback"] for row in batches[-1][1] if "evidence_access_feedback" in row]
             if batches else []
         )
-        assert confirmed.get(event["invocation"], []) == expected_feedback
+        from anthill.diagnosis.agents.workbench import _present
+        assert _present(confirmed.get(event["invocation"], []), set()) == expected_feedback
     delivery = events(result, "evidence_window_delivered")
     first_receipts = [event["receipt_id"] for event in delivery if event["invocation"] in {
         row["invocation"] for row in scope_calls
@@ -435,7 +438,7 @@ async def test_frozen_nonseed_batch_uses_only_two_physical_reads(
     rows = assert_business_facts(result, store, replay, prefix + new_requested[:2])
     by_read = {(row.device, row.request.args["command"]): row for row in rows}
     workbench = json.loads(final[-1]["content"])
-    windows = {row["observation_id"] for row in workbench["evidence_working_set"]}
+    windows = {row["ref"] for row in material_ranges(workbench)}
     assert workbench["remaining_resources"]["NETWORK_READ"] == 0
     for key, returned in zip(requested, read_feedback, strict=True):
         if key in accepted:
@@ -722,17 +725,17 @@ async def test_live_initial_raw_policy_revocation_blocks_historical_disclosure(
         if round_no == 2:
             workbench = json.loads(wire["messages"][-1]["content"])
             assert workbench["context_pack"]["topology"]["nodes"]
-            window = workbench["evidence_working_set"][0]
-            disclosed.append((window["observation_id"], window["stream"], window["blob_digest"]))
+            window = material_ranges(workbench)[0]
+            disclosed.append((window["ref"], window["stream"], window["text"]))
         return sdk("response", round_no)
 
     def revoke_after_confirm(access, invocation, windows, **kwargs):
         granted = original_confirm(access, invocation, windows, **kwargs)
         if invocation.endswith(":2"):
-            [(observation_id, stream, digest)] = disclosed
+            [(observation_id, stream, text)] = disclosed
             assert any(
-                (row["observation_id"], row["stream"], row["blob_digest"])
-                == (observation_id, stream, digest)
+                (row["observation_id"], row["stream"], row["text"])
+                == (observation_id, stream, text)
                 for row in windows
             )
             [scoping] = initial_pass
@@ -746,13 +749,13 @@ async def test_live_initial_raw_policy_revocation_blocks_historical_disclosure(
     monkeypatch.setattr(_ScopingPass, "bind_history_authority", remember_pass)
     monkeypatch.setattr(EvidenceAccess, "confirm_working_set", revoke_after_confirm)
     result, store, replay, received, _ = await run_case(tmp_path, monkeypatch, fixture_case, choose)
-    [(observation_id, stream, digest)] = disclosed
+    [(observation_id, stream, text)] = disclosed
     assert len(received) == 2
     expected_reads = observations_proposed(sdk("response", 1))
     rows = assert_business_facts(result, store, replay, expected_reads)
     [row] = [row for row in rows if row.observation_id == observation_id]
     [locator] = [locator for locator in row.raw_output_refs if locator.stream == stream]
-    assert locator.digest == digest
+    assert locator.digest == sha256(text.encode()).hexdigest()
     with store.transaction(write=False) as tx:
         assert not tx.invalidations(result.case_id, "ev:" + observation_id + ":raw-cli")
         _, budget = tx.budget(result.case_id, "VERIFICATION")
@@ -812,7 +815,8 @@ async def test_cross_batch_reused_provider_id_preserves_original_identity(
     assert prior[1][0]["evidence_access_feedback"]["operation"] == "restore"
     assert current[1][0]["evidence_access_feedback"]["operation"] == "query_topology"
     third_attempt = events(result, "llm_started")[-1]
-    assert confirmed[third_attempt["invocation"]] == [
+    from anthill.diagnosis.agents.workbench import _present
+    assert _present(confirmed[third_attempt["invocation"]], set()) == [
         row["evidence_access_feedback"] for row in current[1]
     ]
     [first, second] = [row for row in events(result, "scoping_interaction_tool_outcome")

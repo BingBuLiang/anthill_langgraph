@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 import test_runtime_p01 as runtime
 from test_runtime_p01 import completion, events, run_case, tools_reply
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import HTTPReply
@@ -76,9 +77,9 @@ async def test_authorized_config_assertions_and_partial_handoff(tmp_path, monkey
         if rounds == 1:
             return tools_reply('read_cli', read(DEVICES[0], SCOPED_CONFIG), ('read_cli', read(DEVICES[1], SCOPED_CONFIG)))
         if rounds == 2:
-            for window in payload['evidence_working_set']:
-                assert window['source_ref'] == 'receipt:' + window['receipt_id']
-                saved[window['device']] = window['receipt_id']
+            for window in material_ranges(payload):
+                assert window["source_ref"].startswith("receipt:")
+                saved[window['device']] = window["source_ref"].removeprefix("receipt:")
             saved['node'] = next((n['id'] for n in pack['topology']['nodes'] if n['object'] == endpoint(DEVICES[0])))
             return tools_reply("structure_update", {"assertions": [{
                 "kind": "attribute", "subject": saved["node"], "attributes": {"dhcp_mode": "relay"},
@@ -118,14 +119,17 @@ async def test_authorized_config_assertions_and_partial_handoff(tmp_path, monkey
             return tools_reply("structure_update", {
                 "assertions": [missing] if unsafe_return else [good, missing],
             }, ("handoff", paired))
-        assert rounds == 5 and unsafe_return
-        assert feedback["call-0"]["results"][0]["outcome"] == "SOURCE_NOT_AUTHORIZED"
-        assert feedback["call-1"]["code"].startswith("SCOPING_HANDOFF_")
+        assert unsafe_return
+        if rounds == 5:
+            assert feedback["call-0"]["results"][0]["outcome"] == "SOURCE_NOT_AUTHORIZED"
+            assert feedback["call-1"]["code"].startswith("SCOPING_HANDOFF_")
+            return tools_reply("explore", {"mode": "GET_RELATIONS", "relation_type": "open:missing"})
+        assert rounds == 6
         return tools_reply("handoff", scoping_handoff((
             "Uncommitted field.", "Only the independently accepted structure is published.",
         )))
     result, store = await exercise(tmp_path, monkeypatch, provider)
-    assert rounds == (5 if unsafe_return else 4), events(result, 'scoping_turn')
+    assert rounds == (6 if unsafe_return else 4), events(result, 'scoping_turn')
     writes = events(result, "scoping_structural_assertion_committed")
     assert len(writes) == (1 if unsafe_return else 2)
     assert result.context_pack.scoping_result.stop_reason == (

@@ -185,10 +185,8 @@ class VerificationHost:
                         except (PermissionDenied, ContractViolation, UnsupportedCapability):
                             continue
                         if self.permits_observation(assignment, request):
-                            options.append({
-                                "device": device, "scope": {}, "args": request.args,
-                                "binding": "DEVICE_SCOPE",
-                            })
+                            options.append({"device": device})
+                            break
                 if options:
                     result[operation] = options
                 continue

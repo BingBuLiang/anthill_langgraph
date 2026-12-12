@@ -36,4 +36,5 @@ def verifier_evidence_feedback(payload, messages):
 
 def material_index(workbench):
     """Return all evidence references available for lookup in a model request."""
-    return (*workbench.get("evidence_summary", ()), *workbench.get("evidence_catalog", ()))
+    return (*({**row, "ref": row["observation_id"]} for row in workbench.get("evidence_summary", ())),
+            *(row for row in workbench.get("materials", ()) if row.get("evidence_id")))

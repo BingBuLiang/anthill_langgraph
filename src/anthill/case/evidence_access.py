@@ -1,5 +1,6 @@
 """Bounded, shared access to committed Case material for one Agent invocation."""
 
+import sys
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -78,7 +79,7 @@ ACCESS_LIMITS = {
     BudgetResource.ARCHIVE_SCAN_BYTES: 64 * 1024 * 1024,
     BudgetResource.MODEL_RAW_BYTES: 128 * 1024,
 }
-ROLE_RAW_TURN_BYTES = dict.fromkeys(("scoping", "general", "verifier"), 32 * 1024)
+ROLE_RAW_TURN_BYTES: dict[str, int | None] = dict.fromkeys(("scoping", "general", "verifier"))
 # Preserve the existing first-delivery reservation independently of the send cap.
 VERIFICATION_RAW_PROTECTION = 24 * 1024
 RECENT_EXPLORATION_DECISIONS = 3
@@ -296,7 +297,7 @@ class EvidenceAccess:
         path_query: Callable[[PathQuery], PathResult] | None = None,
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
-        raw_turn_bytes: int = ROLE_RAW_TURN_BYTES["general"],
+        raw_turn_bytes: int | None = None,
         availability: Callable[[BudgetResource], int | float | None] | None = None,
         observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
         publish_evidence: Callable[[EvidenceRecord], None] | None = None,
@@ -320,7 +321,7 @@ class EvidenceAccess:
         self.topology_query_stamp: Callable[[], object] | None = None
         self.permits_observation = permits_observation
         self.permits_raw = permits_raw
-        self.raw_turn_bytes = raw_turn_bytes
+        self.raw_turn_bytes = raw_turn_bytes if raw_turn_bytes is not None else sys.maxsize
         self.available = availability or (
             lambda resource: budget.remaining(resource) if resource == BudgetResource.EVIDENCE_ACCESS
             else budget.available(resource)
@@ -1229,7 +1230,7 @@ class EvidenceAccess:
         ))
 
     def raw_turn_capacity(self) -> int:
-        """Single-turn send cap. First-delivery remaining is a separate ledger debit."""
+        """Unbounded by default. fits() checks the rendered request against provider limits."""
         return self.raw_turn_bytes
 
     def _active_window(self, identity: str, receipt: Receipt | None = None) -> dict:
@@ -1635,7 +1636,9 @@ class EvidenceAccess:
                         return piece, trial
 
                     piece, trial = presentation(piece, right)
-                    if not fits([item[2] for item in trial]):
+                    # The default pass checks the complete annotated request once.
+                    # Only pressure requires incremental priority and prefix trials.
+                    if pressure and not fits([item[2] for item in trial]):
                         # Find a safe prefix only for a true, legally pending range.
                         failed_end = right
                         best = None
@@ -1763,22 +1766,6 @@ class EvidenceAccess:
                            for left, right, _ in ranges if left < end and start < right]
                 refs = ["receipt:" + ref for left, right, ref in ranges
                         if ref and left < end and start < right]
-            if len({r.source for r in receipts}) == 1:
-                receipt = receipts[0]
-                archive = (0, receipt.raw_ref.captured_bytes)
-                actual = coverage[receipt.source]
-                historical = self._historical_ranges(receipt)
-                feedback["archive_visibility"] = {
-                    "captured_bytes": archive[1], "max_window_bytes": MAX_WINDOW_BYTES,
-                    "in_context": self.merge_ranges([(left, right) for left, right, _ in actual]),
-                    "evicted": self.merge_ranges([
-                        gap for left, right, _ in historical
-                        for gap in self._range_gaps((left, right), actual)
-                    ]),
-                    "not_present_or_confirmed": [
-                        list(gap) for gap in self._range_gaps(archive, historical + actual)
-                    ],
-                }
             feedback["ranges_in_this_request"] = self.merge_ranges(visible)
             feedback["projected_receipt_refs"] = list(dict.fromkeys(refs))
             feedback["next_delivery"] = (
@@ -1800,7 +1787,7 @@ class EvidenceAccess:
                     feedback.pop("code")
                 if feedback.get("status") == "ALREADY_IN_CONTEXT":
                     feedback["meaning"] = (
-                        "The requested text is already visible in evidence_working_set at these references. "
+                        "The requested text is already visible in materials at these references. "
                         "Use the displayed text and its evidence_ref. This range needs no further restore."
                     )
 
@@ -2385,17 +2372,10 @@ class EvidenceAccess:
                 raise ContractViolation("MODEL_WIRE_ARCHIVE_CHANGED")
 
     def annotate_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
-        """Project confirmation history against the exact selected wire windows."""
-        workbench, observations, windows = self._wire_archives(payload, results)
-
-        displayed: dict[tuple[str, OutputStream], tuple[ObservationRecord, RawOutputRef, dict] | None] = {}
-        task_revision = self.case().task.revision
+        """Restrict material locators to authorized, available archives."""
+        _, observations, _ = self._wire_archives(payload, results)
 
         def describe(capture: str, stream: OutputStream):
-            key = capture, stream
-            if key in displayed:
-                return displayed[key]
-            displayed[key] = None
             if not self.allow_text:
                 return None
             try:
@@ -2403,50 +2383,20 @@ class EvidenceAccess:
                 self.store.raw_outputs(row.case_id).assert_archived(archived.digest, archived.captured_bytes)
             except _ACCESS_ERRORS:
                 return None
-            confirmed = self.merge_ranges([
-                (receipt.start, receipt.end) for receipt in self.receipts.values()
-                if (receipt.observation_id, receipt.stream, receipt.blob_digest, receipt.task_revision)
-                == (*key, archived.digest, task_revision)
-            ])
-            present = [window for window in windows if (
-                window["observation_id"], window["stream"], window["blob_digest"],
-            ) == (*key, archived.digest) and window.get("text") and not window.get("text_lossy")]
-            complete = (archived.capture_complete and not archived.truncated
-                        and confirmed == [[0, archived.captured_bytes]])
-            view = {
-                "seen": "FULL" if complete else "PARTIAL" if confirmed else "UNSEEN",
-                "visibility": "PRESENT" if present else "FOLDED",
-                "confirmed_ranges": confirmed,
-                "present_ranges": self.merge_ranges([(window["start_byte"], window["end_byte"])
-                                                     for window in present]),
-                "present_evidence_refs": list(dict.fromkeys(window["evidence_ref"] for window in present
-                                                            if window.get("evidence_ref"))),
-            }
-            displayed[key] = row, archived, view
-            return displayed[key]
+            return row, archived
 
         for row in observations:
             if "observation_id" not in row:
                 continue
             if "raw_output_refs" in row:
                 row["raw_output_refs"] = [
-                    {**stream, **description[2]} for stream in row["raw_output_refs"]
-                    if (description := describe(row["observation_id"], stream["stream"])) is not None
+                    stream for stream in row["raw_output_refs"]
+                    if describe(row["observation_id"], stream["stream"]) is not None
                 ]
-        described = {row["observation_id"] for row in observations if "observation_id" in row}
-        for row in workbench.get("evidence_catalog", ()):
-            if row.get("content_kind") != "RAW_CAPTURE":
-                continue
-            if (description := describe(row["observation_id"], "stdout")) is None:
-                row.pop("capture_ref", None)
-                continue
-            source, archived, view = description
-            if source.observation_id in described:
-                row.update(seen=view["seen"], visibility=view["visibility"])
-            else:
-                row.update(view, device=source.device, operation=source.operation,
-                           stream="stdout", captured_bytes=archived.captured_bytes,
-                           capture_complete=archived.capture_complete, truncated=archived.truncated)
+            elif row.get("evidence_id") and (source_info := describe(row["observation_id"], "stdout")):
+                source, archived = source_info
+                row.update(device=source.device, operation=source.operation,
+                           raw_output_refs=[archived.model_dump(mode="json")])
                 if source.request is not None and "command" in source.request.args:
                     row["command"] = source.request.args["command"]
 
@@ -3426,7 +3376,12 @@ class EvidenceAccess:
                 isinstance(inner, ReadEvidenceAction) and inner.byte_range is None and inner.line is None
             )
             capacity_limit = self.raw_turn_capacity() if raw_capacity is None else raw_capacity
-            if not whole_capture:
+            # MAX_WINDOW_BYTES bounds a proof slice, not a requested byte interval.
+            split_capture = whole_capture or (
+                isinstance(inner, ReadEvidenceAction) and inner.byte_range is not None
+                and inner.byte_range[1] - inner.byte_range[0] > MAX_WINDOW_BYTES
+            )
+            if not split_capture:
                 capacity_limit = min(MAX_WINDOW_BYTES, capacity_limit)
             if sources:
                 source, ref = sources[index]
@@ -3437,10 +3392,7 @@ class EvidenceAccess:
                         if not ref.captured_bytes:
                             raise ContractViolation("EVIDENCE_ARCHIVE_STREAM_EMPTY")
                         bounds = (0, ref.captured_bytes)
-                if bounds and (
-                    not 0 <= bounds[0] < bounds[1] <= ref.captured_bytes
-                    or (not whole_capture and bounds[1] - bounds[0] > MAX_WINDOW_BYTES)
-                ):
+                if bounds and not 0 <= bounds[0] < bounds[1] <= ref.captured_bytes:
                     raise ContractViolation("RAW_OUTPUT_INVALID_RANGE")
                 if bounds and not automatic:
                     visible_range = self._range_feedback(
@@ -3477,7 +3429,7 @@ class EvidenceAccess:
                     unconfirmed = self._new_coverage_bytes(probe)
                 capacity = (
                     capacity_limit if bounds and (
-                        unconfirmed == 0 or whole_capture and unconfirmed < bounds[1] - bounds[0]
+                        unconfirmed == 0 or split_capture and unconfirmed < bounds[1] - bounds[0]
                     )
                     else min(capacity_limit, first_delivery)
                 )
@@ -3490,7 +3442,7 @@ class EvidenceAccess:
                         if count:
                             spent[BudgetResource.ARCHIVE_SCAN_BYTES] = count
 
-                    if whole_capture:
+                    if split_capture:
                         capture = self.store.raw_outputs(source.case_id).read_capture(
                             ref.digest, ref.captured_bytes, account=account,
                         )

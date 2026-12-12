@@ -84,11 +84,11 @@ def measured_actions(p, slot, arm):
             "rationale": "Check the unresolved packet observation independently.",
         })]
     assert arm == "batch"
-    capture = next(x for x in p["context_pack"]["observation_summary"] if x["command"] == MATERIAL)
+    capture = next(x for x in p["context_pack"]["materials"] if x["command"] == MATERIAL)
     return [
-        ("look", {"request": {"operation": "restore", "observation_ids": [capture["capture_ref"]],
+        ("look", {"request": {"operation": "restore", "observation_ids": [capture["ref"]],
                              "stream": "stdout"}}),
-        ("look", {"request": {"operation": "search", "observation_ids": [rib(p)["observation_id"]],
+        ("look", {"request": {"operation": "search", "observation_ids": [rib(p)["ref"]],
                              "query": "Routing Table"}}),
     ]
 
@@ -239,7 +239,7 @@ async def test_c2_p0_real_host(s5, tmp_path, slot, arm):
     assert not working_windows(hva[0][1], MATERIAL)
     [window] = working_windows(p, MATERIAL)
     [hva_window] = working_windows(hva[1][1], MATERIAL)
-    assert window["text"] == hva_window["text"] and window["receipt_id"] != hva_window["receipt_id"]
+    assert window["text"] == hva_window["text"] and window["source_ref"].removeprefix("receipt:") != hva_window["source_ref"].removeprefix("receipt:")
     assert rib(p)["text"] == TABLE
     assert p["remaining_llm_calls"] > 1 and p["required_stop"] is None
 
@@ -267,8 +267,8 @@ async def test_c2_p0_real_host(s5, tmp_path, slot, arm):
     assert audit["applicable"] and audit["delivered"]
     assert audit["eligible_for_rca"] == (slot == 1)
     [confirmation] = [x for x in rows("evidence_working_set_confirmed") if x["invocation"] == "diagnosis:2"]
-    assert window["receipt_id"] in confirmation["receipt_ids"]
-    assert window["receipt_id"] not in report["material_receipts"][hva_window["evidence_ref"]]
+    assert window["source_ref"].removeprefix("receipt:") in confirmation["receipt_ids"]
+    assert window["source_ref"].removeprefix("receipt:") not in report["material_receipts"][hva_window["evidence_ref"]]
     assert not any(x.get("invocation") == "diagnosis:3" for x in rows("llm_started"))
     assert feedback["report_ref"] == report["report_ref"] == delivery["report_ref"]
     assert feedback["rationale"] == REASONS[slot]
@@ -309,21 +309,18 @@ async def test_c2_p0_real_host(s5, tmp_path, slot, arm):
 
 def canonical_prefix(wire, payload, probe):
     """Normalize only observed Case-specific identities and live clock fields, never raw bodies."""
-    [common] = [x for x in payload["context_pack"]["observation_summary"] if x["command"] == RIB]
+    [common] = [x for x in payload["context_pack"]["materials"] if x["command"] == RIB]
     window = rib(payload)
     replacements = {
         probe["case_id"]: "<case>",
-        common["capture_ref"]: "<obs-rib>",
+        common["ref"]: "<obs-rib>",
         window["evidence_ref"]: "<span-rib>",
-        window["receipt_id"]: "<gda-receipt-rib>",
+        window["source_ref"].removeprefix("receipt:"): "<gda-receipt-rib>",
     }
     if handoff := payload["context_pack"].get("initial_handoff"):
-        assert handoff["case_ref"] == probe["case_id"]
-        assert handoff["receiver"]["role"] == "diagnosis.general"
-        assert handoff["sender"]["role"] == "diagnosis.scoping"
+        assert handoff["primitive"] == "HANDOFF"
+        assert "case_ref" not in handoff and "sender" not in handoff and "receiver" not in handoff
         replacements[handoff["message_id"]] = "<handoff-id>"
-        replacements[handoff["sender"]["execution_ref"]] = "<scoping-execution>"
-        replacements[handoff["receiver"]["execution_ref"]] = "<general-execution>"
     for h in payload["context_pack"].get("epistemic_state", {}).get("hypotheses", ()):
         replacements[h["ref"]] = "<seed-H>"
     copy = json.loads(json.dumps(wire))
@@ -332,7 +329,7 @@ def canonical_prefix(wire, payload, probe):
             message["content"] = json.loads(message["content"])
     current = copy["messages"][-1]["content"]
     assert 465 < current.pop("remaining_case_seconds") <= 480
-    for observation in current["context_pack"]["observation_summary"]:
+    for observation in current["context_pack"]["materials"]:
         assert observation.pop("collected_at").endswith("Z")
     canonical = json.dumps(copy, sort_keys=True, ensure_ascii=False)
     for before, after in replacements.items():
@@ -358,7 +355,7 @@ async def test_c2_p0_independent_prefixes(s5, tmp_path):
         for i, (wire, payload) in enumerate(wires[:2]):
             canonical[i].append(canonical_prefix(wire, payload, probe))
             assert not payload["feedback"] and not payload["context_pack"]["verification_reports"]
-            assert MATERIAL not in json.dumps(payload["context_pack"]["observation_summary"])
+            assert MATERIAL not in json.dumps(payload["context_pack"]["materials"])
         [report] = [row["payload"] for row in journal if row["kind"] == "verification_report"]
         assert report["case_id"] == probe["case_id"]
         wire, p = wires[-1]

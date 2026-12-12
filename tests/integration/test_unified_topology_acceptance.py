@@ -9,6 +9,7 @@ import test_runtime_p01 as runtime
 from gda_fixtures import sdk_feedback
 from native_tool_fixture import primitive_call, scoping_handoff
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration import read_coordinator
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
@@ -261,15 +262,15 @@ async def test_p2_t06_and_t07_current_attributes_and_conflicting_links(tmp_path,
         nonlocal step
         if role == "diagnosis":
             return "abstain", {"reason": "The competing connections require additional observation."}
-        for window in payload.get("evidence_working_set", ()):
+        for window in material_ranges(payload):
             if window["text"].startswith("eth0 is UP"):
-                raw[old] = window["observation_id"]
+                raw[old] = window["ref"]
                 source_refs[old] = window["source_ref"]
             elif window["text"].startswith("eth0 is DOWN"):
-                raw[new] = window["observation_id"]
+                raw[new] = window["ref"]
                 source_refs[new] = window["source_ref"]
             elif "patching is ambiguous" in window["text"]:
-                raw[other] = window["observation_id"]
+                raw[other] = window["ref"]
                 source_refs[other] = window["source_ref"]
         step += 1
         if step == 1:
@@ -426,12 +427,12 @@ async def test_p2_t12_explicit_current_removal_cascades_without_inventing_absenc
         nonlocal step
         if role == "diagnosis":
             return "abstain", {"reason": "The former port has been removed from the current map."}
-        for window in payload.get("evidence_working_set", ()):
+        for window in material_ranges(payload):
             text = window["text"]
             if text.startswith("Patch record"):
-                sources[window["device"]] = window["observation_id"]
+                sources[window["device"]] = window["ref"]
             elif text.startswith("New patch record"):
-                sources["removed"] = window["observation_id"]
+                sources["removed"] = window["ref"]
         step += 1
         if step <= 2:
             return read(DEVICES[step - 1], connected)

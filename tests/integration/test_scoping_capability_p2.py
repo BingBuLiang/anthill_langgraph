@@ -12,6 +12,7 @@ import test_runtime_p01 as runtime
 from ctbench_p2_inputs import StaticReplay, user_payload
 from gda_fixtures import sdk_feedback
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case import application
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
@@ -97,9 +98,9 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
                 assert any(edge["relation_type"] == "NEIGHBOR_REPORTED"
                            and edge["id"] in context["scoping_result"]["topology_refs"] for edge in projected)
                 assert context["question"] == question.question
-                csr = [row for row in payload["evidence_working_set"] if row.get("device", "").upper() == CSR]
-                assert csr and all(row["receipt_id"] and row["observation_id"] for row in csr)
-                gda_wire_receipts.update(row["receipt_id"] for row in csr)
+                csr = [row for row in material_ranges(payload) if row.get("device", "").upper() == CSR]
+                assert csr and all(row["source_ref"].removeprefix("receipt:") and row["ref"] for row in csr)
+                gda_wire_receipts.update(row["source_ref"].removeprefix("receipt:") for row in csr)
                 if wide:
                     # Canonical positives remain scoped to each observing table.
                     # A binding never overwrites its source report or proves a packet path.
@@ -109,15 +110,19 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
                                                   (FW, "10.1.200.22", "RESOLVED"),
                                                   (CSR, "100.100.100.254", "UNRESOLVED")):
                         [edge] = [row for row in projected if row["relation_type"] == "ROUTE_NEXT_HOP"
-                                  and (report := row.get("reported_target") or row["target_object"]).get("observer") == observer
-                                  and report.get("prefix") == "0.0.0.0/0" and report.get("next_hop") == via]
-                        report = edge.get("reported_target") or edge["target_object"]
-                        assert report["routing_context"] == "default" and edge["basis"] == "REPORTED"
+                                  and row.get("source") == observer
+                                  and row.get("destination_prefix") == "0.0.0.0/0" and row.get("next_hop") == via]
+                        assert edge["routing_context"] == "default" and edge["basis"] == "REPORTED"
                         assert edge["resolution"] == status and edge["id"] in handed
                         assert edge["source_captures"] and edge["version_ref"].startswith(edge["id"] + "@")
                         if status == "RESOLVED":
                             assert edge["binding_refs"] and set(edge["binding_refs"]) <= handed
-                            assert edge["target_object"]["identity"]["device"] == (FW if observer == CORE.upper() else CSR)
+                            if "target_node_ref" in edge:
+                                [target] = [node["object"] for node in context["topology"]["nodes"]
+                                            if node["id"] == edge["target_node_ref"]]
+                            else:
+                                target = edge["target_object"]
+                            assert target["identity"]["device"] == (FW if observer == CORE.upper() else CSR)
                         else:
                             assert not edge.get("binding_refs")
                 if research:
@@ -157,7 +162,7 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
                 assert not result.get("paths")
                 assert any(candidate["report"]["prefix"] == "114.114.114.0/24"
                            for candidate in result["route_candidates"])
-                sources = [row["evidence_ref"] for row in payload["evidence_working_set"]
+                sources = [row["evidence_ref"] for row in material_ranges(payload)
                            if row.get("evidence_ref") and row.get("device", "").upper() == CSR]
                 assert sources
                 handoff_payload.update({

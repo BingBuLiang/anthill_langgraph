@@ -28,9 +28,10 @@ from ctbench_p2_inputs import (
 from pydantic import ValidationError
 from run_ctbench import _diagnose
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.case.orchestration.report_admission import report_wire
+from anthill.case.orchestration.report_admission import project_report_audit_events, report_wire
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.goals import VerificationReport
@@ -117,7 +118,7 @@ class ExperimentTransport:
             return MAX_PAID_REQUESTS[self.phase] - self.paid.total()
         if self.gda_calls_before_report is None and self.trace is not None and any(
             event["kind"] == "verification_report"
-            and event["payload"].get("report_ref") and event["payload"].get("agent_reported")
+            and event["payload"].get("report_ref") and event["payload"].get("communication_ref")
             for event in self.trace.events
         ):
             self.gda_calls_before_report = self.calls["gda"]
@@ -148,13 +149,13 @@ class ExperimentTransport:
                 and not pack.get("epistemic_state", {}).get("hypotheses")
                 and not payload.get("feedback") and not pack.get("verification_reports")):
             raise ValueError("The opening GDA Wire is not the frozen empty cognitive start")
-        windows = payload["evidence_working_set"]
+        windows = material_ranges(payload)
         delivered = {}
         for row in sorted(windows, key=lambda row: row["start_byte"]):
             key = (row["device"], row["command"])
             prior = delivered.get(key, b"")
             data = row["text"].encode()
-            if row["start_byte"] != len(prior) or sha256(data).hexdigest() != row["slice_digest"]:
+            if row["start_byte"] != len(prior) or row["end_byte"] != len(prior) + len(data):
                 raise ValueError("Opening GDA evidence is not contiguous and byte-identical")
             delivered[key] = prior + data
         if delivered != self.stdout:
@@ -168,7 +169,18 @@ class ExperimentTransport:
                 return [("observe", row) for row in batch], "frozen-scoping"
             if turn != 3:
                 raise ValueError("Unexpected Scoping round after the fixed handoff")
-            return [("handoff", HANDOFF)], "frozen-scoping"
+            # Bind the archived prose to the exact ranges actually sent on this run.
+            return [("handoff", {
+                "handoff_readiness": HANDOFF["sufficiency"],
+                "network_context": [{
+                    "statement": HANDOFF["summary"], "epistemic_status": "OBSERVED",
+                    "source_refs": [row["evidence_ref"] for row in material_ranges(payload)],
+                }],
+                "unresolved_premises": [{
+                    "premise": premise, "impact_on_diagnosis": HANDOFF["limitations"][0],
+                } for premise in HANDOFF["unresolved"]],
+                "limitations": HANDOFF["limitations"],
+            })], "frozen-scoping"
 
         if role == "hva":
             if self.phase == "ca3" and self.live:
@@ -178,7 +190,7 @@ class ExperimentTransport:
                     "status": "UNDETERMINED",
                     "rationale": "The controlled run validates execution of the delegation.",
                 })], "ca1-execution-control"
-            windows = payload.get("evidence_working_set", [])
+            windows = material_ranges(payload)
             if self.phase == "ca2":
                 self.check_ca2_goal(turn, payload)
                 if self.branch == "recorded":
@@ -186,7 +198,7 @@ class ExperimentTransport:
                     return [("report", self.ca2_report)], "archived-hva-report"
             if self.phase == "ca3" and turn == 1 and "look" in menu:
                 return [("look", {"request": {"operation": "restore",
-                                             "observation_ids": [windows[0]["observation_id"]],
+                                             "observation_ids": [windows[0]["ref"]],
                                              "stream": "stdout"}})], "mock-joint"
             if not windows:
                 windows = payload["context"]["evidence_access_options"]["delivered_windows"]
@@ -252,7 +264,7 @@ class ExperimentTransport:
                                "rationale": f"The premise review was {report['status']}; "
                                             "local state leaves advertisement delivery open."})]
         if turn == 4:
-            refs = [row["evidence_ref"] for row in payload["evidence_working_set"]
+            refs = [row["evidence_ref"] for row in material_ranges(payload)
                     if row["command"] == "display vrrp verbose"]
             [hypothesis] = payload["context_pack"]["epistemic_state"]["hypotheses"]
             return [("relate", {"relations": [{
@@ -412,7 +424,7 @@ async def run(
 
 def audit(directory, store, case, requests):
     with store.transaction(write=False) as tx:
-        events = tx.diagnosis_events(case)
+        events = project_report_audit_events(tx, case, tx.diagnosis_events(case))
         observations = tx.observations(case)
     by_kind = {}
     for event in events:
@@ -505,12 +517,13 @@ def report_on_wire(value, expected):
 
 
 def check_receipts(payload, dispatched, confirmed):
-    windows = {row["receipt_id"]: row for row in payload.get("evidence_working_set", ())}
+    windows = {row["source_ref"].removeprefix("receipt:"): row for row in material_ranges(payload)}
     stored = {row["receipt_id"]: row for row in dispatched["windows"]}
     for receipt in confirmed["receipt_ids"]:
-        if any(windows[receipt][key] != stored[receipt][key] for key in (
-            "observation_id", "stream", "start_byte", "end_byte", "blob_digest", "slice_digest",
-        )):
+        row = windows[receipt]
+        if (row["ref"] != stored[receipt]["observation_id"]
+            or sha256(row["text"].encode()).hexdigest() != stored[receipt]["slice_digest"]
+            or any(row[key] != stored[receipt][key] for key in ("stream", "start_byte", "end_byte"))):
             raise ValueError("An SQLite Receipt does not match the actual SDK range")
 
 

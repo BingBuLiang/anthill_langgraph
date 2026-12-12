@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 import pytest
 import test_runtime_p01 as runtime
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
 from anthill.case.orchestration.verification_runner import VerificationRunner
 from anthill.case.orchestration.report_admission import committed_report
@@ -65,12 +66,12 @@ async def test_hva_disclosure_uses_acknowledged_inputs_not_basis(tmp_path, monke
         p = json.loads(wire["messages"][-1]["content"])
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             settings["hva"] += 1
-            windows = p.get("evidence_working_set", ())
+            windows = material_ranges(p)
             if settings["hva"] == 1:
                 return observe("ISP")
             if settings["hva"] == 2:
                 [source] = [row for row in windows if MARKER in (row.get("text") or "")]
-                seen["origin"] = source["observation_id"]
+                seen["origin"] = source["ref"]
                 if scenario == "folded":
                     return observe("CE")
             else:

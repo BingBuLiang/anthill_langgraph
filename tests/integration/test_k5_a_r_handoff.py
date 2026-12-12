@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import httpx
 import openai
 import pytest
+from native_tool_fixture import scoping_handoff
 from test_structural_assertions_k4 import (
     CORE,
     OFFLINE_ORIGIN,
@@ -28,6 +29,7 @@ from test_structural_assertions_k4 import (
     workbench,
 )
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration import context_projector
 from anthill.case.orchestration.dynamic_scoping import RESULT_RELATION_LIMIT
 from anthill.case.orchestration.scoping_runner import _initial_handoff_refs
@@ -162,6 +164,7 @@ async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, generation,
     windows = {}
     refs = []
     result_refs = []
+    gateway_refs = []
     gda_wire = []
 
     if receiver != "authorized":
@@ -202,11 +205,11 @@ async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, generation,
                     assert handoff == result_refs
                 else:
                     assert set(handoff) < set(result_refs)
-                    assert not any(
-                        ref in handoff for ref in result_refs if ref.startswith("topology:edge:")
-                    )
+                    # Other parser edges can have independent, still-authorized sources.
+                    assert len(gateway_refs) == 1 and gateway_refs[0] in result_refs
+                    assert gateway_refs[0] not in handoff
                 assert not set(refs) & {
-                    r.get("source_ref") for r in workbench(wire).get("evidence_working_set", [])
+                    r.get("source_ref") for r in material_ranges(workbench(wire))
                 }
                 return [("explore", {"mode": "GET_RELATIONS", "relation_type": "open:" + GATEWAY})]
             assert turn == 2
@@ -255,6 +258,7 @@ async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, generation,
         [item] = aggregate["results"]
         assert item["outcome"] == "WRITTEN"
         [edge_ref] = item["refs"]
+        gateway_refs.append(edge_ref)
         assert open_edges(workbench(wire)["context_pack"]["topology"], GATEWAY)
         with store.transaction(write=False) as tx:
             actual = tx.topology(case_id())
@@ -265,7 +269,7 @@ async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, generation,
             assert form.index(edge_ref) >= RESULT_RELATION_LIMIT  # old ordering still loses it
         # Capture actual formal ScopingResult inside first GDA via independent store read.
         return [
-            ("handoff", {"sufficiency": "PARTIAL", "unresolved": ["Remote gateway not observed."]})
+            ("handoff", scoping_handoff(("Remote gateway not observed.", "Forwarding remains unverified.")))
         ]
 
     def recording_response(role, turn, wire):

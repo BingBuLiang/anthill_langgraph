@@ -5,6 +5,7 @@ import json
 import pytest
 from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.contracts.enums import BudgetResource
 from anthill.network.gateway import GatekeepingReadGateway
 
@@ -317,7 +318,7 @@ async def test_gda_reads_with_confirmed_folded_hypothesis(tmp_path, monkeypatch)
         if gda == 1:
             return tools_reply("observe", {**READS["structured"], "purpose": "Read policy state."})
         if gda == 2:
-            [seed] = payload["evidence_working_set"]
+            [seed] = material_ranges(payload)
             return tools_reply(
                 "hypothesize",
                 {
@@ -350,7 +351,7 @@ async def test_gda_reads_with_confirmed_folded_hypothesis(tmp_path, monkeypatch)
                 {
                     "request": {
                         "operation": "search",
-                        "observation_ids": [seed["observation_id"]],
+                        "observation_ids": [seed["ref"]],
                         "query": "route-map",
                     }
                 },

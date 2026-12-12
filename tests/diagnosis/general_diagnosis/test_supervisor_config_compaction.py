@@ -17,8 +17,9 @@ def test_workbench_prefers_explicit_fact_body_and_keeps_locators_separate():
 
     expected = [fact]
     assert view["evidence_summary"] == expected
-    assert [row["content_kind"] for row in view["evidence_catalog"]] == ["FACT_LOCATOR", "RAW_CAPTURE"]
-    assert all("fact" not in row for row in view["evidence_catalog"])
+    locator, capture = view["observation_summary"]
+    assert locator["fact_locators"][0]["evidence_id"] == "ev:empty"
+    assert capture["evidence_id"] == "ev:raw" and "fact" not in capture
     explicit = {"active": True, "epoch_match": "MATCH", "normalized_evidence": fact}
     assert suppress_delivered_fact_duplicates(view, explicit)["evidence_summary"] == []
     assert suppress_delivered_fact_duplicates(view, explicit | {"active": False})["evidence_summary"] == expected

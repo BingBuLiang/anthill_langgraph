@@ -4,9 +4,11 @@ from datetime import UTC, datetime
 
 import pytest
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import (
+    MAX_NO_PROGRESS,
     investigate_structure,
 )
 from anthill.contracts.case import DiagnosisGoal
@@ -259,8 +261,8 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
         def authorize_wire(self, payload, results):
             # Stand-in for EvidenceAccess in this focused delivery timing test.
             # Accept only the two exact synthetic candidates selected above.
-            windows = payload.get("evidence_working_set", ())
-            assert {row["observation_id"] for row in windows} <= {"obs:1", "obs:2"}
+            windows = material_ranges(payload)
+            assert {row["ref"] for row in windows} <= {"obs:1", "obs:2"}
             assert all(row["text"] == "x" * 4096 and row["stream"] == "stdout"
                        and (row["start_byte"], row["end_byte"]) == (0, 4096)
                        for row in windows)
@@ -306,7 +308,7 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
             assert [json.loads(m["content"])["projection_count"] for m in messages[1:4]] == [1, 1, 1]
             assert not access.receipts
             results = [json.loads(m["content"])["evidence_access_feedback"] for m in messages[1:4]]
-            windows = json.loads(messages[-1]["content"])["evidence_working_set"]
+            windows = material_ranges(json.loads(messages[-1]["content"]))
             assert [len(row["text"]) for row in windows] == [4096, 4096]
             assert all("windows" not in row for row in results[:2])
             assert results[2]["code"] == "WORKING_SET_CAPACITY"
@@ -414,8 +416,8 @@ async def test_batch_actions_without_new_material_do_not_avoid_stall():
         seen.append(proposal.device)
         return True, None
     (_, stop, calls, _), _ = await exercise(context(), model, read, max_turns=6)
-    assert stop == "SCOPING_NO_PROGRESS" and calls == model.calls == 2
-    assert len(seen) == 4
+    assert stop == "SCOPING_NO_PROGRESS" and calls == model.calls == MAX_NO_PROGRESS
+    assert len(seen) == 2 * MAX_NO_PROGRESS
 
 
 async def test_zero_read_budget_still_returns_existing_evidence():
@@ -473,7 +475,9 @@ async def test_native_messages_keep_one_projected_snapshot():
     def finish(messages, tools):
         step(messages, tools)
         return "handoff", {"unresolved": ["Peer"]}
-    scripted = ScriptedNativeModel([step, step, step, finish])
+    # First skill delivery is progress. Repeats exercise the full stall threshold.
+    turns = MAX_NO_PROGRESS + 2
+    scripted = ScriptedNativeModel([step] * (turns - 1) + [finish])
     budget = BudgetLedger({BudgetResource.NETWORK_READ: 8, BudgetResource.LLM_CALL: 10})
     model = MeteredStructuredModel(scripted, budget, monotonic() + 60, "secret")
     goal = ScopingGoal(objective="Peer", known_objects=(ObjectRef(object_type=ObjectType.DEVICE,
@@ -482,11 +486,11 @@ async def test_native_messages_keep_one_projected_snapshot():
     returned, stop, calls, trigger = await investigate_structure(
         agent=ModelScopingAgent(model), delegation_id="scope:test", goal=goal, pack=lambda: pack,
         read=lambda *_: None, load_skill=lambda _: (True, None), access=None,
-        available=lambda r: max(0, 4 - budget.used.get(r, 0)) if r is BudgetResource.LLM_CALL else budget.available(r), seconds=lambda: 30,
+        available=lambda r: max(0, turns - budget.used.get(r, 0)) if r is BudgetResource.LLM_CALL else budget.available(r), seconds=lambda: 30,
         audit=lambda *_: None, project=DiagnosisContextProjector.scoping_model_input,
     )
     assert trigger == "NO_PROGRESS"
-    assert stop == "RETURN_RESULT_ASSISTED" and calls == 4 and returned.unresolved == ("Peer",)
+    assert stop == "RETURN_RESULT_ASSISTED" and calls == turns and returned.unresolved == ("Peer",)
 
 
 async def test_long_summary_is_preserved():

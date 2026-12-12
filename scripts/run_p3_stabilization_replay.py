@@ -14,7 +14,8 @@ from ctbench_p1 import response as controlled_response
 from ctbench_p2_inputs import StaticReplay, recorded_fixture_db, sdk_record
 from run_ctbench import _diagnose
 
-from anthill.case.application import VerificationCaseApplication
+from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.orchestration.report_admission import delivered_report_refs
@@ -41,8 +42,13 @@ def observation_key(row):
 
 
 def span_key(row):
+    from hashlib import sha256
+
+    if "text" in row:
+        return (row["ref"], row["stream"], row["start_byte"], row["end_byte"],
+                sha256(row["text"].encode()).hexdigest())
     return tuple(row[key] for key in ("observation_id", "stream", "start_byte", "end_byte",
-                                      "blob_digest", "slice_digest"))
+                                      "slice_digest"))
 
 
 def recorded_hypotheses(events):
@@ -220,7 +226,7 @@ async def replay(args):
                 and event["payload"].get("evidence_ref")
             }
             windows.update({span_key(row): row["evidence_ref"]
-                            for row in payload.get("evidence_working_set", ()) if row.get("evidence_ref")})
+                            for row in material_ranges(payload) if row.get("evidence_ref")})
             for ref, row in archived_windows.items():
                 if current := refs.get(row["observation_id"]):
                     if equivalent := windows.get(span_key({**row, "observation_id": current})):
@@ -297,6 +303,7 @@ async def replay(args):
             args, case, target, config, environment, f"case:stabilization-q{case.question_number}:",
             scoping_limits=scoping_limits, stage_transport=TraceBinding(),
             case_deadline_enabled=not getattr(args, "no_case_deadline", False),
+            quotas=getattr(args, "quotas", DEFAULT_QUOTAS),
         )
     dump(args.run_dir / "result.json", result.model_dump(mode="json"))
     with target.transaction(write=False) as tx:

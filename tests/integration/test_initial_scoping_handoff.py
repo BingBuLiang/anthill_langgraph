@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from test_diagnose_entry import LAB, _peer_summary, scenario, write_dotenv
 from test_p4_a_2_vertical_slices import event_rows
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.policies.resolution import HostPolicy
@@ -300,7 +301,7 @@ async def test_bgp_initial_handoff_and_query_reuse(tmp_path, monkeypatch, fake_d
 
     def first_gda(payload):
         assert any("exec" in call and call[-1] == BGP_CLI for call in fake_docker.calls())
-        assert not any(row.get("text") for row in payload.get("evidence_working_set", []))
+        assert not any(row.get("text") for row in material_ranges(payload))
         assert payload["context_pack"]["evidence_summary"][0]["fact"].get("kind") != "raw_cli"
         return EMPTY_TURN | {"action": {"kind": "READ_NETWORK", "request": BGP_READ}}
 
@@ -395,8 +396,8 @@ async def test_failed_read_and_empty_context_still_start_gda(tmp_path, monkeypat
         exec_responses={"stderr": "daemon not available", "code": 2},
     )
     pack = model.first_gda["context_pack"]
-    assert pack["observation_summary"][0]["status"] != "SUCCEEDED"
-    assert pack["observation_summary"][0]["error_code"]
+    assert pack["materials"][0]["status"] != "SUCCEEDED"
+    assert pack["materials"][0]["error_code"]
     [premise] = pack["initial_handoff"]["payload"]["unresolved_premises"]
     assert premise["premise"] == "Peer state"
     assert pack["scoping_result"]["stop_reason"] == "RETURN_RESULT"
@@ -519,7 +520,7 @@ async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_d
     assert (
         event_rows(result, "scoping_result")[0]["stop_reason"] == "RETURN_RESULT"
     )
-    assert not model.first_gda["context_pack"].get("observation_summary")
+    assert not model.first_gda["context_pack"].get("materials")
     with store.transaction(write=False) as tx:
         assert not tx.observations(result.case_id)
 
@@ -614,7 +615,7 @@ async def test_initial_scoping_handoff_without_automatic_probe(
 
     def read(payload):
         pack = payload["context_pack"]
-        assert not pack.get("observation_summary") and not pack["evidence_summary"]
+        assert not pack.get("materials") and not pack["evidence_summary"]
         assert "context_needs" not in pack
         assert sum("exec" in call for call in fake_docker.calls()) == 0
         with SQLiteDomainStore(tmp_path / "case.db", read_only=True).transaction(write=False) as tx:
@@ -820,7 +821,7 @@ async def test_handoff_model_failure_does_not_register_delivery(tmp_path, monkey
             if role == "diagnosis.general":
                 from json import loads
                 self.first_gda = loads(messages[-1]["content"])
-                assert self.first_gda["evidence_working_set"][0]["text"] == RAW
+                assert material_ranges(self.first_gda)[0]["text"] == RAW
                 raise ModelCallFailed("simulated transport failure")
             if self.structured_turns:
                 raise ModelCallFailed("simulated Scoping closure transport failure")

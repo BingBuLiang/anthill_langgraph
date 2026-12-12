@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.sqlite_store import SQLiteDomainStore
 
@@ -20,7 +21,7 @@ CLIENT = "EMPLOYEE_WIFI_CLIENT02"
 ])
 @pytest.mark.parametrize("decision", ["partial", "abstain"])
 async def test_q37_stalled_prefix_can_submit_a_grounded_response(
-    run_id, prefix, old_rejections, decision, tmp_path, monkeypatch,
+    request, run_id, prefix, old_rejections, decision, tmp_path, monkeypatch,
 ):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     from ctbench_p2_inputs import sdk_record, user_payload
@@ -55,7 +56,7 @@ async def test_q37_stalled_prefix_can_submit_a_grounded_response(
                 "decision": "abstain", "summary": "The captures do not establish a fault mechanism.",
                 "unresolved": ["Actual forwarding and the downstream cause remain unverified."],
             })]
-        [route] = [row for row in payload["evidence_working_set"]
+        [route] = [row for row in material_ranges(payload)
                    if row["device"] == CLIENT and row.get("command") == "ip route"]
         assert "default via 10.1.110.254 dev eth0" in route["text"]
         fields = {
@@ -66,7 +67,7 @@ async def test_q37_stalled_prefix_can_submit_a_grounded_response(
             "basis": [route["evidence_ref"]],
         }
         if turn == 1:
-            return [("respond", {**fields, "basis": [f"ev:{route['observation_id']}:raw-cli"]})]
+            return [("respond", {**fields, "basis": [f"ev:{route['ref']}:raw-cli"]})]
         if turn == 2:
             issue = payload["admission_feedback"]
             assert issue["code"] == "EVIDENCE_QUOTE_REQUIRED"
@@ -93,24 +94,7 @@ async def test_q37_stalled_prefix_can_submit_a_grounded_response(
         with pytest.raises(ValueError, match=r"Request 14: role order changed"):
             await replay(command)
         return
-    # This prefix predates typed HANDOFF. Preserve its limitations without promoting
-    # historical free text to a sourced statement or recreating old production semantics.
-    import run_p3_stabilization_replay as transport
-
-    def recorded_input(directory, index, direction):
-        record = sdk_record(directory, index, direction)
-        if direction == "response":
-            for call in record["body"]["choices"][0]["message"].get("tool_calls", ()):
-                function = call["function"]
-                if function["name"] == "handoff":
-                    old = json.loads(function["arguments"])
-                    function["arguments"] = json.dumps({
-                        "handoff_readiness": "PARTIAL",
-                        "limitations": [*old["limitations"], *old["unresolved"]],
-                    })
-        return record
-
-    monkeypatch.setattr(transport, "sdk_record", recorded_input)
+    request.getfixturevalue("typed_archive_handoff")
     result = await replay(command)
     assert result.diagnostic_decision == decision
     assert result.termination["trigger"] == "NO_PROGRESS"

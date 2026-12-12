@@ -83,7 +83,7 @@ async def test_p30_real_resource_crossing(tmp_path, monkeypatch, profile):
         actions = [_observe(DEVICES[turn - 1])]
         if turn > 1 and "look" in names:
             [previous] = [
-                row["observation_id"] for row in current["context_pack"]["observation_summary"]
+                row["ref"] for row in current["context_pack"]["materials"]
                 if row["device"] == DEVICES[turn - 2]
             ]
             assert previous != previous_observation

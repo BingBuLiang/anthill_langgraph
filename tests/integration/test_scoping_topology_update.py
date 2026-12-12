@@ -10,6 +10,7 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 from gda_fixtures import sdk_feedback
 from native_tool_fixture import scoping_handoff
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -82,11 +83,11 @@ async def test_assertion_partial_batch_and_bounded_repair(tmp_path, monkeypatch,
         payload = json.loads(messages[-1]["content"])
         tools = {row["function"]["name"]: row for row in wire["tools"]}
         if not messages[0]["content"].startswith("# Scoping Agent"):
-            gda_windows.extend(payload["evidence_working_set"])
+            gda_windows.extend(material_ranges(payload))
             delivered_handoffs.append(payload["context_pack"]["initial_handoff"])
             [gap] = payload["context_pack"]["scoping_result"]["scoping_raw_coverage"]
             assert gap["captured_bytes"] == 3668 and gap["unread_ranges"] == [[2313, 3668]]
-            assert any(window["observation_id"] == gap["observation_id"]
+            assert any(window["ref"] == gap["observation_id"]
                        and window["text"] == long for window in gda_windows)
             return tools_reply("abstain", {"reason": "The upstream dependency remains unresolved."})
 
@@ -113,8 +114,8 @@ async def test_assertion_partial_batch_and_bounded_repair(tmp_path, monkeypatch,
                 assert len(parsed_graph.nodes) == 5 and len(parsed_graph.edges) == 3
             assert tool_results["call-2"]["feedback"]["code"] == "SCOPING_NETWORK_READ_LIMIT"
             assert tool_results["call-2"]["feedback"]["resource"] == "NETWORK_READ"
-            short_window, long_window = payload["evidence_working_set"]
-            long_source = long_window["observation_id"]
+            short_window, long_window = sorted(material_ranges(payload), key=lambda r: len(r["text"]))
+            long_source = long_window["ref"]
             long_receipt = long_window["source_ref"]
             feedback = tool_results["call-1"]["evidence_access_feedback"]
             assert short_window["text"] == short and long_window["text"] == long[:2313]
@@ -174,7 +175,7 @@ async def test_assertion_partial_batch_and_bounded_repair(tmp_path, monkeypatch,
     [handoff] = events(result, "scoping_result")
     assert handoff["stop_reason"] == "RETURN_RESULT"
     assert handoff["model_calls"] == 4 and handoff["budget_used"]["MODEL_RAW_BYTES"] == 2530
-    assert gda_windows and all(window["receipt_id"] != evidence["receipt_id"] for window in gda_windows)
+    assert gda_windows and all(window["source_ref"].removeprefix("receipt:") != evidence["source_ref"].removeprefix("receipt:") for window in gda_windows)
     [delivery] = events(result, "scoping_handoff_delivered")
     assert delivery["communication_ref"] == handoff["communication_ref"]
     with store.transaction(write=False) as tx:
@@ -200,9 +201,10 @@ async def test_assertion_partial_batch_and_bounded_repair(tmp_path, monkeypatch,
         assert (window["start_byte"], window["end_byte"]) == (0, 2313)
         [committed] = tx.scoping_results(result.case_id)
         [delivered] = delivered_handoffs
-        receiver = AgentEndpoint.model_validate(delivered["receiver"])
+        receiver = AgentEndpoint(role="diagnosis.general", execution_ref=delivery["receiver"])
         envelope = tx.communication(result.case_id, committed.communication_ref, receiver=receiver)
-        assert envelope.model_dump(mode="json", exclude_none=True) == delivered
+        assert envelope.message_id == delivered["message_id"]
+        assert envelope.payload.model_dump(mode="json", exclude_none=True) == delivered["payload"]
         assert envelope.payload.unresolved_premises[0].premise == "What is the physical uplink?"
         assert committed.local_payload is None
         assert not tx.spans(result.case_id)
@@ -413,7 +415,7 @@ async def test_topology_transport_boundaries(tmp_path, monkeypatch, fault):
         if scoping == 3 and fault == "cancel":
             raise CancelledError
         [tool] = list(sdk_feedback(messages).values())
-        [window] = json.loads(messages[-1]["content"])["evidence_working_set"]
+        [window] = material_ranges(json.loads(messages[-1]["content"]))
         if fault == "retry-503" and scoping == 2:
             retry_window = window
             return httpx.Response(503, json={"error": {"message": "temporary test failure"}})
@@ -451,7 +453,7 @@ async def test_topology_transport_boundaries(tmp_path, monkeypatch, fault):
         assert handoff["budget_used"]["MODEL_RAW_BYTES"] == width
         windows = events(result, "evidence_window_delivered")
         [confirmation] = [row for row in windows if row["actor"].startswith("diagnosis.scoping:")]
-        assert confirmation["receipt_id"] == retry_window["receipt_id"]
+        assert confirmation["receipt_id"] == retry_window["source_ref"].removeprefix("receipt:")
         trace = result.diagnosis_trace
     assert scoping == 3
     (tmp_path / "transport-proof.json").write_text(json.dumps({
@@ -500,7 +502,7 @@ async def test_invalid_assertion_and_independent_cli_on_native_wire(tmp_path, mo
             return tools_reply("read_cli", command)
         if scoping == 2:
             payload = json.loads(messages[-1]["content"])
-            [window] = payload["evidence_working_set"]
+            [window] = material_ranges(payload)
             item = {"kind": "object", "subject": "CE", "basis_refs": [window["source_ref"]]}
             update = {"assertions": [item]}
             if defect == "old_graph_envelope":
@@ -513,9 +515,9 @@ async def test_invalid_assertion_and_independent_cli_on_native_wire(tmp_path, mo
             elif defect == "undelivered-observation":
                 item["basis_refs"] = ["obs:never-delivered"]
             elif defect == "bare-raw-evidence":
-                item["basis_refs"] = [f"ev:{window['observation_id']}:raw-cli"]
+                item["basis_refs"] = [f"ev:{window['ref']}:raw-cli"]
             elif defect == "old-exact-quote":
-                item["basis_refs"] = [{"source": window["observation_id"], "quote": window["text"]}]
+                item["basis_refs"] = [{"source": window["ref"], "quote": window["text"]}]
             elif defect == "obsolete-lead-field":
                 update["leads"] = [{"statement": "Check the local attachment."}]
             elif defect == "obsolete-need-create":

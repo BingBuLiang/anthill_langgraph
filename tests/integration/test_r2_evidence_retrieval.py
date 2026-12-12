@@ -6,6 +6,7 @@ import test_runtime_p01 as runtime_fixture
 from test_r1_multihop_integration import COMMAND, SEED, _environment, _observe
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.network import READ_CLI
 
@@ -25,16 +26,16 @@ async def test_gda_reuses_zero_text_matches_without_advancing_progress(tmp_path,
         payload = json.loads(wire["messages"][-1]["content"])
         sdk_requests.append(wire)
         if wire["messages"][0]["content"].startswith("# Scoping Agent"):
-            if not payload.get("evidence_working_set"):
+            if not material_ranges(payload):
                 return tools_reply(*_observe(SEED))
             return tools_reply("handoff", {"sufficiency": "PARTIAL", "summary": "Local route table captured."})
         gda_turn += 1
         if gda_turn == 1:
             [look] = [tool["function"] for tool in wire["tools"] if tool["function"]["name"] == "look"]
             assert "literal text" in look["description"] and "defaults" in look["description"]
-            [window] = payload["evidence_working_set"]
+            [window] = material_ranges(payload)
             assert window["command"] == COMMAND and window["text"] == raw
-            observation_id = window["observation_id"]
+            observation_id = window["ref"]
         else:
             feedback = payload["context_pack"]["evidence_access_feedback"]
             assert feedback["status"] == ("OK" if gda_turn == 2 else "REUSED_QUERY")

@@ -9,6 +9,7 @@ from sqlite3 import connect
 import httpx
 import pytest
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.diagnosis.agents.structured import verification_model_call
 from anthill.network.raw_outputs import RawOutputStore
 
@@ -87,7 +88,7 @@ def measure(calls):
         decision = payload.get("context_pack", {})
         progress = payload.get("progress", {})
         graph = context.get("cognition_graph") or {}
-        windows = payload.get("evidence_working_set", [])
+        windows = material_ranges(payload)
         counts = {
             "system": raw_instruction_bytes,
             "schema": size(schemas) if schemas else 0,
@@ -98,13 +99,13 @@ def measure(calls):
                 "reported_symptoms", "case_prompt", "allowed_operations",
             ) if k in payload}),
             "evidence": size({k: context[k] for k in (
-                "observation_summary", "evidence_summary", "evidence_lineage", "retained_spans",
+                "evidence_summary", "evidence_lineage", "retained_spans",
                 "evidence_summary_format",
             ) if k in context}),
             "evidence_items": sum(len(row["evidence"])
                                   if row.get("group_type") == "shared_config_evidence" else 1
                                   for row in context.get("evidence_summary", ())),
-            "working_set": size(windows) if windows else 0,
+            "working_set": size(context["materials"]) if context.get("materials") else 0,
             "windows": len(windows),
             "topology": size(context.get("topology", {})),
             "topology_nodes": len((context.get("topology") or {}).get("nodes", ())),
@@ -145,7 +146,7 @@ def measure(calls):
                 unknown += length
                 continue
             key = (call["assignment"] or messages[0]["content"].splitlines()[0],
-                   window["observation_id"], window["stream"], window["blob_digest"])
+                   window["ref"], window["stream"], window["text"])
             covered = raw_coverage[key]
             current = set(range(window["start_byte"], window["end_byte"]))
             repeated += len(covered & current)

@@ -458,34 +458,29 @@ def compact_schema(
 def project_workbench(context: dict) -> dict:
     """Separate projected facts from locators on all three model views."""
     context.pop("evidence_lineage", None)
-    facts, catalog = [], []
+    observations = {row["observation_id"]: row for row in context.get("observation_summary", ())}
+    for row in observations.values():
+        row.pop("epochs", None)
+    facts = []
     for row in context.get("evidence_summary", ()):
         fact = row.get("fact")
         if fact and fact.get("kind") != "raw_cli":
             facts.append(row)
+            continue
+        ref = row["observation_id"]
+        capture = observations.setdefault(ref, {"observation_id": ref})
+        if fact:
+            capture.update(evidence_id=row["evidence_id"], active=row.get("active", True),
+                           epoch_match=row.get("epoch_match"))
         else:
-            catalog.append({
-                "evidence_id": row["evidence_id"],
-                "observation_id": row["observation_id"],
-                **({"capture_ref": row["observation_id"]} if fact else {}),
-                "subject_key": row["subject_key"],
-                "origin": row["origin"],
-                "active": row.get("active", True),
-                "epoch_match": row.get("epoch_match"),
-                "content_kind": "RAW_CAPTURE" if fact else "FACT_LOCATOR",
+            capture.setdefault("fact_locators", []).append({
+                k: row[k] for k in ("evidence_id", "subject_key", "origin", "active", "epoch_match")
+                if k in row
             })
-    observations = context.get("observation_summary", ())
-    for row in observations:
-        row["capture_ref"] = row["observation_id"]
-        row.pop("epochs", None)
-    described_captures = {row["observation_id"] for row in observations}
-    for row in catalog:
-        if row.get("capture_ref") in described_captures:
-            row.pop("origin", None)
     if "evidence_summary" in context:
         context["evidence_summary"] = facts
-    if catalog:
-        context["evidence_catalog"] = catalog
+    if observations:
+        context["observation_summary"] = list(observations.values())
     hypotheses = {
         row["ref"]: row for row in context.get("epistemic_state", {}).get("hypotheses", ())
     }

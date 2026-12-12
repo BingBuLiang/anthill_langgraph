@@ -10,6 +10,7 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 from gda_fixtures import material_index, sdk_feedback
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
@@ -22,10 +23,10 @@ HYPOTHESIS = {
 
 
 def verification_report(payload, window, judgment, rationale, gap=None):
-    assert window in payload["evidence_working_set"]
+    assert window in material_ranges(payload)
     return tools_reply("report", {
         "status": judgment, "rationale": rationale,
-        "basis_refs": ["receipt:" + window["receipt_id"]],
+        "basis_refs": [window["source_ref"]],
         "unresolved": [gap] if gap else [],
     })
 

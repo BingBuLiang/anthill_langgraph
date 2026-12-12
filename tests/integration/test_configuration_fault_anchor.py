@@ -306,7 +306,7 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
             report = payload["feedback"]
             observed["report"] = report["report_ref"]
             if scenario == "folded":
-                observed["omit_from_wire"] = window["observation_id"]
+                observed["omit_from_wire"] = window["ref"]
                 return [
                     (
                         "relate",

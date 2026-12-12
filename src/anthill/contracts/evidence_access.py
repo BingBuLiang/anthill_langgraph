@@ -71,7 +71,7 @@ class ReadEvidenceAction(StrictModel):
     stream: OutputStream | None = None
     byte_range: tuple[Offset, Offset] | None = Field(
         default=None,
-        description="Optional half-open byte interval of at most 4096 bytes for an exact excerpt.",
+        description="Optional half-open byte interval for an exact excerpt. Check the returned ranges for coverage.",
     )
     line: int | None = Field(default=None, ge=1, description="One-based location. Omit when using byte_range.")
     before: int = Field(default=0, ge=0, le=100)

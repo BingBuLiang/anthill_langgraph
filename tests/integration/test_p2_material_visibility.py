@@ -9,6 +9,7 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 from gda_fixtures import sdk_feedback
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -53,7 +54,7 @@ def restore(ref, **selectors):
 
 def assert_confirmed_wire(result, store, wire_windows, actor):
     assert wire_windows
-    by_id = {window["receipt_id"]: window for window in wire_windows}
+    by_id = {window["source_ref"].removeprefix("receipt:"): window for window in wire_windows}
     with store.transaction(write=False) as tx:
         rows = tx.diagnosis_events(result.case_id)
     dispatches = {row["payload"]["invocation"]: row["payload"] for row in rows
@@ -70,8 +71,9 @@ def assert_confirmed_wire(result, store, wire_windows, actor):
     for sent in dispatch["windows"]:
         wire = by_id[sent["receipt_id"]]
         assert sent["slice_digest"] == sha256(wire["text"].encode()).hexdigest()
+        assert wire["ref"] == sent["observation_id"] and "blob_digest" not in wire
         assert all(wire[key] == sent[key] for key in (
-            "observation_id", "stream", "start_byte", "end_byte", "blob_digest",
+            "stream", "start_byte", "end_byte",
         ))
 
 
@@ -105,7 +107,7 @@ async def test_scoping_pins_all_eight_captures_on_real_sdk_wire(tmp_path, monkey
                 BudgetResource.ARCHIVE_SCAN_BYTES: 2 << 20},
         scoping_limits=ScopingLimits(max_calls=4, max_reads=8, case_reserve=()),
     )
-    windows = inputs[-1]["evidence_working_set"]
+    windows = material_ranges(inputs[-1])
     actual = {}
     for window in windows:
         actual.setdefault(window["command"], bytearray()).extend(window["text"].encode())
@@ -135,18 +137,17 @@ async def test_full_restore_distinguishes_folded_and_visible_on_wire(tmp_path, m
         turn = len(gda)
         if turn == 1:
             return tools_reply("observe", cli(OSPF))
-        windows = payload.get("evidence_working_set", [])
+        windows = material_ranges(payload)
         if turn == 2:
-            first_id = windows[0]["observation_id"]
+            first_id = windows[0]["ref"]
             assert b"".join(row["text"].encode() for row in windows) == ospf
             return tools_reply("observe", cli(INTERFACES))
         if turn == 3:
             assert {row["command"] for row in windows} == {INTERFACES}
-            row = next(row for row in payload["context_pack"]["observation_summary"]
-                       if row["observation_id"] == first_id)
-            stdout = next(raw for raw in row["raw_output_refs"] if raw["stream"] == "stdout")
-            assert stdout["seen"] == "FULL" and stdout["visibility"] == "FOLDED"
-            assert stdout["confirmed_ranges"] == [[0, 4785]] and stdout["present_ranges"] == []
+            row = next(row for row in payload["context_pack"]["materials"]
+                       if row["ref"] == first_id)
+            assert row["availability"] == "RETRIEVABLE" and "ranges" not in row
+            assert row["captured_bytes"] == 4785
             return tools_reply("look", restore(first_id))
         feedback = payload["context_pack"]["evidence_access_feedback"]
         assert {row["command"] for row in windows} == {OSPF}
@@ -160,11 +161,9 @@ async def test_full_restore_distinguishes_folded_and_visible_on_wire(tmp_path, m
         assert feedback["status"] == "ALREADY_IN_CONTEXT"
         assert feedback["new_knowledge"] is False
         assert "Use the displayed text and its evidence_ref." in feedback["meaning"]
-        assert feedback["projected_receipt_refs"] == [
-            "receipt:" + windows[1]["receipt_id"],
-        ]
-        assert [row["receipt_id"] for row in windows] == [
-            row["receipt_id"] for row in gda[1]["evidence_working_set"]
+        assert "projected_receipt_refs" not in feedback
+        assert [row["source_ref"].removeprefix("receipt:") for row in windows] == [
+            row["source_ref"].removeprefix("receipt:") for row in material_ranges(gda[1])
         ]
         return tools_reply("respond", {"decision": "abstain", "summary": "No causal comparison."})
 
@@ -173,7 +172,7 @@ async def test_full_restore_distinguishes_folded_and_visible_on_wire(tmp_path, m
         quotas={BudgetResource.ARCHIVE_SCAN_BYTES: 2 << 20},
     )
     assert result.status is CaseStatus.ABSTAINED
-    assert_confirmed_wire(result, store, gda[3]["evidence_working_set"], "diagnosis.general:")
+    assert_confirmed_wire(result, store, material_ranges(gda[3]), "diagnosis.general:")
     restores = [row for row in events(result, "evidence_access") if row["operation"] == "restore"]
     assert [row["status"] for row in restores] == ["OK", "ALREADY_IN_CONTEXT"]
     assert len([row for row in events(result, "evidence_window_delivered")
@@ -197,27 +196,25 @@ async def test_hva_discovers_and_restores_a_capture_outside_the_goal_cues(tmp_pa
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier.append(payload)
             context = payload["context"]
-            locator = gda_windows[INTERFACES]["capture_ref"]
-            [row] = [row for row in context["observation_summary"] if row["capture_ref"] == locator]
-            [stream] = [raw for raw in row["raw_output_refs"] if raw["stream"] == "stdout"]
-            assert stream["seen"] == "UNSEEN" and stream["confirmed_ranges"] == []
+            locator = gda_windows[INTERFACES]["ref"]
+            [row] = [row for row in context["materials"] if row["ref"] == locator]
             assert row["command"] == INTERFACES
             if len(verifier) == 1:
-                assert stream["visibility"] == "FOLDED" and stream["present_ranges"] == []
+                assert row["availability"] == "RETRIEVABLE" and not row.get("ranges")
                 assert locator not in payload["goal"]["reference_cues"]
                 return tools_reply("look", restore(locator))
-            assert stream["visibility"] == "PRESENT" and stream["present_ranges"] == [[0, 11]]
-            window = next(item for item in payload["evidence_working_set"] if item["capture_ref"] == locator)
-            assert window["receipt_id"] != gda_windows[INTERFACES]["receipt_id"]
+            assert row["coverage"] == "FULL" and row["captured_bytes"] == 11
+            window = next(item for item in material_ranges(payload) if item["ref"] == locator)
+            assert window["source_ref"].removeprefix("receipt:") != gda_windows[INTERFACES]["source_ref"].removeprefix("receipt:")
             return tools_reply("report", {
                 "status": "UNDETERMINED", "basis_refs": [window["evidence_ref"]],
                 "rationale": "The local port is up, but the capture does not explain the adjacency state.",
             })
         context = payload["context_pack"]
-        if not payload.get("evidence_working_set") and not gda_windows:
+        if not material_ranges(payload) and not gda_windows:
             return tools_reply("observe", cli(OSPF), ("observe", cli(INTERFACES)))
         if not gda_windows:
-            gda_windows.update({row["command"]: row for row in payload["evidence_working_set"]})
+            gda_windows.update({row["command"]: row for row in material_ranges(payload)})
             return tools_reply("hypothesize", GDA_HYPOTHESES)
         if not verifier:
             node = context["epistemic_state"]["hypotheses"][0]
@@ -225,7 +222,7 @@ async def test_hva_discovers_and_restores_a_capture_outside_the_goal_cues(tmp_pa
                 "question": "Does the port state explain the adjacency?",
                 "rationale": "Compare already collected interface and adjacency captures.",
                 "coverage": "full_mechanism", "target_hypotheses": [node["version_ref"]],
-                "reference_cues": [gda_windows[OSPF]["capture_ref"]],
+                "reference_cues": [gda_windows[OSPF]["ref"]],
             })
         return tools_reply("respond", {"decision": "abstain", "summary": "The incident is unresolved."})
 
@@ -243,9 +240,9 @@ async def test_hva_discovers_and_restores_a_capture_outside_the_goal_cues(tmp_pa
     if errors:
         raise errors[0]
     assert len(verifier) == 2 and events(result, "verification_report_delivered")
-    window = next(row for row in verifier[-1]["evidence_working_set"] if row["command"] == INTERFACES)
-    assert_confirmed_wire(result, store, verifier[-1]["evidence_working_set"], "assignment:")
-    assert any(row["receipt_id"] == window["receipt_id"] and row["actor"].startswith("assignment:")
+    window = next(row for row in material_ranges(verifier[-1]) if row["command"] == INTERFACES)
+    assert_confirmed_wire(result, store, material_ranges(verifier[-1]), "assignment:")
+    assert any(row["receipt_id"] == window["source_ref"].removeprefix("receipt:") and row["actor"].startswith("assignment:")
                for row in events(result, "evidence_window_delivered"))
 
 
@@ -267,15 +264,15 @@ async def test_gda_optionally_delegates_and_hva_returns_bounded_report(tmp_path,
             assert "report" in tools
             if len(verifier) == 1:
                 assert "observe" in tools
-                [window] = payload["evidence_working_set"]
-                assert window["receipt_id"] != general_receipt
+                [window] = material_ranges(payload)
+                assert window["source_ref"].removeprefix("receipt:") != general_receipt
                 assert window["command"] == OSPF
-                assert payload["cli_read_examples"]
+                assert "cli_read_examples" not in payload and "explore" in tools
                 if judgment == "PROVIDER_FAILURE":
                     return Response(400, json={"error": {"message": "fixture provider rejected request"}})
                 return tools_reply("observe", cli("show ip ospf neighbor detail"))
             assert "observe" not in tools
-            window = next(row for row in payload["evidence_working_set"]
+            window = next(row for row in material_ranges(payload)
                           if row["command"] == "show ip ospf neighbor detail")
             return tools_reply("report", {
                 "status": judgment, "basis_refs": [window["evidence_ref"]],
@@ -287,8 +284,8 @@ async def test_gda_optionally_delegates_and_hva_returns_bounded_report(tmp_path,
             assert "verify" not in tools and "observe" in tools
             return tools_reply("observe", cli(OSPF))
         if len(general) == 2:
-            [window] = payload["evidence_working_set"]
-            general_receipt = window["receipt_id"]
+            [window] = material_ranges(payload)
+            general_receipt = window["source_ref"].removeprefix("receipt:")
             return tools_reply("hypothesize", GDA_HYPOTHESES)
         pack = payload["context_pack"]
         assert "verify" in tools
@@ -304,7 +301,7 @@ async def test_gda_optionally_delegates_and_hva_returns_bounded_report(tmp_path,
                     "target_hypotheses": [hypotheses[0]["version_ref"]], "coverage": "full_mechanism",
                     "question": "Did a neighbor transition interrupt route exchange?",
                     "rationale": "Separate transient adjacency changes from policy filtering.",
-                    "reference_cues": [payload["evidence_working_set"][0]["capture_ref"]],
+                    "reference_cues": [material_ranges(payload)[0]["ref"]],
                 })
         return tools_reply("respond", {"decision": "abstain", "summary": "The mechanism remains open."})
 
@@ -337,7 +334,7 @@ async def test_gda_optionally_delegates_and_hva_returns_bounded_report(tmp_path,
     assert report["execution_outcome"] == "COMPLETED" and report["conclusion"] == judgment
     assert report["unresolved_conditions"] == ["The cause and duration of the adjacency state are unknown."]
     assert general[-1]["feedback"]["report_ref"] == delivered["report_ref"] == report["report_ref"]
-    assert_confirmed_wire(result, store, verifier[0]["evidence_working_set"], "assignment:")
+    assert_confirmed_wire(result, store, material_ranges(verifier[0]), "assignment:")
 
 
 async def test_confirmed_search_coverage_resets_stall_only_once(tmp_path, monkeypatch):
@@ -356,8 +353,8 @@ async def test_confirmed_search_coverage_resets_stall_only_once(tmp_path, monkey
         if turn == 1:
             return tools_reply("observe", cli(OSPF))
         if turn == 2:
-            [window] = payload["evidence_working_set"]
-            capture = window["observation_id"]
+            [window] = material_ranges(payload)
+            capture = window["ref"]
         visible_slice = restore(capture, byte_range=[0, 8])
         if turn in {2, 3}:
             return tools_reply("look", visible_slice)
@@ -435,9 +432,9 @@ async def test_hva_closing_delivers_formal_report(
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             hva_turns += 1
             if hva_turns == 1:
-                [window] = payload["evidence_working_set"]
+                [window] = material_ranges(payload)
                 basis = window["evidence_ref"]
-                capture = window["capture_ref"]
+                capture = window["ref"]
                 if version_case:
                     return tools_reply("submit_claims", {"claims": [{
                         "ref": "local:peer", "statement": "The local peer is shown in Init.",
@@ -469,19 +466,15 @@ async def test_hva_closing_delivers_formal_report(
             assert "4096" in properties["rationale"]["description"]
             assert "4096" in payload["action_contract"]
             access = payload["context"]["evidence_access_options"]
-            [window_ref] = [window for window in access["delivered_windows"]
+            [window_ref] = [window for window in material_ranges(payload)
                             if window["evidence_ref"] == basis]
-            [locator] = [row["evidence_id"] for row in payload["context"]["evidence_catalog"]
-                         if row["content_kind"] == "RAW_CAPTURE"]
+            [locator] = [row["evidence_id"] for row in payload["context"]["materials"]
+                         if "evidence_id" in row]
             assert locator not in access["delivered_evidence_refs"]
             assert window_ref["evidence_ref"] == basis
             assert window_ref["device"] == "CE" and window_ref["command"] == OSPF
             assert (window_ref["start_byte"], window_ref["end_byte"]) == (0, 21)
-            assert window_ref["receipt_ref"] == f"receipt:{window_ref['receipt_id']}"
-            [retained] = payload["evidence_working_set"]
-            assert retained["evidence_ref"] == basis
-            assert retained["receipt_id"] == window_ref["receipt_id"]
-            assert window_ref["in_context"] is True
+            assert "receipt_id" not in window_ref and "delivered_windows" not in access
             budget = payload["progress"]["remaining_budget"]["LLM_CALL"]
             if hva_turns > first_closing_turn:
                 [(call_id, rejection)] = sdk_feedback(wire["messages"]).items()
@@ -492,7 +485,7 @@ async def test_hva_closing_delivers_formal_report(
                     assert issue["field_path"] == "basis_refs[0]"
                     assert issue["error_type"] == "EVIDENCE_QUOTE_REQUIRED"
                     assert issue["invalid_refs"] == [locator]
-                    assert issue["usable_receipts"][0]["ref"] == window_ref["receipt_ref"]
+                    assert issue["usable_receipts"][0]["ref"] == window_ref["source_ref"]
                     assert budget == 2
                 elif rationale_case == "reviewed-report":
                     assert issue["field_path"] == "reviewed_report_refs[0]"
@@ -558,7 +551,7 @@ async def test_hva_closing_delivers_formal_report(
                 "target_hypotheses": [hypothesis["version_ref"]], "coverage": "premise",
                 "question": "Did the peer reach an established adjacency?",
                 "rationale": "Check whether local and remote adjacency states agree.",
-                "reference_cues": [payload["evidence_working_set"][0]["capture_ref"]],
+                "reference_cues": [material_ranges(payload)[0]["ref"]],
             })
         received = payload["feedback"]
         return tools_reply("respond", {"decision": "abstain", "summary": "The premise remains open."})

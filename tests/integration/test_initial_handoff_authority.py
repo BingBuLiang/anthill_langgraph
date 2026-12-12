@@ -8,6 +8,7 @@ import pytest
 import test_runtime_p01 as runtime
 from ctbench_p2_inputs import user_payload
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
@@ -37,13 +38,13 @@ async def test_initial_local_cognition_terminal_controls(tmp_path, monkeypatch, 
             if mode == "MISSING":
                 source = "ev:nonexistent-case-local-fact"
             else:
-                window = next(row for row in payload["evidence_working_set"] if row.get("evidence_ref"))
-                source = window["observation_id"] if mode == "LOCATOR" else window["evidence_ref"]
+                window = next(row for row in material_ranges(payload) if row.get("evidence_ref"))
+                source = window["ref"] if mode == "LOCATOR" else window["evidence_ref"]
             if mode == "REVOKED":
                 runtime_store = SQLiteDomainStore(tmp_path / "p01.db")
                 with runtime_store.transaction() as tx:
                     tx.mark_evidence_invalid(
-                        "case:p01", f"ev:{window['observation_id']}:raw-cli", "Synthetic source revocation.",
+                        "case:p01", f"ev:{window['ref']}:raw-cli", "Synthetic source revocation.",
                     )
             submitted = {
                 "handoff_readiness": "SUFFICIENT",
@@ -120,7 +121,7 @@ async def test_same_handoff_after_mock_transport_refusal(tmp_path, monkeypatch):
                     "device": "CE", "operation": "READ_DEVICE_CONFIG",
                     "args": {"section": "bgp"}, "purpose": "Observe local routing configuration.",
                 })
-            source = next(row["evidence_ref"] for row in payload["evidence_working_set"] if row.get("evidence_ref"))
+            source = next(row["evidence_ref"] for row in material_ranges(payload) if row.get("evidence_ref"))
             return runtime.tools_reply("handoff", {
                 "handoff_readiness": "PARTIAL",
                 "network_context": [{
@@ -191,12 +192,12 @@ async def test_gda_separates_execution_fallback_from_accepted_handoff(tmp_path, 
                 })
             assert mode == "BAD_LOCATOR"
             assert payload["termination"]["trigger"] == "MODEL_BUDGET"
-            [window] = payload["evidence_working_set"]
+            [window] = material_ranges(payload)
             return runtime.tools_reply("handoff", {
                 "handoff_readiness": "PARTIAL",
                 "network_context": [{
                     "statement": "Rejected proposal must not appear in GDA input.",
-                    "epistemic_status": "OBSERVED", "source_refs": [window["observation_id"]],
+                    "epistemic_status": "OBSERVED", "source_refs": [window["ref"]],
                 }],
             })
         except Exception as exc:
@@ -236,11 +237,11 @@ async def test_gda_separates_execution_fallback_from_accepted_handoff(tmp_path, 
         assert workbench["scoping_result"]["stop_reason"] == "SCOPING_MODEL_BUDGET"
         assert not runtime.events(result, "scoping_handoff_delivered")
         if mode == "BAD_LOCATOR":
-            assert workbench["observation_summary"]
+            assert workbench["materials"]
             assert "Rejected proposal" not in json.dumps(workbench)
             assert any(
                 row.get("code") == "SCOPING_HANDOFF_SOURCE_KIND_UNSUPPORTED"
                 for row in runtime.events(result, "scoping_tool_result")
             )
         else:
-            assert not workbench.get("observation_summary")
+            assert not workbench.get("materials")

@@ -164,8 +164,8 @@ class StageTransport(httpx.AsyncBaseTransport):
                 "question": "What do the observations establish about delivery of peer advertisements?",
                 "rationale": "Check the transport premise of the candidate mechanism.",
                 "focus_devices": ["CORE_SW_01", "CORE_SW_02"],
-                "reference_cues": [row["capture_ref"] for row in pack["evidence_catalog"]
-                                   if row.get("content_kind") == "RAW_CAPTURE"],
+                "reference_cues": [row["ref"] for row in pack["materials"]
+                                   if "evidence_id" in row],
             })]
         if (not self.max_paid_requests or self.stage == "hva"
                 or self.stage == "hypothesize" and hypotheses

@@ -16,6 +16,7 @@ from typing import Any, Protocol
 from pydantic import BaseModel
 from pydantic_core import to_json
 
+from anthill.diagnosis.agents.workbench import project_request
 from anthill.case.budget import BudgetLedger
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import ContractViolation, DomainError
@@ -267,6 +268,9 @@ class ModelDelivery:
         default=(), init=False, repr=False,
     )
     _rendered_wire: tuple[dict, ...] = dataclass_field(default=(), init=False, repr=False)
+    _bound_material: tuple[dict, tuple[dict, ...]] | None = dataclass_field(
+        default=None, init=False, repr=False,
+    )
     _current_withheld: bool = dataclass_field(default=False, init=False, repr=False)
 
     @property
@@ -361,6 +365,11 @@ class ModelDelivery:
         return self._eligible_history or ()
 
     def current_material(self, messages: Sequence[dict]) -> tuple[dict, tuple[dict, ...]]:
+        if self._bound_material is not None:
+            start = int(bool(messages) and messages[0].get("role") == "system")
+            if tuple(messages[start:]) != self._rendered_wire:
+                raise ContractViolation("MODEL_WIRE_HISTORY_CHANGED")
+            return deepcopy(self._bound_material)
         if self.history is not None:
             current = (
                 _wire_object(messages[-1]) if messages and messages[-1].get("role") == "user" else None
@@ -381,6 +390,7 @@ class ModelDelivery:
         history_selection: tuple[NativeHistoryBatch, ...] | None = None,
     ) -> list[dict]:
         """Annotate the selected, encoded delivery regardless of its message layout."""
+        self._bound_material = None
         projected = list(messages)
         if not self.explicit_native and self.history is None:
             return projected
@@ -455,10 +465,24 @@ class ModelDelivery:
                 message = projected[index]
                 if data != _wire_object(message):
                     projected[index] = {**message, "content": to_json(data).decode()}
-        projected[-1] = {**projected[-1], "content": to_json(current).decode()}
-        if self.history is not None:
-            self._rendered_wire = tuple(deepcopy(projected))
+        # Retain proof inputs only for this exact candidate. Re-rendering during
+        # provider preflight invalidates the binding, including on a failed fit.
+        return self.bind_projection(projected, current, results)
+
+    def bind_projection(self, messages: list[dict], current: dict, results: tuple[dict, ...]) -> list[dict]:
+        """Keep the checked Host material bound to precisely this SDK candidate."""
+        projected = project_request(messages, current)
+        self._rendered_wire = tuple(deepcopy(projected))
+        self._bound_material = current, results
         return projected
+
+    def proof_messages(self, messages: Sequence[dict]) -> list[dict]:
+        current, results = self.current_material(messages)
+        proof = list(messages)
+        proof[-1] = {**proof[-1], "content": to_json(current).decode()}
+        for index, result in zip(self._current_positions(messages), results, strict=True):
+            proof[index] = {**proof[index], "content": to_json(result).decode()}
+        return proof
 
     def check_wire_authority(self, messages: Sequence[dict]) -> None:
         try:
@@ -486,7 +510,7 @@ class ModelDelivery:
             elif self.explicit_native:
                 # Also validate the actual identity of the explicit delivery batch.
                 self.current_material(messages)
-                users, results = disclosed_materials(messages)
+                users, results = disclosed_materials(self.proof_messages(messages))
                 if self.validate_material is not None:
                     for current in users:
                         self.validate_material(current, results if current is users[-1] else ())

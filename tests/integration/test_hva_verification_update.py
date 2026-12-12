@@ -8,6 +8,7 @@ from test_runtime_p2a import CLI, HYPOTHESIS, verification_report
 
 from gda_fixtures import material_index, sdk_feedback
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.enums import BudgetResource, CaseStatus, ObservationStatus
@@ -222,8 +223,8 @@ async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monk
         if wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent"):
             verifier += 1
             if verifier == 1:
-                [window] = payload["evidence_working_set"]
-                basis = "receipt:" + window["receipt_id"]
+                [window] = material_ranges(payload)
+                basis = window["source_ref"]
                 return tools_reply("submit_claims", {
                     "claims": [{
                         "ref": "local:deny", "statement": "Sequence five has a deny action.",
@@ -238,11 +239,11 @@ async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monk
                     "source_ref": claim["ref"], "target_ref": "H", "relation": "GROUNDS",
                 }]})
             if verifier == 4:
-                assert payload["evidence_working_set"]
+                assert material_ranges(payload)
                 assert claim["ref"] == local_ref
             else:
-                assert payload["evidence_working_set"]
-                assert all(w["receipt_id"] for w in payload["evidence_working_set"])
+                assert material_ranges(payload)
+                assert all(w["source_ref"].removeprefix("receipt:") for w in material_ranges(payload))
             return tools_reply("report", {
                 "status": "SUPPORTED", "basis_refs": [claim["ref"]],
                 "rationale": "The current configuration contains the cited deny action.",
@@ -254,8 +255,8 @@ async def test_local_claim_can_ground_a_separate_mechanism_report(tmp_path, monk
                 "args": {"section": "bgp"}, "purpose": "Obtain the configured import policy.",
             })
         if general == 2:
-            evidence = next(row["capture_ref"] for row in payload["context_pack"]["evidence_catalog"]
-                            if row["content_kind"] == "RAW_CAPTURE")
+            evidence = next(row["ref"] for row in payload["context_pack"]["materials"]
+                            if "evidence_id" in row)
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "ref": "local:H", "mechanism": "Sequence five applies a deny action.",
                 "rationale": "The configured import policy may deny the route.", "fault_targets": ["CE"],

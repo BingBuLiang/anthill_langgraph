@@ -888,7 +888,11 @@ def test_default_first_read_and_explicit_stream_selection(archive):
     assert [(row["start_byte"], row["end_byte"]) for row in first["windows"]] == [
         (0, 4096), (4096, 4300),
     ]
-    assert read(access, oid, 0, 4097)["code"] == "RAW_OUTPUT_INVALID_RANGE"
+    excerpt = read(access, oid, 1, 4299)
+    assert [(row["start_byte"], row["end_byte"]) for row in excerpt["windows"]] == [
+        (1, 4097), (4097, 4299),
+    ]
+    assert read(access, oid, 0, 4301)["code"] == "RAW_OUTPUT_INVALID_RANGE"
     other = record("obs:streams", b"output", stderr=b"error").observation_id
     assert (
         perform(access, operation="restore", observation_ids=[other])["code"]
@@ -914,37 +918,29 @@ def test_wire_delivery_is_independent_by_capture_stream_actor_and_completeness(a
         payload = {"context_pack": {"observation_summary": [observation.model_dump(mode="json")]},
                    "evidence_working_set": windows}
         access.annotate_wire(payload, ())
-        return {row["stream"]: row for row in
-                payload["context_pack"]["observation_summary"][0]["raw_output_refs"]}
+        import json
+        from anthill.diagnosis.agents.workbench import project_request
+
+        [message] = project_request([{"role": "user"}], payload)
+        [item] = json.loads(message["content"])["context_pack"]["materials"]
+        return item.get("streams", {"stdout": item} if "captured_bytes" in item else {})
 
     send(sender, "gda:stdout", read(sender, source.observation_id, 0, len(data)))
     pending = perform(sender, operation="restore", observation_ids=[source.observation_id],
                       stream="stderr", byte_range=(0, len(data)))["windows"]
     streams = wire(sender, source, pending)
-    assert (streams["stdout"]["seen"], streams["stdout"]["visibility"]) == ("FULL", "FOLDED")
-    assert (streams["stderr"]["seen"], streams["stderr"]["visibility"]) == ("UNSEEN", "PRESENT")
-    assert streams["stderr"]["present_ranges"] == [[0, len(data)]]
-    assert all((row["seen"], row["visibility"]) == ("UNSEEN", "FOLDED")
-               for row in wire(verifier, source).values())
-    assert wire(sender, truncated)["stdout"]["seen"] == "UNSEEN"
-    send(sender, "gda:truncated", read(sender, truncated.observation_id, 0, len(data)))
-    assert wire(sender, truncated)["stdout"]["seen"] == "PARTIAL"
-
-    catalog = {"content_kind": "RAW_CAPTURE", "capture_ref": source.observation_id,
-               "observation_id": source.observation_id}
-    verifier.annotate_wire({"context": {"evidence_catalog": [catalog]}}, ())
-    assert catalog["captured_bytes"] == len(data) and catalog["seen"] == "UNSEEN"
-    send(verifier, "hva:head", read(verifier, source.observation_id, 0, 1))
-    verifier.annotate_wire({"context": {"evidence_catalog": [catalog]}}, ())
-    assert catalog["seen"] == "PARTIAL" and catalog["confirmed_ranges"] == [[0, 1]]
-    send(verifier, "hva:tail", read(verifier, source.observation_id, 1, len(data)))
-    verifier.annotate_wire({"context": {"evidence_catalog": [catalog]}}, ())
-    assert catalog["seen"] == "FULL" and catalog["confirmed_ranges"] == [[0, len(data)]]
+    assert streams["stdout"]["availability"] == "RETRIEVABLE"
+    assert streams["stderr"]["coverage"] == "FULL"
+    assert all(row["availability"] == "RETRIEVABLE" for row in wire(verifier, source).values())
+    assert not verifier.receipts
+    partial = read(sender, truncated.observation_id, 0, len(data))
+    assert wire(sender, truncated, partial["windows"])["stdout"]["coverage"] == "PARTIAL"
+    head = read(verifier, source.observation_id, 0, 1)
+    tail = read(verifier, source.observation_id, 1, len(data))
+    assert wire(verifier, source, head["windows"])["stdout"]["coverage"] == "PARTIAL"
+    assert wire(verifier, source, head["windows"] + tail["windows"])["stdout"]["coverage"] == "FULL"
     verifier.permits_observation = lambda _: False
-    denied = {"content_kind": "RAW_CAPTURE", "capture_ref": source.observation_id,
-              "observation_id": source.observation_id}
-    verifier.annotate_wire({"context": {"evidence_catalog": [denied]}}, ())
-    assert "capture_ref" not in denied and "seen" not in denied
+    assert not wire(verifier, source)
 
 
 def _dispatched(session, invocation):
@@ -1282,3 +1278,28 @@ def test_scp_rank_keeps_counter_report_authority_separate_from_raw_capacity(arch
     access.confirm_working_set("pressure", [winner])
     # The raw capacity loss does not remove the counter-report's independently delivered basis.
     access.resolve_span(known["obs:counter"], "report.basis_refs", delivered=True)
+
+
+def test_retain_disjoint_and_adjacent_ranges_past_32k_until_actual_input_pressure(archive):
+    record, open_access, _, _ = archive
+    access = open_access()
+    access.epochs = ContextEpochs(config_epoch="old")
+    route = record("obs:route", b"A" * 4096 + b"B" * 2332)
+    filler = record("obs:other", b"C" * (7 * 4096))
+    send(access, "first", *restore_span(access, filler.observation_id, 7 * 4096),
+         read(access, route.observation_id, 0, 4096))
+    rows = send(access, "suffix", read(access, route.observation_id, 4096, 6428))
+    assert sum(len(row["text"]) for row in rows) == 7 * 4096 + 6428
+    assert [(row["start_byte"], row["end_byte"]) for row in rows
+            if row["observation_id"] == route.observation_id] == [(0, 4096), (4096, 6428)]
+    assert [r["text"] for r in send(access, "unchanged")] == [r["text"] for r in rows]
+    limited = access.select_working_set([], fits=lambda parts: len(parts) <= 1)
+    access.dispatch_working_set("limited", limited)
+    omitted = access.trace.events[-1]["payload"]["omitted_windows"]
+    assert omitted and all(row["code"] == "MODEL_INPUT_CAPACITY" for row in omitted)
+    access.confirm_working_set("limited", limited)
+    restored = send(access, "recover", read(access, route.observation_id, 0, 4096),
+                    read(access, route.observation_id, 4096, 6428))
+    assert "".join(r["text"] for r in restored if r["observation_id"] == route.observation_id) == (
+        "A" * 4096 + "B" * 2332
+    )

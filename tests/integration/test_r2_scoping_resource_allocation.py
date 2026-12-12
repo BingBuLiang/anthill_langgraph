@@ -58,11 +58,11 @@ async def test_initial_scoping_bounded_handoff_preserves_small_captures_and_fold
                     return tools_reply(*_observe(SEED))
                 if scoping == 2:
                     assert sum(len(window["text"].encode()) for window in windows) == 24576
-                    saved["scoping_receipts"] = {window["receipt_id"] for window in windows}
+                    saved["scoping_receipts"] = {window["source_ref"].removeprefix("receipt:") for window in windows}
                     return tools_reply(*_observe(TRANSIT[0]))
                 if 3 <= scoping <= 7:
                     if scoping == 3:
-                        assert any(w["device"] == TRANSIT[0] for w in context["observation_summary"])
+                        assert any(w["device"] == TRANSIT[0] for w in context["materials"])
                         assert remaining["MODEL_RAW_BYTES"] == 0
                     return tools_reply(*_observe(HOPS[scoping - 2]), *(
                         (_observe(HOPS[6]), _observe(HOPS[7])) if scoping == 7 else ()
@@ -71,7 +71,7 @@ async def test_initial_scoping_bounded_handoff_preserves_small_captures_and_fold
                 assert remaining["NETWORK_READ"] is None
                 # A closing decision does not turn six resident slices back into
                 # one first-delivery preview or grant any missing archive suffix.
-                assert {w["receipt_id"] for w in windows} == saved["scoping_receipts"]
+                assert {w["source_ref"].removeprefix("receipt:") for w in windows} == saved["scoping_receipts"]
                 assert "".join(w["text"] for w in windows) == LARGE[:24576]
                 assert remaining["MODEL_RAW_BYTES"] == 0
                 return tools_reply("handoff", scoping_handoff(
@@ -81,17 +81,19 @@ async def test_initial_scoping_bounded_handoff_preserves_small_captures_and_fold
             general += 1
             if general == 1:
                 saved["gda_handoff"] = context["initial_handoff"]
-                [large] = [window for window in windows if window["device"] == SEED]
+                pieces = [window for window in windows if window["device"] == SEED]
+                assert "".join(w["text"] for w in pieces) == LARGE
+                large = pieces[0]
                 [small] = [window for window in windows if window["device"] == TRANSIT[0]]
                 assert len(large["text"].encode()) <= 4096 and small["text"] == SMALL
-                assert not saved["scoping_receipts"].intersection(w["receipt_id"] for w in windows)
+                assert not saved["scoping_receipts"].intersection(w["source_ref"].removeprefix("receipt:") for w in windows)
                 saved["large"] = large
                 return tools_reply("look", {"request": {
-                    "operation": "restore", "observation_ids": [large["observation_id"]], "stream": "stdout",
+                    "operation": "restore", "observation_ids": [large["ref"]], "stream": "stdout",
                     "byte_range": [4096, 4360],
                 }})
             restored = [w for w in windows if w["device"] == SEED and w["start_byte"] == 4096]
-            assert restored and restored[0]["text"] == LARGE[4096:4360]
+            assert restored and restored[0]["text"].startswith(LARGE[4096:4360])
             return tools_reply("respond", {"decision": "abstain", "summary": "Remote forwarding remains unknown."})
         except Exception as exc:
             errors.append(exc)

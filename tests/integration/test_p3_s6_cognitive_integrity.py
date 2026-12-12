@@ -8,6 +8,7 @@ import pytest
 import test_p3_s5_verification as s5_support
 from test_p3_s5_verification import claim, claim_rows, events, sdk_role, working_windows
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.contracts.enums import CaseStatus
 from anthill.ctbench import CTBenchCase
 
@@ -110,7 +111,7 @@ def s6_archive():
     return directory
 
 
-async def test_latest_historical_gda_claim_is_rejected_on_the_real_wire(s5, s6_archive, tmp_path):
+async def test_latest_historical_gda_claim_is_rejected_on_the_real_wire(typed_archive_handoff, s5, s6_archive, tmp_path):
     from argparse import Namespace
 
     from run_p3_stabilization_replay import replay
@@ -177,13 +178,13 @@ async def test_latest_q1_controlled_graph_report_and_formal_projection(s5, s6_ar
         nonlocal original_span, original_hva_id
         if turn == 1:
             assert not claim_rows(payload) and {"claim", "relate", "report"} <= menu
-            return restore([row for row in payload["context"]["observation_summary"]
+            return restore([row for row in payload["context"]["materials"]
                             if row["command"] == s5.SCOPED_CONFIG])
         if turn == 2:
             configs = working_windows(payload, s5.SCOPED_CONFIG)
             assert len(configs) == 2 and all(entry in row["text"] for row in configs)
             [local] = [row for row in configs if row["device"] == device]
-            original_span, original_hva_id = local["evidence_ref"], local["receipt_id"]
+            original_span, original_hva_id = local["evidence_ref"], local["source_ref"].removeprefix("receipt:")
             return [("claim", {"claims": [
                 claim(property_statement, basis=[row["evidence_ref"] for row in configs],
                       verdict="SUPPORTED", rationale="The full interface blocks give the same real address."),
@@ -221,7 +222,7 @@ async def test_latest_q1_controlled_graph_report_and_formal_projection(s5, s6_ar
         nonlocal claim_ref, report_ref
         assert "claim" not in menu
         pack = payload["context_pack"]
-        actual_gda_ids.update(row["receipt_id"] for row in payload.get("evidence_working_set", ()))
+        actual_gda_ids.update(row["source_ref"].removeprefix("receipt:") for row in material_ranges(payload))
         candidates = pack["epistemic_state"]["hypotheses"]
         primary = next(row["version_ref"] for row in candidates if row["mechanism"] != other_mechanism)
         claims = claim_rows(payload, key="context_pack")

@@ -12,6 +12,7 @@ from gda_fixtures import sdk_feedback
 from test_p3_s5_verification import claim, working_windows
 from test_runtime_p01 import completion, events, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
@@ -111,7 +112,7 @@ async def test_empty_query_reuse_then_fresh_observation_and_structure_reset_prog
             reused = feedback["call-0"]["evidence_access_feedback"]
             assert reused["code"] == "QUERY_CONTEXT_CHANGED"
             assert "final_instruction" not in payload
-            [window] = payload["evidence_working_set"]
+            [window] = material_ranges(payload)
             return tools_reply("structure_update", {"assertions": [{
                 "kind": "object", "subject": {"device": SEED, "type": "device"},
                 "basis_refs": [window["source_ref"]],
@@ -188,8 +189,8 @@ async def test_two_unseeded_mechanisms_are_independently_investigated_and_recove
                     })
                 round_in_assignment -= 1
             if round_in_assignment == 1:
-                visible = {row["device"] for row in payload["context"]["observation_summary"]}
-                assert SEED in visible and DENIED not in visible
+                visible = {row["device"] for row in payload["context"].get("materials", ())}
+                assert visible <= {device}
                 return tools_reply(*_observe(device))
             if round_in_assignment == 2:
                 [window] = [row for row in working_windows(payload, COMMAND) if row["device"] == device]
@@ -297,7 +298,10 @@ async def test_two_unseeded_mechanisms_are_independently_investigated_and_recove
     assert sum(row["adopted_in_response"] for row in reports) == (2 if decision == "complete" else 1)
 
 
-async def test_latest_successful_q1_exact_replay_refuses_a_shifted_scp_role_cut(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cut", [10, 24])
+async def test_latest_successful_q1_exact_replay_refuses_a_shifted_scp_role_cut(
+    tmp_path, monkeypatch, request, cut,
+):
     root = Path(__file__).resolve().parents[2]
     configured = os.environ.get("ANTHILL_R1_Q1_ARCHIVE")
     archive = Path(configured) if configured else root / ".anthill/ctbench/20261209-005213-Q1"
@@ -307,9 +311,12 @@ async def test_latest_successful_q1_exact_replay_refuses_a_shifted_scp_role_cut(
     from run_p3_stabilization_replay import replay
 
     # This adapter is an exact role-sequence replay, not a transcript repair tool.
-    # SCP's carried evidence can advance HVA Closing. Reject the mixed sequence
-    # rather than feeding recorded HVA output to a current GDA request.
-    with pytest.raises(ValueError, match=r"Request 24: role order changed"):
+    # The original HANDOFF leaves Scoping active at the first GDA slot.
+    # With only the handoff migrated, also exercise the later HVA/GDA mismatch.
+    if cut == 24:
+        request.getfixturevalue("typed_archive_handoff")
+    role = "Scoping Agent" if cut == 10 else "General Diagnosis Agent"
+    with pytest.raises(ValueError, match=rf"Request {cut}: role order changed .*{role}"):
         await replay(Namespace(
             archive=archive, run_dir=tmp_path / "q1", model="deepseek-flash",
             disable_query_reuse=False, stop_after=None,

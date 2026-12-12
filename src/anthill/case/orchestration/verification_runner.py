@@ -1290,8 +1290,8 @@ class _VerificationAssignmentSession:
         )
         if self.verifier_access is not None:
             raw_refs = {
-                row["evidence_id"] for row in context.get("evidence_catalog", ())
-                if row["content_kind"] == "RAW_CAPTURE" and row["active"]
+                row["evidence_id"] for row in context.get("observation_summary", ())
+                if row.get("evidence_id") and row["active"]
                 and row["epoch_match"] != "MISMATCH"
                 and self.verifier_access.delivered_answer_receipts(row["observation_id"])
             }
@@ -1461,7 +1461,25 @@ class _VerificationAssignmentSession:
     def verifier_pack(self) -> ContextPack:
         session = self.runner.session
         material = InMemoryEvidenceLedger()
+        # Filter only the ambient view. Search, read and citation checks still
+        # operate on the entire granted scope and the actor's actual deliveries.
         records = self.visible_evidence()
+        focus = {item.device for item in self.focus}
+        focus.update(device for target in self.goal.target_bindings for device in target.fault_targets)
+        cues = set(self.reference_cues())
+        cues.update(row.observation_id for row in records if row.evidence_id in
+                    (*self.goal.evidence_refs, *self.delivered_verifier_evidence))
+        if self.verifier_feedback:
+            cues.add(self.verifier_feedback.observation_id)
+        if self.verifier_access:
+            cues.update(row.observation_id for row in self.verifier_access.receipts.values())
+            cues.update(span.observation_id for ref in self.goal.span_refs
+                        if (span := self.verifier_access.visible_span(ref)) is not None)
+        visible = self.visible_rows()
+        focus.update(row.device for row in visible if row.observation_id in cues)
+        observations = tuple(row for row in visible if row.device in focus)
+        scoped_observations = {row.observation_id for row in observations}
+        records = tuple(row for row in records if row.observation_id in scoped_observations)
         for row in records:
             # Archive-backed projections are delivered by EvidenceAccess with
             # an actor-specific acknowledgement and byte budget.
@@ -1478,9 +1496,7 @@ class _VerificationAssignmentSession:
                     ),
                 }
             )
-        observations = self.visible_rows()
         reference_cues = self.reference_cues()
-        scoped_observations = {row.observation_id for row in observations}
         topology_sources = self.verifier_access.topology_sources() if self.verifier_access is not None else None
 
         def permitted_context_material(ref: str) -> bool:
@@ -1500,7 +1516,12 @@ class _VerificationAssignmentSession:
             budget_stage="VERIFICATION",
             epochs=session.epochs,
             observations=observations,
-            relation_projection=self.verifier_relations(raw_material=topology_sources),
+            relation_projection=self.runner.projector.structural_projection(
+                permitted=lambda row: row.observation_id in scoped_observations and self.observation_is_fresh(row),
+                role_access=self.verifier_access,
+                devices=frozenset(focus) & self.assignment.granted_scope.devices,
+                raw_material=topology_sources,
+            ),
             permitted_context_material=permitted_context_material,
             read_feedback=feedback,
             skill_catalog=catalog,
@@ -1510,7 +1531,7 @@ class _VerificationAssignmentSession:
             skill_feedback=self.verifier_skills.take_feedback(),
             retained_spans=self.verifier_access.spans(limit=None) if self.verifier_access else (),
             focus=ContextPackFocus(
-                object_hints=tuple(sorted(self.assignment.granted_scope.devices)),
+                object_hints=tuple(sorted(focus)),
                 observation_refs=reference_cues,
                 evidence_max_items=24,
                 evidence_detail_ids=tuple(

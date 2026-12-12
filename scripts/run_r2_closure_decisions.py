@@ -11,6 +11,7 @@ from ctbench_p1 import StageTransport, response
 from ctbench_p2_inputs import sdk_record, user_payload, window_key
 from run_p3_stabilization_replay import dump, replay
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS
 from anthill.ctbench.sdk_audit import CTBenchSDKArchive
@@ -129,7 +130,7 @@ class DecisionWindow(StageTransport):
 
         if self.measured == 0:
             progress = payload["context_pack"]["investigation_progress"]
-            windows = [window_key(row) for row in payload["evidence_working_set"]]
+            windows = [window_key(row) for row in material_ranges(payload)]
             historical = user_payload(self.original)
             if (
                 not payload.get("replanning")

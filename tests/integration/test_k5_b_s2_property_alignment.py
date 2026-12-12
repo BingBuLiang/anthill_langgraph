@@ -271,7 +271,7 @@ async def test_retest03_exact_address_attribute_and_scoped_negatives(
                     map(
                         _insufficient,
                         (
-                            "IP_ADDRESS_SOURCE_REQUIRED",
+                            "IP_ADDRESS_FIELD_UNCOVERED",
                             "IP_ADDRESS_VALUE_MISMATCH",
                             "INTERFACE_OPER_STATE_UNPROVED",
                         ),
@@ -308,8 +308,9 @@ async def test_retest03_exact_address_attribute_and_scoped_negatives(
         if n.object.identity == {"device": CORE, "name": "Vlanif110"}
     ]
     assert node.attributes["reported_ip_prefix"] == ADDRESS
+    assert [entry["address"] for entry in node.attributes["ip_addresses"]] == [ADDRESS]
     assert (
-        not {"ip_address", "ip_addresses", "open:ip_address", "oper_state"} & node.attributes.keys()
+        not {"ip_address", "open:ip_address", "oper_state"} & node.attributes.keys()
     )
     assert all(
         entry.origin == "OBSERVATION_DERIVED"

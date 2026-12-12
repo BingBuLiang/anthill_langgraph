@@ -8,6 +8,7 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import CONFIG, LOCALIZATION, SCOPING, completion, events, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
@@ -80,7 +81,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         tools = {row["function"]["name"]: row["function"] for row in wire["tools"]}
         if messages[0]["content"].startswith("# Scoping Agent"):
             pack = payload["context_pack"]
-            if not pack.get("observation_summary"):
+            if not pack.get("materials"):
                 return tools_reply("read_cli", {
                     "device": "CE", "command": "show ip ospf neighbor json",
                     "purpose": "Observe the initial environment.",
@@ -103,9 +104,9 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                     "request": inspect_stdout(refs["observation"], needle)["request"],
                 })
             if len(verifier) == 2:
-                window = next(row for row in payload["evidence_working_set"] if needle in row["text"])
+                window = next(row for row in material_ranges(payload) if needle in row["text"])
                 assert needle in window["text"]
-                refs["hva_receipt"] = "receipt:" + window["receipt_id"]
+                refs["hva_receipt"] = window["source_ref"]
                 if scenario == "relation_only":
                     return tools_reply("submit_claims", {"relations": [{
                         "source_ref": refs["hva_receipt"], "target_ref": refs["hypothesis"],
@@ -161,14 +162,14 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 "args": {"section": "bgp"}, "purpose": "Read policy configuration.",
             })
         if turn == 2:
-            raw = next(row for row in pack["evidence_catalog"] if row["content_kind"] == "RAW_CAPTURE")
-            refs.update(observation=raw["observation_id"], anchor=raw["evidence_id"])
+            raw = next(row for row in pack["materials"] if "evidence_id" in row)
+            refs.update(observation=raw["ref"], anchor=raw["evidence_id"])
             return tools_reply("inspect_evidence", {
-                "request": inspect_stdout(raw["observation_id"], "route-map FROM-ISP")["request"],
+                "request": inspect_stdout(raw["ref"], "route-map FROM-ISP")["request"],
             })
         if turn == 3:
-            window = next(row for row in payload["evidence_working_set"] if needle in row["text"])
-            refs["gda_receipt"] = "receipt:" + window["receipt_id"]
+            window = next(row for row in material_ranges(payload) if needle in row["text"])
+            refs["gda_receipt"] = window["source_ref"]
             refs["gda_span"] = window["evidence_ref"]
             hypotheses = [{
                 "mechanism": "The ingress policy rejects the target route before candidate selection.",
@@ -631,15 +632,15 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                 if len(hva) == 1:
                     return tools_reply("read_network", read_config)
                 if len(hva) == 2:
-                    raw = next(row for row in payload["context"]["evidence_catalog"]
-                               if row["content_kind"] == "RAW_CAPTURE")
-                    refs.update(source=raw["observation_id"], raw=raw["evidence_id"])
+                    raw = next(row for row in payload["context"]["materials"]
+                               if "evidence_id" in row)
+                    refs.update(source=raw["ref"], raw=raw["evidence_id"])
                     return tools_reply("inspect_evidence", {
                         "request": inspect_stdout(refs["source"], needle)["request"],
                     })
                 assert len(hva) == 3
-                window = next(row for row in payload["evidence_working_set"] if needle in row["text"])
-                refs["hva_basis"] = "receipt:" + window["receipt_id"]
+                window = next(row for row in material_ranges(payload) if needle in row["text"])
+                refs["hva_basis"] = window["source_ref"]
                 refs["hva_text"] = window["text"]
                 return tools_reply("report", {
                     "status": status, "rationale": rationale, "basis_refs": [refs["hva_basis"]],
@@ -688,8 +689,8 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                 if open_question:
                     assert hypothesis_node["status"] == "UNASSESSED"
                     assert hypothesis_node["version"] == 1
-                    window = next(row for row in payload["evidence_working_set"] if needle in row["text"])
-                    assert window["receipt_id"] != refs["hva_basis"].removeprefix("receipt:")
+                    window = next(row for row in material_ranges(payload) if needle in row["text"])
+                    assert window["source_ref"].removeprefix("receipt:") != refs["hva_basis"].removeprefix("receipt:")
                     return tools_reply("respond", {
                         "decision": "partial", "summary": "A local FROM-ISP sequence exists.",
                         "basis": [window["evidence_ref"]],
@@ -702,7 +703,7 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
                 })
             if len(gda) == 5:
                 refs["gda_span"] = next(
-                    row["evidence_ref"] for row in payload["evidence_working_set"]
+                    row["evidence_ref"] for row in material_ranges(payload)
                     if needle in row["text"]
                 )
                 bound = next(
@@ -759,7 +760,7 @@ async def test_distinct_hva_material_changes_decision_after_same_prefeedback_sta
         pack = gda[1]["context_pack"]
         candidates = pack["epistemic_state"]["hypotheses"]
         assert len(candidates) == 2 and all(row.get("evidence_assessment") is None for row in candidates)
-        assert not pack.get("observation_summary")
+        assert not pack.get("materials")
         assert not pack.get("evidence_summary")
         return (
             result.status, [
@@ -884,10 +885,10 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
                 return tools_reply("inspect_evidence", {
                     "request": inspect_stdout(observations["source"], line)["request"],
                 })
-            window = next(row for row in payload["evidence_working_set"] if line in row["text"])
+            window = next(row for row in material_ranges(payload) if line in row["text"])
             return tools_reply("report", {
                 "status": "SUPPORTED", "rationale": f"The assigned mechanism is supported by `{line}`.",
-                "basis_refs": ["receipt:" + window["receipt_id"]],
+                "basis_refs": [window["source_ref"]],
             })
 
         general += 1
@@ -898,15 +899,15 @@ async def test_two_selected_mechanisms_each_require_an_independent_report(tmp_pa
                 "purpose": "Observe the relevant configuration.",
             })
         if general == 2:
-            raw = next(row for row in pack["evidence_catalog"] if row["content_kind"] == "RAW_CAPTURE")
-            observations.update(source=raw["observation_id"], raw=raw["evidence_id"])
+            raw = next(row for row in pack["materials"] if "evidence_id" in row)
+            observations.update(source=raw["ref"], raw=raw["evidence_id"])
             return tools_reply("inspect_evidence", {
-                "request": inspect_stdout(raw["observation_id"], "FROM-ISP")["request"],
+                "request": inspect_stdout(raw["ref"], "FROM-ISP")["request"],
             })
         if general == 3:
             observations["symptoms"] = pack["diagnosis_goal"]["symptoms"]
             observations["span"] = next(
-                row["evidence_ref"] for row in payload["evidence_working_set"]
+                row["evidence_ref"] for row in material_ranges(payload)
                 if all(line in row["text"] for line in mechanisms.values())
             )
             return tools_reply("propose_hypotheses", {"hypotheses": [{

@@ -10,10 +10,12 @@ Prefer existing material when sufficient; otherwise choose observations that res
 
 Distinguish reported attributes, candidate interpretations, established structure and unresolved boundaries. A reported next hop supplies a local routing fact. Use separate observations to establish its owner and availability. Neighbor cache entries, shared subnets and virtual MAC patterns can guide investigation. Configured membership, physical adjacency and actual forwarding each require supporting material. Record relevant observed members, including down members, using catalog relations when they fit. Leave incident-level causation to diagnosis.
 
-The observation and evidence catalogs are locators. Use `look` to retrieve an authorized capture or a fact listed without content. The evidence summary contains normalized facts. Raw text appears in delivered windows with its exact range.
+Each materials entry has an observation ref for lookup. Use `look` to retrieve an authorized capture or a fact listed without content. The evidence summary contains normalized facts. Raw text appears in delivered windows with its exact range.
 
 Use fact IDs from delivered evidence summaries or tool results, raw-window `source_ref` values, or delivered spans. Graph provenance alone does not confirm delivery. Keep expected configuration and inferred faults separate from observed attributes.
 
 Use the returned results to distinguish accepted changes from rejected ones. Correct useful items without resending an unchanged batch.
 
 Continue while important gaps are reasonably resolvable. Communicate sourced network context and functional dependencies for the assigned task. Distinguish observations from inferences and candidates. Explain unresolved premises, their impact on diagnosis and coverage limitations, especially where a different assumption would change the path.
+
+When available, use `explore` with LIST_COMMANDS and one device to see permitted replay commands. This does not grant additional access. In materials, ranges use half-open byte offsets. Cite evidence_ref for the specific text received.

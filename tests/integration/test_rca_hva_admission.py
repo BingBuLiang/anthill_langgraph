@@ -15,6 +15,7 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration import turn_admission
 from anthill.case.orchestration.report_admission import (
     committed_report,
@@ -32,11 +33,16 @@ QUESTIONS = (
 
 
 @pytest.mark.parametrize("second_outcome", [
-    "SUPPORTED", "PROVISIONAL", "PARTIAL", "UNGROUNDED", "TARGET_REVISION", "RATIONALE_ONLY",
+    "SUPPORTED", "PROVISIONAL", "PARTIAL", "UNGROUNDED", "TARGET_REVISION", "RATIONALE_ONLY", "RESTORED", "INDEX_ONLY",
 ])
 async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
     tmp_path, monkeypatch, second_outcome,
 ):
+    # Hold report production, acknowledgement and the final gate constant. Only the
+    # last GDA request varies between history, restored bodies and readiness alone.
+    placement = second_outcome
+    if placement in {"RESTORED", "INDEX_ONLY"}:
+        second_outcome = "RATIONALE_ONLY"
     refs = {}
     stages = {"gda": 0, "hva": [0, 0]}
     checks = []
@@ -129,7 +135,18 @@ async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
     def look():
         return tools_reply("look", {"request": inspect_stdout(refs["observation"], ENTRY)["request"]})
 
-    if second_outcome == "RATIONALE_ONLY":
+    if placement in {"RESTORED", "INDEX_ONLY"}:
+        from anthill.diagnosis.agents.structured import ModelDelivery
+
+        render = ModelDelivery.render
+
+        def omit_history(delivery, messages, *, history_selection=None):
+            if stages["gda"] == 5:
+                history_selection = ()
+            return render(delivery, messages, history_selection=history_selection)
+
+        monkeypatch.setattr(ModelDelivery, "render", omit_history)
+    if placement in {"RATIONALE_ONLY", "INDEX_ONLY"}:
         from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 
         model_input = DiagnosisContextProjector.model_input
@@ -155,14 +172,15 @@ async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
             round_ = stages["hva"][index]
             if round_ == 1:
                 return look()
-            [window] = [row for row in payload["evidence_working_set"]
-                        if row["observation_id"] == refs["observation"] and ENTRY in row["text"]]
+            [window] = [row for row in material_ranges(payload)
+                        if row["ref"] == refs["observation"] and ENTRY in row["text"]]
             params = {
                 "status": "PROVISIONAL" if index == 1 and second_outcome == "PROVISIONAL"
                 else "SUPPORTED",
-                "rationale": "The observed import policy has a matching deny sequence.",
-                "basis_refs": ["receipt:" + window["receipt_id"]],
+                "rationale": f"The observed import policy has a matching deny sequence for condition {index + 1}.",
+                "basis_refs": [window["source_ref"]],
             }
+            refs.setdefault("rationales", set()).add(params["rationale"])
             if index == 1 and second_outcome == "PARTIAL":
                 params["incomplete"] = True
             if index == 1 and second_outcome == "UNGROUNDED":
@@ -180,8 +198,8 @@ async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
                 "args": {"section": "bgp"}, "purpose": "Inspect the inbound policy.",
             })
         if turn == 2:
-            [origin] = [row for row in payload["evidence_working_set"] if ENTRY in row["text"]]
-            refs["observation"] = origin["observation_id"]
+            [origin] = [row for row in material_ranges(payload) if ENTRY in row["text"]]
+            refs["observation"] = origin["ref"]
             return tools_reply("hypothesize", {"hypotheses": [
                 {"mechanism": "The active peer discards the advertised route.",
                  "rationale": "Check the active import policy.", "fault_targets": ["CE"]},
@@ -215,7 +233,20 @@ async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
                 "rationale": "The same peer policy remains the subject after checking the import rule.",
             })
         if turn == 6 and second_outcome == "RATIONALE_ONLY":
-            assert not payload["context_pack"].get("verification_reports")
+            if placement in {"RESTORED", "INDEX_ONLY"}:
+                assert payload["interaction_history_omission"]["input_capacity"] > 0
+                assert not any(
+                    call["function"]["name"] == "verify"
+                    for row in messages for call in row.get("tool_calls", ())
+                )
+                assert len(refs["rationales"]) == 2
+                for rationale in refs["rationales"]:
+                    assert json.dumps(messages).count(rationale) == int(placement == "RESTORED")
+            if placement == "RESTORED":
+                assert {r["report_ref"] for r in payload["context_pack"]["verification_reports"]
+                        if r.get("applicable", True)} == set(refs["reports"])
+            else:
+                assert not payload["context_pack"].get("verification_reports")
             readiness = payload["context_pack"]["conclusion_readiness"][refs["subjects"][1]]
             assert readiness["eligible_hva_report_refs"] == [refs["reports"][1]]
         if turn == 5 and second_outcome == "TARGET_REVISION":

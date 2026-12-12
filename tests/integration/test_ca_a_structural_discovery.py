@@ -15,6 +15,7 @@ from test_p3_s5_verification import s5 as s5
 from test_p3_s5_verification import sdk_role, working_windows
 from test_r1_multihop_integration import SEED, TRANSIT, _checked_wire, _environment, _observe
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.network import READ_CLI
@@ -131,7 +132,7 @@ async def test_ca_a_archived_negative_prefix_reaches_production_wire(
             elif turn == prefix + 2:
                 assert run == "run-01"
                 assert any(item["device"] == AGG and item["command"] == ROUTES
-                           for item in user_payload(wire)["evidence_working_set"])
+                           for item in material_ranges(user_payload(wire)))
             return runtime.tools_reply("handoff", {
                 "handoff_readiness": "PARTIAL",
                 "unresolved_premises": [{
@@ -219,7 +220,7 @@ async def test_scoping_refines_an_address_from_delivered_material_after_empty_qu
             cached = feedback["call-0"]["evidence_access_feedback"]
             assert cached["status"] == "REUSED_QUERY" and not cached.get("new_knowledge", False)
             assert "currently accessible topology" in cached["interpretation"]
-            [window] = payload["evidence_working_set"]
+            [window] = material_ranges(payload)
             return runtime.tools_reply("structure_update", {"assertions": [{
                 "kind": "object", "subject": {"device": SEED, "type": "interface", "name": "eth0"},
                 "basis_refs": [window["source_ref"]],
@@ -243,7 +244,7 @@ async def test_scoping_refines_an_address_from_delivered_material_after_empty_qu
             "network_context": [{
                 "statement": "Identified the local interface address.",
                 "epistemic_status": "OBSERVED",
-                "source_refs": [payload["evidence_working_set"][0]["evidence_ref"]],
+                "source_refs": [material_ranges(payload)[0]["evidence_ref"]],
             }],
             "unresolved_premises": [{
                 "premise": "No path to the second device has been established.",
@@ -416,7 +417,7 @@ async def test_q37_lldp_and_rib_reach_gda_as_typed_candidates(tmp_path, monkeypa
 
     def peer_view(edges):
         [edge] = [row for row in edges if (
-            row.get("reported_target") or row["target_object"]
+            row.get("reported_target") or row.get("target_object", {})
         ).get("reported_device") == firewall]
         assert edge["relation_type"] == "NEIGHBOR_REPORTED" and edge["basis"] == "REPORTED"
         return edge
@@ -448,7 +449,7 @@ async def test_q37_lldp_and_rib_reach_gda_as_typed_candidates(tmp_path, monkeypa
                 }))
             if turn == 2:
                 assert any("GE1/0/9" in row["text"] and firewall in row["text"]
-                           for row in payload.get("evidence_working_set", ()))
+                           for row in material_ranges(payload))
                 return runtime.tools_reply(
                     "explore", {"mode": "GET_NEIGHBORS", "device": core.upper()},
                     ("explore", {"mode": "LIST_COMMANDS", "device": firewall}),
@@ -477,7 +478,7 @@ async def test_q37_lldp_and_rib_reach_gda_as_typed_candidates(tmp_path, monkeypa
                 }))
             if turn == 4:
                 assert any("Eth-Trunk3" in row["text"] and "10.1.200.5/30" in row["text"]
-                           for row in payload.get("evidence_working_set", ()))
+                           for row in material_ranges(payload))
                 return runtime.tools_reply(
                     "explore", {"mode": "GET_NEIGHBORS", "device": core.upper()},
                     ("explore", route_query),
@@ -498,7 +499,7 @@ async def test_q37_lldp_and_rib_reach_gda_as_typed_candidates(tmp_path, monkeypa
                         "statement": "CORE reports a firewall neighbor; FW_02 reports the .5 address.",
                         "epistemic_status": "OBSERVED",
                         "source_refs": [
-                            next(row["evidence_ref"] for row in payload["evidence_working_set"]
+                            next(row["evidence_ref"] for row in material_ranges(payload)
                                  if row["command"] == command)
                             for command in (lldp, addresses)
                         ],

@@ -44,7 +44,7 @@ async def test_tentative_hypothesis_guides_follow_up_and_independent_revision(tm
             if verifier == 2:
                 [window] = working_windows(payload, COMMAND)
                 assert window["text"] == CAPTURES[transit]
-                assert window["receipt_id"] not in receiver_ids
+                assert window["source_ref"] not in receiver_ids
                 return tools_reply("claim", {"claims": [
                     claim(statement, basis=[window["evidence_ref"]], verdict="SUPPORTED",
                           rationale="The local result explicitly reports disposal."),
@@ -68,7 +68,7 @@ async def test_tentative_hypothesis_guides_follow_up_and_independent_revision(tm
         names = payload["available_tools"]
         assert "claim" not in names and "relate" in names
         pack = payload["context_pack"]
-        receiver_ids.update(row["receipt_id"] for row in working_windows(payload, COMMAND))
+        receiver_ids.update(row["source_ref"] for row in working_windows(payload, COMMAND))
         candidates = pack.get("epistemic_state", {}).get("hypotheses", ())
         if general == 1:
             assert not candidates and "verify" not in names
@@ -204,7 +204,7 @@ async def test_tentative_hypothesis_rejects_invalid_target_or_supplied_source(tm
             elif invalid == "excluded-target":
                 candidate["fault_targets"] = [SEED]
             elif invalid == "archive-locator":
-                candidate["grounds"] = [window["observation_id"]]
+                candidate["grounds"] = [window["ref"]]
             else:
                 candidate["grounds"] = [foreign_span]
             return tools_reply("hypothesize", {"hypotheses": [candidate]})

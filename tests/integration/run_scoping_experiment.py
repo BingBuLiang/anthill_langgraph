@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import run_ctbench as runner
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -50,7 +51,7 @@ def offline_response(request):
             args = {"device": "CORE_SW_01", "command": "display ip interface brief",
                     "purpose": "Check the reported VLAN interface in the local capture."}
         elif "structure_update" not in previous_tools:
-            window = next(row for row in payload["evidence_working_set"] if "Vlanif120" in row["text"])
+            window = next(row for row in material_ranges(payload) if "Vlanif120" in row["text"])
             tool = "structure_update"
             args = {"assertions": [{"kind": "object", "subject": {
                 "type": "interface", "device": "CORE_SW_01", "name": "Vlanif120",

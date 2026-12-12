@@ -18,6 +18,7 @@ from test_realignment_p2_native_history import (
 )
 from test_runtime_p01 import events, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI
@@ -67,7 +68,7 @@ async def test_hva_fact_survives_real_receipt_or_outcome_failure(tmp_path, monke
                 actions = (_observe(SEED),) * (1 if fault == "receipt" else 2)
                 return reply_with_prose(prose, *actions)
             assert fault == "receipt" and len(hva_turns) == 2
-            assert len(payload["evidence_working_set"]) == 1
+            assert len(material_ranges(payload)) == 1
             return reply_with_prose(prose + " Await Receipt.", _observe(SEED))
         assert role == "# General Diagnosis Agent"
         gda_turns.append(messages)

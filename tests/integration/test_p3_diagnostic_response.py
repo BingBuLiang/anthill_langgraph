@@ -8,6 +8,7 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.diagnosis_graph_export import load_snapshot
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.orchestration import finalizer
@@ -123,12 +124,12 @@ async def test_partial_without_hypothesis_has_authoritative_span(tmp_path, monke
         if "tools" not in wire:
             return completion(content=SCOPING)
         payload = json.loads(wire["messages"][-1]["content"])
-        if not payload.get("evidence_working_set"):
+        if not material_ranges(payload):
             return tools_reply("observe", {
                 "device": "CE", "operation": "READ_DEVICE_CONFIG",
                 "args": {"section": "bgp"}, "purpose": "Inspect the BGP configuration.",
             })
-        material = next(row for row in payload["evidence_working_set"] if "route-map FROM-ISP deny 5" in row["text"])
+        material = next(row for row in material_ranges(payload) if "route-map FROM-ISP deny 5" in row["text"])
         return reply(request, {
             "decision": "partial", "summary": "FROM-ISP contains deny sequence 5.",
             "basis": [material["evidence_ref"]],
@@ -158,14 +159,14 @@ async def test_joint_attribution_can_remain_partial(tmp_path, monkeypatch):
         if "tools" not in wire:
             return completion(content=SCOPING)
         payload = json.loads(wire["messages"][-1]["content"])
-        if not payload.get("evidence_working_set"):
+        if not material_ranges(payload):
             return tools_reply("observe", {
                 "device": "CE", "operation": "READ_DEVICE_CONFIG",
                 "args": {"section": "bgp"}, "purpose": "Read the peer and policy together.",
             })
         [hypothesis] = payload["context_pack"].get("epistemic_state", {}).get("hypotheses", ()) or [None]
         if hypothesis is None:
-            window = next(row for row in payload["evidence_working_set"] if
+            window = next(row for row in material_ranges(payload) if
                           "neighbor 192.0.2.6 route-map FROM-ISP in" in row["text"] and
                           "route-map FROM-ISP deny 5" in row["text"])
             material_ref = window["evidence_ref"]
@@ -261,7 +262,7 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
                 assignments.append(assignment)
             number = assignments.index(assignment)
             refute = number == (0 if timing == "undelivered" else 1)
-            material = next((row for row in payload.get("evidence_working_set", ())
+            material = next((row for row in material_ranges(payload)
                              if "route-map FROM-ISP deny 5" in row["text"]), None)
             if material is None:
                 return tools_reply("inspect_evidence", {
@@ -277,7 +278,7 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
                 assert len(reviewed) == 1
             return tools_reply("report", {
                 "status": "REFUTED" if refute else "SUPPORTED",
-                "basis_refs": ["receipt:" + material["receipt_id"]],
+                "basis_refs": [material["source_ref"]],
                 "rationale": (
                     "The reviewed policy alone leaves the reported received prefix unconfirmed."
                     if refute else "The inbound peer applies sequence 5 to the prefix carried by P."
@@ -292,8 +293,8 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
                 "args": {"section": "bgp"}, "purpose": "Read the peer and policy binding.",
             })
         if gda_turn == 2:
-            window = next(row for row in payload["evidence_working_set"] if "FROM-ISP" in row["text"])
-            collected.update(observation=window["observation_id"], span=window["evidence_ref"])
+            window = next(row for row in material_ranges(payload) if "FROM-ISP" in row["text"])
+            collected.update(observation=window["ref"], span=window["evidence_ref"])
             return tools_reply("hypothesize", {"hypotheses": [{
                 "mechanism": "The import policy denies the incoming route.",
                 "rationale": "The peer uses the policy with the deny sequence.", "fault_targets": ["CE"],

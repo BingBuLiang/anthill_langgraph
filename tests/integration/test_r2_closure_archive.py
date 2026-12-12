@@ -9,6 +9,8 @@ import pytest
 from test_p3_s5_verification import claim, claim_rows, working_windows
 from test_runtime_p01 import events
 
+from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.contracts.enums import BudgetResource
 from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,10 +39,10 @@ def history(kind):
 
 
 @pytest.mark.parametrize(
-    ("kind", "decision"), [("q1", "partial"), ("q37", "partial"), ("q37", "abstain")]
+    ("kind", "decision"), [("q1", "partial"), ("q1", "abstain"), ("q37", "partial"), ("q37", "abstain")]
 )
 async def test_latest_real_prefix_replays_through_host_and_continues(
-    replay_scripts, tmp_path, kind, decision
+    typed_archive_handoff, replay_scripts, tmp_path, kind, decision
 ):
     from ctbench_p1 import response
     from ctbench_p2_inputs import RecordedMaterialFixture, sdk_record, user_payload, window_key
@@ -79,6 +81,12 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
     # opportunity is now one request earlier on the same replayed input.
     if kind == "q1":
         start -= 1
+    # The recorded GDA reads add device sources to a version pinned in the
+    # HANDOFF. Preserve that negative case and use the same Scoping prefix
+    # with one initial exposure and three no-progress searches for the positive verification control.
+    stable = kind == "q1" and decision == "partial"
+    if stable:
+        start = 12
     candidate = None
     seen_replanning = False
     recorded_report = None
@@ -89,7 +97,7 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
     def restored(device, payload):
         [capture] = [
             row
-            for row in payload["context"]["observation_summary"]
+            for row in payload["context"]["materials"]
             if row["device"] == device and row["command"] == CONFIG
         ]
         return (
@@ -98,7 +106,7 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
                 "request": {
                     "operation": "restore",
                     "stream": "stdout",
-                    "observation_ids": [capture["capture_ref"]],
+                    "observation_ids": [capture["ref"]],
                 }
             },
         )
@@ -123,7 +131,7 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
                     row for row in working_windows(payload, CONFIG) if row["device"] == DEVICES[1]
                 ]
                 scoped_configs[DEVICES[1]] = window
-                assert all(row["receipt_id"] not in gda_receipts for row in scoped_configs.values())
+                assert all(row["source_ref"].removeprefix("receipt:") not in gda_receipts for row in scoped_configs.values())
                 addresses = [
                     line.strip()
                     for row in scoped_configs.values()
@@ -183,8 +191,15 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
             return response(request, actions, sequence)
 
         view = payload["context_pack"]
-        windows = payload["evidence_working_set"]
-        gda_receipts.update(row["receipt_id"] for row in windows)
+        windows = material_ranges(payload)
+        gda_receipts.update(row["source_ref"].removeprefix("receipt:") for row in windows)
+        if stable and sequence < start:
+            assert not payload["required_stop"] and not payload.get("replanning")
+            [config] = [row for row in working_windows(payload, CONFIG) if row["device"] == DEVICES[0]]
+            return response(request, [("look", {"request": {
+                "operation": "search", "observation_ids": [config["ref"]],
+                "query": "unrecorded-condition",
+            }})], sequence)
         if sequence == start:
             assert not payload["required_stop"] and payload["replanning"]
             seen_replanning = True
@@ -202,13 +217,13 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
                 for window in windows:
                     data = window["text"].encode()
                     assert len(data) == window["end_byte"] - window["start_byte"]
-                    assert sha256(data).hexdigest() == window["slice_digest"]
-                    by_source.setdefault((window["observation_id"], window["stream"]), []).append(
+                    assert "slice_digest" not in window
+                    by_source.setdefault((window["ref"], window["stream"]), []).append(
                         (window["start_byte"], window["end_byte"])
                     )
                 assert all(left[1] <= right[0] for pieces in by_source.values()
                            for left, right in zip(sorted(pieces), sorted(pieces)[1:]))
-                assert sum(len(w["text"].encode()) for w in windows) <= ROLE_RAW_TURN_BYTES["general"]
+                assert ROLE_RAW_TURN_BYTES["general"] is None
             assert not gda_receipts & old_windows
             hints = view["investigation_progress"]["conditional_paths"]
             assert any("use hypothesize" in path for path in hints)
@@ -219,14 +234,14 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
                     {
                         "request": {
                             "operation": "search",
-                            "observation_ids": [route["observation_id"]],
+                            "observation_ids": [route["ref"]],
                             "query": "rc-no-such-route-sentinel",
                         }
                     },
                 )
             else:
                 configs = working_windows(payload, CONFIG)
-                assert [row["device"] for row in configs] == list(DEVICES)
+                assert sorted(row["device"] for row in configs) == sorted(DEVICES)
                 action = (
                     "hypothesize",
                     {
@@ -294,7 +309,14 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
             )
         if recorded_report is None:
             feedback = payload["feedback"]
-            assert feedback["status"] == "PROVISIONAL" and feedback["unresolved"] == [GAP]
+            if decision == "abstain":
+                assert hva_calls == 0 and feedback["execution_outcome"] == "FAILED"
+                assert feedback["reason_codes"] == ["VERIFICATION_REPORT_DISCLOSURE_UNPROVEN"]
+                assert "report_ref" not in feedback
+                return response(request, [("respond", {
+                    "decision": "abstain", "summary": "Independent verification was unavailable.",
+                })], sequence)
+            assert feedback.get("status") == "PROVISIONAL" and feedback["unresolved"] == [GAP], feedback
             recorded_report = feedback["report_ref"]
             return response(
                 request,
@@ -340,9 +362,10 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
             model="deepseek-flash",
             capture_root=ROOT / "CTBench_question/37",
             disable_query_reuse=False,
-            stop_after=start - 1,
+            stop_after=7 if stable else start - 1,
             continuation_transport=continue_case,
             scoping_limits=INITIAL_SCOPING_LIMITS,
+            quotas={BudgetResource(k): v for k, v in historical["termination"]["verification_budget_limits"].items()},
         )
     )
     assert seen_replanning and sha256(old_db.read_bytes()).hexdigest() == old_sha
@@ -353,7 +376,11 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
     )
     assert len(events(result, "diagnosis_replanning")) == 1
     assert len(events(result, "verification_requested")) == (1 if kind == "q1" else 0)
-    if kind == "q1":
+    if kind == "q1" and decision == "abstain":
+        [failure] = events(result, "verification_model_failure")
+        assert failure["actual_calls"] == 0 and not failure["dispatched"]
+        assert not events(result, "verification_report_delivered")
+    if kind == "q1" and decision == "partial":
         [report] = result.context_pack.prior_verification_reports
         assert (
             report["delivered"] and report["adopted_in_revise"] and not report["eligible_for_rca"]
@@ -362,7 +389,7 @@ async def test_latest_real_prefix_replays_through_host_and_continues(
     assert saved["diagnosis_result"] == result.diagnosis_result.model_dump(mode="json")
 
 
-async def test_frozen_gda_comparison_does_not_measure_changed_entrance(replay_scripts, tmp_path):
+async def test_frozen_gda_comparison_does_not_measure_changed_entrance(typed_archive_handoff, replay_scripts, tmp_path):
     """A shifted host settlement must not be compared to the frozen Q1 entrance."""
     from run_r2_closure_decisions import ARMS, run_arm
 

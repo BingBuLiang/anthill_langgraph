@@ -51,7 +51,7 @@ async def test_replanning_wire_guides_legal_investigation_or_close(tmp_path, mon
                 ]
                 assert (
                     actual["text"] == CAPTURES[TRANSIT_DEVICE]
-                    and actual["receipt_id"] not in gda_windows
+                    and actual["source_ref"] not in gda_windows
                 )
                 return tools_reply(
                     "claim",
@@ -99,14 +99,14 @@ async def test_replanning_wire_guides_legal_investigation_or_close(tmp_path, mon
         if turns == 1:
             return tools_reply(*_observe(SEED))
         windows = working_windows(payload, COMMAND)
-        gda_windows.update(row["receipt_id"] for row in windows)
+        gda_windows.update(row["source_ref"] for row in windows)
         [seed] = [row for row in windows if row["device"] == SEED]
         search = (
             "look",
             {
                 "request": {
                     "operation": "search",
-                    "observation_ids": [seed["observation_id"]],
+                    "observation_ids": [seed["ref"]],
                     "query": "absent-diagnostic-marker",
                 }
             },

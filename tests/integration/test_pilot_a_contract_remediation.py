@@ -12,6 +12,7 @@ from native_tool_fixture import native_call, native_payload
 from pydantic import BaseModel
 from test_p4_a_1_vertical_slices import inspect_stdout
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -194,12 +195,12 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
                 })
             [row] = material_index(pack)
             if rev == 1:
-                return native_call("inspect_evidence", {"request": inspect_stdout(row["observation_id"])["request"]})
+                return native_call("inspect_evidence", {"request": inspect_stdout(row["ref"])["request"]})
             if rev == 2:
                 return native_call("propose_hypotheses", {"hypotheses": [{
                     "ref": "local:H1", "mechanism": "Route missing on CE.",
                     "rationale": "The delivered local route lookup supports a scoped investigation.",
-                    "basis_refs": ["receipt:" + payload["evidence_working_set"][0]["receipt_id"]],
+                    "basis_refs": [material_ranges(payload)[0]["source_ref"]],
                 }]})
             if rev == 3:
                 [h] = pack["epistemic_state"]["hypotheses"]

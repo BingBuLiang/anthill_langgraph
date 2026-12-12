@@ -24,6 +24,7 @@ from ctbench_p2_inputs import (
 )
 from run_ctbench import CTBenchModel, _diagnose
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
@@ -180,7 +181,7 @@ class S5Stage(StageTransport):
                 if fixture.grounds is None:
                     return [("hypothesize", fixture.candidate)]
                 available = {window_key(window): window["evidence_ref"]
-                             for window in payload["evidence_working_set"]}
+                             for window in material_ranges(payload)}
                 hypotheses = [{**row, "grounds": [available[fixture.grounds[ref]] for ref in row["grounds"]]}
                               for row in fixture.candidate["hypotheses"]]
                 return [("hypothesize", {"hypotheses": hypotheses})]
@@ -189,8 +190,8 @@ class S5Stage(StageTransport):
                 [node] = context["epistemic_state"]["hypotheses"]
                 goal = {**fixture.goal, "target_hypotheses": [node["version_ref"]]}
                 if fixture.label.startswith("synthetic"):
-                    [capture] = context["observation_summary"]
-                    goal["reference_cues"] = [capture["capture_ref"]]
+                    [capture] = context["materials"]
+                    goal["reference_cues"] = [capture["ref"]]
                 return [("verify", goal)]
             if self.offline_gda is not None:
                 return self.offline_gda(self.roles["gda"], payload, tools)

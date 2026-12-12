@@ -9,6 +9,7 @@ import test_runtime_p01 as runtime
 from gda_fixtures import sdk_feedback
 from test_r1_multihop_integration import SEED, TRANSIT, _checked_wire, _environment, _observe
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.network import READ_CLI
 
@@ -61,9 +62,9 @@ async def test_search_locations_survive_raw_dedup_and_reuse_existing_restore_wir
         if turn == 1:
             return runtime.tools_reply(*_observe(SEED), _observe(other))
         if turn == 2:
-            by_device = {row["device"]: row for row in payload["evidence_working_set"]}
+            by_device = {row["device"]: row for row in material_ranges(payload)}
             assert by_device[SEED]["text"] == FIRST and by_device[other]["text"] == SECOND
-            captures.update({device: by_device[device]["observation_id"] for device in by_device})
+            captures.update({device: by_device[device]["ref"] for device in by_device})
             return runtime.tools_reply("look", lookup(captures[SEED], RULE))
         if turn == 3:
             result = feedback(messages, payload)
@@ -161,8 +162,8 @@ async def test_changed_archive_blocks_location_only_feedback_before_final_http(
         if len(requests) == 1:
             return runtime.tools_reply(*_observe(SEED))
         assert len(requests) == 2, "A blocked wire must not reach transport."
-        [capture] = payload["evidence_working_set"]
-        return runtime.tools_reply("look", lookup(capture["observation_id"], RULE))
+        [capture] = material_ranges(payload)
+        return runtime.tools_reply("look", lookup(capture["ref"], RULE))
 
     dispatch, errors = _checked_wire(provider, tmp_path)
     result, store = await runtime.run_case(
@@ -196,9 +197,9 @@ async def test_zero_match_reports_inspected_range_not_network_absence(tmp_path, 
         if len(requests) == 1:
             return runtime.tools_reply(*_observe(SEED))
         if len(requests) == 2:
-            [capture] = payload["evidence_working_set"]
+            [capture] = material_ranges(payload)
             return runtime.tools_reply(
-                "look", lookup(capture["observation_id"], "rule not-present")
+                "look", lookup(capture["ref"], "rule not-present")
             )
         assert len(requests) == 3
         result = feedback(messages, payload)

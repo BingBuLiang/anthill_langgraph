@@ -20,6 +20,7 @@ from dotenv import dotenv_values
 from ctbench_p1 import response
 from run_causal_e3_c1_h import Block, Ledger as ResearchLedger, enc, need, private_write, scan, utc
 from run_ctbench import CTBenchModel, _diagnose
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.sdk_audit import archive_sdk_http
@@ -64,11 +65,11 @@ def normalized(wire, case):
     need(465 < p.pop("remaining_case_seconds") <= 480, "CLOCK_DRIFT")
     [hyp] = p["context_pack"]["epistemic_state"]["hypotheses"]
     replacements[hyp["ref"]] = "<h>"
-    for row in p["context_pack"]["observation_summary"]:
+    for row in p["context_pack"]["materials"]:
         need(row.pop("collected_at").endswith("Z"), "CLOCK_DRIFT")
-        replacements[row["observation_id"]] = "<obs:" + row["command"] + ">"
-    for row in p["evidence_working_set"]:
-        replacements[row["receipt_id"]] = "<receipt:" + row["command"] + ">"
+        replacements[row["ref"]] = "<obs:" + row["command"] + ">"
+    for row in material_ranges(p):
+        replacements[row["source_ref"].removeprefix("receipt:")] = "<receipt:" + row["command"] + ">"
         replacements[row["evidence_ref"]] = "<span:" + row["command"] + ">"
     f = p["feedback"]
     replacements[f["assignment_ref"]] = "<assignment>"

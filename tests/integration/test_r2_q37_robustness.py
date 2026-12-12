@@ -6,6 +6,7 @@ from test_p3_s5_verification import working_windows
 from test_r1_multihop_integration import COMMAND, SEED, _checked_wire, _environment, _observe
 from test_runtime_p01 import events, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.enums import BudgetResource
@@ -55,7 +56,7 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(
         if not delivered:
             [window] = working_windows(payload, COMMAND)
             delivered.update(window)
-        oid = delivered["observation_id"]
+        oid = delivered["ref"]
         search = ("look", {"request": {"operation": "search", "observation_ids": [oid], "query": "114.114"}})
         if not payload["required_stop"]:
             return tools_reply(*search)
@@ -69,7 +70,7 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(
             return tools_reply("respond", {"decision": "abstain", "summary": "Fault mechanism remains unknown."})
         if scenario == "recovery" and settlement_turns == 1:
             assert "look" in payload["available_tools"] and policy["response_correction_available"]
-            assert not payload.get("evidence_working_set")
+            assert not material_ranges(payload)
             assert {"observation_id": oid, "byte_range": [0, len(RAW)]} in policy["restore_options"]
             return tools_reply("look", {"request": {
                 "operation": "restore", "observation_ids": [oid], "stream": "stdout",

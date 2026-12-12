@@ -9,6 +9,7 @@ from gda_fixtures import sdk_feedback, verifier_evidence_feedback
 from test_runtime_p01 import completion, events, run_case, tools_reply
 from test_p3_s5_verification import claim
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration import read_coordinator
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
@@ -100,11 +101,11 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
             return tools_reply(*reads[0], *reads[1:])
         if turn == 2:
             pack = payload["context_pack"]
-            captures = {(item["device"], item["command"]): item for item in payload["evidence_working_set"]}
+            captures = {(item["device"], item["command"]): item for item in material_ranges(payload)}
             unexpected = captures[CLIENT, NEIGHBOR]
             assert unexpected["text"] == UNKNOWN
-            [meta] = [item for item in pack["observation_summary"] if item["command"] == NEIGHBOR]
-            assert meta["normalization_status"] == "UNSUPPORTED"
+            [meta] = [item for item in pack["materials"] if item["command"] == NEIGHBOR]
+            assert meta["coverage"] == "FULL" and meta["ranges"][0]["text"] == UNKNOWN
             known = {row["object"]["identity"].get("device"): row
                      for row in pack["topology"].get("nodes", ())
                      if row["object"]["identity"].get("name") == "eth0"}
@@ -113,7 +114,7 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
             elif assistance == "partial":
                 assert "ip_addresses" not in known[CLIENT].get("attributes", {})
             seen["initial_interface"] = (known.get(CLIENT) or {}).get("id")
-            seen["scoping_receipt"] = unexpected["receipt_id"]
+            seen["scoping_receipt"] = unexpected["source_ref"].removeprefix("receipt:")
             return tools_reply("structure_update", {"assertions": [{
                 "kind": "relation",
                 "subject": {"device": CLIENT, "type": "interface", "name": "eth0"},
@@ -212,16 +213,16 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
         if turn == 3:
             [edge] = verifier_evidence_feedback(payload, messages)["edges"]
             assert edge["id"] == seen["edge"]
-            assert all(item["receipt_id"] != seen["scoping_receipt"]
-                       for item in payload.get("evidence_working_set", ()))
+            assert all(item["source_ref"].removeprefix("receipt:") != seen["scoping_receipt"]
+                       for item in material_ranges(payload))
             return tools_reply("explore", {
                 "mode": "GET_RELATIONS", "device": CLIENT, "relation_type": "ROUTE_NEXT_HOP",
             })
         if turn == 4:
             [route] = verifier_evidence_feedback(payload, messages)["edges"]
             assert route["basis"] == "REPORTED" and route["resolution"] == "UNRESOLVED"
-            assert route["target_object"]["next_hop"] == ADDRESS
-            assert route["target_object"]["observer"] == CLIENT
+            assert route["next_hop"] == ADDRESS
+            assert route["source"] == CLIENT
             return tools_reply("claim", {"claims": [claim(
                 "Scoping's local remote-port text establishes the upstream interface.",
                 basis=[f"receipt:{seen['scoping_receipt']}"], verdict="SUPPORTED",

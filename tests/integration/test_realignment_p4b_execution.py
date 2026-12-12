@@ -7,6 +7,7 @@ import test_runtime_p01 as runtime_fixture
 from test_r1_multihop_integration import COMMAND, SEED, _checked_wire, _environment, _observe
 from test_runtime_p01 import events, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import HTTPReply
@@ -32,7 +33,7 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(t
         calls += 1
         if calls == 1:
             return tools_reply(*_observe(SEED))
-        [window] = payload["evidence_working_set"]
+        [window] = material_ranges(payload)
         assert window["command"] == COMMAND
         if payload["required_stop"]:
             assert payload["required_stop"] == "NO_PROGRESS"
@@ -44,9 +45,9 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(t
             item = data.get("evidence_access_feedback") or payload["context_pack"]["evidence_access_feedback"]
             assert item["status"] == "ALREADY_IN_CONTEXT"
             assert item["restored"] is False and not item["new_knowledge"]
-            assert not item.get("windows") and item["receipt_refs"]
+            assert not item.get("windows") and "receipt_refs" not in item
         start = len(RAW) - 8 if calls <= 3 else 0
-        return tools_reply(*_restore(window["observation_id"], start, len(RAW)))
+        return tools_reply(*_restore(window["ref"], start, len(RAW)))
 
     dispatch, errors = _checked_wire(provider, tmp_path)
     result, store = await run_case(
@@ -99,8 +100,8 @@ async def test_observe_and_recovery_batch_progress_is_order_independent(tmp_path
         if calls == 1:
             return tools_reply(*_observe(SEED))
         if calls <= 4:
-            [seed] = [row for row in payload["evidence_working_set"] if row["text"] == RAW]
-            repeat = _restore(seed["observation_id"], 0, len(RAW))
+            [seed] = [row for row in material_ranges(payload) if row["text"] == RAW]
+            repeat = _restore(seed["ref"], 0, len(RAW))
             if calls < 4:
                 return tools_reply(*repeat)
             assert payload["context_pack"]["investigation_progress"]["consecutive_no_progress"] == 2
@@ -171,9 +172,9 @@ async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypa
         if calls == 1:
             return tools_reply(*_observe(SEED))
         if calls == 2:
-            [window] = payload["evidence_working_set"]
+            [window] = material_ranges(payload)
             return tools_reply("look", {"request": {
-                "operation": "search", "observation_ids": [window["observation_id"]],
+                "operation": "search", "observation_ids": [window["ref"]],
                 "query": "unmatched-prefix",
             }})
         assert calls == 3

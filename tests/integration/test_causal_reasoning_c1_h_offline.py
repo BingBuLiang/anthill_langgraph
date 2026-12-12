@@ -27,6 +27,7 @@ from test_causal_reasoning_e0_worlds import (
 from test_p3_s5_verification import events, sdk_role, working_windows
 from test_p3_s5_verification import s5 as s5
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.report_admission import committed_report
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -140,14 +141,14 @@ async def run_offline(s5, fixture, run_dir, offline_hva):
             actions = super().controlled_actions(role, payload, tools)
             if role.startswith("# General Diagnosis Agent") and self.roles["gda"] == 2:
                 [(name, goal)] = actions
-                summary = payload["context_pack"]["observation_summary"]
+                summary = payload["context_pack"]["materials"]
                 wanted = [
                     row
                     for row in summary
                     if row["device"] == EDGE and row["command"] in {RIB, MATERIAL}
                 ]
                 assert len(wanted) == 2 and name == "verify"
-                goal["reference_cues"] = [row["capture_ref"] for row in wanted]
+                goal["reference_cues"] = [row["ref"] for row in wanted]
             return actions
 
     run_dir.mkdir(mode=0o700)
@@ -239,7 +240,7 @@ async def test_c1_h_real_host_roundtrip(s5, tmp_path, slot, horizon):
                     {
                         "request": {
                             "operation": "search",
-                            "observation_ids": [rib["observation_id"]],
+                            "observation_ids": [rib["ref"]],
                             "query": "Routing Table",
                         }
                     },
@@ -386,7 +387,7 @@ async def test_c1_h_real_host_roundtrip(s5, tmp_path, slot, horizon):
                 ] == ids
     assert json.loads(wires[1][0]["messages"][2]["content"])["status"] == "EXECUTED"
     initial, initial_user = wires[0]
-    initial_refs = {w["evidence_ref"] for w in initial_user["evidence_working_set"]}
+    initial_refs = {w["evidence_ref"] for w in material_ranges(initial_user)}
     assert len(initial_refs) == 2
     assert [m["role"] for m in initial["messages"]] == ["system", "user"]
     assert "verification_read_admitted" in {x["kind"] for x in result.diagnosis_trace}

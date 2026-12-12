@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
 from anthill.case.sqlite_store import SQLiteDomainStore
 import test_p3_s5_verification as s5_support
@@ -25,7 +26,7 @@ MID_HOPS = {
 
 
 @pytest.mark.asyncio
-async def test_q37_archive_prefix_delivers_cross_scope_observations_on_request_thirteen(tmp_path, monkeypatch):
+async def test_q37_archive_prefix_delivers_cross_scope_observations_on_request_thirteen(typed_archive_handoff, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     from ctbench_p2_inputs import sdk_record, user_payload
     from run_p3_stabilization_replay import replay
@@ -47,9 +48,9 @@ async def test_q37_archive_prefix_delivers_cross_scope_observations_on_request_t
     assert result.termination["verification_budget_used"].get("SCOPE_PIVOT", 0) == 0
     assert result.termination["verification_budget_used"]["LLM_CALL"] == 13
     wire = user_payload(json.loads((directory / "0013-request.json").read_bytes()))
-    observations = wire["context_pack"]["observation_summary"]
+    observations = wire["context_pack"]["materials"]
     assert MID_HOPS.keys() <= {row["device"] for row in observations}
-    windows = {row["device"]: row for row in wire["evidence_working_set"] if row["device"] in MID_HOPS}
+    windows = {row["device"]: row for row in material_ranges(wire) if row["device"] in MID_HOPS}
     assert windows.keys() == MID_HOPS.keys()
     store = SQLiteDomainStore(directory / "state.sqlite3", read_only=True)
     with store.transaction(write=False) as tx:
@@ -64,13 +65,13 @@ async def test_q37_archive_prefix_delivers_cross_scope_observations_on_request_t
             assert row.status == "SUCCEEDED"
             assert row.request.args == {"command": MID_HOPS[device]}
             assert row.raw_archive_status == "AVAILABLE"
-            assert windows[device]["observation_id"] == row.observation_id
+            assert windows[device]["ref"] == row.observation_id
     receipts = [
         event["payload"] for event in result.diagnosis_trace
         if event["kind"] == "evidence_window_delivered"
         and event["payload"]["actor"].startswith("diagnosis.general:")
     ]
-    assert {window["observation_id"] for window in windows.values()} <= {
+    assert {window["ref"] for window in windows.values()} <= {
         row["observation_id"] for row in receipts
     }
 

@@ -12,6 +12,7 @@ from test_r1_multihop_integration import (
 )
 from test_runtime_p01 import completion, events, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.orchestration.read_coordinator import DiagnosisReadCoordinator
 from anthill.case.sqlite_store import DomainTransaction
@@ -109,8 +110,8 @@ async def test_gda_early_prose_calls_and_mixed_results_stay_native_without_redel
         if turn == 1:
             return reply_with_prose("Begin with the local table.", _observe(SEED))
         if turn == 2:
-            [window] = payload["evidence_working_set"]
-            source["id"] = window["observation_id"]
+            [window] = material_ranges(payload)
+            source["id"] = window["ref"]
             outcome["query_calls"] = (
                 search(source["id"], "route is present"),
                 search(source["id"], "route is absent"),
@@ -374,9 +375,9 @@ async def test_history_authority_loss_does_not_resend_or_rewrite_captured_prose_
         if turn == 1:
             return reply_with_prose("Collect the initial local fact.", _observe(SEED))
         if turn == 2:
-            [window] = payload["evidence_working_set"]
-            state["old_observation"] = window["observation_id"]
-            return reply_with_prose(old_prose, search(window["observation_id"], revoked_text))
+            [window] = material_ranges(payload)
+            state["old_observation"] = window["ref"]
+            return reply_with_prose(old_prose, search(window["ref"], revoked_text))
         if turn == 3:
             assert revoked_text in json.dumps(messages)
             [(path, line, record)] = [
@@ -504,7 +505,7 @@ async def test_trusted_gda_response_is_privately_durable_before_receipt_write_fa
         turns.append(messages)
         if len(turns) == 1:
             return tools_reply(*_observe(SEED))
-        [window] = payload["evidence_working_set"]
+        [window] = material_ranges(payload)
         proposed.update({"hypotheses": [{
             "mechanism": "The device's next hop might not be forwarding the tested traffic.",
             "rationale": "The local route itself is present.", "fault_targets": [SEED],

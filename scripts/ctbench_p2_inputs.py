@@ -146,8 +146,8 @@ class StaticReplay:
 
 
 def window_key(row: dict) -> tuple:
-    fields = ("device", "command", "start_byte", "end_byte", "slice_digest")
-    return tuple(row[key] for key in fields)
+    fields = ("device", "command", "start_byte", "end_byte")
+    return (*[row[key] for key in fields], sha256(row["text"].encode()).hexdigest())
 
 
 @dataclass(frozen=True)
@@ -164,8 +164,8 @@ class ArchivedFeedback:
         return {
             **self.prefix[1][1],
             "target_hypotheses": [h["version_ref"]],
-            "reference_cues": [row["observation_id"] for row in pack["observation_summary"]
-                               if row.get("raw_output_refs")],
+            "reference_cues": [row["ref"] for row in pack["materials"]
+                               if row.get("captured_bytes")],
         }
 
     def report_arguments(self, windows: list[dict]) -> dict:

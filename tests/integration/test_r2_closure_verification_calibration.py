@@ -62,7 +62,7 @@ async def test_hva_calibrates_report_on_distinct_delivered_material(
                 evidence[CONFIG] = window["evidence_ref"], window["text"]
             [capture] = [
                 row
-                for row in payload["context"]["observation_summary"]
+                for row in payload["context"]["materials"]
                 if row["command"] == command
             ]
             return [
@@ -72,7 +72,7 @@ async def test_hva_calibrates_report_on_distinct_delivered_material(
                         "request": {
                             "operation": "restore",
                             "stream": "stdout",
-                            "observation_ids": [capture["capture_ref"]],
+                            "observation_ids": [capture["ref"]],
                         }
                     },
                 )

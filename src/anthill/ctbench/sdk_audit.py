@@ -31,7 +31,7 @@ def _raw_bytes(value) -> int:
     if isinstance(value, list):
         return sum(_raw_bytes(row) for row in value)
     if isinstance(value, dict):
-        if {"observation_id", "stream", "start_byte", "end_byte", "text"} <= value.keys():
+        if {"start_byte", "end_byte", "text"} <= value.keys():
             return len(value["text"].encode())
         return sum(_raw_bytes(row) for row in value.values())
     return 0

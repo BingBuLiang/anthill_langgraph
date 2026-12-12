@@ -624,6 +624,17 @@ class GeneralDiagnosisAgent:
                 )
             mechanical = tuple(item for item in details if item.get("responsibility", "AGENT") == "AGENT")
             if not mechanical:
+                # A non-native abstention has no alternate tool or arguments to repair.
+                if not native and action_kind == "ABSTAIN" and all(
+                    item.get("responsibility") == "HOST" and item.get("retryable") is False
+                    for item in details
+                ):
+                    record_correction({
+                        "diagnosis_revision": revision, "detail": list(details),
+                        "consecutive_rejections": consecutive_rejections,
+                        "remaining_corrections": 0, "retryable": False,
+                    })
+                    return DiagnosisStop("DIAGNOSIS_HOST_ADMISSION_FAILED", reason)
                 # Preserve the existing correction budget and ordinary investigation menu.
                 correction = {
                     "diagnosis_revision": revision, "detail": list(details),
@@ -948,6 +959,7 @@ class GeneralDiagnosisAgent:
                             # the current Workbench for the authorized result body.
                             # Attach that exact confirmed view only to the historical
                             # projection; the saved tools_sent frame stays unchanged.
+                            proof_results = results
                             if len(frames) == 2:
                                 name = frames[0]["tool_calls"][0]["function"]["name"]
                                 data = loads(frames[1]["content"])
@@ -958,13 +970,15 @@ class GeneralDiagnosisAgent:
                                     ), dict)
                                 ):
                                     data["evidence_access_feedback"] = lookup
+                                    proof_results = ({**results[0], "evidence_access_feedback": lookup},)
                                 elif name == "verify" and isinstance(report := current.get("feedback"), dict):
                                     if report.get("report_ref") == data.get("report_ref"):
                                         data["verification_feedback"] = report
+                                        proof_results = ({**results[0], "verification_feedback": report},)
                                 frames = (frames[0], {**frames[1], "content": to_json(data).decode()})
                             dependencies["delivery", previous_invocation] = bind_history(
                                 {"history_assistant": frames[0]},
-                                tuple(loads(item["content"]) for item in frames[1:]),
+                                proof_results,
                             )
                         history_dependencies[previous_invocation] = dependencies
                         history.append(NativeHistoryBatch(
@@ -1263,12 +1277,17 @@ class GeneralDiagnosisAgent:
                 else:
                     if not managed and delivery.prepare is not None:
                         payload = delivery.prepare(payload, lambda _: True)
-                        delivery.dispatch([{"role": "user", "content": to_json(payload)}])
+                    if not managed:
+                        from anthill.diagnosis.agents.workbench import project_request
+
+                        proof = project(payload)
+                        delivery.dispatch([{"role": "user", "content": to_json(proof)}])
+                        payload = loads(project_request([{"role": "user"}], proof)[0]["content"])
                     turn = await invoke_with_delivery(
                         self._model.propose(
                             "diagnosis.general", self._instructions, payload, DiagnosisProposal,
                         ),
-                        delivery, project(payload), managed=managed,
+                        delivery, project(payload) if managed else proof, managed=managed,
                     )
             except BudgetExceeded:
                 return DiagnosisStop("LLM_CALL_BUDGET_EXHAUSTED", "LLM call budget exhausted.")

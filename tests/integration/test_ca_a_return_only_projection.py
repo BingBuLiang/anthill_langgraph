@@ -12,6 +12,7 @@ from test_ca_a_structural_discovery import ARCHIVES, QUESTION, ROOT, archived_en
 from test_runtime_p01 import events, tools_reply
 from native_tool_fixture import scoping_handoff
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
@@ -31,6 +32,8 @@ from scripts.run_ctbench import _diagnose
 async def test_archived_scoping_closing_request(
     archive_id, final_turn, trigger, tmp_path, monkeypatch,
 ):
+    # Reproduce the archived return-only cut with its recorded progress threshold.
+    monkeypatch.setattr("anthill.case.orchestration.dynamic_scoping.MAX_NO_PROGRESS", 2)
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     from ctbench_p2_inputs import StaticReplay, sdk_record, user_payload
 
@@ -76,8 +79,8 @@ async def test_archived_scoping_closing_request(
                         if row["observation_id"] == old_id
                     )
                     [current] = [
-                        row["observation_id"]
-                        for row in payload["context_pack"]["observation_summary"]
+                        row["ref"]
+                        for row in payload["context_pack"]["materials"]
                         if (row["device"], row["command"]) == (old["device"], old["command"])
                     ]
                     arguments["request"]["observation_ids"] = [current]
@@ -89,7 +92,7 @@ async def test_archived_scoping_closing_request(
             assert payload["termination"]["trigger"] == trigger
             assert payload["remaining_resources_basis"] == "BEFORE_THIS_REQUEST_CHARGE"
             closing.update(payload)
-            windows = payload["evidence_working_set"]
+            windows = material_ranges(payload)
             projected = [
                 content["evidence_access_feedback"]
                 for content in sdk_feedback(wire["messages"]).values()
@@ -108,7 +111,7 @@ async def test_archived_scoping_closing_request(
                 if archive_id.endswith("run-02"):
                     [restored] = [row for row in projected if row.get("operation") == "restore"]
                     assert restored["status"] == "ALREADY_IN_CONTEXT"
-                    assert restored["projected_receipt_refs"]
+                    assert restored["ranges_in_this_request"] and "projected_receipt_refs" not in restored
             return tools_reply("handoff", scoping_handoff(
                 ("Current structural observations leave the gateway unknown.",
                  "The endpoint tables identify only local addresses."),

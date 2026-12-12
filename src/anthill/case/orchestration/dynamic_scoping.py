@@ -67,7 +67,6 @@ from anthill.infrastructure.agent_backends.model_debug import (
 )
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.cli_topology import source_locator
-from anthill.network.frr import READ_LLDP_NEIGHBORS
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
@@ -711,6 +710,7 @@ async def investigate_structure(
                         require_valid()
                     if bind_history_authority is not None:
                         # Audit and check the new disclosure ahead of physical dispatch.
+                        actual = delivery.proof_messages(actual)
                         current_results = current_wire_results(actual)
                         current_view = next(row for row in reversed(actual) if row["role"] == "user")
                         bind_history_authority([*current_results, current_view])
@@ -767,8 +767,8 @@ async def investigate_structure(
                                 code="SCOPING_INTERACTION_RECORD_FAILED", stage="HOST_RECORD",
                             )
                     if bind_history_authority is not None:
-                        current_view = next(row for row in reversed(actual) if row["role"] == "user")
-                        sent_authority = bind_history_authority([*sent_batch, current_view])
+                        proof = delivery.proof_messages(actual)
+                        sent_authority = bind_history_authority([*current_wire_results(proof), proof[-1]])
 
                 def prepare(wire: object, fits: Callable[[object], bool]) -> object:
                     nonlocal removal_ack
@@ -1178,7 +1178,7 @@ async def investigate_structure(
                             previous = loads(sent["content"])
                             feedback = previous.get("evidence_access_feedback")
                             if isinstance(feedback, dict) and (
-                                "next_delivery" in feedback or feedback.get("operation") == "query_topology"
+                                "ranges_in_this_request" in feedback or feedback.get("operation") == "query_topology"
                             ):
                                 # Actual initial send is retained in the private audit.
                                 # Keep its factual outcome, but label delivery details as past.

@@ -93,7 +93,7 @@ async def test_hva_nested_child_accounts_against_actual_parent(
         assert own["device"] == device and own["text"] == raw
         assert available["NETWORK_READ"] == (None if read_cap is None else 0)
         if turn in ((3, 4) if read_cap is None else (3,)):
-            probe_ref = own["observation_id"]
+            probe_ref = own["ref"]
             return tools_reply("look", {"request": {"operation": "search", "query": "transit",
                                                     "observation_ids": [probe_ref]}})
         return tools_reply("report", {

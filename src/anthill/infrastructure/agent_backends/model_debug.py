@@ -23,7 +23,7 @@ _PAYLOAD_KEYS = {
     "goal", "allowed_addresses_refs", "allowed_operations", "observation_operations",
     "allow_decisive_claims", "exact_targets", "context", "progress", "remaining_case_resources",
     "verification_capabilities", "binding_discovery",
-    "evidence_access_feedback", "evidence_working_set", "previously_delivered_windows",
+    "evidence_access_feedback", "materials", "previously_delivered_windows",
 }
 _REDACTED = "<redacted>"
 
@@ -51,7 +51,7 @@ _PRIVATE_FIELDS = {
     "reasoning", "reasoningcontent", "reasoningdetails", "thinking", "chainofthought",
     "credential", "credentials", "passphrase", "refreshtoken", "idtoken", "authorization",
     "stdout", "stderr", "rawoutput", "rawoutputs", "rawtext", "rawbody",
-    "windows", "evidenceworkingset", "snippet", "snippets", "rawcli", "rawstdout", "rawstderr",
+    "windows", "materials", "snippet", "snippets", "rawcli", "rawstdout", "rawstderr",
 }
 
 

@@ -288,10 +288,10 @@ async def test_missing_anchor_current_authority(s5, tmp_path, monkeypatch, scena
                     w for w in working_windows(payload, CONFIG_CAPTURE) if w["device"] == ref_device
                 ]
                 seen.update(
-                    observation=window["observation_id"],
+                    observation=window["ref"],
                     span=window["evidence_ref"],
-                    evidence=f"ev:{window['observation_id']}:raw-cli",
-                    receipt=window["receipt_id"],
+                    evidence=f"ev:{window['ref']}:raw-cli",
+                    receipt=window["source_ref"].removeprefix("receipt:"),
                 )
                 seen["saved_report"] = payload["feedback"]
                 seen["saved_basis"] = working_windows(payload, STATE_CMD)[0]["evidence_ref"]
@@ -323,7 +323,7 @@ async def test_missing_anchor_current_authority(s5, tmp_path, monkeypatch, scena
                 if scenario in {"policy-denial", "invalidated"}:
                     assert not windows
                 seen["projection_after_transition"] = [
-                    {key: row.get(key) for key in ("evidence_ref", "receipt_id", "epoch_match")}
+                    {key: row.get(key) for key in ("evidence_ref", "source_ref", "epoch_match")}
                     for row in windows
                 ]
                 return complete(

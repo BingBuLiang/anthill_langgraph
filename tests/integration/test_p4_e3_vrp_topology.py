@@ -10,6 +10,7 @@ from test_runtime_p01 import completion, events, run_case, tools_reply
 
 from gda_fixtures import sdk_feedback
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import topology_source_lookup
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
@@ -123,15 +124,15 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
         pack = payload["context_pack"]
         if not wire["messages"][0]["content"].startswith("# Scoping Agent"):
             receiver.append(pack)
-            windows = payload.get("evidence_working_set", [])
-            assert windows and all(row["receipt_id"] != material["receipt_id"] for row in windows)
+            windows = material_ranges(payload)
+            assert windows and all(row["source_ref"].removeprefix("receipt:") != material["source_ref"].removeprefix("receipt:") for row in windows)
             return tools_reply("abstain", {"reason": "The affected topology remains partially observed."})
         rounds += 1
         assert "question" not in pack
         if rounds == 1:
             assert not pack.get("topology", {}).get("nodes", [])
             return tools_reply("read_cli", {"device": device, "command": command, "purpose": "Read local VRRP"})
-        if windows := payload.get("evidence_working_set"):
+        if windows := material_ranges(payload):
             material.update(windows[0])
         node = next(row for row in pack["topology"]["nodes"] if row["object"]["identity"].get("vrid") == "6")
         assert node["attributes"]["state"] == "Master"
@@ -203,7 +204,7 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
         assert not any(key.endswith("uncommitted_field") for key in node.attributes)
     trace = DiagnosisTrace(result.case_id, store)
     trace.events[:] = list(result.diagnosis_trace)
-    ref = "receipt:" + material["receipt_id"]
+    ref = material["source_ref"]
     epoch = ContextEpochs(config_epoch=observation.payload["config_epoch"], state_epoch=observation.payload["state_epoch"])
 
     def lookup(**settings):
@@ -219,7 +220,7 @@ async def test_real_read_increment_and_handoff(tmp_path, monkeypatch, scoping_on
     assert lookup(permits_raw=lambda *_: False)(ref) is None
     assert lookup(epochs=epoch.model_copy(update={"state_epoch": "stale"}))(ref) is None
     entry = next(item for item in trace.events if item["kind"] == "evidence_window_delivered"
-                 and item["payload"]["receipt_id"] == material["receipt_id"])
+                 and item["payload"]["receipt_id"] == material["source_ref"].removeprefix("receipt:"))
     payload = entry["payload"]
     assert payload["observation_id"] == observation.observation_id
     for field, value in (("blob_digest", "0" * 64), ("slice_digest", "0" * 64), ("end_byte", 999_999)):

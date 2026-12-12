@@ -5,6 +5,7 @@ import socket
 
 import pytest
 import test_runtime_p01 as runtime
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.orchestration.scoping_runner import ScopingRunner
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
@@ -57,7 +58,7 @@ async def test_c1_authority_contract(tmp_path, monkeypatch, scenario):
             else:
                 role = "gda"
             steps.append(role)
-            windows = payload.get("evidence_working_set", [])
+            windows = material_ranges(payload)
             if role == "initial":
                 if steps.count(role) == 1:
                     return runtime.tools_reply(*_observe(SEED))
@@ -70,7 +71,7 @@ async def test_c1_authority_contract(tmp_path, monkeypatch, scenario):
                     }],
                 })
             if role == "gda" and steps.count(role) == 1:
-                origin = next(row["observation_id"] for row in windows if marker in row.get("text", ""))
+                origin = next(row["ref"] for row in windows if marker in row.get("text", ""))
                 literal = {"unauthorized_prose": marker, "unverifiable_prose": opaque}.get(scenario, "")
                 return runtime.tools_reply("request_discovery", {"goal": {
                     "question": "Which attachment serves this transit?",

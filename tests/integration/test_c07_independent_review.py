@@ -6,6 +6,7 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import CONFIG, SCOPING, completion, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.report_admission import project_report_audit_events
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
@@ -41,8 +42,8 @@ async def test_current_refutation_requires_review_on_real_sdk_wire(tmp_path, mon
 
     def choose_window(payload, phrase):
         return next(
-            (row for row in payload.get("evidence_working_set", ())
-             if row["observation_id"] == refs["observation"] and phrase in row["text"]),
+            (row for row in material_ranges(payload)
+             if row["ref"] == refs["observation"] and phrase in row["text"]),
             None,
         )
 
@@ -79,7 +80,7 @@ async def test_current_refutation_requires_review_on_real_sdk_wire(tmp_path, mon
             window = choose_window(payload, phrase)
             if not window:
                 return look(phrase)
-            receipt = f"receipt:{window['receipt_id']}"
+            receipt = window["source_ref"]
             receipt_refs[index] = receipt
             if index == 0:
                 return tools_reply("report", {
@@ -111,9 +112,9 @@ async def test_current_refutation_requires_review_on_real_sdk_wire(tmp_path, mon
             })
         if turn == 2:
             window = next(
-                row for row in payload["evidence_working_set"] if ACTIVE_DENY in row["text"]
+                row for row in material_ranges(payload) if ACTIVE_DENY in row["text"]
             )
-            refs["observation"] = window["observation_id"]
+            refs["observation"] = window["ref"]
             return look(ACTIVE_DENY)
         if turn == 3:
             window = choose_window(payload, ACTIVE_DENY)

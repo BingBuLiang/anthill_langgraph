@@ -11,6 +11,7 @@ import test_runtime_p01 as runtime
 from ctbench_p2_inputs import StaticReplay, user_payload
 from gda_fixtures import sdk_feedback
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment
@@ -53,15 +54,15 @@ async def test_sparse_rib_and_real_static_nat_do_not_make_flow_findings(tmp_path
                 return runtime.tools_reply(*observe[0], *observe[1:])
             if len(wire) == 2:
                 [source] = [
-                    row for row in payload["context_pack"]["observation_summary"]
+                    row for row in payload["context_pack"]["materials"]
                     if row["command"] == "show running-config"
                 ]
                 return runtime.tools_reply("look", {"request": {
-                    "operation": "search", "observation_ids": [source["observation_id"]],
+                    "operation": "search", "observation_ids": [source["ref"]],
                     "query": "ip nat inside",
                 }})
             if len(wire) == 3:
-                assert any("ip nat inside" in row["text"] for row in payload["evidence_working_set"])
+                assert any("ip nat inside" in row["text"] for row in material_ranges(payload))
                 queries = [
                     explore("ROUTE_CANDIDATE", routing_context="default", destination="114.114.114.114"),
                     explore("ROUTE_CANDIDATE", routing_context="unknown-domain", destination="114.114.114.114"),

@@ -7,6 +7,7 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 from gda_fixtures import sdk_feedback
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
@@ -137,14 +138,14 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(tmp_pat
             if hva == 1:
                 return tools_reply("read_network", CONFIG_READ)
             if hva == 2:
-                source = next(row for row in payload["context"]["evidence_catalog"]
-                              if row["content_kind"] == "RAW_CAPTURE")
+                source = next(row for row in payload["context"]["materials"]
+                              if "evidence_id" in row)
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(
-                    source["observation_id"], "route-map FROM-ISP",
+                    source["ref"], "route-map FROM-ISP",
                 )["request"]})
             if hva == 3:
-                window = next(row for row in payload["evidence_working_set"] if "deny 5" in row["text"])
-                basis = "receipt:" + window["receipt_id"]
+                window = next(row for row in material_ranges(payload) if "deny 5" in row["text"])
+                basis = window["source_ref"]
                 if explicit_link:
                     return tools_reply("submit_claims", {"relations": [{
                         "source_ref": basis, "target_ref": "H", "relation": "SUPPORTS",

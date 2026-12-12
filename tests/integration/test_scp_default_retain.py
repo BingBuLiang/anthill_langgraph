@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
 from test_causal_reasoning_c1_h_offline import LOCAL, make_fixture, run_offline
 from test_causal_reasoning_e0_worlds import GAP, MATERIAL, RIB, TABLE
@@ -26,7 +27,7 @@ async def test_scp_preserves_historical_capture_through_real_host(s5, tmp_path, 
 
     def look(command, operation, query=None):
         return ("look", {"request": {
-            "operation": operation, "observation_ids": [seen[command]["observation_id"]],
+            "operation": operation, "observation_ids": [seen[command]["ref"]],
             **({"query": query} if query else {"stream": "stdout"}),
         }})
 
@@ -105,12 +106,17 @@ async def test_scp_preserves_historical_capture_through_real_host(s5, tmp_path, 
     ]
     expected_bytes = {"04": 621, "05": 636, "06": 408, "09": 621}[case]
     for (wire, payload), size in zip(wires, sizes, strict=True):
-        rows = payload["evidence_working_set"]
+        rows = material_ranges(payload)
         assert sum(len(w["text"].encode()) for w in rows) == expected_bytes
-        assert {w["command"]: w["receipt_id"] for w in rows} == {
-            key: val["receipt_id"] for key, val in seen.items()
+        assert {w["command"]: w["source_ref"].removeprefix("receipt:") for w in rows} == {
+            key: val["source_ref"].removeprefix("receipt:") for key, val in seen.items()
         }
-        assert all(w["slice_digest"] == sha256(w["text"].encode()).hexdigest() for w in rows)
+        for w in rows:
+            assert "slice_digest" not in w
+            assert any(entry["kind"] == "evidence_window_delivered"
+                       and entry["payload"]["receipt_id"] == w["source_ref"].removeprefix("receipt:")
+                       and entry["payload"]["slice_digest"] == sha256(w["text"].encode()).hexdigest()
+                       for entry in journal)
         for message in wire["messages"][1:-1]:
             if message["role"] == "tool":
                 assert not any(w["text"] in message["content"] for w in rows)
@@ -137,7 +143,7 @@ async def test_scp_preserves_historical_capture_through_real_host(s5, tmp_path, 
     [assignment] = events(result, "verification_assignment")
     deliveries = [e for e in events(result, "evidence_window_delivered")
                   if e["actor"] == assignment["assignment_ref"]]
-    assert {e["receipt_id"] for e in deliveries} == {item["receipt_id"] for item in seen.values()}
+    assert {e["receipt_id"] for e in deliveries} == {item["source_ref"].removeprefix("receipt:") for item in seen.values()}
     (directory / "witness.json").write_text(json.dumps(summaries, indent=2))
 
 
@@ -147,7 +153,7 @@ async def test_scp_full_sdk_capacity_can_exclude_raw_that_fits_raw_budget(s5, tm
     from anthill.infrastructure.agent_backends import structured_openai
 
     def report(turn, payload, tools):
-        refs = [w["evidence_ref"] for w in payload.get("evidence_working_set", ()) if w.get("evidence_ref")]
+        refs = [w["evidence_ref"] for w in material_ranges(payload) if w.get("evidence_ref")]
         return [("report", {"status": "PROVISIONAL" if refs else "UNDETERMINED",
                             "rationale": "The sampled flow remains unresolved.",
                             "basis_refs": refs, "unresolved": [GAP]})]
@@ -156,7 +162,7 @@ async def test_scp_full_sdk_capacity_can_exclude_raw_that_fits_raw_budget(s5, tm
     first = tmp_path / "unlimited"
     await run_offline(s5, fixture, first, report)
     full, payload = next(sdk_role(first, "# Hypothesis Verification Agent"))
-    assert len(payload["evidence_working_set"]) == 2
+    assert len(material_ranges(payload)) == 2
 
     def counted(wire, current):
         messages = [{**m} for m in wire["messages"][1:]]
@@ -167,8 +173,11 @@ async def test_scp_full_sdk_capacity_can_exclude_raw_that_fits_raw_budget(s5, tm
         return (len(wire["messages"][0]["content"].encode()) + len(to_json(messages))
                 + len(json.dumps(wire["tools"], separators=(",", ":")).encode()))
 
-    fixed = {key: val for key, val in payload.items() if key != "evidence_working_set"}
-    limit = counted(full, fixed) + 1200
+    from copy import deepcopy
+    fixed = deepcopy(payload)
+    for item in fixed["context"]["materials"]:
+        item.pop("ranges", None)
+    limit = counted(full, fixed) + 500
     assert limit < counted_serialized(full, full["messages"][1:])
     original = structured_openai.OpenAIStructuredModel._propose_once
 
@@ -188,7 +197,7 @@ async def test_scp_full_sdk_capacity_can_exclude_raw_that_fits_raw_budget(s5, tm
     drops = [w for dispatch in events(result, "evidence_working_set_dispatched")
              for w in dispatch["omitted_windows"] if w["code"] == "MODEL_INPUT_CAPACITY"]
     assert drops and all(x["reason"] == "CAPACITY_PRESSURE" and x["priority_keys"] for x in drops)
-    assert sum(len(x["text"].encode()) for x in current.get("evidence_working_set", ())) < 408
+    assert sum(len(x["text"].encode()) for x in material_ranges(current)) < 408
 
 
 async def test_scp_claim_can_raise_complete_request_cost_without_becoming_an_eviction_reason(s5, tmp_path, monkeypatch):
@@ -220,8 +229,11 @@ async def test_scp_claim_can_raise_complete_request_cost_without_becoming_an_evi
         return (len(body["messages"][0]["content"].encode()) + len(to_json(messages))
                 + len(json.dumps(body["tools"], separators=(",", ":")).encode()))
 
-    fixed = {key: val for key, val in payload.items() if key != "evidence_working_set"}
-    limit = max(size(wire, fixed) + 1200, size(*before))
+    from copy import deepcopy
+    fixed = deepcopy(payload)
+    for item in fixed["context"]["materials"]:
+        item.pop("ranges", None)
+    limit = max(size(wire, fixed) + 500, size(*before))
     assert limit < size(wire, payload)
     original = structured_openai.OpenAIStructuredModel._propose_once
     calls = 0

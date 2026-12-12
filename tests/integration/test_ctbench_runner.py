@@ -20,6 +20,7 @@ from test_runtime_p2a import verification_report
 
 from gda_fixtures import material_index, sdk_feedback
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.commands import StartDiagnosisCommand
@@ -153,8 +154,8 @@ async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
     class MissingFieldsFirst(IndependentRouteModel):
         def conclusion(self, payload, report_ref=None):
             decision = super().conclusion(payload, report_ref)
-            [window] = [row for row in payload["evidence_working_set"]
-                        if row["observation_id"] == self.observation_id and self.prefix in row["text"]]
+            [window] = [row for row in material_ranges(payload)
+                        if row["ref"] == self.observation_id and self.prefix in row["text"]]
             decision["causal_adequacy"]["evidence_refs"] = [window["evidence_ref"]]
             if self.calls == 7:
                 feedback = payload["admission_feedback"]

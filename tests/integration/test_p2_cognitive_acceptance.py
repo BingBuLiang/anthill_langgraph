@@ -173,7 +173,7 @@ async def test_provider_envelope_and_joint_budget(acceptance, tmp_path, monkeypa
     trace.events.append({"kind": "verification_report", "payload": {"agent_reported": False}})
     assert transport.remaining_paid("gda") == 0
     trace.events.append({"kind": "verification_report", "payload": {
-        "agent_reported": True, "report_ref": "REPORT:persisted",
+        "communication_ref": "communication:persisted", "report_ref": "REPORT:persisted",
     }})
     assert transport.remaining_paid("gda") == 2
     await attempt("gda")

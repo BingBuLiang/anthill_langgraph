@@ -1107,8 +1107,8 @@ class TurnAdmissionService:
         }
         if session.access:
             general_basis.update(
-                row["evidence_id"] for row in wire.get("evidence_catalog", ())
-                if row["content_kind"] == "RAW_CAPTURE" and row["active"]
+                row["evidence_id"] for row in wire.get("observation_summary", ())
+                if row.get("evidence_id") and row["active"]
                 and row["epoch_match"] != "MISMATCH"
                 and session.access.delivered_answer_receipts(row["observation_id"])
             )

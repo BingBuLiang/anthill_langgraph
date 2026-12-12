@@ -14,6 +14,7 @@ from test_r1_multihop_integration import (
 )
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
@@ -121,14 +122,14 @@ async def test_observe_presents_short_stdout_once_and_only_confirms_received_ran
         assert item["observation_id"] == observation.observation_id
         assert item["executed"] is True
         assert item["execution_status"] == "SUCCEEDED"
-        [window] = payload["evidence_working_set"]
-        assert window["observation_id"] == observation.observation_id
+        [window] = material_ranges(payload)
+        assert window["ref"] == observation.observation_id
         assert window["text"] == SHORT[:shown]
         assert (window["start_byte"], window["end_byte"]) == (0, shown)
         assert _matches_in_wire(messages, SHORT[:shown]) == 1
         raw = _check_raw_delivery(item, complete=True, shown=shown, captured=31,
                                   status="OK" if turn_cap is None else "PARTIAL")
-        assert raw["capture_ref"] == window["capture_ref"]
+        assert raw["capture_ref"] == window["ref"]
         if turn_cap is not None:
             assert raw["code"] == "WORKING_SET_CAPACITY"
             assert raw["restore_available"] is True
@@ -183,7 +184,7 @@ async def test_unresolved_delivery_neither_donates_raw_lease_nor_admits_unconfir
                     "message": {"role": "assistant", "content": "Untrusted fixture response."},
                 }])
             payload = json.loads(wire["messages"][-1]["content"])
-            [window] = payload["evidence_working_set"]
+            [window] = material_ranges(payload)
             return tools_reply("hypothesize", {"hypotheses": [{
                 "mechanism": "A local link event may explain the service failure.",
                 "rationale": "The return is a relevant observation only if its receipt commits.",
@@ -272,7 +273,7 @@ async def test_observe_does_not_turn_failed_truncated_capture_into_successful_pa
     assert item["code"] == "OUTPUT_TRUNCATED"
     assert "raw_delivery" not in item  # Opening a failed capture is not a successful observe delivery.
     payload = json.loads(requests[-1]["messages"][-1]["content"])
-    assert not payload.get("evidence_working_set")
+    assert not material_ranges(payload)
     assert not _receiver_confirmations(store, result, observation.observation_id)
 
 
@@ -313,7 +314,7 @@ async def test_each_observe_batch_item_retains_actual_result_and_current_coverag
     assert denied["status"].upper() == "REJECTED" and denied["executed"] is False
     assert "raw_delivery" not in denied
 
-    windows = payload["evidence_working_set"]
+    windows = material_ranges(payload)
     shown_bytes = sum(row["end_byte"] - row["start_byte"] for row in windows)
     assert shown_bytes <= 40
     with store.transaction(write=False) as tx:
@@ -330,7 +331,7 @@ async def test_each_observe_batch_item_retains_actual_result_and_current_coverag
         assert row["executed"] is (device != SEED)
         raw = row["raw_delivery"]
         actual = [[window["start_byte"], window["end_byte"]] for window in windows
-                  if window["observation_id"] == row["observation_id"]]
+                  if window["ref"] == row["observation_id"]]
         assert raw["ranges_in_this_request"] == actual
         assert raw["captured_bytes"] == len(captures[device].encode())
         if raw.get("undelivered_ranges"):
@@ -376,7 +377,7 @@ async def test_historical_scoping_limits_do_not_overwrite_current_gda_observatio
     [historical] = events(result, "scoping_result")
     assert historical["outcome"] == "PARTIAL"
     [first, last] = [payload["context_pack"]["scoping_result"] for _, payload in gda]
-    assert first["delegation_id"] == last["delegation_id"] == historical["delegation_id"]
+    assert "delegation_id" not in first and "delegation_id" not in last
     [first_message, last_message] = [payload["context_pack"]["initial_handoff"] for _, payload in gda]
     assert first_message == last_message
     assert historical["communication_ref"] == first_message["message_id"]
@@ -388,7 +389,7 @@ async def test_historical_scoping_limits_do_not_overwrite_current_gda_observatio
     assert observations[next_hop].initiator == "diagnosis.general"
     next_obs = observations[next_hop].observation_id
     assert next_obs not in historical["observation_refs"]
-    current = next(row for row in gda[-1][1]["evidence_working_set"] if row["observation_id"] == next_obs)
+    current = next(row for row in material_ranges(gda[-1][1]) if row["ref"] == next_obs)
     assert current["text"] == captures[next_hop]
     current_feedback = sdk_feedback(gda[-1][0])["call-0"]
     assert current_feedback["observation_id"] == next_obs
@@ -410,7 +411,7 @@ async def test_cancel_after_actual_dispatch_keeps_unconfirmed_lease(tmp_path, mo
             return tools_reply(*_observe(SEED))
         assert len(sent) == 2
         payload = json.loads(wire["messages"][-1]["content"])
-        [window] = payload["evidence_working_set"]
+        [window] = material_ranges(payload)
         assert window["text"] == SHORT
         assert (window["start_byte"], window["end_byte"]) == (0, 31)
         raise CancelledError

@@ -6,6 +6,7 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.report_admission import committed_report
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.orchestration import turn_admission, verification_runner
@@ -111,14 +112,14 @@ async def test_c07_refutation_authority_is_not_the_recipient_view(tmp_path, monk
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             refute = payload["goal"]["question"].startswith("Challenge")
             device = "ISP" if refute else "CE"
-            material = next((row for row in payload.get("evidence_working_set", ())
+            material = next((row for row in material_ranges(payload)
                              if row["device"] == device and CONFIG_LINE in row["text"]), None)
             if material is None:
                 if refute and "isp_read_sent" not in collected:
                     collected["isp_read_sent"] = True
                     return read_bgp_config(device)
                 if refute:
-                    [source] = [row["observation_id"] for row in payload["context"]["observation_summary"]
+                    [source] = [row["ref"] for row in payload["context"]["materials"]
                                 if row["device"] == "ISP"]
                 else:
                     source = collected["ce_observation"]
@@ -127,7 +128,7 @@ async def test_c07_refutation_authority_is_not_the_recipient_view(tmp_path, monk
                 })
             return tools_reply("report", {
                 "status": "REFUTED" if refute else "SUPPORTED",
-                "basis_refs": ["receipt:" + material["receipt_id"]],
+                "basis_refs": [material["source_ref"]],
                 "rationale": PRIVATE_REASON if refute else "The observed import policy denies the target prefix.",
             })
 
@@ -136,8 +137,8 @@ async def test_c07_refutation_authority_is_not_the_recipient_view(tmp_path, monk
         if number == 1:
             return read_bgp_config("CE")
         if number == 2:
-            window = next(row for row in payload["evidence_working_set"] if CONFIG_LINE in row["text"])
-            collected["ce_observation"] = window["observation_id"]
+            window = next(row for row in material_ranges(payload) if CONFIG_LINE in row["text"])
+            collected["ce_observation"] = window["ref"]
             collected["ce_span"] = window["evidence_ref"]
             return tools_reply("hypothesize", {"hypotheses": [{
                 "mechanism": "The import policy denies the incoming route.",

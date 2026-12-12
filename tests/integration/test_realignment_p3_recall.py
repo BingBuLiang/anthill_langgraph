@@ -6,6 +6,7 @@ from test_r1_multihop_integration import _checked_wire
 from test_realignment_p2_native_history import native_units, reply_with_prose, search
 from test_runtime_p01 import events, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.contracts.enums import BudgetResource
 
 ABSTAIN = {"decision": "abstain", "summary": "The candidate mechanism remains unresolved."}
@@ -43,8 +44,8 @@ async def test_gda_recalls_authorized_interaction_and_old_hypothesis_without_red
                 "args": {"section": "bgp"}, "purpose": "Inspect the policy and prefix list.",
             })
         if turn == 2:
-            [window] = payload["evidence_working_set"]
-            collected["obs"] = window["observation_id"]
+            [window] = material_ranges(payload)
+            collected["obs"] = window["ref"]
             return reply_with_prose(EARLY, search(collected["obs"], "not-in-this-capture"))
         if turn == 3:
             return tools_reply("hypothesize", {"hypotheses": [{
@@ -145,11 +146,11 @@ async def test_oldest_of_49_current_refutations_recalled_on_production_wire(tmp_
             return tools_reply(_observe(devices[0])[0], _observe(devices[0])[1],
                                *(_observe(name) for name in devices[1:]))
         if turn == 2:
-            windows = payload["evidence_working_set"]
+            windows = material_ranges(payload)
             assert {row["device"] for row in windows} == set(devices)
             captured["sources"] = [row["evidence_ref"] for row in windows]
             assert len(set(captured["sources"])) == len(devices)
-            assert len({row["blob_digest"] for row in windows}) == 1
+            assert len({row["text"] for row in windows}) == 1
         if turn in (2, 3):
             batch = candidates[:8] if turn == 2 else candidates[8:]
             return tools_reply("hypothesize", {"hypotheses": [{
@@ -218,7 +219,7 @@ async def test_oldest_of_49_current_refutations_recalled_on_production_wire(tmp_
     assert (e1, captured["known"][candidates[0]].split("@")[0], "REFUTES") in typed_links
     assert (e1, captured["known"][candidates[1]].split("@")[0], "SUPPORTS") in typed_links
     for payload in gda:
-        windows = payload.get("evidence_working_set", ())
+        windows = material_ranges(payload)
         e1_windows = [row for row in windows if row.get("evidence_ref") == e1]
         assert len(e1_windows) <= 1
     first, second = ({(row["source"]["ref"], row["relation"]) for row in page["relations"]}
@@ -272,8 +273,8 @@ async def test_historical_hypothesis_does_not_reveal_revoked_producing_source(tm
         if turn == 1:
             return tools_reply(*_observe(SEED))
         if turn == 2:
-            [window] = payload["evidence_working_set"]
-            state["observation"] = window["observation_id"]
+            [window] = material_ranges(payload)
+            state["observation"] = window["ref"]
             return tools_reply("hypothesize", {"hypotheses": [{
                 "mechanism": f"The local hypothesis originally depended on {hidden}",
                 "rationale": "The original evidence might guide the investigation.",
@@ -368,12 +369,12 @@ async def test_other_symptom_and_report_recall_preserve_both_candidates(tmp_path
     def provider(messages, payload):
         if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
             assert not payload["context"].get("evidence_access_options", {}).get("recall")
-            window = next((row for row in payload.get("evidence_working_set", ())
+            window = next((row for row in material_ranges(payload)
                            if NEEDLE in row["text"]), None)
             if not window:
                 return tools_reply("look", {"request": inspect_stdout(state["observation"], NEEDLE)["request"]})
             return tools_reply("report", {
-                "status": "REFUTED", "basis_refs": [f"receipt:{window['receipt_id']}"],
+                "status": "REFUTED", "basis_refs": [window["source_ref"]],
                 "rationale": "This fixture refutes the claimed policy premise.",
                 "unresolved": ["The unrelated second symptom was outside this assignment."],
             })
@@ -386,8 +387,8 @@ async def test_other_symptom_and_report_recall_preserve_both_candidates(tmp_path
                 "args": {"section": "bgp"}, "purpose": "Read the separate import predicates.",
             })
         if turn == 2:
-            [window] = payload["evidence_working_set"]
-            state["observation"] = window["observation_id"]
+            [window] = material_ranges(payload)
+            state["observation"] = window["ref"]
             return tools_reply("hypothesize", {"hypotheses": [{
                 "mechanism": item, "rationale": "Check independently.", "fault_targets": ["CE"],
             } for item in (V1, V2)]})

@@ -7,6 +7,7 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches, report_ref, report_wire
 from anthill.case.references import ReferenceIssue
@@ -96,7 +97,7 @@ async def test_live_gda_recovers_same_durable_report_only_on_trusted_delivery(tm
         return tools_reply("look", {"request": inspect_stdout(seen["observation"], needle)["request"]})
 
     def pending_index(pack):
-        return [row for row in pack["verification_reports"] if row.get("delivery_status") == "UNCONFIRMED"]
+        return [row for row in pack["verification_reports"] if row.get("citation") == "RECALL_REQUIRED"]
 
     def handle(request):
         wire = json.loads(request.content)
@@ -110,9 +111,9 @@ async def test_live_gda_recovers_same_durable_report_only_on_trusted_delivery(tm
                 assert seen["gda_receipt"] not in json.dumps(wire)
                 return lookup(NEEDLE)
             assert counts["verifier"] == 2
-            [window] = [row for row in payload["evidence_working_set"] if NEEDLE in row["text"]]
-            assert window["observation_id"] == seen["observation"]
-            seen["hva_receipt"] = "receipt:" + window["receipt_id"]
+            [window] = [row for row in material_ranges(payload) if NEEDLE in row["text"]]
+            assert window["ref"] == seen["observation"]
+            seen["hva_receipt"] = window["source_ref"]
             assert seen["hva_receipt"] != seen["gda_receipt"]
             return tools_reply("report", {
                 "status": "SUPPORTED", "rationale": RATIONALE, "unresolved": [LIMITATION],
@@ -144,8 +145,8 @@ async def test_live_gda_recovers_same_durable_report_only_on_trusted_delivery(tm
                 "args": {"section": "bgp"}, "purpose": "Read the inbound routing policy.",
             })
         if turn == 2:
-            [window] = [row for row in payload["evidence_working_set"] if NEEDLE in row["text"]]
-            seen.update(observation=window["observation_id"], gda_receipt="receipt:" + window["receipt_id"])
+            [window] = [row for row in material_ranges(payload) if NEEDLE in row["text"]]
+            seen.update(observation=window["ref"], gda_receipt=window["source_ref"])
             return tools_reply("hypothesize", {"hypotheses": [{
                 "mechanism": MECHANISM, "rationale": "The configured deny might explain the missing route.",
                 "fault_targets": ["CE"],
@@ -187,7 +188,7 @@ async def test_live_gda_recovers_same_durable_report_only_on_trusted_delivery(tm
             [entry] = pending_index(pack)
             assert entry == {
                 "report_ref": seen["ref"], "target_ref": seen["hypothesis"], "target_version": 1,
-                "coverage": "FULL_MECHANISM", "indexed": True, "delivery_status": "UNCONFIRMED",
+                "coverage": "FULL_MECHANISM", "availability": "RETRIEVABLE", "citation": "RECALL_REQUIRED",
             }
             assert UNTRUSTED_REF not in json.dumps(wire) and UNTRUSTED_TEXT not in json.dumps(wire)
             return _recall(seen["ref"] if positive else UNTRUSTED_REF)

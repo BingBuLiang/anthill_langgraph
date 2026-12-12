@@ -18,6 +18,7 @@ import pytest
 import test_runtime_p01 as runtime
 from gda_fixtures import sdk_feedback
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
@@ -209,7 +210,7 @@ class ScriptedProvider:
 
 
 def collect_windows(wire, received):
-    for row in workbench(wire).get("evidence_working_set", ()):
+    for row in material_ranges(workbench(wire)):
         key = row["device"], row["command"], row["start_byte"]
         received[key] = row
 
@@ -297,7 +298,7 @@ async def test_k4_c07_real_ospf_submits_with_new_actor_receipts_and_reaches_gda(
                 pack = workbench(wire)
                 assert open_edges(pack, C07_RELATION)
                 assert set(asserted_refs).isdisjoint({
-                    row.get("source_ref") for row in pack.get("evidence_working_set", ())
+                    row.get("source_ref") for row in material_ranges(pack)
                 })
                 return [("explore", relations)]
             assert turn == 2
@@ -311,7 +312,7 @@ async def test_k4_c07_real_ospf_submits_with_new_actor_receipts_and_reaches_gda(
             return [observe(*key) for key in envelopes]
         if turn == 2:
             assert "10.1.200.1" in received[(FW, CONFIG, 0)]["text"]
-            obs = received[(FW, CONFIG, 0)]["observation_id"]
+            obs = received[(FW, CONFIG, 0)]["ref"]
             return [("look", {"request": {
                 "operation": "restore", "observation_ids": [obs], "stream": "stdout",
                 "byte_range": [4096, 8192],
@@ -702,9 +703,9 @@ async def test_k4_real_default_route_gap_is_repaired_through_native_item(tmp_pat
             return [("explore", {"mode": "GET_RELATION_DETAIL", "relation_ref": edge_id})]
         [feedback] = current_feedback(wire)
         [route] = [row for row in feedback["evidence_access_feedback"]["edges"]
-                   if row["target_object"]["prefix"] == "0.0.0.0/0"]
+                   if row["destination_prefix"] == "0.0.0.0/0"]
         [support] = route["sources"]
-        assert route["target_object"]["next_hop"] == "10.1.200.5"
+        assert route["next_hop"] == "10.1.200.5"
         assert support["origin"] == "AGENT_PROPOSED"
         assert support["validation_rule"] and "next_hop" in support["validated_fields"]
         assert "producer" not in support and "locators" not in support

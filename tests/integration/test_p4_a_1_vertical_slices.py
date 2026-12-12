@@ -10,6 +10,7 @@ from native_tool_fixture import native_call, native_payload, report_material
 
 from gda_fixtures import material_index
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.policies.resolution import HostPolicy
@@ -178,7 +179,7 @@ class DirectRouteModel:
         if self.calls == 2 and (materials := material_index(pack)):
             evidence = materials[0]
             self.evidence_id = evidence["evidence_id"]
-            self.observation_id = evidence["observation_id"]
+            self.observation_id = evidence["ref"]
             return native_call("inspect_evidence", {"request": inspect_stdout(
                 self.observation_id, self.prefix,
             )["request"]})
@@ -197,8 +198,8 @@ class DirectRouteModel:
         self.calls += 1
         payload = native_payload(messages)
         if window := next((
-            row for row in payload.get("evidence_working_set", ())
-            if row.get("observation_id") == getattr(self, "observation_id", None)
+            row for row in material_ranges(payload)
+            if row.get("ref") == getattr(self, "observation_id", None)
             and self.prefix in row["text"] and row.get("evidence_ref")
         ), None):
             self.gda_span = window["evidence_ref"]

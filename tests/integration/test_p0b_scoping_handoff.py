@@ -6,6 +6,7 @@ from test_p4_a_2_vertical_slices import event_rows
 
 from gda_fixtures import material_index
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 
 
@@ -50,7 +51,7 @@ async def test_scoping_raw_automatically_delivered_before_general_citation(
         return {"handoff": scoping_handoff(("Remote side", "The local material does not prove remote adjacency."))}
 
     def cite_delivered(payload):
-        receipt = next(row["receipt_id"] for row in payload["evidence_working_set"] if row["text"] == RAW)
+        receipt = next(row["source_ref"].removeprefix("receipt:") for row in material_ranges(payload) if row["text"] == RAW)
         return {"propose_hypotheses": [{"mechanism": "Adjacency is incomplete",
             "rationale": "The peer state may explain the symptom.", "fault_targets": ["CE"],
             "basis_refs": ["receipt:" + receipt]}]}
@@ -76,7 +77,7 @@ async def test_handoff_denied_raw_does_not_authorize_evidence_citation(
         return {"handoff": scoping_handoff(("Remote side", "The local material does not prove remote adjacency."))}
 
     def cite_undelivered(payload):
-        assert not payload.get("evidence_working_set")
+        assert not material_ranges(payload)
         evidence = payload["context_pack"]["scoping_result"]["evidence_refs"][0]
         return {"propose_hypotheses": {"hypotheses": [{"mechanism": "Adjacency is incomplete",
             "rationale": "The peer state may explain the symptom.", "fault_targets": ["CE"],

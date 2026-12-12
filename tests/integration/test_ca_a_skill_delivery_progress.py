@@ -6,6 +6,7 @@ import pytest
 import test_runtime_p01 as runtime
 from test_r1_multihop_integration import SEED, TRANSIT, _checked_wire, _environment, _observe
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.structured import model_delivery
@@ -60,9 +61,9 @@ async def test_scoping_skill_delivery_and_progress(branch, tmp_path, monkeypatch
 
     scripts = {
         "structure": [load(), None, HANDOFF],
-        "repeat": [load(), load(), load(), load(), HANDOFF],
+        "repeat": [load(), load(), load(), load(), load(), HANDOFF],
         "catalog-omitted": [("learn", {"query": "reachability"}), load(), QUERY, HANDOFF],
-        "distinct": [load(), *(load(skill) for skill in OTHER), QUERY, QUERY, QUERY, HANDOFF],
+        "distinct": [load(), *(load(skill) for skill in OTHER), QUERY, QUERY, QUERY, QUERY, HANDOFF],
         "last-call": [load(), HANDOFF],
     }
     sent = []
@@ -74,7 +75,7 @@ async def test_scoping_skill_delivery_and_progress(branch, tmp_path, monkeypatch
             return runtime.tools_reply(*_observe(SEED))
         response = scripts[branch][turn - 2]
         if response is None:
-            [window] = payload["evidence_working_set"]
+            [window] = material_ranges(payload)
             assert payload["context_pack"]["knowledge_slices"][0]["skill_id"] == SKILL
             assert "final_instruction" not in payload
             return runtime.tools_reply("structure_update", {"assertions": [{
@@ -86,7 +87,7 @@ async def test_scoping_skill_delivery_and_progress(branch, tmp_path, monkeypatch
     mock, errors = _checked_wire(provider, tmp_path)
     result, _ = await runtime.run_case(
         tmp_path, monkeypatch, mock, operations={READ_CLI}, devices=(SEED, peer),
-        scoping_limits=ScopingLimits(max_calls=3 if branch == "last-call" else 8, case_reserve=()),
+        scoping_limits=ScopingLimits(max_calls=3 if branch == "last-call" else 10, case_reserve=()),
         scoping_only=True,
     )
     if errors:
@@ -117,7 +118,7 @@ async def test_scoping_skill_delivery_and_progress(branch, tmp_path, monkeypatch
         assert handoff["return_trigger"] == "NO_PROGRESS"
         if branch == "repeat":
             assert len(delivered) == 1
-            assert [row["status"] for row in loads] == ["LOADED", "REUSED", "REUSED", "REUSED"]
+            assert [row["status"] for row in loads] == ["LOADED", "REUSED", "REUSED", "REUSED", "REUSED"]
         else:
             assert len(delivered) == 3
             assert sum(row["progress_basis"] == ["DELIVERED_SKILL"] for row in progress) == 3

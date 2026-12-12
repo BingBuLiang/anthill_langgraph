@@ -18,6 +18,7 @@ import httpx
 import openai
 from dotenv import dotenv_values
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.orchestration.report_admission import committed_report
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -461,7 +462,7 @@ class Sender:
         state = (call.goal_id, call.assignment_ref, enc(goal), enc(scope), enc(task))
         need(self.bindings.setdefault(call.case_id, state) == state, "GOAL_IDENTITY_DRIFT")
         first = self.ledger.counts[call.case_id] == 0
-        ws = u.get("evidence_working_set", [])
+        ws = material_ranges(u)
         if first:
             need(len(messages) == 2 and menu == TOOLS and "feedback" not in u, "NOT_A_CLEAN_START")
             need(
@@ -479,7 +480,7 @@ class Sender:
                 w["device"] == EDGE
                 and command in captures
                 and w["text"].encode() == captures[command].encode()[st:en]
-                and sha(w["text"].encode()) == w["slice_digest"],
+                and len(w["text"].encode()) == en - st,
                 "CAPTURE_OUTSIDE_FIXTURE",
             )
         scan(wire, self.key)
@@ -549,9 +550,9 @@ def stage_factory(s5, fixture, directory, sender):
             actions = super().controlled_actions(header, payload, tools)
             if header.startswith("# General Diagnosis Agent") and self.roles["gda"] == 2:
                 [(name, goal)] = actions
-                rows = payload["context_pack"]["observation_summary"]
+                rows = payload["context_pack"]["materials"]
                 cues = [
-                    x["capture_ref"]
+                    x["ref"]
                     for x in rows
                     if x["device"] == EDGE and x["command"] in {cmd for _, cmd in fixture.replies}
                 ]

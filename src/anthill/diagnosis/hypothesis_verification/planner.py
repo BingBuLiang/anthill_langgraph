@@ -352,13 +352,6 @@ class ModelVerificationPlanner:
                 payload = self._payload(goal, progress)
                 payload["available_tools"] = sorted(exposed)
                 if "observe" not in exposed:
-                    payload.pop("executable_read_targets", None)
-                elif "READ_CLI" in payload["executable_read_targets"]:
-                    payload["cli_read_examples"] = (
-                        "Listed CLI commands are examples. You may choose other work within your "
-                        "Assignment's read-only scope. Each command is checked when submitted."
-                    )
-                if "observe" not in exposed:
                     for capability in payload["context"].get("available_capabilities", ()):
                         capability.pop("parameters", None)
                 if progress.closing_reason:
@@ -383,7 +376,7 @@ class ModelVerificationPlanner:
                     messages[-1] = {**wire[-1], "content": to_json(project(current)).decode()}
                     return messages
 
-                windows = self._evidence_prepare(
+                self._evidence_prepare(
                     payload, results, call.call_id, lambda current: fits(encode(current)),
                 )
                 context = suppress_delivered_fact_duplicates(
@@ -392,9 +385,6 @@ class ModelVerificationPlanner:
                 )
                 payload["context"] = context
                 access = context.get("evidence_access_options", {})
-                visible = {window["receipt_id"] for window in windows if window.get("receipt_id")}
-                for window in access.get("delivered_windows", []):
-                    window["in_context"] = window["receipt_id"] in visible
                 facts_in_context = {
                     row["evidence_id"] for row in context.get("evidence_summary", []) if row.get("fact")
                 }
@@ -489,7 +479,7 @@ class ModelVerificationPlanner:
                         dependencies = dict(previous_dependencies)
                         if sent_current and self._bind_history is not None:
                             dependencies["delivery", previous_invocation] = self._bind_history(
-                                {"history_assistant": frames[0]}, tuple(loads(row["content"]) for row in frames[1:]),
+                                {"history_assistant": frames[0]}, results,
                             )
                         self._dependencies[previous_invocation] = dependencies
                         self._history.append(NativeHistoryBatch(
@@ -780,7 +770,6 @@ class ModelVerificationPlanner:
                 for i, row in enumerate(self._reported_symptoms)
             ],
             "allowed_operations": sorted(self._assignment.observation_operations),
-            "executable_read_targets": self._read_targets(),
             "execution_phase": "CLOSING" if progress.closing_reason else "INVESTIGATION",
             "exact_targets": [
                 target.model_dump(mode="json", exclude_none=True)
@@ -804,8 +793,8 @@ class ModelVerificationPlanner:
             payload["action_contract"] = (
                 "Use report with the available evidence and unresolved conditions. "
                 f"Keep rationale within {MAX_REPORT_RATIONALE_LENGTH} characters. "
-                "For archived text, cite evidence_ref or receipt_ref from delivered_windows. "
-                "Raw capture IDs in evidence_catalog only locate archived material. "
+                "For archived text, cite evidence_ref from materials. "
+                "Observation IDs in materials only locate archived material. "
                 "Use UNDETERMINED when the evidence supports no reliable directional judgment."
             )
         return payload

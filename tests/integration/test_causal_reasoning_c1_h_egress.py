@@ -32,6 +32,7 @@ from run_causal_e3_c1_h import (
 from test_causal_reasoning_c1_h_offline import current_protocol_fixture, make_fixture
 from test_p3_s5_verification import s5 as s5
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.diagnosis.hypothesis_verification.planner import PlannerExhausted
 
 
@@ -56,6 +57,18 @@ def packet(n=1000, m=30):
             "prompt_cache_miss_tokens": n,
         },
     }
+
+
+def project_fixture(body, user):
+    from anthill.diagnosis.agents.workbench import project_request
+
+    view = user["context"]
+    rows = {row["observation_id"]: row for row in view.get("observation_summary", ())}
+    for locator in view.pop("evidence_catalog", ()):
+        if locator["content_kind"] == "RAW_CAPTURE":
+            rows.setdefault(locator["observation_id"], {}).update(locator)
+    user.pop("executable_read_targets", None)
+    return json.loads(project_request(body["messages"], user)[-1]["content"])
 
 
 def request(case, *, mutate=None, url=URL):
@@ -98,6 +111,7 @@ def request(case, *, mutate=None, url=URL):
         "observation_operations": ["READ_CLI"],
     }
     captures = {x["command"]: x["text"] for x in user["evidence_working_set"]}
+    user = project_fixture(body, user)
     if mutate:
         mutate(body, user, call, assignment)
     body["messages"][-1]["content"] = json.dumps(user, separators=(",", ":"))
@@ -234,7 +248,7 @@ async def test_sensitive_or_drifted_request_never_leaves(guarded, issue):
         elif issue == "schema":
             body["tools"][0]["function"]["description"] += " drift"
         elif issue == "window":
-            user["evidence_working_set"][0]["text"] += " drift"
+            next(row for row in user["context"]["materials"] if row.get("ranges"))["ranges"][0]["text"] += " drift"
 
     with pytest.raises(PlannerExhausted):
         await send(
@@ -256,7 +270,7 @@ def current_topology_host_schema(monkeypatch):
     # Only the three new-host executions using httpx.MockTransport use this
     # profile. The saved-wire and original egress freeze do not change.
     monkeypatch.setattr(historical_runner, "PROMPT",
-                        "e80e10ea9a36924a7f78c2a18206b01664742b8f508efddbb7f8601e7b2ae05b")
+                        "91a4884c6f24a1de6fbe3449f3fb894cf9754d86bdca05e652c1131fe6196245")
     monkeypatch.setattr(historical_runner, "TOOLS", {
         **historical_runner.TOOLS,
         "explore": "8c18dbf4ab74a20718e9a73e09c3b184300cc86270352c8e074be3ca56daa2f3",
@@ -277,7 +291,7 @@ async def test_production_host_with_guard_and_mocked_only_hva_upstream(
         assert wire["messages"][0]["content"].startswith("# Hypothesis Verification Agent")
         u = json.loads(wire["messages"][-1]["content"])
         seen.append(u)
-        basis = [x["evidence_ref"] for x in u["evidence_working_set"]]
+        basis = [x["evidence_ref"] for x in material_ranges(u)]
         reply = response(
             req,
             [
@@ -509,17 +523,14 @@ async def test_production_natural_closing_passes_and_persists(
         u = json.loads(b["messages"][-1]["content"])
         seen.append((b, u))
         if len(seen) == 1:
-            basis.extend(w["evidence_ref"] for w in u["evidence_working_set"])
-            locator.extend(w["observation_id"] for w in u["evidence_working_set"])
+            basis.extend(w["evidence_ref"] for w in material_ranges(u))
+            locator.extend(w["ref"] for w in material_ranges(u))
         if u["execution_phase"] == "CLOSING":
             assert u["closing_reason"] == closing and b["tool_choice"] == "required"
             assert u["available_tools"] == ["report"] and "allowed_operations" not in u
-            assert {w["evidence_ref"] for w in u["evidence_working_set"]} == set(basis)
+            assert {w["evidence_ref"] for w in material_ranges(u)} == set(basis)
             assert {t["function"]["name"] for t in b["tools"]} == {"report"}
-            assert set(basis) <= {
-                x["evidence_ref"]
-                for x in u["context"]["evidence_access_options"]["delivered_windows"]
-            }
+            assert "delivered_windows" not in u["context"]["evidence_access_options"]
             actions = [
                 (
                     "report",

@@ -514,8 +514,8 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
             assert not scope["protocol_domains"]
             state = {}
             if revision in {1, 3, 4}:
-                evidence_refs = [row["evidence_id"] for key in ("evidence_summary", "evidence_catalog")
-                                 for row in context.get(key, ())]
+                evidence_refs = [row["evidence_id"] for key in ("evidence_summary", "materials")
+                                 for row in context.get(key, ()) if row.get("evidence_id")]
                 if revision != 4:
                     assert evidence_refs
                 dependency = {1: "ISP", 3: "ORIGIN", 4: "CLIENT"}[revision]
@@ -803,7 +803,6 @@ async def test_p0a_direct_read_guards_and_feedback(
 async def test_p0b_raw_config_observation_without_normalized_evidence(
     tmp_path, monkeypatch, fake_docker, mode,
 ) -> None:
-    from hashlib import sha256
 
     from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 
@@ -850,22 +849,15 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
             assert context.get("read_feedback") is not None
             assert context["read_feedback"].get("status") == "SUCCEEDED"
             assert not context.get("evidence_summary")
-            assert all(item["content_kind"] == "RAW_CAPTURE" for item in context.get("evidence_catalog", ()))
-            (summary,) = context["observation_summary"]
-            assert summary.get("observation_id") == context["read_feedback"].get("observation_id")
-            assert summary.get("status") == "SUCCEEDED" and summary.get("error_code") is None
-            assert summary.get("normalization_status") == normalization
-            assert summary.get("raw_archive_status") == archive
+            (summary,) = context["materials"]
+            assert summary["ref"] == context["read_feedback"]["observation_id"]
+            assert "digest" not in json.dumps(summary)
             if mode == "archive-failure":
                 assert payload["required_stop"] == "RAW_OUTPUT_ARCHIVE_FAILED"
-                assert not summary.get("raw_output_refs")
-                assert summary.get("raw_archive_error") == "RAW_OUTPUT_WRITE_FAILED"
+                assert "ranges" not in summary
+                assert summary["raw_archive_error"] == "RAW_OUTPUT_WRITE_FAILED"
             else:
-                out, err = summary.get("raw_output_refs")
-                assert out.get("digest") == sha256(stdout).hexdigest()
-                assert err.get("digest") == sha256(b"").hexdigest() and err.get("captured_bytes") == 0
-                assert out.get("capture_complete") and err.get("capture_complete")
-            assert "Vlanif" not in json.dumps(payload["context_pack"])
+                assert summary.get("raw_archive_status", "AVAILABLE") == archive
             return validate_scripted_turn(schema, payload, empty | {"action": {"kind": "ABSTAIN", "reason": "No applicable semantic evidence."}})
 
     result = await VerificationCaseApplication(
@@ -985,10 +977,11 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
                 identity = model_delivery.get().invocation.rsplit(":", 1)[0]
                 invocations[identity] = current = invocations.get(identity, 0) + 1
                 if len(invocations) == 1 and current == 1:
-                    (source,) = ctx["observation_summary"]
-                    assert source["observation_id"] == old_observation
+                    (source,) = ctx["materials"]
+                    assert source["ref"] == old_observation
                     if corrupt_at_ack:
-                        (blob,) = tmp_path.rglob(source["raw_output_refs"][0]["digest"])
+                        from hashlib import sha256
+                        (blob,) = tmp_path.rglob(sha256(old.encode()).hexdigest())
                         blob.write_text("damaged".ljust(len(old)), encoding="utf-8")
                     return validate_scripted_turn(schema, payload, {"inspect_evidence": {
                         "operation": "search", "query": "interface",

@@ -25,8 +25,6 @@ from anthill.case.orchestration.dynamic_scoping import (
     ScopingLimits,
     build_scoping_result,
     investigate_structure,
-    scoping_goal_key,
-    validate_scoping_goal,
 )
 from anthill.case.orchestration.history_authority import (
     bind_disclosed_sources, combine_source_proofs, material_digest,
@@ -101,7 +99,7 @@ from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.raw_outputs import RawOutputError
 from anthill.network.topology_query import (
-    TopologySelection, object_within_devices, original_report_proof,
+    TopologySelection, original_report_proof,
 )
 
 
@@ -1673,7 +1671,7 @@ class _ScopingPass:
             )
             selectors = {
                 operation: [row for row in rows if row["device"] in self.boundary_devices]
-                for operation, rows in selectors.items()
+                for operation, rows in selectors.items() if operation != READ_CLI
             }
             selectors = {operation: rows for operation, rows in selectors.items() if rows}
         elif self.runner.session.scope.targets:
@@ -1729,9 +1727,13 @@ class _ScopingPass:
             "observation_refs": tuple(ref for ref in self.request.payload.context_cues if ref.startswith("obs:")),
             "evidence_refs": tuple(ref for ref in self.request.payload.context_cues if ref.startswith("ev:")),
         })
+        # In a bounded view keep explicit writes alongside queries ahead of parser bulk.
+        focus_refs = self.queried_topology if self.initial else acquired
+        if self.initial and not session.wide_initial_topology:
+            focus_refs = focus_refs | self.topology_refs
         return self.runner.projector.pack(
             focus_goal,
-            relation_refs=tuple(sorted(self.queried_topology if self.initial else acquired)),
+            relation_refs=tuple(sorted(focus_refs)),
             acquired_topology=acquired if self.initial else (),
             evidence_refs=tuple(
                 row.evidence_id

@@ -7,6 +7,7 @@ from test_runtime_p01 import PREFIX, READ_ROUTE, ROUTE_SCOPE, SCOPING, completio
 
 from gda_fixtures import material_index
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
 
@@ -26,7 +27,7 @@ async def test_direct_report_supports_non_configuration_conclusion(tmp_path, mon
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(
                     refs["observation"], PREFIX,
                 )["request"]})
-            receipt = next(row["receipt_id"] for row in payload["evidence_working_set"]
+            receipt = next(row["source_ref"].removeprefix("receipt:") for row in material_ranges(payload)
                            if PREFIX in row["text"])
             return tools_reply("report", {"status": "SUPPORTED", "basis_refs": ["receipt:" + receipt],
                                           "rationale": "The local route is present with a selected next hop."})
@@ -36,12 +37,12 @@ async def test_direct_report_supports_non_configuration_conclusion(tmp_path, mon
             return tools_reply("read_network", READ_ROUTE)
         if len(gda) == 2:
             [item] = material_index(pack)
-            refs.update(evidence=item["evidence_id"], observation=item["observation_id"])
+            refs.update(evidence=item["evidence_id"], observation=item["ref"])
             return tools_reply("inspect_evidence", {"request": inspect_stdout(
                 refs["observation"], PREFIX,
             )["request"]})
         if len(gda) == 3:
-            window = next(row for row in payload["evidence_working_set"] if PREFIX in row["text"])
+            window = next(row for row in material_ranges(payload) if PREFIX in row["text"])
             refs["span"] = window["evidence_ref"]
             refs["line"] = next(line.strip() for line in window["text"].splitlines() if PREFIX in line)
             return tools_reply("propose_hypotheses", {"hypotheses": [{

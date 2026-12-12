@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import httpx
 import openai
 import pytest
+from native_tool_fixture import scoping_handoff
 from test_structural_assertions_k4 import (
     CORE, OFFLINE_ORIGIN, Q37, QUOTAS, ROOT, FrozenCapture, ReplayOnly,
     ScriptedProvider, assert_committed_reads, collect_windows, locus, native_aggregate,
@@ -183,7 +184,7 @@ async def test_initial_vrrp_locator_uses_authorized_candidates_and_preserves_exi
                 ]})]
             assert turn == 5 and codes == [success, success] and candidates() == baseline
             assert all(item["refs"] == [canonical] and item["basis_indices"] == [0] for item in result)
-            return [("handoff", {"sufficiency": "PARTIAL", "unresolved": ["The owner was bounded."]})]
+            return [("handoff", scoping_handoff(("The owner was bounded.", "Forwarding remains unverified.")))]
         assert candidates() == baseline  # No new identity, mutation or duplicate provenance.
         if turn == 4:
             expected = ambiguity if dual_family else success
@@ -220,7 +221,7 @@ async def test_initial_vrrp_locator_uses_authorized_candidates_and_preserves_exi
         assert turn == 5
         assert codes == [unresolved] * 3 + [missing_basis if scenario == "conflicting-selectors" else unresolved]
         assert all("refs" not in item for item in result)
-        return [("handoff", {"sufficiency": "PARTIAL", "unresolved": ["Owner evidence stays bounded."]})]
+        return [("handoff", scoping_handoff(("Owner evidence stays bounded.", "Forwarding remains unverified.")))]
 
     provider = ScriptedProvider(reply)
     sdk = openai.AsyncOpenAI

@@ -7,6 +7,7 @@ from test_runtime_p01 import PREFIX, READ_ROUTE, SCOPING, completion, events, ru
 
 from gda_fixtures import material_index, sdk_feedback
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.evidence_access import VERIFICATION_RAW_PROTECTION
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
@@ -35,7 +36,7 @@ async def test_reproject_after_confirmed_handoff_does_not_recharge(tmp_path, mon
         general += 1
         if general == 1:
             return tools_reply("read_network", READ_ROUTE)
-        windows = payload.get("evidence_working_set") or []
+        windows = material_ranges(payload) or []
         assert any(PREFIX in row["text"] for row in windows)
         if general == 2:
             return tools_reply("propose_hypotheses", {"hypotheses": [{
@@ -80,7 +81,7 @@ async def test_hva_keeps_protected_raw_and_can_report(tmp_path, monkeypatch):
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(
                     refs["observation"], PREFIX,
                 )["request"]})
-            receipt = next(row["receipt_id"] for row in payload["evidence_working_set"]
+            receipt = next(row["source_ref"].removeprefix("receipt:") for row in material_ranges(payload)
                            if PREFIX in row["text"])
             return tools_reply("report", {"status": "SUPPORTED", "basis_refs": ["receipt:" + receipt],
                                           "rationale": "The local route is present with a selected next hop."})
@@ -90,7 +91,7 @@ async def test_hva_keeps_protected_raw_and_can_report(tmp_path, monkeypatch):
             return tools_reply("read_network", READ_ROUTE)
         if len(gda) == 2:
             [item] = material_index(pack)
-            refs.update(evidence=item["evidence_id"], observation=item["observation_id"])
+            refs.update(evidence=item["evidence_id"], observation=item["ref"])
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "mechanism": "The route is installed and selected for the destination.",
                 "rationale": "Check the next hop and selected route.", "fault_targets": ["CE"],
@@ -180,7 +181,7 @@ async def test_learn_and_two_observes_execute_in_one_batch(tmp_path, monkeypatch
         assert all(row.get("code") != "FOLLOWUP_REQUIRED" for row in receipts.values())
         executed = [row for row in receipts.values() if row.get("status") in {"OK", "ADMITTED"} or row.get("executed")]
         assert len(executed) == 3
-        assert PREFIX in json.dumps(payload.get("evidence_working_set") or []) or general == 2
+        assert PREFIX in json.dumps(material_ranges(payload) or []) or general == 2
         return tools_reply("abstain", {"reason": "Independent reads already executed."})
 
     result, store = await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
@@ -246,7 +247,7 @@ async def test_overlap_and_independent_principals_charge_once_each(tmp_path, mon
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(
                     refs["observation"], PREFIX,
                 )["request"]})
-            receipt = next(row["receipt_id"] for row in payload["evidence_working_set"]
+            receipt = next(row["source_ref"].removeprefix("receipt:") for row in material_ranges(payload)
                            if PREFIX in row["text"])
             return tools_reply("report", {"status": "SUPPORTED", "basis_refs": ["receipt:" + receipt],
                                           "rationale": "The local route is present with a selected next hop."})
@@ -256,7 +257,7 @@ async def test_overlap_and_independent_principals_charge_once_each(tmp_path, mon
             return tools_reply("read_network", READ_ROUTE)
         if len(gda) == 2:
             [item] = material_index(pack)
-            refs.update(evidence=item["evidence_id"], observation=item["observation_id"])
+            refs.update(evidence=item["evidence_id"], observation=item["ref"])
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "mechanism": "The route is installed and selected for the destination.",
                 "rationale": "Check the next hop and selected route.", "fault_targets": ["CE"],
@@ -297,7 +298,7 @@ async def test_existing_fold_and_complete_rca_protections_remain(tmp_path, monke
         general += 1
         if general == 1:
             return tools_reply("read_network", READ_ROUTE)
-        windows = payload.get("evidence_working_set") or []
+        windows = material_ranges(payload) or []
         assert any(PREFIX in row["text"] for row in windows)
         if general == 2:
             return tools_reply("propose_hypotheses", {"hypotheses": [{

@@ -260,7 +260,7 @@ def test_exact_public_route_proof_uses_only_complete_cited_p7_rows():
 
 
 @pytest.mark.asyncio
-async def test_q37_archived_outputs_write_minimal_topology_and_filter_revoked_sources(tmp_path, monkeypatch):
+async def test_q37_archived_outputs_write_minimal_topology_and_filter_revoked_sources(typed_archive_handoff, tmp_path, monkeypatch):
     configured = os.environ.get("ANTHILL_R1_Q37_ARCHIVE")
     archive = Path(configured) if configured else ROOT / ".anthill/ctbench/20261209-082017-Q37"
     if not configured and not (archive / "state.sqlite3").is_file():

@@ -11,6 +11,7 @@ import httpx
 import openai
 from run_ctbench import _diagnose, _replay_environment
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.case import CTBenchCase
 from anthill.entrypoints.pipeline import load_pipeline_config
@@ -57,7 +58,7 @@ class ExperimentTransport(httpx.AsyncBaseTransport):
         if messages[0]["content"].startswith("# Scoping Agent"):
             payload = json.loads(messages[-1]["content"])
             if payload.get("mode") == "INITIAL_SCOPE":
-                observations = payload["context_pack"].get("observation_summary", [])
+                observations = payload["context_pack"].get("materials", [])
                 if not observations:
                     return self.complete(body, calls=[
                         ("read_cli", {"device": self.device, "command": command,
@@ -65,7 +66,7 @@ class ExperimentTransport(httpx.AsyncBaseTransport):
                         for command in self.commands
                     ])
                 return self.complete(body, calls=[("return_result", {
-                    "observation_refs": [row["observation_id"] for row in observations],
+                    "observation_refs": [row["ref"] for row in observations],
                 })])
         return await self.network.handle_async_request(request)
 
@@ -85,7 +86,7 @@ class ExperimentTransport(httpx.AsyncBaseTransport):
                 feedback = node.get("evidence_access_feedback") or {}
                 retained_bytes += len(feedback.get("retained_text", "").encode())
                 for item in (
-                    *node.get("evidence_working_set", []), *feedback.get("windows", []),
+                    *material_ranges(node), *feedback.get("windows", []),
                     *node.get("previously_delivered_windows", []),
                 ):
                     data = item["text"].encode()

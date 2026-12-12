@@ -15,6 +15,7 @@ from test_p4_a_1_vertical_slices import (
 
 from gda_fixtures import material_index, sdk_feedback
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.sqlite_store import SQLiteDomainStore
@@ -302,11 +303,11 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, mon
                     "request": inspect_stdout(refs["route_source"], "10.10.10.0/24")["request"],
                 })
             if route and phase == 2:
-                [window] = payload["evidence_working_set"]
+                [window] = material_ranges(payload)
                 return tools_reply("submit_claims", {
                     "claims": [{
                         "ref": "local:route", "statement": "A route is present in the archived Loc-RIB.",
-                        "status": "SUPPORTED", "basis_refs": ["receipt:" + window["receipt_id"]],
+                        "status": "SUPPORTED", "basis_refs": [window["source_ref"]],
                         "rationale": "The target prefix appears in the archive.",
                     }],
                 })
@@ -328,17 +329,17 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, mon
                     "device": "CE", "command": "show running-config bgpd", "purpose": "Check import rules.",
                 }})
             if phase == 2:
-                raw = next(row for row in context["evidence_catalog"]
-                           if row["observation_id"] != refs["route_source"]
-                           and row["content_kind"] == "RAW_CAPTURE")
-                refs.update(config_source=raw["observation_id"], config=raw["evidence_id"])
+                raw = next(row for row in context["materials"]
+                           if row["ref"] != refs["route_source"]
+                           and "evidence_id" in row)
+                refs.update(config_source=raw["ref"], config=raw["evidence_id"])
                 return tools_reply("inspect_evidence", {
-                    "request": inspect_stdout(raw["observation_id"], needle)["request"],
+                    "request": inspect_stdout(raw["ref"], needle)["request"],
                 })
-            window = next(row for row in payload["evidence_working_set"] if needle in row["text"])
+            window = next(row for row in material_ranges(payload) if needle in row["text"])
             return tools_reply("report", {
                 "status": "SUPPORTED" if policy_applies else "REFUTED",
-                "basis_refs": ["receipt:" + window["receipt_id"]],
+                "basis_refs": [window["source_ref"]],
                 "rationale": f"The matching sequence has a configured {action} action.",
             })
 
@@ -348,7 +349,7 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, mon
             return tools_reply("read_network", READ_ROUTE)
         if general == 2:
             [row] = material_index(pack)
-            refs.update(route_source=row["observation_id"], route_evidence=row["evidence_id"])
+            refs.update(route_source=row["ref"], route_evidence=row["evidence_id"])
             return tools_reply("propose_hypotheses", {"hypotheses": [{
                 "mechanism": "Complete withdrawal", "rationale": "Possible source issue.",
             }, {
@@ -395,7 +396,7 @@ async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, mon
             return tools_reply("inspect_evidence", {
                 "request": inspect_stdout(refs["config_source"], needle)["request"],
             })
-        span = next(row["evidence_ref"] for row in payload["evidence_working_set"] if needle in row["text"])
+        span = next(row["evidence_ref"] for row in material_ranges(payload) if needle in row["text"])
         return tools_reply("conclude", {
             "selected_hypotheses": [refs["policy"]], "report_refs": [refs["report"]],
             "anchors": [{

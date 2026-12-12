@@ -14,6 +14,7 @@ from test_p4_a_1_vertical_slices import BGP_ROUTE_OUT, ENDPOINT, LAB, _fake_dock
 
 from gda_fixtures import material_index, verifier_evidence_feedback, sdk_feedback
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import DELEGATED_SCOPING_LIMITS, ScopingLimits
@@ -161,9 +162,9 @@ async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp
         if scoping == 2:
             [feedback] = list(sdk_feedback(messages).values())
             assert not feedback["evidence_access_feedback"].get("windows")
-            [window] = json.loads(messages[-1]["content"])["evidence_working_set"]
+            [window] = material_ranges(json.loads(messages[-1]["content"]))
             assert PREFIX in window["text"]
-            receipt = window["receipt_id"]
+            receipt = window["source_ref"].removeprefix("receipt:")
             calls = [
                 {"id": "duplicate", "type": "function",
                  "function": {"name": "handoff", "arguments": "{}"}}
@@ -215,15 +216,15 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
                     "args": {"section": "bgp"}, "purpose": "Inspect the applicable import rule.",
                 })
             if verifier == 2:
-                source = next(row for row in payload["context"]["evidence_catalog"]
-                              if row["content_kind"] == "RAW_CAPTURE")
+                source = next(row for row in payload["context"]["materials"]
+                              if "evidence_id" in row)
                 return tools_reply("inspect_evidence", {"request": inspect_stdout(
-                    source["observation_id"], "route-map FROM-ISP",
+                    source["ref"], "route-map FROM-ISP",
                 )["request"]})
-            window = next(row for row in payload["evidence_working_set"] if needle in row["text"])
-            observation = window["observation_id"]
+            window = next(row for row in material_ranges(payload) if needle in row["text"])
+            observation = window["ref"]
             return tools_reply("report", {
-                "status": expected, "basis_refs": ["receipt:" + window["receipt_id"]],
+                "status": expected, "basis_refs": [window["source_ref"]],
                 "rationale": f"The matched sequence is configured to {disposition} the prefix.",
             })
         general += 1
@@ -252,9 +253,9 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
                 observation, needle,
             )["request"]})
         if general == 4:
-            window = next(row for row in payload["evidence_working_set"] if needle in row["text"])
+            window = next(row for row in material_ranges(payload) if needle in row["text"])
             return tools_reply("revise_hypothesis", {
-                "ref": "H", "status": expected, "basis_refs": ["receipt:" + window["receipt_id"]],
+                "ref": "H", "status": expected, "basis_refs": [window["source_ref"]],
                 "rationale": f"The local policy appears to {disposition} the prefix.",
             })
         return tools_reply("abstain", {"reason": (
@@ -297,10 +298,10 @@ async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch):
                     "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
                     "purpose": "Collect the current local configuration",
                 })
-            [window] = payload["evidence_working_set"]
+            [window] = material_ranges(payload)
             sent.append(window)
             return tools_reply("handoff", scoping_handoff(statements=(("Local configuration window collected.", (window["evidence_ref"],)),)))
-        [window] = payload["evidence_working_set"]
+        [window] = material_ranges(payload)
         sent.append(window)
         return tools_reply("abstain", {"reason": "Configuration alone leaves the fault unresolved."})
 
@@ -310,12 +311,12 @@ async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch):
     )
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-10:]
     scoping_window, handoff_window = sent
-    assert handoff_window["projection_source"] == "HANDOFF"
+    assert "projection_source" not in handoff_window
     assert handoff_window["text"] == scoping_window["text"]
-    assert handoff_window["receipt_id"] != scoping_window["receipt_id"]
+    assert handoff_window["source_ref"].removeprefix("receipt:") != scoping_window["source_ref"].removeprefix("receipt:")
     deliveries = events(result, "evidence_window_delivered")
     assert {row["receipt_id"] for row in deliveries} == {
-        scoping_window["receipt_id"], handoff_window["receipt_id"],
+        scoping_window["source_ref"].removeprefix("receipt:"), handoff_window["source_ref"].removeprefix("receipt:"),
     }
     assert {row["actor"].split(":")[0] for row in deliveries} == {"diagnosis.scoping", "diagnosis.general"}
     with store.transaction(write=False) as tx:

@@ -7,6 +7,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.cognition import stage_cognition
 from anthill.case.orchestration.epistemic_state import EpistemicState
@@ -38,11 +39,11 @@ def claim_rows(payload, *, key="context"):
 
 
 def working_windows(payload, command):
-    return [window for window in payload.get("evidence_working_set", ()) if window["command"] == command]
+    return [window for window in material_ranges(payload) if window["command"] == command]
 
 
 def restore(captures):
-    return [("look", {"request": {"operation": "restore", "observation_ids": [row["capture_ref"]],
+    return [("look", {"request": {"operation": "restore", "observation_ids": [row["ref"]],
                                    "stream": "stdout"}}) for row in captures]
 
 
@@ -322,12 +323,12 @@ async def test_s5_gda_window_requires_independent_hva_delivery(s5, tmp_path):
             ]})]
         if turn == 2:
             assert statement not in claim_rows(payload)
-            [capture] = [row for row in payload["context"]["observation_summary"]
+            [capture] = [row for row in payload["context"]["materials"]
                          if row["command"] == command and row["device"] == gda_window["device"]]
             return restore([capture])
         [window] = working_windows(payload, command)
         assert window["evidence_ref"] == gda_window["evidence_ref"]
-        assert window["receipt_id"] != gda_window["receipt_id"]
+        assert window["source_ref"].removeprefix("receipt:") != gda_window["source_ref"].removeprefix("receipt:")
         return [("report", {"status": "PROVISIONAL", "basis_refs": [window["evidence_ref"]],
                             "rationale": "The interface block confirms only a local fact."})]
 
@@ -350,7 +351,7 @@ async def test_s5_t1_t3_q1_investigation_and_missing_causal_link(s5, tmp_path):
     }
 
     def select(payload, command):
-        rows = [row for row in payload["context"]["observation_summary"] if row["command"] == command]
+        rows = [row for row in payload["context"]["materials"] if row["command"] == command]
         assert len(rows) == 2
         return rows
 

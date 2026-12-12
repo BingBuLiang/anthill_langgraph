@@ -424,6 +424,10 @@ class OpenAIStructuredModel:
                         candidate = active_delivery.render(
                             candidate, history_selection=history_selection,
                         )
+                    elif (isinstance(candidate, dict) and active_delivery is not None
+                          and role.startswith("diagnosis.") and ("context_pack" in candidate or "context" in candidate)):
+                        [message] = active_delivery.bind_projection([{"role": "user"}], candidate, ())
+                        candidate = json.loads(message["content"])
                     serialized = to_json(candidate)
                     if len(serialized) > payload_capacity:
                         return None
@@ -555,10 +559,10 @@ class OpenAIStructuredModel:
                         delivery.dispatch(sent_messages)
                     binding["sdk_body_sha256"] = sha256(request.content).hexdigest()
                     actual_messages = sent_messages if sent_messages is not None else messages
-                    current_input, paired_results = (
-                        active_delivery.current_material(actual_messages) if active_delivery is not None
-                        else request_material(actual_messages, current_tool_ids=None)
-                    )
+                    measured = actual_messages
+                    if active_delivery is not None and active_delivery.explicit_native:
+                        measured = [*active_delivery.current_wire_results(actual_messages), actual_messages[-1]]
+                    current_input, paired_results = request_material(measured, current_tool_ids=None)
                     current_feedback_bytes, current_raw_bytes = _wire_material_sizes(
                         (current_input, *paired_results),
                     )
@@ -808,11 +812,10 @@ def _wire_material_sizes(payloads: tuple[dict, ...]) -> tuple[int, int]:
         for node in (item, item.get("context_pack") or item.get("context") or {})
         if isinstance(feedback := node.get("evidence_access_feedback"), dict)
     ]
+    from anthill.diagnosis.agents.workbench import material_ranges
+
     raw_bytes = sum(EvidenceAccess.raw_bytes(row) for row in evidence_feedback)
-    raw_bytes += sum(
-        EvidenceAccess.raw_bytes({"windows": node.get("evidence_working_set", [])})
-        for node in payloads
-    )
+    raw_bytes += sum(len(r["text"].encode()) for p in payloads for r in material_ranges(p))
     return sum(len(to_json(row)) for row in evidence_feedback), raw_bytes
 
 

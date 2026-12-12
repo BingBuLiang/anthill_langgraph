@@ -11,6 +11,7 @@ from test_ca_a_structural_discovery import ARCHIVES, QUESTION, ROOT, archived_en
 from native_tool_fixture import scoping_handoff
 from test_runtime_p01 import events, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import capture_commands
@@ -79,7 +80,7 @@ async def test_q37_attested_vrp_and_wide_tables_with_exact_sources(
                 return tools_reply(*observe(CORE, IP_TABLE), observe(CORE, VRRP), *(
                     observe(device, IP_TABLE) for device in AGG
                 ))
-            windows = payload["evidence_working_set"]
+            windows = material_ranges(payload)
             if turn == 3:
                 for device in AGG:
                     [preview] = [
@@ -89,7 +90,7 @@ async def test_q37_attested_vrp_and_wide_tables_with_exact_sources(
                     assert preview["captured_bytes"] == 20589
                     assert preview["end_byte"] - preview["start_byte"] == MAX_WINDOW_BYTES
                     assert preview["start_byte"] == 0 and "Description" in preview["text"]
-                [capture] = [row["observation_id"] for row in windows if row["device"] == AGG[0]]
+                [capture] = [row["ref"] for row in windows if row["device"] == AGG[0]]
                 raw = json.loads(replies[spellings[AGG[0]], IP_TABLE])["result"].encode()
                 tail = raw.splitlines(keepends=True)[-1]
                 tail_ref = (capture, len(raw) - len(tail), len(raw), tail)
@@ -104,7 +105,7 @@ async def test_q37_attested_vrp_and_wide_tables_with_exact_sources(
                 [source] = match["attribute_sources"]["reported_ip_prefix"]
                 assert source_locator(source["refs"][0])
                 [tail] = [
-                    row for row in windows if row["observation_id"] == tail_ref[0]
+                    row for row in windows if row["ref"] == tail_ref[0]
                     and row["start_byte"] == tail_ref[1]
                 ]
                 assert tail["text"].encode() == tail_ref[3]

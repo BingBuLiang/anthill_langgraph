@@ -8,6 +8,7 @@ from test_p4_a_1_vertical_slices import inspect_stdout
 from test_realignment_p2_native_history import native_units, reply_with_prose
 from test_runtime_p01 import CONFIG, SCOPING, completion, events, run_case, tools_reply
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI
@@ -71,7 +72,7 @@ async def test_verification_assignment_has_bound_neutral_candidates_and_current_
         return next(
             (
                 row
-                for row in payload.get("evidence_working_set", ())
+                for row in material_ranges(payload)
                 if NEEDLE in row.get("text", "")
             ),
             None,
@@ -146,8 +147,7 @@ async def test_verification_assignment_has_bound_neutral_candidates_and_current_
             assert PRIVATE_PROSE not in json.dumps(messages)
             assert PRIVATE_SYNTHESIS not in json.dumps(messages)
             assert not any(
-                state["gda_receipt"] == row.get("receipt_ref")
-                for row in context["evidence_access_options"].get("delivered_windows", ())
+                state["gda_receipt"] == row.get("source_ref") for row in material_ranges(payload)
             )
 
             counters = context.get("prior_verification_reports", ())
@@ -220,8 +220,8 @@ async def test_verification_assignment_has_bound_neutral_candidates_and_current_
                 return tools_reply(
                     "look", {"request": inspect_stdout(state["source"], NEEDLE)["request"]}
                 )
-            assert window["observation_id"] == state["source"]
-            receipt = "receipt:" + window["receipt_id"]
+            assert window["ref"] == state["source"]
+            receipt = window["source_ref"]
             assert receipt != state["gda_receipt"]
             return tools_reply(
                 "report",
@@ -240,17 +240,17 @@ async def test_verification_assignment_has_bound_neutral_candidates_and_current_
         if number == 2:
             capture = next(
                 row
-                for row in payload["context_pack"]["evidence_catalog"]
-                if row["content_kind"] == "RAW_CAPTURE"
+                for row in payload["context_pack"]["materials"]
+                if "evidence_id" in row
             )
-            state["source"] = capture["observation_id"]
+            state["source"] = capture["ref"]
             return tools_reply(
                 "look", {"request": inspect_stdout(state["source"], NEEDLE)["request"]}
             )
         if number == 3:
             window = find_window(payload)
             assert window
-            state["gda_receipt"] = "receipt:" + window["receipt_id"]
+            state["gda_receipt"] = window["source_ref"]
             return reply_with_prose(
                 PRIVATE_PROSE,
                 (
@@ -386,7 +386,7 @@ async def test_hva_interruption_preserves_claim_but_does_not_fabricate_report(
             calls["hva"] += 1
             if calls["hva"] == 1:
                 window = next(
-                    row for row in payload["evidence_working_set"] if NEEDLE in row["text"]
+                    row for row in material_ranges(payload) if NEEDLE in row["text"]
                 )
                 return tools_reply(
                     "claim",
@@ -409,10 +409,10 @@ async def test_hva_interruption_preserves_claim_but_does_not_fabricate_report(
         if turn == 2:
             capture = next(
                 row
-                for row in payload["context_pack"]["evidence_catalog"]
-                if row["content_kind"] == "RAW_CAPTURE"
+                for row in payload["context_pack"]["materials"]
+                if "evidence_id" in row
             )
-            state["source"] = capture["observation_id"]
+            state["source"] = capture["ref"]
             return tools_reply(
                 "hypothesize",
                 {

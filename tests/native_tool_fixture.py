@@ -1,5 +1,6 @@
 """Provider-shaped completions for scripted model doubles."""
 
+from anthill.diagnosis.agents.workbench import material_ranges
 from json import dumps, loads
 
 named_refs: dict[str, str] | None = None
@@ -156,8 +157,8 @@ def report_material(payload: dict, needle: str) -> str:
     if fact := feedback.get("normalized_evidence"):
         assert needle in dumps(fact) and fact["fact"]["kind"] != "raw_cli"
         return fact["evidence_id"]
-    window = next(row for row in payload.get("evidence_working_set", ()) if needle in row["text"])
-    return "receipt:" + window["receipt_id"]
+    window = next(row for row in material_ranges(payload) if needle in row["text"])
+    return window["source_ref"]
 
 
 class ScriptedVerificationFixture:
