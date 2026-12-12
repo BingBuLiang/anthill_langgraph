@@ -72,7 +72,7 @@ from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 SCOPING_ROLE = "diagnosis.scoping"
-MAX_NO_PROGRESS = 2
+MAX_NO_PROGRESS = 3
 _SCOPING_BATCH_UPDATES = 1
 _SCOPING_BATCH_HANDOFFS = 1
 _SCOPING_BATCH_INDEPENDENT_ACTIONS = 4
@@ -347,6 +347,39 @@ def _return_only_input(trigger: ScopingReturnTrigger, *, directed: bool = False)
         "remaining_resources_basis": "BEFORE_THIS_REQUEST_CHARGE",
         "final_instruction": _FINAL_INTERACTION.replace("handoff", "report") if directed else _FINAL_INTERACTION,
     }
+
+
+def _device_connections(graph: dict) -> list[dict]:
+    """Index a few visible connections by device, not a second set of graph facts."""
+    relevant = {"ROUTE_NEXT_HOP", "PHYSICAL_LINK", "NEIGHBOR_REPORTED",
+                "REFERENCE_BINDING", "REPORTED_CONNECTIVITY"}
+    edges = {edge["id"]: edge for edge in graph.get("edges", ()) if edge["relation_type"] in relevant}
+    devices: dict[str, dict] = {}
+
+    def add(endpoint: dict, field: str, ref: str) -> None:
+        device = endpoint.get("identity", {}).get("device")
+        if not device or (device not in devices and len(devices) >= 4):
+            return
+        entry = devices.setdefault(device, {"device": device})
+        refs = entry.setdefault(field, [])
+        if len(refs) < 4 and ref not in refs:
+            refs.append(ref)
+
+    # Reserve slots for task-ranked unresolved pairs before indexing background.
+    # A candidate target is not an endpoint of the recorded route relation.
+    for row in graph.get("reference_associations", ()):
+        if edge := edges.get(row["report_ref"]):
+            add(edge["source_object"], "relation_refs", edge["id"])
+            for match in row["matches"]:
+                add(match["endpoint"], "candidate_for", edge["id"])
+    for edge in edges.values():
+        for endpoint in (edge["source_object"], edge["target_object"]):
+            add(endpoint, "relation_refs", edge["id"])
+    for node in graph.get("nodes", ()):
+        obj = node["object"]
+        if obj["object_type"] == "INTERFACE" and obj["identity"].get("device") in devices:
+            add(obj, "interface_refs", node["id"])
+    return list(devices.values())
 
 
 def _write_rejected(feedback: dict, tool: str) -> None:
@@ -825,7 +858,14 @@ async def investigate_structure(
                         current["context_pack"], *(result for _, _, result in entries),
                     )
 
+                    include_connections = initial
+
                     def encode(windows: list[dict]) -> list[dict]:
+                        view_topology = current["context_pack"].get("topology", {})
+                        if include_connections and (groups := _device_connections(view_topology)):
+                            view_topology["device_connections"] = groups
+                        else:
+                            view_topology.pop("device_connections", None)
                         if terminal:
                             current["remaining_resources"] = remaining_resources()
                         if windows:
@@ -839,6 +879,8 @@ async def investigate_structure(
                         projected[-1]["content"] = dumps(agent.project_payload(current), ensure_ascii=False)
                         return projected
 
+                    if include_connections and not fits(encode([])):
+                        include_connections = False
                     if not fits(encode([])):
                         # Discovery hints are optional; do not enlarge the model or raw-text budget.
                         for _, content in parser_disclosures:
@@ -872,8 +914,13 @@ async def investigate_structure(
                                  for _, _, body in entries for w in body.get("windows", ())}
 
                     def choose_graph(windows: list[dict]) -> bool:
+                        nonlocal include_connections
                         if fits(encode(windows)):
                             return True
+                        if include_connections:
+                            include_connections = False
+                            if fits(encode(windows)):
+                                return True
                         if not research_topology or (windows and not any(
                             (w.get("observation_id"), w.get("stream"), w.get("start_byte"))
                             in immediate for w in windows
@@ -1120,6 +1167,19 @@ async def investigate_structure(
                                 # Actual initial send is retained in the private audit.
                                 # Keep its factual outcome, but label delivery details as past.
                                 feedback["delivery_context"] = "HISTORICAL_REQUEST"
+                                if associations := feedback.pop("reference_associations", ()):
+                                    # A derived candidate view is not a replayable current proof.
+                                    # Retain the historical negative outcome against its original
+                                    # referenced report, but never replay old candidate endpoints
+                                    # as current authority. The complete sent result is archived.
+                                    reports = {row["id"] for row in feedback.get("references", ())}
+                                    negatives = [
+                                        row["report_ref"] for row in associations
+                                        if row["match_status"] == "NO_VISIBLE_MATCH" and row["report_ref"] in reports
+                                    ]
+                                    if negatives:
+                                        feedback["historical_no_visible_match_for"] = negatives
+                                    feedback["association_details"] = "USE_CURRENT_TOPOLOGY"
                                 sent = {**sent, "content": dumps(previous, ensure_ascii=False)}
                             history.append(sent)
                     if sent_authority is not None:

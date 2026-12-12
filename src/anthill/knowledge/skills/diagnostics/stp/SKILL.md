@@ -19,7 +19,8 @@ topics:
   - mstp
   - switching
 related_capabilities: []
-references: []
+references:
+  - stp-cli
 ---
 
 # Spanning-Tree State Semantics

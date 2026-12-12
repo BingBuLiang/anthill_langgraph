@@ -17,7 +17,8 @@ topics:
   - switching
   - vlan
 related_capabilities: []
-references: []
+references:
+  - mac-cli
 ---
 
 # MAC Learning Semantics

@@ -18,7 +18,9 @@ topics:
   - connected
   - vrrp
 related_capabilities: []
-references: []
+references:
+  - interface-cli
+  - ip-interface-cli
 ---
 
 # Interface Address Semantics

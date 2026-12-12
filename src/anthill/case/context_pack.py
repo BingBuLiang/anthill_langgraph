@@ -79,6 +79,7 @@ def build_context_pack(
     relation_projection: TopologySelection | None = None,
     research_topology: bool = False,
     show_reference_associations: bool = False,
+    prioritize_connection_ports: bool = False,
     acquired_topology: Collection[str] = (),
     skill_catalog: tuple[SkillCatalogEntry, ...] = (),
     omitted_skills: int = 0,
@@ -170,10 +171,26 @@ def build_context_pack(
             item for row in relations
             if (item := matches.reference_associations(row.id, limit=2)) is not None and item.matches
         ]
+    connection_ports = set()
+    if prioritize_connection_ports:
+        # Keep the ports for a few already-ranked, task-relevant relations ahead
+        # of a large flat inventory. Do not promote all ports on a focused device.
+        connection_ports.update(
+            object_fingerprint(endpoint)
+            for row in relations[:4]
+            if row.relation_type in {"ROUTE_NEXT_HOP", "PHYSICAL_LINK", "NEIGHBOR_REPORTED",
+                                     "REFERENCE_BINDING", "REPORTED_CONNECTIVITY"}
+            for endpoint in (row.source_object, row.target_object)
+            if getattr(endpoint, "object_type", None) == "INTERFACE"
+        )
+        connection_ports.update(
+            object_fingerprint(match.endpoint) for item in associations[:4] for match in item.matches
+        )
     nodes = sorted(
         projection.nodes,
         key=lambda row: (
             row.id not in requested_relations,
+            object_fingerprint(row.object) not in connection_ports,
             not bool(specific_topology_hints & _selection_tokens(row.object)),
             not bool(hints & _selection_tokens(row.object)),
             object_fingerprint(row.object),

@@ -10,7 +10,8 @@ topics:
   - policy
   - bgp
 related_capabilities: []
-references: []
+references:
+  - routing-cli
 ---
 
 # Routing Observation Semantics

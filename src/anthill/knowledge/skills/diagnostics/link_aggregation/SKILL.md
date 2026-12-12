@@ -18,7 +18,8 @@ topics:
   - lacp
   - switching
 related_capabilities: []
-references: []
+references:
+  - aggregation-cli
 ---
 
 # Link Aggregation Semantics

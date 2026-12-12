@@ -10,7 +10,8 @@ topics:
   - vrrp
   - dual-master
 related_capabilities: []
-references: []
+references:
+  - vrrp-cli
 ---
 
 # VRRP Mechanism Semantics

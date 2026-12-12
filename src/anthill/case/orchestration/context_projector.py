@@ -813,6 +813,7 @@ class DiagnosisContextProjector:
             ),
             acquired_topology=acquired_topology,
             show_reference_associations=True,
+            prioritize_connection_ports=goal is not None and goal.mode == "INITIAL_SCOPE",
             permitted_context_material=context_material_visible,
             skill_catalog=skill_catalog,
             omitted_skills=omitted_skills,

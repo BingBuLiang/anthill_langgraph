@@ -9,7 +9,9 @@ topics:
   - adjacency
   - switching
 related_capabilities: []
-references: []
+references:
+  - lldp-cli
+  - vlan-cli
 ---
 
 # Layer-2 Relationship Semantics

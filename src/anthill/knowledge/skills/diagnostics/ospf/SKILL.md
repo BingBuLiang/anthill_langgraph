@@ -16,6 +16,7 @@ topics:
 related_capabilities: []
 references:
   - adjacency
+  - ospf-cli
 ---
 
 # OSPF Mechanism Knowledge
