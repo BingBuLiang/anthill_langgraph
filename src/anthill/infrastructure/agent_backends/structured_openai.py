@@ -224,7 +224,7 @@ class OpenAIStructuredModel:
         self._scoping_archive: LocalModelDebugArchive | None = None
         self._roles = roles if roles is not None else AgentRoleRegistry.from_package()
         self.budget = BudgetLedger({BudgetResource.LLM_CALL: CASE_MODEL_CALL_LIMIT})
-        self._deadline = monotonic() + MAX_CASE_SECONDS
+        self._deadline: float | None = monotonic() + MAX_CASE_SECONDS
         self._case_budget_bound = False
         self._call_count = 0
 
@@ -253,16 +253,19 @@ class OpenAIStructuredModel:
     ) -> LocalGroupedInteractionArchive | None:
         return grouped_interaction_archive(self._trace, self._api_key, role, actor)
 
-    def bind_case_budget(self, budget: BudgetLedger, deadline: float) -> None:
+    def bind_case_budget(self, budget: BudgetLedger, deadline: float | None) -> None:
         self.budget = budget
         self._case_budget_bound = True
-        self._deadline = min(self._deadline, deadline)
+        self._deadline = (
+            min(self._deadline, deadline)
+            if self._deadline is not None and deadline is not None else deadline
+        )
 
     def remaining_calls(self) -> int:
         return self.budget.available(BudgetResource.LLM_CALL)
 
-    def remaining_seconds(self) -> float:
-        return max(0.0, self._deadline - monotonic())
+    def remaining_seconds(self) -> float | None:
+        return None if self._deadline is None else max(0.0, self._deadline - monotonic())
 
     async def propose[T: BaseModel](
         self, role: str, instructions: str, payload: object, schema: type[T]
@@ -313,7 +316,7 @@ class OpenAIStructuredModel:
                         if delivery and delivery.retry_available is not None
                         else (delivery is None or delivery.charge is None) and self.remaining_calls() <= 0
                     )
-                    or self.remaining_seconds() <= delay
+                    or ((left := self.remaining_seconds()) is not None and left <= delay)
                 ):
                     raise
                 self._trace.append("llm_retry", {
@@ -351,7 +354,8 @@ class OpenAIStructuredModel:
         temperature = None if thinking else 0
         max_output_tokens = THINKING_MAX_OUTPUT_TOKENS if thinking else MAX_OUTPUT_TOKENS
         call = verification_model_call.get() if role == "diagnosis.verifier" else None
-        seconds = min(definition.max_seconds, self.remaining_seconds())
+        left = self.remaining_seconds()
+        seconds = definition.max_seconds if left is None else min(definition.max_seconds, left)
         if seconds <= 0:
             raise ModelCallFailed("LLM_CASE_DEADLINE")
         key = call.call_id if call else f"llm:{self._call_count + 1}"
@@ -491,7 +495,7 @@ class OpenAIStructuredModel:
                     })
                     raise ModelCallFailed("LLM_INPUT_LIMIT")
                 final_payload, content = fitted
-                if self.remaining_seconds() <= 0:
+                if self.remaining_seconds() == 0:
                     raise ModelCallFailed("LLM_CASE_DEADLINE")
                 messages = messages_for(final_payload, content)
                 if tools is not None:
@@ -744,7 +748,7 @@ class OpenAIStructuredModel:
             retryable = dispatched and (
                 isinstance(exc, (APIConnectionError, TimeoutError))
                 or status in {408, 429} or (status is not None and 500 <= status < 600)
-            ) and self.remaining_seconds() > 0
+            ) and self.remaining_seconds() != 0
             if isinstance(exc, TimeoutError) and not retryable:
                 code = "LLM_CASE_DEADLINE"
             elif status == 401 or not isinstance(exc, (APIError, TimeoutError)):

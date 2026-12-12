@@ -618,7 +618,7 @@ class ModelVerificationPlanner:
                     remaining_calls = self._assignment_resources(progress).get("LLM_CALL")
                     closing_correction = (
                         progress.closing_reason is not None and delivery.confirmed
-                        and remaining_calls is not None and remaining_calls > 0
+                        and remaining_calls != 0
                         and correctable
                     )
                     if not retryable:

@@ -1053,7 +1053,7 @@ class DiagnosisContextProjector:
             "device_platforms": True, "device_capabilities": True,
             "authorized_investigation": {"network_view_capabilities", "comparison_only_devices"},
             "topology": True, "scoping_result": {
-                "outcome": True, "summary": True, "unresolved": True, "limitations": True,
+                "outcome": True, "return_trigger": True,
                 "delegation_id": True, "topology_refs": True, "observation_refs": True,
                 "evidence_refs": True, "span_refs": True, "scoping_raw_coverage": True, "stop_reason": True,
                 "goal": {"mode", "objective"},
@@ -1075,8 +1075,16 @@ class DiagnosisContextProjector:
             view["directed_scoping_reports"] = directed
         if (envelope := self.initial_handoff()) is not None:
             view["initial_handoff"] = envelope.model_dump(mode="json", exclude_none=True)
-        elif self.scoping.initial_result and self.scoping.initial_result.communication_ref:
-            view["initial_handoff_status"] = "DISCLOSURE_UNAVAILABLE"
+        elif (initial_result := self.scoping.initial_result) is not None:
+            view["initial_handoff_status"] = (
+                "DISCLOSURE_UNAVAILABLE" if initial_result.communication_ref else "NO_ACCEPTED_HANDOFF"
+            )
+            view["initial_handoff_guidance"] = (
+                "No Initial Scoping handoff is available to you. Use only the evidence and topology "
+                "independently visible in this Workbench, with their recorded resolution and scope. "
+                "Unresolved or unexamined dependencies remain unknown; do not assume path completeness "
+                "or actual forwarding."
+            )
         for key, fields in (
             ("task_constraints", ("revision",)),
             ("investigation_scope", ("scope_id", "revision")),

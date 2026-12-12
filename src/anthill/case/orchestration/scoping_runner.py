@@ -365,7 +365,8 @@ class ScopingRunner:
         parent_provider = role_limit("diagnosis.verifier")
         child_provider = role_limit(SCOPING_ROLE)
         if (
-            host.remaining_budget(assignment).get(BudgetResource.LLM_CALL.value, 0) <= reserve
+            (left := host.remaining_budget(assignment).get(BudgetResource.LLM_CALL.value, 0)) is not None
+            and left <= reserve
             or (parent_provider is not None and parent_provider <= 1)
             or child_provider == 0
         ):
@@ -1551,9 +1552,9 @@ class _ScopingPass:
                 # so use that balance above plus any real provider role caps.
                 role_limit = getattr(self.runner.model, "role_call_limit", lambda _: None)
                 if (parent_provider := role_limit("diagnosis.verifier")) is not None:
-                    available = min(available, parent_provider - 1)
+                    available = parent_provider - 1 if available is None else min(available, parent_provider - 1)
                 if (child_provider := role_limit(SCOPING_ROLE)) is not None:
-                    available = min(available, child_provider)
+                    available = child_provider if available is None else min(available, child_provider)
             elif (backend := self.runner.model_calls_remaining()) is not None:
                 available = min(available, backend)
         local = {

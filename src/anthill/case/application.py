@@ -202,6 +202,7 @@ class VerificationCaseApplication:
         host_policy: HostPolicy | None = None,
         quotas: Mapping[BudgetResource, int | None] = DEFAULT_QUOTAS,
         wall_time_seconds: int = 600,
+        case_deadline_enabled: bool = True,
         max_rounds: int | None = 20,
         verification_research: bool | None = None,
         capabilities: CapabilityRegistry | None = None,
@@ -225,6 +226,7 @@ class VerificationCaseApplication:
         self._host_policy = host_policy
         self._quotas = dict(quotas)
         self._wall_time_seconds = wall_time_seconds
+        self._case_deadline_enabled = case_deadline_enabled
         # No standalone HVA ceiling by default in end-to-end diagnosis.
         verification_research = not scoping_only if verification_research is None else verification_research
         self._max_rounds = None if verification_research else max_rounds
@@ -286,11 +288,15 @@ class VerificationCaseApplication:
         draft = draft_interpretation(command.question)
         started = monotonic()
         case_budget = None
-        deadline = started + min(self._wall_time_seconds, CASE_MODEL_SECONDS)
+        case_seconds = min(self._wall_time_seconds, CASE_MODEL_SECONDS)
+        deadline = started + case_seconds if self._case_deadline_enabled else None
 
         # 2-3. 能力集合是本地注册表；连接已部署实验，取得可信节点清单。
         capabilities = self._capabilities
-        async with timeout(max(0, deadline - monotonic())):
+        connect_seconds = (
+            self._wall_time_seconds if deadline is None else max(0, deadline - monotonic())
+        )
+        async with timeout(connect_seconds):
             session = (await self._environment.connect()).with_raw_outputs(raw_outputs)
 
         trace = DiagnosisTrace(
@@ -318,6 +324,7 @@ class VerificationCaseApplication:
                 "scenario_id": command.scenario_id,
                 "runtime": runtime_source_identity(),
                 "llm_call_limit": case_budget.limits[BudgetResource.LLM_CALL],
+                "case_wall_time_limit_seconds": case_seconds if deadline is not None else None,
                 "first_action_batch": self._first_action_batch,
             })
 
@@ -599,7 +606,7 @@ class VerificationCaseApplication:
         model: StructuredModel | None,
         trace: DiagnosisTrace,
         case_budget: BudgetLedger | None,
-        deadline: float,
+        deadline: float | None,
     ) -> CaseRunResult:
         """Persist the initialized Case and pass its state to model-backed diagnosis."""
         ledger = InMemoryEvidenceLedger()
@@ -790,10 +797,10 @@ class VerificationCaseApplication:
             for resource, amount in remaining.items()
         }
         calls = local_quotas.get(BudgetResource.LLM_CALL, 0)
-        if calls is None:
+        if calls is None and not self._verification_research:
             raise BudgetExceeded("VERIFICATION_REQUIRES_FINITE_CASE_MODEL_BUDGET")
-        combined_calls = calls + settlement.get(BudgetResource.LLM_CALL, 0)
-        if not calls or combined_calls < 2:
+        combined_calls = None if calls is None else calls + settlement.get(BudgetResource.LLM_CALL, 0)
+        if combined_calls is not None and (not calls or combined_calls < 2):
             raise BudgetExceeded("VERIFICATION_REQUIRES_REPORT_AND_PARENT_FOLLOW_UP")
         if (
             BudgetResource.MODEL_RAW_BYTES in budget.limits
@@ -803,12 +810,14 @@ class VerificationCaseApplication:
         # Two calls can fund a report using existing material and a parent decision.
         # A third call adds one investigation or independent evaluation opportunity.
         if self._verification_research:
-            # No independent HVA call ceiling: the lease mirrors the finite
-            # Case balance, minus the actual GDA decision opportunity.
+            # A finite Case keeps the GDA decision reserve. An open Case
+            # grants an uncapped, metered lease; time and authority still apply.
             if BudgetResource.LLM_CALL not in budget.limits:
                 raise BudgetExceeded("VERIFICATION_REQUIRES_FINITE_CASE_MODEL_BUDGET")
-            local_quotas[BudgetResource.LLM_CALL] = min(calls, combined_calls - 1)
+            if calls is not None and combined_calls is not None:
+                local_quotas[BudgetResource.LLM_CALL] = min(calls, combined_calls - 1)
         else:
+            assert calls is not None and combined_calls is not None
             parent_calls = 2 if combined_calls >= 4 else 1
             local_quotas[BudgetResource.LLM_CALL] = min(
                 calls, combined_calls - parent_calls, 2 * combined_calls // 3,

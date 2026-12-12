@@ -97,7 +97,8 @@ class DiagnosisSession:
     inventory: AttestedInventory
     interpreter: ObservationInterpreter
     skill_state: SkillSessionState
-    read_deadline: float
+    read_deadline: float | None
+    single_read_timeout: int
     model_seconds: Callable[[], float | None]
     allow_model_raw_output: bool
     validate_read_request: Callable[[ReadRequest], None]
@@ -136,7 +137,10 @@ class DiagnosisSession:
     completed_reports: dict[str, VerificationReport] = field(default_factory=dict)
     principal_coverage: dict[str, dict] = field(default_factory=dict)
     def read_seconds(self) -> float:
-        remaining = self.read_deadline - monotonic()
+        remaining = (
+            self.single_read_timeout if self.read_deadline is None
+            else self.read_deadline - monotonic()
+        )
         seconds = self.model_seconds()
         return remaining if seconds is None else min(remaining, seconds)
 

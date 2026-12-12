@@ -1859,7 +1859,8 @@ class _VerificationAssignmentSession:
         limit = getattr(self.runner.model, "role_call_limit", lambda _: None)("diagnosis.verifier")
         if limit is not None:
             calls = BudgetResource.LLM_CALL.value
-            remaining[calls] = min(remaining.get(calls, 0), limit)
+            local = remaining.get(calls, 0)
+            remaining[calls] = limit if local is None else min(local, limit)
         return remaining
 
     def check_verifier_dispatch(self) -> None:
@@ -1871,7 +1872,7 @@ class _VerificationAssignmentSession:
     def authorize_verifier_model_call(self) -> None:
         self.check_verifier_dispatch()
         self.runner.session.refresh_projection_evidence()
-        if self.remaining_assignment_resources().get(BudgetResource.LLM_CALL.value, 0) <= 0:
+        if self.remaining_assignment_resources().get(BudgetResource.LLM_CALL.value, 0) == 0:
             raise BudgetExceeded(BudgetResource.LLM_CALL.value)
 
     def charge_verifier_model_call(self) -> None:

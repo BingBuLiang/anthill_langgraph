@@ -29,11 +29,11 @@ from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.case.topology_export import export_topology
 from anthill.contracts.case import OutputSpec
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
-from anthill.contracts.enums import CaseStatus
+from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import DomainError
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
-from anthill.ctbench.sdk_audit import CTBenchSDKArchive, archive_sdk_http
+from anthill.ctbench.sdk_audit import CTBenchSDKArchive, archive_sdk_http, guard_case_model_cost
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import model_delivery, verification_model_call
@@ -269,6 +269,7 @@ async def _diagnose(
     config: dict[str, str | None], environment: CTBenchEnvironment, case_prefix: str,
     *, scoping_only: bool = False, scoping_research: bool = False, scoping_limits: ScopingLimits = INITIAL_SCOPING_LIMITS,
     quotas=DEFAULT_QUOTAS, wall_time_seconds: int = 600, stage_transport=None,
+    case_deadline_enabled: bool = True,
     gda_instructions: str | None = None,
     verification_research: bool | None = None,
 ) -> CaseRunResult:
@@ -304,6 +305,7 @@ async def _diagnose(
         allow_model_raw_output=True, model_factory=backend,
         scoping_only=scoping_only, scoping_research=scoping_research, scoping_limits=scoping_limits,
         quotas=quotas, wall_time_seconds=wall_time_seconds,
+        case_deadline_enabled=case_deadline_enabled,
         verification_research=verification_research,
         trace_action_tags=trace_action_tags_enabled(config),
     )
@@ -360,6 +362,9 @@ async def run(
         scoping_research=getattr(args, "scoping_research", False) and args.scoping_only,
         scoping_limits=_initial_scoping_limits(args),
         verification_research=getattr(args, "verification_research", None),
+        quotas=({**DEFAULT_QUOTAS, BudgetResource.LLM_CALL: None}
+                if getattr(args, "no_case_call_limit", False) else DEFAULT_QUOTAS),
+        case_deadline_enabled=not getattr(args, "no_case_deadline", False),
     )
     answer = result.rendered_answer if result.diagnostic_decision == "complete" else None
     (directory / f"{directory.name}.json").write_text(
@@ -400,6 +405,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="Keep private, redacted SDK HTTP samples in the fresh run directory")
     parser.add_argument("--scoping-only", action="store_true",
                         help="Save the production Scoping handoff and SDK audit, then stop")
+    parser.add_argument("--no-case-call-limit", action="store_true",
+                        help="Disable the Case-wide LLM call count limit for end-to-end CTBench.")
+    parser.add_argument("--no-case-deadline", action="store_true",
+                        help="Disable the Case-wide deadline, not per-operation or role timeouts.")
     parser.add_argument("--model")
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--probe", nargs=2, metavar=("DEVICE", "COMMAND"))
@@ -411,6 +420,10 @@ def main(argv: list[str] | None = None) -> int:
         config = load_pipeline_config(args.dotenv)
         _configure_scoping(args, config)
         _configure_verification(args, config)
+        if (args.no_case_call_limit or args.no_case_deadline) and (args.probe or args.scoping_only):
+            raise ValueError("Open Case limits require end-to-end CTBench diagnosis.")
+        if args.no_case_call_limit and not args.verification_research:
+            raise ValueError("--no-case-call-limit requires verification_research=True.")
         if not args.probe and not diagnosis_enabled(config):
             print("CTBench diagnosis is disabled.")
             return 0
@@ -450,6 +463,8 @@ def _run_in_directory(
             stack.enter_context(_scoping_sdk_guard(args, config, directory))
         elif args.archive_sdk and not args.probe:
             stack.enter_context(archive_sdk_http(directory, config.get("OPENAI_API_KEY")))
+        if getattr(args, "no_case_call_limit", False) or getattr(args, "no_case_deadline", False):
+            stack.enter_context(guard_case_model_cost(directory, config))
         return asyncio.run(run(args, case, directory, config))
 
 if __name__ == "__main__":

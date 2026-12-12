@@ -345,7 +345,11 @@ def _return_only_input(trigger: ScopingReturnTrigger, *, directed: bool = False)
         "termination": {"trigger": trigger, "reason": _RETURN_REASONS[trigger]},
         "allowed_actions": ["report" if directed else "handoff"],
         "remaining_resources_basis": "BEFORE_THIS_REQUEST_CHARGE",
-        "final_instruction": _FINAL_INTERACTION.replace("handoff", "report") if directed else _FINAL_INTERACTION,
+        "final_instruction": (
+            _FINAL_INTERACTION.replace("handoff", "report") if directed else _FINAL_INTERACTION
+            + " If you cannot cite a supported source, leave that statement out. "
+            "A PARTIAL handoff may report unresolved premises and limitations without sources."
+        ),
     }
 
 
@@ -546,7 +550,9 @@ async def investigate_structure(
         remaining = available(BudgetResource.LLM_CALL)
         if remaining <= 0:
             return None, "SCOPING_MODEL_BUDGET", calls, None
-        if no_progress >= MAX_NO_PROGRESS and not (
+        # Initial Scoping may honestly return only gaps, even with no delivered evidence.
+        # The normal budget, deadline and wire authority checks still apply to that one return.
+        if not initial and no_progress >= MAX_NO_PROGRESS and not (
             pending_tool_deliveries or confirmed_material or confirmed_coverage or committed_knowledge
         ):
             return None, "SCOPING_NO_PROGRESS", calls, None

@@ -71,7 +71,7 @@ def test_builtin_skills_index_and_metadata() -> None:
     assert "diagnostic.arp_nd" in metas
     assert "diagnostic.interface_address" in metas
     assert metas["vendor.frr"].references == ("ospf",)
-    assert metas["diagnostic.ospf"].references == ("adjacency",)
+    assert metas["diagnostic.ospf"].references == ("adjacency", "ospf-cli")
 
 
 def test_duplicate_skill_id_and_invalid_frontmatter_rejected(tmp_path: Path) -> None:

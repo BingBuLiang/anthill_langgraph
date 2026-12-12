@@ -287,7 +287,7 @@ class HypothesisVerificationAgent:
                     if rejected_evaluations >= 3:
                         closing_reason = "EVALUATE_REJECTIONS_NO_PROGRESS"
                     if end := tracker.stop:
-                        if end != "INVESTIGATION_NO_PROGRESS" or calls is None:
+                        if end != "INVESTIGATION_NO_PROGRESS":
                             stop = end
                             break
                         closing_reason = closing_reason or end
@@ -322,7 +322,7 @@ class HypothesisVerificationAgent:
                         if (
                             closing_reason is None
                             and exc.stage in {"TOOL_ARGUMENT_VALIDATION", "TOOL_PROTOCOL"}
-                            and self._host.remaining_budget(assignment).get("LLM_CALL", 0) > 0
+                            and self._host.remaining_budget(assignment).get("LLM_CALL", 0) != 0
                             and (self._max_rounds is None or rounds < self._max_rounds)
                         ):
                             closing_reason = exc.code

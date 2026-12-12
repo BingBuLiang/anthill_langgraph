@@ -169,7 +169,10 @@ def scoping_native_tools(
             description = (
                 "Submit structured context and dependencies with already delivered sources. "
                 "Distinguish observations, inferences and candidates, and state unresolved "
-                "premises, diagnostic impact, limitations and readiness."
+                "premises, diagnostic impact, limitations and readiness. For source_refs, use "
+                "delivered normalized ev: facts, delivered span: sources, or authorized versioned "
+                "topology references; not obs: or receipt: locators. For PARTIAL, omit unsupported "
+                "statements and record the open questions in unresolved_premises."
             )
         bound_fields = () if name == "structure_update" else ("kind",)
         schema = function_tool(name, model, description, *bound_fields)["function"]["parameters"]

@@ -618,7 +618,7 @@ class MeteredStructuredModel:
     """Bind model dispatch to the Case budget, deadline and visible deployment identity."""
 
     def __init__(
-        self, model: StructuredModel, budget: BudgetLedger, deadline: float, lab_name: str | None,
+        self, model: StructuredModel, budget: BudgetLedger, deadline: float | None, lab_name: str | None,
         *, trace: object | None = None,
     ) -> None:
         self._model = model
@@ -701,9 +701,11 @@ class MeteredStructuredModel:
     def manages_model_delivery(self) -> bool:
         return getattr(self._model, "manages_model_delivery", False)
 
-    def remaining_seconds(self) -> float:
-        local = max(0.0, self._deadline - monotonic())
+    def remaining_seconds(self) -> float | None:
+        local = None if self._deadline is None else max(0.0, self._deadline - monotonic())
         backend = getattr(self._model, "remaining_seconds", lambda: None)()
+        if local is None:
+            return backend
         return local if backend is None else min(local, backend)
 
     @property
@@ -716,7 +718,7 @@ class MeteredStructuredModel:
     ) -> dict:
         """Dispatch a native tool conversation through the case budget and projection."""
         seconds = self.remaining_seconds()
-        if seconds <= 0:
+        if seconds is not None and seconds <= 0:
             raise ModelCallFailed("LLM_CASE_DEADLINE")
         method = getattr(self._model, "propose_tools", None)
         if method is None:
@@ -745,7 +747,7 @@ class MeteredStructuredModel:
         self, role: str, instructions: str, payload: object, schema: type[T],
     ) -> T:
         seconds = self.remaining_seconds()
-        if seconds <= 0:
+        if seconds is not None and seconds <= 0:
             raise ModelCallFailed("LLM_CASE_DEADLINE")
         if self._native_budget is None and role != "diagnosis.verifier":
             key = f"llm:{self._budget.used.get(BudgetResource.LLM_CALL, 0) + 1}"

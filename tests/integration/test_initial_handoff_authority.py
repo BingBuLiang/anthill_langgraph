@@ -10,6 +10,7 @@ from ctbench_p2_inputs import user_payload
 
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.contracts.enums import BudgetResource
 
 
 @pytest.mark.asyncio
@@ -146,3 +147,100 @@ async def test_same_handoff_after_mock_transport_refusal(tmp_path, monkeypatch):
         assert len(tx.observations(result.case_id)) == 1
     with sqlite3.connect(store.path) as db:
         assert db.execute("select count(*) from communication_envelopes").fetchone() == (1,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["NO_PROGRESS", "BAD_LOCATOR", "NO_SCOPING_BUDGET"])
+async def test_gda_separates_execution_fallback_from_accepted_handoff(tmp_path, monkeypatch, mode):
+    scoping, gda, errors = [], [], []
+
+    def provider(request):
+        try:
+            body = json.loads(request.content)
+            payload = user_payload(body)
+            system = body["messages"][0]["content"]
+            if system.startswith("# General Diagnosis Agent"):
+                gda.append(payload["context_pack"])
+                return runtime.tools_reply("respond", {
+                    "decision": "abstain", "summary": "No verified end-to-end forwarding result.",
+                })
+            assert system.startswith("# Scoping Agent")
+            scoping.append(payload)
+            tools = {row["function"]["name"] for row in body["tools"]}
+            if tools != {"handoff"}:
+                if mode == "NO_PROGRESS":
+                    # No new material: previously this could stop without a terminal request.
+                    return runtime.tools_reply("learn", {"query": "purple jaguar cello"})
+                assert mode == "BAD_LOCATOR" and len(scoping) == 1
+                return runtime.tools_reply("observe", {
+                    "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
+                    "purpose": "Observe the configured routing functions.",
+                })
+            assert payload["phase"] == "RETURN_ONLY"
+            assert payload["allowed_actions"] == ["handoff"]
+            assert "without sources" in payload["final_instruction"]
+            if mode == "NO_PROGRESS":
+                assert payload["termination"]["trigger"] == "NO_PROGRESS"
+                return runtime.tools_reply("handoff", {
+                    "handoff_readiness": "PARTIAL",
+                    "unresolved_premises": [{
+                        "premise": "Next-hop ownership was not established.",
+                        "impact_on_diagnosis": "Do not assume an end-to-end path.",
+                    }],
+                    "limitations": ["No new observations were acquired."],
+                })
+            assert mode == "BAD_LOCATOR"
+            assert payload["termination"]["trigger"] == "MODEL_BUDGET"
+            [window] = payload["evidence_working_set"]
+            return runtime.tools_reply("handoff", {
+                "handoff_readiness": "PARTIAL",
+                "network_context": [{
+                    "statement": "Rejected proposal must not appear in GDA input.",
+                    "epistemic_status": "OBSERVED", "source_refs": [window["observation_id"]],
+                }],
+            })
+        except Exception as exc:
+            errors.append(exc)
+            raise
+
+    limits = ScopingLimits(max_calls=2 if mode == "BAD_LOCATOR" else 8, case_reserve=(
+        ((BudgetResource.LLM_CALL, 16),) if mode == "NO_SCOPING_BUDGET" else ()
+    ))
+    result, store = await runtime.run_case(
+        tmp_path, monkeypatch, provider, question="CE cannot reach 192.0.2.1.",
+        scoping_limits=limits,
+    )
+    if errors:
+        raise errors[0]
+    [workbench] = gda
+    with store.transaction(write=False) as tx:
+        [execution] = tx.scoping_results(result.case_id)
+        assert execution.local_payload is None
+    [journal] = runtime.events(result, "scoping_result")
+    if mode == "NO_PROGRESS":
+        assert len(scoping) == 4
+        assert journal["handoff_mode"] == "HOST_ASSISTED_RETURN"
+        assert execution.return_trigger == "NO_PROGRESS"
+        assert workbench["initial_handoff"]["message_id"] == execution.communication_ref
+        assert workbench["initial_handoff"]["payload"]["handoff_readiness"] == "PARTIAL"
+        assert workbench["initial_handoff"]["payload"]["unresolved_premises"]
+        assert "initial_handoff_status" not in workbench
+        assert len(runtime.events(result, "scoping_handoff_delivered")) == 1
+    else:
+        assert len(scoping) == (2 if mode == "BAD_LOCATOR" else 0)
+        assert journal["handoff_mode"] == "HOST_FORCED_STOP"
+        assert execution.communication_ref is None
+        assert workbench["initial_handoff_status"] == "NO_ACCEPTED_HANDOFF"
+        assert "remain unknown" in workbench["initial_handoff_guidance"]
+        assert "initial_handoff" not in workbench
+        assert workbench["scoping_result"]["stop_reason"] == "SCOPING_MODEL_BUDGET"
+        assert not runtime.events(result, "scoping_handoff_delivered")
+        if mode == "BAD_LOCATOR":
+            assert workbench["observation_summary"]
+            assert "Rejected proposal" not in json.dumps(workbench)
+            assert any(
+                row.get("code") == "SCOPING_HANDOFF_SOURCE_KIND_UNSUPPORTED"
+                for row in runtime.events(result, "scoping_tool_result")
+            )
+        else:
+            assert not workbench.get("observation_summary")
