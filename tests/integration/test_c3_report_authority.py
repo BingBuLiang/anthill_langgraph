@@ -307,10 +307,23 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 "explained_symptoms": ["symptom-1"],
             })
         assert turn == (8 if scenario == "scope_revised" else 7)
-        assert payload["admission_feedback"]["code"] in {
-            "RCA_INDEPENDENT_HVA_REPORT_REQUIRED", "RCA_CONTESTED_MECHANISM",
-            "REASONING_CONTEXT_CHANGED", "EVIDENCE_STALE", "EVIDENCE_SPAN_STALE", "RCA_SYMPTOM_ID_REQUIRED", "RCA_UNEXPLAINED_SYMPTOMS",
+        expected_failure = {
+            "undetermined": "RCA_REPORT_NOT_SUPPORTED",
+            "premise": "RCA_REPORT_PREMISE_ONLY",
+            "revised": "RCA_REPORT_MECHANISM_CHANGED",
+            "wrong_target": "RCA_REPORT_TARGET_MISMATCH",
+            "forged_citation": "RCA_REPORT_NOT_DELIVERED",
+            "id_only": "RCA_REPORT_NOT_DELIVERED",
+            "scope_revised": "RCA_REPORT_SCOPE_CHANGED",
+            "relation_only": "RCA_REPORT_NOT_INDEPENDENT",
         }
+        if scenario in expected_failure:
+            assert payload["admission_feedback"]["code"] == expected_failure[scenario]
+        else:
+            assert payload["admission_feedback"]["code"] in {
+                "RCA_CONTESTED_MECHANISM", "REASONING_CONTEXT_CHANGED", "EVIDENCE_STALE",
+                "EVIDENCE_SPAN_STALE", "RCA_SYMPTOM_ID_REQUIRED", "RCA_UNEXPLAINED_SYMPTOMS",
+            }
         if scenario == "unexplained":
             assert any(row["code"] == "RCA_UNEXPLAINED_SYMPTOMS"
                        for row in payload["admission_feedback"]["errors"])

@@ -196,7 +196,7 @@ async def test_hva_calibrates_report_on_distinct_delivered_material(
             assert (
                 "RCA_CONTESTED_MECHANISM"
                 if scenario == "v3"
-                else "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"
+                else "RCA_REPORT_PREMISE_ONLY" if coverage == "premise" else "RCA_REPORT_NOT_SUPPORTED"
             ) in codes
             decision_rejected = True
             if scenario == "v3":

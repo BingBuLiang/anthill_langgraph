@@ -280,7 +280,7 @@ async def test_c2_p0_real_host(s5, tmp_path, slot, arm):
     else:
         assert not boundaries and result.diagnostic_decision == ("complete" if arm == "state" else "partial")
     if arm == "bad-complete":
-        reason = "RCA_CONTESTED_MECHANISM" if slot == 0 else "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"
+        reason = "RCA_CONTESTED_MECHANISM" if slot == 0 else "RCA_REPORT_NOT_SUPPORTED"
         assert reason in json.dumps(journal)
 
     if arm == "revision":

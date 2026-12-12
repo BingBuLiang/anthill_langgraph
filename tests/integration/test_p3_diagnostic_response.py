@@ -452,3 +452,76 @@ async def test_execution_end_without_formal_response(tmp_path, monkeypatch, mode
     assert recovered["diagnostic_decision"] is None
     assert recovered["execution_status"] == result.status.value
     assert recovered["termination"]["stop_code"] == code
+
+
+async def test_connection_failure_preserves_terminal_rejection(tmp_path, monkeypatch):
+    import httpx
+
+    from anthill.case.orchestration.progress import ProgressAndStallTracker
+
+    monkeypatch.setattr(ProgressAndStallTracker, "required_stop", lambda _: "NO_PROGRESS")
+    seen = []
+
+    def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        seen.append(json.loads(wire["messages"][-1]["content"]))
+        if not seen[-1].get("settlement", {}).get("correction_turn"):
+            return tools_reply("respond", {
+                "decision": "partial", "summary": "Unresolved.", "unresolved": ["Cause."],
+            })
+        raise httpx.ConnectError("offline transport interruption", request=request)
+
+    result, store = await run_case(tmp_path, monkeypatch, provider)
+    assert len(seen) >= 2
+    assert seen[-1]["admission_feedback"]["available_responses"] == ["partial", "abstain"]
+    assert result.diagnostic_decision is None
+    for stop in (result.termination, recover_diagnosis_trace(store, result.case_id)["termination"]):
+        assert stop["trigger"] == "NO_PROGRESS"
+        assert stop["stop_code"] == "APIConnectionError"
+        assert stop["interaction_error"] == "PARTIAL_SUBSTANTIVE_BASIS_REQUIRED"
+        assert stop["terminal_action"] == "PARTIAL"
+        assert stop["terminal_response"] == "rejected"
+
+
+@pytest.mark.parametrize("owners", [("HOST",), ("INVESTIGATION",), ("AGENT", "HOST")])
+async def test_admission_charges_only_mechanical_errors(tmp_path, monkeypatch, owners):
+    from anthill.case.orchestration import turn_admission
+
+    original = turn_admission.admit_response
+    attempts = []
+
+    def reject(projector, turn, **kwargs):
+        if turn.action.kind == "ABSTAIN":
+            return original(projector, turn, **kwargs)
+        failures = [{"field": "basis", "code": "FIXTURE_" + owner, "message": owner,
+                     "responsibility": owner, "blocked": True} for owner in owners]
+        return None, {"stage": "HOST_ADMISSION", "reason": "Controlled rejection",
+                      "code": failures[0]["code"], "errors": failures, "committed": False}
+
+    monkeypatch.setattr(turn_admission, "admit_response", reject)
+
+    def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        attempts.append(json.loads(wire["messages"][-1]["content"]))
+        if len(attempts) > (3 if "AGENT" in owners else 6):
+            return tools_reply("respond", ABSTAIN)
+        return tools_reply("respond", {
+            "decision": "partial", "summary": "Unresolved.", "unresolved": ["Cause."],
+        })
+
+    result, _ = await run_case(tmp_path, monkeypatch, provider)
+    assert result.diagnostic_decision == "abstain"
+    counts = [row for row in events(result, "diagnosis_correction") if "detail" in row]
+    if "HOST" in owners:
+        assert "cannot resolve" in attempts[1]["admission_feedback"]["resubmission"]
+    if "AGENT" in owners:
+        assert [row["consecutive_rejections"] for row in counts] == [1, 2, 3]
+        assert counts[-1]["repeated"]
+        assert attempts[-1]["final_turn"]
+    else:
+        assert [row["consecutive_rejections"] for row in counts] == [0] * 6
+        assert all("observe" in row["available_tools"] and not row["final_turn"] for row in attempts)

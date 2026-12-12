@@ -15,7 +15,6 @@ import pytest
 
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
-from anthill.case.epistemic_history import EpistemicCommit
 from anthill.case.evidence_access import EvidenceAccess, Receipt
 from anthill.case.orchestration import report_admission
 from anthill.case.orchestration.cognition import evidence_pin, note_cognition_delivery
@@ -404,8 +403,7 @@ async def test_recorded_response_uses_confirmed_historical_scope(
 
         [report_event] = [row for row in history if row["kind"] == "verification_report"]
         [report] = reports.values()
-        checkpoint = EpistemicCommit.model_validate(report_event["epistemic_commit"])
-        assert checkpoint.task == session.case.task
+        assert report_event["epistemic_commit"]["task"] == session.case.task.model_dump(mode="json")
         with replay.transaction(write=False) as tx:
             # v13 never issued a formal v16 envelope. An authentic and once
             # delivered historic body is not an alternate RCA authority.
@@ -431,7 +429,7 @@ async def test_recorded_response_uses_confirmed_historical_scope(
         if sequence == 21:
             assert {"DIAGNOSIS_BASIS_WRONG_TYPE", "RCA_INVALID_SYMPTOM"} <= codes
         else:
-            assert codes == {"RCA_INDEPENDENT_HVA_REPORT_REQUIRED"}
+            assert codes == {"RCA_REPORT_NOT_DELIVERED"}
             [item] = action.selected
             conflicting = item.model_copy(update={"anchor": item.anchor.model_copy(
                 update={"fault_port": "Vlanif121"},
@@ -467,7 +465,7 @@ async def test_recorded_response_uses_confirmed_historical_scope(
     # The genuine old REPORT is present, but cannot certify the separately mapped
     # scoring Task under the current producer-authority check.
     assert [row["code"] for row in issue["errors"] if row["field"] == "selected[0].reports"] == [
-        "RCA_INDEPENDENT_HVA_REPORT_REQUIRED",
+        "RCA_REPORT_NOT_DELIVERED",
     ]
     assert not any(row["field"].startswith("basis[") for row in issue["errors"])
     assert not any(row["field"].startswith("explained_symptoms") for row in issue["errors"])

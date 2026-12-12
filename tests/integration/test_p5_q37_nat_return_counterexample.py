@@ -153,7 +153,7 @@ async def test_q37_return_route_requires_actual_lookup_destination(
         feedback = payload["admission_feedback"]
         codes = {feedback["code"], *(item["code"] for item in feedback.get("errors", []))}
         assert ("RCA_CONTESTED_MECHANISM" if expected == "REFUTED"
-                else "RCA_INDEPENDENT_HVA_REPORT_REQUIRED") in codes
+                else "RCA_REPORT_NOT_SUPPORTED") in codes
         observed["rejected"] = True
         return [("respond", {
             "decision": "partial", "summary": "The edge table lacks a private route.",

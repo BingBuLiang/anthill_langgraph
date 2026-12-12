@@ -1,7 +1,8 @@
 """Deterministic binding and applicability of independent verification reports."""
 
 from collections.abc import Callable, Collection, Iterable
-from datetime import UTC, datetime, timedelta
+from contextlib import nullcontext
+from datetime import UTC, datetime
 from hashlib import sha256
 from json import dumps
 from sqlite3 import Error as SQLiteError
@@ -15,6 +16,7 @@ from anthill.contracts.communication import AgentEndpoint, CommunicationSourcePr
 from anthill.contracts.enums import BudgetResource, CaseStatus, ObservationStatus
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.goals import VerificationAssignment, VerificationReport
+from anthill.contracts.observations import observation_fresh
 
 if TYPE_CHECKING:
     from anthill.case.epistemic_history import EpistemicCommit
@@ -269,7 +271,11 @@ def require_report_disclosure_sources(
     store = session.store
     registry = getattr(getattr(session, "skill_state", None), "registry", None)
 
+    # Recovery already projected the authorized topology for this read transaction.
+    topology_basis = getattr(session, "report_topology_basis", None)
+
     def check(ref: str) -> None:
+        nonlocal topology_basis
         if ref in visited:
             return
         if ref in active or len(active) >= 32 or ref not in claims:
@@ -315,11 +321,15 @@ def require_report_disclosure_sources(
                 deny()
         for key, version, original_only in proof.topology:
             if original_only:
-                projector = getattr(recipient, "read_relation_projection", None) or getattr(recipient, "verifier_relations", None)
-                if projector is None:
-                    deny()
+                if topology_basis is None:
+                    projector = getattr(recipient, "read_relation_projection", None) or getattr(
+                        recipient, "verifier_relations", None,
+                    )
+                    if projector is None:
+                        deny()
+                    topology_basis = projector().citation_basis()
                 from anthill.network.topology_query import original_report_proof
-                row = projector().citation_basis().get(key)
+                row = topology_basis.get(key)
                 if row is None or topology_version(original_report_proof(row)) != version:
                     deny()
             elif material(key, "communication_sources") != version:
@@ -339,7 +349,9 @@ def require_report_disclosure_sources(
     check(report_ref)
 
 
-def report_disclosable(session, report: VerificationReport, material: Callable) -> bool:
+def report_disclosable(
+    session, report: VerificationReport, material: Callable, *, tx: "DomainTransaction | None" = None,
+) -> bool:
     """Check a recipient, including the counter-reports named by a support report."""
     from anthill.case.orchestration.cognition import material_binding
 
@@ -370,13 +382,13 @@ def report_disclosable(session, report: VerificationReport, material: Callable) 
     try:
         if not check(report) or session.store is None:
             return False
-        with session.store.transaction(write=False) as tx:
-            events = tx.diagnosis_events(session.case.case_id)
+        with (nullcontext(tx) if tx is not None else session.store.transaction(write=False)) as read:
+            events = read.diagnosis_events(session.case.case_id)
             [pointer] = [e["payload"] for e in events if e["kind"] == "verification_report"
                          and e["payload"].get("report_ref") == report.report_ref]
-            if committed_report(tx, session.case.case_id, pointer) != report:
+            if committed_report(read, session.case.case_id, pointer) != report:
                 return False
-            require_report_disclosure_sources(session, tx, events, report.report_ref, material)
+            require_report_disclosure_sources(session, read, events, report.report_ref, material)
         return True
     except (DomainError, ValidationError, SQLiteError, OSError, KeyError, ValueError, TypeError):
         return False
@@ -407,7 +419,7 @@ def hypothesis_report_pin(
 
 
 def applicable_reports(
-    session, hypothesis_ref: str, material: Callable, *, delivered: bool = True, state=None,
+    session, hypothesis_ref: str, material: Callable, *, delivered: bool = True, state=None, tx=None,
 ) -> tuple[VerificationReport, ...]:
     state = session.epistemic if state is None else state
     seen = delivered_report_refs(session.trace.events) if delivered else None
@@ -418,7 +430,7 @@ def applicable_reports(
         and (seen is None or report.report_ref in seen)
         and report_is_current(report, state, session.scope.revision,
                               session.case.task.revision, material)
-        and report_disclosable(session, report, material)
+        and report_disclosable(session, report, material, tx=tx)
     )
 
 
@@ -449,7 +461,27 @@ def proven_support(
     return supported, refutations
 
 
-_Authority = Literal["CURRENT", "STALE", "UNKNOWN"]
+_Authority = Literal["CURRENT", "UNKNOWN", "SCOPE_CHANGED", "MECHANISM_CHANGED",
+                     "EPOCH_CHANGED", "CLAIM_CHANGED", "MATERIAL_INVALIDATED", "OBSERVATION_EXPIRED"]
+
+
+_REPORT_FAILURES = {
+    "SCOPE_CHANGED": "The report belongs to a different task or scope revision.",
+    "MECHANISM_CHANGED": "The report covers an earlier mechanism or attribution target.",
+    "EPOCH_CHANGED": "The report was verified against a different network epoch.",
+    "CLAIM_CHANGED": "A claim cited in the report has been revised.",
+    "MATERIAL_INVALIDATED": "A source of the report is no longer applicable.",
+    "OBSERVATION_EXPIRED": "A live observation used by the verifier has expired.",
+    "AUTHORITY_UNAVAILABLE": "Host cannot verify the report provenance. Editing arguments cannot restore it.",
+    "NOT_DELIVERED": "No confirmed delivery matches this report reference.",
+    "TARGET_MISMATCH": "This report covers another hypothesis.",
+    "PREMISE_ONLY": "This report evaluates a premise, not the complete mechanism.",
+    "NOT_INDEPENDENT": "The report lacks a completed independent full-mechanism evaluation.",
+    "NOT_SUPPORTED": "The independent evaluation did not support the mechanism.",
+    "NOT_ACCESSIBLE": "The report or its source closure is no longer available under current access.",
+    "REVIEW_REQUIRED": "Current counterevidence requires independent review before complete diagnosis.",
+}
+
 
 
 def _producer_topology(
@@ -529,8 +561,10 @@ def _report_authority(
         or not any(native_report_action(row, report) for row in journal)
     ):
         return "UNKNOWN"
+    if (report.scope_revision, report.task_revision) != (scope.revision, session.case.task.revision):
+        return "SCOPE_CHANGED"
     if not _current_subject(report, state, scope.revision, session.case.task.revision):
-        return "STALE"
+        return "MECHANISM_CHANGED"
     if pending_delivery and any(
         (hypothesis := state.hypothesis(pin.hypothesis.ref)) is None
         or hypothesis.mechanism_version != pin.mechanism_version
@@ -538,11 +572,11 @@ def _report_authority(
         or set(hypothesis.fault_targets) != set(pin.fault_targets)
         for pin in checkpoint.assignment.goal.target_bindings
     ):
-        return "STALE"
+        return "MECHANISM_CHANGED"
     epochs = tuple((old, getattr(session.epochs, field))
                    for field, old in checkpoint.epochs.model_dump().items())
     if any(old is not None and current is not None and old != current for old, current in epochs):
-        return "STALE"
+        return "EPOCH_CHANGED"
     if any(old is None or current is None for old, current in epochs):
         return "UNKNOWN"
 
@@ -551,12 +585,11 @@ def _report_authority(
         if claim is None:
             return "UNKNOWN"
         if claim.version != pin.version:
-            return "STALE"
+            return "CLAIM_CHANGED"
 
     visible = frozenset(checkpoint.visible_observation_refs)
     permissions = ReadPermissionPolicy.for_task(checkpoint.task)
     now = datetime.now(UTC)
-    cutoff = now - timedelta(seconds=checkpoint.freshness_seconds)
 
     def producer_observation(row) -> _Authority:
         if (row is None or row.case_id != case_id or row.observation_id not in visible
@@ -567,9 +600,9 @@ def _report_authority(
             permissions.check(checkpoint.task, row.request)
         except DomainError:
             return "UNKNOWN"
-        if row.collected_at < cutoff:
-            return "STALE"
-        return "CURRENT" if row.collected_at <= now else "UNKNOWN"
+        if observation_fresh(row, now):
+            return "CURRENT"
+        return "UNKNOWN" if row.collected_at > now else "OBSERVATION_EXPIRED"
 
     receipts = {
         f"receipt:{row['payload']['receipt_id']}": row["payload"]
@@ -609,10 +642,10 @@ def _report_authority(
                 continue
             origin = window["observation_id"]
             if tx.invalidations(case_id, f"ev:{origin}:raw-cli"):
-                return "STALE"
+                return "MATERIAL_INVALIDATED"
             observation = tx.observation(case_id, origin)
             status = producer_observation(observation)
-            if status == "STALE":
+            if status == "OBSERVATION_EXPIRED":
                 return status
             if status == "UNKNOWN":
                 unresolved = True
@@ -637,21 +670,21 @@ def _report_authority(
                 unresolved |= sha256(data).hexdigest() != window["slice_digest"]
         else:
             if tx.invalidations(case_id, ref):
-                return "STALE"
+                return "MATERIAL_INVALIDATED"
             row = by_evidence.get(ref)
             if row is None or pin.version != evidence_pin(row):
                 unresolved = True
                 continue
             observation = tx.observation(case_id, row.observation_id)
             status = producer_observation(observation)
-            if status == "STALE":
+            if status == "OBSERVATION_EXPIRED":
                 return status
             if status == "UNKNOWN":
                 unresolved = True
                 continue
             if row.fact.get("kind") in ROUTE_PROJECTION_KINDS:
                 if tx.invalidations(case_id, f"ev:{row.observation_id}:raw-cli"):
-                    return "STALE"
+                    return "MATERIAL_INVALIDATED"
                 blob = next((
                     raw for raw in observation.raw_output_refs
                     if raw.stream == "stdout" and raw.digest == row.fact.get("archive_digest")
@@ -699,18 +732,18 @@ def pending_report_disclosable(session, report: VerificationReport, material: Ca
 
 def independent_report_gate(
     session, hypothesis_ref: str, material: Callable, *, state=None,
-    tx: "DomainTransaction | None" = None,
+    tx: "DomainTransaction | None" = None, failures: dict[str, str] | None = None,
 ) -> tuple[set[str], set[str], bool]:
     """Combine producer authority and recipient eligibility, never exporting hidden refs."""
     store = getattr(session, "store", None)
     if tx is None and store is not None:
         with store.transaction(write=False) as read:
-            return independent_report_gate(session, hypothesis_ref, material, state=state, tx=read)
+            return independent_report_gate(session, hypothesis_ref, material, state=state, tx=read, failures=failures)
     state = session.epistemic if state is None else state
     case_id = session.case.case_id
     events = tuple(session.trace.events) if tx is None else tx.diagnosis_events(case_id)
     recipient_reports = applicable_reports(
-        session, hypothesis_ref, material, delivered=False, state=state,
+        session, hypothesis_ref, material, delivered=False, state=state, tx=tx,
     )
     recipient_by_ref = {row.report_ref: row for row in recipient_reports}
     current = []
@@ -739,27 +772,45 @@ def independent_report_gate(
         and report_delivery_record_matches(report, event["payload"])
     }
     for report in candidates.values():
+        ref = report.report_ref
+        if not ref:
+            continue
+        if ref not in delivered and report.conclusion != "REFUTED":
+            continue
         if not _is_independent(report, case_id, hypothesis_ref):
+            if failures is not None and ref in delivered:
+                if report.coverage != "FULL_MECHANISM":
+                    failures[ref] = "PREMISE_ONLY"
+                elif report.target_ref != hypothesis_ref:
+                    failures[ref] = "TARGET_MISMATCH"
+                else:
+                    failures[ref] = "NOT_INDEPENDENT"
             continue
-        recipient_can_use = recipient_by_ref.get(report.report_ref) == report
-        if report.conclusion != "REFUTED" and not (
-            report.conclusion == "SUPPORTED" and recipient_can_use
-            and report.report_ref in delivered
-        ):
-            continue
+        recipient_can_use = recipient_by_ref.get(ref) == report
         try:
             validity = _report_authority(session, tx, report, state, events) if tx else "UNKNOWN"
         except (
             DomainError, ValidationError, SQLiteError, OSError, KeyError, TypeError, ValueError,
         ):
             validity = "UNKNOWN"
-        if validity == "STALE":
+        if validity not in {"CURRENT", "UNKNOWN"}:
+            if failures is not None and ref in delivered:
+                failures[ref] = validity
             continue
         if recipient_can_use and validity == "CURRENT":
             current.append(report)
-        elif report.conclusion == "REFUTED":
-            blocked = True
+            if failures is not None and ref in delivered and report.conclusion != "SUPPORTED":
+                failures[ref] = "NOT_SUPPORTED"
+        else:
+            if failures is not None and ref in delivered:
+                failures[ref] = "AUTHORITY_UNAVAILABLE" if validity == "UNKNOWN" else "NOT_ACCESSIBLE"
+            if report.conclusion == "REFUTED":
+                blocked = True
     support, counters = proven_support(tuple(current), delivered)
+    if failures is not None:
+        for row in current:
+            if row.report_ref in delivered and row.conclusion == "SUPPORTED" and row.report_ref not in support:
+                failures[row.report_ref] = "REVIEW_REQUIRED"
     return set() if blocked else support, counters, blocked
 
 
@@ -768,16 +819,36 @@ def require_independent_reports(session, selected, refs, material, *, state=None
     if len(expected) != len(refs):
         raise ContractViolation("RCA_DUPLICATE_REPORT_REFERENCE: report_refs")
     accepted = set()
+    failures: dict[str, str] = {}
     for hypothesis_ref in selected:
+        failures.clear()
         support, refutations, blocked = independent_report_gate(
-            session, hypothesis_ref, material, state=state, tx=tx,
+            session, hypothesis_ref, material, state=state, tx=tx, failures=failures,
         )
         if not expected & support:
-            code = ("RCA_CONTESTED_MECHANISM" if refutations and not blocked
-                    else "RCA_INDEPENDENT_HVA_REPORT_REQUIRED")
+            if blocked:
+                raise ContractViolation("RCA_REPORT_AUTHORITY_UNAVAILABLE: " + _REPORT_FAILURES["AUTHORITY_UNAVAILABLE"])
+            if refutations and not support:
+                raise ContractViolation("RCA_CONTESTED_MECHANISM: " + _REPORT_FAILURES["REVIEW_REQUIRED"])
+            for ref in refs:
+                reason = failures.get(ref, "NOT_DELIVERED")
+                if len(selected) > 1 and reason == "TARGET_MISMATCH":
+                    continue
+                raise ContractViolation(f"RCA_REPORT_{reason}: {ref}. {_REPORT_FAILURES[reason]}")
+            if support:
+                raise ContractViolation(
+                    f"RCA_REPORT_CITATION_REQUIRED: Cite an eligible delivered report for {hypothesis_ref} "
+                    f"in reports. Eligible references: {', '.join(sorted(support))}."
+                )
             raise ContractViolation(
-                f"{code}: {hypothesis_ref}; cite an applicable complete HVA report"
+                f"RCA_INDEPENDENT_HVA_REPORT_REQUIRED: No independent full-mechanism support "
+                f"has been delivered for {hypothesis_ref}."
             )
         accepted |= expected & support
     if accepted != expected:
+        if len(selected) == 1:
+            ref = next(ref for ref in refs if ref not in accepted)
+            reason = failures.get(ref, "NOT_DELIVERED")
+            if reason != "TARGET_MISMATCH":
+                raise ContractViolation(f"RCA_REPORT_{reason}: {ref}. {_REPORT_FAILURES[reason]}")
         raise ContractViolation("RCA_INVALID_REPORT_REFERENCE: report_refs")

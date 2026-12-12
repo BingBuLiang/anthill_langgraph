@@ -82,7 +82,7 @@ def finalize_diagnosis(
         "role": "diagnosis.general",
         "stage": stop.failure_stage or "SETTLEMENT",
         "terminal_response": "accepted" if result else stop.terminal_response,
-        "terminal_action": formal.get("decision"),
+        "terminal_action": formal.get("decision") or stop.terminal_action,
         "interaction_error": stop.interaction_error,
         "verification_budget_used": {key.value: value for key, value in session.budget.used.items()},
         "verification_budget_limits": {key.value: value for key, value in session.budget.limits.items()},

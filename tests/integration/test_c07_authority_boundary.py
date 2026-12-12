@@ -222,7 +222,7 @@ async def test_c07_refutation_authority_is_not_the_recipient_view(tmp_path, monk
     elif condition == "recipient_denied":
         assert collected["receiver_denials"]
         assert not collected["complete_preflight"]
-        assert collected["issue"]["code"] == "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"
+        assert collected["issue"]["code"] == "RCA_REPORT_AUTHORITY_UNAVAILABLE"
         assert result.status == CaseStatus.ABSTAINED and decisions == ["abstain"]
         forbidden = (refuted["report_ref"], PRIVATE_REASON, *collected["private_refs"],
                      *(ref.removeprefix("receipt:") for ref in collected["private_refs"]))

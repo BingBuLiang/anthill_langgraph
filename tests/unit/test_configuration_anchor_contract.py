@@ -15,7 +15,7 @@ from anthill.diagnosis.general_diagnosis.native_tools import (
     bind_diagnosis_action,
     diagnosis_native_tools,
 )
-from anthill.network.config_scope import explicit_config_view
+from anthill.network.config_scope import configuration_coverage
 
 MISSING = {
     "device": "EDGE",
@@ -115,21 +115,25 @@ def test_anchor_native_schema_and_binder_agree(change, accepted):
         ),
         (b"#\nreturn\n", "global", "SCOPE_INCOMPLETE"),
         (b"interface eth0\n description first line \\\n continued\nend\n", "global", "UNSUPPORTED"),
-        (b'interface eth0\n description "<redacted>"\n!\nend\n', "global", "UNSUPPORTED"),
-        (b"interface eth0\n ---- More ----\n!\nend\n", "global", "UNSUPPORTED"),
+        (b'interface eth0\n description "<redacted>"\n!\nend\n', "global", "SCOPE_INCOMPLETE"),
+        (b"interface eth0\n ---- More ----\n!\nend\n", "global", "SCOPE_INCOMPLETE"),
         (b"interface eth0\n first\n  ambiguous\n!\nend\n", "global", "UNSUPPORTED"),
         (b"interface eth0\n shutdown\n!\nend\n", "interface eth1", "SCOPE_NOT_FOUND"),
         (b"vlan 10\nend\nvlan 20\nend\n", "global", "SCOPE_INCOMPLETE"),
     ),
 )
 def test_explicit_cli_view_boundaries(data, scope, status):
-    if status is None:
-        view = explicit_config_view(data, scope, ("frr", None, False))
+    if status == "UNSUPPORTED":
+        view = configuration_coverage(data, scope, ("frr", None, False))
+        assert view.entries is None
+        assert (view.start, view.end) == (0, len(data))
+    elif status is None:
+        view = configuration_coverage(data, scope, ("frr", None, False))
         assert view.entries == (("network", "192.0.2.0/24"),)
         assert b"exit-address-family" not in data[view.start : view.end]
     else:
         with pytest.raises(ValueError, match=status):
-            explicit_config_view(data, scope, ("vrp" if b"return" in data else "frr", None, False))
+            configuration_coverage(data, scope, ("vrp" if b"return" in data else "frr", None, False))
 
 
 @pytest.mark.parametrize(
@@ -176,7 +180,7 @@ def test_missing_guard_never_fetches_ineligible_scope(control):
     )
     read = Mock(side_effect=AssertionError("must not read even local unqualified bytes"))
     context = SimpleNamespace(
-        epochs=SimpleNamespace(config_epoch="now"), store=SimpleNamespace(read_raw_output=read)
+        epochs=SimpleNamespace(config_epoch="now"), access=None, store=SimpleNamespace(read_raw_output=read)
     )
     with pytest.raises(ReferenceIssue) as error:
         bind_missing_entry(
@@ -188,3 +192,11 @@ def test_missing_guard_never_fetches_ineligible_scope(control):
         else "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE"
     )
     read.assert_not_called()
+
+
+def test_device_prompt_does_not_hide_a_literal_or_replace_the_terminator():
+    data = b"<edge>display current-configuration\n#\nsysname edge\n#\nreturn\n<edge>"
+    view = configuration_coverage(data, "global", ("vrp", None, False))
+    assert view.entries == (("sysname", "edge"),)
+    with pytest.raises(ValueError, match="SCOPE_INCOMPLETE"):
+        configuration_coverage(data.replace(b"return\n", b""), "global", ("vrp", None, False))

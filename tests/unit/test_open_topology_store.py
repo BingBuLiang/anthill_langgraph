@@ -1,7 +1,6 @@
 """The OPEN topology variants and exact route supports share the current SQLite graph."""
 
 import sqlite3
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -13,7 +12,6 @@ from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import VersionAnchor
 from anthill.contracts.relations import (
     NetworkRelationType,
     OpenTopologyObject,
@@ -198,7 +196,7 @@ def test_new_topology_graph_reopens_from_v15_sqlite_and_v14_files_are_untouched(
         assert tx.topology(CASE) == graph
         assert tx.topology(CASE).fingerprints() == graph.fingerprints()
     with sqlite3.connect(path) as db:
-        assert db.execute("pragma user_version").fetchone() == (SCHEMA_VERSION,) == (16,)
+        assert db.execute("pragma user_version").fetchone() == (SCHEMA_VERSION,) == (17,)
 
     legacy = tmp_path / "legacy.sqlite3"
     with sqlite3.connect(legacy) as db:
@@ -207,7 +205,7 @@ def test_new_topology_graph_reopens_from_v15_sqlite_and_v14_files_are_untouched(
         db.execute("pragma user_version=14")
     before = legacy.read_bytes()
     for read_only in (True, False):
-        with pytest.raises(ContractViolation, match="version 14; expected 16"):
+        with pytest.raises(ContractViolation, match="version 14; expected 17"):
             SQLiteDomainStore(legacy, read_only=read_only)
         assert legacy.read_bytes() == before
 

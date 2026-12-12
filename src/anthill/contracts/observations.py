@@ -7,6 +7,7 @@ Case、Network、Evidence 三方共同引用，不应反向依赖任何实现层
 `anthill.evidence.observations`，并继续导出本模型以兼容既有导入路径。
 """
 
+from datetime import datetime, timedelta
 from typing import Literal, Self
 
 from pydantic import AwareDatetime, Field, model_validator
@@ -18,6 +19,17 @@ from anthill.contracts.network import ReadRequest
 OutputStream = Literal["stdout", "stderr"]
 ArchiveStatus = Literal["AVAILABLE", "EPHEMERAL", "UNAVAILABLE", "FAILED"]
 NormalizationStatus = Literal["READY", "PARTIAL", "UNSUPPORTED", "FAILED", "NOT_ATTEMPTED"]
+
+
+# Independent of model, assignment and transport timeouts.
+DYNAMIC_OBSERVATION_MAX_AGE = timedelta(minutes=10)
+
+
+def observation_fresh(row: "ObservationRecord", now: datetime) -> bool:
+    """Age policy only. Callers still check current epochs, permissions and invalidations."""
+    if row.payload.get("source") == "CTBENCH_STATIC_REPLAY":
+        return True
+    return now - DYNAMIC_OBSERVATION_MAX_AGE <= row.collected_at <= now
 
 
 class RawOutputRef(StrictModel):

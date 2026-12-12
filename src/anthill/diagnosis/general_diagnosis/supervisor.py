@@ -95,7 +95,22 @@ def _expose_native_actions(
             "evidence_access_options", "authorized_investigation",
         ):
             current["context_pack"].pop(key, None)
-        current["required_next_action"] = TERMINAL_TOOL_GUIDANCE
+        readiness = decision.get("conclusion_readiness", {})
+        no_support = not any(row.get("eligible_hva_report_refs") for row in readiness.values())
+        # An incoming REPORT may first be confirmed by this very request.
+        pending = any(row.get("delivery_status") == "UNCONFIRMED"
+                      for row in decision.get("verification_reports", ()))
+        incoming = current.get("feedback")
+        potential_support = (
+            isinstance(incoming, dict) and incoming.get("report_ref")
+            and incoming.get("coverage") == "FULL_MECHANISM" and incoming.get("status") == "SUPPORTED"
+        )
+        unavailable = no_support and not pending and not potential_support
+        current["required_next_action"] = (
+            "No independent support is available for complete. Call respond alone with a grounded "
+            "partial diagnosis, or abstain and explain the limits if no substantive finding is possible."
+            if unavailable else TERMINAL_TOOL_GUIDANCE
+        )
         if policy.get("correction_turn"):
             current["required_next_action"] += " This is the one allowed response correction."
         elif policy.get("response_correction_available"):
@@ -109,7 +124,7 @@ def _expose_native_actions(
             current["admission_feedback"] = {
                 **{key: value for key, value in issue.items()
                    if key not in {"next_step", "resubmission", "next_step_guidance"}},
-                "available_responses": ["complete", "partial", "abstain"],
+                "available_responses": ["partial", "abstain"] if unavailable else ["complete", "partial", "abstain"],
                 "resubmission": current["required_next_action"],
             }
         return
@@ -414,6 +429,7 @@ class DiagnosisStop:
     trigger: str | None = None
     terminal_response: Literal["rejected", "unavailable", "not_attempted"] = "not_attempted"
     secondary_causes: tuple[str, ...] = ()
+    terminal_action: str | None = None
 
 
 MAX_CONSECUTIVE_REJECTIONS = 6
@@ -526,6 +542,8 @@ class GeneralDiagnosisAgent:
         correction: dict[str, JsonValue] | None = None
         repeat_counts: Counter[tuple[str | None, frozenset[str]]] = Counter()
         consecutive_rejections = 0
+        last_admission_error = None
+        rejected_terminal_action = None
         settlement_trigger: str | None = None
         settlement_restore_attempted = False
         settlement_response_attempts = 0
@@ -565,12 +583,16 @@ class GeneralDiagnosisAgent:
             candidate_key: str | None = None,
         ) -> DiagnosisStop | None:
             nonlocal consecutive_rejections, correction, admission_feedback, settlement_trigger
+            nonlocal last_admission_error, rejected_terminal_action
             remaining = remaining_calls(revision + 1)
             responding = action_kind in {"RESPOND", "CONCLUDE", "PARTIAL", "ABSTAIN"}
             interaction_error = str(
                 details[0].get("code") or details[0].get("error_type") or "TERMINAL_ACTION_REJECTED"
             )
+            last_admission_error = interaction_error
             if stop_code is not None:
+                if responding:
+                    rejected_terminal_action = action_kind
                 settlement_trigger = stop_code
                 retryable = (
                     remaining > 0 and remaining_seconds() != 0
@@ -598,8 +620,20 @@ class GeneralDiagnosisAgent:
                 return DiagnosisStop(
                     code, reason, trigger=stop_code,
                     terminal_response="rejected" if responding else "not_attempted",
-                    interaction_error=interaction_error,
+                    interaction_error=interaction_error, terminal_action=rejected_terminal_action,
                 )
+            mechanical = tuple(item for item in details if item.get("responsibility", "AGENT") == "AGENT")
+            if not mechanical:
+                # Preserve the existing correction budget and ordinary investigation menu.
+                correction = {
+                    "diagnosis_revision": revision, "detail": list(details),
+                    "consecutive_rejections": consecutive_rejections,
+                    "remaining_corrections": MAX_CONSECUTIVE_REJECTIONS - consecutive_rejections,
+                    "remaining_llm_calls": remaining, "retryable": False,
+                    "next_action": "Choose an available investigation or a supported response.",
+                }
+                record_correction(correction)
+                return None
             consecutive_rejections += 1
             signature = frozenset(
                 dumps([action_kind, candidate_key, *(item.get(key) for key in (
@@ -609,7 +643,7 @@ class GeneralDiagnosisAgent:
                     (entry.get("field_path"), entry.get("invalid_refs"))
                     for entry in (item.get("invalid_fields") or []) if isinstance(entry, dict)
                 ]], sort_keys=True)
-                for item in details
+                for item in mechanical
             )
             failure = (action_kind, signature)
             prior_repeats = repeat_counts[failure]
@@ -657,11 +691,7 @@ class GeneralDiagnosisAgent:
                 "detail": list(details),
             }
             if action_blocked and action_kind is not None and not responding:
-                outcome_label = (
-                    "CONCLUDE_BLOCKED_ON_CURRENT_STATE"
-                    if action_kind == "CONCLUDE"
-                    else "ACTION_BLOCKED_ON_CURRENT_STATE"
-                )
+                outcome_label = "ACTION_BLOCKED_ON_CURRENT_STATE"
                 correction["action_outcome"] = outcome_label
                 correction["blocked_action"] = action_kind
                 if isinstance(admission_feedback, dict):
@@ -690,11 +720,7 @@ class GeneralDiagnosisAgent:
             if remaining == 0:
                 return DiagnosisStop(exhausted_calls(), reason,
                                      trigger=stop_code, terminal_response="rejected" if responding else "unavailable")
-            return DiagnosisStop((
-                "DIAGNOSIS_HOST_ADMISSION_FAILED"
-                if any(item.get("responsibility") == "HOST" for item in details)
-                else "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
-            ), reason)
+            return DiagnosisStop("DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED", reason)
 
         def exhausted_calls() -> str:
             local = case_calls()
@@ -1264,7 +1290,13 @@ class GeneralDiagnosisAgent:
                     continue
                 if str(exc) == "LLM_CASE_DEADLINE":
                     return DiagnosisStop("LLM_CASE_DEADLINE", "Diagnosis deadline reached.")
-                return DiagnosisStop(exc.code, str(exc), failure_stage=exc.stage)
+                return DiagnosisStop(
+                    exc.code, str(exc), failure_stage=exc.stage, trigger=settlement_trigger,
+                    interaction_error=last_admission_error,
+                    terminal_response="rejected" if rejected_terminal_action else "not_attempted",
+                    terminal_action=rejected_terminal_action,
+                    secondary_causes=(last_admission_error,) if last_admission_error else (),
+                )
             reasoning_issue = None
             if reasoning_call is not None:
                 index, call_id, delta = reasoning_call
@@ -1437,18 +1469,22 @@ class GeneralDiagnosisAgent:
                         "stage": "HOST_ADMISSION", "error_type": fault["code"],
                         "field_path": fault["field"], "message": fault["message"],
                         "constraint": fault["code"], "value": fault.get("reference"),
-                        "responsibility": "HOST" if fault.get("blocked") else "AGENT",
+                        "responsibility": fault["responsibility"],
                         "signature_path": sub(r"\[\d+\]", "[]", fault["field"]),
                     } for fault in faults)
-                    # Normalize list ordering for retry accounting. The response still
-                    # identifies every bad field at its original index.
-                    candidate_key = dumps({
-                        "scope": pack.investigation_scope.revision,
-                        "epochs": pack.target_epochs.model_dump(mode="json"),
-                        "reports": sorted((row.ref, row.snapshot_version)
-                                          for row in pack.epistemic_state.hypotheses),
-                        "readiness": payload.get("context_pack", {}).get("conclusion_readiness"),
-                    }, sort_keys=True)
+                    # Compare submitted parameters, never unrelated workbench/readiness projections.
+                    candidate_key = dumps(action.model_dump(mode="json"), sort_keys=True)
+                owners = {item.get("responsibility", "AGENT") for item in details}
+                if owners - {"AGENT"}:
+                    guidance = []
+                    if "HOST" in owners:
+                        guidance.append("Editing arguments cannot resolve the Host failure.")
+                    if "AGENT" in owners:
+                        guidance.append("Correct the input errors marked AGENT.")
+                    if "INVESTIGATION" in owners:
+                        guidance.append("Investigate unmet prerequisites with available tools.")
+                    guidance.append("You can submit a grounded partial diagnosis or abstain.")
+                    admission_feedback["resubmission"] = " ".join(guidance)
                 if stop_code is not None and responding and terminal_native_tool is None:
                     settlement_response_attempts += 1
                 if stop := reject(

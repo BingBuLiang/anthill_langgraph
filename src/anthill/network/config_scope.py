@@ -15,6 +15,7 @@ _ROOT_VIEW = re.compile(
 )
 _CHILD_VIEW = re.compile(rf"(?:address-family|ipv[46]-family)(?: {_WORD})+")
 _SCOPE_COMMAND = re.compile(rf"display current-configuration interface ({_WORD})")
+_DEVICE_PROMPT = re.compile(rb"(?:<[^<>\s]+>|[\w.:-]+[>#])")
 _DAEMON_VIEW = {
     "show running-config bgpd": "router bgp",
     "show running-config ospfd": "router ospf",
@@ -72,51 +73,71 @@ class ConfigView:
     path: str
     start: int
     end: int
-    entries: tuple[tuple[str, ...], ...]
+    entries: tuple[tuple[str, ...], ...] | None
 
 
-def explicit_config_view(
+def configuration_coverage(
     data: bytes,
     scope: str,
     capture: tuple[str, str | None, bool],
 ) -> ConfigView:
-    """Read only a complete cited stdout. Unknown boundary/encoding is not an empty view."""
+    """Require real source coverage. Lexical interpretation is optional."""
     grammar, restriction, projected = capture
     separator, terminator = ("#", "return") if grammar == "vrp" else ("!", "end")
+    # Check capture boundaries independently of optional lexical parsing.
+    raw_lines = [line.rstrip() for line in data.splitlines() if line.strip()]
+    if raw_lines and _DEVICE_PROMPT.fullmatch(raw_lines[-1]):
+        raw_lines.pop()
+    if not raw_lines or (not projected and (
+        raw_lines[-1] != terminator.encode() or raw_lines.count(terminator.encode()) != 1
+    )) or re.search(rb"--\s*more\s*--|\[(?:omitted|redacted)\]|<redacted>", data, re.I):
+        raise ValueError("SCOPE_INCOMPLETE")
+    coordinates = tuple(" ".join(part.split()) for part in scope.split(" / "))
+    if coordinates == ("global",):
+        coordinates = ()
+    if restriction and (
+        not coordinates or not (
+            coordinates[0] == restriction
+            or (not projected and coordinates[0].startswith(restriction + " "))
+        )
+    ):
+        raise ValueError("SCOPE_INCOMPLETE")
+    if projected:
+        roots = [line.strip() for line in data.splitlines()
+                 if line.strip() and not line.startswith((b" ", b"#", b"!"))]
+        if not restriction or roots != [restriction.encode()]:
+            raise ValueError("SCOPE_INCOMPLETE")
+    try:
+        return explicit_config_view(data, coordinates, separator, terminator)
+    except ValueError as exc:
+        if str(exc) not in {"UNSUPPORTED", "SCOPE_UNSUPPORTED"}:
+            raise
+        # This covers the capture only. No parsed subrange or empty view is asserted.
+        return ConfigView(scope, 0, len(data), None)
+
+
+def explicit_config_view(
+    data: bytes, coordinates: tuple[str, ...], separator: str, terminator: str,
+) -> ConfigView:
+    """Extract literal lines only when the view grammar is understood."""
     # These CLI forms have no implicit newline joining or quoted token normalization here.
     try:
         text = data.decode("ascii")
     except UnicodeDecodeError as exc:
         raise ValueError("UNSUPPORTED") from exc
     if (
-        not data.endswith(b"\n")
-        or any(ord(ch) < 32 and ch not in "\n\r" or ord(ch) == 127 for ch in text)
+        any(ord(ch) < 32 and ch not in "\n\r\t" or ord(ch) == 127 for ch in text)
         or "\r" in text.replace("\r\n", "")
     ):
         raise ValueError("SCOPE_INCOMPLETE")
     lines = text.splitlines(keepends=True)
-    nonempty = [line.rstrip() for line in lines if line.strip()]
-    if not nonempty or (
-        not projected and (nonempty[-1] != terminator or nonempty.count(terminator) != 1)
-    ):
-        raise ValueError("SCOPE_INCOMPLETE")
-    coordinates = tuple(" ".join(part.split()) for part in scope.split(" / "))
-    if coordinates == ("global",):
-        coordinates = ()
+    if "\t" in text:
+        raise ValueError("UNSUPPORTED")
     if coordinates and (
         not _ROOT_VIEW.fullmatch(coordinates[0])
         or any(not _CHILD_VIEW.fullmatch(part) for part in coordinates[1:])
     ):
         raise ValueError("SCOPE_UNSUPPORTED")
-    if restriction and (
-        not coordinates
-        or not (
-            coordinates[0] == restriction
-            or (not projected and coordinates[0].startswith(restriction + " "))
-        )
-    ):
-        raise ValueError("SCOPE_INCOMPLETE")
-
     entries: dict[tuple[str, ...], list[tuple[str, ...]]] = {(): []}
     spans: dict[tuple[str, ...], list[list[int]]] = {}
     stack: list[tuple[int, str, list[int]]] = []
@@ -125,6 +146,10 @@ def explicit_config_view(
     for raw in lines:
         start, offset = offset, offset + len(raw)
         stripped = raw.strip()
+        if (offset == len(data) and _DEVICE_PROMPT.fullmatch(stripped.encode("ascii"))) or (
+            start == 0 and re.fullmatch(r"<[^>]+>\s*display current-configuration(?: .*)?", stripped)
+        ):
+            continue
         if not stripped:
             continue
         if stripped == separator or stripped == terminator:
@@ -174,7 +199,7 @@ def explicit_config_view(
             stack.append((indent, header, [start, len(data)]))
 
     roots = entries[()]
-    if not roots or projected and (restriction is None or roots != [tuple(restriction.split())]):
+    if not roots:
         raise ValueError("SCOPE_INCOMPLETE")
     # Duplicate ancestors make even a unique-looking child ambiguous.
     for i in range(1, len(coordinates) + 1):

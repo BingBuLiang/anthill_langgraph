@@ -28,6 +28,7 @@ CONFIG = (
 )
 TARGET = {"match": "ENTRY_PREFIX", "tokens": ["vrrp", "vrid", "1"]}
 FAILED = {
+    "bad-locator-source": "CONFIGURATION_ANCHOR_WRONG_SOURCE",
     "present": "CONFIGURATION_ANCHOR_TARGET_PRESENT",
     "wrong-scope": "CONFIGURATION_ANCHOR_SCOPE_NOT_FOUND",
     "no-ending": "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
@@ -37,16 +38,15 @@ FAILED = {
     "unknown-token": "CONFIGURATION_ANCHOR_DESCRIPTOR_UNSUPPORTED",
     "other-port": "CONFIGURATION_ANCHOR_LOCATOR_MISMATCH",
     "wrong-device": "CONFIGURATION_ANCHOR_DEVICE_MISMATCH",
-    "uncertain": "RCA_INDEPENDENT_HVA_REPORT_REQUIRED",
+    "uncertain": "RCA_REPORT_NOT_SUPPORTED",
     "refuted": "RCA_CONTESTED_MECHANISM",
-    "no-report": "RCA_INDEPENDENT_HVA_REPORT_REQUIRED",
-    "premise-report": "RCA_INDEPENDENT_HVA_REPORT_REQUIRED",
+    "no-report": "RCA_REPORT_CITATION_REQUIRED",
+    "premise-report": "RCA_REPORT_PREMISE_ONLY",
     "neighbor-scope": "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
-    "unsupported": "CONFIGURATION_ANCHOR_UNSUPPORTED",
+    "unsupported": "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
     "proposed-row": "CONFIGURATION_ANCHOR_RANGE_MISMATCH",
     "unrelated-row": "CONFIGURATION_ANCHOR_RANGE_MISMATCH",
     "unknown-citation": "EVIDENCE_SPAN_NOT_FOUND",
-    "excerpt": "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
     "scope-truncated-origin": "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
     "commit-invalidation": "REASONING_CONTEXT_CHANGED",
 }
@@ -56,6 +56,10 @@ FAILED = {
     "scenario",
     (
         "missing",
+        "bad-locator-source",
+        "no-newline",
+        "unknown-syntax",
+        "delayed",
         "present",
         "wrong-scope",
         "no-ending",
@@ -91,6 +95,23 @@ FAILED = {
 async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
     command = CONFIG_CAPTURE
     config = CONFIG
+    if scenario == "no-newline":
+        config = "<core> display current-configuration\n" + CONFIG.rstrip()
+    if scenario == "unknown-syntax":
+        config = CONFIG.replace(" ip address", ' description "用户配置"\n ip address')
+    if scenario == "delayed":
+        from datetime import datetime, timedelta
+
+        from anthill.case import epistemic_recovery
+        from anthill.case.orchestration import read_coordinator, report_admission, verification_runner
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(days=2)
+
+        for module in (epistemic_recovery, read_coordinator, report_admission, verification_runner):
+            monkeypatch.setattr(module, "datetime", Later)
     if scenario == "present":
         config = config.replace("vrid 10", "vrid 1")
     if scenario == "duplicate":
@@ -311,6 +332,15 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
                 if scenario != "correction"
                 else "CONFIGURATION_ANCHOR_WRONG_SOURCE"
             ) in codes
+            if scenario == "wrong-scope":
+                assert "parent view" in issue["reason"]
+            if scenario == "no-report":
+                assert observed["report"] in issue["reason"]
+                assert issue["errors"][0]["responsibility"] == "AGENT"
+            if scenario == "bad-locator-source":
+                assert ("selected[0].anchor.destination", "CTBENCH_ANSWER_FIELDS") in {
+                    (row["field"], row["code"]) for row in issue["errors"]
+                }
             observed["feedback"] = issue
             if scenario != "correction":
                 return [
@@ -343,9 +373,11 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
             "fault_reason": "configuration anomaly",
             "destination": "192.0.2.1",
         }
-        if scenario == "wrong-source" or (scenario == "correction" and turn == 3):
+        if scenario in {"wrong-source", "bad-locator-source"} or (scenario == "correction" and turn == 3):
             [state] = working_windows(payload, STATE_CMD)
             anchor["evidence"] = state["evidence_ref"]
+            if scenario == "bad-locator-source":
+                anchor["destination"] = "192.0.2.0/24"
         if scenario == "wrong-scope":
             anchor["object"] = "interface Vlanif999"
         if scenario == "neighbor-scope":
@@ -448,7 +480,10 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
         assert binding.anchor_entry is None
         assert binding.scope_range is not None
         start, end = binding.scope_range
-        assert binding.span.start_byte <= start < end <= binding.span.end_byte
+        if scenario == "excerpt":
+            assert len(binding.citation_receipt_ids) >= 2
+        else:
+            assert binding.span.start_byte <= start < end <= binding.span.end_byte
         assert "Explicit " in anchor.localization
         assert binding.anchor_object == ("global" if scenario.startswith("global") else SCOPE)
         assert not committed.configuration_sources
@@ -457,7 +492,7 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
         raw = store.read_raw_output(
             archived, binding.observation_id, "stdout", byte_range=binding.scope_range
         )
-        if scenario.startswith("global"):
+        if scenario.startswith("global") or scenario == "unknown-syntax":
             assert raw.data == config.encode()
         else:
             assert raw.data.startswith(SCOPE.encode())
@@ -466,6 +501,23 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
         rebuilt = await recover(s5, fixture, result, store)
         assert rebuilt["diagnosis_result"] == committed.model_dump(mode="json")
         assert rebuilt["historical_rendered_answer"] == result.rendered_answer
+        if scenario == "delayed":
+            [audit] = rebuilt["current_epistemic"]["verification_reports"]
+            assert audit["eligible_for_rca"] and audit["delivered"]
+            from anthill.case.application import VerificationCaseApplication
+            from anthill.contracts.context_pack import ContextEpochs
+            from anthill.ctbench.session import CTBenchEnvironment
+            from anthill.network.capabilities import CapabilityRegistry
+
+            app = VerificationCaseApplication(
+                environment=CTBenchEnvironment(s5.StaticReplay(fixture.replies)),
+                domain_store=store, capabilities=CapabilityRegistry(()), allow_model_raw_output=True,
+            )
+            other = await app.recover_diagnosis(
+                result.case_id, current_epochs=ContextEpochs(config_epoch="new", state_epoch="new"),
+            )
+            [stale] = other["current_epistemic"]["verification_reports"]
+            assert stale["delivered"] and not stale["eligible_for_rca"]
     if scenario == "correction":
         decisions = []
         for path in sorted((directory / "sdk").glob("*-response.json")):

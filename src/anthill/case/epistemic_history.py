@@ -18,7 +18,7 @@ from anthill.contracts.goals import (
 )
 from anthill.knowledge.skills import SkillSessionState
 
-EPISTEMIC_SCHEMA_VERSION = 5
+EPISTEMIC_SCHEMA_VERSION = 6
 
 _EPISTEMIC_EVENT_KINDS = {
     "verification_report", "verification_interrupted",
@@ -46,11 +46,10 @@ class KnowledgeProjection(StrictModel):
 
 
 class EpistemicCommit(StrictModel):
-    schema_version: Literal[5] = EPISTEMIC_SCHEMA_VERSION
+    schema_version: Literal[6] = EPISTEMIC_SCHEMA_VERSION
     assignment: VerificationAssignment
     task: TaskContract
     epochs: ContextEpochs
-    freshness_seconds: int = Field(gt=0)
     knowledge: tuple[KnowledgeProjection, ...] = ()
     knowledge_deliveries: tuple[tuple[str, ...], ...] = ()
     visible_observation_refs: tuple[str, ...] = ()

@@ -1089,8 +1089,8 @@ class DiagnosisContextProjector:
             ("task_constraints", ("revision",)),
             ("investigation_scope", ("scope_id", "revision")),
         ):
-            for field in fields:
-                view.get(key, {}).pop(field, None)
+            for name in fields:
+                view.get(key, {}).pop(name, None)
         view["evidence_summary"] = [
             row for row in view.get("evidence_summary", ())
             if row["fact"].get("kind") not in ROUTE_PROJECTION_KINDS
@@ -1125,11 +1125,10 @@ class DiagnosisContextProjector:
                 current = applicable_reports(
                     session, hypothesis_ref, self.cognition_material, delivered=False,
                 )
+                failures: dict[str, str] = {}
                 refs, refutations, blocked_private = independent_report_gate(
-                    session, hypothesis_ref, self.cognition_material,
+                    session, hypothesis_ref, self.cognition_material, failures=failures,
                 )
-                if blocked_private:
-                    refs = set()
                 explicit_reports.update(refutations & delivered)
                 latest = next((row.report_ref for row in reversed(current) if row.report_ref in delivered), None)
                 if latest:
@@ -1137,8 +1136,11 @@ class DiagnosisContextProjector:
                 newest_support = next((row.report_ref for row in reversed(current) if row.report_ref in refs), None)
                 if newest_support:
                     explicit_reports.add(newest_support)
+                limitations = sorted(set(failures.values()) - {"TARGET_MISMATCH", "PREMISE_ONLY"})
                 view["conclusion_readiness"][hypothesis_ref] = {
                     "eligible_hva_report_refs": sorted(refs),
+                    **({"report_limitations": limitations} if not refs and limitations else {}),
+                    **({"authority_unavailable": True} if blocked_private else {}),
                     "full_mechanism_refutation_refs": sorted(refutations & delivered),
                     **({"independent_full_mechanism": "NO_APPLICABLE_REPORT_DELIVERED"}
                        if latest is None else {}),

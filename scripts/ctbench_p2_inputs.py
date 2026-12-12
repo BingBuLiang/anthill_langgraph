@@ -55,7 +55,7 @@ def recorded_fixture_db(path: Path):
         db.execute("PRAGMA query_only = ON")
         db.row_factory = Row
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in {13, SCHEMA_VERSION}:
+        if version not in {13, 14, 16, SCHEMA_VERSION}:
             raise ValueError(f"Unsupported offline fixture schema: {version}")
         yield db, version
 

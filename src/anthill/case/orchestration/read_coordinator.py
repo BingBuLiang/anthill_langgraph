@@ -3,7 +3,7 @@
 from asyncio import CancelledError
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from pydantic import JsonValue, ValidationError
 
@@ -51,7 +51,7 @@ from anthill.contracts.goals import (
 )
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.observations import ObservationRecord
+from anthill.contracts.observations import ObservationRecord, observation_fresh
 from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.cli_topology import extract_cli_topology, source_locator
@@ -101,13 +101,11 @@ class DiagnosisReadCoordinator:
         persist_material: Callable[
             [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
         ],
-        read_wall_time_seconds: int,
     ) -> None:
         self.session = session
         self.progress = progress
         self.read_gateway = read_gateway
         self.persist_material = persist_material
-        self.read_wall_time_seconds = read_wall_time_seconds
         self.raw_reads: dict[_DiagnosisReadKey, str] = {}
         self.read_evidence: dict[_DiagnosisReadKey, tuple[str, ...]] = {}
         self.read_results: dict[_DiagnosisReadKey, ReadFeedback] = {}
@@ -222,8 +220,7 @@ class DiagnosisReadCoordinator:
                 expected is None or row.payload.get(name) == expected
                 for name, expected in self.session.epochs.model_dump().items()
             )
-            and row.collected_at
-            >= datetime.now(UTC) - timedelta(seconds=self.read_wall_time_seconds)
+            and observation_fresh(row, datetime.now(UTC))
         )
 
     def committed_read_feedback(self, request: ReadRequest) -> ReadFeedback | None:

@@ -382,7 +382,7 @@ class VerificationCaseApplication:
         ) -> dict[str, JsonValue]:
             return recover_epistemic_projection(
                 tx, store, case, events, epochs=current_epochs, host_policy=self._host_policy,
-                allow_raw=self._allow_model_raw_output, freshness_seconds=self._wall_time_seconds,
+                allow_raw=self._allow_model_raw_output,
                 capabilities=self._capabilities,
                 parser_versions=frozenset({PARSER_VERSION, CONFIG_PARSER_VERSION, VRRP_PARSER_VERSION}),
             )

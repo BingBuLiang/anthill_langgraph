@@ -1,6 +1,6 @@
 """Read-only applicability and projection of a committed diagnosis."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from hashlib import sha256
 from time import perf_counter
 from types import SimpleNamespace
@@ -31,7 +31,7 @@ from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.goals import VerificationReport
 from anthill.contracts.network import READ_CLI
-from anthill.contracts.observations import ObservationRecord
+from anthill.contracts.observations import ObservationRecord, observation_fresh
 from anthill.evidence.interpreter import RAW_CLI_PARSER_VERSION
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
@@ -61,7 +61,6 @@ def recover_epistemic_projection(
     epochs: ContextEpochs | None,
     host_policy: HostPolicy | None,
     allow_raw: bool,
-    freshness_seconds: int,
     capabilities: CapabilityRegistry,
     parser_versions: frozenset[str],
 ) -> dict[str, Any]:
@@ -167,7 +166,7 @@ def recover_epistemic_projection(
     material_started = perf_counter()
     archive_issues: dict[str, str | None] = {}
 
-    def observation_issue(ref: str, horizon: int) -> str | None:
+    def observation_issue(ref: str) -> str | None:
         source = observations.get(ref)
         if source is None or source.case_id != case_id:
             return "OBSERVATION_NOT_COMMITTED"
@@ -188,7 +187,7 @@ def recover_epistemic_projection(
             return "CURRENT_EPOCH_UNCONFIRMED"
         if any(source.payload.get(key) != value for key, value in epochs.model_dump().items()):
             return "OBSERVATION_EPOCH_NOT_CURRENT"
-        if not now - timedelta(seconds=horizon) <= source.collected_at <= now:
+        if not observation_fresh(source, now):
             return "OBSERVATION_OUTSIDE_FRESHNESS_WINDOW"
         if ref not in archive_issues:
             issue = None
@@ -205,7 +204,7 @@ def recover_epistemic_projection(
 
     evidence = {row.evidence_id: row for row in historical}
 
-    def evidence_issue(ref: str, horizon: int, *, cognition_source: bool = False) -> str | None:
+    def evidence_issue(ref: str, *, cognition_source: bool = False) -> str | None:
         row = evidence.get(ref)
         if row is None or ref not in active:
             return "EVIDENCE_NOT_CURRENT"
@@ -222,7 +221,7 @@ def recover_epistemic_projection(
             and not (cognition_source and row.fact.get("kind") == VRP_TOPOLOGY_FACT)
         ):
             return "EVIDENCE_PARSER_VERSION_NOT_CURRENT"
-        return observation_issue(row.observation_id, horizon) or (
+        return observation_issue(row.observation_id) or (
             "EVIDENCE_VERSION_NOT_CURRENT" if source is None or epochs is None
             or row.version.observed_at != source.collected_at
             or (row.version.config_epoch, row.version.state_epoch)
@@ -247,7 +246,7 @@ def recover_epistemic_projection(
         def raw_material(ref: str) -> str | None:
             if (locator := source_locator(ref)) is not None:
                 origin, digest, start, end = locator
-                if observation_issue(origin, freshness_seconds) or tx.invalidations(case_id, f"ev:{origin}:raw-cli"):
+                if observation_issue(origin) or tx.invalidations(case_id, f"ev:{origin}:raw-cli"):
                     return None
                 return origin if any(
                     blob.stream == "stdout" and blob.digest == digest
@@ -262,10 +261,10 @@ def recover_epistemic_projection(
             if material is None:
                 record = evidence.get(ref)
                 return record.observation_id if record and (
-                    evidence_issue(ref, freshness_seconds, cognition_source=state.has_cognition) is None
+                    evidence_issue(ref, cognition_source=state.has_cognition) is None
                 ) else None
             origin = material.get("observation_id")
-            if not isinstance(origin, str) or observation_issue(origin, freshness_seconds):
+            if not isinstance(origin, str) or observation_issue(origin):
                 return None
             if tx.invalidations(case_id, f"ev:{origin}:raw-cli") or material.get("stream") != "stdout":
                 return None
@@ -288,7 +287,7 @@ def recover_epistemic_projection(
             | frozenset(device for inventory in inventories for device in inventory.devices), devices=(
                 case.task.readable_devices - case.task.denied_read_devices
             ) & (host_policy.readable_devices if host_policy is not None else case.task.readable_devices),
-            permits=lambda row: observation_issue(row.observation_id, freshness_seconds) is None,
+            permits=lambda row: observation_issue(row.observation_id) is None,
             invalidations=ledger.invalidations, raw_material=raw_material,
         ).citation_basis()
 
@@ -298,7 +297,7 @@ def recover_epistemic_projection(
         if ref.startswith(("span:", "receipt:")) and epochs_known and (state.has_cognition or independent_reports) and raw_material(ref):
             return ref
         if (row := evidence.get(ref)) is not None and evidence_issue(
-            ref, freshness_seconds, cognition_source=True,
+            ref, cognition_source=True,
         ) is None:
             return evidence_pin(row)
         raise ContractViolation(f"COGNITION_MATERIAL_UNAVAILABLE: {field}")
@@ -332,7 +331,8 @@ def recover_epistemic_projection(
             capabilities=capabilities, inventory=SimpleNamespace(
                 devices=devices, source_ref=inventories[-1].source_ref if inventories else None,
             ),
-            permits_relation_source=lambda row: observation_issue(row.observation_id, freshness_seconds) is None,
+            permits_relation_source=lambda row: observation_issue(row.observation_id) is None,
+            report_topology_basis=current_structure,
             allow_model_raw_output=allow_raw, skill_state=SimpleNamespace(registry=DEFAULT_SKILL_REGISTRY),
             readable_devices=lambda: original_readable,
         )

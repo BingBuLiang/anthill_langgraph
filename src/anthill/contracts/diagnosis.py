@@ -97,7 +97,7 @@ class ResponseAnchor(StrictModel):
         description="Exact existing entry/state, or null for MISSING; never invent a line for an omission.",
     )
     evidence: Text = Field(
-        description="One delivered source. MISSING requires a Span covering the complete configuration view.",
+        description="Cite one delivered source. For MISSING, cite a span of a complete configuration capture. Confirmed spans of the same stdout may jointly cover it.",
     )
     kind: Literal["CONFIGURATION", "NON_CONFIGURATION"] = "CONFIGURATION"
     fault_kind: ConfigFaultKind | None = Field(

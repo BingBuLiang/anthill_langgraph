@@ -1,4 +1,4 @@
-"""RCA selection against real v16 REPORT envelopes, proof and delivery.
+"""RCA selection against real REPORT envelopes, proof and delivery.
 
 The older unit fixture seeded a shadow REPORT body and replaced the producer
 authority check. The remaining complementary rejection controls run through
@@ -32,9 +32,9 @@ QUESTIONS = (
 
 
 @pytest.mark.parametrize("second_outcome", [
-    "SUPPORTED", "PROVISIONAL", "PARTIAL", "UNGROUNDED", "TARGET_REVISION",
+    "SUPPORTED", "PROVISIONAL", "PARTIAL", "UNGROUNDED", "TARGET_REVISION", "RATIONALE_ONLY",
 ])
-async def test_rca_checks_each_selected_mechanism_with_v16_authority(
+async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
     tmp_path, monkeypatch, second_outcome,
 ):
     refs = {}
@@ -100,18 +100,26 @@ async def test_rca_checks_each_selected_mechanism_with_v16_authority(
                 assert original.target_version == 1 and original.fault_targets == ("CE",)
                 assert original.mechanism == revised.mechanism
             require((first,), (one,))
-            with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_REPORT_REQUIRED"):
+            missing = ("RCA_REPORT_CITATION_REQUIRED"
+                       if second_outcome in {"SUPPORTED", "UNGROUNDED", "RATIONALE_ONLY"}
+                       else "RCA_INDEPENDENT_HVA_REPORT_REQUIRED")
+            with pytest.raises(ContractViolation, match=missing):
                 require((first, second), (one,))
-            with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_REPORT_REQUIRED"):
+            with pytest.raises(ContractViolation, match="RCA_REPORT_TARGET_MISMATCH"):
                 require((first,), (two,))
             with pytest.raises(ContractViolation, match="RCA_INVALID_REPORT_REFERENCE"):
                 require((first,), (one, two))
             with pytest.raises(ContractViolation, match="RCA_DUPLICATE_REPORT_REFERENCE"):
                 require((first,), (one, one))
-            if second_outcome in {"SUPPORTED", "UNGROUNDED"}:
+            if second_outcome in {"SUPPORTED", "UNGROUNDED", "RATIONALE_ONLY"}:
                 require((first, second), (one, two))
             else:
-                with pytest.raises(ContractViolation, match="RCA_INDEPENDENT_HVA_REPORT_REQUIRED"):
+                expected_error = {
+                    "PROVISIONAL": "RCA_REPORT_NOT_SUPPORTED",
+                    "PARTIAL": "RCA_REPORT_NOT_INDEPENDENT",
+                    "TARGET_REVISION": "RCA_REPORT_MECHANISM_CHANGED",
+                }[second_outcome]
+                with pytest.raises(ContractViolation, match=expected_error):
                     require((first, second), (one, two))
         checks.append("production RCA gate exercised before the terminal transaction")
         return candidate
@@ -120,6 +128,19 @@ async def test_rca_checks_each_selected_mechanism_with_v16_authority(
 
     def look():
         return tools_reply("look", {"request": inspect_stdout(refs["observation"], ENTRY)["request"]})
+
+    if second_outcome == "RATIONALE_ONLY":
+        from anthill.case.orchestration.context_projector import DiagnosisContextProjector
+
+        model_input = DiagnosisContextProjector.model_input
+
+        def fold_reports(projector, context):
+            view = model_input(projector, context)
+            if stages["gda"] == 5:
+                view.pop("verification_reports", None)
+            return view
+
+        monkeypatch.setattr(DiagnosisContextProjector, "model_input", fold_reports)
 
     def reply(request):
         assert request.url.host == "fixture.invalid"
@@ -188,12 +209,21 @@ async def test_rca_checks_each_selected_mechanism_with_v16_authority(
                 "target_hypotheses": [hypotheses[index]["version_ref"]], "focus_devices": ["CE"],
                 "question": QUESTIONS[index], "rationale": "Compare the candidate with the evidence.",
             })
+        if turn == 5 and second_outcome == "RATIONALE_ONLY":
+            return tools_reply("revise", {
+                "ref": hypotheses[1]["version_ref"],
+                "rationale": "The same peer policy remains the subject after checking the import rule.",
+            })
+        if turn == 6 and second_outcome == "RATIONALE_ONLY":
+            assert not payload["context_pack"].get("verification_reports")
+            readiness = payload["context_pack"]["conclusion_readiness"][refs["subjects"][1]]
+            assert readiness["eligible_hva_report_refs"] == [refs["reports"][1]]
         if turn == 5 and second_outcome == "TARGET_REVISION":
             return tools_reply("revise", {
                 "ref": hypotheses[1]["version_ref"], "fault_targets": ["ISP"],
                 "rationale": "The previous fault attribution is no longer the selected target.",
             })
-        assert turn == (6 if second_outcome == "TARGET_REVISION" else 5)
+        assert turn == (6 if second_outcome in {"TARGET_REVISION", "RATIONALE_ONLY"} else 5)
         return tools_reply("abstain", {"reason": "This fixture does not request a final RCA."})
 
     def provider(request):
@@ -208,7 +238,7 @@ async def test_rca_checks_each_selected_mechanism_with_v16_authority(
         raise errors[0]
     assert result.diagnostic_decision == "abstain", result.termination
     assert stages == {
-        "gda": 6 if second_outcome == "TARGET_REVISION" else 5,
+        "gda": 6 if second_outcome in {"TARGET_REVISION", "RATIONALE_ONLY"} else 5,
         "hva": [2, 3 if second_outcome == "UNGROUNDED" else 2],
     }
     assert len(checks) == 1

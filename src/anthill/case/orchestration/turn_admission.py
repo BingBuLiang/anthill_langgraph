@@ -166,8 +166,11 @@ class TurnAdmissionService:
         reason = str(exc)
         if reason in {"MODEL_CASE_CONTEXT_CHANGED", "TOPOLOGY_CONTEXT_CHANGED"}:
             self.session.decision_conflict = True
+        changed = reason.endswith(("_CHANGED", "_UNSYNCHRONIZED"))
         issue = {
             "stage": "HOST_ADMISSION", "code": reason.partition(":")[0], "reason": reason,
+            **({"responsibility": "HOST", "reason": reason + ". Host snapshot changed. Editing parameters cannot restore it."}
+               if changed else {}),
             **(exc.feedback() if isinstance(exc, ReferenceIssue) else {}),
             **(extra or {}),
         }

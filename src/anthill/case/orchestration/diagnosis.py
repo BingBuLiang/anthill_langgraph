@@ -145,7 +145,7 @@ async def run_diagnosis(
             trace.append("settlement_budget_opened", {}, commit=session.persist_budget)
     progress = ProgressAndStallTracker(session, lambda: projector.read_relation_projection())
     read_coordinator = DiagnosisReadCoordinator(
-        session, progress, read_gateway, persist_material, read_wall_time_seconds,
+        session, progress, read_gateway, persist_material,
     )
 
     session.start()

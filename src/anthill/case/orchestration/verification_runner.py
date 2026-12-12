@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from functools import partial
 from ipaddress import ip_address
 from json import dumps
@@ -100,7 +100,7 @@ from anthill.contracts.goals import (
     VerificationReport,
 )
 from anthill.contracts.network import READ_CLI, ReadRequest
-from anthill.contracts.observations import ObservationRecord, OutputStream
+from anthill.contracts.observations import ObservationRecord, OutputStream, observation_fresh
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.scopes import InvestigationTarget
 from anthill.diagnosis.agents.native_tools import project_topology_material
@@ -227,14 +227,13 @@ class VerificationRunner:
     ) -> tuple[str, ...]:
         session = self.session
         now = datetime.now(UTC)
-        cutoff = now - timedelta(seconds=self.read_coordinator.read_wall_time_seconds)
         captures = {row.observation_id: row for row in session.committed_observations}
         accepted = []
         for ref in cues:
             row = captures.get(ref)
             request = row.request if row is not None else None
             if (
-                row is None or request is None or not cutoff <= row.collected_at <= now
+                row is None or request is None or not observation_fresh(row, now)
                 or session.access is None
                 or not session.access.archived_stdout_hint(ref, include_incomplete=True)
             ):
@@ -865,11 +864,7 @@ class _VerificationAssignmentSession:
 
     def observation_is_fresh(self, row: ObservationRecord, now: datetime | None = None) -> bool:
         now = self.host.now() if now is None else now
-        return (
-            now - timedelta(seconds=self.runner.read_coordinator.read_wall_time_seconds)
-            <= row.collected_at
-            <= now
-        )
+        return observation_fresh(row, now)
 
     def visible_rows(self) -> tuple[ObservationRecord, ...]:
         session = self.runner.session
@@ -1969,7 +1964,6 @@ class _VerificationAssignmentSession:
             assignment=self.assignment,
             task=session.case.task,
             epochs=session.epochs,
-            freshness_seconds=self.runner.read_coordinator.read_wall_time_seconds,
             knowledge=tuple(
                 KnowledgeProjection.capture(item)
                 for item in self.verifier_skills.historical_slices()

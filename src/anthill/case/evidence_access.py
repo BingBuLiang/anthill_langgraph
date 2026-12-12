@@ -695,6 +695,15 @@ class EvidenceAccess:
             return tuple(identity for _, _, identity in coverage)
         return ()
 
+    def complete_stdout_receipts(self, row: ObservationRecord, ref: RawOutputRef) -> tuple[str, ...]:
+        """Cover one immutable stdout using only this actor's applicable, confirmed windows."""
+        bounds = (0, ref.captured_bytes)
+        spans, _ = self._receipt_coverage(row, ref, bounds)
+        spans = [part for part in spans if part[2] in self._substantive_receipts]
+        if self._range_gaps(bounds, spans):
+            return ()
+        return tuple(identity for _, _, identity in spans)
+
     def citation_receipts(self, ref: str, field: str) -> tuple[str, ...]:
         """Capture this actor's receipt at citation time, after the material gate."""
         if ref.startswith("receipt:"):

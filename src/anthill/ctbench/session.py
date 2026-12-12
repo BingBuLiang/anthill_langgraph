@@ -18,7 +18,7 @@ from anthill.ctbench.client import CTBenchClient
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
-from anthill.network.config_scope import explicit_config_view
+from anthill.network.config_scope import configuration_coverage
 from anthill.network.containerlab import LabSnapshot
 from anthill.network.output_session import OutputSession
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
@@ -221,13 +221,13 @@ class CTBenchSession:
                 # adapter; never disclose the underlying full HTTP capture to the actor.
                 original = text.encode()
                 try:
-                    view = explicit_config_view(
+                    view = configuration_coverage(
                         original, f"interface {SCOPED_INTERFACE}", ("vrp", None, False),
                     )
                 except ValueError:
                     pass
                 else:
-                    complete_view = original[view.start:view.end] == projection[0].encode()
+                    complete_view = view.entries is not None and original[view.start:view.end] == projection[0].encode()
             if projection is None:
                 text = None
                 error = "CTBENCH_INTERFACE_CAPTURE_MISSING"

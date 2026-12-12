@@ -85,7 +85,7 @@ def runtime_metrics(events):
 def _recorded_replay_inputs(path: Path, case_id: str):
     """Use the committed historic fixture as inputs, not as a modern graph store."""
     with recorded_fixture_db(path) as (db, version):
-        if version == 13:
+        if version in {13, 14, 16}:
             [(record,)] = db.execute("SELECT payload FROM cases WHERE case_id = ?", (case_id,))
             observations = tuple(ObservationRecord.model_validate_json(payload) for (payload,) in db.execute(
                 "SELECT payload FROM observations WHERE case_id = ? ORDER BY rowid", (case_id,),
@@ -296,6 +296,7 @@ async def replay(args):
         result = await _diagnose(
             args, case, target, config, environment, f"case:stabilization-q{case.question_number}:",
             scoping_limits=scoping_limits, stage_transport=TraceBinding(),
+            case_deadline_enabled=not getattr(args, "no_case_deadline", False),
         )
     dump(args.run_dir / "result.json", result.model_dump(mode="json"))
     with target.transaction(write=False) as tx:

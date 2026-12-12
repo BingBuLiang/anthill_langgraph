@@ -86,8 +86,7 @@ def test_host_access_reuses_current_exact_capture_without_broadening_scope(tmp_p
         tx.create(case)
         tx.append_observation(observation)
     work = object.__new__(_VerificationAssignmentSession)
-    work.runner = SimpleNamespace(session=SimpleNamespace(case=case, epochs=ContextEpochs(config_epoch="v1")),
-        read_coordinator=SimpleNamespace(read_wall_time_seconds=60))
+    work.runner = SimpleNamespace(session=SimpleNamespace(case=case, epochs=ContextEpochs(config_epoch="v1")))
     work.host = SimpleNamespace(now=lambda: datetime.now(UTC),
         investigation_scope=lambda assignment: assignment.granted_scope,
         permits_observation=lambda assignment, candidate: candidate == request)
@@ -144,7 +143,7 @@ def test_explicit_goal_handoff_resolves_observation_and_keeps_guards(tmp_path, k
     session = SimpleNamespace(case=case, store=store, epochs=ContextEpochs(config_epoch="v1"),
         ledger=SimpleNamespace(active_for_case=lambda case_id: (evidence,) if case_id == case.case_id else ()))
     work = object.__new__(_VerificationAssignmentSession)
-    work.runner = SimpleNamespace(session=session, read_coordinator=SimpleNamespace(read_wall_time_seconds=60))
+    work.runner = SimpleNamespace(session=session)
     work.host = SimpleNamespace(now=lambda: datetime.now(UTC),
         investigation_scope=lambda assignment: assignment.granted_scope,
         permits_observation=lambda assignment, candidate: candidate == request)

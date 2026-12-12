@@ -81,6 +81,8 @@ async def test_q37_stalled_prefix_can_submit_a_grounded_response(
         archive=archive, run_dir=directory,
         model=sdk_record(archive, prefix, "request")["body"]["model"],
         stop_after=prefix, continuation=continuation, disable_query_reuse=False,
+        # This offline fixture tests NO_PROGRESS settlement regardless of replay machine load.
+        no_case_deadline=True,
         capture_root=ROOT / "CTBench_question/37",
     )
     if prefix == 20:
@@ -91,6 +93,24 @@ async def test_q37_stalled_prefix_can_submit_a_grounded_response(
         with pytest.raises(ValueError, match=r"Request 14: role order changed"):
             await replay(command)
         return
+    # This prefix predates typed HANDOFF. Preserve its limitations without promoting
+    # historical free text to a sourced statement or recreating old production semantics.
+    import run_p3_stabilization_replay as transport
+
+    def recorded_input(directory, index, direction):
+        record = sdk_record(directory, index, direction)
+        if direction == "response":
+            for call in record["body"]["choices"][0]["message"].get("tool_calls", ()):
+                function = call["function"]
+                if function["name"] == "handoff":
+                    old = json.loads(function["arguments"])
+                    function["arguments"] = json.dumps({
+                        "handoff_readiness": "PARTIAL",
+                        "limitations": [*old["limitations"], *old["unresolved"]],
+                    })
+        return record
+
+    monkeypatch.setattr(transport, "sdk_record", recorded_input)
     result = await replay(command)
     assert result.diagnostic_decision == decision
     assert result.termination["trigger"] == "NO_PROGRESS"

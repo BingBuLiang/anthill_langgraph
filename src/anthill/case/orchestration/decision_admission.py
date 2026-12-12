@@ -15,7 +15,7 @@ from anthill.case.policies.fault_targets import (
     ensure_decision_fault_target,
     ensure_hypothesis_fault_targets,
 )
-from anthill.case.presentation import requested_destination, scoring_line, scoring_locators
+from anthill.case.presentation import scoring_line, scoring_locators
 from anthill.case.references import ReferenceIssue, canonical_ref
 from anthill.contracts.cognition import BoundRef
 from anthill.contracts.context_pack import ContextEpochs
@@ -42,7 +42,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     PartialAction,
 )
 from anthill.network.capabilities import READ_DEVICE_CONFIG
-from anthill.network.config_scope import captured_config_view, explicit_config_view
+from anthill.network.config_scope import captured_config_view, configuration_coverage
 from anthill.network.raw_outputs import RawOutputError
 
 
@@ -216,13 +216,6 @@ def config_object_matches(name: str, header: str) -> bool:
     return family in {"interface", "route-map"} and bool(identifier) and name == identifier.split()[0]
 
 
-# These are literal grammar heads, not protocol facts or equivalent/effective commands.
-_CONFIG_ENTRY_HEADS = frozenset({
-    "acl", "access-list", "address-family", "interface", "ip", "ipv4-family", "ipv6",
-    "ipv6-family", "nat", "neighbor", "network", "no", "ospf", "ospf6", "packet-filter",
-    "port", "route-map", "router", "security-policy", "shutdown", "switchport",
-    "traffic-filter", "undo", "vlan", "vrf", "vrrp",
-})
 _QUALIFIED_PREFIXES = frozenset({
     ("ip", "address"), ("ip", "route"), ("ip", "route-static"), ("ipv6", "route"),
     ("ipv6", "route-static"), ("router", "bgp"), ("router", "ospf"), ("vrrp", "vrid"),
@@ -251,48 +244,52 @@ def bind_missing_entry(
         or len(stdout) != 1 or source.status is not ObservationStatus.SUCCEEDED
         or source.truncated or source.error_code or not binding.citation_receipt_ids
         or stdout[0].capture_complete is not True or stdout[0].truncated
-        or not 0 < stdout[0].captured_bytes == span.end_byte or span.start_byte != 0
+        or stdout[0].captured_bytes <= 0
     ):
         raise issue("SCOPE_INCOMPLETE", "evidence",
                     "Cite one confirmed-delivered, complete stdout of a supported unfiltered "
                     "configuration view. An excerpt, empty result or failed capture is not enough.")
+    blob = stdout[0]
+    if span.start_byte == 0 and span.end_byte == blob.captured_bytes:
+        receipts = binding.citation_receipt_ids
+    else:
+        access = session.access
+        receipts = access.complete_stdout_receipts(source, blob) if access else ()
+    if not receipts:
+        raise issue("SCOPE_INCOMPLETE", "evidence",
+                    "Confirmed spans leave gaps in this stdout. Complete its coverage before claiming absence.")
     assert session.store is not None
-    raw = session.store.read_raw_output(
-        session.case, span.observation_id, "stdout", byte_range=(span.start_byte, span.end_byte),
+    data = session.store.raw_outputs(session.case.case_id).read_capture(
+        blob.digest, blob.captured_bytes, account=lambda _: None,
     )
-    if sha256(raw.data).hexdigest() != span.slice_digest:
+    if span.blob_digest != blob.digest or sha256(data[span.start_byte:span.end_byte]).hexdigest() != span.slice_digest:
         raise ContractViolation("DECISION_ANCHOR_ARCHIVE_INTEGRITY")
+    for identity in receipts:
+        receipt = session.access.receipts[identity]
+        if sha256(data[receipt.start:receipt.end]).hexdigest() != receipt.slice_digest:
+            raise ContractViolation("DECISION_ANCHOR_ARCHIVE_INTEGRITY")
     try:
-        scope = explicit_config_view(raw.data, anchor.object, capture)
+        scope = configuration_coverage(data, anchor.object, capture)
     except ValueError as exc:
         code = str(exc)
-        guidance = {
-            "SCOPE_INCOMPLETE": "Cite complete output for this exact scope, not a neighboring view.",
-            "SCOPE_NOT_FOUND": "Name an existing parent view; describe the missing object in expected_spec.",
-            "SCOPE_AMBIGUOUS": "The view is not unique; cite an unambiguous source.",
-            "SCOPE_UNSUPPORTED": "Use a supported exact configuration view coordinate.",
-            "UNSUPPORTED": "This capture has unsupported syntax or unclear view boundaries.",
-        }
-        raise issue(code, "object", guidance[code]) from None
+        if code == "SCOPE_INCOMPLETE":
+            raise issue(code, "evidence",
+                        "The capture is incomplete or restricted to another view. A complete source is required.") from None
+        if code in {"SCOPE_NOT_FOUND", "SCOPE_AMBIGUOUS"}:
+            raise issue(code, "object", "Identify a unique existing parent view for the missing entry.") from None
+        raise
     spec = anchor.expected_spec
     assert spec is not None
     tokens = spec.tokens
     if (
-        tokens[0] not in _CONFIG_ENTRY_HEADS
-        or any(token.lower() in {"any", "unknown", "placeholder", "example", "todo", "tbd"}
+        any(token.lower() in {"unknown", "placeholder", "todo", "tbd"}
                for token in tokens)
-        or (tokens[0] in {"no", "undo"} and (
-            len(tokens) < 3 or tokens[1] not in _CONFIG_ENTRY_HEADS - {"no", "undo"}
-        ))
-        or (len(tokens) == 1 and (spec.match == "ENTRY_PREFIX" or tokens[0] not in {
-            "shutdown", "switchport",
-        }))
+        or (len(tokens) == 1 and spec.match == "ENTRY_PREFIX")
         or (tokens[:2] in _QUALIFIED_PREFIXES and len(tokens) < 3)
-        or (scope.path != "global" and tokens[0] in {"interface", "router", "ospf", "vlan"})
     ):
         raise issue("DESCRIPTOR_UNSUPPORTED", "expected_spec",
                     "Name the explicit entry or an identifying command prefix with literal tokens.")
-    for entry in scope.entries:
+    for entry in scope.entries or ():
         subject = entry[:len(tokens)] if spec.match == "ENTRY_PREFIX" else entry
         if subject == tokens:
             raise issue("TARGET_PRESENT", "expected_spec",
@@ -307,10 +304,10 @@ def bind_missing_entry(
     # interface itself is instead addressed by its exact name in the global descriptor.
     if scope.path == "global" and tokens[0] == "interface" and len(tokens) == 2:
         interface = tokens[1]
-    if anchor.fault_port and (not interface or anchor.fault_port.casefold() != interface.casefold()):
+    if anchor.fault_port and interface and anchor.fault_port.casefold() != interface.casefold():
         raise issue("LOCATOR_MISMATCH", "fault_port",
                     "Use the interface identified by the configuration scope or explicit missing target.")
-    return scope, interface
+    return scope, interface, receipts
 
 
 def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, field: str):
@@ -349,7 +346,8 @@ def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, fie
     scope_name = anchor.object
     contribution = anchor.entry
     if anchor.fault_kind == "MISSING":
-        scope, interface = bind_missing_entry(session, anchor, binding, source, field)
+        scope, interface, receipts = bind_missing_entry(session, anchor, binding, source, field)
+        binding = binding.model_copy(update={"citation_receipt_ids": receipts})
         scope_name = scope.path
         scope_range = (scope.start, scope.end)
         spec = anchor.expected_spec
@@ -444,9 +442,6 @@ def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, fie
                 )
             if not anchor.fault_port:
                 normalized = normalized.model_copy(update={"fault_port": interface})
-        if locators.keys() == {"destination-IP"} and not anchor.destination:
-            if destination := requested_destination(session.case.task):
-                normalized = normalized.model_copy(update={"destination": destination})
     return normalized, binding.model_copy(update={
         "anchor_object": scope_name,
         "anchor_entry": anchor.entry, "fault_kind": anchor.fault_kind,
@@ -469,10 +464,10 @@ def admit_response(
     errors: list[dict] = []
     unchecked: list[dict] = []
 
-    def error(field, code, message, *, blocked=False, reference=None):
+    def error(field, code, message, *, blocked=False, reference=None, responsibility="AGENT"):
         errors.append({
             "field": field, "code": code, "message": message, "blocked": blocked,
-            **({"repair": message} if not blocked else {}),
+            "responsibility": responsibility,
             **({"reference": reference} if reference else {}),
         })
 
@@ -489,17 +484,29 @@ def admit_response(
                     ("OUTSIDE_SCOPE", "Use a reference within the current Case authorization."),
                 ) if exc.code.endswith(suffix)), exc.guidance,
             )
+            missing = exc.code in {"CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE", "CONFIGURATION_ANCHOR_STALE"}
+            if exc.code.startswith("CONFIGURATION_ANCHOR_"):
+                message = exc.guidance
             error(exc.field, exc.code, message, reference=exc.ref,
-                  blocked=exc.code.endswith("OUTSIDE_SCOPE"))
+                  blocked=missing or exc.code.endswith("OUTSIDE_SCOPE"),
+                  responsibility="INVESTIGATION" if missing else "AGENT")
         except PermissionDenied as exc:
             error(field, str(exc).partition(":")[0], str(exc), blocked=True)
         except ContractViolation as exc:
             code = str(exc).partition(":")[0]
             if isinstance(exc, RawOutputError) or code == "DECISION_ANCHOR_ARCHIVE_INTEGRITY":
                 raise
-            error(field, code, str(exc), blocked=code in {
-                "RCA_CONTESTED_MECHANISM", "RCA_INDEPENDENT_HVA_REPORT_REQUIRED",
-            })
+            if code == "RCA_REPORT_AUTHORITY_UNAVAILABLE":
+                owner = "HOST"
+            elif code in {"RCA_CONTESTED_MECHANISM", "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"} or (
+                code.startswith("RCA_REPORT_") and code not in {
+                    "RCA_REPORT_TARGET_MISMATCH", "RCA_REPORT_NOT_DELIVERED", "RCA_REPORT_CITATION_REQUIRED",
+                }
+            ):
+                owner = "INVESTIGATION"
+            else:
+                owner = "AGENT"
+            error(field, code, str(exc), blocked=owner != "AGENT", responsibility=owner)
         return None
 
     def hypothesis(ref, field):
@@ -558,10 +565,7 @@ def admit_response(
                 field, bind_response_anchor, projector, item.anchor, canonical_ref(item.hypothesis), field,
             )
             if output is not None and output.fault_reasons_by_locator:
-                if anchor is not None or not scoring_locators(output, item.anchor.fault_reason):
-                    check(field, scoring_line, anchor[0] if anchor else item.anchor, output, field)
-                else:
-                    unchecked.append({"field": f"{field}.locator", "reason": "Anchor binding failed."})
+                check(field, scoring_line, anchor[0] if anchor else item.anchor, output, field)
 
             for report_index, ref in enumerate(item.reports):
                 if ref in adopted:
@@ -650,7 +654,8 @@ def admit_response(
             path = f"contradictions[{index}]"
             if row.disposition == "DECISIVE":
                 error(f"{path}.disposition", "RCA_DECISIVE_CONTRADICTION",
-                      "A decisive unresolved contradiction blocks complete diagnosis.", blocked=True)
+                      "A decisive unresolved contradiction blocks complete diagnosis.",
+                      blocked=True, responsibility="INVESTIGATION")
             basis_bindings.extend(citations(row.evidence_refs, f"{path}.evidence_refs"))
     elif partial:
         for index, ref in enumerate(action.hypotheses):
