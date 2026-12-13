@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from anthill.host.budget import BudgetLedger
 from anthill.case.orchestration import scoping_runner
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.case.orchestration.dynamic_scoping import _handoff_evidence_card
+from anthill.workbench.scoping import handoff_evidence_card
 from anthill.contracts.enums import BudgetResource, NextAction
 from anthill.contracts.scoping import ScopingGoal, InitialScopingHandoff
 from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
@@ -28,17 +28,17 @@ def test_handoff_card_is_only_a_bounded_index_of_applicable_resident_evidence():
     invalid = [stale, base | {"evidence_ref": "E2", "text_lossy": True},
                base | {"evidence_ref": "E3", "stream": "stderr"},
                base | {"evidence_ref": "E4", "text": ""}]
-    assert _handoff_evidence_card(invalid, "Which route is reported?") is None
+    assert handoff_evidence_card(invalid, "Which route is reported?") is None
 
     valid = [base | {"evidence_ref": f"E{i}"} for i in range(5, 14)]
-    card = _handoff_evidence_card([*invalid, valid[0], *valid], "Which route is reported?")
+    card = handoff_evidence_card([*invalid, valid[0], *valid], "Which route is reported?")
     assert card["question"] == "Which route is reported?"
     assert card["delivered"] == [{
         "device": "CE", "command": "show ip route",
         "source_refs": ["E5", "E6", "E7", "E8", "E9", "E10"],
     }]
     assert "receipt:" not in str(card) and "test observation" not in str(card)
-    assert _handoff_evidence_card(valid, "长" * 769)["question"] == "Use the original user task and its scope above."
+    assert handoff_evidence_card(valid, "长" * 769)["question"] == "Use the original user task and its scope above."
 
 
 def test_scoping_availability_accounts_for_case_usage_and_parent_protection_once():
@@ -112,7 +112,7 @@ def test_diagnosis_delegation_is_an_exclusive_continue_action():
 
 
 def test_unrelated_relation_cannot_answer_a_structural_goal():
-    from anthill.case.orchestration.dynamic_scoping import build_scoping_result
+    from anthill.communication.scoping import build_scoping_result
     from anthill.contracts.claims import ObjectRef
     from anthill.contracts.enums import ObjectType
     from anthill.contracts.relations import (
@@ -147,7 +147,7 @@ def test_unrelated_relation_cannot_answer_a_structural_goal():
             topology_refs=("topology:edge:example",),
             relevant_topology=relation.source_object.identity["device"] == "CE",
             observation_operations={}, new_evidence=(),
-            new_spans=(), budget_used={}, allow_raw=True, local_access_available=True,
+            new_spans=(), budget_used={},
         )
     assert result(link("OTHER")).outcome != "ANSWERED"
     assert result(link("CE")).outcome == "ANSWERED"

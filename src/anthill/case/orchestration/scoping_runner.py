@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from asyncio import CancelledError
-from collections import defaultdict, deque
 from collections.abc import Callable, Collection
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -20,9 +19,9 @@ from anthill.evidence.selection import _epoch_match
 from anthill.host.budget import ACCESS_RESOURCES
 from anthill.network.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
-from anthill.case.orchestration.dynamic_scoping import (
-    RESULT_RELATION_LIMIT, build_scoping_result, investigate_structure,
-)
+from anthill.case.orchestration.dynamic_scoping import investigate_structure
+from anthill.communication.scoping import build_scoping_result
+from anthill.workbench.scoping import initial_handoff_refs
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.communication.delivery import combine_source_proofs
 from anthill.evidence.disclosure import material_digest
@@ -81,7 +80,6 @@ from anthill.contracts.scoping import (
     ScopingRawCoverage,
     ScopingResult,
     ScopingRemoval,
-    TopologyEdgeDetail,
 )
 from anthill.contracts.topology_update import StructuralAssertion
 from anthill.host.exceptions import ModelCallFailed
@@ -93,104 +91,12 @@ from anthill.agents.scoping.agent import ModelScopingAgent
 from anthill.evidence.ledger import InvalidationKind, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
 from anthill.network.cli_topology import source_locator
-from anthill.topology.pool import TopologyPool
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.raw_outputs import RawOutputError
 from anthill.topology.query import (
     TopologySelection, original_report_proof,
 )
-
-
-def _initial_handoff_refs(
-    graph: TopologyPool,
-    candidates: Collection[str],
-    current: Collection[str],
-    goal: ScopingGoal,
-    footprint: Collection[str],
-    committed: Collection[str],
-    delivered: Collection[str],
-    *, task_edges: tuple[TopologyEdgeDetail, ...] = (),
-    focus_nodes: Collection[str] = (), research: bool = False,
-) -> tuple[str, ...]:
-    """Select complete relationship bundles from the current authorized projection."""
-    nodes = graph.nodes.keys() & current
-    edges = {
-        ref: edge for ref, edge in graph.edges.items()
-        if ref in candidates and ref in current and all(node in nodes for node in edge.node_refs)
-    }
-    anchors = {graph.node_id(obj) for obj in goal.known_objects} & nodes
-    seed_devices = set(goal.boundary_devices)
-    focus = set(footprint)
-    devices = {ref: graph.nodes[ref].object.identity.get("device") for ref in nodes}
-
-    # This is distance in the accepted relationship set for selection priority,
-    # not adjacency, forwarding, or a claim that a path exists.
-    neighbors: dict[str, set[str]] = defaultdict(set)
-    for edge in edges.values():
-        if isinstance(edge.target, str):
-            neighbors[edge.source].add(edge.target)
-            neighbors[edge.target].add(edge.source)
-    distance = dict.fromkeys(
-        (ref for ref, device in devices.items() if device in seed_devices or ref in anchors), 0,
-    )
-    queue = deque(distance)
-    while queue:
-        ref = queue.popleft()
-        for next_ref in neighbors[ref]:
-            if next_ref not in distance:
-                distance[next_ref] = distance[ref] + 1
-                queue.append(next_ref)
-
-    selected: dict[str, None] = {}
-
-    def take(bundle: tuple[str, ...]) -> None:
-        missing = tuple(ref for ref in dict.fromkeys(bundle) if ref not in selected)
-        if research or len(selected) + len(missing) <= RESULT_RELATION_LIMIT:
-            selected.update(dict.fromkeys(missing))
-
-    # Use the same current, task-relative rows as the Workbench. A reported
-    # target needs no fictional canonical owner. A resolved interpretation
-    # also carries its present binding(s) and their real endpoint identities.
-    for detail in task_edges:
-        ref = detail.id
-        if ref not in edges:
-            continue
-        related = tuple(dict.fromkeys((ref, *detail.binding_refs, *((detail.resolves,) if detail.resolves else ()))))
-        if any(key not in current or key not in graph.edges
-               or any(node not in nodes for node in graph.edges[key].node_refs) for key in related):
-            continue
-        take(tuple(value for key in related for value in (key, *graph.edges[key].node_refs)))
-    if research:
-        for ref in sorted((anchors | set(focus_nodes) | set(committed)) & nodes & candidates,
-                          key=graph.semantic_key):
-            take((ref,))
-        return tuple(selected)
-
-    def edge_rank(ref: str) -> tuple:
-        edge = edges[ref]
-        return (
-            min(distance.get(node, len(nodes)) for node in edge.node_refs),
-            all(devices[node] not in focus for node in edge.node_refs),
-            ref not in committed,
-            ref not in delivered,
-            graph.semantic_key(ref),
-        )
-
-    pertinent = (
-        ref for ref, edge in edges.items()
-        if any(
-            node in distance or devices[node] in focus for node in edge.node_refs
-        )
-    )
-    for ref in sorted(pertinent, key=edge_rank):
-        edge = edges[ref]
-        take((ref, *edge.node_refs))
-    for ref in sorted(nodes.intersection(candidates),
-                      key=lambda ref: (ref not in anchors, devices[ref] not in seed_devices,
-                                       devices[ref] not in focus, graph.semantic_key(ref))):
-        take((ref,))
-    return tuple(selected)
 
 
 @dataclass
@@ -495,7 +401,6 @@ class _ScopingPass:
             allowed_operations=session.case.task.allowed_operations
             - session.case.task.denied_operations,
         )
-        self.read_limitations: list[str] = []
         self.delivered_evidence: set[str] = set()
         self.target_epochs = session.epochs
 
@@ -623,7 +528,7 @@ class _ScopingPass:
             case_revision=successor.revision,
             scope_revision=session.scope.revision,
             topology_refs=(
-                _initial_handoff_refs(
+                initial_handoff_refs(
                     session.network_context, handoff_topology, refs, self.goal,
                     session.scope.observation_targets, self.topology_refs, self.delivered_topology,
                     task_edges=handoff_view.edges if handoff_view else (),
@@ -639,9 +544,6 @@ class _ScopingPass:
             new_evidence=new_evidence,
             new_spans=new_spans,
             budget_used=used,
-            allow_raw=session.allow_model_raw_output,
-            local_access_available=self.child_access is not None,
-            read_limitations=tuple(self.read_limitations),
             delivered_material=delivered_material is not None,
         )
 
@@ -1989,16 +1891,11 @@ class _ScopingPass:
             }
         if observation.status is not ObservationStatus.SUCCEEDED:
             reason = observation.error_code or observation.status.value
-            self.read_limitations.append(reason)
             return False, {
                 "stage": "HOST_ADMISSION",
                 "code": reason.partition(":")[0],
                 "reason": reason,
             }
-        if observation.operation == READ_CLI and not any(
-            ref.stream == "stdout" and ref.captured_bytes for ref in observation.raw_output_refs
-        ):
-            self.read_limitations.append("RAW_CLI_EMPTY_STDOUT")
         after = self.relation_projection()
         updates: dict[str, JsonValue] = {}
         if admitted.reused_from is None:

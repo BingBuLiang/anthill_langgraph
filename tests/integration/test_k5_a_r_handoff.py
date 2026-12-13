@@ -32,8 +32,8 @@ from test_structural_assertions_k4 import (
 
 from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration import context_projector
-from anthill.case.orchestration.dynamic_scoping import RESULT_RELATION_LIMIT
-from anthill.case.orchestration.scoping_runner import _initial_handoff_refs
+from anthill.communication.scoping import RESULT_RELATION_LIMIT
+from anthill.workbench.scoping import initial_handoff_refs
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.relations import OpenTopologyRelation, TopologySource
@@ -94,7 +94,7 @@ def test_initial_bundles_include_two_hop_relation_and_never_split():
     all_refs = graph.nodes.keys() | graph.edges.keys()
 
     def select(current):
-        return _initial_handoff_refs(graph, all_refs, current, goal, ("SEED",), chain, ())
+        return initial_handoff_refs(graph, all_refs, current, goal, ("SEED",), chain, ())
 
     result = select(all_refs)
     assert len(result) == RESULT_RELATION_LIMIT

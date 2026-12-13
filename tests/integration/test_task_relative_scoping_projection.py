@@ -14,7 +14,7 @@ from pydantic_core import to_json
 from anthill.workbench.context_pack import build_context_pack
 from anthill.evidence.topology_sources import topology_source_lookup
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
-from anthill.case.orchestration.scoping_runner import _initial_handoff_refs
+from anthill.workbench.scoping import initial_handoff_refs
 from anthill.topology.versions import present_topology_versions
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus, ReadFeedback
@@ -138,7 +138,7 @@ async def test_authorized_historical_cuts_in_mock_http(tmp_path, run, first, las
         seen.append(event)
     assert len(matrix) == 9
     current = selection.citation_basis().keys()
-    covered = _initial_handoff_refs(graph, acquired | set(topo["id"] for topo in old["nodes"]),
+    covered = initial_handoff_refs(graph, acquired | set(topo["id"] for topo in old["nodes"]),
                                     current, goal, scope.observation_targets, set(), set(),
                                     task_edges=pack.topology.edges, focus_nodes=(), research=True)
     assert edge.id in covered and set(edge.node_refs) <= set(covered)

@@ -11,6 +11,7 @@ from sqlite3 import Error as SQLiteError
 from pydantic import JsonValue, ValidationError
 
 from anthill.workbench import working_set
+from anthill.workbench.scoping import device_connections, handoff_evidence_card, present_parser_updates
 from anthill.workbench.history_projection import initial_tool_history
 from anthill.host.loop import run_agent_turns, invoke_native
 from anthill.host.session import RoleSession
@@ -28,7 +29,6 @@ from anthill.contracts.observations import OutputStream
 from anthill.contracts.scoping import (
     ScopingGoal,
     ScopingInspectEvidence,
-    ScopingResult,
     InitialScopingHandoff,
     DirectedScopingReturn,
     ScopingReturnTrigger,
@@ -68,11 +68,9 @@ from anthill.infrastructure.agent_backends.model_debug import (
     scoping_assertion_private_bound,
 )
 from anthill.knowledge.skills import SkillSessionState
-from anthill.network.cli_topology import source_locator
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
-RESULT_RELATION_LIMIT = 16
 _EVIDENCE_BUDGET_ERRORS = {
     f"{resource.value}_EXHAUSTED": resource
     for resource in (
@@ -86,7 +84,6 @@ _ASSERTION_SCHEMA = StructuralAssertionArguments.model_json_schema()
 _ASSERTION_ITEM_SCHEMA = {
     **_ASSERTION_SCHEMA["properties"]["assertions"]["items"], "$defs": _ASSERTION_SCHEMA["$defs"],
 }
-_PARSER_UPDATE_EXAMPLES = 4
 
 
 def _scoping_issue(
@@ -150,52 +147,6 @@ def _invalid_assertion(index: int, error: ValueError) -> StructuralAssertionOutc
     )
 
 
-def _present_parser_updates(updates: dict, basis: dict, observation_id: str) -> dict:
-    """Small discovery hints for real current updates, not a second topology view."""
-    result = {}
-
-    def derived_here(source: dict) -> bool:
-        if source.get("origin") != "OBSERVATION_DERIVED":
-            return False
-        if observation_id in source.get("observation_refs", ()):
-            # Edge query support resolves evidence IDs to authorized Observation roots.
-            return True
-        return any(
-            ref in (observation_id, f"observation:{observation_id}")
-            or ((locator := source_locator(ref)) is not None and locator[0] == observation_id)
-            for ref in source.get("refs", source.get("material_refs", ()))
-        )
-
-    for group, mode, ref_field in (
-        ("nodes", "GET_NODE", "node_ref"), ("edges", "GET_RELATION_DETAIL", "relation_ref"),
-    ):
-        if not (raw := updates.get(group)):
-            continue
-        samples = []
-        for ref in raw["refs"]:
-            if (row := basis.get(ref)) is None:
-                continue
-            kind = row.get("object", {}).get("object_type") if group == "nodes" else row.get("relation_type")
-            if not isinstance(kind, str) or kind == "OPEN":
-                continue
-            fields = {
-                field for field, sources in row.get("attribute_sources", {}).items()
-                if fullmatch(r"[a-z][a-z0-9_]{0,47}", field) and any(derived_here(s) for s in sources)
-            }
-            if not fields and not any(derived_here(source) for source in row.get("sources", ())):
-                continue
-            samples.append({"id": ref, "category": kind, "fields": sorted(fields)[:_PARSER_UPDATE_EXAMPLES]})
-        if samples:
-            # Favor useful typed facts over generic anchors when the producer recorded both.
-            samples.sort(key=lambda item: (item["category"] == "DEVICE", not item["fields"]))
-            result[group] = {
-                **({"count": raw["count"]} if len(samples) == len(raw["refs"]) else {}),
-                "examples": samples[:_PARSER_UPDATE_EXAMPLES],
-                "query": {"tool": "explore", "mode": mode, "ref_field": ref_field},
-            }
-    return result
-
-
 def _issue_code(feedback: JsonValue | None) -> str | None:
     if isinstance(feedback, dict):
         code = feedback.get("code")
@@ -227,78 +178,6 @@ def _return_only_input(trigger: ScopingReturnTrigger, *, directed: bool = False)
             "A PARTIAL handoff may report unresolved premises and limitations without sources."
         ),
     }
-
-
-def _handoff_evidence_card(windows: Sequence[dict], question: str | None) -> dict | None:
-    """Offer the existing handoff using only sources present in this request."""
-    entries: dict[tuple[str, str], dict] = {}
-    seen: set[str] = set()
-    for row in windows:
-        ref = row.get("evidence_ref")
-        if (
-            not isinstance(ref, str) or not ref or ref in seen
-            or row.get("stream") != "stdout" or row.get("text_lossy")
-            or row.get("epoch_match") != EpochMatch.MATCH.value
-            or not row.get("text") or not row.get("device")
-        ):
-            continue
-        seen.add(ref)
-        device = row["device"]
-        command = row.get("command") or row.get("operation") or ""
-        entry = entries.setdefault((device, command), {"device": device, "source_refs": []})
-        if command:
-            entry["command"] = command
-        entry["source_refs"].append(ref)
-        if len(seen) == 6:
-            break
-    if not entries:
-        return None
-    return {
-        "question": (
-            question if question and len(question.encode("utf-8")) <= 768
-            else "Use the original user task and its scope above."
-        ),
-        "delivered": list(entries.values()),
-        "available_actions": (
-            "If these references already answer the assigned question, use handoff now "
-            "and distinguish configured declarations, captured state, and what the evidence "
-            "cannot establish. No topology update has to succeed first. If the question remains "
-            "materially unanswered and evidence is obtainable, use observe or look for that missing material."
-        ),
-    }
-
-
-def _device_connections(graph: dict) -> list[dict]:
-    """Index a few visible connections by device, not a second set of graph facts."""
-    relevant = {"ROUTE_NEXT_HOP", "PHYSICAL_LINK", "NEIGHBOR_REPORTED",
-                "REFERENCE_BINDING", "REPORTED_CONNECTIVITY"}
-    edges = {edge["id"]: edge for edge in graph.get("edges", ()) if edge["relation_type"] in relevant}
-    devices: dict[str, dict] = {}
-
-    def add(endpoint: dict, field: str, ref: str) -> None:
-        device = endpoint.get("identity", {}).get("device")
-        if not device or (device not in devices and len(devices) >= 4):
-            return
-        entry = devices.setdefault(device, {"device": device})
-        refs = entry.setdefault(field, [])
-        if len(refs) < 4 and ref not in refs:
-            refs.append(ref)
-
-    # Reserve slots for task-ranked unresolved pairs before indexing background.
-    # A candidate target is not an endpoint of the recorded route relation.
-    for row in graph.get("reference_associations", ()):
-        if edge := edges.get(row["report_ref"]):
-            add(edge["source_object"], "relation_refs", edge["id"])
-            for match in row["matches"]:
-                add(match["endpoint"], "candidate_for", edge["id"])
-    for edge in edges.values():
-        for endpoint in (edge["source_object"], edge["target_object"]):
-            add(endpoint, "relation_refs", edge["id"])
-    for node in graph.get("nodes", ()):
-        obj = node["object"]
-        if obj["object_type"] == "INTERFACE" and obj["identity"].get("device") in devices:
-            add(obj, "interface_refs", node["id"])
-    return list(devices.values())
 
 
 def _removal_rejected(feedback: dict) -> None:
@@ -733,7 +612,7 @@ async def investigate_structure(
                             if basis is None:
                                 select = getattr(access, "relations", None)
                                 basis = select().citation_basis() if select is not None else {}
-                            summary = _present_parser_updates(updates, basis, body["observation_id"])
+                            summary = present_parser_updates(updates, basis, body["observation_id"])
                             if summary:
                                 body["committed_parser_updates"] = summary
                             parser_disclosures.append((message, body))
@@ -780,7 +659,7 @@ async def investigate_structure(
 
                     def encode(windows: list[dict]) -> list[dict]:
                         view_topology = current["context_pack"].get("topology", {})
-                        if include_connections and (groups := _device_connections(view_topology)):
+                        if include_connections and (groups := device_connections(view_topology)):
                             view_topology["device_connections"] = groups
                         else:
                             view_topology.pop("device_connections", None)
@@ -895,7 +774,7 @@ async def investigate_structure(
                     )
                     if initial and not terminal and validate_handoff is not None and task_message is not None:
                         question = loads(task_message["content"]).get("original_user_task")
-                        card = _handoff_evidence_card(windows, question)
+                        card = handoff_evidence_card(windows, question)
                         if card:
                             view = current["context_pack"]
                             view["current_delivery_for_assigned_question"] = card
@@ -1705,51 +1584,3 @@ async def investigate_structure(
     result = await run_agent_turns(role_session, turn)
     assert result is not None
     return result
-
-
-def build_scoping_result(
-    *,
-    delegation_id: str,
-    goal: ScopingGoal | None,
-    returned: InitialScopingHandoff | DirectedScopingReturn | None,
-    stop_reason: str,
-    model_calls: int,
-    case_revision: int,
-    scope_revision: int,
-    topology_refs: tuple[str, ...],
-    observation_operations: dict[str, str],
-    new_evidence: tuple[str, ...],
-    new_spans: tuple[str, ...],
-    budget_used: dict[str, int],
-    allow_raw: bool,
-    local_access_available: bool,
-    read_limitations: tuple[str, ...] = (),
-    relevant_topology: bool = False,
-    research_topology: bool = False,
-    delivered_material: bool = False,
-    return_trigger: ScopingReturnTrigger | None = None,
-) -> ScopingResult:
-    references = tuple(dict.fromkeys(topology_refs))
-    spans = tuple(dict.fromkeys(new_spans))
-    evidence = tuple(dict.fromkeys(new_evidence))
-    observations = tuple(observation_operations)
-    material = bool(relevant_topology or references or (returned is not None and delivered_material))
-    answered = relevant_topology and (
-        isinstance(returned, InitialScopingHandoff) and returned.handoff_readiness == "SUFFICIENT"
-    )
-    return ScopingResult(
-        delegation_id=delegation_id, goal=goal,
-        outcome=(
-            "ANSWERED" if answered
-            else "PARTIAL" if material
-            else "BLOCKED"
-        ),
-        stop_reason=stop_reason, return_trigger=return_trigger, case_revision=case_revision,
-        scope_revision=scope_revision,
-        model_calls=model_calls,
-        physical_reads=budget_used.get(BudgetResource.NETWORK_READ.value, 0),
-        evidence_accesses=budget_used.get(BudgetResource.EVIDENCE_ACCESS.value, 0),
-        budget_used=budget_used,
-        observation_refs=observations, evidence_refs=evidence, span_refs=spans,
-        topology_refs=references if research_topology else references[:RESULT_RELATION_LIMIT],
-    )
