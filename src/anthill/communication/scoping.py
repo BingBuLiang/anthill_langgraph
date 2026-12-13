@@ -2,8 +2,11 @@
 
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 
+from pydantic import TypeAdapter, ValidationError
+
 from anthill.communication.messages import (
     SCOPING_ROLE, AgentEndpoint, CommunicationAction, HandoffEnvelope, RequestEnvelope,
+    ContextStatement, NonBlank, UnresolvedPremise,
     ReportEnvelope, ScopingHandoffPayload, ScopingReportPayload, ScopingRequestPayload,
     communication_message_id, root_task_ref,
 )
@@ -200,3 +203,79 @@ def bind_scoping_return(
     if changes:
         result = ScopingResult.model_validate(result.model_dump() | changes)
     return result, envelope
+
+
+def screen_initial_handoff(
+    arguments: dict, *, refresh: Callable[[], None], resolve: Callable[[str], tuple[str, str | None]],
+) -> tuple[dict | None, dict]:
+    """Preserve authored readiness and keep or reject an entire independent entry."""
+    fields = {
+        "network_context": TypeAdapter(ContextStatement),
+        "functional_dependencies": TypeAdapter(ContextStatement),
+        "unresolved_premises": TypeAdapter(UnresolvedPremise),
+        "limitations": TypeAdapter(NonBlank),
+    }
+    # Unrecognized top-level fields, list shape or readiness remain ordinary
+    # envelope errors; never make them disappear by filtering.
+    if (arguments.keys() - (fields.keys() | {"handoff_readiness"})
+            or arguments.get("handoff_readiness") not in ("PARTIAL", "SUFFICIENT")
+            or any(field in arguments and not isinstance(arguments[field], list) for field in fields)):
+        return arguments, {}
+    refresh()
+    screened = {"handoff_readiness": arguments["handoff_readiness"]}
+    accepted: dict[str, list[int]] = {}
+    issues = []
+    for section, adapter in fields.items():
+        approved, indices = [], []
+        for i, value in enumerate(arguments.get(section, ())):
+            path = f"{section}[{i}]"
+            try:
+                entry = adapter.validate_python(value)
+            except ValidationError as exc:
+                loc = exc.errors(include_input=False, include_context=False, include_url=False)[0]["loc"]
+                safe_loc = "".join(
+                    f"[{p}]" if isinstance(p, int) else f".{p}" if p in {
+                        "source_refs", "statement", "epistemic_status", "premise", "impact_on_diagnosis",
+                    } else "" for p in loc
+                )
+                issues.append({"field_path": path + safe_loc, "code": "INVALID_HANDOFF_ENTRY",
+                               "suggestion": "Correct or omit this complete entry."})
+                continue
+            if section == "limitations":
+                approved.append(entry)
+                indices.append(i)
+                continue
+            refs = []
+            for j, ref in enumerate(entry.source_refs):
+                canonical, code = resolve(ref)
+                if code is not None:
+                    issues.append({"field_path": f"{path}.source_refs[{j}]", "code": code,
+                                   "suggestion": (
+                                       "Use the supporting window's evidence_ref, a current delivered "
+                                       "fact, or a versioned node or edge; not an observation or receipt "
+                                       "locator. If unsupported, revise or omit the whole entry."
+                                   )})
+                    break
+                refs.append(canonical)
+            else:
+                approved.append(entry.model_dump(mode="json") | {"source_refs": refs})
+                indices.append(i)
+        screened[section] = approved
+        if indices:
+            accepted[section] = indices
+    if not issues:
+        return screened, {}
+    feedback = {
+        "code": issues[0]["code"], "handoff_issues": issues[:16],
+        "rejected_entries": len(issues),
+        "accepted_indices": {field: indices[:32] for field, indices in accepted.items()},
+        "accepted_counts": {field: len(indices) for field, indices in accepted.items()},
+    }
+    core = bool(screened["network_context"] or screened["functional_dependencies"])
+    if (not core and (screened["handoff_readiness"] == "SUFFICIENT"
+                      or not screened["unresolved_premises"])):
+        return None, {**feedback, "reason": (
+            "No eligible sourced context or dependency remains. A partial return can state "
+            "specific unresolved premises; only the Agent can change its readiness."
+        )}
+    return screened, feedback
