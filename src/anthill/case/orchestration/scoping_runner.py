@@ -21,7 +21,9 @@ from anthill.host.budget import ACCESS_RESOURCES
 from anthill.network.inventory import DeviceCapabilityApplicability
 from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.host.scoping_execution import investigate_structure
-from anthill.communication.scoping import build_scoping_result, require_scoping_replay_identity, scoping_request
+from anthill.communication.scoping import (
+    bind_scoping_return, build_scoping_result, require_scoping_replay_identity, scoping_request,
+)
 from anthill.workbench.scoping import initial_handoff_refs, scoping_model_input
 from anthill.host.scoping_budget import ScopingLimits, scoping_availability, scoping_usage
 from anthill.communication.delivery import combine_source_proofs
@@ -44,7 +46,6 @@ from anthill.communication.messages import (
     AgentEndpoint, CommunicationAction, HandoffEnvelope, ReportEnvelope, RequestEnvelope,
     ContextStatement, NonBlank, ScopingHandoffPayload, ScopingReportPayload, ScopingRequestPayload,
     UnresolvedPremise,
-    communication_message_id, root_task_ref,
 )
 from anthill.contracts.context_pack import (
     ContextPack,
@@ -472,7 +473,6 @@ class _ScopingPass:
             if value > initial_usage.get(name, 0)
         }
         remaining = self.runner.model_calls_remaining()
-        successor = session.case
         research_topology = self.initial and self.runner.session.wide_initial_topology
         handoff_view = self.child_pack(for_handoff=True).topology if research_topology else None
         result = build_scoping_result(
@@ -482,7 +482,7 @@ class _ScopingPass:
             stop_reason=stop_reason,
             return_trigger=trigger,
             model_calls=used.get(BudgetResource.LLM_CALL.value, 0),
-            case_revision=successor.revision,
+            case_revision=session.case.revision,
             scope_revision=session.scope.revision,
             topology_refs=(
                 initial_handoff_refs(
@@ -513,44 +513,10 @@ class _ScopingPass:
                 ),
             })
 
-        envelope = None
-        if isinstance(returned, InitialScopingHandoff):
-            assert self.handoff_action is not None
-            cognition = ScopingHandoffPayload.model_validate(returned.model_dump(exclude={"kind"}))
-            if self.runner.scoping_only:
-                result = ScopingResult.model_validate(result.model_dump() | {
-                    "local_payload": cognition, "handoff_admission_partial": self.handoff_partial,
-                })
-            else:
-                receiver = session.general_endpoint
-                if receiver is None:
-                    raise ContractViolation("SCOPING_HANDOFF_RECEIVER_UNAVAILABLE")
-                sender = AgentEndpoint(role=SCOPING_ROLE)
-                envelope = HandoffEnvelope(
-                    message_id=communication_message_id("HANDOFF", session.case.case_id, sender, self.handoff_action),
-                    sender=sender, receiver=receiver, case_ref=session.case.case_id,
-                    task_ref=root_task_ref(session.case.case_id, session.case.task.revision),
-                    case_revision=successor.revision, scope_revision=session.scope.revision, payload=cognition,
-                )
-                result = ScopingResult.model_validate(result.model_dump() | {
-                    "communication_ref": envelope.message_id, "handoff_admission_partial": self.handoff_partial,
-                })
-
-        if self.request is not None:
-            result = ScopingResult.model_validate(result.model_dump() | {"request_ref": self.request.message_id})
-            if isinstance(returned, DirectedScopingReturn):
-                assert self.handoff_action is not None
-                envelope = ReportEnvelope(
-                    message_id=communication_message_id(
-                        "REPORT", session.case.case_id, self.request.receiver, self.handoff_action,
-                    ),
-                    sender=self.request.receiver, receiver=self.request.sender,
-                    case_ref=session.case.case_id, task_ref=self.request.task_ref,
-                    correlation_ref=self.request.message_id,
-                    case_revision=successor.revision, scope_revision=session.scope.revision,
-                    payload=ScopingReportPayload.model_validate(returned.model_dump(exclude={"kind"})),
-                )
-                result = ScopingResult.model_validate(result.model_dump() | {"communication_ref": envelope.message_id})
+        result, envelope = bind_scoping_return(
+            result, returned, case=session.case, action=self.handoff_action, request=self.request,
+            receiver=session.general_endpoint, local_only=self.runner.scoping_only, partial=self.handoff_partial,
+        )
 
         def persist_result(tx: DomainTransaction) -> None:
             if tx.get(session.case.case_id) != session.case:
@@ -589,7 +555,6 @@ class _ScopingPass:
         )
         if envelope is not None:
             session.roles[envelope.sender.role].note_message(envelope)
-        session.case = successor
         if isinstance(envelope, ReportEnvelope):
             self.runner.report_authority[envelope.message_id] = self.authorize_directed_report
         if isinstance(envelope, ReportEnvelope) and self.parent is None:

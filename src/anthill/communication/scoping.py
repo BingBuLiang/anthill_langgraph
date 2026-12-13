@@ -4,7 +4,8 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 
 from anthill.communication.messages import (
     SCOPING_ROLE, AgentEndpoint, CommunicationAction, HandoffEnvelope, RequestEnvelope,
-    ScopingRequestPayload, communication_message_id, root_task_ref,
+    ReportEnvelope, ScopingHandoffPayload, ScopingReportPayload, ScopingRequestPayload,
+    communication_message_id, root_task_ref,
 )
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import BudgetResource
@@ -152,3 +153,50 @@ def require_scoping_replay_identity(prior: object, request: RequestEnvelope) -> 
         or prior.scope_revision != request.scope_revision
     ):
         raise ContractViolation("COMMUNICATION_ACTION_CONFLICT")
+
+
+def bind_scoping_return(
+    result: ScopingResult, returned: InitialScopingHandoff | DirectedScopingReturn | None, *,
+    case: CaseRecord, action: CommunicationAction | None, request: RequestEnvelope | None,
+    receiver: AgentEndpoint | None, local_only: bool, partial: bool,
+) -> tuple[ScopingResult, HandoffEnvelope | ReportEnvelope | None]:
+    """Only an actual authored return creates a message. A local handoff stays local."""
+    envelope = None
+    changes = {}
+    if request is not None:
+        changes["request_ref"] = request.message_id
+    if isinstance(returned, InitialScopingHandoff):
+        if request is not None or result.goal is None:
+            raise ContractViolation("SCOPING_HANDOFF_CONTEXT_MISMATCH")
+        if action is None:
+            raise ContractViolation("SCOPING_RETURN_ACTION_REQUIRED")
+        cognition = ScopingHandoffPayload.model_validate(returned.model_dump(exclude={"kind"}))
+        changes["handoff_admission_partial"] = partial
+        if local_only:
+            changes["local_payload"] = cognition
+        else:
+            if receiver is None:
+                raise ContractViolation("SCOPING_HANDOFF_RECEIVER_UNAVAILABLE")
+            sender = AgentEndpoint(role=SCOPING_ROLE)
+            envelope = HandoffEnvelope(
+                message_id=communication_message_id("HANDOFF", case.case_id, sender, action),
+                sender=sender, receiver=receiver, case_ref=case.case_id,
+                task_ref=root_task_ref(case.case_id, case.task.revision),
+                case_revision=result.case_revision, scope_revision=result.scope_revision, payload=cognition,
+            )
+    elif isinstance(returned, DirectedScopingReturn):
+        if request is None or not isinstance(request.payload, ScopingRequestPayload) or request.case_ref != case.case_id:
+            raise ContractViolation("SCOPING_REQUEST_UNAVAILABLE")
+        if action is None:
+            raise ContractViolation("SCOPING_RETURN_ACTION_REQUIRED")
+        envelope = ReportEnvelope(
+            message_id=communication_message_id("REPORT", case.case_id, request.receiver, action),
+            sender=request.receiver, receiver=request.sender, case_ref=case.case_id, task_ref=request.task_ref,
+            correlation_ref=request.message_id, case_revision=result.case_revision, scope_revision=result.scope_revision,
+            payload=ScopingReportPayload.model_validate(returned.model_dump(exclude={"kind"})),
+        )
+    if envelope is not None:
+        changes["communication_ref"] = envelope.message_id
+    if changes:
+        result = ScopingResult.model_validate(result.model_dump() | changes)
+    return result, envelope
