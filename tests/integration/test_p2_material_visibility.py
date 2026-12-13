@@ -340,7 +340,7 @@ async def test_gda_optionally_delegates_and_hva_returns_bounded_report(tmp_path,
     assert_confirmed_wire(result, store, material_ranges(verifier[0]), "assignment:")
 
 
-async def test_confirmed_search_coverage_resets_stall_only_once(tmp_path, monkeypatch):
+async def test_search_coverage_is_counted_once_on_confirmed_delivery(tmp_path, monkeypatch):
     monkeypatch.setitem(ROLE_RAW_TURN_BYTES, "general", 128)
     install_captures(monkeypatch, {OSPF: b"present " * 16 + b"\nUnseen line\n"})
     calls = []
@@ -378,8 +378,13 @@ async def test_confirmed_search_coverage_resets_stall_only_once(tmp_path, monkey
     [stop] = events(result, "diagnosis_stopped")
     assert stop["trigger"] == "ABSTAIN"
     assert stop["stop_code"] == "ABSTAIN"
+    # The fourth SDK call requests the search. Only its successor carries the result.
+    assert not any("Unseen" in row["text"] for row in material_ranges(calls[3]))
+    [found] = [row for row in material_ranges(calls[4]) if "Unseen" in row["text"]]
+    assert (found["start_byte"], found["end_byte"], found["text"]) == (129, 141, "Unseen line\n")
     fresh = [row for row in events(result, "evidence_window_delivered")
-             if row["invocation"] == "diagnosis:3"]
+             if row["invocation"] == "diagnosis:4"]
+    assert [(row["start_byte"], row["end_byte"]) for row in fresh] == [(129, 141)]
     assert sum(row["new_coverage_bytes"] for row in fresh) == len(b"Unseen line\n")
     assert sum(row["new_coverage_bytes"] for row in events(result, "evidence_window_delivered")) == 140
     assert len(events(result, "diagnosis_read")) == 1
@@ -563,7 +568,7 @@ async def test_hva_closing_delivers_formal_report(
         persisted = project_report_audit_events(tx, result.case_id, journal)
         assert len(tx.observations(result.case_id)) == 1
     assert sum(row["kind"] == "verification_assignment" for row in persisted) == 1
-    [report] = [row["payload"] for row in persisted if row["kind"] == "verification_report"]
+    reports = [row["payload"] for row in persisted if row["kind"] == "verification_report"]
     deliveries = [row["payload"] for row in persisted if row["kind"] == "verification_report_delivered"]
     failures = events(result, "verification_model_failure")
     if rationale_case.endswith("exhausted"):
@@ -579,9 +584,17 @@ async def test_hva_closing_delivers_formal_report(
         else:
             assert len(failures) == 1
     if not should_deliver:
-        assert not deliveries and report.get("report_ref") is None
+        assert not reports and not deliveries
+        [interrupted] = [row["payload"] for row in journal if row["kind"] == "verification_interrupted"]
+        assert interrupted["primitive"] == received["primitive"] == "STATUS"
+        assert interrupted["execution_outcome"] == received["execution_outcome"] == "FAILED"
+        assert interrupted["request_ref"] == received["request_ref"]
+        assert interrupted["assignment_ref"] == received["assignment_ref"]
+        assert interrupted["stop_reason"] == received["stop_reason"] == closing_reason
+        assert received["interaction_error"] == failures[-1]["code"]
         assert received.get("report_ref") is None and received.get("status") is None
         return
+    [report] = reports
     [delivered] = deliveries
     assert report["report_ref"] == received["report_ref"] == delivered["report_ref"]
     assert report["closing_reason"] == closing_reason
