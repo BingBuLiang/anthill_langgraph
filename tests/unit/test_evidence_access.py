@@ -1422,3 +1422,15 @@ def test_only_matching_confirmed_ranges_retire_receiver_handoff(archive):
     session.permits_raw = None
     send(session, "finish", read(session, oid, 0, 6), read(session, oid, 12, len(data)))
     assert not unread_handoffs(pending, coverage=session.stdout_coverage)
+
+
+def test_topology_delta_counts_delivery_not_candidate_queries():
+    working = working_set.WorkingSet(None)
+    view = {"nodes": [{"id": "device:ce", "attributes": {"label": "CE"}}]}
+    assert working.topology_delta(view)
+    assert working.topology_delta(view)
+    assert not working.topology_delta({**view, "status": "OMITTED"}, confirm=True)
+    assert working.topology_delta(view, confirm=True)
+    assert not working.topology_delta({"node": view["nodes"][0]})
+    assert working.topology_delta({"node": {"id": "device:ce", "attributes": {"label": "changed"}}})
+    assert working_set.WorkingSet(None).topology_delta(view)

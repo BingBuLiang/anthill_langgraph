@@ -8,6 +8,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.session import RoleSession
 from anthill.knowledge.skills import SkillRegistry, SkillSessionState
 from anthill.workbench.projection import material_ranges
+from anthill.workbench.working_set import WorkingSet
 from anthill.host.budget import BudgetLedger
 from anthill.workbench.scoping import scoping_model_input
 from anthill.host.scoping_execution import (
@@ -250,6 +251,7 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
         def __init__(self):
             self.receipts = []
             self.pending = None
+            self.working_set = WorkingSet(None)
         def available(self, _): return 100
         def remaining(self): return {}
         def authorize_wire(self, payload, results):
@@ -266,7 +268,6 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
         def spans(self, **_): return ()
         def confirm_topology_versions(self, view):
             assert not view.get("edges") and not view.get("nodes")
-        def topology_progress(self, *_, **__): return False
         def delivered(self, *_): pass
         def archived_stdout_hint(self, oid, **_):
             return {"observation_ids": [oid], "stream": "stdout", "captured_bytes": 6000}

@@ -42,7 +42,7 @@ from anthill.contracts.observations import ObservationRecord, OutputStream, RawO
 from anthill.contracts.relations import ReferenceAssociations
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.relations import RouteObservation
-from anthill.topology.inspection import inspect_topology, topology_content_keys
+from anthill.topology.inspection import inspect_topology
 from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
 from anthill.evidence.ledger import InvalidationKind
 from anthill.workbench.working_set import WorkingSet
@@ -149,7 +149,7 @@ class EvidenceAccess:
         self._staged_spans: dict[str, EvidenceSpan] = {}
         self._cursors: dict[str, tuple[str, int, int, tuple[str, ...]]] = {}
         self._verified_archive_stamps: dict[tuple[str, OutputStream, str], tuple[int, ...]] = {}
-        self._presented: set[tuple[object, ...]] = set()
+        self._delivered_projections: set[tuple[object, ...]] = set()
         self._feedback: dict[str, JsonValue] | None = None
         self._feedback_origin: tuple[str, EvidenceAction, str, int] | None = None
         self._feedback_raw_ref: RawOutputRef | None = None
@@ -1026,7 +1026,7 @@ class EvidenceAccess:
         if fact is None:
             return 0
         marker = ("route_projection", self.case().task.revision, fact["evidence_id"])
-        if marker in self._presented or marker in self._principal_coverage["projections"]:
+        if marker in self._delivered_projections or marker in self._principal_coverage["projections"]:
             return 0
         return self._projection_size(feedback)
 
@@ -1756,7 +1756,7 @@ class EvidenceAccess:
                 if stamp is not None and self._query_stamp(action) == stamp:
                     return {**feedback, "remaining": self.remaining()}
                 result = self._topology(inner, key, offset)
-                result["new_knowledge"] = self.topology_progress(result)
+                result["new_knowledge"] = self.working_set.topology_delta(result)
                 if not result["new_knowledge"] and inner.mode != "LIST_COMMANDS":
                     result["meaning"] = "This query added no new topology. Use the returned structure where applicable."
             else:
@@ -1914,7 +1914,7 @@ class EvidenceAccess:
         new_refs = []
         if (fact := self._projected_feedback(feedback)) is not None and feedback.get("active") is True:
             marker = ("route_projection", self.case().task.revision, fact["evidence_id"])
-            new_coverage = marker not in self._presented
+            new_coverage = marker not in self._delivered_projections
             self.trace.append("evidence_projection_delivered", {
                 "actor": self.actor, "invocation": invocation,
                 "evidence_id": fact["evidence_id"], "observation_id": fact["observation_id"],
@@ -1923,7 +1923,7 @@ class EvidenceAccess:
                 "projection_sha256": sha256(dumps(fact, sort_keys=True).encode()).hexdigest(),
                 "new_coverage": new_coverage,
             })
-            self._presented.add(marker)
+            self._delivered_projections.add(marker)
             self._principal_coverage["projections"].add(marker)
             if new_coverage:
                 new_refs.append(fact["evidence_id"])
@@ -1932,7 +1932,7 @@ class EvidenceAccess:
             self.confirm_topology_versions(feedback)
             if references := feedback.get("references"):
                 self.confirm_topology_versions({"edges": references})
-            novel = self.topology_progress(feedback, confirm=True)
+            novel = self.working_set.topology_delta(feedback, confirm=True)
             self.trace.append("topology_delivered", {
                 "actor": self.actor, "invocation": invocation, "case_revision": self.case().revision,
                 "mode": feedback.get("mode"),
@@ -2567,7 +2567,20 @@ class EvidenceAccess:
             "operation": op, "status": "OK", **details, "remaining": self.remaining(),
         }
         reused = details.get("status") in {"REUSED", "ALREADY_IN_CONTEXT", "REUSED_QUERY"}
-        progress = op != "recall" and not reused and self._progress(op, key, offset, index, details)
+        # Candidate feedback is a read-only estimate, never a confirmation.
+        progress = False
+        if not reused and op == "query_topology":
+            progress = self.working_set.topology_delta(details)
+        elif not reused and op in _TEXT_OPERATIONS:
+            if (fact := self._projected_feedback(details)) is not None:
+                marker = ("route_projection", self.case().task.revision, fact["evidence_id"])
+                progress = marker not in self._delivered_projections
+            else:
+                progress = any(
+                    self._new_coverage_bytes(self._pending[window["receipt_id"]]) > 0
+                    for window in details.get("windows", ())
+                    if window["receipt_id"] in self._pending and _substantive_text(window["text"])
+                )
         if op in {"query_topology", "restore", "search"}:
             self._feedback["new_knowledge"] = progress
         if op == "query_topology" and not progress and not reused:
@@ -2583,38 +2596,6 @@ class EvidenceAccess:
             elif not isinstance(inner, QueryTopologyAction) or inner.mode != "LIST_COMMANDS":
                 self._feedback["meaning"] = "This query added no new topology. Use the returned structure where applicable."
         return progress
-
-    def topology_progress(self, details: dict, *, confirm: bool = False) -> bool:
-        """Count new structural content, independently of which selector returned it."""
-        if details.get("status", "OK") != "OK":
-            return False
-        keys = topology_content_keys(details)
-        new = bool(keys - self._presented)
-        if confirm:
-            self._presented.update(keys)
-        return new
-
-    def _progress(
-        self, op: str, key: str, offset: int, index: int, details: dict[str, JsonValue],
-    ) -> bool:
-        if (row := self._projected_feedback(details)) is not None:
-            return (
-                "route_projection", self.case().task.revision, row["evidence_id"],
-            ) not in self._presented
-        if op == "search" and not self._pending:
-            return False
-        if op == "query_topology":
-            return self.topology_progress(details)
-        if op in {"restore", "search"} and "windows" in details:
-            return any(
-                self._new_coverage_bytes(self._pending[window["receipt_id"]]) > 0
-                for window in details["windows"]
-                if window["receipt_id"] in self._pending and _substantive_text(window["text"])
-            )
-        marker = (op, self.case().task.revision, key, offset, index)
-        novel = marker not in self._presented
-        self._presented.add(marker)
-        return novel
 
     def _sources(
         self, action: EvidenceAction,

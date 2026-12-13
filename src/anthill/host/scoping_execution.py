@@ -583,7 +583,7 @@ async def investigate_structure(
                         windows = current.get("evidence_working_set", [])
                         access.confirm_working_set(invocation, windows)
                         access.confirm_topology_versions(wire.get("topology") or {})
-                        access.topology_progress(wire.get("topology") or {}, confirm=True)
+                        access.working_set.topology_delta(wire.get("topology") or {}, confirm=True)
                         for row in batch:
                             access.delivered(row, invocation)
                     delivered_evidence.update(delivered_scoping_facts(

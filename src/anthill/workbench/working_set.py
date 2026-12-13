@@ -12,6 +12,7 @@ from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
 from anthill.contracts.evidence_access import ReadEvidenceAction
 from anthill.evidence.citations import merge_ranges
+from anthill.topology.inspection import topology_content_keys
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id, window_key
 from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
@@ -38,6 +39,7 @@ class WorkingSet:
         self.sequence = 0
         self.omissions: list[dict] = []
         self.visible: tuple[str, ...] = ()
+        self._confirmed_topology: set[tuple] = set()
         self._query_results: dict[str, tuple[object, dict, int | None]] = {}
 
     def release_projection(self) -> None:
@@ -47,6 +49,7 @@ class WorkingSet:
 
     def release(self) -> None:
         self.active.clear()
+        self._confirmed_topology.clear()
         self._query_results.clear()
         self.visible = ()
         self.pending.clear()
@@ -147,6 +150,16 @@ class WorkingSet:
                         "The requested text is already visible in materials at these references. "
                         "Use the displayed text and its evidence_ref. This range needs no further restore."
                     )
+
+    def topology_delta(self, details: dict, *, confirm: bool = False) -> bool:
+        """Count new structural content, independently of which selector returned it."""
+        if details.get("status", "OK") != "OK":
+            return False
+        keys = topology_content_keys(details)
+        new = bool(keys - self._confirmed_topology)
+        if confirm:
+            self._confirmed_topology.update(keys)
+        return new
 
     def query_stamp(self, key: str | None) -> object | None:
         if key is None:
