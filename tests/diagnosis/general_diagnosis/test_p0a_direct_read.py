@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from anthill.host.diagnosis_read import diagnosis_read_key
+from anthill.evidence.read_reuse import diagnosis_read_key
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import NextAction
 from anthill.contracts.network import ReadRequest

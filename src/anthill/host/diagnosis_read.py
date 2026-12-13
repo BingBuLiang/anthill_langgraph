@@ -4,13 +4,13 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 
 from anthill.host.budget import BudgetLedger, reservation_key
-from anthill.network.selectors import bind_unique_afi, read_option_key
+from anthill.network.selectors import bind_unique_afi
 from anthill.evidence.references import ReferenceIssue
 from anthill.reasoning.versions import canonical_ref
 from anthill.contracts.case import CaseRecord
-from anthill.contracts.context_pack import ContextEpochs, ReadFeedback
+from anthill.contracts.context_pack import ReadFeedback
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal
-from anthill.contracts.enums import BudgetResource, EvidenceReadStatus, ObservationStatus
+from anthill.contracts.enums import BudgetResource, EvidenceReadStatus
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, ObservationProcessingError
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.evidence.interpreter import InterpretationResult, ObservationInterpreter
@@ -63,21 +63,6 @@ class DiagnosisReadAlreadyObserved(ContractViolation):
     def __init__(self, evidence_refs: tuple[str, ...]) -> None:
         super().__init__("DIAGNOSIS_READ_ALREADY_OBSERVED: use current evidence or request a new sample")
         self.evidence_refs = evidence_refs
-
-
-def reusable_read_feedback(
-    cached: ReadFeedback | None, *, refresh_reason: str | None,
-) -> ReadFeedback | None:
-    """Return a prior capture that can satisfy the same read without a new sample."""
-    if refresh_reason or cached is None:
-        return None
-    if cached.status is not ObservationStatus.SUCCEEDED or cached.truncated:
-        return None
-    if cached.evidence_status is EvidenceReadStatus.UNSUPPORTED:
-        return None
-    if cached.error_code == "DEVICE_OUTPUT_UNRECOGNISED":
-        return None
-    return cached
 
 
 def diagnosis_read_request(
@@ -147,12 +132,6 @@ def admit_diagnosis_read(
     if budget is not None and budget.remaining(BudgetResource.NETWORK_READ) == 0:
         raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
     return AdmittedDiagnosisRead(request, gateway, observations, hypothesis_refs=bound)
-
-
-def diagnosis_read_key(
-    request: ReadRequest, epochs: ContextEpochs,
-) -> tuple[str, str | None, str | None]:
-    return read_option_key(request), epochs.config_epoch, epochs.state_epoch
 
 
 def admit_cli_read(

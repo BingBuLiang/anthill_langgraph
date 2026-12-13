@@ -640,7 +640,7 @@ async def test_k4_private_item_fault_keeps_committed_sqlite_prefix_without_next_
 async def test_k4_real_default_route_gap_is_repaired_through_native_item(tmp_path, monkeypatch):
     """T01b: suppress a single parser insert in an isolated new DB; repair it from its real receipt."""
     from anthill.network.cli_topology import source_locator
-    from anthill.case.orchestration import read_coordinator
+    from anthill.host import read_coordinator
     from anthill.contracts.relations import RouteNextHopRef
 
     envelopes = {(CORE, RIB): CORE_RIB.body()}

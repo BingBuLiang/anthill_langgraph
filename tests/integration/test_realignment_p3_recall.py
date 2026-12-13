@@ -243,7 +243,7 @@ async def test_historical_hypothesis_does_not_reveal_revoked_producing_source(tm
     import test_runtime_p01 as runtime_fixture
     from test_r1_multihop_integration import SEED, TRANSIT, _environment, _observe
 
-    from anthill.case.orchestration.read_coordinator import DiagnosisReadCoordinator
+    from anthill.host.read_coordinator import DiagnosisReadCoordinator
     from anthill.contracts.network import READ_CLI
     from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind
 

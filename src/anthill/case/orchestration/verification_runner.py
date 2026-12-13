@@ -22,16 +22,14 @@ from anthill.host.diagnosis_read import (
     admit_cli_read,
     admit_diagnosis_read,
     bind_read_hypotheses,
-    diagnosis_read_key,
     diagnosis_read_request,
 )
 from anthill.host.history_authority import bind_disclosed_sources, require_shareable_report_wire
-from anthill.case.orchestration.read_coordinator import (
-    DiagnosisReadCoordinator,
-)
+from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.case.orchestration.scoping_runner import ScopingRunner
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.verification_host import IssueVerification, VerificationHost
+from anthill.evidence.read_reuse import diagnosis_read_key
 from anthill.evidence.capture import capture_is_exact
 from anthill.network.selectors import observation_grant_target, observation_target
 from anthill.workbench.cognition import cognition_view

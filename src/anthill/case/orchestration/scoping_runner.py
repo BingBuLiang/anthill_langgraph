@@ -13,6 +13,7 @@ from time import monotonic
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from anthill.communication.messages import SCOPING_ROLE
 from anthill.communication.protocol import accepted_request
 from anthill.host.budget import wire_balance
 from anthill.evidence.selection import _epoch_match
@@ -21,7 +22,6 @@ from anthill.network.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import (
     RESULT_RELATION_LIMIT,
-    SCOPING_ROLE,
     ScopingLimits,
     build_scoping_result,
     investigate_structure,
@@ -29,11 +29,9 @@ from anthill.case.orchestration.dynamic_scoping import (
 from anthill.communication.delivery import combine_source_proofs
 from anthill.evidence.disclosure import material_digest
 from anthill.host.history_authority import bind_disclosed_sources
-from anthill.case.orchestration.read_coordinator import (
-    DiagnosisReadCoordinator,
-    _cli_admission_issue,
-    _complete_stdout_digest,
-)
+from anthill.host.read_coordinator import DiagnosisReadCoordinator
+from anthill.network.cli_policy import cli_admission_issue
+from anthill.evidence.capture import complete_stdout_digest
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.topology_commit import commit_topology_removals
 from anthill.network.selectors import observation_target
@@ -1718,7 +1716,7 @@ class _ScopingPass:
             and row.normalization_status != "FAILED"
             and row.payload.get("config_epoch") == session.epochs.config_epoch
             and row.payload.get("state_epoch") == session.epochs.state_epoch
-            and (row.operation != READ_CLI or _complete_stdout_digest(row) is not None)
+            and (row.operation != READ_CLI or complete_stdout_digest(row) is not None)
         } - scope.observation_targets
         if not devices:
             return scope
@@ -1905,7 +1903,7 @@ class _ScopingPass:
             PermissionDenied,
             UnsupportedCapability,
         ) as exc:
-            issue = _cli_admission_issue(exc)
+            issue = cli_admission_issue(exc)
             if issue and isinstance(exc, CliCommandDenied) and exc.allowed_commands and isinstance(read, CliReadProposal):
                 # Only surface a wider capture when this exact device lists the base command.
                 base, pipe, _ = read.command.partition("|")

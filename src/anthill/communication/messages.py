@@ -16,6 +16,7 @@ from pydantic_core import PydanticCustomError
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Identity = Annotated[str, StringConstraints(min_length=1)]
+SCOPING_ROLE = "diagnosis.scoping"
 AgentRole = Literal["diagnosis.scoping", "diagnosis.general", "diagnosis.verifier"]
 
 

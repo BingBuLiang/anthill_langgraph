@@ -5,25 +5,9 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 
-from pydantic import JsonValue, ValidationError
+from pydantic import ValidationError
 
-from anthill.host.budget import wire_balance
-from anthill.host.diagnosis_read import (
-    AdmittedDiagnosisRead,
-    DiagnosisReadAlreadyObserved,
-    admit_cli_read,
-    admit_diagnosis_read,
-    diagnosis_read_key,
-    reusable_read_feedback,
-)
-from anthill.case.orchestration.dynamic_scoping import (
-    SCOPING_ROLE,
-)
-from anthill.host.diagnosis_session import DiagnosisSession
-from anthill.host.verification_host import (
-    VerificationHost,
-)
-from anthill.infrastructure.storage.sqlite_store import DomainTransaction
+from anthill.communication.messages import SCOPING_ROLE
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextPack,
@@ -42,53 +26,40 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import (
     BudgetExceeded,
-    CliCommandDenied,
     ContractViolation,
 )
+from anthill.contracts.network import ReadRequest
+from anthill.contracts.observations import ObservationRecord
+from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.verification import (
     VerificationAssignment,
 )
-from anthill.contracts.network import READ_CLI, ReadRequest
-from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.observations import ObservationRecord, observation_fresh
+from anthill.evidence.capture import complete_stdout_digest
 from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
 from anthill.evidence.observations import InMemoryObservationStore
-from anthill.network.cli_topology import extract_cli_topology, source_locator
+from anthill.evidence.read_reuse import (
+    diagnosis_read_key,
+    reusable_observation,
+    reusable_read_feedback,
+)
+from anthill.host.budget import wire_balance
+from anthill.host.diagnosis_read import (
+    AdmittedDiagnosisRead,
+    DiagnosisReadAlreadyObserved,
+    admit_cli_read,
+    admit_diagnosis_read,
+)
+from anthill.host.diagnosis_session import DiagnosisSession
+from anthill.host.verification_host import (
+    VerificationHost,
+)
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction
+from anthill.network.cli_topology import extract_cli_topology
 from anthill.network.derivation import relations_from_observation_evidence
 from anthill.network.gateway import GatekeepingReadGateway
-from anthill.topology.query import material_anchor
+from anthill.topology.ingestion import ingest_observation
 
 _DiagnosisReadKey = tuple[str, str | None, str | None]
-
-
-def _cli_admission_issue(exc: Exception) -> dict[str, JsonValue] | None:
-    """Expose Host-owned CTBench command choices without weakening the gateway policy."""
-    if not isinstance(exc, CliCommandDenied):
-        return None
-    return {
-        "stage": "HOST_ADMISSION",
-        "code": exc.code,
-        "reason": exc.reason,
-        "device": exc.device,
-        "allowed_commands": list(exc.allowed_commands),
-    }
-
-
-def _complete_stdout_digest(observation: ObservationRecord) -> str | None:
-    if (
-        observation.raw_archive_status != "AVAILABLE"
-        or observation.status is not ObservationStatus.SUCCEEDED
-        or observation.truncated
-    ):
-        return None
-    return next(
-        (
-            ref.digest
-            for ref in observation.raw_output_refs
-            if ref.stream == "stdout" and ref.capture_complete and ref.captured_bytes
-        ),
-        None,
-    )
 
 
 class DiagnosisReadCoordinator:
@@ -104,14 +75,13 @@ class DiagnosisReadCoordinator:
         self.read_gateway = read_gateway
         self.persist_material = persist_material
         self.raw_reads: dict[_DiagnosisReadKey, str] = {}
-        self.read_evidence: dict[_DiagnosisReadKey, tuple[str, ...]] = {}
         self.read_results: dict[_DiagnosisReadKey, ReadFeedback] = {}
         for observation in session.committed_observations:
             if observation.request is not None and (
                 observation.payload.get("config_epoch"),
                 observation.payload.get("state_epoch"),
             ) == (session.epochs.config_epoch, session.epochs.state_epoch):
-                if digest := _complete_stdout_digest(observation):
+                if digest := complete_stdout_digest(observation):
                     self.raw_reads[diagnosis_read_key(observation.request, session.epochs)] = digest
         session.archive_failed = any(
             row.raw_archive_status == "FAILED" for row in session.committed_observations
@@ -190,62 +160,13 @@ class DiagnosisReadCoordinator:
         )
         return self.bind_reusable_read(admitted, proposal.refresh_reason, available_reads=available_reads)
 
-    def _observation_is_reusable(self, row: ObservationRecord) -> bool:
-        return (
-            row.status is ObservationStatus.SUCCEEDED
-            and not row.truncated
-            and (
-                row.operation == READ_CLI
-                or row.normalization_status not in {"FAILED", "UNSUPPORTED"}
-            )
-            and row.raw_archive_status != "FAILED"
-            and all(
-                expected is None or row.payload.get(name) == expected
-                for name, expected in self.session.epochs.model_dump().items()
-            )
-            and observation_fresh(row, datetime.now(UTC))
-        )
-
     def committed_read_feedback(self, request: ReadRequest) -> ReadFeedback | None:
         session = self.session
         key = diagnosis_read_key(request, session.epochs)
-        previous = self.read_results.get(key)
-        if previous is not None and reusable_read_feedback(previous, refresh_reason=None) is None:
-            return None
-        source = next(
-            (
-                row
-                for row in reversed(session.committed_observations)
-                if row.request is not None
-                and (previous is None or previous.observation_id == row.observation_id)
-                and diagnosis_read_key(row.request, session.epochs) == key
-                and self._observation_is_reusable(row)
-            ),
-            None,
-        )
-        if source is None or source.request is None:
-            return None
-        refs = tuple(
-            row.evidence_id
-            for row in session.ledger.active_for_case(session.case.case_id)
-            if row.observation_id == source.observation_id
-        )
-        if previous is not None and not set(previous.evidence_refs) <= set(refs):
-            return None
-        if not refs:
-            return None
-        if previous is not None:
-            return previous
-        return ReadFeedback(
-            request=source.request,
-            observation_id=source.observation_id,
-            status=source.status,
-            evidence_status=EvidenceReadStatus.ACQUIRED,
-            evidence_refs=refs,
-            truncated=False,
-            adapter_calls=0,
-            physical_reads=0,
-            capture_scope=source.payload.get("capture_scope"),
+        return reusable_observation(
+            key, self.read_results.get(key), case_id=session.case.case_id,
+            epochs=session.epochs, observations=session.committed_observations,
+            ledger=session.ledger, evaluated_at=datetime.now(UTC),
         )
 
     def bind_reusable_read(
@@ -405,31 +326,20 @@ class DiagnosisReadCoordinator:
             if session.store is not None else ()
         )
         attributes = (*derivation.attributes, *cli_attributes)
-        observations = {row.observation_id: row for row in session.committed_observations}
-        delivered = {
-            f"receipt:{event['payload']['receipt_id']}": event["payload"]["observation_id"]
-            for event in session.trace.events if event.get("kind") == "evidence_window_delivered"
-            and event["payload"].get("substantive")
-        } if attributes else {}
 
-        def locate(ref: str):
-            if record := staged.get(ref):
-                return record.version
-            if (locator := source_locator(ref)) is not None:
-                root = observation if locator[0] == observation.observation_id else observations.get(locator[0])
-                return material_anchor(root) if root is not None else None
-            origin = delivered.get(ref, ref.removeprefix("observation:"))
-            if ref.startswith("span:") and session.store is not None:
-                with session.store.transaction(write=False) as tx:
-                    span = tx.span(session.case.case_id, ref, include_delivered=True)
-                origin = span.observation_id if span else ref
-            row = observations.get(origin)
-            return material_anchor(row) if row else None
+        def span_origin(ref: str) -> str | None:
+            if session.store is None:
+                return None
+            with session.store.transaction(write=False) as tx:
+                span = tx.span(session.case.case_id, ref, include_delivered=True)
+            return span.observation_id if span else None
 
         before = session.network_context
-        topology = before.ingest(derivation.relations, attributes=attributes, locate=locate)
-        if topology is not before:
-            topology = topology.bind_corroborated_endpoints(session.inventory.devices, locate)
+        topology = ingest_observation(
+            before, observation, relations=derivation.relations, attributes=attributes,
+            committed=session.committed_observations, evidence=staged.get, span_origin=span_origin,
+            events=session.trace.events, devices=session.inventory.devices,
+        )
         successor = session.case.advance(CaseStatus.RUNNING)
         physical_reads = (
             feedback.adapter_calls if feedback.physical_reads is None else feedback.physical_reads
@@ -514,15 +424,9 @@ class DiagnosisReadCoordinator:
             feedback,
         )
         raw_key = diagnosis_read_key(admitted.request, session.epochs)
-        if result.status is EvidenceReadStatus.ACQUIRED and not observation.truncated:
-            semantic_refs = tuple(
-                row.evidence_id for row in result.records if row.fact.get("kind") != "raw_cli"
-            )
-            if semantic_refs:
-                self.read_evidence[raw_key] = semantic_refs
         self.read_results[raw_key] = feedback
         stdout = next((ref for ref in observation.raw_output_refs if ref.stream == "stdout"), None)
-        digest = _complete_stdout_digest(observation)
+        digest = complete_stdout_digest(observation)
         fresh_raw = digest is not None and digest != self.raw_reads.get(raw_key)
         if digest is not None:
             self.raw_reads[raw_key] = digest

@@ -16,7 +16,7 @@ from anthill.host.loop import run_agent_turns, invoke_native
 from anthill.host.session import RoleSession
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.evidence.references import ReferenceIssue
-from anthill.communication.messages import ScopingRequestPayload
+from anthill.communication.messages import SCOPING_ROLE, ScopingRequestPayload
 from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.host.budget import wire_balance
@@ -71,7 +71,6 @@ from anthill.network.cli_topology import source_locator
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
-SCOPING_ROLE = "diagnosis.scoping"
 _SCOPING_BATCH_UPDATES = 1
 _SCOPING_BATCH_HANDOFFS = 1
 _SCOPING_BATCH_INDEPENDENT_ACTIONS = 4

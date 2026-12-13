@@ -14,7 +14,7 @@ r"""L4 假设准入的归因闸门（P0-1）单元测试。
 from __future__ import annotations
 
 
-from anthill.case.orchestration.read_coordinator import _cli_admission_issue
+from anthill.network.cli_policy import cli_admission_issue
 from anthill.contracts.case import DiagnosisGoal, TaskContract
 from anthill.contracts.context_pack import (
     ContextEpochs,
@@ -74,7 +74,7 @@ def _pack() -> ContextPack:
 
 
 def test_cli_command_denial_exposes_exact_device_catalog() -> None:
-    issue = _cli_admission_issue(CliCommandDenied(
+    issue = cli_admission_issue(CliCommandDenied(
         code="COMMAND_FAMILY_DENIED",
         reason="Choose an exact command from the CTBench replay list.",
         device="CORE_SW_01",

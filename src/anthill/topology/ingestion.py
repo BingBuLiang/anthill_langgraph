@@ -1,0 +1,41 @@
+"""Ingest observation-derived structures and bind only corroborated endpoints."""
+
+from collections.abc import Callable, Collection, Sequence
+
+from anthill.contracts.evidence import EvidenceRecord
+from anthill.contracts.observations import ObservationRecord
+from anthill.contracts.relations import RelationInput
+from anthill.network.cli_topology import source_locator
+from anthill.topology.pool import ObservedAttributes, TopologyPool
+from anthill.topology.query import material_anchor
+
+
+def ingest_observation(
+    before: TopologyPool, observation: ObservationRecord, *, relations: Sequence[RelationInput],
+    attributes: Sequence[ObservedAttributes], committed: Sequence[ObservationRecord],
+    evidence: Callable[[str], EvidenceRecord | None], span_origin: Callable[[str], str | None],
+    events: Sequence[dict], devices: Collection[str],
+) -> TopologyPool:
+    observations = {row.observation_id: row for row in committed}
+    delivered = {
+        f"receipt:{event['payload']['receipt_id']}": event["payload"]["observation_id"]
+        for event in events if event.get("kind") == "evidence_window_delivered"
+        and event["payload"].get("substantive")
+    } if attributes else {}
+
+    def locate(ref: str):
+        if record := evidence(ref):
+            return record.version
+        if (locator := source_locator(ref)) is not None:
+            root = observation if locator[0] == observation.observation_id else observations.get(locator[0])
+            return material_anchor(root) if root is not None else None
+        origin = delivered.get(ref, ref.removeprefix("observation:"))
+        if ref.startswith("span:"):
+            origin = span_origin(ref) or ref
+        row = observations.get(origin)
+        return material_anchor(row) if row else None
+
+    topology = before.ingest(relations, attributes=attributes, locate=locate)
+    if topology is not before:
+        topology = topology.bind_corroborated_endpoints(devices, locate)
+    return topology

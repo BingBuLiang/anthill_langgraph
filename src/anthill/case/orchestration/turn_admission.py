@@ -30,12 +30,8 @@ from anthill.host.diagnosis_read import (
     DiagnosisReadAlreadyObserved,
 )
 from anthill.case.orchestration.scoping_runner import ScopingRunner
-from anthill.case.orchestration.read_coordinator import (
-    DiagnosisReadCoordinator,
-)
-from anthill.case.orchestration.read_coordinator import (
-    _cli_admission_issue,
-)
+from anthill.host.read_coordinator import DiagnosisReadCoordinator
+from anthill.network.cli_policy import cli_admission_issue
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.budget import protected_resources, wire_balance
 from anthill.host.report_authority import require_selected_reports
@@ -634,7 +630,7 @@ class TurnAdmissionService:
                     # A failure while journaling admission must never dispatch this read.
                     raise
                 reason = str(exc)
-                cli_issue = _cli_admission_issue(exc)
+                cli_issue = cli_admission_issue(exc)
                 if cli_issue is not None:
                     reason = str(cli_issue["reason"])
                 elif isinstance(

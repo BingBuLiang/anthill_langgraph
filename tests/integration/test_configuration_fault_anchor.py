@@ -106,7 +106,8 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
         from datetime import datetime, timedelta
 
         from anthill.reasoning import epistemic_recovery
-        from anthill.case.orchestration import read_coordinator, verification_runner
+        from anthill.case.orchestration import verification_runner
+        from anthill.host import read_coordinator
         from anthill.host import report_authority
 
         class Later(datetime):

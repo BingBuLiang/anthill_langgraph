@@ -2,6 +2,7 @@
 
 from ipaddress import ip_network
 
+from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.observations import ObservationRecord
 from anthill.network.frr import READ_BGP_PEER, READ_BGP_ROUTE, READ_DEVICE_CONFIG
 
@@ -59,4 +60,21 @@ def capture_is_exact(observation: ObservationRecord) -> bool:
         and capture.get("vrf") == request.scope.vrf
         and capture.get("afi_safi") == request.scope.afi_safi
         and capture.get("peer") is None
+    )
+
+
+def complete_stdout_digest(observation: ObservationRecord) -> str | None:
+    if (
+        observation.raw_archive_status != "AVAILABLE"
+        or observation.status is not ObservationStatus.SUCCEEDED
+        or observation.truncated
+    ):
+        return None
+    return next(
+        (
+            ref.digest
+            for ref in observation.raw_output_refs
+            if ref.stream == "stdout" and ref.capture_complete and ref.captured_bytes
+        ),
+        None,
     )

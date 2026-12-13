@@ -16,6 +16,10 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
+from pydantic import JsonValue
+
+from anthill.contracts.errors import CliCommandDenied
+
 FRR_CLI_POLICY_VERSION = "frr-cli-safety-v1"
 FRR_PLATFORM = "frr"
 
@@ -362,3 +366,16 @@ class CommandSafetyPolicy:
 
 
 DEFAULT_CLI_SAFETY_POLICY = CommandSafetyPolicy()
+
+
+def cli_admission_issue(exc: Exception) -> dict[str, JsonValue] | None:
+    """Return only the command choices already admitted by the read-only gateway."""
+    if not isinstance(exc, CliCommandDenied):
+        return None
+    return {
+        "stage": "HOST_ADMISSION",
+        "code": exc.code,
+        "reason": exc.reason,
+        "device": exc.device,
+        "allowed_commands": list(exc.allowed_commands),
+    }
