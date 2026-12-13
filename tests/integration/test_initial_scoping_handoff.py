@@ -4,7 +4,7 @@ from collections import Counter
 
 import pytest
 from test_p30_nested_resource_budget import READ, SCOPE, ReadEnvironment
-from test_runtime_evaluation import CASE, GDA, WAIT, diagnose
+from test_runtime_evaluation import CASE, GDA, WAIT, diagnose, feedback_from_wire
 
 from anthill.host.resources import BudgetResource as Budget
 from anthill.network.reads import READ_CLI
@@ -85,11 +85,10 @@ async def test_permission_and_command_denials_do_not_acquire_initial_evidence(
 ):
     env = ReadEnvironment()
     store = SQLiteDomainStore(tmp_path / "state.db")
-    n = 0
+    submitted = []
 
     def respond(ctx):
-        nonlocal n
-        n += 1
+        n = len(submitted)
         if n == 1:
             return [
                 ("read_network", {**READ[1], "device": "PRIVATE"}),
@@ -97,13 +96,17 @@ async def test_permission_and_command_denials_do_not_acquire_initial_evidence(
                               "purpose": "Invalid fixture command."}),
             ]
         if n == 2:
-            assert len(ctx["workbench"]["feedback"]) == 2
-            [outside, unsafe] = ctx["workbench"]["feedback"]
+            [outside, unsafe] = feedback_from_wire(ctx, submitted[-1])
             assert outside["outcome"] == "REJECTED" and outside["reason_code"] == "POLICY_DENIED"
-            assert unsafe["outcome"] == "REJECTED" and unsafe["reason_code"] == "POLICY_DENIED"
-            assert DEFAULT_CLI_SAFETY_POLICY.admit(
+            assert "allowed_commands" not in str(outside)
+            assert unsafe["outcome"] == "REJECTED" and unsafe["reason_code"] == "MODE_SWITCH_OR_WRITE_DENIED"
+            [issue] = unsafe["detail"]
+            assert issue["device"] == "EXAMPLE" and issue["code"] == unsafe["reason_code"]
+            decision = DEFAULT_CLI_SAFETY_POLICY.admit(
                 platform="frr", command="configure terminal", device="EXAMPLE",
-            ).reason_code == "MODE_SWITCH_OR_WRITE_DENIED"
+            )
+            assert not decision.admitted and decision.reason_code == issue["code"]
+            assert issue["reason"] and "configure terminal" not in issue["allowed_commands"]
         return [WAIT]
 
     policy = HostPolicy(
@@ -111,8 +114,9 @@ async def test_permission_and_command_denials_do_not_acquire_initial_evidence(
         allowed_operations=frozenset({READ_CLI, READ[1]["operation"]}),
     )
     result, _ = await diagnose(
-        store, monkeypatch, respond, root=SCOPE, environment=env, host_policy=policy,
+        store, monkeypatch, respond, root=SCOPE, environment=env, host_policy=policy, submitted=submitted,
     )
+    assert len(submitted) >= 2
     assert not env.backend.calls and result.termination["reason_code"] == "GLOBAL_QUIESCENCE"
     with store.transaction(write=False) as tx:
         assert not tx.observations(CASE) and not tx.evidence(CASE)

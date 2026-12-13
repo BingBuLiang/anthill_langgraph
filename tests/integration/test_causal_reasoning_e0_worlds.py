@@ -7,7 +7,7 @@ from hashlib import sha256
 from ipaddress import ip_address, ip_network
 from pathlib import Path
 
-from test_runtime_evaluation import GDA, HVA, WAIT, diagnose
+from test_runtime_evaluation import GDA, HVA, WAIT, diagnose, feedback_from_wire, visible_text_from_wire
 
 from anthill.host.resources import BudgetResource
 from anthill.network.reads import READ_CLI
@@ -103,7 +103,8 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
         role = ctx["capability"]
         counts[role] += 1
         n = counts[role]
-        items = ctx["workbench"]["feedback"]
+        wire = wires[-1]
+        items = feedback_from_wire(ctx, wire)
         with store.transaction(write=False) as tx:
             observations = tx.observations(case_id)
         if role == HVA:
@@ -111,14 +112,16 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
                 assert ctx["events"][0]["message"]["references"] == [target]
                 return [read(MATERIAL), restore(observations[0])]
             if n == 2:
-                assert items[1]["result"]["text"] == table, items
                 refs.append(items[1]["result"]["material_ref"])
+                assert visible_text_from_wire(ctx, wire, refs[-1]) == table
                 return [restore(observations[1])]
             if n == 3:
                 assert not ctx["workbench"]["evaluations"]
-                packet = json.loads(items[0]["result"]["text"])
-                assert packet == evidence
+                # The previous CLI read already delivered this exact window.
+                assert items[0]["result"]["status"] == "ALREADY_VISIBLE"
                 refs.append(items[0]["result"]["material_ref"])
+                packet = json.loads(visible_text_from_wire(ctx, wire, refs[-1]))
+                assert packet == evidence
                 verdict, reason = assess(table, packet)
                 return [
                     (
@@ -316,7 +319,10 @@ async def test_e0_three_clean_worlds_and_independent_report_references(tmp_path,
         assert verdicts[status] not in encoded(hva_wire).decode()
         assert record["ref"] not in encoded(hva_wire).decode()
         assert record["ref"] in encoded(gda_wire).decode()
-        visible = json.loads(contexts[5]["workbench"]["feedback"][0]["result"]["text"])
+        [packet_result] = feedback_from_wire(contexts[5], hva_wire)
+        visible = json.loads(visible_text_from_wire(
+            contexts[5], hva_wire, packet_result["result"]["material_ref"],
+        ))
         assert visible == evidence
         for marker in ("SUPPORTED", "REFUTED", "UNDETERMINED", "EXPECTED", "standard_answer"):
             assert marker not in encoded(evidence).decode()

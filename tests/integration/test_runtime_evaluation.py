@@ -117,6 +117,17 @@ def feedback_from_wire(context, wire):
     ]
 
 
+def visible_text_from_wire(context, wire, material_ref):
+    """Find exact delivered text in the wire, never in the backend or archive."""
+    candidates = list(context["workbench"].get("evidence_working_set", ()))
+    candidates.extend(json.loads(row["content"]).get("result") for row in wire["messages"] if row["role"] == "tool")
+    texts = {row["text"] for row in candidates if isinstance(row, dict)
+             and (row.get("material_ref") or row.get("evidence_ref")) == material_ref
+             and isinstance(row.get("text"), str)}
+    assert len(texts) == 1, f"expected one version of text for {material_ref}, found {len(texts)}"
+    return texts.pop()
+
+
 async def diagnose(
     store,
     monkeypatch,

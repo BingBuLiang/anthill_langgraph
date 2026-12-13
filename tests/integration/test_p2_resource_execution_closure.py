@@ -5,7 +5,7 @@ from collections import Counter
 import pytest
 from test_p2_material_visibility import MARKER, READ, Replay
 from test_realignment_p4b_execution import REFRESH, SIZE, recorded, restore
-from test_runtime_evaluation import CASE, GDA, HVA, WAIT
+from test_runtime_evaluation import CASE, GDA, HVA, WAIT, feedback_from_wire
 from test_runtime_p2a import ABSTAIN, PROPOSE, finish
 
 from anthill.host.resources import BudgetResource as Budget
@@ -16,8 +16,9 @@ from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
 @pytest.mark.parametrize("transition", ["request", "handoff"])
+@pytest.mark.parametrize("workbench", [True, False])
 async def test_overlap_and_independent_principals_charge_once_each(
-    tmp_path, monkeypatch, transition
+    tmp_path, monkeypatch, transition, workbench
 ):
     store = SQLiteDomainStore(tmp_path / "receipts.db")
     replay = Replay()
@@ -26,20 +27,35 @@ async def test_overlap_and_independent_principals_charge_once_each(
     counts = Counter()
     actors = {}
     pins = []
+    submitted = []
 
     def respond(ctx):
         role = ctx["capability"]
         counts[role] += 1
         n = counts[role]
         actor = actors[role] = ctx["instance_handle"]
-        items = ctx["workbench"]["feedback"]
+        items = feedback_from_wire(ctx, submitted[-1])
+        if n == 2:
+            raw = items[0]["result"]
+            assert sum((m.get("content") or "").count(MARKER) for m in submitted[-1]["messages"]) == 1
+            if workbench:
+                assert raw["text_in_workbench"] and "text" not in raw
+                [window] = ctx["workbench"]["evidence_working_set"]
+                assert window["evidence_ref"] == raw["material_ref"]
+                assert window["text"] == MARKER + "\n"
+            else:
+                assert raw["text"] == MARKER + "\n"
         if role == first:
             if n == 1:
                 return [READ]
             if n == 2:
+                assert raw["raw_delivery"] == "ATTACHED"
+                pins.append(raw["material_ref"])
                 return [restore(store)]
             if n == 3:
-                pins.append(items[0]["result"]["material_ref"])
+                repeated = items[0]["result"]
+                assert repeated["status"] == "ALREADY_VISIBLE" and "text" not in repeated
+                assert repeated["material_ref"] == pins[0]
                 action = (
                     transition,
                     {"receiver": second, "content": "Check the same material.", "references": pins},
@@ -50,13 +66,12 @@ async def test_overlap_and_independent_principals_charge_once_each(
                 return [ABSTAIN]
             return [finish(items)]
         if n == 1:
-            assert MARKER not in str(ctx)
+            assert MARKER not in str(submitted[-1])
             with store.transaction(write=False) as tx:
                 assert pins[0] not in material_delivered(tx, CASE, actor)
             return [restore(store)]
         if n == 2:
-            assert MARKER in items[0]["result"]["text"]
-            assert items[0]["result"]["material_ref"] == pins[0]
+            assert raw["material_ref"] == pins[0]
             return [restore(store)]
         if n == 3:
             assert items[0]["result"]["status"] == "ALREADY_VISIBLE"
@@ -66,12 +81,17 @@ async def test_overlap_and_independent_principals_charge_once_each(
             return [ABSTAIN]
         return [finish(items)]
 
-    result, _ = await recorded(store, monkeypatch, replay, respond, root=first)
+    result, _ = await recorded(
+        store, monkeypatch, replay, respond, root=first, workbench_enabled=workbench, submitted=submitted,
+    )
     assert result.status == CaseStatus.ABSTAINED and replay.reads == 1
     with store.transaction(write=False) as tx:
         assert all(pins[0] in material_delivered(tx, CASE, actor) for actor in actors.values())
         ledger = tx.budget(CASE)[1]
         assert ledger.used[Budget.MODEL_RAW_BYTES] == 2 * SIZE
+        assert ledger.used[Budget.ARCHIVE_SCAN_BYTES] == 2 * SIZE
+        assert {e["actor"] for e in tx.diagnosis_events(CASE)
+                if e["kind"] == "material_delivered" and pins[0] in e.get("raw_spans", ())} == set(actors.values())
         assert ledger.used[Budget.NETWORK_READ] == 1 and not ledger.reservations
 
 

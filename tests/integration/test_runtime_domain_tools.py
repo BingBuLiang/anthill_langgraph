@@ -194,8 +194,7 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
     wires = []
 
     async def mock(request):
-        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
-        wires.append(context)
+        wires.append(json.loads(request.content))
         name, args = ("restore_evidence", {
             "observation_ids": [observation.observation_id], "byte_range": [0, len(data)],
         }) if len(wires) == 1 else ("wait", {})
@@ -224,18 +223,27 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
         rows = tx.diagnosis_events(CASE)
         [restore] = [event for event in rows if event.get("name") == "restore_evidence"
                      and event["kind"] == "action"]
+        [receipt] = [json.loads(row["content"]) for row in wires[1]["messages"] if row["role"] == "tool"]
+        assert receipt["outcome"] == restore["outcome"]
         if allow_raw:
             assert restore["outcome"] == "EXECUTED"
             raw = restore["result"]
             assert raw["text"] == data.decode()
             pin = raw["material_ref"]
             assert tx.span(CASE, pin).retained_by == restore["actor"]
-            assert pin in wires[1]["workbench"]["material_refs"]
+            context = json.loads(wires[1]["messages"][-1]["content"])
+            assert pin in context["workbench"]["material_refs"]
+            assert receipt["result"]["material_ref"] == pin
+            assert sum((row.get("content") or "").count(data.decode()) for row in wires[1]["messages"]) == 1
             assert any(row["kind"] == "material_delivered" and pin in row["refs"] for row in rows)
             _, ledger = tx.budget(CASE)
             assert ledger.used[BudgetResource.MODEL_RAW_BYTES] == len(data)
             assert ledger.used[BudgetResource.ARCHIVE_SCAN_BYTES] == len(data)
         else:
-            assert restore["reason_code"] == "POLICY_DENIED"
-            assert not tx.spans(CASE)
+            assert receipt["reason_code"] == restore["reason_code"] == "ARCHIVE_TEXT_DISABLED"
+            assert restore["outcome"] == "REJECTED" and "result" not in receipt
+            assert receipt["guidance"] and not tx.spans(CASE)
+            ledger = tx.budget(CASE)[1]
+            assert ledger.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
+            assert ledger.used.get(BudgetResource.ARCHIVE_SCAN_BYTES, 0) == 0
             assert data.decode() not in json.dumps(wires)

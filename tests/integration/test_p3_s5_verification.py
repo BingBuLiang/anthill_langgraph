@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from test_configuration_fault_anchor import CONFIG, EPOCH, OBS, captured_config
-from test_runtime_evaluation import CASE, HVA, WAIT, OfflineEnvironment, diagnose
+from test_runtime_evaluation import CASE, HVA, WAIT, OfflineEnvironment, diagnose, feedback_from_wire
 
 from anthill.case.records import CaseStatus
 from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
@@ -128,6 +128,7 @@ async def test_gda_window_requires_its_own_hva_wire_delivery(tmp_path, monkeypat
 async def test_raw_archive_does_not_broaden_an_exact_typed_query(tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "scope.db")
     n = 0
+    submitted = []
     observation_id = "obs:prefix-capture"
 
     def respond(ctx):
@@ -180,14 +181,17 @@ async def test_raw_archive_does_not_broaden_an_exact_typed_query(tmp_path, monke
                 )
             return [("restore_evidence", {"observation_ids": [observation_id]})]
         if n == 2:
-            [rejected] = ctx["workbench"]["feedback"]
-            assert rejected["outcome"] == "REJECTED" and rejected["reason_code"] == "POLICY_DENIED"
+            [rejected] = feedback_from_wire(ctx, submitted[-1])
+            assert rejected["outcome"] == "REJECTED"
+            assert rejected["reason_code"] == "ARCHIVE_SOURCE_UNAVAILABLE"
+            assert rejected["guidance"] and "result" not in rejected
         return [WAIT]
 
     result, wires = await diagnose(
         store,
         monkeypatch,
         respond,
+        submitted=submitted,
         allow_model_raw_output=True,
         host_policy=HostPolicy(
             readable_devices=frozenset({"EXAMPLE"}),
@@ -195,6 +199,6 @@ async def test_raw_archive_does_not_broaden_an_exact_typed_query(tmp_path, monke
         ),
     )
     assert result.status == CaseStatus.STOPPED
-    assert "Other entries outside" not in str(wires)
+    assert len(wires) >= 2 and "Other entries outside" not in str(submitted)
     with store.transaction(write=False) as tx:
         assert tx.observation(CASE, observation_id) and not tx.spans(CASE)

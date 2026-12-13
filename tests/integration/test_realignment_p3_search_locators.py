@@ -18,6 +18,7 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
     store = SQLiteDomainStore(tmp_path / "search.db")
     replay = Replay()
     turns = []
+    wires = []
     saved = []
 
     def respond(ctx):
@@ -25,6 +26,7 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
         if len(turns) == 1:
             return [READ]
         if len(turns) == 2:
+            assert ctx["workbench"]["feedback"][0]["result"]["raw_delivery"] == "ARCHIVE_DELIVERY_BUDGET"
             with store.transaction(write=False) as tx:
                 [row] = tx.observations(CASE)
                 saved.append(row)
@@ -49,15 +51,18 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
             })]
         if len(turns) == 4:
             [rejected] = ctx["workbench"]["feedback"]
-            assert rejected["outcome"] == "REJECTED"
+            assert rejected["outcome"] == "REJECTED" and rejected["reason_code"] == "ARCHIVE_CURSOR_INVALID"
         assert MARKER not in str(ctx)
         return [WAIT]
 
     await diagnose(
         store, monkeypatch, respond, environment=replay.environment(), host_policy=READ_POLICY,
+        # No first-window allowance: searching must still return positions, never raw text.
         capabilities=CapabilityRegistry(()), allow_model_raw_output=True,
+        quotas={BudgetResource.NETWORK_READ: 1, BudgetResource.MODEL_RAW_BYTES: 0}, submitted=wires,
     )
     assert len(turns) >= 4 and replay.reads == 1
+    assert MARKER not in str(wires)
     with store.transaction(write=False) as tx:
         actor = turns[0]["instance_handle"]
         assert not any(ref.startswith("span:") for ref in material_delivered(tx, CASE, actor))
@@ -66,6 +71,7 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
             saved[0].raw_output_refs[0].captured_bytes
         )
         assert ledger.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
+        assert not tx.spans(CASE) and not ledger.reservations
     # The receipt for a still-visible locator is not permission to recover a stale source.
     with store.transaction() as tx:
         page = turns[2]["workbench"]["feedback"][0]["result"]

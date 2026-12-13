@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 import pytest
 from test_p30_nested_resource_budget import DEVICE, SCOPE, delegate, reported
-from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
+from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose, feedback_from_wire
 
 from anthill.host.resources import BudgetResource as Budget
 from anthill.evidence.status import EvidenceOrigin
@@ -49,11 +49,13 @@ def publish_archives(store):
 
 
 @pytest.mark.parametrize("limited", [True, False])
-async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_path, monkeypatch, limited):
+@pytest.mark.parametrize("workbench", [True, False])
+async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_path, monkeypatch, limited, workbench):
     store = SQLiteDomainStore(tmp_path / "archives.db")
     turns = Counter()
     requests = {}
     actors = {}
+    submitted = []
     accepted = [SECOND] if limited else [FIRST, SECOND]
 
     def respond(ctx):
@@ -61,9 +63,9 @@ async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_pa
         actors[capability] = actor
         turns[capability] += 1
         n = turns[capability]
-        workbench = json.dumps(ctx["workbench"])
+        wire = json.dumps(submitted[-1]["messages"])
         if capability in {GDA, HVA}:
-            assert all(raw.decode() not in workbench for raw in BYTES.values())
+            assert all(raw.decode() not in wire for raw in BYTES.values())
         if capability == GDA and n == 1:
             publish_archives(store)
             return [delegate(HVA), WAIT]
@@ -82,15 +84,24 @@ async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_pa
                 })
                 assert set(requests) == set(BYTES)
                 assert set(ctx["inbound"]) == set(requests.values())
-                assert all(raw.decode() not in workbench for raw in BYTES.values())
+                assert all(raw.decode() not in wire for raw in BYTES.values())
                 return [("restore_evidence", {"observation_ids": [oid]}) for oid in BYTES]
-            [first, second] = ctx["workbench"]["feedback"]
+            first, second = feedback_from_wire(ctx, submitted[-1])
             if limited:
-                assert first.get("reason_code") == "BUDGET_EXHAUSTED"
-                assert BYTES[FIRST].decode() not in workbench
-            else:
-                assert first["result"]["text"] == BYTES[FIRST].decode()
-            assert second["result"]["text"] == BYTES[SECOND].decode()
+                assert first["outcome"] == "REJECTED" and first["reason_code"] == "BUDGET_EXHAUSTED"
+                assert BYTES[FIRST].decode() not in wire
+            for oid, feedback in ((FIRST, first), (SECOND, second)):
+                if oid not in accepted:
+                    continue
+                raw = feedback["result"]
+                assert raw["observation_id"] == oid and wire.count(BYTES[oid].decode()) == 1
+                if workbench:
+                    assert raw["text_in_workbench"] and "text" not in raw
+                    [window] = [w for w in ctx["workbench"]["evidence_working_set"]
+                                if w["evidence_ref"] == raw["material_ref"]]
+                    assert window["text"].encode() == BYTES[oid]
+                else:
+                    assert raw["text"].encode() == BYTES[oid]
             return [("report", {"request_id": ref, "content": "Archive check closed."})
                     for ref in requests.values()] + [WAIT]
         return [WAIT]
@@ -98,6 +109,7 @@ async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_pa
     raw = sum(len(BYTES[name]) for name in accepted)
     result, wires = await diagnose(
         store, monkeypatch, respond, allow_model_raw_output=True,
+        workbench_enabled=workbench, submitted=submitted,
         quotas={Budget.MODEL_RAW_BYTES: raw},
     )
     assert result.termination["reason_code"] == "GLOBAL_QUIESCENCE"
@@ -115,5 +127,6 @@ async def test_nested_archive_uses_one_meter_without_cross_actor_raw_leak(tmp_pa
         closed = {row["request_id"] for row in tx.diagnosis_events(CASE)
                   if row["kind"] == "closed" and row["outcome"] == "REPORTED"}
         assert len(closed) == 3 and set(requests.values()) < closed
-    assert all(raw.decode() not in json.dumps(wire) for raw in BYTES.values() for wire in wires
-               if wire["capability"] != SCOPE)
+    for ctx, wire in zip(wires, submitted, strict=True):
+        if ctx["capability"] != SCOPE:
+            assert all(raw.decode() not in json.dumps(wire) for raw in BYTES.values())

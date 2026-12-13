@@ -160,7 +160,8 @@ async def test_search_overlap_cursor_and_actual_read_budget(tmp_path):
     cursor = result["next_cursor"]
     assert cursor and "text" not in result and "material_ref" not in result
     for args in ({"query": "aa"}, {"query": "aaa", "byte_range": [0, 12]}):
-        assert (await call("search_evidence", cursor=cursor, **args))["reason_code"] == "POLICY_DENIED"
+        rejected = await call("search_evidence", cursor=cursor, **args)
+        assert rejected["outcome"] == "REJECTED" and rejected["reason_code"] == "ARCHIVE_CURSOR_INVALID"
     page = (await call("search_evidence", query="aaa", cursor=cursor))["result"]
     assert page["next_cursor"] is None
     assert [m["match_range"] for m in result["match_locations"] + page["match_locations"]] == [
@@ -170,7 +171,11 @@ async def test_search_overlap_cursor_and_actual_read_budget(tmp_path):
         assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 34
         assert not material_delivered(tx, CASE, actor)
         tx.mark_evidence_invalid(CASE, "ev:obs:1:raw-cli", "withdrawn")
-    assert (await call("search_evidence", query="aaa", cursor=cursor))["reason_code"] == "POLICY_DENIED"
+    stale = await call("search_evidence", query="aaa", cursor=cursor)
+    assert stale["outcome"] == "REJECTED" and stale["reason_code"] == "ARCHIVE_SOURCE_STALE"
+    with store.transaction(write=False) as tx:
+        assert tx.budget(CASE)[1].used[Budget.ARCHIVE_SCAN_BYTES] == 34
+        assert not tx.spans(CASE) and not material_delivered(tx, CASE, actor)
 
 
 async def test_span_retention_limit_never_grants_a_new_pin(tmp_path):
@@ -180,9 +185,11 @@ async def test_span_retention_limit_never_grants_a_new_pin(tmp_path):
     for i in range(8):
         assert (await call(byte_range=[i, i + 1]))["result"]["material_ref"].startswith("span:")
     full = (await call(byte_range=[8, 9]))["result"]
-    assert full["retention"] == "SPAN_RETENTION_LIMIT" and "material_ref" not in full
+    assert full["status"] == "SPAN_RETENTION_LIMIT" and "material_ref" not in full and "text" not in full
     with store.transaction(write=False) as tx:
         assert len(tx.spans(CASE)) == 8 and not material_delivered(tx, CASE, actor)
+        ledger = tx.budget(CASE)[1]
+        assert ledger.used[Budget.MODEL_RAW_BYTES] == 8 and not ledger.reservations
 
 
 def window(oid, data, start, end, turn=1):

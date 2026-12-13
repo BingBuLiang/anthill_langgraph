@@ -1,4 +1,4 @@
-"""Captured evidence is not a wire receipt until an authorized restore is delivered."""
+"""A capture or projected first window is not a receipt until the SDK confirms delivery."""
 
 import json
 from collections import Counter
@@ -52,6 +52,7 @@ async def test_archive_locator_differs_from_authorized_restored_material(
     store = SQLiteDomainStore(tmp_path / "visibility.db")
     counts = Counter()
     refs = []
+    calls = []
 
     def respond(ctx):
         actor = ctx["instance_handle"]
@@ -60,37 +61,48 @@ async def test_archive_locator_differs_from_authorized_restored_material(
         if stage == 1:
             return [READ]
         if stage == 2:
-            assert MARKER not in str(ctx)
+            first = ctx["workbench"]["feedback"][0]["result"]
+            assert json.dumps(calls[-1]).count(MARKER) == int(allow_raw)
+            if allow_raw:
+                assert first["raw_delivery"] == "ATTACHED"
+                pin = first["material_ref"]
+                assert pin.startswith("span:") and pin in ctx["workbench"]["material_refs"]
+                refs.append(pin)
+            else:
+                assert "material_ref" not in first
             with store.transaction(write=False) as tx:
                 [observation] = tx.observations(CASE)
-                assert observation.raw_output_refs and observation.observation_id not in (
-                    material_delivered(tx, CASE, actor)
-                )
+                assert observation.raw_output_refs and observation.observation_id == first["observation_id"]
+                assert not material_delivered(tx, CASE, actor).intersection(refs)
             return [("restore_evidence", {"observation_ids": [observation.observation_id]})]
         if stage == 3:
             [feedback] = ctx["workbench"]["feedback"]
             if allow_raw:
-                pin = feedback["result"]["material_ref"]
-                assert pin.startswith("span:") and MARKER in feedback["result"]["text"]
-                assert pin in ctx["workbench"]["material_refs"]
-                refs.append(pin)
+                result = feedback["result"]
+                assert result["status"] == "ALREADY_VISIBLE" and "text" not in result
+                assert result["material_ref"] == refs[0]
+                assert json.dumps(calls[-1]).count(MARKER) == 1
             else:
                 assert feedback["outcome"] == "REJECTED"
-                assert MARKER not in str(ctx)
+                assert feedback["reason_code"] == "ARCHIVE_TEXT_DISABLED"
+                assert MARKER not in json.dumps(calls)
         return [WAIT]
 
     _, wires = await diagnose(
         store, monkeypatch, respond, environment=replay.environment(),
         host_policy=READ_POLICY, capabilities=CapabilityRegistry(()),
-        allow_model_raw_output=allow_raw,
+        allow_model_raw_output=allow_raw, submitted=calls,
     )
-    assert replay.reads == 1 and bool(refs) == allow_raw
+    assert len(calls) >= 3 and replay.reads == 1 and bool(refs) == allow_raw
     actor = wires[0]["instance_handle"]
     with store.transaction(write=False) as tx:
-        assert refs == list(set(refs) & material_delivered(tx, CASE, actor))
+        assert {ref for ref in material_delivered(tx, CASE, actor) if ref.startswith("span:")} == set(refs)
+        assert [span.span_id for span in tx.spans(CASE)] == refs
         ledger = tx.budget(CASE)[1]
-        assert ledger.used[BudgetResource.NETWORK_READ] == 1
-        assert bool(ledger.used.get(BudgetResource.MODEL_RAW_BYTES)) == allow_raw
+        assert ledger.used[BudgetResource.NETWORK_READ] == 1 and not ledger.reservations
+        size = len((MARKER + "\n").encode()) if allow_raw else 0
+        assert ledger.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == size
+        assert ledger.used.get(BudgetResource.ARCHIVE_SCAN_BYTES, 0) == size
 
 
 async def test_case_without_workbench_preserves_native_history_and_scoped_delivery(tmp_path, monkeypatch):
@@ -130,11 +142,14 @@ async def test_case_without_workbench_preserves_native_history_and_scoped_delive
             return [READ]
         if n == 2:
             assert [m["role"] for m in calls[-1]["messages"]] == ["system", "assistant", "tool", "user"]
-            oid = feedback[0]["result"]["observation_id"]
-            return [("restore_evidence", {"observation_ids": [oid]})]
+            first = feedback[0]["result"]
+            assert first["raw_delivery"] == "ATTACHED" and first["text"] == MARKER + "\n"
+            pins.append(first["material_ref"])
+            return [("restore_evidence", {"observation_ids": [first["observation_id"]]})]
         if n == 3:
-            assert MARKER in feedback[0]["result"]["text"]
-            pins.append(feedback[0]["result"]["material_ref"])
+            repeated = feedback[0]["result"]
+            assert repeated["status"] == "ALREADY_VISIBLE" and "text" not in repeated
+            assert repeated["material_ref"] == pins[0] and json.dumps(calls[-1]).count(MARKER) == 1
             return [("submit_claims", {"claims": [{
                 "ref": "local:c", "statement": "Report available.", "basis_refs": pins,
             }]})]
@@ -204,13 +219,17 @@ async def test_partial_reply_and_out_of_catalog_read_are_not_disclosed(tmp_path,
         if len(calls) == 4:
             assert feedback[0]["name"] == "restore_evidence"
             assert feedback[0]["outcome"] == "REJECTED"
-            assert feedback[0]["reason_code"] == "POLICY_DENIED"
+            assert feedback[0]["reason_code"] == "ARCHIVE_SOURCE_UNAVAILABLE"
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, submitted=calls, environment=replay.environment(),
                    host_policy=READ_POLICY, capabilities=CapabilityRegistry(()), allow_model_raw_output=True)
     assert len(calls) >= 4 and replay.reads == 1
     assert MARKER not in json.dumps(calls)
+    with store.transaction(write=False) as tx:
+        assert not tx.spans(CASE)
+        ledger = tx.budget(CASE)[1]
+        assert ledger.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0 and not ledger.reservations
 
 
 async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypatch):
@@ -244,10 +263,13 @@ async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypa
             assert event["outcome"] == "REJECTED" and not client.reads
             return [("read_cli", {**READ[1], "command": scoped})]
         if len(wires) == 4:
+            [window] = ctx["workbench"]["evidence_working_set"]
+            assert window["text"] == local and window["evidence_ref"] == event["result"]["material_ref"]
             return [("restore_evidence", {"observation_ids": [event["result"]["observation_id"]]})]
         if len(wires) == 5:
-            assert event["result"]["text"] == local
-            assert event["result"]["material_ref"] in ctx["workbench"]["material_refs"]
+            repeated = event["result"]
+            assert repeated["status"] == "ALREADY_VISIBLE" and "text" not in repeated
+            assert repeated["material_ref"] in ctx["workbench"]["material_refs"]
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, submitted=wires,

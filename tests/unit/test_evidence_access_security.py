@@ -42,10 +42,22 @@ async def test_access_rejection_precedes_capture_read(tmp_path, name, why):
     event = await call(name, stream="stderr" if why == "stderr" else "stdout",
                        **({"query": "beta"} if name == "search_evidence" else {}))
     assert event["outcome"] == "REJECTED", event
-    assert event["reason_code"] == ("BUDGET_EXHAUSTED" if why in quotas else "POLICY_DENIED")
+    if why in quotas:
+        expected = "BUDGET_EXHAUSTED"
+    elif why == "forbidden" or (why == "stderr" and name == "search_evidence"):
+        expected = "ARCHIVE_TEXT_DISABLED"
+    elif why in {"epoch", "invalidated"}:
+        expected = "ARCHIVE_SOURCE_STALE"
+    elif why == "denied_device" and name == "search_evidence":
+        expected = "POLICY_DENIED"
+    else:
+        expected = "ARCHIVE_SOURCE_UNAVAILABLE"
+    assert event["reason_code"] == expected
+    assert "result" not in event and "private diagnostic" not in str(event)
     with store.transaction(write=False) as tx:
         assert not tx.spans(CASE) and not material_delivered(tx, CASE, actor)
-        assert not tx.budget(CASE)[1].used
+        ledger = tx.budget(CASE)[1]
+        assert not ledger.used and not ledger.reservations
         assert "alpha beta" not in json.dumps(tx.diagnosis_events(CASE))
 
 

@@ -49,7 +49,8 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(
         if not items:
             return [READ]
         if items[0]["name"] == "read_cli":
-            return [restore(store, (0, 20))]
+            assert items[0]["result"]["raw_delivery"] == "ARCHIVE_DELIVERY_BUDGET"
+            return [restore(store, (0, 10))]
         if items[0]["name"] == "restore_evidence":
             with store.transaction(write=False) as tx:
                 used = tx.budget(CASE)[1].used
@@ -60,19 +61,19 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(
                 assert result["status"] == "ALREADY_VISIBLE" and "text" not in result
                 assert charges[-1] == charges[-2]
             if n == 1:
+                return [restore(store, (0, 10))]
+            if n in (2, 3):
                 return [restore(store, (0, 20))]
-            if n == 2:
-                return [restore(store)]
-            if n == 3:
-                return [restore(store, (0, SIZE))]
             assert n == 4
             return [ABSTAIN]
         return [finish(items)]
 
-    result, _ = await recorded(store, monkeypatch, replay, respond)
+    # The automatic full window cannot fit. Only the two selected prefixes can be disclosed.
+    result, _ = await recorded(store, monkeypatch, replay, respond, quotas={Budget.NETWORK_READ: 1, Budget.MODEL_RAW_BYTES: 20})
     assert result.status == CaseStatus.ABSTAINED and replay.reads == 1
-    assert [v for v, _ in charges] == [20, 20, SIZE, SIZE]
+    assert charges == [(10, SIZE), (10, SIZE), (20, 2 * SIZE), (20, 2 * SIZE)]
     with store.transaction(write=False) as tx:
+        assert {(s.start_byte, s.end_byte) for s in tx.spans(CASE)} == {(0, 10), (0, 20)}
         used = tx.budget(CASE)[1].used
         assert used[Budget.EVIDENCE_ACCESS] == 4 and used[Budget.NETWORK_READ] == 1
 
@@ -171,7 +172,9 @@ async def test_restore_denial_does_not_publish_or_charge_raw_bytes(tmp_path, mon
         if len(calls) == 1:
             return [READ]
         if len(calls) == 2:
+            assert ctx["workbench"]["feedback"][0]["result"]["raw_delivery"] == "ARCHIVE_DELIVERY_BUDGET"
             with store.transaction() as tx:
+                assert not tx.spans(CASE)
                 [row] = tx.observations(CASE)
                 oid = row.observation_id
                 raw = row.raw_output_refs[0]
@@ -180,29 +183,31 @@ async def test_restore_denial_does_not_publish_or_charge_raw_bytes(tmp_path, mon
                         evidence_id=f"ev:{oid}:raw-cli", reason="Withdrawn", recorded_at=datetime.now(UTC),
                     ))
                 else:
-                    key = dumps([CASE, oid, "stdout", raw.digest, 0, SIZE]).encode()
+                    key = dumps([CASE, oid, "stdout", raw.digest, 0, 20]).encode()
                     tx.retain_span(CASE, EvidenceSpan(
                         span_id="span:" + sha256(key).hexdigest(), observation_id=oid,
-                        stream="stdout", start_byte=0, end_byte=SIZE, blob_digest=raw.digest,
+                        stream="stdout", start_byte=0, end_byte=20, blob_digest=raw.digest,
                         slice_digest="f" * 64, retained_by="prior", receipt_id="prior",
                     ))
-            return [restore(store)]
+            return [restore(store, (0, 20))]
         [feedback] = ctx["workbench"]["feedback"]
         if len(calls) == 3:
             if failure == "invalidated":
-                assert feedback["outcome"] == "REJECTED" and feedback["reason_code"] == "POLICY_DENIED"
+                assert feedback["outcome"] == "REJECTED" and feedback["reason_code"] == "ARCHIVE_SOURCE_STALE"
             else:
                 assert feedback["result"] == {"status": "FAILED", "reason_code": "SPAN_CONTENT_CONFLICT"}
             return [ABSTAIN]
         return [finish([feedback])]
 
-    result, wires = await recorded(store, monkeypatch, replay, respond, submitted=calls)
+    result, wires = await recorded(store, monkeypatch, replay, respond, submitted=calls,
+                                   quotas={Budget.NETWORK_READ: 1, Budget.MODEL_RAW_BYTES: 20})
     assert result.status == CaseStatus.ABSTAINED
-    assert MARKER not in dumps(calls) and "SPAN_RETENTION_LIMIT" not in dumps(calls)
+    assert MARKER[:20] not in dumps(calls) and "SPAN_RETENTION_LIMIT" not in dumps(calls)
     with store.transaction(write=False) as tx:
+        assert [s.receipt_id for s in tx.spans(CASE)] == (["prior"] if failure == "collision" else [])
         assert not any(pin.startswith("span:") for pin in material_delivered(tx, CASE, wires[0]["instance_handle"]))
         ledger = tx.budget(CASE)[1]
-        assert ledger.used.get(Budget.MODEL_RAW_BYTES, 0) == 0
+        assert ledger.used.get(Budget.MODEL_RAW_BYTES, 0) == 0 and not ledger.reservations
         assert ledger.used.get(Budget.ARCHIVE_SCAN_BYTES, 0) == (SIZE if failure == "collision" else 0)
 
 
@@ -215,14 +220,19 @@ async def test_recovery_cost_wire_usage_and_receipt_are_independent(tmp_path, mo
     replay = Replay()
     bodies = []
     pins = []
+    initial_pin = None
 
     from test_runtime_evaluation import feedback_from_wire
 
     def respond(ctx):
+        nonlocal initial_pin
         feed = feedback_from_wire(ctx, bodies[-1])
         if len(bodies) == 1:
             return [READ]
         if len(bodies) == 2:
+            first = feed[0]["result"]
+            assert first["raw_delivery"] == "ATTACHED"
+            initial_pin = first["material_ref"]
             return [restore(store, (0, 20)), restore(store, (12, SIZE)), restore(store, (0, 20))]
         if len(bodies) == 3:
             feedback = feed
@@ -247,7 +257,8 @@ async def test_recovery_cost_wire_usage_and_receipt_are_independent(tmp_path, mo
     assert replay.reads == 1 and len(pins) == 3
     assert result.status == (CaseStatus.STOPPED if lost_reply else CaseStatus.ABSTAINED)
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        assert material_delivered(tx, CASE, actor).intersection(pins) == (set() if lost_reply else set(pins))
+        confirmed = {pin for pin in material_delivered(tx, CASE, actor) if pin.startswith("span:")}
+        assert confirmed == ({initial_pin} if lost_reply else {initial_pin, *pins})
         events = tx.diagnosis_events(CASE)
         requests = [e["payload"] for e in events if e["kind"] == "provider_request" and e["payload"]["actor"] == actor]
         responses = [e["payload"] for e in events if e["kind"] == "provider_response" and e["payload"]["actor"] == actor]
@@ -257,4 +268,4 @@ async def test_recovery_cost_wire_usage_and_receipt_are_independent(tmp_path, mo
         ]
         assert all(item["prompt_tokens"] == 20 for item in responses)
         assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == SIZE
-        assert len(tx.spans(CASE)) == 2
+        assert {(s.start_byte, s.end_byte) for s in tx.spans(CASE)} == {(0, SIZE), (0, 20), (12, SIZE)}
