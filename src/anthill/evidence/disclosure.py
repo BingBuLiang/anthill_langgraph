@@ -5,10 +5,12 @@ from hashlib import sha256
 from json import dumps
 from typing import TYPE_CHECKING, Never
 
-from anthill.contracts.context_pack import EpochMatch, EvidenceSummary
-from anthill.contracts.errors import PermissionDenied
+from anthill.contracts.context_pack import ContextEpochs, EpochMatch, EvidenceSummary
+from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.evidence.ledger import InMemoryEvidenceLedger, InvalidationKind, source_observation_ids
+from anthill.evidence.references import resolve_evidence
+from anthill.evidence.selection import _epoch_match
 from anthill.network.raw_outputs import RawOutputError
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
@@ -274,3 +276,34 @@ def delivered_scoping_facts(
         ):
             retrieved.add(normalized["evidence_id"])
     return retrieved
+
+
+def require_scoping_material(
+    ref: str, *, case_id: str, epochs: ContextEpochs, ledger: InMemoryEvidenceLedger,
+    observations: dict[str, ObservationRecord], delivered: Collection[str], access,
+    permitted: Callable[[ObservationRecord], bool],
+) -> None:
+    """A raw lookup identifier cannot replace an actually delivered, substantive source."""
+    if ref.startswith("span:"):
+        _, observation = access.resolve_span(ref, "source_refs", delivered=True)
+        if access.verified_span_source(ref, substantive=True) is None:
+            raise ContractViolation("SCOPING_HANDOFF_SOURCE_UNAVAILABLE")
+        if any(value is None or observation.payload.get(epoch) != value
+               for epoch, value in epochs.model_dump().items()):
+            raise ContractViolation("SCOPING_HANDOFF_SOURCE_STALE")
+    elif ref.startswith("ev:"):
+        row = ledger.get(ref)
+        origin = observations.get(row.observation_id) if row is not None else None
+        resolved, _ = resolve_evidence(
+            case_id, "source_refs", ref, row, origin, epochs=epochs,
+            active=not ledger.invalidations(ref), strict_epochs=True,
+            permitted=permitted, delivered=ref in delivered,
+        )
+        if (not resolved.fact or resolved.fact.get("kind") == "raw_cli"
+                or _epoch_match(resolved.version, epochs) is not EpochMatch.MATCH):
+            raise ContractViolation("SCOPING_HANDOFF_SOURCE_STALE_OR_LOCATOR")
+        if resolved.fact.get("stdout_digest") is not None or resolved.fact.get("archive_digest") is not None:
+            if access.topology_sources()(ref) != resolved.observation_id:
+                raise ContractViolation("SCOPING_HANDOFF_SOURCE_UNAVAILABLE")
+    else:
+        raise ContractViolation("SCOPING_HANDOFF_SOURCE_KIND_UNSUPPORTED")

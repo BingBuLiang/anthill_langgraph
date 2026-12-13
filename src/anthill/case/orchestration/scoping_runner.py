@@ -38,7 +38,8 @@ from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.topology_commit import commit_topology_removals
 from anthill.network.selectors import observation_target
 from anthill.host.verification_host import VerificationHost
-from anthill.evidence.references import ReferenceIssue, resolve_evidence
+from anthill.evidence.references import ReferenceIssue
+from anthill.evidence.disclosure import require_scoping_material
 from anthill.reasoning.versions import canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.claims import ObjectRef
@@ -604,45 +605,35 @@ class _ScopingPass:
     def validate_handoff_sources(self, payload: ScopingHandoffPayload | ScopingReportPayload) -> None:
         refs = {ref for item in (*payload.network_context, *payload.functional_dependencies,
                                  *payload.unresolved_premises) for ref in item.source_refs}
-        self._validate_handoff_refs(refs)
+        verify = self._handoff_verifier()
+        for ref in sorted(refs):
+            verify(ref)
 
-    def _validate_handoff_refs(self, refs: Collection[str]) -> None:
+    def _handoff_verifier(self) -> Callable[[str], None]:
+        """Share lookups within one check, never across dispatch, commit or disclosure."""
         session = self.runner.session
-        if not session.store or not self.child_access:
+        access = self.child_access
+        if not session.store or not access:
             raise ContractViolation("SCOPING_HANDOFF_STORE_REQUIRED")
         observations = {row.observation_id: row for row in session.committed_observations}
-        topology_basis = (
-            self.relation_projection().citation_basis()
-            if any(ref.startswith(("topology:node:", "topology:edge:")) for ref in refs) else {}
-        )
-        for ref in sorted(refs):
-            if ref.startswith("span:"):
-                _, observation = self.child_access.resolve_span(ref, "source_refs", delivered=True)
-                if self.child_access.verified_span_source(ref, substantive=True) is None:
-                    raise ContractViolation("SCOPING_HANDOFF_SOURCE_UNAVAILABLE")
-                if any(value is None or observation.payload.get(epoch) != value
-                       for epoch, value in session.epochs.model_dump().items()):
-                    raise ContractViolation("SCOPING_HANDOFF_SOURCE_STALE")
-            elif ref.startswith("ev:"):
-                row = session.ledger.get(ref)
-                origin = observations.get(row.observation_id) if row is not None else None
-                resolved, _ = resolve_evidence(
-                    session.case.case_id, "source_refs", ref, row, origin, epochs=session.epochs,
-                    active=not session.ledger.invalidations(ref), strict_epochs=True,
-                    permitted=self.permits_observation, delivered=ref in self.delivered_evidence,
-                )
-                if (not resolved.fact or resolved.fact.get("kind") == "raw_cli"
-                        or _epoch_match(resolved.version, session.epochs) is not EpochMatch.MATCH):
-                    raise ContractViolation("SCOPING_HANDOFF_SOURCE_STALE_OR_LOCATOR")
-                if resolved.fact.get("stdout_digest") is not None or resolved.fact.get("archive_digest") is not None:
-                    if self.child_access.topology_sources()(ref) != resolved.observation_id:
-                        raise ContractViolation("SCOPING_HANDOFF_SOURCE_UNAVAILABLE")
-            elif ref.startswith(("topology:node:", "topology:edge:")):
+        topology_basis = None
+
+        def verify(ref: str) -> None:
+            nonlocal topology_basis
+            if ref.startswith(("topology:node:", "topology:edge:")):
                 if canonical_ref(ref) == ref:
                     raise ContractViolation("SCOPING_HANDOFF_TOPOLOGY_VERSION_REQUIRED")
-                self.child_access.bind_topology_citation(ref, topology_basis)
+                if topology_basis is None:
+                    topology_basis = self.relation_projection().citation_basis()
+                access.bind_topology_citation(ref, topology_basis)
             else:
-                raise ContractViolation("SCOPING_HANDOFF_SOURCE_KIND_UNSUPPORTED")
+                require_scoping_material(
+                    ref, case_id=session.case.case_id, epochs=session.epochs,
+                    ledger=session.ledger, observations=observations, access=access,
+                    permitted=self.permits_observation, delivered=self.delivered_evidence,
+                )
+
+        return verify
 
     def prepare_initial_handoff(
         self, arguments: dict, resolve_material: Callable[[dict], dict] | None,
@@ -650,17 +641,21 @@ class _ScopingPass:
         """Admit independent Initial entries without relaxing whole-message authority."""
         self.handoff_partial = False
         checked: dict[str, str | None] = {}
+        verify = None
 
         def refresh() -> None:
             self.check_action_context()
             self.runner.session.refresh_projection_evidence()
 
         def resolve(ref: str) -> tuple[str, str | None]:
+            nonlocal verify
             try:
                 canonical = resolve_material({"source_refs": [ref]})["source_refs"][0] if resolve_material else ref
                 if canonical not in checked:
                     try:
-                        self._validate_handoff_refs((canonical,))
+                        if verify is None:
+                            verify = self._handoff_verifier()
+                        verify(canonical)
                     except ReferenceIssue as exc:
                         checked[canonical] = exc.code
                     except (ContractViolation, PermissionDenied) as exc:
