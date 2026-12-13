@@ -8,7 +8,7 @@ import openai
 import pytest
 
 import test_runtime_p01 as runtime
-from anthill.case.orchestration.scoping_runner import _ScopingPass
+from anthill.host import history_authority
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.errors import PermissionDenied
 from anthill.ctbench import CTBenchCase
@@ -45,12 +45,12 @@ async def test_p26_partial_segments_reach_sdk_without_forwarding_or_history_auth
                           question_number=37)
     wire, caught, refs = [], [], []
     authority_negatives = set()
-    original = _ScopingPass.bind_history_authority
+    original = history_authority.bind_initial_history
 
-    def audited(self, messages):
+    def audited(session, messages, **scope):
         # Exercise real Host binding at the boundary, with a negative copy
         # not passed to the SDK. No graph writes or invented production result.
-        ok = original(self, messages)
+        ok = original(session, messages, **scope)
         for index, message in enumerate(messages):
             if message.get("role") != "tool":
                 continue
@@ -68,11 +68,11 @@ async def test_p26_partial_segments_reach_sdk_without_forwarding_or_history_auth
                 adjusted = list(messages)
                 adjusted[index] = {**message, "content": json.dumps(copy)}
                 with pytest.raises(PermissionDenied, match="SCOPING_HISTORY_SOURCE_UNAUTHORIZED"):
-                    original(self, adjusted)
+                    original(session, adjusted, **scope)
                 authority_negatives.add(denied)
         return ok
 
-    monkeypatch.setattr(_ScopingPass, "bind_history_authority", audited)
+    monkeypatch.setattr(history_authority, "bind_initial_history", audited)
     read_rounds = (len(reads) + 3) // 4
 
     def respond(request):

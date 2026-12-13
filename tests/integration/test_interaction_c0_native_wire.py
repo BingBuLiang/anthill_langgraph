@@ -25,7 +25,7 @@ import pytest
 from anthill.workbench.projection import material_ranges
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.evidence_access import EvidenceAccess
-from anthill.case.orchestration.scoping_runner import _ScopingPass
+from anthill.host import history_authority
 from anthill.host.scoping_budget import INITIAL_SCOPING_LIMITS
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
@@ -709,17 +709,19 @@ async def test_corrupted_topology_capture_blocks_historical_disclosure(
 async def test_live_initial_raw_policy_revocation_blocks_historical_disclosure(
     tmp_path, monkeypatch, fixture_case,
 ):
-    original_bind = _ScopingPass.bind_history_authority
+    original_bind = history_authority.bind_initial_history
     original_confirm = EvidenceAccess.confirm_working_set
     initial_pass = []
     disclosed = []
 
-    def remember_pass(scoping, messages):
+    def remember_pass(session, messages, **scope):
         if not initial_pass:
-            initial_pass.append(scoping)
+            initial_pass.append((session, scope["access"], scope["skill_state"], scope["check_context"]))
         else:
-            assert scoping is initial_pass[0]
-        return original_bind(scoping, messages)
+            [(bound_session, bound_access, skills, check)] = initial_pass
+            assert session is bound_session and scope["access"] is bound_access
+            assert scope["skill_state"] is skills and scope["check_context"] is check
+        return original_bind(session, messages, **scope)
 
     def choose(round_no, wire):
         assert round_no in {1, 2}
@@ -740,15 +742,14 @@ async def test_live_initial_raw_policy_revocation_blocks_historical_disclosure(
                 == (observation_id, stream, text)
                 for row in windows
             )
-            [scoping] = initial_pass
-            assert scoping.child_access is access and access.allow_text
+            [(session, bound_access, _, _)] = initial_pass
+            assert bound_access is access and access.allow_text
             # Update the actual live role policy, not the history validator.
-            session = scoping.runner.session
             assert session.allow_model_raw_output
             session.allow_model_raw_output = False
         return granted
 
-    monkeypatch.setattr(_ScopingPass, "bind_history_authority", remember_pass)
+    monkeypatch.setattr(history_authority, "bind_initial_history", remember_pass)
     monkeypatch.setattr(EvidenceAccess, "confirm_working_set", revoke_after_confirm)
     result, store, replay, received, _ = await run_case(tmp_path, monkeypatch, fixture_case, choose)
     [(observation_id, stream, text)] = disclosed

@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
 from hashlib import sha256
-from json import dumps, loads
+from json import dumps
 from time import monotonic
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -22,11 +22,10 @@ from anthill.network.inventory import DeviceCapabilityApplicability
 from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import investigate_structure
 from anthill.communication.scoping import build_scoping_result, require_scoping_replay_identity, scoping_request
-from anthill.workbench.history_projection import initial_disclosure_refs
 from anthill.workbench.scoping import initial_handoff_refs, scoping_model_input
 from anthill.host.scoping_budget import ScopingLimits, scoping_availability, scoping_usage
 from anthill.communication.delivery import combine_source_proofs
-from anthill.evidence.disclosure import initial_disclosed_records, material_digest, verify_disclosed_archives
+from anthill.host import history_authority
 from anthill.host.history_authority import bind_disclosed_sources
 from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.network.cli_policy import cli_admission_issue
@@ -37,7 +36,6 @@ from anthill.host.topology_commit import commit_topology_removals
 from anthill.network.selectors import observation_target
 from anthill.host.verification_host import VerificationHost
 from anthill.evidence.references import ReferenceIssue, resolve_evidence
-from anthill.topology.versions import topology_version
 from anthill.reasoning.versions import canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.claims import ObjectRef
@@ -92,12 +90,10 @@ from anthill.agents.general_diagnosis.supervisor import (
 from anthill.agents.scoping.agent import ModelScopingAgent
 from anthill.evidence.ledger import source_observation_ids
 from anthill.knowledge.skills import SkillSessionState
-from anthill.network.cli_topology import source_locator
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import RawOutputError
-from anthill.topology.disclosure import bind_initial_topology, initial_topology_matches
 from anthill.topology.query import (
-    TopologySelection, original_report_proof,
+    TopologySelection,
 )
 
 
@@ -416,7 +412,11 @@ class _ScopingPass:
                     research_topology=self.initial and self.runner.session.wide_initial_topology,
                     knowledge_delivered=self.child_skills.confirm_delivery,
                     original_task=session.case.task.question if self.initial else None,
-                    bind_history_authority=self.bind_history_authority if self.initial else None,
+                    bind_history_authority=partial(
+                        history_authority.bind_initial_history, session, access=self.child_access,
+                        permitted=self.permits_observation, relations=self.relation_projection,
+                        skill_state=self.child_skills, check_context=self.check_action_context,
+                    ) if self.initial else None,
                     delegated_archive=archive,
                     removal_feedback=None if self.initial else self.committed_removal_feedback,
                     bind_delegated_history=(
@@ -880,159 +880,6 @@ class _ScopingPass:
 
         authorize.freeze = freeze
         return authorize
-
-    def bind_history_authority(self, messages: list[dict]) -> Callable[[], None]:
-        """Bind actual disclosures to current source identities, not old delivery grants."""
-        session = self.runner.session
-        task = session.case.task
-        epochs = session.epochs
-        scope = session.delegation_authority()
-        access = self.child_access
-        inventory = session.inventory
-        policy = session.allow_model_raw_output
-        disclosed_messages = [loads(message["content"]) for message in messages]
-        observations, evidence, topology, skills, raw, path_sources = initial_disclosure_refs(disclosed_messages)
-        referenced_archives: set[tuple[str, str, str]] = set()
-        topology_raw_sources: set[str] = set()
-        topology_observations: set[str] = set()
-        inventory_bound = False
-        verified_raw: dict[tuple[str, str, str], tuple[int, ...]] = {}
-
-        def current_material() -> tuple[dict, dict]:
-            read = partial(
-                initial_disclosed_records, case_id=session.case.case_id, ledger=session.ledger,
-                committed=session.committed_observations if session.store is None else (),
-                observations=observations, evidence=evidence,
-                permits=self.permits_observation, referenced_archives=referenced_archives,
-            )
-            if session.store is None:
-                return read(None)
-            with session.store.transaction(write=False) as tx:
-                return read(tx)
-
-        def bind_source(ref: str) -> bool:
-            nonlocal inventory_bound
-            if ref == inventory.source_ref:
-                inventory_bound = True
-            elif (locator := source_locator(ref)) is not None:
-                observations.add(locator[0])
-                topology_raw_sources.add(ref)
-            elif ref.startswith(("span:", "receipt:")):
-                topology_raw_sources.add(ref)
-            elif ref.startswith(("observation:", "obs:")):
-                observation_id = ref.removeprefix("observation:")
-                observations.add(observation_id)
-                topology_observations.add(observation_id)
-            elif ref.startswith("ev:"):
-                evidence.add(ref)
-            else:
-                return False
-            return True
-
-        if not all(bind_source(ref) for ref in path_sources):
-            raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-        basis = self.relation_projection().citation_basis() if topology else {}
-        selected, report_only = bind_initial_topology(topology, basis, bind_source)
-        previous_observations, previous_facts = current_material()
-
-        def validate() -> None:
-            self.check_action_context()
-            live_scope = session.delegation_authority()
-            if (
-                task != session.case.task or epochs != session.epochs
-                or policy != session.allow_model_raw_output or scope.targets != live_scope.targets
-                or not scope.observation_targets <= live_scope.observation_targets
-                or inventory_bound and inventory != session.inventory
-            ):
-                raise PermissionDenied("SCOPING_HISTORY_AUTHORITY_CHANGED")
-            if access is not None:
-                access.require_command_disclosures(disclosed_messages)
-            live_observations, live_facts = current_material()
-            live_basis = self.relation_projection().citation_basis() if topology else {}
-            live_skills = {
-                key for item in (self.child_skills.historical_slices() if skills else ())
-                if (key := (item.skill_id, item.section_id, item.content_digest)) in skills
-                and self.child_skills.disclosure_is_current(
-                    item.skill_id, item.section_id, item.skill_version, item.content_digest,
-                    protocol_domains=session.scope.protocol_domains,
-                )
-            }
-            if (
-                not observations <= live_observations.keys()
-                or any(live_observations[key] != row for key, row in previous_observations.items())
-                or not evidence <= live_facts.keys()
-                or any(live_facts[key] != row for key, row in previous_facts.items())
-                or any(live_observations[ref].status is not ObservationStatus.SUCCEEDED
-                       for ref in topology_observations)
-                or not initial_topology_matches(selected, report_only, live_basis)
-                or not skills <= live_skills
-            ):
-                raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-            if topology_raw_sources:
-                if access is None:
-                    raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-                resolve = access.topology_sources()
-                if any(resolve(ref) is None for ref in topology_raw_sources):
-                    raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-            if raw and not policy:
-                raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-            archives = raw | referenced_archives
-            if archives:
-                if access is None:
-                    raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-                with access.store.transaction(write=False) as tx:
-                    if any(tx.invalidations(session.case.case_id, f"ev:{ref}:raw-cli")
-                           for ref, _, _ in archives):
-                        raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-                verify_disclosed_archives(
-                    access, {(ref, stream, digest, None) for ref, stream, digest in archives},
-                    archive_stamps=verified_raw, error_code="SCOPING_HISTORY_SOURCE_UNAUTHORIZED",
-                    on_archive_error=None,
-                )
-
-        def freeze() -> CommunicationSourceProof:
-            validate()
-            rows = dict(previous_observations)
-            captures = set()
-            for obs, stream, digest in raw | referenced_archives:
-                row, archived = access.authorized_raw_ref(obs, stream)
-                if archived.digest != digest:
-                    raise PermissionDenied("COMMUNICATION_SOURCE_ARCHIVE_CHANGED")
-                rows[obs] = row
-                captures.add((obs, stream, digest, archived.captured_bytes))
-            for source in topology_raw_sources:
-                obs = access.topology_sources()(source)
-                if obs is None:
-                    raise PermissionDenied("COMMUNICATION_SOURCE_LOCATOR_UNAVAILABLE")
-                row, archived = access.authorized_raw_ref(obs, "stdout")
-                rows[obs] = row
-                captures.add((obs, "stdout", archived.digest, archived.captured_bytes))
-            for fact, origin in previous_facts.values():
-                rows[origin.observation_id] = origin
-                for ref in source_observation_ids((fact,)):
-                    with session.store.transaction(write=False) as tx:
-                        source = tx.observation(session.case.case_id, ref)
-                    if source is None or not self.permits_observation(source):
-                        raise PermissionDenied("COMMUNICATION_SOURCE_LINEAGE_UNAVAILABLE")
-                    rows[ref] = source
-            source_basis = self.relation_projection().citation_basis() if selected else {}
-            return CommunicationSourceProof(
-                observations=tuple(sorted((ref, material_digest(row)) for ref, row in rows.items())),
-                evidence=tuple(sorted((ref, material_digest(row)) for ref, (row, _) in previous_facts.items())),
-                archives=tuple(sorted(captures)),
-                topology=tuple(sorted(
-                    (key, topology_version(original_report_proof(source_basis[key]) if key in report_only
-                                           else source_basis[key]), key in report_only)
-                    for key in selected
-                )),
-                skills=tuple(sorted((skill, section, self.child_skills.registry.get(skill).metadata.version, digest)
-                                    for skill, section, digest in skills)),
-                inventory=inventory.source_ref if inventory_bound else None,
-            )
-
-        validate.freeze = freeze
-        validate()
-        return validate
 
     def submit_removals(
         self, update: ScopingRemoval, delivered: Collection[str],
