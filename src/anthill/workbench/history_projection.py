@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterable, Sequence
 from json import JSONDecodeError, dumps, loads
 
-from anthill.reasoning.versions import canonical_ref
+from anthill.evidence.references import canonical_ref
 
 def prior_role_interactions(interactions: list[dict]) -> tuple[dict, ...]:
     """Project the existing bounded summary without raw text, receipts or earlier grants."""

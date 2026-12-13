@@ -12,7 +12,35 @@ from anthill.communication.messages import PARAMETERS, validate_action
 from anthill.evidence.material_names import CaseReferences, map_material_refs, short_name
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.validation import schema_issue
-from anthill.workbench import projection
+from typing import Any
+from anthill.evidence.material_names import material_ranges
+
+
+def compact_schema(
+    value: object, *, named_members: bool = False, description_limit: int | None = None,
+) -> Any:
+    """Trim presentation text while preserving schema constraints and field names."""
+    if isinstance(value, list):
+        return [compact_schema(item, description_limit=description_limit) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: (
+            item if not named_members and key in {"default", "const", "enum"}
+            else compact_schema(
+                item, description_limit=description_limit,
+                named_members=not named_members and key in {
+                    "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
+                },
+            )
+        )
+        for key, item in value.items()
+        if named_members or (
+            key not in {"title", "examples"}
+            and not (key == "description" and description_limit is not None
+                     and isinstance(item, str) and len(item) > description_limit)
+        )
+    }
 
 
 def tool_failure(
@@ -43,7 +71,7 @@ def project_material_arguments(
         except (TypeError, ValueError):
             current = None
         if isinstance(current, dict):
-            for row in projection.material_ranges(current):
+            for row in material_ranges(current):
                 label = " · ".join(
                     str(v)
                     for v in (row.get("device"), row.get("command") or row.get("operation"))

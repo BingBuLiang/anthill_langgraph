@@ -1,27 +1,6 @@
-r"""anthill L2 P1：证据时空模型与生命周期 —— §8 验收矩阵（23 项）。
+"""单条证据的时间语义、版本、失效和 SQLite 回放。
 
-本文件是 P1（“证据时空模型与生命周期”）的 §8 验收载体，共 23 个验收项，
-**既证明合法组合能通过，也证明不安全组合会被拒绝/保持未知**。验收项与
-`docs/anthill_L2_P1_证据时空模型与生命周期_实施报告.md` 的矩阵一一对应：
-
-- A. 版本锚点与查询窗口（`VersionAnchor` / `ObservationRecord` / 传播）
-- B. 目标时间语义（`CURRENT` / `AT_INSTANT` / `WITHIN_WINDOW` /
-  `HOLDS_THROUGHOUT` / `COEXISTENT`）
-- C. 三值适用性与未知语义（未知 ≠ 通配；上下文不适用 ≠ 全局失效）
-- D. 联合场景 A–E（`assess_joint_applicability`）
-- E. 集合级 bundle 兼容性（整组共同基础，而非两两配对）
-- F. 生命周期失效（`supersede_stale_evidence` / 幂等 / `include_invalid` /
-  SQLite 持久化与恢复）
-
-**死契约**（本文件不放松的边界）：
-
-1. 三值永远保留：从未为了“放行”而把 `UNKNOWN`/`NOT_APPLICABLE` 改成
-   `APPLICABLE`；未知 Epoch 绝不是通配符。
-2. 查询窗口 ≠ 事实有效区间：`collection_started_at/ended_at` 只描述查询执行，
-   只有 `HOLDS_THROUGHOUT` 且查询窗口覆盖目标窗口才构成“贯穿”的连续性依据。
-3. 失效 ≠ 删除：`include_invalid=True` 永远能审计到历史；`CONTEXT_MISMATCH`
-   不作为失效事件写进账本（那是适用性判据的职责）。
-4. 集合级联合要求“整组共同瞬间”，不靠两两配对传推。
+采集窗口只描述查询执行时间，不能证明状态在该窗口内持续成立。
 """
 
 from datetime import UTC, datetime, timedelta
@@ -44,10 +23,7 @@ from anthill.evidence.records import (
 )
 from anthill.evidence.applicability import (
     EvidenceApplicability,
-    JointEvidenceKind,
     assess_applicability,
-    assess_bundle_compatibility,
-    assess_joint_applicability,
 )
 from anthill.evidence.ledger import (
     InMemoryEvidenceLedger,
@@ -266,7 +242,7 @@ def test_B3_within_window_accepts_any_observation_inside() -> None:
     )
 
 
-def test_B4_holds_throughout_needs_covering_collection_window() -> None:
+def test_B4_collection_window_does_not_prove_continuous_state() -> None:
     """B4：`HOLDS_THROUGHOUT` 需要覆盖整个目标窗口的查询窗口，否则保持 UNKNOWN。"""
     target = _context(
         target_time=TIME - timedelta(seconds=5),
@@ -296,7 +272,7 @@ def test_B4_holds_throughout_needs_covering_collection_window() -> None:
     )
     assert (
         assess_applicability(covering, target, case_id="case-1", subject_key="CE")
-        is EvidenceApplicability.APPLICABLE
+        is EvidenceApplicability.UNKNOWN
     )
 
 
@@ -412,291 +388,6 @@ def test_C4_context_mismatch_is_not_a_global_invalidation() -> None:
     assert ledger.invalidations(record.evidence_id) == ()
     assert ledger.find("case-1", "CE") == (record,)
     assert InvalidationKind.CONTEXT_MISMATCH.value == "context-mismatch"
-
-
-# ---------------------------------------------------------------------------
-# D. 联合场景 A–E
-# ---------------------------------------------------------------------------
-
-
-def test_D1_scenario_A_same_subject_slice() -> None:
-    """D1（A-slice）：同主体同瞬时切片才可联合；不同瞬间→UNKNOWN；显式冲突→NOT_APPLICABLE。"""
-    left = _record("e:l")
-    same = _record("e:s", observed_at=TIME)
-    another_time = _record("e:t", observed_at=TIME + timedelta(seconds=1))
-    conflict = _record("e:c", state_epoch="S2")
-    other_parser = _record("e:p", parser_version="p2")
-
-    assert (
-        assess_joint_applicability(left, same)
-        is EvidenceApplicability.APPLICABLE
-    )
-    assert (
-        assess_joint_applicability(left, another_time)
-        is EvidenceApplicability.UNKNOWN
-    )
-    assert (
-        assess_joint_applicability(left, conflict)
-        is EvidenceApplicability.NOT_APPLICABLE
-    )
-    assert (
-        assess_joint_applicability(left, other_parser)
-        is EvidenceApplicability.NOT_APPLICABLE
-    )
-    assert (
-        assess_joint_applicability(
-            left, _record("e:o", subject="PE"), kind=JointEvidenceKind.SAME_SUBJECT_SLICE
-        )
-        is EvidenceApplicability.NOT_APPLICABLE
-    )
-
-
-def test_D2_scenario_A_config_snapshot() -> None:
-    """D2（A-config）：同一份配置快照（同观察+同非空 digest）允许不同主体联合。"""
-    left = _record("e:l", subject="PE1", observation_id="obs:x", digest=DIGEST_1)
-    same = _record("e:s", subject="PE2", observation_id="obs:x", digest=DIGEST_1)
-    diff_digest = _record("e:d", subject="PE2", observation_id="obs:x", digest=DIGEST_2)
-    unknown = _record("e:u", subject="PE2", observation_id="obs:x", digest=None)
-    other_obs = _record("e:o", subject="PE2", observation_id="obs:y", digest=DIGEST_1)
-
-    assert (
-        assess_joint_applicability(left, same, kind=JointEvidenceKind.CONFIG_SNAPSHOT)
-        is EvidenceApplicability.APPLICABLE
-    )
-    assert (
-        assess_joint_applicability(
-            left, diff_digest, kind=JointEvidenceKind.CONFIG_SNAPSHOT
-        )
-        is EvidenceApplicability.NOT_APPLICABLE
-    )
-    assert (
-        assess_joint_applicability(left, unknown, kind=JointEvidenceKind.CONFIG_SNAPSHOT)
-        is EvidenceApplicability.UNKNOWN
-    )
-    assert (
-        assess_joint_applicability(left, other_obs, kind=JointEvidenceKind.CONFIG_SNAPSHOT)
-        is EvidenceApplicability.NOT_APPLICABLE
-    )
-
-
-def test_D3_scenario_B_same_device_config_state() -> None:
-    """D3（B）：同设备的配置+运行状态需要共同瞬间；无共同瞬间→UNKNOWN。"""
-    config = _record("e:cfg", origin=EvidenceOrigin.EXPLICIT_CONFIG, capability="readcfg")
-    state = _record("e:st", capability="readstate")
-    later = _record("e:later", observed_at=TIME + timedelta(seconds=2))
-    assert (
-        assess_joint_applicability(
-            config, state, kind=JointEvidenceKind.SAME_DEVICE_CONFIG_STATE
-        )
-        is EvidenceApplicability.APPLICABLE
-    )
-    assert (
-        assess_joint_applicability(
-            config, later, kind=JointEvidenceKind.SAME_DEVICE_CONFIG_STATE
-        )
-        is EvidenceApplicability.UNKNOWN
-    )
-
-
-def test_D4_scenario_C_cross_device_config() -> None:
-    """D4（C）：跨设备结构性配置靠同一部署级 `config_epoch` + 共同瞬间联合。"""
-    sw1 = _record("e:sw1", subject="SW1", version_scope="device:SW1", config_epoch="LAB:1")
-    sw2 = _record("e:sw2", subject="SW2", version_scope="device:SW2", config_epoch="LAB:1")
-    missing = _record("e:m", subject="SW2", version_scope="device:SW2", config_epoch=None)
-    conflict = _record(
-        "e:c", subject="SW2", version_scope="device:SW2", config_epoch="LAB:2"
-    )
-    assert (
-        assess_joint_applicability(sw1, sw2, kind=JointEvidenceKind.CROSS_DEVICE_CONFIG)
-        is EvidenceApplicability.APPLICABLE
-    )
-    assert (
-        assess_joint_applicability(sw1, missing, kind=JointEvidenceKind.CROSS_DEVICE_CONFIG)
-        is EvidenceApplicability.UNKNOWN
-    )
-    assert (
-        assess_joint_applicability(sw1, conflict, kind=JointEvidenceKind.CROSS_DEVICE_CONFIG)
-        is EvidenceApplicability.NOT_APPLICABLE
-    )
-
-
-def test_D5_scenario_D_cross_device_transient_dual_master() -> None:
-    """D5（D）：跨设备瞬态（VRRP 双主）需要共同瞬间 + 稳定 `state_epoch` 基线。"""
-    sw1 = _record("e:sw1", subject="SW1", version_scope="device:SW1", state_epoch="BASE:1")
-    sw2 = _record("e:sw2", subject="SW2", version_scope="device:SW2", state_epoch="BASE:1")
-    other_baseline = _record(
-        "e:o", subject="SW2", version_scope="device:SW2", state_epoch="BASE:2"
-    )
-    no_instant = _record(
-        "e:n",
-        subject="SW2",
-        version_scope="device:SW2",
-        state_epoch="BASE:1",
-        observed_at=TIME + timedelta(seconds=3),
-    )
-    assert (
-        assess_joint_applicability(
-            sw1, sw2, kind=JointEvidenceKind.CROSS_DEVICE_TRANSIENT
-        )
-        is EvidenceApplicability.APPLICABLE
-    )
-    # 不同基线的角色变化不是“可联合的双主”——这正是要防的误报。
-    assert (
-        assess_joint_applicability(
-            sw1, other_baseline, kind=JointEvidenceKind.CROSS_DEVICE_TRANSIENT
-        )
-        is EvidenceApplicability.NOT_APPLICABLE
-    )
-    assert (
-        assess_joint_applicability(
-            sw1, no_instant, kind=JointEvidenceKind.CROSS_DEVICE_TRANSIENT
-        )
-        is EvidenceApplicability.UNKNOWN
-    )
-    # 同一作用域不算跨设备瞬态。
-    same_scope = _record(
-        "e:s", subject="SW1", version_scope="device:SW1", state_epoch="BASE:1"
-    )
-    assert (
-        assess_joint_applicability(
-            sw1, same_scope, kind=JointEvidenceKind.CROSS_DEVICE_TRANSIENT
-        )
-        is EvidenceApplicability.NOT_APPLICABLE
-    )
-
-
-def test_D6_scenario_E_cross_time_historical() -> None:
-    """D6（E）：跨时间历史组合必须在显式历史窗口内对齐；窗口外→NOT_APPLICABLE。"""
-    evaluation = _context(
-        target_time=TIME - timedelta(minutes=5), target_time_end=TIME + timedelta(minutes=5)
-    )
-    early = _record("e:early", observed_at=TIME - timedelta(minutes=1))
-    late = _record("e:late", observed_at=TIME + timedelta(minutes=1))
-    outside = _record("e:out", observed_at=TIME + timedelta(hours=2))
-    assert (
-        assess_joint_applicability(
-            early, late, kind=JointEvidenceKind.CROSS_TIME_HISTORICAL, evaluation=evaluation
-        )
-        is EvidenceApplicability.APPLICABLE
-    )
-    assert (
-        assess_joint_applicability(
-            early, outside, kind=JointEvidenceKind.CROSS_TIME_HISTORICAL, evaluation=evaluation
-        )
-        is EvidenceApplicability.NOT_APPLICABLE
-    )
-    # 没有历史窗口就没有联合依据。
-    assert (
-        assess_joint_applicability(
-            early, late, kind=JointEvidenceKind.CROSS_TIME_HISTORICAL
-        )
-        is EvidenceApplicability.UNKNOWN
-    )
-
-
-# ---------------------------------------------------------------------------
-# E. 集合级 bundle 兼容性（整组共同基础，不做两两传推）
-# ---------------------------------------------------------------------------
-
-
-def test_E1_bundle_requires_a_global_common_instant() -> None:
-    """E1：整组共同瞬间基础；`observed_at` 发散→UNKNOWN，不能靠两两配对放行。"""
-    left = _record("e:1")
-    same_time = _record("e:2", observed_at=TIME)
-    another_time = _record("e:3", observed_at=TIME + timedelta(seconds=1))
-    assert (
-        assess_bundle_compatibility([left, same_time])
-        is EvidenceApplicability.APPLICABLE
-    )
-    assert (
-        assess_bundle_compatibility([left, another_time])
-        is EvidenceApplicability.UNKNOWN
-    )
-
-
-def test_E2_bundle_detect_version_conflicts_across_the_whole_set() -> None:
-    """E2：组内版本维度冲突→NOT_APPLICABLE；组内未知→UNKNOWN；空集→UNKNOWN。"""
-    left = _record("e:1")
-    conflict = _record("e:2", state_epoch="S2")
-    assert (
-        assess_bundle_compatibility([left, conflict])
-        is EvidenceApplicability.NOT_APPLICABLE
-    )
-    unknown = _record("e:3", state_epoch=None)
-    assert (
-        assess_bundle_compatibility([left, unknown])
-        is EvidenceApplicability.UNKNOWN
-    )
-    assert assess_bundle_compatibility([]) is EvidenceApplicability.UNKNOWN
-    assert (
-        assess_bundle_compatibility([left]) is EvidenceApplicability.APPLICABLE
-    )
-
-
-def test_E3_bundle_scenario_window_intersection() -> None:
-    """E3：壳点条件用“所有查询窗口交集非空”作为整组共同瞬间。"""
-    a = _record(
-        "e:a",
-        subject="A",
-        version_scope="device:A",
-        config_epoch="LAB:1",
-        observed_at=TIME + timedelta(seconds=2),  # 位于自身窗口内
-        collection_started_at=TIME,
-        collection_ended_at=TIME + timedelta(seconds=5),
-    )
-    b_overlap = _record(
-        "e:b",
-        subject="B",
-        version_scope="device:B",
-        config_epoch="LAB:1",
-        observed_at=TIME + timedelta(seconds=6),  # 位于自身窗口内
-        collection_started_at=TIME + timedelta(seconds=2),
-        collection_ended_at=TIME + timedelta(seconds=8),
-    )
-    disjoint = _record(
-        "e:c",
-        subject="C",
-        version_scope="device:C",
-        config_epoch="LAB:1",
-        observed_at=TIME + timedelta(seconds=25),
-        collection_started_at=TIME + timedelta(seconds=20),
-        collection_ended_at=TIME + timedelta(seconds=30),
-    )
-    assert (
-        assess_bundle_compatibility(
-            [a, b_overlap], kind=JointEvidenceKind.CROSS_DEVICE_CONFIG
-        )
-        is EvidenceApplicability.APPLICABLE
-    )
-    assert (
-        assess_bundle_compatibility(
-            [a, disjoint], kind=JointEvidenceKind.CROSS_DEVICE_CONFIG
-        )
-        is EvidenceApplicability.UNKNOWN
-    )
-
-
-def test_E4_bundle_cross_device_config_and_transient() -> None:
-    """E4：bundle 在跨设备场景下保持与两两判定一致的整体口径。"""
-    sw1 = _record("e:sw1", subject="SW1", version_scope="device:SW1", config_epoch="LAB:1")
-    sw2 = _record("e:sw2", subject="SW2", version_scope="device:SW2", config_epoch="LAB:1")
-    sw3 = _record("e:sw3", subject="SW3", version_scope="device:SW3", config_epoch="LAB:1")
-    assert (
-        assess_bundle_compatibility(
-            [sw1, sw2, sw3], kind=JointEvidenceKind.CROSS_DEVICE_CONFIG
-        )
-        is EvidenceApplicability.APPLICABLE
-    )
-    t1 = _record("e:t1", subject="SW1", version_scope="device:SW1", state_epoch="BASE:1")
-    t2 = _record("e:t2", subject="SW2", version_scope="device:SW2", state_epoch="BASE:1")
-    t3 = _record("e:t3", subject="SW3", version_scope="device:SW3", state_epoch="BASE:2")
-    # 一个设备在另一基线下 → 整组瞬态联合失败（不是“多数通过”）。
-    assert (
-        assess_bundle_compatibility(
-            [t1, t2, t3], kind=JointEvidenceKind.CROSS_DEVICE_TRANSIENT
-        )
-        is EvidenceApplicability.NOT_APPLICABLE
-    )
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,163 @@
+"""Bind native proposals to confirmed deliveries and the active SQLite tool call."""
+
+from anthill.agents.cognition import ReviseHypothesis
+from anthill.contracts.errors import ContractViolation
+from anthill.host.decision_sources import material_delivered
+from anthill.evidence.references import bind_delivered_version
+from anthill.reasoning.cognition import stage_cognition
+from anthill.reasoning.graph import EpistemicState
+from anthill.reasoning.records import BoundRef, Producer
+from anthill.topology.versions import topology_ref, topology_version
+
+
+def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
+    capability = tx.instances(case_id)[actor]["capability"]
+    inbound = next(
+        (ref for ref, (_, callee) in tx.relations(case_id).items() if callee == actor), None
+    )
+    producer = Producer(role=capability, instance_handle=actor)
+    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    delivered = material_delivered(tx, case_id, actor)
+    inbound_sequences = {
+        str(sequence)
+        for sequence, event in tx.confirmed(case_id, actor)
+        if inbound and event.get("message_id") == inbound
+    }
+    pins = {
+        pin
+        for event in tx.diagnosis_events(case_id)
+        if event["kind"] == "delivery" and event["actor"] == actor
+        for sequence, pins in event.get("references", {}).items()
+        if sequence in inbound_sequences
+        for pin in pins
+    }
+    delivered.update(pin for pin in pins if pin.startswith(("hyp:", "claim:")))
+    targets = {
+        root: int(version)
+        for pin in pins
+        for root, _, version in (pin.rpartition("@"),)
+        if root.startswith("hyp:") and version.isdecimal()
+    }
+    versions = {}
+    for pin in delivered:
+        ref, sep, version = pin.rpartition("@")
+        if ref.startswith(("hyp:", "claim:")) and sep and version.isdecimal():
+            versions.setdefault(ref, set()).add(int(version))
+
+    def bind_version(ref, field, expected, kind):
+        return bind_delivered_version(
+            ref,
+            field,
+            current=expected,
+            delivered=versions,
+            request={},
+            kind=kind,
+        )
+
+    def bound(ref, field):
+        actual = tx.material_index(case_id).get(ref, ref)
+        key = actual.rsplit("@", 1)[0]
+        if topology_ref(key):
+            basis = topology_basis().get(key)
+            pin = f"{key}@{topology_version(basis)}" if basis else None
+            if "@" in actual and pin != actual:
+                raise ContractViolation("STRUCTURE_STALE")
+        else:
+            pin = material(tx, case_id, actual)
+        if "@" not in actual and len([v for v in delivered if v.startswith(key + "@")]) > 1:
+            raise ContractViolation("COGNITION_MATERIAL_AMBIGUOUS")
+        if pin is None or pin not in delivered:
+            raise ContractViolation("COGNITION_MATERIAL_NOT_DELIVERED")
+        return BoundRef(ref=key, version=pin.rsplit("@", 1)[-1])
+
+    def receipts(ref, field):
+        if ref.startswith("span:"):
+            span = tx.span(case_id, ref)
+            if span and span.receipt_id:
+                return (span.receipt_id,)
+        return ()
+
+    turn = tx.instances(case_id)[actor]["turn"]
+    owner, reply, finished = tx.turn(case_id, turn)
+    if owner != actor or finished or not reply:
+        raise ContractViolation("INACTIVE_COGNITION_CALL")
+    index = len(tx.actions(case_id, turn))
+    call_identity = reply["tool_calls"][index]["id"]
+    data = proposal.model_dump(exclude_unset=True, exclude_none=True, exclude={"kind"})
+    if isinstance(proposal, ReviseHypothesis):
+        data = {"hypotheses": [data]}
+    task = tx.get(case_id).task
+    call = (turn, call_identity)
+    previous = state.committed(call)
+    commit = stage_cognition(
+        state,
+        data,
+        producer=producer,
+        tool_call=call,
+        allowed_targets=task.allowed_fault_targets,
+        resolve_material=bound,
+        bind_version=bind_version,
+        citation_receipts=receipts,
+        assigned_hypotheses=targets if capability == "diagnosis.verifier" else None,
+    )
+    if previous is None:
+        tx.record(case_id, kind="cognition_committed", payload=commit.model_dump(mode="json"))
+    return {
+        "hypotheses": [f"{h.ref}@{h.version}" for h in commit.hypotheses],
+        "claims": [f"{claim.ref}@{claim.version}" for claim in commit.claims],
+    }
+
+
+def recover_cognition(tx, case_id):
+    """Audit original references without applying today's epochs or read grants."""
+    from hashlib import sha256
+    from anthill.evidence.references import evidence_pin
+
+    events = tx.diagnosis_events(case_id)
+    state = EpistemicState.from_events(case_id, events)
+    records = {r.evidence_id: r for r in tx.evidence(case_id, include_invalid=True)}
+    parties = tx.instances(case_id)
+    for event in events:
+        if event["kind"] != "cognition_committed":
+            continue
+        commit = event["payload"]
+        actor = commit["producer"]["instance_handle"]
+        if parties.get(actor, {}).get("capability") != commit["producer"]["role"]:
+            raise ContractViolation("COGNITION_PRODUCER_MISMATCH")
+        try:
+            owner, reply, _ = tx.turn(case_id, commit["invocation"])
+        except KeyError:
+            raise ContractViolation("COGNITION_CALL_MISSING") from None
+        if owner != actor or not reply or not any(
+            call["id"] == commit["tool_call_id"] for call in reply["tool_calls"]
+        ):
+            raise ContractViolation("COGNITION_CALL_MISMATCH")
+    for edge in state.relations:
+        ref, version = edge.source.ref, edge.source.version
+        if ref.startswith("claim:"):
+            continue
+        pin = ref if ref.startswith("span:") else f"{ref}@{version}"
+        if pin not in material_delivered(tx, case_id, edge.producer.instance_handle):
+            raise ContractViolation("COGNITION_MATERIAL_NOT_DELIVERED")
+        if topology_ref(ref):
+            entity = tx.topology_at(case_id, pin)
+            valid = entity and entity.id == ref
+        elif ref.startswith("ev:"):
+            record = records.get(ref)
+            valid = (record and record.case_id == case_id and evidence_pin(record) == version
+                     and tx.observation(case_id, record.observation_id))
+        else:
+            span = tx.span(case_id, ref)
+            row = tx.observation(case_id, span.observation_id) if span else None
+            raw = next((r for r in row.raw_output_refs if r.stream == "stdout"
+                        and r.digest == span.blob_digest), None) if row else None
+            valid = (raw and ref == version and span.receipt_id in edge.citation_receipt_ids
+                     and span.end_byte <= raw.captured_bytes)
+            if valid:
+                window = tx.raw_outputs(case_id).read_range(
+                    raw.digest, raw.captured_bytes, span.start_byte, span.end_byte, account=lambda _: None,
+                )
+                valid = sha256(window.data).hexdigest() == span.slice_digest
+        if not valid:
+            raise ContractViolation("COGNITION_SOURCE_CORRUPT")
+    return state

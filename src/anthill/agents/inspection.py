@@ -4,7 +4,6 @@ from pydantic import Field, RootModel, StringConstraints
 
 from anthill.contracts.base import StrictModel
 from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
-from anthill.topology.requests import QueryTopologyAction
 
 
 class RecallTarget(StrictModel):
@@ -22,9 +21,7 @@ class RecallEvidenceAction(StrictModel):
 
 EvidenceActionUnion = Annotated[
     SearchEvidenceAction
-    | ReadEvidenceAction
-    | QueryTopologyAction
-    | RecallEvidenceAction,
+    | ReadEvidenceAction,
     Field(discriminator="operation"),
 ]
 

@@ -6,7 +6,7 @@ import openai
 import pytest
 from openai import _base_client
 
-from anthill.ctbench.sdk_audit import guard_case_model_cost
+from anthill.experiments.cost_guard import guard_case_model_cost
 from scripts import run_ctbench
 
 

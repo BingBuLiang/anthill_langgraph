@@ -11,7 +11,7 @@ from anthill.case.records import CaseStatus
 from anthill.topology.relations import RelationOrigin, TopologySource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import CapabilityRegistry
-from anthill.reasoning.epistemic_state import EpistemicState
+from anthill.reasoning.graph import EpistemicState
 
 
 def advance_scope(store):

@@ -15,11 +15,11 @@ async def test_scoping_wire_does_not_receive_unauthorized_device_views(tmp_path,
     def respond(ctx):
         turns.append(ctx)
         if len(turns) == 1:
-            return [("query_topology", {"mode": "LIST_COMMANDS", "device": "OTHER"})]
+            return [("list_commands", {"device": "OTHER"})]
         if len(turns) == 2:
             [denied] = ctx["workbench"]["feedback"]
             assert denied["outcome"] == "REJECTED"
-            return [("query_topology", {"mode": "LIST_COMMANDS", "device": "EXAMPLE"})]
+            return [("list_commands", {"device": "EXAMPLE"})]
         if len(turns) == 3:
             [visible] = ctx["workbench"]["feedback"]
             assert visible["result"]["commands"] == [COMMAND]

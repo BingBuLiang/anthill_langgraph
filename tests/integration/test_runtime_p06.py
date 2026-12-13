@@ -17,7 +17,7 @@ from test_runtime_p2a import ABSTAIN, PROPOSE, finish
 
 from anthill.case.records import CaseStatus
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.reasoning.epistemic_state import EpistemicState
+from anthill.reasoning.graph import EpistemicState
 
 
 @pytest.mark.parametrize("with_prior", [False, True])
@@ -173,7 +173,7 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
         assert len([e for e in events if e["kind"] == "independent_evaluation"]) == 1
         graph = EpistemicState.from_events(CASE, events)
         if explicit_link:
-            [edge] = graph.relations.values()
+            [edge] = graph.relations
             assert edge.source.ref == FACT and edge.target.ref == target.partition("@")[0]
             assert edge.relation == "SUPPORTS" and edge.producer.instance_handle == verifier
         else:

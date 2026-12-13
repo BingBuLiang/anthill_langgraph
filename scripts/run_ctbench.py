@@ -31,7 +31,8 @@ from anthill.case.records import CaseStatus
 from anthill.contracts.errors import DomainError
 from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
-from anthill.ctbench.sdk_audit import archive_sdk_http, guard_case_model_cost
+from anthill.experiments.model_audit import archive_sdk_http
+from anthill.experiments.cost_guard import guard_case_model_cost
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.entrypoints.bootstrap import runtime_limits
 from anthill.entrypoints.pipeline import (
@@ -116,8 +117,6 @@ def _replay_environment(args: argparse.Namespace, case: CTBenchCase) -> CTBenchE
     if endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
         raise ValueError("CTBench replay must use a loopback endpoint")
     client = CTBenchClient(args.server, timeout=args.timeout)
-    if case.question_number == 1:
-        return CTBenchEnvironment(client)
     capture_root = args.input.parent / str(case.question_number)
     return CTBenchEnvironment.from_captures(client, case.question_number, capture_root)
 
@@ -304,8 +303,8 @@ def _run_in_directory(
     *, case: CTBenchCase,
 ) -> int:
     directory = args.run_dir
+    run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
     if directory is None:
-        run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
         directory = root / ".anthill/ctbench" / f"{run_id}-Q{case.question_number}"
     try:
         directory.mkdir(parents=True, exist_ok=False, mode=0o700)

@@ -18,8 +18,8 @@ r"""把已提交的结构化结果渲染为可读文本（Presenter）。
 
 from collections.abc import Mapping, Sequence
 
-from anthill.entrypoints.intent import derive_network_intents
-from anthill.ctbench.scoring import requested_destination, scoring_line
+from anthill.case.intent import derive_network_intents
+from anthill.ctbench.output import requested_destination, scoring_line
 from anthill.case.records import CaseStatus, OutputSpec, TaskContract
 from anthill.case.diagnosis import DiagnosisResult
 from anthill.topology.relations import RELATION_SPECS, EndpointRef, OpenTopologyObject
@@ -275,14 +275,14 @@ def render_diagnosis_result(
     anchors = result.proposal.anchors
     if output is not None and output.fault_reasons_by_locator:
         return "\n".join(
-            scoring_line(anchor, output, f"selected[{index}].anchor")
+            scoring_line(anchor, output, f"anchors[{index}]")
             for index, anchor in enumerate(anchors)
         )
     task_destination = requested_destination(task)
     if output is not None and output.format == "LINE_RECORDS" and output.delimiter:
         lines: list[str] = []
         for anchor in anchors:
-            reason = result.fault_reasons.get(anchor.hypothesis_ref)
+            reason = anchor.fault_reason
             values = {
                 "fault-node": anchor.device,
                 "destination-IP": anchor.destination or task_destination,
@@ -306,7 +306,7 @@ def render_diagnosis_result(
 
     if not conclusion:
         conclusion = "\n".join(
-            f"{anchor.device} / {result.localization[anchor.hypothesis_ref]} — "
+            f"{anchor.device} / {anchor.localization} — "
             f"{result.mechanisms[anchor.hypothesis_ref]}. {anchor.contribution}"
             for anchor in anchors
         )

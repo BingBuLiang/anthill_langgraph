@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from math import inf
 from uuid import uuid4
 
-from pydantic import JsonValue
 
 from anthill.host.resources import BudgetResource
 from anthill.host.exceptions import BudgetExceeded
@@ -501,45 +500,14 @@ DEFAULT_SETTLEMENT_PROTECTION = {BudgetResource.LLM_CALL: 1}
 
 
 def diagnosis_budget(
-    quotas: Mapping[BudgetResource, int | None], *, model_calls: int, persistent: bool, scoping_research: bool,
+    quotas: Mapping[BudgetResource, int | None], *, model_calls: int, persistent: bool,
 ) -> BudgetLedger:
     return BudgetLedger({
         **(ACCESS_LIMITS if persistent else {}),
         BudgetResource.LLM_CALL: model_calls,
         **quotas,
         BudgetResource.SCOPE_PIVOT: 2,
-        **({resource: None for resource in (
-            BudgetResource.LLM_CALL, BudgetResource.NETWORK_READ, *ACCESS_RESOURCES,
-        )} if scoping_research else {}),
     })
-
-
-def protect_collaboration(
-    budget: BudgetLedger, *, verification: Mapping[BudgetResource, int], settlement: Mapping[BudgetResource, int],
-) -> dict[str, JsonValue]:
-    """Protect both purposes together and leave one model call available for diagnosis."""
-    available = all(
-        resource not in budget.limits
-        or verification.get(resource, 0) + settlement.get(resource, 0)
-        + int(resource == BudgetResource.LLM_CALL) <= budget.available(resource)
-        for resource in verification.keys() | settlement.keys()
-    )
-    if available:
-        for purpose, limits in (("verification", verification), ("settlement", settlement)):
-            set_protected_resources(budget, purpose, {
-                resource: amount for resource, amount in limits.items()
-                if resource in budget.limits and amount
-            })
-    return {
-        "status": "PROTECTED" if available else "LIMITED",
-        "verification": {key.value: amount for key, amount in verification.items()},
-        "settlement": {key.value: amount for key, amount in settlement.items()},
-    }
-
-
-def release_collaboration(budget: BudgetLedger) -> None:
-    for purpose in ("verification", "settlement"):
-        set_protected_resources(budget, purpose, {})
 
 
 def reserve(

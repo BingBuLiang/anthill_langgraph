@@ -65,7 +65,7 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
         "events": events,
         "backlog": len(pending) - len(batch),
         "active": active_instances(tx, case_id, actor, authorize),
-        "workbench": project(tx, case_id, actor, tx.history(case_id, actor)),
+        "workbench": project(tx, case_id, actor, tx.history(case_id, actor)) if project else {},
     }
     if not inbound:
         context["task"] = tx.get(case_id).task.question

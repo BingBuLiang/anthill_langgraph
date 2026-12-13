@@ -3,19 +3,15 @@
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 
-from anthill.host.budget import BudgetLedger, reservation_key
+from anthill.host.budget import reservation_key
 from anthill.network.selectors import bind_unique_afi
 from anthill.evidence.references import ReferenceIssue
-from anthill.reasoning.versions import canonical_ref
-from anthill.case.records import CaseRecord
+from anthill.evidence.references import canonical_ref
 from anthill.evidence.feedback import ReadFeedback
-from anthill.agents.reads import CliReadProposal, DiagnosisReadProposal
+from anthill.agents.reads import DiagnosisReadProposal
 from anthill.evidence.status import EvidenceReadStatus
-from anthill.host.resources import BudgetResource
-from anthill.contracts.errors import ContractViolation
 from anthill.evidence.errors import ObservationProcessingError
-from anthill.host.exceptions import BudgetExceeded
-from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.network.reads import ReadRequest
 from anthill.evidence.interpreter import InterpretationResult, ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.gateway import GatekeepingReadGateway
@@ -62,12 +58,6 @@ class AdmittedDiagnosisRead:
         ), result
 
 
-class DiagnosisReadAlreadyObserved(ContractViolation):
-    def __init__(self, evidence_refs: tuple[str, ...]) -> None:
-        super().__init__("DIAGNOSIS_READ_ALREADY_OBSERVED: use current evidence or request a new sample")
-        self.evidence_refs = evidence_refs
-
-
 def diagnosis_read_request(
     case_id: str, request_id: str, proposal: DiagnosisReadProposal, *, task_ref: str | None = None,
 ) -> ReadRequest:
@@ -107,61 +97,3 @@ def bind_read_hypotheses(
             identity = bind_version(ref, field)
         accepted.append(identity)
     return tuple(dict.fromkeys(accepted))
-
-
-def admit_diagnosis_read(
-    *,
-    case: CaseRecord,
-    proposal: DiagnosisReadProposal,
-    visible_evidence_ids: Collection[str],
-    hypothesis_refs: Collection[str],
-    budget: BudgetLedger | None,
-    gateway: GatekeepingReadGateway,
-    observations: InMemoryObservationStore,
-    remaining_seconds: float | None,
-    task_ref: str | None = None,
-    bind_hypothesis_version: Callable[[str, str], str] | None = None,
-) -> AdmittedDiagnosisRead:
-    if remaining_seconds is not None and remaining_seconds <= 0:
-        raise ContractViolation("DIAGNOSIS_READ_DEADLINE")
-    bound = bind_read_hypotheses(proposal.hypothesis_refs, hypothesis_refs, bind_hypothesis_version)
-    if not set(proposal.evidence_refs) <= set(visible_evidence_ids):
-        raise ContractViolation("DIAGNOSIS_READ_INVALID_EVIDENCE_REF")
-    request = diagnosis_read_request(
-        case.case_id, f"diagnosis-read:{case.case_id}:{case.revision + 1}", proposal,
-        task_ref=task_ref,
-    )
-    gateway.validate_request(request)
-    if budget is not None and budget.remaining(BudgetResource.NETWORK_READ) == 0:
-        raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
-    return AdmittedDiagnosisRead(request, gateway, observations, hypothesis_refs=bound)
-
-
-def admit_cli_read(
-    *,
-    case: CaseRecord,
-    proposal: CliReadProposal,
-    hypothesis_refs: Collection[str],
-    budget: BudgetLedger | None,
-    gateway: GatekeepingReadGateway,
-    observations: InMemoryObservationStore,
-    remaining_seconds: float | None,
-    task_ref: str | None = None,
-    bind_hypothesis_version: Callable[[str, str], str] | None = None,
-) -> AdmittedDiagnosisRead:
-    """Validate and admit a general-purpose `read_cli` proposal."""
-    if remaining_seconds is not None and remaining_seconds <= 0:
-        raise ContractViolation("DIAGNOSIS_READ_DEADLINE")
-    bound = bind_read_hypotheses(proposal.hypothesis_refs, hypothesis_refs, bind_hypothesis_version)
-    raw_request = ReadRequest(
-        case_id=case.case_id,
-        request_id=f"diagnosis-cli:{case.case_id}:{case.revision + 1}",
-        device=proposal.device.upper(),
-        operation=READ_CLI,
-        args={"command": proposal.command},
-        task_ref=task_ref,
-    )
-    request, _ = gateway.admit_cli_request(raw_request)
-    if budget is not None and budget.remaining(BudgetResource.NETWORK_READ) == 0:
-        raise BudgetExceeded("NETWORK_READ_BUDGET_EXHAUSTED")
-    return AdmittedDiagnosisRead(request, gateway, observations, hypothesis_refs=bound)

@@ -187,7 +187,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
                             {
                                 "hypothesis": target,
                                 "evaluations": [evaluation],
-                                "anchor": {
+                                "anchors": [{
                                     "device": EDGE,
                                     "kind": "NON_CONFIGURATION",
                                     "object": "IP routing table",
@@ -195,11 +195,11 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
                                     "evidence": rib_source,
                                     "destination": CLIENT,
                                     "fault_reason": "missing static route",
-                                },
+                                }],
                             }
                         ],
                         "explained_symptoms": [
-                            "Missing return routing prevents completion of the flow."
+                            dict(symptom="symptom-1",hypotheses=[target],explanation="Missing return routing prevents completion of the flow.")
                         ],
                     },
                 )

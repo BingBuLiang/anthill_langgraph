@@ -27,7 +27,6 @@ from anthill.contracts.errors import ContractViolation
 from anthill.network.errors import UnsupportedCapability
 from anthill.evidence.records import ConfigPath, Coverage
 from anthill.network.reads import ReadRequest, ReadScope, bgp_route_selection
-from anthill.evidence.coverage import can_prove_absence
 from anthill.knowledge import validate_protocol_vocabulary
 from anthill.network.config_slicer import slice_running_config
 from anthill.network.frr import (
@@ -763,7 +762,7 @@ class BgpRouteCapability(StrictModel):
            请求所声明查询语义的相对关系（精确相等 / 覆盖 / 更具体 / 整表）；
         3. 结果的选路语义与路径标记必须符合当前视图；
         4. 有路由 = 正向存在见证；无路由只有在
-           `can_prove_absence(coverage, scope.domain)` 成立时才形成负向事实；
+           `coverage.can_prove_absence(scope.domain)` 成立时才形成负向事实；
         5. 覆盖不完整时，即使工具执行成功，也返回 `INCOMPLETE`，不伪造缺失；
         6. 语义进入 `scope.domain` 与事实的 `Coverage`：不同语义的空结果
            落在不同域，永远不能互相顶替。
@@ -810,7 +809,7 @@ class BgpRouteCapability(StrictModel):
             negative_proof=self.negative_proof,
         )
         present = bool(body.routes)
-        if not present and not can_prove_absence(coverage, scope.domain):
+        if not present and not coverage.can_prove_absence(scope.domain):
             # 空结果 + 覆盖不足/开域：只能说明“未完成取证”，不能形成不存在事实。
             return CapabilityReadResult(status=EvidenceReadStatus.INCOMPLETE, coverage=coverage)
 
@@ -1091,7 +1090,7 @@ class IpRouteCapability(StrictModel):
         # 成员判定（EXACT 解析层已只剩 0/1 条，成员判定与之等价且更稳健）。
         observed = {str(route.prefix) for route in body.routes}
         present = str(scope.prefix) in observed
-        if not present and not can_prove_absence(coverage, scope.domain):
+        if not present and not coverage.can_prove_absence(scope.domain):
             # 空结果 + 覆盖不足/开域：只能说明"未完成取证"，不能形成不存在事实。
             return CapabilityReadResult(status=EvidenceReadStatus.INCOMPLETE, coverage=coverage)
 
@@ -1472,7 +1471,7 @@ class BgpPeerStatusCapability(StrictModel):
         1. 先校验请求作用域，再用 `BgpPeerResponse` 校验结果形状；
         2. 回显的 VRF 与 AFI/SAFI 必须与请求一致，否则结果越界；
         3. 有邻居 = 正向事实；空邻居表只有在
-           `can_prove_absence(coverage, scope.domain)` 成立时才形成负向事实；
+           `coverage.can_prove_absence(scope.domain)` 成立时才形成负向事实；
         4. 覆盖不完整时即使执行成功也返回 `INCOMPLETE`——`PARTIAL` 的邻居列表可以
            作为“这些邻居存在”的见证，但不能作为“只有这些邻居”的结论。
 
@@ -1503,7 +1502,7 @@ class BgpPeerStatusCapability(StrictModel):
             completeness=body.completeness,
             negative_proof=self.negative_proof,
         )
-        if not body.peers and not can_prove_absence(coverage, scope.domain):
+        if not body.peers and not coverage.can_prove_absence(scope.domain):
             # 空邻居表 + 覆盖不足/开域：只能说明“未完成枚举”，不能形成“没有邻居”。
             return CapabilityReadResult(
                 status=EvidenceReadStatus.INCOMPLETE, coverage=coverage

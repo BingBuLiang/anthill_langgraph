@@ -1,21 +1,19 @@
 """Authorize Evidence tools and settle dispatches against the actual receiver and budget."""
 
 import sys
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection
 from hashlib import sha256
 from json import dumps
 from uuid import uuid4
 
 from pydantic import JsonValue
 
-from anthill.evidence.access import AuthorizedEvidence
+from anthill.host.evidence_access import AuthorizedEvidence
 from anthill.evidence.citations import merge_ranges
 from anthill.host.budget import ACCESS_RESOURCES, BudgetLedger, wire_balance
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.evidence.references import ReferenceIssue
-from anthill.topology.versions import note_topology_delivery, topology_version
-from anthill.reasoning.versions import bind_delivered_version, canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.case.records import CaseRecord
 from anthill.evidence.epochs import ContextEpochs
@@ -23,16 +21,12 @@ from anthill.host.resources import BudgetResource
 from anthill.host.exceptions import BudgetExceeded
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.records import EvidenceRecord
-from anthill.agents.inspection import EvidenceAction, RecallEvidenceAction, RecallTarget
-from anthill.topology.requests import QueryTopologyAction
+from anthill.agents.inspection import EvidenceAction
 from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
 from anthill.evidence.observation_records import ObservationRecord, OutputStream, RawOutputRef
 from anthill.topology.relations import ReferenceAssociations
-from anthill.topology.paths import PathQuery, PathResult
-from anthill.topology.inspection import inspect_topology
-from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
+from anthill.host.access_errors import _ACCESS_ERRORS, _access_code
 from anthill.workbench.working_set import WorkingSet, settlement_restore_options
-from anthill.workbench.recall import recall_page
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.receipts import raw_window_bytes, Receipt, _substantive_text, retained_span_id, window_key
 from anthill.network.raw_outputs import (
@@ -52,9 +46,6 @@ def coverage_principal(actor: str) -> str:
 
 
 _TEXT_OPERATIONS = {"search", "restore"}
-_REUSABLE_TOPOLOGY_MODES = {
-    "LIST_DEVICES", "GET_NODE", "GET_RELATIONS", "GET_NEIGHBORS", "GET_DEPENDENCIES", "FIND_ADDRESS",
-}
 
 
 class EvidenceAccess(AuthorizedEvidence):
@@ -64,7 +55,6 @@ class EvidenceAccess(AuthorizedEvidence):
         remaining_seconds: Callable[[], float],
         persist_budget: Callable[[DomainTransaction], None],
         relations: Callable[[], TopologySelection] | None = None,
-        path_query: Callable[[PathQuery], PathResult] | None = None,
         permits_observation: Callable[[ObservationRecord], bool] | None = None,
         permits_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
         raw_turn_bytes: int | None = None,
@@ -81,15 +71,9 @@ class EvidenceAccess(AuthorizedEvidence):
             observation_is_fresh=observation_is_fresh, publish_evidence=publish_evidence,
         )
         self.relations = relations
-        self.recall_rows: Callable[[RecallTarget], tuple[object, list[dict]]] | None = None
-        self.path_query = path_query
-        self.topology_devices: Callable[[], frozenset[str]] | None = None
-        self.replay_commands: Callable[[str], tuple[str, ...] | None] | None = None
-        self.topology_query_stamp: Callable[[], object] | None = None
         self.raw_turn_bytes = raw_turn_bytes if raw_turn_bytes is not None else sys.maxsize
         self.working_set = WorkingSet(role_windows)
         self.used_spans: set[str] = set()
-        self._delivered_topology_versions: dict[str, set[int | str]] = {}
         self._pending: dict[str, Receipt] = {}
         self._pending_raw: dict[str, int] = {}
         self._principal_coverage = (
@@ -339,26 +323,16 @@ class EvidenceAccess(AuthorizedEvidence):
     ) -> dict:
         spans, missing = self.receipt_coverage(row, ref, bounds, visible=self.working_set.visible)
         if not missing and spans and verify_archive:
-            # Same bytes under the same actor's still-authorized source need no second scan.
-            archive = self.store.raw_outputs(row.case_id)
-            before = (archive.archive_stamp(ref.digest, ref.captured_bytes)
-                      if self.recall_rows is not None else None)
-            key = row.observation_id, ref.stream, ref.digest
-            if before is None or self._verified_archive_stamps.get(key) != before:
-                identity = spans[0][2]
-                spent: dict[BudgetResource, int] = {}
-                try:
-                    self.scan_receipt(self.receipts[identity], spent)
-                    if before is not None:
-                        if archive.archive_stamp(ref.digest, ref.captured_bytes) != before:
-                            raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
-                        self._verified_archive_stamps[key] = before
-                finally:
-                    if spent:
-                        self.record_access("evidence_visible_range_revalidated", {
-                            "actor": self.actor, "receipt_id": identity,
-                            "archive_scan_bytes": spent[BudgetResource.ARCHIVE_SCAN_BYTES],
-                        }, commit=self.persist_budget)
+            identity = spans[0][2]
+            spent: dict[BudgetResource, int] = {}
+            try:
+                self.scan_receipt(self.receipts[identity], spent)
+            finally:
+                if spent:
+                    self.record_access("evidence_visible_range_revalidated", {
+                        "actor": self.actor, "receipt_id": identity,
+                        "archive_scan_bytes": spent[BudgetResource.ARCHIVE_SCAN_BYTES],
+                    }, commit=self.persist_budget)
         return {
             "observation_id": row.observation_id, "stream": ref.stream,
             "visible_ranges": merge_ranges([(left, right) for left, right, _ in spans]),
@@ -481,11 +455,6 @@ class EvidenceAccess(AuthorizedEvidence):
     def authorize_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
         """Check the actual raw windows and archive locators against live role authority."""
         workbench = payload.get("context_pack", {})
-        for item in (workbench, *results):
-            recall = item.get("evidence_access_feedback")
-            if isinstance(recall, dict) and recall.get("operation") == "recall":
-                if recall.get("status") == "OK":
-                    self._revalidate_recall(recall)
         views = (workbench, *(item.get("evidence_access_feedback") or {}
                               for item in (payload, workbench, *results)))
         associations = [
@@ -713,11 +682,6 @@ class EvidenceAccess(AuthorizedEvidence):
                     row, ref = self.authorized_raw_ref(feedback["observation_id"], feedback["stream"])
                     if ref != self._feedback_raw_ref or self.epoch_snapshot(row) != self._feedback_epoch:
                         raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
-                    if self.recall_rows is not None and feedback.get("restored") is False:
-                        stamp = self.store.raw_outputs(row.case_id).archive_stamp(ref.digest, ref.captured_bytes)
-                        key = row.observation_id, ref.stream, ref.digest
-                        if stamp != self._verified_archive_stamps.get(key):
-                            raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
                 except _ACCESS_ERRORS as exc:
                     return {"operation": feedback["operation"], "status": "REJECTED",
                             "code": _access_code(exc), "remaining": self.remaining()}
@@ -743,18 +707,8 @@ class EvidenceAccess(AuthorizedEvidence):
                 raise PermissionDenied("EVIDENCE_FEEDBACK_CASE_CHANGED")
             _, action, key, offset = origin
             inner = action.root
-            if isinstance(inner, RecallEvidenceAction):
-                result = self._revalidate_recall(feedback)
-            elif self._feedback_raw_ref is not None:
+            if self._feedback_raw_ref is not None:
                 result = self._prepare_raw_delivery(action, feedback, invocation, quota, spent)
-            elif isinstance(inner, QueryTopologyAction):
-                stamp = self.working_set.query_stamp(feedback.get("query_ref"))
-                if stamp is not None and self._query_stamp(action) == stamp:
-                    return {**feedback, "remaining": self.remaining()}
-                result = self._topology(inner, key, offset)
-                result["new_knowledge"] = self.working_set.topology_delta(result)
-                if not result["new_knowledge"] and inner.mode != "LIST_COMMANDS":
-                    result["meaning"] = "This query added no new topology. Use the returned structure where applicable."
             else:
                 raise ContractViolation("EVIDENCE_FEEDBACK_REVALIDATION_UNAVAILABLE")
         except _ACCESS_ERRORS as exc:
@@ -888,20 +842,6 @@ class EvidenceAccess(AuthorizedEvidence):
             return windows[0]["observation_id"]
         return None
 
-    def bind_topology_citation(self, ref: str, basis: Mapping[str, dict]) -> str:
-        canonical = canonical_ref(ref)
-        proof = basis.get(canonical)
-        if proof is None:
-            raise ReferenceIssue("TOPOLOGY", "SOURCE_UNAVAILABLE", "source_refs", ref)
-        return bind_delivered_version(
-            ref, "source_refs", current=topology_version(proof),
-            delivered=self._delivered_topology_versions, request={}, kind="TOPOLOGY",
-        )
-
-    def confirm_topology_versions(self, view: dict) -> None:
-        # Only Host-confirmed Wire rows are versions; candidate metadata never grants authority.
-        note_topology_delivery(self._delivered_topology_versions, view)
-
     def delivered(self, feedback: object, invocation: str) -> tuple[str, ...]:
         """Acknowledge the matching windows in the confirmed Provider request."""
         if not isinstance(feedback, dict):
@@ -924,17 +864,6 @@ class EvidenceAccess(AuthorizedEvidence):
             if new_coverage:
                 new_refs.append(fact["evidence_id"])
         windows = feedback.get("windows")
-        if feedback.get("operation") == "query_topology" and feedback.get("status") == "OK":
-            self.confirm_topology_versions(feedback)
-            if references := feedback.get("references"):
-                self.confirm_topology_versions({"edges": references})
-            novel = self.working_set.topology_delta(feedback, confirm=True)
-            self.record_access("topology_delivered", {
-                "actor": self.actor, "invocation": invocation, "case_revision": self.case().revision,
-                "mode": feedback.get("mode"),
-                "new_knowledge": novel,
-                "result_sha256": sha256(dumps(feedback, sort_keys=True).encode()).hexdigest(),
-            })
         if not isinstance(windows, list):
             return tuple(new_refs)
         for window in windows:
@@ -999,47 +928,6 @@ class EvidenceAccess(AuthorizedEvidence):
             return None
         return ref
 
-    def _recall_page(
-        self, action: RecallEvidenceAction, key: str, offset: int,
-        *, prepared: dict | None = None,
-    ) -> dict:
-        if self.recall_rows is None:
-            raise PermissionDenied("RECALL_UNAVAILABLE")
-        authority, rows = self.recall_rows(action.target)
-        if not rows:
-            raise PermissionDenied("RECALL_UNAVAILABLE")
-        case = self.case()
-        stamp = sha256(dumps([
-            self.actor, case.case_id, case.task.revision, self.epochs.model_dump(mode="json"),
-            authority, rows,
-        ], sort_keys=True).encode()).hexdigest()
-        if action.cursor:
-            previous = self._cursors.get(action.cursor)
-            if previous != (key, 0, offset, (stamp,)):
-                raise PermissionDenied("RECALL_CURSOR_CHANGED")
-        result, remaining = recall_page(action.target, rows, offset)
-        if remaining is not None:
-            if prepared is None:
-                cursor = self._cursor(key, 0, remaining, (stamp,))
-            else:
-                cursor = prepared.get("next_cursor")
-                if not cursor or self._cursors.get(cursor) != (key, 0, remaining, (stamp,)):
-                    raise PermissionDenied("RECALL_CURSOR_CHANGED")
-            result["next_cursor"] = cursor
-        return result
-
-    def _revalidate_recall(self, feedback: dict) -> dict:
-        origin = self._feedback_origin
-        if origin is None or origin[0] != self.case().case_id:
-            raise PermissionDenied("RECALL_CONTEXT_CHANGED")
-        _, action, key, offset = origin
-        if not isinstance(action.root, RecallEvidenceAction):
-            raise PermissionDenied("RECALL_CONTEXT_CHANGED")
-        current = self._recall_page(action.root, key, offset, prepared=feedback)
-        if current != {k: v for k, v in feedback.items() if k not in {"operation", "status", "remaining"}}:
-            raise PermissionDenied("RECALL_CONTEXT_CHANGED")
-        return current
-
     def _cursor(
         self, key: str, index: int, offset: int, digests: tuple[str, ...] = (),
     ) -> str:
@@ -1065,63 +953,6 @@ class EvidenceAccess(AuthorizedEvidence):
             raise ContractViolation("PEER_VIEW_PROJECTION_TOO_LARGE")
         return len(dumps(feedback["normalized_evidence"]["fact"], ensure_ascii=False).encode())
 
-    def require_command_disclosures(self, value: object) -> None:
-        """Recheck catalog metadata carried in a previously emitted model batch."""
-        if isinstance(value, (list, tuple)):
-            for row in value:
-                self.require_command_disclosures(row)
-        elif isinstance(value, dict):
-            if (
-                value.get("operation") == "query_topology"
-                and value.get("mode") == "LIST_COMMANDS"
-                and value.get("coverage") == "AUTHORIZED_STATIC_REPLAY_CATALOG"
-            ):
-                device, shown = value.get("device"), value.get("commands")
-                if (
-                    not isinstance(device, str) or not isinstance(shown, list)
-                    or self.topology_devices is None or device not in self.topology_devices()
-                    or self.replay_commands is None
-                    or (permitted := self.replay_commands(device)) is None
-                    or any(
-                        not isinstance(command, str) or command not in permitted for command in shown
-                    )
-                ):
-                    raise PermissionDenied("REPLAY_CATALOG_AUTHORITY_CHANGED")
-            for row in value.values():
-                self.require_command_disclosures(row)
-
-    def _topology(
-        self, query: QueryTopologyAction, key: str, offset: int,
-    ) -> dict[str, JsonValue]:
-        if self.topology_devices is None or self.relations is None:
-            raise ContractViolation("TOPOLOGY_UNAVAILABLE")
-        devices = self.topology_devices()
-        device = query.device.upper() if query.device else None
-        if device and device not in devices:
-            raise PermissionDenied("TOPOLOGY_DEVICE_OUTSIDE_SCOPE")
-        if query.mode == "LIST_COMMANDS":
-            assert device is not None
-            commands = self.replay_commands(device) if self.replay_commands is not None else None
-            if commands is None:
-                raise ContractViolation("STATIC_REPLAY_CATALOG_UNAVAILABLE")
-            end = offset + 32
-            return {
-                "mode": query.mode, "device": device,
-                "coverage": "AUTHORIZED_STATIC_REPLAY_CATALOG",
-                "commands": list(commands[offset:end]),
-                "omitted_commands": max(0, len(commands) - end),
-                "next_cursor": self._cursor(key, 0, end) if len(commands) > end else None,
-                "interpretation": (
-                    "Authorized replay catalog metadata, not an observation "
-                    "or a guarantee of read availability."
-                ),
-            }
-        return inspect_topology(
-            query, offset=offset, device=device, devices=devices, relations=self.relations,
-            path_query=self.path_query, delivered=self._delivered_topology_versions,
-            cursor=lambda next_offset: self._cursor(key, 0, next_offset),
-        )
-
     def _query_stamp(self, action: EvidenceAction, sources=None) -> object | None:
         """Recheck the actual read authority without scanning archive bytes or traversing edges."""
         query = action.root
@@ -1129,15 +960,7 @@ class EvidenceAccess(AuthorizedEvidence):
             return None
         case = self.case()
         try:
-            if isinstance(query, QueryTopologyAction) and query.mode in _REUSABLE_TOPOLOGY_MODES:
-                if self.topology_query_stamp is not None and self.topology_devices is not None:
-                    devices = self.topology_devices()
-                    if query.device and query.device.upper() not in devices:
-                        return None
-                    authority = self.topology_query_stamp()
-                    if authority is not None:
-                        return case.task, self.epochs, devices, authority
-            elif isinstance(query, SearchEvidenceAction) and len(query.observation_ids) == 1 and self.allow_text:
+            if isinstance(query, SearchEvidenceAction) and len(query.observation_ids) == 1 and self.allow_text:
                 [(row, ref)] = self.authorized_sources(action) if sources is None else sources
                 epoch = self.epoch_snapshot(row)
                 if epoch[0] == "HISTORICAL" or ref.truncated or not ref.capture_complete:
@@ -1163,12 +986,6 @@ class EvidenceAccess(AuthorizedEvidence):
         binding = {"invocation": tool_call[0], "tool_call_id": tool_call[1]} if tool_call else {}
         spent: dict[BudgetResource, int] = {}
         call = uuid4().hex
-        if isinstance(inner, QueryTopologyAction):
-            inner = inner.model_copy(update={
-                field: value.upper() for field in ("device", "relation_type")
-                if (value := getattr(inner, field)) is not None
-            })
-            action = EvidenceAction(root=inner)
         key = sha256(action.model_dump_json(exclude={"cursor"}).encode()).hexdigest()
         self.discard_feedback()
         observation_id = None
@@ -1281,10 +1098,6 @@ class EvidenceAccess(AuthorizedEvidence):
                     )
                     if verified is not None:
                         self._verified_archive_stamps[source.observation_id, ref.stream, ref.digest] = verified
-                elif isinstance(inner, QueryTopologyAction) and duplicate is None:
-                    details = self._topology(inner, key, offset)
-                elif isinstance(inner, RecallEvidenceAction):
-                    details = self._recall_page(inner, key, offset)
                 if bounds is None and isinstance(inner, ReadEvidenceAction) and details.get("windows"):
                     [window] = details["windows"]
                     source, ref = sources[index]
@@ -1321,9 +1134,7 @@ class EvidenceAccess(AuthorizedEvidence):
 
             if (stamp is not None and duplicate is None and details.get("status", "OK") == "OK"
                     and details.get("next_cursor") is None
-                    and not any(row.get("omitted_sources") or row.get("omitted_conflicts")
-                                or row.get("omitted_compositions") for row in details.get("edges", ()))
-                    and (isinstance(inner, QueryTopologyAction) or details.get("matches") == []
+                    and (details.get("matches") == []
                          or details.get("windows")
                          and all(window.get("receipt_id") for window in details["windows"]))):
                 self.working_set.stage_query(key, stamp, op, details, self._pending.values())
@@ -1335,7 +1146,7 @@ class EvidenceAccess(AuthorizedEvidence):
                 "span_id": None, "case_revision": self.case().revision,
                 "relation_ref": getattr(inner, "relation_ref", None),
                 **({"backend_executed": duplicate is None, "parameters_sha256": key}
-                   if isinstance(inner, (SearchEvidenceAction, QueryTopologyAction)) else {}),
+                   if isinstance(inner, SearchEvidenceAction) else {}),
                 **({"material_refs": details["material_refs"], "new_coverage": False}
                    if details.get("status") == "REUSED" else {}),
                 **({"backend_executed": False, "new_coverage": False, "parameters_sha256": key}
@@ -1432,9 +1243,7 @@ class EvidenceAccess(AuthorizedEvidence):
         reused = details.get("status") in {"REUSED", "ALREADY_IN_CONTEXT", "REUSED_QUERY"}
         # Candidate feedback is a read-only estimate, never a confirmation.
         progress = False
-        if not reused and op == "query_topology":
-            progress = self.working_set.topology_delta(details)
-        elif not reused and op in _TEXT_OPERATIONS:
+        if not reused and op in _TEXT_OPERATIONS:
             if (fact := self._projected_feedback(details)) is not None:
                 marker = ("route_projection", self.case().task.revision, fact["evidence_id"])
                 progress = marker not in self._delivered_projections
@@ -1444,18 +1253,5 @@ class EvidenceAccess(AuthorizedEvidence):
                     for window in details.get("windows", ())
                     if window["receipt_id"] in self._pending and _substantive_text(window["text"])
                 )
-        if op in {"query_topology", "restore", "search"}:
-            self._feedback["new_knowledge"] = progress
-        if op == "query_topology" and not progress and not reused:
-            path = details.get("path_result")
-            if details.get("gap") == "NO_MATCH_IN_VISIBLE_KNOWLEDGE" or (
-                path and not any(path.get(field) for field in (
-                    "paths", "route_candidates", "related_route_segments",
-                ))
-            ):
-                self._feedback["meaning"] = (
-                    "The requested structure is still unknown in the available topology."
-                )
-            elif not isinstance(inner, QueryTopologyAction) or inner.mode != "LIST_COMMANDS":
-                self._feedback["meaning"] = "This query added no new topology. Use the returned structure where applicable."
+        self._feedback["new_knowledge"] = progress
         return progress

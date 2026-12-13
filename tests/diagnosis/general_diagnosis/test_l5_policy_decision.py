@@ -6,23 +6,23 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.case.records import CaseRecord, DiagnosisGoal, OutputSpec, TaskContract
-from anthill.reasoning.records import Hypothesis
+from anthill.reasoning.records import Hypothesis, Producer, CognitionCommit
 from anthill.evidence.epochs import ContextEpochs
 from anthill.case.diagnosis import DiagnosisResult
-from anthill.reasoning.diagnosis import ResponseAnchor
+from anthill.case.result_contract import ResponseAnchor
 from anthill.evidence.status import EvidenceOrigin, ObservationStatus
 from anthill.evidence.records import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
 from anthill.network.reads import ReadRequest
 from anthill.evidence.observation_records import ObservationRecord
-from anthill.ctbench.scoring import scoring_line
+from anthill.ctbench.output import scoring_line
 from anthill.entrypoints.presentation import render_diagnosis_result
 from anthill.evidence.references import evidence_pin
 from anthill.host.decision_sources import response_sources
 from anthill.host.scope import initialize_scope
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import BgpRouteScope
-from anthill.reasoning.decision import TERMINAL_PROPOSAL, evaluate_response
-from anthill.reasoning.epistemic_state import EpistemicState
+from anthill.case.decision import TERMINAL_PROPOSAL, evaluate_response
+from anthill.reasoning.graph import EpistemicState
 
 DEVICE = "edge-a"
 PREFIX = "198.51.100.0/24"
@@ -145,14 +145,24 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     )
     scope = initialize_scope(task=case.task, case_id=case.case_id, known_topology=(DEVICE,))
     state = EpistemicState(case_id=case.case_id)
-    state.record_hypothesis(
-        Hypothesis(
-            ref="hyp:test",
-            mechanism="Import policy rejects the received prefix.",
-            rationale="Policy runs on the route received from the bound peer.",
-            fault_targets=(DEVICE,),
-        ),
-        1,
+    producer = Producer(role="diagnosis.general", instance_handle="i:gda")
+    state.record_cognition(
+        CognitionCommit(
+            case_id=case.case_id,
+            producer=producer,
+            invocation="t",
+            tool_call_id="c",
+            request_digest="d",
+            hypotheses=(
+                Hypothesis(
+                    ref="hyp:test",
+                    version=1,
+                    producer=producer,
+                    mechanism="Import policy rejects the received prefix.",
+                    fault_targets=(DEVICE,),
+                ),
+            ),
+        )
     )
     store = SQLiteDomainStore(tmp_path / "policy.db")
     actor = "i:gda"
@@ -196,19 +206,19 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
         "selected": [
             {
                 "hypothesis": "hyp:test@1",
-                "anchor": anchor.model_dump(),
+                "anchors": [anchor.model_dump()],
                 "evaluations": ["v:independent"],
             }
         ],
-        "explained_symptoms": ["Filtering accounts for the missing route."],
-        "basis": [entry.evidence_id],
-        "contradictions": [
-            {
-                "disposition": "SUPERSEDED_BY_REVISION",
-                "evidence_refs": ["ev:peer"],
-                "rationale": "The session is established. The revised mechanism is filtering.",
-            }
-        ]
+        "explained_symptoms": [
+            dict(
+                symptom=case.task.goal.symptoms[0].symptom_id,
+                explanation="Filtering accounts for the missing route.",
+                hypotheses=["hyp:test@1"],
+            )
+        ],
+        "basis": [entry.evidence_id] + (["ev:peer"] if history == "processed" else []),
+        "limitations": ["Session established. Filtering remains possible."]
         if history == "processed"
         else [],
     }
@@ -221,7 +231,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
                 versions = {
                     row.evidence_id: row.version
                     for row in (
-                        *bindings.values(),
+                        *bindings,
                         *(item for binding in basis for item in binding.sources),
                     )
                 }
@@ -229,13 +239,10 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
                     case_id=case.case_id,
                     case_revision=case.revision + 1,
                     proposal=proposal,
-                    localization={ref: item.localization for ref, item in anchors.items()},
                     mechanisms={ref: item.mechanism for ref, item in chosen.items()},
-                    configuration_sources={ref: item.config_path for ref, item in bindings.items()},
                     anchor_bindings=bindings,
                     evidence_versions=versions,
                     evidence_ids=tuple(versions),
-                    fault_reasons={ref: item.fault_reason for ref, item in anchors.items()},
                     config_epoch=EPOCHS.config_epoch,
                 )
 
@@ -257,7 +264,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
 
     result, issue = admit(payload)
     assert issue is None
-    assert result.configuration_sources["hyp:test"] == entry.source_span
+    assert result.anchor_bindings[0].config_path == entry.source_span
     expected_evidence = {entry.evidence_id, *({"ev:peer"} if history == "processed" else set())}
     assert set(result.evidence_ids) == expected_evidence
     assert result.config_epoch == EPOCHS.config_epoch
@@ -273,20 +280,21 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     selected = {
         "hypothesis": "hyp:test@1",
         "evaluations": ["v:independent"],
-        "anchor": different_source.model_dump(),
+        "anchors": [different_source.model_dump()],
     }
     anchored, issue = admit(payload | {"selected": [selected]})
     assert issue is None
     assert anchored.proposal.anchors[0].evidence_ref == binding.evidence_id
     assert set(anchored.evidence_ids) == expected_evidence | {binding.evidence_id}
-    assert anchored.anchor_bindings["hyp:test"].subject_key == binding.subject_key
-    assert anchored.anchor_bindings["hyp:test"].config_path == binding.source_span
+    assert anchored.anchor_bindings[0].subject_key == binding.subject_key
+    assert anchored.anchor_bindings[0].config_path == binding.source_span
 
     _, missing = admit(
         payload
         | {
             "selected": [
-                selected | {"anchor": different_source.model_dump() | {"evidence": "ev:foreign"}},
+                selected
+                | {"anchors": [different_source.model_dump() | {"evidence": "ev:foreign"}]},
             ]
         }
     )
@@ -299,7 +307,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
         payload
         | {
             "selected": [
-                selected | {"anchor": anchor.model_dump() | {"device": "unrelated"}},
+                selected | {"anchors": [anchor.model_dump() | {"device": "unrelated"}]},
             ]
         }
     )

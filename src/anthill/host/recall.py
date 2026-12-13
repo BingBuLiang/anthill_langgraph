@@ -1,21 +1,14 @@
 """Page authorized, existing records without issuing any new delivery or observation."""
 
-from collections.abc import Callable, Iterable, Mapping
 from hashlib import sha256
 from json import dumps
 
-from anthill.case.records import DiagnosisGoal
 from anthill.evidence.epochs import ContextEpochs
 from anthill.contracts.errors import PermissionDenied
 from anthill.agents.inspection import RecallTarget
 from anthill.evidence.observation_records import ObservationRecord
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.reasoning.epistemic_state import EpistemicState
-from anthill.reasoning.versions import canonical_ref
-from anthill.topology.inspection import recalled_structure
-from anthill.topology.query import TopologySelection
-from anthill.topology.versions import topology_ref
-from anthill.workbench.history_projection import recalled_interaction
+from anthill.reasoning.graph import EpistemicState
 
 
 def actor_recall(tx, case_id, actor, selection, *, resolve, epochs, structure=None):
@@ -66,32 +59,14 @@ def actor_recall(tx, case_id, actor, selection, *, resolve, epochs, structure=No
         canonical, _, version = ref.rpartition("@")
         if version.isdecimal() and len(version) < 12:
             events = tx.diagnosis_events(case_id)
-            relations = [edge for event in events if event["kind"] == "cognition_committed"
-                         for edge in event["payload"]["relations"]
-                         if edge["target"] == {"ref": canonical, "version": int(version)}]
-            for edge in relations:
-                source = edge["source"]
-                pin = source["ref"]
-                if not pin.startswith("span:"):
-                    pin += "@" + str(source["version"])
-                if resolve(tx, case_id, actor, pin) != pin:
-                    raise PermissionDenied("RECALL_SOURCE_UNAVAILABLE")
-            if canonical.startswith("hyp:"):
-                snapshot = EpistemicState.from_events(case_id, events).hypothesis_at(
-                    canonical, int(version),
-                )
-                if snapshot:
-                    put("nodes", {
-                        "version_ref": ref, "mechanism": snapshot.mechanism,
-                        "rationale": snapshot.hypothesis.rationale,
-                        "fault_targets": list(snapshot.fault_targets),
-                    })
-            if canonical.startswith("claim:"):
-                claim = next((claim for e in events if e["kind"] == "cognition_committed"
-                              for claim in e["payload"]["claims"] if claim["ref"] == canonical
-                              and claim["version"] == int(version)), None)
-                if claim:
-                    put("nodes", {"version_ref": ref, "statement": claim["statement"]})
+            state = EpistemicState.from_events(case_id, events)
+            # Delivery of the statement conveys no access to its cited observations.
+            node = state.hypothesis_at(canonical,int(version)) or state.claim_at(canonical,int(version))
+            if node:
+                detail = node.model_dump(mode="json")
+                if text := state.explanation(canonical,int(version)):
+                    detail["rationale"] = text
+                put("nodes", {"version_ref":ref, **detail})
     if not rows:
         raise PermissionDenied("RECALL_UNAVAILABLE")
 
@@ -123,70 +98,10 @@ def observation_card(row: ObservationRecord, epochs: ContextEpochs, *, has_captu
         "epoch_match": "CURRENT" if all(
             row.payload.get(key) == value for key, value in epochs.model_dump().items()
         ) else "HISTORICAL",
-        **({"capture_ref": ref, "restore_with": "look.restore"}
+        **({"capture_ref": ref, "restore_with": "restore_evidence"}
            if has_capture
            else {}),
     }
-
-
-def put_relations(
-    canonical: str, graph: dict, permitted: dict[str, dict], put: Callable[[str, dict], None],
-) -> None:
-    put("nodes", permitted[canonical])
-    # A graph page keeps each selected relationship's endpoints with that
-    # relationship. The omitted tail must not sit behind all evidence stubs.
-    for relation in graph["relations"]:
-        source, target = relation["source"]["ref"], relation["target"]["ref"]
-        if target in permitted and (source in permitted or topology_ref(source)):
-            put("relation_group", {
-                "relation": relation,
-                "nodes": [permitted[key] for key in (source, target) if key in permitted],
-            })
-
-
-def recall_rows(
-    target: RecallTarget, *, goal: DiagnosisGoal, observations: Mapping[str, ObservationRecord],
-    observation: Callable[[str], dict | None], relations: Callable[[], TopologySelection],
-    cognition: Callable[[str, Callable], None],
-    interactions: Callable[[str | None], Iterable[tuple[str, tuple[dict, ...]]]],
-    history_arguments: Callable,
-) -> list[dict]:
-    ref = target.ref
-    selectors = {ref, canonical_ref(ref)}
-    rows = []
-
-    def put(section: str, value: dict) -> None:
-        rows.append({"section": section, "value": value})
-
-    if target.kind == "observation":
-        if observed := observation(ref):
-            put("observations", observed)
-    elif target.kind == "symptom":
-        symptom = next((row for row in goal.symptoms if row.symptom_id == ref), None)
-        if symptom:
-            put("symptoms", symptom.model_dump(mode="json"))
-            hints = {item.casefold() for item in symptom.object_hints}
-            for row in observations.values():
-                if row.device.casefold() in hints and (observed := observation(row.observation_id)):
-                    put("observations", observed)
-                    selectors.update((row.observation_id, row.device))
-    elif target.kind == "structure":
-        if top := recalled_structure(relations(), ref):
-            put("structure", top)
-            for item in (*top["nodes"], *top["edges"]):
-                selectors.update(item.get("source_captures", ()))
-    elif target.kind == "cognition":
-        cognition(target.ref, put)
-    if rows or target.kind == "interaction":
-        invocation = ref if target.kind == "interaction" else None
-        for source, messages in interactions(invocation):
-            interaction = recalled_interaction(
-                messages, source, explicit=invocation is not None,
-                selectors=None if invocation else selectors, history_arguments=history_arguments,
-            )
-            if interaction is not None:
-                put("interactions", interaction)
-    return rows
 
 
 def recall_page(target: RecallTarget, rows: list[dict], offset: int) -> tuple[dict, int | None]:

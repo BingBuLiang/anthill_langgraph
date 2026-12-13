@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
@@ -10,6 +10,7 @@ from pydantic import Field, StringConstraints, model_validator
 
 from anthill.case.diagnosis import DiagnosisResult
 from anthill.contracts.base import Ref, StrictModel
+from anthill.contracts.errors import PermissionDenied
 
 
 class CaseStatus(StrEnum):
@@ -205,9 +206,18 @@ class TaskContract(StrictModel):
         r"""读取许可判定 $\operatorname{CanRead}(d,K)$；仍需查询级授权与范围约束。"""
         return device in self.readable_devices and device not in self.denied_read_devices
 
+    @property
+    def allowed_fault_targets(self) -> frozenset[str]:
+        return self.readable_devices - self.excluded_fault_targets
+
+    def require_fault_targets(self, devices: Iterable[str]) -> None:
+        for device in devices:
+            if not self.allows_fault_target(device):
+                raise PermissionDenied(f"EXCLUDED_FAULT_TARGET: {device}")
+
     def allows_fault_target(self, device: str) -> bool:
         r"""故障归因资格：$\operatorname{FaultTargetAllowed}(d,K)$。"""
-        return device not in self.excluded_fault_targets
+        return device in self.allowed_fault_targets
 
 
 class CaseRecord(StrictModel):

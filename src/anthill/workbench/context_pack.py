@@ -10,7 +10,7 @@ from typing import Literal
 from pydantic import JsonValue
 
 from anthill.host.budget import BudgetLedger
-from anthill.entrypoints.intent import derive_network_intents
+from anthill.case.intent import derive_network_intents
 from anthill.case.records import CaseRecord, TaskContract
 from anthill.network.object_ref import ObjectRef
 from anthill.workbench.views import (
@@ -198,7 +198,6 @@ def build_context_pack(
                 key=lambda row: source_order(row.source),
             ),
             tuple(sorted(group.summary.conflicting_relation_refs, key=network_view.semantic_key)),
-            group.summary.compositions,
         )
         for group in visible_groups
     )
@@ -558,7 +557,6 @@ def _select_relation_groups(
     return sorted((group for group in current if group.summary.id in ranked), key=lambda group: (
         ranked[group.summary.id],
         locality.get(group.summary.id, 1),
-        not any(composition.unmet_premises for composition in group.summary.compositions),
         not any(recent.intersection((*row.source.evidence_refs, *row.source.observation_refs)) for row in group.rows),
         group.rows[0].key,
         tuple(sorted(map(object_fingerprint, (
@@ -777,8 +775,8 @@ def with_investigation_view(
             }
             if boundary is None else {
                 "network_read_operations_by_device": scoped_read_operations or {},
-                "seeds": sorted({item.upper() for item in devices} & boundary),
-                "footprint": sorted(scope.observation_targets & boundary),
+                "seeds": sorted({item.upper() for item in devices}.intersection(boundary)),
+                "footprint": sorted(scope.observation_targets.intersection(boundary)),
                 "network_view_capabilities": network_views,
             },
         }

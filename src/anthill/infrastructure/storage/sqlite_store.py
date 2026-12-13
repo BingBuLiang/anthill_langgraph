@@ -26,7 +26,7 @@ from pydantic import JsonValue, TypeAdapter
 from anthill.case.records import CaseRecord
 from anthill.host.resources import BudgetResource
 from anthill.case.records import CaseStatus
-from anthill.reasoning.diagnosis import DiagnosisDecision
+from anthill.case.result_contract import DiagnosisDecision
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.records import EvidenceRecord
 from anthill.evidence.excerpts import EvidenceSpan
@@ -679,6 +679,20 @@ class DomainTransaction:
         return row
 
     def record(self, case_id: str, **event) -> int:
+        if event.get("kind") == "material_delivered":
+            pins = {pin for pin in event["refs"] if pin.startswith("topology:") and "@" in pin}
+            if pins:
+                graph = self.topology(case_id)
+                for row in self.diagnosis_events(case_id):
+                    if row["kind"] == "topology_archived":
+                        pins.difference_update(row["entities"])
+                entities = {}
+                for pin in pins:
+                    ref = pin.rsplit("@", 1)[0]
+                    if entity := graph.nodes.get(ref) or graph.edges.get(ref):
+                        entities[pin] = entity.model_dump(mode="json")
+                if entities:
+                    self.record(case_id, kind="topology_archived", entities=entities)
         seq = self._one(
             "SELECT COALESCE(MAX(sequence),0)+1 AS next FROM diagnosis_events WHERE case_id=?",
             case_id,
@@ -803,6 +817,14 @@ class DomainTransaction:
             nodes={row["node_id"]: TopologyNode.model_validate_json(row["payload"]) for row in nodes},
             edges=edge_rows,
         )
+
+    def topology_at(self, case_id: str, pin: str) -> TopologyNode | TopologyEdge | None:
+        """Read an archived exact delivery without making it current or granting access."""
+        for event in self.diagnosis_events(case_id):
+            if event["kind"] == "topology_archived" and pin in event["entities"]:
+                model = TopologyNode if pin.startswith("topology:node:") else TopologyEdge
+                return model.model_validate(event["entities"][pin])
+        return None
 
     def replace_topology(self, before: TopologyPool, after: TopologyPool) -> None:
         """Persist a validated graph delta inside the caller's Case transaction."""

@@ -24,13 +24,14 @@ def test_topology_removal_needs_complete_newer_current_material_and_visibility(t
     def source(label, age, *, truncated=False):
         req = ReadRequest(
             case_id=graph.case_id, request_id=f"request:{label}", device="EXAMPLE",
-            operation="READ_LLDP_NEIGHBORS",
+            operation="READ_DEVICE_CONFIG", args={"section": "all"},
         )
         observation = ObservationRecord(
             case_id=graph.case_id, observation_id=f"obs:{label}", request_id=req.request_id,
             request=req, device=req.device, operation=req.operation,
             status="SUCCEEDED", collected_at=now - timedelta(seconds=age), truncated=truncated,
-            payload={"config_epoch": "config", "state_epoch": "state"},
+            payload={"config_epoch": "config", "state_epoch": "state",
+                     "command": "show running-config", "completeness": "COMPLETE"},
         )
         observed[observation.observation_id] = observation
         ref = f"ev:{label}"
@@ -80,6 +81,15 @@ def test_topology_removal_needs_complete_newer_current_material_and_visibility(t
         with pytest.raises(PermissionDenied, match="REMOVAL_OUTSIDE_SCOPE"):
             stage(fresh, {first.id, second.id})
     assert edge.id in graph.edges and first.id in graph.nodes
+    if target_kind == "node":
+        newer = source("independent", 0)
+        graph.edges[edge.id] = edge.model_copy(update={
+            "sources": (TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=(newer,)),)
+        })
+        with pytest.raises(ContractViolation, match="INDEPENDENT_EDGE"):
+            stage(fresh, visible)
+        assert graph.edges[edge.id].sources[0].refs == (newer,)
+        graph.edges[edge.id] = edge
     result, receipt = stage(fresh, visible)
     assert not result.edges and second.id in result.nodes
     assert (first.id in result.nodes) == (target_kind == "edge")

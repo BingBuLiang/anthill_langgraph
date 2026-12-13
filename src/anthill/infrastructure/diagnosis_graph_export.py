@@ -10,8 +10,8 @@ from anthill.evidence.references import evidence_pin
 from anthill.infrastructure import export_files
 from anthill.infrastructure.diagnosis_graph_svg import render_svg
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.reasoning.epistemic_state import EpistemicState
-from anthill.reasoning.reports import evaluations
+from anthill.reasoning.graph import EpistemicState
+from anthill.host.report_authority import evaluations
 from anthill.workbench.cognition import cognition_view
 from anthill.workbench.diagnosis_visualization import cognition_svg_view
 
@@ -31,7 +31,8 @@ def load_snapshot(db_path: Path, case_id: str) -> dict:
         state = EpistemicState.from_events(case_id, events[:terminal])
         records = {row.evidence_id: row for row in tx.evidence(case_id)}
         graph = cognition_view(
-            state, lambda ref, _: evidence_pin(records[ref]) if ref in records else None,
+            state, lambda ref, _: evidence_pin(records[ref]) if ref in records else (
+                ref if ref.startswith("span:") and tx.span(case_id,ref) else None),
             bounded=False,
         )
         requested = {node["ref"] for node in graph["nodes"] if node["kind"] == "evidence"}

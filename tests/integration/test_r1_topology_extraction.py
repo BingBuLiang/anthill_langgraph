@@ -21,6 +21,7 @@ from anthill.network.cli_topology import (
     scoped_public_ipv4_route,
     source_locator,
 )
+from anthill.topology.ingestion import bind_corroborated_endpoints
 from anthill.topology.pool import TopologyPool
 from anthill.network.raw_outputs import RawOutputStore
 from anthill.topology.query import TopologySelection, material_anchor, select_topology
@@ -288,8 +289,8 @@ def test_typed_route_binding_needs_exact_observer_egress_and_rechecks_remote_evi
     )
     [original] = [edge for edge in combined.edges.values() if edge.relation_type == "ROUTE_NEXT_HOP"]
     outside = TopologyPool(case_id=rib.case_id).ingest((), attributes=(*routes, *addresses), locate=locate)
-    assert not any(edge.resolves for edge in outside.bind_corroborated_endpoints(known, locate).edges.values())
-    bound = combined.bind_corroborated_endpoints(known, locate)
+    assert not any(edge.resolves for edge in bind_corroborated_endpoints(outside, known, locate).edges.values())
+    bound = bind_corroborated_endpoints(combined, known, locate)
     assert bound.edges[original.id] == original
     [binding] = [edge for edge in bound.edges.values() if edge.resolves == original.id]
     assert {source(ref) for ref in binding.sources[0].refs} == set(observations)
@@ -306,30 +307,30 @@ def test_typed_route_binding_needs_exact_observer_egress_and_rechecks_remote_evi
     start = ObjectRef(object_type="DEVICE", identity={"device": "CORE"})
     query = PathQuery(kind="ROUTE_CANDIDATE", start=start, destination="203.0.113.4", routing_context="blue")
     visible = projection(lambda row: True)
-    one_hop = reconstruct_path(query, visible, lambda _: None)
+    one_hop = reconstruct_path(query, visible)
     [candidate] = one_hop.route_candidates
     assert candidate.report == original.target and candidate.report_ref == original.id
     assert candidate.resolution == "RESOLVED" and candidate.binding_refs == (binding.id,)
     assert candidate.resolved_endpoint.identity == {"device": "PEER", "name": "Eth1"}
     assert one_hop.completeness == "PARTIAL" and one_hop.operational_status == "UNVERIFIED"
     assert not one_hop.paths
-    revoked = reconstruct_path(query, projection(lambda row: row.device != "PEER"), lambda _: None)
+    revoked = reconstruct_path(query, projection(lambda row: row.device != "PEER"))
     [remaining] = revoked.route_candidates
     assert remaining.report == original.target and remaining.resolution == "UNRESOLVED"
     assert not remaining.binding_refs
     expired = peer.model_copy(update={"payload": {**peer.payload, "state_epoch": "state:retired"}})
-    old = reconstruct_path(query, projection(lambda row: True, (rib, lldp, expired)), lambda _: None)
+    old = reconstruct_path(query, projection(lambda row: True, (rib, lldp, expired)))
     assert old.route_candidates[0].resolution == "UNRESOLVED"
     assert bound.edges[original.id] == original
     assert visible.find_reported_next_hops("192.0.2.2", "CORE", "blue")[0].id == original.id
     assert not visible.find_interface_address("192.0.2.2", "CORE", "blue")
     assert not visible.find_reported_next_hops("192.0.2.2", "CORE", "red")
-    mismatch = reconstruct_path(query.model_copy(update={"routing_context": "red"}), visible, lambda _: None)
+    mismatch = reconstruct_path(query.model_copy(update={"routing_context": "red"}), visible)
     assert mismatch.completeness == "UNKNOWN" and not mismatch.route_candidates
     assert any("MISSING_KNOWLEDGE" in gap.detail for gap in mismatch.gaps)
     for kind in ("DATA_DERIVED", "DATA_OBSERVED"):
-        unsupported = reconstruct_path(PathQuery(kind=kind, start=start), visible, lambda _: None)
-        assert not unsupported.paths and unsupported.gaps[0].reason == "CAPABILITY_GAP"
+        with pytest.raises(ValueError, match="STRUCTURAL.*ROUTE_CANDIDATE"):
+            PathQuery(kind=kind, start=start)
 
 
 # These are archived control-plane observations, never live device reads.
@@ -376,7 +377,7 @@ def _cross_vendor(make_capture, keys, replacements=None, omitted=()):
 
     graph = TopologyPool(case_id="case:topology").ingest((), attributes=writes, locate=locate)
     devices = frozenset(o.device for o in observations.values())
-    bound = graph.bind_corroborated_endpoints(devices, locate)
+    bound = bind_corroborated_endpoints(graph, devices, locate)
 
     def selection(permits=lambda o: True, stale=None):
         rows = [o if not o.observation_id.endswith("-" + str(stale)) else o.model_copy(

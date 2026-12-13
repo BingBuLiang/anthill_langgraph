@@ -38,7 +38,6 @@ async def test_claim_evaluation_is_valid_report_but_cannot_support_a_different_h
                 [refs["hypothesis"]] = feedback[0]["result"]["hypotheses"]
                 return [("submit_claims", {"claims": [{
                     "ref": "local:state", "statement": "The state record reports a closed state.",
-                    "status": "SUPPORTED", "rationale": "The cited observation records the state.",
                     "basis_refs": [FACT],
                 }]})]
             if n == 3:

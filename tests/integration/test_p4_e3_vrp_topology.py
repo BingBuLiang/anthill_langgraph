@@ -1,6 +1,8 @@
 """Read-only VRP evidence derivation through the offline archive and Runtime handoff."""
 
 import json
+
+import pytest
 from collections import Counter
 from pathlib import Path
 
@@ -10,7 +12,7 @@ from test_runtime_evaluation import CASE, GDA, WAIT, diagnose
 from anthill.host.resources import BudgetResource
 from anthill.network.reads import READ_CLI
 from anthill.ctbench.client import HTTPReply
-from anthill.ctbench.session import SCOPED_CONFIG, CTBenchEnvironment, _interface_capture
+from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.vrp_topology import parse_vrp_topology
@@ -63,9 +65,11 @@ def test_real_vrp_ranges_and_explicit_relations():
             assert any(fact.attributes == {"state": "Master"} for fact in vif)
             assert any(fact.attributes == {"effective_priority": 120} for fact in vif)
     full_config = capture(local, "display current-configuration")
-    section, _, _ = _interface_capture(full_config.decode())
-    assert not parse_vrp_topology(local, SCOPED_CONFIG, full_config)
-    scoped_facts = parse_vrp_topology(local, SCOPED_CONFIG, section.encode())
+    command = "display current-configuration interface Vlanif120"
+    start = full_config.index(b"interface Vlanif120")
+    section = full_config[start:full_config.index(b"#", start)]
+    assert not parse_vrp_topology(local, command, full_config)
+    scoped_facts = parse_vrp_topology(local, command, section)
     configured, = (fact for fact in scoped_facts if fact.binding)
     assert configured.interface == "Vlanif120" and configured.configured
     assert any(fact.object == configured.object and fact.attributes == {"configured_priority": 120}
@@ -75,9 +79,11 @@ def test_real_vrp_ranges_and_explicit_relations():
     assert not parse_vrp_topology(local, "display ospf lsdb", capture(local, "display ospf lsdb"))
 
 
-async def test_vrp_real_capture_derives_topology_before_handoff(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("number", "expected"), [(1, 0), (37, 6)])
+async def test_vrp_real_capture_derives_topology_before_handoff(tmp_path, monkeypatch, number, expected):
     device, command = "CORE_SW_01", "display vrrp verbose"
-    stdout = capture(device, command).decode()
+    folder = CAPTURES.parent / str(number)
+    stdout = (folder / device / "display_vrrp_verbose.txt").read_bytes().decode()
     physical = []
     turns = Counter()
 
@@ -87,7 +93,8 @@ async def test_vrp_real_capture_derives_topology_before_handoff(tmp_path, monkey
                 reply = {"status": "ok"}
             elif path.endswith("get_devices_list"):
                 reply = {
-                    "status": "success", "question_id": 1, "devices": [device], "device_count": 1,
+                    "status": "success", "question_id": number,
+                    "devices": list(env.command_catalog), "device_count": len(env.command_catalog),
                 }
             else:
                 assert payload["device_name"] == device and payload["command"] == command
@@ -108,7 +115,7 @@ async def test_vrp_real_capture_derives_topology_before_handoff(tmp_path, monkey
             [read] = ctx["workbench"]["feedback"]
             assert read["result"]["physical_reads"] == 1
             with store.transaction(write=False) as tx:
-                assert len(tx.topology(CASE).edges) == 6
+                assert len(tx.topology(CASE).edges) == expected
             return [("handoff", {"receiver": GDA, "content": "Only local state was observed."})]
         if turns[capability] == 1:
             [handoff] = [row["message"] for row in ctx["events"] if "message" in row]
@@ -117,10 +124,12 @@ async def test_vrp_real_capture_derives_topology_before_handoff(tmp_path, monkey
             assert stdout.splitlines()[0] not in json.dumps(ctx)
         return [WAIT]
 
+    env = CTBenchEnvironment.from_captures(Replay(), number, folder)
+    assert (device in env.replay_platforms) == bool(expected)
     store = SQLiteDomainStore(tmp_path / "vrp.db")
     await diagnose(
         store, monkeypatch, respond, root=SCOPE, allow_model_raw_output=True,
-        environment=CTBenchEnvironment(Replay(), 1, {device: (command,)}),
+        environment=env,
         host_policy=HostPolicy(readable_devices=frozenset({device}),
                                allowed_operations=frozenset({READ_CLI})),
         question=f"VRRP service from {device} is unreachable.",
@@ -128,7 +137,9 @@ async def test_vrp_real_capture_derives_topology_before_handoff(tmp_path, monkey
     assert physical == [command]
     with store.transaction(write=False) as tx:
         graph = tx.topology(CASE)
-        assert len(graph.nodes) >= 12 and len(graph.edges) == 6
+        assert len(graph.edges) == expected
+        if expected:
+            assert len(graph.nodes) >= 12
         assert all(row.relation_type.value == "VRRP_INSTANCE_ON_INTERFACE"
                    for row in graph.edges.values())
         [observation] = tx.observations(CASE)

@@ -46,9 +46,8 @@ from anthill.topology.details import (
 )
 from anthill.evidence.applicability import (
     EvidenceApplicability,
-    JointEvidenceKind,
     assess_applicability_detail,
-    assess_bundle_compatibility,
+    same_config_snapshot,
 )
 from anthill.evidence.interpreter import RAW_CLI_PARSER_VERSION
 from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind, source_observation_ids
@@ -338,7 +337,7 @@ class TopologySelection:
                     or relation_type.lower().replace("-", "_").removeprefix("open:")
                     == detail.open_semantics.label
                 )
-            spec = RELATION_SPECS[kind]
+            spec = RELATION_SPECS[NetworkRelationType(kind)]
             if mode == "GET_NEIGHBORS" and kind not in {
                 "NEIGHBOR_REPORTED", "PHYSICAL_LINK", "REPORTED_CONNECTIVITY",
             }:
@@ -682,6 +681,8 @@ def select_topology(
                 left, right, left_conflict = initial_left, initial_right, True
             if not edge.directed:
                 left, right = sorted((left, right), key=object_fingerprint)
+            if isinstance(left, UnresolvedEndpoint):
+                raise ContractViolation("TOPOLOGY_UNRESOLVED_SOURCE")
             source = TopologySupport(
                 edge_ref=edge.id, origin=material.origin, applicability=status,
                 reasons=(*reasons, *(("IDENTITY_CONFLICT",) if left_conflict or right_conflict else ())),
@@ -815,17 +816,6 @@ def _binding_slot(row: EdgeUse) -> tuple[str, ...] | None:
     return (*common, peer["peer"], policy["stage"])
 
 
-def _joint(
-    left: EdgeUse,
-    right: EdgeUse,
-    kind: JointEvidenceKind,
-) -> bool:
-    bundle = (*left.evidence, *right.evidence)
-    if not left.evidence or not right.evidence:
-        return False
-    return assess_bundle_compatibility(bundle, kind=kind) is EvidenceApplicability.APPLICABLE
-
-
 def _organize(
     rows: Sequence[EdgeUse],
 ) -> tuple[EdgeQuery, ...]:
@@ -878,7 +868,10 @@ def _organize(
             for alternative in bindings[slot]
             if alternative.key != key
             and row.trusted
-            and _joint(row, alternative, JointEvidenceKind.CONFIG_SNAPSHOT)
+            and row.evidence and alternative.evidence
+            and row.evidence[0].source_config_digest
+            and all(same_config_snapshot(row.evidence[0], record)
+                    for record in (*row.evidence, *alternative.evidence))
         ]
         alternatives.extend(
             other for row in members
@@ -938,7 +931,7 @@ def edge_detail(
     stop = offset + limit if limit is not None else max(len(ordered), len(conflicts))
     return TopologyEdgeDetail(
         id=first.source.edge_ref,
-        relation_type="OPEN" if first.open_semantics is not None else first.key[0],
+        relation_type="OPEN" if first.open_semantics is not None else NetworkRelationType(first.key[0]),
         open_semantics=first.open_semantics,
         source_object=first.left.model_copy(deep=True),
         target_object=first.right.model_copy(deep=True),
@@ -953,8 +946,8 @@ def edge_detail(
         ),
         resolves=first.resolves,
         binding_refs=first.binding_refs,
-        attributes=first.attributes,
-        attribute_sources=first.attribute_sources,
+        attributes=dict(first.attributes),
+        attribute_sources=dict(first.attribute_sources),
         sources=tuple(row.source for row in ordered[offset:stop]),
         omitted_sources=max(0, len(ordered) - stop),
         conflicting_relation_refs=conflicts[offset:stop],

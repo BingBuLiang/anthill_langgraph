@@ -1,6 +1,6 @@
 """Stable topology versions and their delivery records."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from hashlib import sha256
 from json import dumps, loads
 
@@ -11,23 +11,16 @@ def topology_version(basis: object) -> str:
     return sha256(dumps(loads(to_json(basis)), sort_keys=True).encode()).hexdigest()
 
 
-def _topology_rows(view: dict):
-    rows = (*view.get("nodes", ()), *view.get("edges", ()), view.get("node"))
+def topology_rows(view: dict):
+    rows = (*view.get("nodes", ()), *view.get("edges", ()), *view.get("references", ()), *view.get("devices", ()), view.get("node"))
     return (row for row in rows if isinstance(row, dict))
 
 
 def present_topology_versions(view: dict, basis: Mapping[str, dict]) -> dict:
-    for row in _topology_rows(view):
-        if (ref := row["id"]) in basis:
+    for row in topology_rows(view):
+        if (ref := row.get("id")) in basis:
             row["version_ref"] = f"{ref}@{topology_version(basis[ref])}"
     return view
-
-
-def note_topology_delivery(versions: dict[str, set[int | str]], view: dict) -> None:
-    for row in _topology_rows(view):
-        if binding := row.get("version_ref"):
-            ref, stamp = binding.rsplit("@", 1)
-            versions.setdefault(ref, set()).add(stamp)
 
 
 def topology_ref(ref: str) -> bool:
@@ -39,7 +32,7 @@ def project_topology_material(view: dict, *, compact: bool = True) -> None:
     def bounded_support(source: dict, *, keep_refs: bool = False) -> dict:
         result = {"origin": source["origin"]}
         if keep_refs and "refs" in source:
-            result["refs"] = source["refs"]
+            result["refs"] = [ref for ref in source["refs"] if not ref.startswith(("cli-topology-v1:", "span:", "receipt:"))]
         return result
 
     rows = (*view.get("nodes", ()), *view.get("edges", ()), view.get("node"))
@@ -62,11 +55,10 @@ def project_topology_material(view: dict, *, compact: bool = True) -> None:
                 attributes[name] = [bounded_support(source, keep_refs=True) for source in entries]
         if not compact and "sources" in row:
             row["sources"] = [
-                (bounded_support(source, keep_refs=True) if "refs" in source else {
-                    **source, "material_refs": [ref for ref in source["material_refs"]
-                                                 if not ref.startswith("cli-topology-v1:")],
-                }) if source.get("producer")
-                else source
+                bounded_support(source, keep_refs=True) if "refs" in source else {
+                    **source, "material_refs": [ref for ref in source.get("material_refs", ())
+                                                 if not ref.startswith(("cli-topology-v1:", "span:", "receipt:"))],
+                }
                 for source in sources
             ]
         open_support = {
@@ -88,21 +80,3 @@ def project_topology_material(view: dict, *, compact: bool = True) -> None:
                 row["source_captures"] = captures
         if any("UNQUALIFIED_IDENTITY_CONFLICT" in source.get("reasons", ()) for source in sources):
             row["source_limits"] = ["UNQUALIFIED_IDENTITY_CONFLICT"]
-
-
-def delivered_topology_refs(view: dict, batch: Iterable[dict]) -> set[str]:
-    """Record actual model-visible references, not the full topology pool."""
-    topology_refs = {
-        item["id"] for group in ("nodes", "edges")
-        for item in view.get(group, ()) if "id" in item
-    }
-    for item in batch:
-        for group in ("nodes", "edges", "devices"):
-            topology_refs.update(
-                row["id"] for row in item.get(group, ()) if "id" in row
-            )
-        for key in ("node", "edge"):
-            row = item.get(key)
-            if isinstance(row, dict) and "id" in row:
-                topology_refs.add(row["id"])
-    return topology_refs

@@ -7,7 +7,7 @@ from test_runtime_evaluation import CASE, GDA, diagnose
 
 from anthill.case.records import CaseStatus
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.reasoning.epistemic_state import EpistemicState
+from anthill.reasoning.graph import EpistemicState
 
 
 async def test_vertical_ordinary_revision_uses_direct_observation(tmp_path, monkeypatch):
@@ -68,7 +68,7 @@ async def test_vertical_ordinary_revision_uses_direct_observation(tmp_path, monk
         state = EpistemicState.from_events(CASE, log)
         [ref] = state.hypothesis_refs
         hypothesis = state.hypothesis(ref)
-        assert hypothesis.rationale == "The upstream cause needs investigation."
-        assert hypothesis.snapshot_version == 2 and hypothesis.mechanism_version == 1
+        assert state.explanation(ref,hypothesis.version) == "The upstream cause needs investigation."
+        assert hypothesis.version == 1
         assert tx.evidence(CASE)
         assert not any(e["kind"] == "independent_evaluation" for e in log)

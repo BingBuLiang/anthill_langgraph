@@ -3,9 +3,7 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from anthill.contracts.base import StrictModel
-from anthill.reasoning.diagnosis import (
-    AlternativeJudgment,
-    ContradictionJudgment,
+from anthill.case.result_contract import (
     HypothesisRef,
     ResponseAnchor,
     SymptomExplanation,
@@ -19,10 +17,11 @@ EvaluationRef = Annotated[Text, Field(pattern="^v:")]
 class SelectedMechanism(StrictModel):
     hypothesis: HypothesisRef = Field(description="Current, delivered Hypothesis version_ref.")
     evaluations: tuple[EvaluationRef, ...] = Field(
-        min_length=1, max_length=16,
+        min_length=1,
+        max_length=16,
         description="Independent evaluation references already confirmed delivered through REPORT.",
     )
-    anchor: ResponseAnchor
+    anchors: tuple[ResponseAnchor, ...] = Field(min_length=1)
 
 
 class ConcludeAction(StrictModel):
@@ -32,20 +31,30 @@ class ConcludeAction(StrictModel):
     summary: Text
     selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=16)
     basis: tuple[DirectBasisRef, ...] = Field(
-        min_length=1, max_length=32,
+        min_length=1,
+        max_length=32,
         description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID. Cite independent evaluations in selected[].evaluations.",
     )
-    explained_symptoms: tuple[Text | SymptomExplanation, ...] = Field(
-        min_length=1, max_length=32,
-        description="For one symptom explain it in text. For multiple symptoms give each Task ID and explanation.",
+    explained_symptoms: tuple[SymptomExplanation, ...] = Field(
+        min_length=1,
+        max_length=32,
+        description="Give every Task symptom ID, its explanation and the exact mechanisms involved.",
     )
-    alternatives: tuple[AlternativeJudgment, ...] = Field(
-        default=(), description="Optional dispositions of committed, unselected hypotheses.",
+    relation_refs: tuple[Text, ...] = Field(
+        default=(),
+        description="Delivered rel: IDs discussed in the summary, including counterarguments.",
     )
-    contradictions: tuple[ContradictionJudgment, ...] = ()
+    alternative_hypotheses: tuple[HypothesisRef, ...] = Field(
+        default=(), description="Other candidate versions considered in the summary."
+    )
+    decisive_counterevidence: bool = Field(
+        default=False,
+        description="True when an unresolved contradiction prevents complete diagnosis.",
+    )
     limitations: tuple[Text, ...] = Field(default=(), max_length=16)
     unresolved: tuple[Text, ...] = Field(
-        default=(), max_length=16,
+        default=(),
+        max_length=16,
         description="Remaining conditions that do not prevent explaining the Task symptoms.",
     )
 
@@ -56,11 +65,15 @@ class PartialAction(StrictModel):
     kind: Literal["PARTIAL"] = "PARTIAL"
     summary: Text
     basis: tuple[DirectBasisRef, ...] = Field(
-        default=(), max_length=32, description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID.",
+        default=(),
+        max_length=32,
+        description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID.",
     )
     hypotheses: tuple[HypothesisRef, ...] = Field(default=(), max_length=16)
     evaluations: tuple[EvaluationRef, ...] = Field(
-        default=(), max_length=16, description="Delivered independent evaluations explicitly adopted.",
+        default=(),
+        max_length=16,
+        description="Delivered independent evaluations explicitly adopted.",
     )
     unresolved: tuple[Text, ...] = Field(min_length=1, max_length=16)
     limitations: tuple[Text, ...] = Field(default=(), max_length=16)

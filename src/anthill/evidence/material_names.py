@@ -139,3 +139,22 @@ class CaseReferences:
     def index(self) -> Mapping[str, str]:
         """A read-only view of allocated names, never an authorization or delivery receipt."""
         return MappingProxyType(self._originals)
+
+
+def material_ranges(payload: dict) -> list[dict]:
+    """Enumerate resident bytes with their observation and stream coordinates."""
+    def _pick(row, *keys):
+        return {key: row[key] for key in keys if row.get(key) is not None}
+
+    view = payload.get("context_pack", payload.get("context", payload))
+    return [
+        {
+            **_pick(item, "ref", "device", "operation", "command", "epoch_match"),
+            **_pick(data, "captured_bytes", "capture_complete", "truncated"),
+            "stream": name,
+            **part,
+        }
+        for item in view.get("materials", ())
+        for name, data in item.get("streams", {"stdout": item}).items()
+        for part in data.get("ranges", ())
+    ]

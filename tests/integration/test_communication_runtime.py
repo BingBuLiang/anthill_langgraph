@@ -76,7 +76,7 @@ def store(tmp_path):
 
 async def run(
     store, respond, *, root="origin", roles=None, authorize=allow, resolve=pin, case_id=CASE,
-    calls=30, tokens=3000, limits=None, finish_reason="tool_calls", confirmation=None, **options,
+    calls=30, tokens=3000, limits=None, finish_reason="tool_calls", confirmation=None, projection=project, **options,
 ):
     """Only the transport is mocked. The request body is the SDK's actual serialized input."""
     wires = []
@@ -134,7 +134,7 @@ async def run(
             result = await asyncio.wait_for(loop.run_case(
                 store, case_id, root=root,
                 roles=roles or AgentRoleRegistry(map(role, ("origin", "worker"))),
-                invoke=invoke, authorize=authorize, resolve=resolve, project=project,
+                invoke=invoke, authorize=authorize, resolve=resolve, project=projection,
                 limits={"deadline": time() + 10, "capacity": 12, "depth": 5, "token_bound": 100,
                         "max_handoffs": 6, **(limits or {})},
                 quotas={CALL: calls, TOKEN: tokens}, **options,
@@ -1057,7 +1057,7 @@ def finish(ref):
 
 def terminal_setup(store):
     from anthill.case.results import admit_finish
-    from anthill.reasoning.decision import candidate_for, propose_result
+    from anthill.case.decision import candidate_for, propose_result
 
     with store.transaction() as tx:
         tx.create_scope(initialize_scope(
@@ -1278,3 +1278,25 @@ async def test_t33_role_turn_ceiling_counts_real_attempts(store):
     roles = AgentRoleRegistry([replace(role("origin"), max_turns=1)])
     end, wires = await run(store, respond, roles=roles)
     assert end["reason_code"] == "TURN_LIMIT_REACHED" and len(wires) == 1
+
+async def test_host_without_workbench_delivers_request_and_report(store):
+    async def respond(ctx, n, wire):
+        assert ctx["workbench"] == {}
+        if ctx["inbound"]:
+            return [report("Independently checked.")]
+        return [ask(), WAIT] if n == 1 else [WAIT]
+
+    _, wires = await run(store, respond, projection=None)
+    request, = messages(wires, "REQUEST")
+    reply, = messages(wires, "REPORT")
+    assert reply["request_id"] == request["message_id"]
+    assert reply["sender"] == request["receiver"]
+    assert reply["receiver"] == request["sender"]
+    _, relations, events, ledger = snapshot(store)
+    assert not relations and not ledger.reservations
+    assert events[-1]["reason_code"] == "GLOBAL_QUIESCENCE"
+
+
+async def test_missing_required_tool_fails_before_sdk_call(store):
+    with pytest.raises(ContractViolation, match="MISSING_REQUIRED_TOOLS origin: absent"):
+        await run(store, None, roles=AgentRoleRegistry([role("origin", ("absent",))]))

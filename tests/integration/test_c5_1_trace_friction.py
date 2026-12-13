@@ -7,7 +7,7 @@ from test_interaction_c0_native_wire import ROOT, diagnose, response
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
-from anthill.reasoning.epistemic_state import EpistemicState
+from anthill.reasoning.graph import EpistemicState
 
 
 async def test_q1_fault_target_exclusions_and_unassessed_candidate(tmp_path, monkeypatch):
@@ -24,7 +24,7 @@ async def test_q1_fault_target_exclusions_and_unassessed_candidate(tmp_path, mon
 
     source = CTBenchCase.load(ROOT / "CTBench_question/q1_full_question_information.json")
     assert "CORE_SW_02" in {x.upper() for x in source.excluded_fault_devices}
-    environment = CTBenchEnvironment(Network(), 1, {"CORE_SW_01": (), "CORE_SW_02": ()})
+    environment = CTBenchEnvironment(Network(), 1, {device: ("display vlan",) for device in ("CORE_SW_01", "CORE_SW_02")})
     turns = Counter()
     scopes = []
 
@@ -72,4 +72,4 @@ async def test_q1_fault_target_exclusions_and_unassessed_candidate(tmp_path, mon
         [item] = commit["payload"]["hypotheses"]
         candidate = state.hypothesis(item["ref"])
         assert candidate.fault_targets == ("CORE_SW_01",)
-        assert candidate.evidence_assessment is None
+        assert candidate.version == 1

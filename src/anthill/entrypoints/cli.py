@@ -42,7 +42,6 @@ from anthill.entrypoints.input import (
 from anthill.entrypoints.pipeline import diagnosis_enabled, load_pipeline_config
 from anthill.host.structured import CASE_MODEL_CALL_LIMIT
 from anthill.infrastructure.agent_trajectory import export_agent_trajectory
-from anthill.infrastructure.diagnosis_graph_export import export_graphs
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.infrastructure.topology_export import export_topology
@@ -228,6 +227,7 @@ async def _diagnose(args: argparse.Namespace) -> int:
 def _export_graphs(args: argparse.Namespace, case_id: str) -> bool:
     directory = args.graph_dir or args.state_db.parent
     try:
+        from anthill.infrastructure.diagnosis_graph_export import export_graphs
         errors = export_graphs(args.state_db, case_id, directory)
         store = SQLiteDomainStore(args.state_db, read_only=True)
         with store.transaction(write=False) as tx:

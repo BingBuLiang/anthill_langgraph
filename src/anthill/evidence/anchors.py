@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterable
 from hashlib import sha256
 
-from anthill.reasoning.diagnosis import FaultAnchorBinding, ResponseAnchor
+from anthill.case.result_contract import FaultAnchorBinding, ResponseAnchor
 from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.excerpts import EvidenceSpan

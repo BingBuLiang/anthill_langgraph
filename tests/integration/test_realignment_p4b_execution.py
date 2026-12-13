@@ -160,3 +160,56 @@ async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypa
             assert any(
                 e.get("reason_code") == "TURN_LIMIT_REACHED" for e in tx.diagnosis_events(CASE)
             )
+
+
+@pytest.mark.parametrize("failure", ["invalidated", "collision"])
+async def test_restore_denial_does_not_publish_or_charge_raw_bytes(tmp_path, monkeypatch, failure):
+    from datetime import datetime, UTC
+    from hashlib import sha256
+    from json import dumps
+
+    from anthill.evidence.excerpts import EvidenceSpan
+    from anthill.evidence.ledger import EvidenceInvalidation
+    from anthill.host.decision_sources import material_delivered
+
+    store = SQLiteDomainStore(tmp_path / "denied.db")
+    replay = Replay()
+    calls = []
+
+    def respond(ctx):
+        if len(calls) == 1:
+            return [READ]
+        if len(calls) == 2:
+            with store.transaction() as tx:
+                [row] = tx.observations(CASE)
+                oid = row.observation_id
+                raw = row.raw_output_refs[0]
+                if failure == "invalidated":
+                    tx.append_invalidation(CASE, EvidenceInvalidation(
+                        evidence_id=f"ev:{oid}:raw-cli", reason="Withdrawn", recorded_at=datetime.now(UTC),
+                    ))
+                else:
+                    key = dumps([CASE, oid, "stdout", raw.digest, 0, SIZE]).encode()
+                    tx.retain_span(CASE, EvidenceSpan(
+                        span_id="span:" + sha256(key).hexdigest(), observation_id=oid,
+                        stream="stdout", start_byte=0, end_byte=SIZE, blob_digest=raw.digest,
+                        slice_digest="f" * 64, retained_by="prior", receipt_id="prior",
+                    ))
+            return [restore(store)]
+        [feedback] = ctx["workbench"]["feedback"]
+        if len(calls) == 3:
+            if failure == "invalidated":
+                assert feedback["outcome"] == "REJECTED" and feedback["reason_code"] == "POLICY_DENIED"
+            else:
+                assert feedback["result"] == {"status": "FAILED", "reason_code": "SPAN_CONTENT_CONFLICT"}
+            return [ABSTAIN]
+        return [finish([feedback])]
+
+    result, wires = await recorded(store, monkeypatch, replay, respond, submitted=calls)
+    assert result.status == CaseStatus.ABSTAINED
+    assert MARKER not in dumps(calls) and "SPAN_RETENTION_LIMIT" not in dumps(calls)
+    with store.transaction(write=False) as tx:
+        assert not any(pin.startswith("span:") for pin in material_delivered(tx, CASE, wires[0]["instance_handle"]))
+        ledger = tx.budget(CASE, "execution")[1]
+        assert ledger.used.get(Budget.MODEL_RAW_BYTES, 0) == 0
+        assert ledger.used.get(Budget.ARCHIVE_SCAN_BYTES, 0) == (SIZE if failure == "collision" else 0)

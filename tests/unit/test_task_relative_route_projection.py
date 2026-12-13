@@ -14,7 +14,7 @@ def report(index, device, vrf, prefix, via, *, valid="CURRENT"):
                                   applicability=valid, observation_refs=(f"obs:{index}",)),
                   ("ROUTE_NEXT_HOP", object_fingerprint(left), object_fingerprint(right)),
                   left,right,(),left,right,{}, {})
-    return EdgeQuery(edge_detail([row], (), ()), (row,))
+    return EdgeQuery(edge_detail([row], ()), (row,))
 
 
 def test_alternatives_remain_scoped_and_sparse_without_global_route_or_nat_inference():

@@ -49,7 +49,7 @@ async def test_repeated_hypothesis_revisions_leave_investigation_open(tmp_path, 
             return [PROPOSE]
         if n <= 5:
             [ref] = items[0]["result"]["hypotheses"]
-            assert ref.endswith(f"@{n - 1}")
+            assert ref.endswith("@1")
             if n < 5:
                 return [("revise_hypothesis", {"ref": ref, "rationale": f"Retest number {n}."})]
             return [ABSTAIN]

@@ -28,8 +28,8 @@ async def test_parallel_hva_reports_support_each_mechanism_without_cross_binding
             "kind": "CONCLUDE", "summary": "Each proposed cause has separate observations.",
             "selected": [{
                 "hypothesis": target, "evaluations": [reports[target]],
-                "anchor": {"device": "EXAMPLE", "object": "state record", "entry": "closed",
-                           "kind": "NON_CONFIGURATION", "evidence": FACTS[index]},
+                "anchors": [{"device": "EXAMPLE", "object": "state record", "entry": "closed",
+                           "kind": "NON_CONFIGURATION", "evidence": FACTS[index]}],
             } for index, target in enumerate(targets)],
             "basis": list(FACTS),
             "explained_symptoms": [{

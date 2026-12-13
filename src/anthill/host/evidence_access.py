@@ -21,8 +21,7 @@ from anthill.agents.inspection import EvidenceAction
 from anthill.evidence.excerpts import EvidenceQuote, EvidenceSpan
 from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
 from anthill.evidence.observation_records import ObservationRecord, OutputStream, RawOutputRef
-from anthill.topology.relations import RouteObservation
-from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
+from anthill.host.access_errors import _ACCESS_ERRORS, _access_code
 from anthill.evidence.capture import capture_within_projection
 from anthill.evidence.citations import merge_ranges
 from anthill.evidence.coverage import range_gaps
@@ -30,15 +29,11 @@ from anthill.evidence.ledger import InvalidationKind
 from anthill.evidence.observation_records import observation_version_scope
 from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id
 from anthill.evidence.references import ReferenceIssue, require_reference, resolve_evidence
-from anthill.evidence.topology_sources import topology_source_lookup
+from anthill.host.topology_sources import topology_source_lookup
 from anthill.host.budget import BudgetLedger
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.network.cli_topology import (
-    archived_cli_source,
-    scoped_public_ipv4_route,
-)
 from anthill.network.raw_outputs import (
     MAX_CAPTURE_BYTES,
     MAX_WINDOW_BYTES,
@@ -659,126 +654,6 @@ class AuthorizedEvidence:
             for identity, row in self.receipts.items()
             if row.observation_id in observations and self.confirmed_stdout_receipt(identity) is not None
         }
-
-    def _scoping_assertion_material(
-        self, refs: Collection[str], cache: dict, *, recheck_only: bool,
-    ) -> tuple[tuple[ObservationRecord, RawOutputRef, int, int, bytes], ...]:
-        """Resolve exact substantive actor-owned windows and verify each capture once per call."""
-        if not refs or not self.allow_text:
-            raise PermissionDenied("TOPOLOGY_SOURCE_UNAVAILABLE")
-        if self.seconds() <= 0:
-            raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
-        case = self.case()
-        archive = self.store.raw_outputs(case.case_id)
-        material = []
-
-        def archive_stamp(raw: RawOutputRef) -> tuple[int, ...]:
-            try:
-                return archive.archive_stamp(raw.digest, raw.captured_bytes)
-            except RawOutputError as exc:
-                raise ContractViolation("RAW_OUTPUT_ARCHIVE_FAILED") from exc
-
-        for ref in dict.fromkeys(refs):
-            if ref.startswith("span:"):
-                span, observation = self.resolve_span(ref, "basis_refs", delivered=True)
-                if span.stream != "stdout":
-                    raise PermissionDenied("TOPOLOGY_SOURCE_UNAVAILABLE")
-                row, raw = self.authorized_raw_ref(observation.observation_id, "stdout")
-                start, end, digest = span.start_byte, span.end_byte, span.slice_digest
-            else:
-                # Do not bind a bare observation ID or let it choose a window.
-                identity = ref.removeprefix("receipt:")
-                receipt = self.receipts.get(identity)
-                if (
-                    receipt is None or identity not in self._substantive_receipts
-                    or receipt.stream != "stdout" or receipt.locator in self._unavailable_windows
-                ):
-                    raise PermissionDenied("TOPOLOGY_SOURCE_UNAVAILABLE")
-                row, raw = self.current_receipt_source(receipt)
-                start, end, digest = receipt.start, receipt.end, receipt.slice_digest
-            with self.store.transaction(write=False) as tx:
-                if tx.get(case.case_id).task != case.task or tx.invalidations(
-                    case.case_id, f"ev:{row.observation_id}:raw-cli",
-                ):
-                    raise PermissionDenied("TOPOLOGY_SOURCE_UNAVAILABLE")
-            if (
-                row.status is not ObservationStatus.SUCCEEDED or self.epoch_match(row) != "MATCH"
-                or not 0 <= start < end <= raw.captured_bytes <= MAX_CAPTURE_BYTES
-            ):
-                raise ContractViolation("TOPOLOGY_SOURCE_UNAVAILABLE")
-            stamp = archive_stamp(raw)
-            identity = (
-                case.case_id, self.actor, case.task.revision, self.epoch_snapshot(row),
-                row.observation_id, raw.stream, raw.digest, raw.captured_bytes,
-            )
-            if (saved := cache.get(identity)) is not None:
-                old_stamp, data = saved
-                if old_stamp != stamp or data is None:
-                    raise ContractViolation("RAW_OUTPUT_ARCHIVE_FAILED")
-            elif recheck_only:
-                raise ContractViolation("RAW_OUTPUT_ARCHIVE_FAILED")
-            else:
-                resource = BudgetResource.ARCHIVE_SCAN_BYTES
-                scratch_remaining = MAX_CAPTURE_BYTES - sum(key[-1] for key in cache)
-                if raw.captured_bytes > min(self.available(resource), scratch_remaining):
-                    raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED")
-                key = "structural-assertion-scan:" + uuid4().hex
-                spent: dict[BudgetResource, int] = {}
-                cache[identity] = (stamp, None)
-                self.budget.reserve(key, {resource: raw.captured_bytes})
-                try:
-                    data = archive.read_capture(
-                        raw.digest, raw.captured_bytes,
-                        account=lambda count: spent.update({resource: count}),
-                    )
-                    if archive_stamp(raw) != stamp:
-                        raise ContractViolation("RAW_OUTPUT_ARCHIVE_FAILED")
-                    cache[identity] = (stamp, data)
-                except RawOutputError as exc:
-                    raise ContractViolation("RAW_OUTPUT_ARCHIVE_FAILED") from exc
-                finally:
-                    self.budget.commit(key, spent)
-                    if spent:
-                        self.record_access("scoping_assertion_archive_scanned", {
-                            "actor": self.actor, "observation_id": row.observation_id,
-                            "archive_scan_bytes": spent[resource],
-                        }, commit=self.persist_budget)
-            if sha256(data[start:end]).hexdigest() != digest:
-                raise ContractViolation("RAW_OUTPUT_ARCHIVE_FAILED")
-            material.append((row, raw, start, end, data))
-        return tuple(material)
-
-    def scoping_assertion_windows(
-        self, refs: Collection[str], cache: dict, *, recheck_only: bool = False,
-    ) -> tuple[tuple[ObservationRecord, RawOutputRef, int, int, bytes], ...]:
-        """Return cited bytes only; uncited capture contents never enter open interpretation."""
-        return tuple(
-            (row, raw, start, end, data[start:end])
-            for row, raw, start, end, data in self._scoping_assertion_material(
-                refs, cache, recheck_only=recheck_only,
-            )
-        )
-
-    def scoping_route_support(
-        self, refs: Collection[str], expected: RouteObservation, device: str, cache: dict, *,
-        recheck_only: bool = False,
-    ) -> tuple[str, ...]:
-        """Return exact parser locators for a route proven by cited current stdout."""
-        grouped = {}
-        for row, raw, start, end, data in self._scoping_assertion_material(
-            refs, cache, recheck_only=recheck_only,
-        ):
-            if row.device.upper() != device.upper():
-                raise PermissionDenied("TOPOLOGY_SOURCE_SCOPE_MISMATCH")
-            item = grouped.setdefault((row.observation_id, raw.digest), (row, raw, data, []))
-            item[-1].append((start, end))
-        if len(grouped) != 1:
-            raise ContractViolation("TOPOLOGY_ROUTE_SUPPORT_MISMATCH")
-        [(row, raw, data, cited)] = grouped.values()
-        ranges = scoped_public_ipv4_route(row, raw, data, cited, expected)
-        if not ranges or any(end <= ranges[0][0] or start >= ranges[-1][1] for start, end in cited):
-            raise ContractViolation("TOPOLOGY_ROUTE_SUPPORT_MISMATCH")
-        return archived_cli_source(row.observation_id, raw.digest, ranges).refs
 
     def raw_cognition_issue(self, observation_id: str, field: str, ref: str, *, delivered: bool) -> ReferenceIssue:
         """Offer only current, role-owned stdout ranges when a model cites a raw locator."""

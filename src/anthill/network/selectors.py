@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from anthill.network.read_types import PrefixQuerySemantics
 from anthill.network.reads import READ_CLI, ReadRequest, ReadScope
-from anthill.host.scopes import InvestigationTarget
+from anthill.network.read_types import InvestigationTarget
 from anthill.network.capabilities import (
     READ_BGP_PEER,
     READ_BGP_ROUTE,

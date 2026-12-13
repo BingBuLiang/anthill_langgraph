@@ -15,7 +15,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from anthill.entrypoints.intent import derive_network_intents
+from anthill.case.intent import derive_network_intents
 from anthill.case.records import (
     DiagnosisGoal,
     ReportedContextItem,

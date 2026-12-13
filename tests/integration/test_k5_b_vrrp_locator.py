@@ -57,7 +57,7 @@ def read(command):
     return "read_cli", {"device": CORE, "command": command, "purpose": "Inspect the local record."}
 
 
-@pytest.mark.parametrize("selector", (f"vip {VIP}", "", "ipv6"))
+@pytest.mark.parametrize("selector", (f"vip {VIP}", "", "ipv6", "ipv4"))
 async def test_vrrp_selector_preserves_canonical_instance_and_refuses_conflict(
     tmp_path, monkeypatch, selector,
 ):
@@ -86,10 +86,13 @@ async def test_vrrp_selector_preserves_canonical_instance_and_refuses_conflict(
         if stage == 4:
             [feedback] = ctx["workbench"]["feedback"]
             [result] = feedback["result"]["assertions"]
-            if selector == "ipv6":
-                assert result["outcome"] not in {"WRITTEN", "ALREADY_EXISTS"}
-            else:
+            if selector == "ipv4":
                 assert result["outcome"] == "ALREADY_EXISTS", result
+            elif selector == "ipv6":
+                assert result["outcome"] == "INSUFFICIENT_BASIS", result
+                assert result["code"] == "STRUCTURAL_SUBJECT_NOT_ESTABLISHED"
+            else:
+                assert result["outcome"] == "AMBIGUOUS_SUBJECT", result
         return response(WAIT)
 
     result, store, _ = await diagnose(

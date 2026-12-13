@@ -12,16 +12,18 @@ from anthill.reasoning.records import BoundRef, Text
 
 HypothesisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^hyp:"})]
 ConfigFaultKind = Literal["INCORRECT", "EXTRANEOUS", "MISSING"]
-ConfigToken = Annotated[str, StringConstraints(
-    min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.:/+-]*$",
-)]
+ConfigToken = Annotated[
+    str,
+    StringConstraints(
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.:/+-]*$",
+    ),
+]
 
 
 class DiagnosisDecision(StrEnum):
     """诊断提议，须经 Host 校验才能提交。"""
-
-    CONTINUE = "CONTINUE"
-    """提议继续深入诊断，需要下一跳动作进一步取证或验证。"""
 
     CONCLUDE = "CONCLUDE"
     """提议结案（需经过 Host Gate 审核确认，不能等同于 CaseStatus.COMPLETED）。"""
@@ -36,7 +38,7 @@ class ExpectedConfigEntry(StrictModel):
 
     match: Literal["EXACT_ENTRY", "ENTRY_PREFIX"] = Field(
         description="Use ENTRY_PREFIX for absence of a literal command family in its view, "
-                    "EXACT_ENTRY for one fully specified entry.",
+        "EXACT_ENTRY for one fully specified entry.",
     )
     tokens: tuple[ConfigToken, ...] = Field(min_length=1, max_length=32)
 
@@ -44,7 +46,9 @@ class ExpectedConfigEntry(StrictModel):
 class FaultAnchor(StrictModel):
     """Agent's localization of a specific configuration entry or observed state."""
 
-    hypothesis_ref: Text = Field(description="Selected hyp: ID or an alias bound by the paired reasoning update.")
+    hypothesis_ref: Text = Field(
+        description="Selected hyp: ID or an alias bound by the paired reasoning update."
+    )
     kind: Literal["CONFIGURATION", "NON_CONFIGURATION"] = Field(
         description="CONFIGURATION requires a configuration source from the anchored device. Use NON_CONFIGURATION for an observed-state subject.",
     )
@@ -60,9 +64,10 @@ class FaultAnchor(StrictModel):
         description="A retained stdout span, a delivered receipt with optional byte coordinates, or an exact quote from the anchored observation.",
     )
     contribution: Text
-    # Historical commits carry neither field. Their original localization is not reclassified.
     fault_kind: ConfigFaultKind | None = Field(default=None, exclude_if=lambda value: value is None)
-    expected_spec: ExpectedConfigEntry | None = Field(default=None, exclude_if=lambda value: value is None)
+    expected_spec: ExpectedConfigEntry | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     destination: Text | None = None
     fault_port: Text | None = None
     fault_reason: Text | None = None
@@ -81,13 +86,19 @@ class FaultAnchorBinding(StrictModel):
     source_config_digest: str | None = None
     stdout_digest: str | None = None
     span: EvidenceSpan | None = None  # Content identity and the recorded source of this Span.
-    citation_receipt_ids: tuple[str, ...] = ()  # Confirmed delivery to the producer of this citation.
+    citation_receipt_ids: tuple[
+        str, ...
+    ] = ()  # Confirmed delivery to the producer of this citation.
     claims: tuple[BoundRef, ...] = Field(default=(), exclude_if=lambda value: not value)
     anchor_object: str | None = None
     anchor_entry: str | None = None
     fault_kind: ConfigFaultKind | None = Field(default=None, exclude_if=lambda value: value is None)
-    expected_spec: ExpectedConfigEntry | None = Field(default=None, exclude_if=lambda value: value is None)
-    scope_range: tuple[int, int] | None = Field(default=None, exclude_if=lambda value: value is None)
+    expected_spec: ExpectedConfigEntry | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    scope_range: tuple[int, int] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class DiagnosisBasisBinding(StrictModel):
@@ -99,22 +110,42 @@ class DiagnosisBasisBinding(StrictModel):
 
 
 class ResponseAnchor(StrictModel):
-    model_config = {"json_schema_extra": {"allOf": [
-        {
-            "if": {"required": ["kind"], "properties": {"kind": {"const": "NON_CONFIGURATION"}}},
-            "then": {"properties": {"fault_kind": {"type": "null"}}},
-            "else": {"required": ["fault_kind"], "properties": {"fault_kind": {"type": "string"}}},
-        },
-        {
-            "if": {"required": ["fault_kind"], "properties": {"fault_kind": {"const": "MISSING"}}},
-            "then": {"required": ["expected_spec"], "properties": {
-                "entry": {"type": "null"}, "expected_spec": {"type": "object"},
-            }},
-            "else": {"properties": {
-                "entry": {"type": "string"}, "expected_spec": {"type": "null"},
-            }},
-        },
-    ]}}
+    model_config = {
+        "json_schema_extra": {
+            "allOf": [
+                {
+                    "if": {
+                        "required": ["kind"],
+                        "properties": {"kind": {"const": "NON_CONFIGURATION"}},
+                    },
+                    "then": {"properties": {"fault_kind": {"type": "null"}}},
+                    "else": {
+                        "required": ["fault_kind"],
+                        "properties": {"fault_kind": {"type": "string"}},
+                    },
+                },
+                {
+                    "if": {
+                        "required": ["fault_kind"],
+                        "properties": {"fault_kind": {"const": "MISSING"}},
+                    },
+                    "then": {
+                        "required": ["expected_spec"],
+                        "properties": {
+                            "entry": {"type": "null"},
+                            "expected_spec": {"type": "object"},
+                        },
+                    },
+                    "else": {
+                        "properties": {
+                            "entry": {"type": "string"},
+                            "expected_spec": {"type": "null"},
+                        }
+                    },
+                },
+            ]
+        }
+    }
 
     device: Text
     object: Text = Field(
@@ -128,12 +159,13 @@ class ResponseAnchor(StrictModel):
     )
     kind: Literal["CONFIGURATION", "NON_CONFIGURATION"] = "CONFIGURATION"
     fault_kind: ConfigFaultKind | None = Field(
-        default=None, description="Required for CONFIGURATION only; INCORRECT, EXTRANEOUS or MISSING.",
+        default=None,
+        description="Required for CONFIGURATION only; INCORRECT, EXTRANEOUS or MISSING.",
     )
     expected_spec: ExpectedConfigEntry | None = Field(
         default=None,
         description="MISSING only. Match an exact explicit command or identifying token prefix at the scope's "
-                    "direct level. This does not assert intent, effective configuration or causality.",
+        "direct level. This does not assert intent, effective configuration or causality.",
     )
     destination: Text | None = None
     fault_port: Text | None = None
@@ -162,49 +194,10 @@ class SymptomExplanation(StrictModel):
     symptom: Text = Field(description="Exact symptom_id from the Task.")
     explanation: Text
     hypotheses: tuple[HypothesisRef, ...] = Field(
-        default=(), max_length=16, description="Selected mechanisms explaining this symptom. Required when selecting multiple mechanisms.",
+        min_length=1,
+        max_length=16,
+        description="Selected exact mechanism versions explaining this symptom.",
     )
-
-
-class DecisionBasis(StrictModel):
-    """Agent interpretation grounded in current Evidence."""
-
-    rationale: Text
-    evidence_refs: tuple[Text, ...] = Field(
-        default=(), description="Current delivered Evidence IDs. Use anchors.span_ref for exact raw citations.",
-    )
-
-    @model_validator(mode="after")
-    def require_basis(self) -> "DecisionBasis":
-        if not self.evidence_refs:
-            raise PydanticCustomError(
-                "diagnosis_decision_evidence_required",
-                "Supply at least one current delivered Evidence ID in evidence_refs.",
-                {"field": "evidence_refs"},
-            )
-        return self
-
-
-class AlternativeJudgment(DecisionBasis):
-    hypothesis_ref: HypothesisRef = Field(description="Current delivered version of an unselected hypothesis.")
-    disposition: Literal["REFUTED", "SAME_RCA", "COEXISTS", "CHANGES_RCA", "UNRESOLVED"]
-    anchor_evidence_ref: Text | None = Field(default=None, description="Current delivered Evidence ID for the alternative anchor.")
-
-
-class ContradictionJudgment(StrictModel):
-    rationale: Text
-    evidence_refs: tuple[Text, ...] = Field(default=(), description="Current delivered Evidence IDs for the contradiction.")
-    disposition: Literal["SUPERSEDED_BY_REVISION", "NON_DECISIVE", "DECISIVE"]
-
-    @model_validator(mode="after")
-    def require_basis(self) -> "ContradictionJudgment":
-        if not self.evidence_refs:
-            raise PydanticCustomError(
-                "diagnosis_contradiction_basis_required",
-                "Supply a current Evidence ID in evidence_refs.",
-                {"field": "evidence_refs"},
-            )
-        return self
 
 
 class DiagnosisDecisionProposal(StrictModel):
@@ -218,8 +211,8 @@ class DiagnosisDecisionProposal(StrictModel):
     evaluation_refs: tuple[Text, ...] = ()
     anchors: tuple[FaultAnchor, ...] = ()
     explained_symptoms: tuple[Text, ...] = ()
-    alternatives: tuple[AlternativeJudgment, ...] = ()
-    contradictions: tuple[ContradictionJudgment, ...] = ()
+    relation_refs: tuple[Text, ...] = ()
+    alternative_hypotheses: tuple[BoundRef, ...] = ()
     follow_up: Text | None = None
     summary: Text | None = None
     basis: tuple[Text, ...] = ()
@@ -227,5 +220,4 @@ class DiagnosisDecisionProposal(StrictModel):
     limitations: tuple[Text, ...] = ()
     symptom_explanations: tuple[SymptomExplanation, ...] = ()
     hypothesis_bindings: tuple[BoundRef, ...] = ()
-    mechanism_versions: dict[str, int] = {}
     evaluations_by_hypothesis: dict[str, tuple[str, ...]] = {}

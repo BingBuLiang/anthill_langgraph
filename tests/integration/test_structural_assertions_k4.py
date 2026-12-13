@@ -178,7 +178,7 @@ async def test_handoff_transfers_task_not_sender_capture_receipts(tmp_path, monk
             assert not context["workbench"]["feedback"]
             return [("submit_claims", {"claims": [{
                 "ref": "local:guess", "statement": "The fixture claims a link.",
-                "status": "SUPPORTED", "basis_refs": [pin],
+                "basis_refs": [pin],
             }]})]
         return [WAIT]
 

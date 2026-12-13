@@ -15,12 +15,11 @@ from anthill.entrypoints.interpretation import (
     infer_protocol_domains,
     normalize_device_name,
 )
-from anthill.reasoning.fault_targets import fault_search_targets
 from anthill.case.records import TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.network.read_types import InvestigationTarget
 from anthill.host.scopes import (
     InvestigationScope,
-    InvestigationTarget,
     ScopeExpansionRequest,
     ScopeReadiness,
 )
@@ -74,7 +73,7 @@ def initialize_scope(
             "instead of degrading to the full authorized read set"
         )
 
-    fault_targets = fault_search_targets(task, observation)
+    fault_targets = task.allowed_fault_targets.intersection(observation)
     return InvestigationScope(
         scope_id=scope_id or f"scope:{case_id}:0",
         case_id=case_id,
@@ -195,7 +194,7 @@ def revise_scope(
         path_refs=current_scope.path_refs,
         observation_targets=frozenset(observation),
         fault_search_targets=current_scope.fault_search_targets
-        | fault_search_targets(task, proposed),
+        | task.allowed_fault_targets.intersection(proposed),
         protocol_domains=current_scope.protocol_domains,
         frontier_targets=current_scope.frontier_targets - proposed,
         rationale=request.rationale,

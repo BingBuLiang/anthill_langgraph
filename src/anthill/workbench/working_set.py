@@ -16,7 +16,7 @@ from anthill.evidence.citations import merge_ranges
 from anthill.topology.inspection import topology_content_keys
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id, window_key
-from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
+from anthill.host.access_errors import _ACCESS_ERRORS, _access_code
 
 if TYPE_CHECKING:
     from anthill.host.evidence_execution import EvidenceAccess
@@ -83,10 +83,7 @@ class WorkingSet:
             "status": "REUSED_QUERY", "query_ref": key,
             "meaning": (
                 result["meaning"] if empty_search else
-                "The confirmed result is still visible. Repeating this query against unchanged "
-                "topology cannot discover additional structure."
-                if result.get("operation") == "query_topology"
-                else "The confirmed result is still visible. This query added no new knowledge."
+                "The confirmed result is still visible. This query added no new knowledge."
             ),
         }
 

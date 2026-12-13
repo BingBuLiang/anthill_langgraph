@@ -24,7 +24,6 @@ async def test_scope_never_promotes_rib_or_unobserved_state_as_interface_fact(
 ):
     replay = CapturedRead([command])
     steps = []
-    valid = command == BRIEF and property_name == "ip_address"
 
     async def provider(body, ctx):
         steps.append(ctx)
@@ -39,15 +38,16 @@ async def test_scope_never_promotes_rib_or_unobserved_state_as_interface_fact(
         if n == 3:
             return response(("assert_structure", {"assertions": [{
                 "subject": f"{CORE} interface {INTERFACE}",
+                "reason": "Interpret this record as an interface property.",
                 "attributes": {property_name: ADDRESS if property_name == "ip_address" else "up"},
                 "basis_refs": [feedback[0]["result"]["material_ref"]],
             }]}))
         if n == 4:
             [attempt] = feedback[0]["result"]["assertions"]
-            if valid:
-                assert attempt["outcome"] in {"WRITTEN", "ALREADY_EXISTS"}, attempt
+            if command == BRIEF:
+                assert attempt["outcome"] == "WRITTEN", attempt
             else:
-                assert attempt["outcome"] not in {"WRITTEN", "ALREADY_EXISTS"}
+                assert attempt["outcome"] == "INSUFFICIENT_BASIS", attempt
         return response(WAIT)
 
     result, store, _ = await diagnose(
@@ -55,6 +55,13 @@ async def test_scope_never_promotes_rib_or_unobserved_state_as_interface_fact(
     )
     assert replay.calls == [command] and len(steps) >= 4
     with store.transaction(write=False) as tx:
+        topology = tx.topology(result.case_id)
+        for node in topology.nodes.values():
+            assert property_name not in node.attributes
+        if command == BRIEF:
+            node, = [n for n in topology.nodes.values() if n.object.identity.get("name") == INTERFACE]
+            support, = node.attribute_sources[f"open:{property_name}"]
+            assert support.origin == "AGENT_PROPOSED" and support.producer.index == 0
         [source] = tx.observations(result.case_id)
         assert source.raw_output_refs[0].digest == sha256(replay.captures[command]).hexdigest()
 

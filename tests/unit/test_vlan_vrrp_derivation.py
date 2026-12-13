@@ -346,3 +346,33 @@ def test_vlan_object_identity_is_registered_and_validated() -> None:
 
     assert identity.device == "CE"
     assert identity.vlan_id == 100
+
+
+def test_separate_masters_remain_local_to_each_observation():
+    from datetime import timedelta
+    from anthill.topology.pool import TopologyPool
+
+    graph = TopologyPool(case_id=_CASE)
+    for index, device in enumerate(("CE", "PE")):
+        when = _NOW + timedelta(minutes=index * 5)
+        payload = _vrrp_payload(dict(
+            vrid=1, interface="eth0", family="ipv4", status="Master",
+            effective_priority=100, primary_address="192.0.2.254", addresses=[],
+        ))
+        payload.update(device=device, config_epoch=f"cfg-{index}")
+        observation = _observation(
+            device=device, observation_id=f"obs:{device}", operation=READ_VRRP_STATUS, payload=payload,
+        ).model_copy(update={"collected_at": when})
+        evidence = _evidence(observation, evidence_id=f"ev:{device}").model_copy(update={
+            "version": VersionAnchor(config_epoch=f"cfg-{index}", state_epoch="state-1", observed_at=when),
+        })
+        result = relations_from_observation_evidence(observation, (evidence,))
+        [relation] = result.relations
+        assert relation.relation_type == NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE
+        graph = graph.ingest(result.relations)
+    assert len(graph.edges) == 2
+    for edge in graph.edges.values():
+        source, target = graph.endpoints(edge)
+        assert source.identity["device"] == target.identity["device"]
+        [material] = edge.sources
+        assert material.refs == (f"ev:{source.identity['device']}",)

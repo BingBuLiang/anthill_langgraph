@@ -64,15 +64,23 @@ async def test_association_never_supplies_missing_gateway_or_physical_path(tmp_p
     await structural_case(store, monkeypatch, respond, environment=DualEndpointEnvironment())
     endpoints, attempted = [row["result"]["assertions"] for row in records(store, "assert_structure")]
     assert [row["outcome"] for row in endpoints] == ["WRITTEN", "WRITTEN"]
-    assert attempted[0]["code"] == "STRUCTURAL_GATEWAY_DEFAULT_ROUTE_REQUIRED"
-    assert attempted[1]["code"] == "STRUCTURAL_RULE_NO_MATCH"
-    assert attempted[2]["outcome"] == "WRITTEN"
-    assert attempted[3]["code"] == "STRUCTURAL_RELATION_ATTRIBUTE_SCOPE"
-    [edge] = graph(store).edges.values()
-    assert edge.relation_type == "OPEN"
-    assert edge.relation_label == "open:observed_sample_corroboration"
-    assert set(edge.sources[0].refs) == set(pins)
-    assert edge.sources[0].validation is None
+    assert [row["outcome"] for row in attempted] == [
+        "WRITTEN", "UNSUPPORTED_REPRESENTATION", "WRITTEN", "WRITTEN",
+    ]
+    assert attempted[1]["code"] == "STRUCTURAL_USE_OPEN_RELATION"
+    edges = graph(store).edges.values()
+    assert {edge.relation_label for edge in edges} == {
+        "open:default_gateway_via", "open:observed_sample_corroboration",
+        "open:different_sample_corroboration",
+    }
+    for edge in edges:
+        assert edge.relation_type == "OPEN"
+        assert set(edge.sources[0].refs) == set(pins)
+        assert edge.sources[0].origin == "AGENT_PROPOSED"
+        assert edge.sources[0].producer.index == {
+            "open:default_gateway_via": 0, "open:observed_sample_corroboration": 2,
+            "open:different_sample_corroboration": 3,
+        }[edge.relation_label]
     [query] = records(store, "query_topology")
     path = query["result"]["path_result"]
     assert path["completeness"] != "COMPLETE"

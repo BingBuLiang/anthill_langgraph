@@ -33,10 +33,9 @@ async def test_positive_local_observation_does_not_create_data_plane_paths(tmp_p
             feedback = ctx["workbench"]["feedback"]
             assert len(feedback) == 2
             for event in feedback:
-                assert event["outcome"] == "EXECUTED", event
-                result = event["result"]["path_result"]
-                assert not result.get("paths") and not result.get("route_candidates")
-                assert result["gaps"][0]["reason"] == "CAPABILITY_GAP"
+                assert event["outcome"] == "REJECTED"
+                assert event["detail"][0]["field_path"] == "path_query.kind"
+                assert event["detail"][0]["constraint"] == "enum"
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, environment=environment)

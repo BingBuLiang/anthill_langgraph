@@ -9,13 +9,12 @@ from pydantic import JsonValue
 
 from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.evidence.records import EvidenceRecord
 from anthill.topology.requests import QueryTopologyAction
 from anthill.topology.paths import PathQuery, PathResult
-from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.references import ReferenceIssue
 from anthill.network.path_reconstruction import reconstruct_path
-from anthill.reasoning.versions import bind_delivered_version, canonical_ref
+from anthill.evidence.references import bind_delivered_version
+from anthill.evidence.references import canonical_ref
 from anthill.topology.query import TopologySelection, object_within_devices
 from anthill.topology.versions import (
     present_topology_versions,
@@ -66,19 +65,19 @@ def inspect_topology(
         }
     selection = relations()
     if query.mode == "LIST_DEVICES":
-        rows = [
+        devices_page: list[JsonValue] = [
             node.model_dump(mode="json", include={"id", "object"})
             for node in selection.nodes if node.object.object_type is ObjectType.DEVICE
             and (not device or node.object.identity.get("device") == device)
         ]
         return {
-            "mode": query.mode, "coverage": coverage, "devices": rows[offset:offset + 12],
-            "gap": None if rows else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
+            "mode": query.mode, "coverage": coverage, "devices": devices_page[offset:offset + 12],
+            "gap": None if devices_page else "NO_MATCH_IN_VISIBLE_KNOWLEDGE",
             "interpretation": (
                 "Devices established in the currently accessible topology under the supplied "
                 "filters. Consult the authorized device inventory for investigation candidates."
             ),
-            "next_cursor": cursor(offset + 12) if len(rows) > offset + 12 else None,
+            "next_cursor": cursor(offset + 12) if len(devices_page) > offset + 12 else None,
         }
     if query.mode == "FIND_ADDRESS":
         assert query.address is not None
@@ -195,7 +194,7 @@ def topology_content_keys(details: dict) -> set[tuple]:
     ]
     if node := details.get("node"):
         rows.append(node)
-    keys = {
+    keys: set[tuple] = {
         ("topology_entity", row["id"], dumps({name: (
             row[name]
         ) for name in (
@@ -219,9 +218,9 @@ def topology_content_keys(details: dict) -> set[tuple]:
     if path and path.get("paths"):
         result = PathResult.model_validate(path)
         keys.add(("topology_path", result.completeness, tuple(
-            (chain.completeness, chain.joint_applicability, tuple(
+            (chain.completeness, tuple(
                 (hop.start.model_dump_json(), hop.end.model_dump_json() if hop.end else "",
-                 hop.prefix_list, hop.origin, hop.corroborated)
+                 hop.prefix_list, hop.origin, hop.direction, hop.edge_refs, hop.observation_refs)
                 for hop in chain.hops
             )) for chain in result.paths
         ), tuple((gap.reason, gap.frontier.model_dump_json()) for gap in result.gaps)))
@@ -230,17 +229,13 @@ def topology_content_keys(details: dict) -> set[tuple]:
 
 def query_path(
     requested: PathQuery, *, relations: Callable[[], TopologySelection],
-    ledger: InMemoryEvidenceLedger, seconds: float, case_revision: int,
+    seconds: float, case_revision: int,
 ) -> PathResult:
     """Bind the current role's selection and case deadline to the existing path query."""
     deadline = monotonic() + max(0, seconds)
 
-    def current_evidence(ref: str) -> EvidenceRecord | None:
-        record = ledger.get(ref)
-        return record if record is not None and not ledger.invalidations(ref) else None
-
     return reconstruct_path(
-        requested, relations(), current_evidence, deadline=deadline,
+        requested, relations(), deadline=deadline,
     ).model_copy(update={"case_revision": case_revision})
 
 

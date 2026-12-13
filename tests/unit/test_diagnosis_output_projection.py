@@ -5,14 +5,14 @@ import pytest
 from anthill.entrypoints.presentation import render_diagnosis_result
 from anthill.case.records import DiagnosisGoal, OutputSpec, TaskContract
 from anthill.case.diagnosis import DiagnosisResult
-from anthill.reasoning.diagnosis import DiagnosisDecision, DiagnosisDecisionProposal, FaultAnchor
+from anthill.case.result_contract import DiagnosisDecision, DiagnosisDecisionProposal, FaultAnchor
 from anthill.evidence.records import VersionAnchor
 
 
 def fixture_result():
     anchor = FaultAnchor(
         hypothesis_ref="H", kind="CONFIGURATION", device="edge-b",
-        localization="policy-7", evidence_ref="ev:1", contribution="filtering",
+        localization="policy-7", fault_reason="export-policy", evidence_ref="ev:1", contribution="filtering",
     )
     return DiagnosisResult(
         case_id="case:test", case_revision=1,
@@ -20,8 +20,7 @@ def fixture_result():
             decision=DiagnosisDecision.CONCLUDE, case_revision=0, scope_revision=0,
             evidence_version="v1", anchors=(anchor,),
         ),
-        localization={"H": "policy-7"}, mechanisms={"H": "filtering"},
-        fault_reasons={"H": "export-policy"},
+        mechanisms={"H": "filtering"},
         evidence_ids=("ev:1",), config_epoch="epoch:1",
         evidence_versions={"ev:1": VersionAnchor(
             config_epoch="epoch:1", observed_at="2026-01-01T00:00:00Z",
@@ -71,10 +70,9 @@ def test_missing_or_ambiguous_assignment_does_not_invent_record(question):
 
 def test_projection_uses_agent_port_and_reason():
     result = fixture_result()
-    anchor = result.proposal.anchors[0].model_copy(update={"fault_port": "Vlanif120"})
+    anchor = result.proposal.anchors[0].model_copy(update={"fault_port": "Vlanif120", "fault_reason": "interface IP error"})
     result = result.model_copy(update={
         "proposal": result.proposal.model_copy(update={"anchors": (anchor,)}),
-        "fault_reasons": {"H": "interface IP error"},
     })
     output = spec().model_copy(update={
         "allowed_fault_reasons": (),

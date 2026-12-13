@@ -124,40 +124,26 @@ def test_observer_local_context_distinction_and_separate_competing_actual_proofs
 def test_versioned_relation_detail_uses_current_and_actual_delivered_version(tmp_path):
     import pytest
 
-    from anthill.host.budget import BudgetLedger
-    from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-    from anthill.host.evidence_execution import EvidenceAccess
-    from anthill.host.budget import ACCESS_LIMITS
+    from anthill.topology.inspection import inspect_topology
     from anthill.evidence.references import ReferenceIssue
     from anthill.topology.versions import topology_version
-    from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-    from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
     from anthill.topology.requests import QueryTopologyAction
 
     graph, report, origin, nodes, project = _graph([("B", None, "s")])
-    store = SQLiteDomainStore(tmp_path / "case.sqlite3")
-    case = CaseRecord(case_id=CASE, task=TaskContract(
-        question="Which next-hop owner is known?", goal=DiagnosisGoal.single_symptom("route"),
-        readable_devices={"A", "B"}, allowed_operations={READ_CLI},
-    ))
-    with store.transaction() as tx:
-        tx.create(case)
     erased, expired = False, False
 
     def selection():
         return project((lambda o: o.device != "A") if erased else None,
                        ContextEpochs(config_epoch="c", state_epoch="later") if expired else EPOCHS)
 
-    access = EvidenceAccess(
-        store=store, case=lambda: case, actor="diagnosis.scoping", allow_text=False,
-        budget=BudgetLedger(dict(ACCESS_LIMITS)), trace=DiagnosisTrace(CASE, store), epochs=EPOCHS,
-        remaining_seconds=lambda: 60, persist_budget=lambda _: None, relations=selection,
-    )
-    access.topology_devices = lambda: frozenset({"A", "B"})
+    delivered = {}
 
     def get(ref):
-        return access._topology(QueryTopologyAction(mode="GET_RELATION_DETAIL", relation_ref=ref),
-                                "unit-projection", 0)
+        return inspect_topology(
+            QueryTopologyAction(mode="GET_RELATION_DETAIL", relation_ref=ref),
+            offset=0, device=None, devices=frozenset({"A", "B"}), relations=selection,
+            path_query=None, delivered=delivered, cursor=str,
+        )
 
     first_version = f"{report.id}@{topology_version(selection().citation_basis()[report.id])}"
     saved = get(report.id)
@@ -165,7 +151,7 @@ def test_versioned_relation_detail_uses_current_and_actual_delivered_version(tmp
     # A correctly guessed current digest has not by itself been delivered.
     with pytest.raises(ReferenceIssue, match="TOPOLOGY_NOT_DELIVERED"):
         get(first_version)
-    access.confirm_topology_versions(saved)
+    delivered[report.id] = {saved["edges"][0]["version_ref"].rsplit("@", 1)[1]}
     assert get(first_version)["edges"][0]["resolution"] == "UNRESOLVED"
 
     graph.put_edge(NetworkRelationType.REFERENCE_BINDING, origin.id, nodes["B"], TopologySource(
@@ -190,13 +176,6 @@ def test_versioned_relation_detail_uses_current_and_actual_delivered_version(tmp
     assert unknown["gap"] == "NO_MATCH_IN_VISIBLE_KNOWLEDGE" and not unknown["edges"]
     # Without any earlier write of delivery, a concealed actual ref is no more visible
     # than a made-up one. New actor state does not inherit this role's known versions.
-    another = EvidenceAccess(
-        store=store, case=lambda: case, actor="diagnosis.general", allow_text=False,
-        budget=BudgetLedger(dict(ACCESS_LIMITS)), trace=DiagnosisTrace(CASE, store), epochs=EPOCHS,
-        remaining_seconds=lambda: 60, persist_budget=lambda _: None, relations=selection,
-    )
-    another.topology_devices = access.topology_devices
-    concealed = another._topology(
-        QueryTopologyAction(mode="GET_RELATION_DETAIL", relation_ref=first_version), "hidden", 0,
-    )
+    delivered = {}
+    concealed = get(first_version)
     assert concealed == unknown

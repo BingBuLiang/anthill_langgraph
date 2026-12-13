@@ -19,7 +19,7 @@ from anthill.evidence.status import (
 )
 from anthill.evidence.records import Coverage, VersionAnchor
 from anthill.host.scopes import ScopeReadiness
-from anthill.workbench.scoping import scoping_model_input
+from anthill.workbench.projection import project_workbench
 
 OP = "READ_BGP_PEER_STATUS"
 
@@ -61,15 +61,12 @@ def context(*, evidence=False, operations=None):
 def test_scoping_view_retains_evidence_and_authorization_without_mutating_host_context():
     pack = context(evidence=True)
     original = pack.model_dump(mode="json", exclude_defaults=True)
-    view = scoping_model_input(pack)
+    view = project_workbench(pack.model_dump(mode="json", exclude_defaults=True))
     assert view["diagnosis_goal"] == original["diagnosis_goal"]
-    assert view["task_constraints"] == {
-        key: value for key, value in original["task_constraints"].items()
-        if key not in {"revision", "readable_devices", "allowed_operations"}
-    }
+    assert view["task_constraints"] == original["task_constraints"]
     assert view["authorized_investigation"] == original["authorized_investigation"]
     assert view["evidence_summary"] == original["evidence_summary"]
-    assert "budget_stage" not in view
+    assert view["budget_stage"] == original["budget_stage"]
     assert pack.model_dump(mode="json", exclude_defaults=True) == original
 
 
@@ -87,7 +84,7 @@ def test_scoping_view_uses_capture_locators_for_edges_with_multiple_sources():
         ) for origin, ref in (("AGENT_PROPOSED", "receipt:a"), ("OBSERVATION_DERIVED", "ev:b"))),
     )
     pack = context().model_copy(update={"topology": PackTopology(edges=(edge,))})
-    [visible] = scoping_model_input(pack)["topology"]["edges"]
+    [visible] = project_workbench(pack.model_dump(mode="json", exclude_defaults=True))["topology"]["edges"]
     assert visible == edge.model_dump(mode="json", exclude_defaults=True, exclude={"sources"}) | {
         "source_captures": ["obs:ev:b", "obs:receipt:a"],
         "source_origins": ["AGENT_PROPOSED", "OBSERVATION_DERIVED"],

@@ -1,5 +1,11 @@
 """Independent-evaluation delivery and applicability in one SQLite snapshot."""
 
+from secrets import token_urlsafe
+from typing import Literal
+
+from pydantic import Field, model_validator
+
+from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.evidence.references import evidence_pin
 from anthill.host.decision_sources import (
@@ -9,17 +15,206 @@ from anthill.host.decision_sources import (
     response_sources,
     source_is_current,
 )
-from anthill.reasoning.epistemic_state import EpistemicState
-from anthill.reasoning.reports import (
-    authentic_evaluation,
-    evaluation_for,
-    evaluations,
-    formal_request,
-)
-from anthill.reasoning.reports import (
-    record_evaluation as _record_evaluation,
-)
-from anthill.reasoning.versions import canonical_ref
+from anthill.reasoning.graph import EpistemicState
+from anthill.evidence.references import canonical_ref
+from anthill.reasoning.records import Ref, Text
+
+VERIFIER = "diagnosis.verifier"
+GENERAL = "diagnosis.general"
+
+
+def evaluations(tx, case_id):
+    return tuple(
+        event for event in tx.diagnosis_events(case_id) if event["kind"] == "independent_evaluation"
+    )
+
+
+def evaluation_for(tx, case_id, ref):
+    return next((event for event in evaluations(tx, case_id) if event["ref"] == ref), None)
+
+
+def resolve_target(tx, case_id, ref):
+    """Match an exact existing Hypothesis/Claim snapshot. Bare references never bind."""
+    identity, mark, version = ref.rpartition("@")
+    if mark != "@" or not version.isascii() or not version.isdecimal():
+        return None
+    number = int(version)
+    if number < 1 or str(number) != version:
+        return None
+    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    if state.hypothesis_at(identity, number) is not None:
+        return ref
+    if state.claim_at(identity, number) is not None:
+        return ref
+    return None
+
+
+def formal_request(tx, case_id, inbound):
+    """Use original immutable parties and versioned targets, not free text."""
+    if inbound is None:
+        return None
+    message = tx.message(case_id, inbound)
+    parties = tx.instances(case_id)
+    targets = tuple(ref for ref in message["references"] if resolve_target(tx, case_id, ref))
+    if (
+        message["primitive"] != "REQUEST"
+        or not targets
+        or parties[message["sender"]]["capability"] != GENERAL
+        or parties[message["receiver"]]["capability"] != VERIFIER
+    ):
+        return None
+    if not any(
+        event["kind"] == "action"
+        and event["name"] == "request"
+        and event["outcome"] == "ACCEPTED"
+        and event["actor"] == message["sender"]
+        and event.get("request_id") == inbound
+        and event.get("instance_handle") == message["receiver"]
+        for event in tx.diagnosis_events(case_id)
+    ):
+        raise ContractViolation("EVALUATION_REQUEST_PROVENANCE")
+    return message, targets
+
+
+def authentic_evaluation(tx, case_id, row, request, targets):
+    """Confirm immutable execution provenance independently of caller-supplied references."""
+    if row is None or row["request_id"] != request["message_id"]:
+        return False
+    evidence = IndependentEvaluation.model_validate(row["evaluation"])
+    actor = row["actor"]
+    producer = tx.instances(case_id).get(actor)
+    return (
+        producer is not None
+        and producer["capability"] == VERIFIER
+        and actor != request["sender"]
+        and evidence.target_ref in targets
+        and any(
+            event["kind"] == "action"
+            and event["name"] == "evaluate_independently"
+            and event["outcome"] == "EXECUTED"
+            and event["actor"] == actor
+            and event.get("result", {}).get("evaluation_ref") == row["ref"]
+            for event in tx.diagnosis_events(case_id)
+        )
+    )
+
+
+def record_evaluation(tx, case_id, actor, evaluation, *, resolve, topology_basis=dict):
+    delivered_material = material_delivered(tx, case_id, actor)
+
+    def bind_version(ref, field, version, kind):
+        if ref != f"{canonical_ref(ref)}@{version}" or ref not in delivered_material:
+            raise ContractViolation("EVALUATION_EVIDENCE_DENIED")
+
+    from anthill.reasoning.provenance import structural_dependencies
+    from anthill.reasoning.records import BoundRef
+    from anthill.topology.versions import topology_version
+
+    def freeze_basis(pins):
+        closure = {}
+        bind = None
+        epochs = current_epochs(tx, case_id)
+        if any(pin.startswith("claim:") for pin in pins):
+            state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+            basis = topology_basis() if any(e.source.ref.startswith("topology:") for e in state.relations) else {}
+            bind, _ = response_sources(
+                tx, case_id, actor, epochs, state, bind_version,
+                topology_version=lambda ref: topology_version(basis[ref]) if ref in basis else None,
+            )
+        for pin in pins:
+            if not pin.startswith("claim:"):
+                if not source_is_current(tx, case_id, pin):
+                    raise ContractViolation("EVALUATION_EVIDENCE_DENIED")
+                continue
+            try:
+                assert bind is not None
+                decision = bind(pin, "references")
+                sources = []
+                for source in decision.sources:
+                    if source.span is not None:
+                        sources.append(source.span.span_id)
+                    else:
+                        row, _, _ = evidence_source(tx, case_id, source.evidence_id, epochs=epochs)
+                        sources.append(f"{row.evidence_id}@{evidence_pin(row)}")
+            except DomainError:
+                raise ContractViolation("EVALUATION_EVIDENCE_DENIED") from None
+            ref, version = pin.rsplit("@", 1)
+            dependencies = structural_dependencies(state, BoundRef(ref=ref, version=int(version)))
+            closure[pin] = {
+                **({"structure": {p.ref: p.version for p in dependencies}} if dependencies else {}),
+                "claims": [f"{claim.ref}@{claim.version}" for claim in decision.claims],
+                "evidence": sources,
+            }
+        return closure
+
+    relation = next(
+        (ref for ref, (_, callee) in tx.relations(case_id).items() if callee == actor), None
+    )
+    context = formal_request(tx, case_id, relation)
+    if context is None or tx.instances(case_id)[actor]["capability"] != VERIFIER:
+        raise ContractViolation("EVALUATION_REQUIRES_FORMAL_REQUEST")
+    request, targets = context
+    if (
+        evaluation.target_ref not in targets
+        or resolve(tx, case_id, actor, evaluation.target_ref) != evaluation.target_ref
+    ):
+        raise ContractViolation("EVALUATION_TARGET_MISMATCH")
+    # SQLite binds all confirmations to actual active turns. A legitimate handoff
+    # may follow confirmed receipt to the previous owner or move an unconfirmed REQUEST.
+    confirmed = {
+        sequence
+        for event in tx.diagnosis_events(case_id)
+        if event["kind"] == "delivery"
+        for sequence, pins in event.get("references", {}).items()
+        if evaluation.target_ref in pins
+    }
+
+    def received_by(recipient):
+        return any(
+            str(sequence) in confirmed and event.get("message_id") == relation
+            for sequence, event in tx.confirmed(case_id, recipient)
+        )
+
+    if not received_by(actor) and not (
+        evaluation.target_ref in delivered_material and received_by(request["receiver"])
+    ):
+        raise ContractViolation("EVALUATION_REQUEST_NOT_DELIVERED")
+    pins = [resolve(tx, case_id, actor, ref) for ref in evaluation.references]
+    if len(set(pins)) != len(pins) or any(pin not in delivered_material for pin in pins):
+        raise ContractViolation("EVALUATION_EVIDENCE_DENIED")
+    claim_basis = freeze_basis(pins)
+    ref = f"v:{token_urlsafe(9)}"
+    tx.record(
+        case_id,
+        kind="independent_evaluation",
+        ref=ref,
+        actor=actor,
+        request_id=relation,
+        claim_basis=claim_basis,
+        evaluation=evaluation.model_copy(update={"references": pins}).model_dump(mode="json"),
+    )
+    return ref
+
+
+class IndependentEvaluation(StrictModel):
+    """An independent judgment. Identity, provenance and delivery are not model inputs."""
+
+    target_ref: Ref = Field(description="Exact Hypothesis or Claim version_ref from the request.")
+    coverage: Literal["FULL_MECHANISM", "PARTIAL"]
+    verdict: Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
+    references: list[Ref]
+    content: Text = Field(
+        description="State the actual judgment, basis, counterevidence and limits. "
+        "For PARTIAL, identify the specific proposition evaluated."
+    )
+
+    @model_validator(mode="after")
+    def require_directional_basis(self):
+        if self.verdict in {"SUPPORTED", "REFUTED"} and not self.references:
+            raise ValueError("A directional evaluation requires lawful evidence.")
+        if len(set(self.references)) != len(self.references):
+            raise ValueError("Cite each reference only once.")
+        return self
 
 
 def evaluation_delivered(tx, case_id, actor, ref):
@@ -59,14 +254,18 @@ def validate_report(tx, case_id, actor, inbound, pins):
         if not ref.startswith("v:"):
             continue
         row = evaluation_for(tx, case_id, ref)
-        if not authentic_evaluation(tx, case_id, row, request, targets) or row["actor"] != actor:
+        if (
+            row is None
+            or not authentic_evaluation(tx, case_id, row, request, targets)
+            or row["actor"] != actor
+        ):
             raise ContractViolation("REPORT_EVALUATION_PROVENANCE")
         judged.add(row["evaluation"]["target_ref"])
     if judged != set(targets):
         raise ContractViolation("REPORT_EVALUATION_REQUIRED")
 
 
-def current_evaluations(tx, case_id, actor, state):
+def current_evaluations(tx, case_id, actor, state, *, topology_version=lambda ref: None):
     """Classify applicability separately from delivery; a hidden counter can still block RCA."""
     active = {}
     for row in evaluations(tx, case_id):
@@ -80,6 +279,7 @@ def current_evaluations(tx, case_id, actor, state):
         proofs = [closure.get(pin) for pin in verdict["references"] if pin.startswith("claim:")]
         if any(
             proof is None
+            or any(topology_version(ref) != version for ref, version in proof.get("structure", {}).items())
             or any(
                 (obj := state.claims.get(canonical_ref(pin))) is None
                 or f"{obj.ref}@{obj.version}" != pin
@@ -114,53 +314,9 @@ def require_selected_evaluations(target, refs, *, current, delivered, finish_pin
     ):
         raise ContractViolation("RCA_CONTESTED_MECHANISM")
     if not candidates or any(
-        item["coverage"] != "FULL_MECHANISM" or item["verdict"] != "SUPPORTED"
+        not item["source_pins"]
+        or item["coverage"] != "FULL_MECHANISM"
+        or item["verdict"] != "SUPPORTED"
         for item in candidates
     ):
         raise ContractViolation("RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED")
-
-
-def record_evaluation(tx, case_id, actor, assessment, *, resolve):
-    received = material_delivered(tx, case_id, actor)
-
-    def bind_version(ref, field, version, kind):
-        if ref != f"{canonical_ref(ref)}@{version}" or ref not in received:
-            raise ContractViolation("EVALUATION_EVIDENCE_DENIED")
-
-    def freeze_basis(pins):
-        closure = {}
-        if any(pin.startswith("claim:") for pin in pins):
-            state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
-            epochs = current_epochs(tx, case_id)
-            bind, _ = response_sources(tx, case_id, actor, epochs, state, bind_version)
-        for pin in pins:
-            if not pin.startswith("claim:"):
-                if not source_is_current(tx, case_id, pin):
-                    raise ContractViolation("EVALUATION_EVIDENCE_DENIED")
-                continue
-            try:
-                decision = bind(pin, "references")
-                sources = []
-                for source in decision.sources:
-                    if source.span is not None:
-                        sources.append(source.span.span_id)
-                    else:
-                        row, _, _ = evidence_source(tx, case_id, source.evidence_id, epochs=epochs)
-                        sources.append(f"{row.evidence_id}@{evidence_pin(row)}")
-            except DomainError:
-                raise ContractViolation("EVALUATION_EVIDENCE_DENIED") from None
-            closure[pin] = {
-                "claims": [f"{claim.ref}@{claim.version}" for claim in decision.claims],
-                "evidence": sources,
-            }
-        return closure
-
-    return _record_evaluation(
-        tx,
-        case_id,
-        actor,
-        assessment,
-        resolve=resolve,
-        freeze_basis=freeze_basis,
-        delivered_material=received,
-    )

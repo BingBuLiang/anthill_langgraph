@@ -26,7 +26,6 @@ class PathQuery(StrictModel):
     target: ObjectRef | None = None
     destination: str | None = Field(default=None, max_length=80)
     routing_context: str | None = Field(default=None, min_length=1, max_length=160)
-    target_prefix_list: str | None = Field(default=None, min_length=1, max_length=120)
     policy_stage: Literal["bgp_import", "bgp_export"] | None = None
     max_hops: int = Field(default=4, ge=1, le=6)
     max_paths: int = Field(default=3, ge=1, le=5)
@@ -36,7 +35,7 @@ class PathQuery(StrictModel):
         if self.kind is PathKind.ROUTE_CANDIDATE:
             if (
                 not self.destination or not self.routing_context or self.target
-                or self.target_prefix_list or self.policy_stage
+                or self.policy_stage
                 or self.start.object_type not in {ObjectType.DEVICE, ObjectType.INTERFACE}
             ):
                 raise ValueError("ROUTE_CANDIDATE needs the observing device/interface, destination and exact routing_context")
@@ -44,10 +43,10 @@ class PathQuery(StrictModel):
             return self
         if self.destination or self.routing_context:
             raise ValueError("destination and routing_context apply only to ROUTE_CANDIDATE")
-        if (self.target is None) == (self.target_prefix_list is None):
+        if self.target is None:
             raise PydanticCustomError(
                 "scoping_path_target_exclusive",
-                "Provide either target or target_prefix_list (not both).",
+                "Provide a structural target.",
                 {"field": "target"},
             )
         if self.target == self.start:
@@ -61,7 +60,7 @@ class PathQuery(StrictModel):
     @property
     def is_config_dependency(self) -> bool:
         return self.kind is PathKind.STRUCTURAL and bool(
-            self.target_prefix_list or self.policy_stage or any(
+            self.policy_stage or any(
                 endpoint.object_type in {ObjectType.BGP_PEER, ObjectType.ROUTING_POLICY}
                 for endpoint in (self.start, self.target) if endpoint is not None
             )
@@ -88,18 +87,15 @@ class PathGap(StrictModel):
 
 class PathHop(StrictModel):
     start: ObjectRef
-    end: ObjectRef | None = None
-    prefix_list: str | None = None
-    route_map_sequence: int | None = None
+    end: ObjectRef
     relation_type: str
     edge_refs: tuple[str, ...]
     material_refs: tuple[str, ...] = ()
     original_source: ObjectRef
     original_target: ObjectRef | UnresolvedRef
-    direction: Literal["FORWARD", "INVERSE_QUERY", "LOCAL_COMPOSITION"]
+    direction: Literal["FORWARD", "INVERSE_QUERY"]
     origin: RelationOrigin
     applicability: Literal["CURRENT"] = "CURRENT"
-    corroborated: bool = False
     evidence_refs: tuple[str, ...] = ()
     span_refs: tuple[str, ...] = ()
     observation_refs: tuple[str, ...] = ()
@@ -110,7 +106,6 @@ class StructuralPath(StrictModel):
     hops: tuple[PathHop, ...]
     reaches_target: bool
     completeness: Literal["COMPLETE", "PARTIAL"]
-    joint_applicability: Literal["APPLICABLE", "UNKNOWN", "NOT_APPLICABLE"]
     root_observation_count: int
 
 

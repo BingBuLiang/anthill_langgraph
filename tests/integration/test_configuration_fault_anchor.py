@@ -202,11 +202,11 @@ async def runtime_anchor(
                             {
                                 "hypothesis": refs["hypothesis"],
                                 "evaluations": [refs["evaluation"]],
-                                "anchor": anchor,
+                                "anchors": [anchor],
                             }
                         ],
                         "basis": [spans[0]],
-                        "explained_symptoms": ["The recorded operation was blocked."],
+                        "explained_symptoms": [dict(symptom="symptom-1",explanation="The recorded operation was blocked.",hypotheses=[refs["hypothesis"]])],
                     },
                 )
             ]
@@ -435,7 +435,7 @@ async def test_native_configuration_anchor(
     else:
         assert outcome["outcome"] == "ACCEPTED", outcome
         assert result.status == CaseStatus.COMPLETED
-        [binding] = result.diagnosis_result.anchor_bindings.values()
+        [binding] = result.diagnosis_result.anchor_bindings
         assert binding.fault_kind == (alter.get("fault_kind") or "MISSING")
         assert binding.span.span_id == spans[0]
         assert binding.stdout_digest == sha256(data).hexdigest()
@@ -447,7 +447,7 @@ def test_original_q37_anchor_calls_remain_immutable():
         pytest.skip("Private Q37 SDK evidence is not present")
     from pydantic import ValidationError
 
-    from anthill.reasoning.diagnosis import ResponseAnchor
+    from anthill.case.result_contract import ResponseAnchor
 
     for sequence in range(21, 27):
         path = archive / f"{sequence:04d}-response.json"

@@ -5,7 +5,7 @@ import pytest
 
 from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.ctbench.client import CTBenchClient, HTTPReply
-from anthill.ctbench.session import CTBenchEnvironment, SCOPED_CONFIG
+from anthill.ctbench.session import CTBenchEnvironment, CONFIG_CAPTURE
 from anthill.network.raw_outputs import RawOutputStore
 
 
@@ -66,11 +66,11 @@ class Replay:
 @pytest.mark.parametrize("command,reply", [
     ("display vlan", HTTPReply(200, b"partial", error="TIMEOUT")),
     ("display vlan", HTTPReply(200, b"invalid json")),
-    (SCOPED_CONFIG, HTTPReply(200, b"private partial", error="TIMEOUT")),
+    (CONFIG_CAPTURE, HTTPReply(200, b"private partial", error="TIMEOUT")),
 ])
 async def test_failed_capture_has_restricted_audit_reference(tmp_path, command, reply):
     archive = RawOutputStore(tmp_path / "raw", "case:1")
-    session = (await CTBenchEnvironment(Replay(reply)).connect()).with_raw_outputs(archive)
+    session = (await CTBenchEnvironment(Replay(reply), 1, {"CORE_SW_01": (command,)}).connect()).with_raw_outputs(archive)
     request = ReadRequest(request_id="r", case_id="case:1", device="CORE_SW_01",
                           operation=READ_CLI, args={"command": command})
     result = await session.read(request)
@@ -78,7 +78,9 @@ async def test_failed_capture_has_restricted_audit_reference(tmp_path, command, 
     assert ref["access"] == "RESTRICTED_AUDIT"
     assert archive._verified(ref["digest"], ref["captured_bytes"]) == reply.body
     assert ref["capture_complete"] == (reply.error is None)
-    if command == SCOPED_CONFIG or reply.error is None:
+    if reply.error is None:
         assert not result.raw_output_refs
     else:
-        assert result.raw_output_refs[0].capture_complete is False
+        stderr, = result.raw_output_refs
+        assert stderr.stream == "stderr" and stderr.digest == ref["digest"]
+        assert stderr.capture_complete is False

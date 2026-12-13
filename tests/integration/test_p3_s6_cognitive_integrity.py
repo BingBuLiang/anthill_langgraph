@@ -86,21 +86,9 @@ async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_evalua
             ]
         if n == 3:
             name, args = proposal(refs["target"], [refs["evaluation"]])
-            args["alternatives"] = [
-                {
-                    "hypothesis_ref": refs["alternative"],
-                    "disposition": "SAME_RCA",
-                    "evidence_refs": [FACT],
-                    "rationale": "The direct record covers the comparison.",
-                }
-            ]
-            args["contradictions"] = [
-                {
-                    "disposition": "DECISIVE" if adverse else "NON_DECISIVE",
-                    "evidence_refs": [FACT],
-                    "rationale": "The observation defines this limitation.",
-                }
-            ]
+            args["alternative_hypotheses"] = [refs["alternative"]]
+            args["decisive_counterevidence"] = adverse
+            args["summary"] += " The direct record covers the alternative."
             args["limitations"] = ["Only this observation was formally adopted."]
             return [(name, args)]
         if n == 4:
@@ -125,9 +113,9 @@ async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_evalua
     else:
         committed = result.diagnosis_result
         assert (
-            committed.proposal.alternatives[0].hypothesis_ref == refs["alternative"].split("@")[0]
+            committed.proposal.alternative_hypotheses[0].ref == refs["alternative"].split("@")[0]
         )
-        assert committed.proposal.contradictions[0].disposition == "NON_DECISIVE"
+        assert "alternative" in committed.proposal.summary
         assert committed.proposal.limitations and committed.evidence_ids == (FACT,)
         restored = recover_diagnosis_trace(SQLiteDomainStore(store.path, read_only=True), CASE)
         assert restored["diagnosis_result"] == committed.model_dump(mode="json")

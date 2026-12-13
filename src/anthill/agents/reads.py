@@ -19,6 +19,12 @@ class DiagnosisReadProposal(StrictModel):
     evidence_refs: tuple[Text, ...] = Field(default=(), max_length=12)
 
 
+class ListCommands(StrictModel):
+    """Inspect the authorized static replay commands for one device without issuing a read."""
+
+    device: Text
+
+
 class CliReadProposal(StrictModel):
     """Model-facing general CLI read proposal. The Host supplies ReadRequest identity."""
 

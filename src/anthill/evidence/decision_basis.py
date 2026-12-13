@@ -5,7 +5,7 @@ from hashlib import sha256
 from json import dumps
 
 from anthill.evidence.epochs import ContextEpochs
-from anthill.reasoning.diagnosis import (
+from anthill.case.result_contract import (
     FaultAnchorBinding,
 )
 from anthill.evidence.records import EvidenceRecord

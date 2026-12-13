@@ -10,7 +10,7 @@ from statistics import median
 
 from audit_workbench_replay import measure, objects
 
-from anthill.workbench.projection import material_ranges
+from anthill.evidence.material_names import material_ranges
 
 
 def read(path):
@@ -28,9 +28,13 @@ def read_run(folder):
     # An interrupted Case only has a prefix. Never manufacture a final decision.
     uri = (folder / "state.sqlite3").resolve().as_uri() + "?mode=ro"
     with sqlite3.connect(uri, uri=True) as db:
-        [(case_id, ledger)] = db.execute(
+        ledgers = db.execute(
             "SELECT case_id,payload FROM budget_ledgers WHERE stage='VERIFICATION'"
         )
+        rows = list(ledgers)
+        if len(rows) != 1:
+            raise ValueError("This historical Q37 audit requires a single VERIFICATION checkpoint")
+        [(case_id, ledger)] = rows
         budget = json.loads(ledger)
         events = [
             json.loads(row[0])
@@ -39,13 +43,6 @@ def read_run(folder):
     scope = next((e["payload"] for e in events if e["kind"] == "scoping_result"), None)
     delivered = {
         e["payload"]["report_ref"] for e in events if e["kind"] == "verification_report_delivered"
-    }
-    used = {
-        pin["ref"]
-        for e in events
-        if e["kind"] == "cognition_committed"
-        for pins in e["payload"].get("hypothesis_evaluation_basis", {}).values()
-        for pin in pins
     }
     latest = {}
     for path in sorted((folder / "sdk").glob("*-request.json")):
@@ -60,7 +57,6 @@ def read_run(folder):
             latest[ref] = {
                 **report,
                 "delivered": ref in delivered,
-                "adopted_in_revise": ref in used,
                 "eligible_for_rca": None if eligible is None else ref in eligible,
             }
     return {
@@ -127,7 +123,6 @@ def analyze(folder, baseline):
                 "role",
                 "workbench",
                 "sdk",
-                "raw",
                 "observations",
                 "core_route",
                 "overlap",
@@ -283,7 +278,6 @@ def analyze(folder, baseline):
             role: {
                 "requests": len(group),
                 "median_workbench": median(x["workbench"] for x in group),
-                "peak_raw": max(x["raw"] for x in group),
             }
             for role in sorted({r["role"] for r in rows})
             for group in [[r for r in rows if r["role"] == role]]
@@ -293,7 +287,6 @@ def analyze(folder, baseline):
             for k in (
                 "sdk",
                 "workbench",
-                "raw",
                 "overlap",
                 "extra_reports",
                 "extra_handoffs",
@@ -317,7 +310,6 @@ def analyze(folder, baseline):
                         "delivered",
                         "applicable",
                         "eligible_for_rca",
-                        "adopted_in_revise",
                         "adopted_in_response",
                     )
                 },

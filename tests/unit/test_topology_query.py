@@ -62,8 +62,7 @@ def lldp(device, port, peer, peer_port, *, suffix="", observed_at=NOW, state="S1
     )
 
 
-def inventory(*aliases, ref="inventory:laboratory"):
-    devices = frozenset({"A", "B", "C"})
+def inventory(*aliases, ref="inventory:laboratory", devices=frozenset("ABC")):
     return AttestedInventory(
         source_ref=ref,
         lab_name="laboratory",
@@ -126,7 +125,6 @@ def test_same_remote_name_stays_local_until_attested_and_versions_are_rechecked(
     assert len({ref for row in group.sources for ref in row.observation_refs}) == 2
     assert group.sources[0].alias_refs == (aliases.source_ref,)
     assert view.endpoints(next(iter(view.edges.values())))[1].identity["reported_device"] == "SHARED-NAME"
-    assert group.compositions[0].unmet_premises[0].reason == "REVERSE_QUERY_NOT_OBSERVED"
 
     _, changed = project_lldp(
         (a, a2, c),
@@ -151,21 +149,11 @@ def test_same_remote_name_stays_local_until_attested_and_versions_are_rechecked(
 
 
 @pytest.mark.parametrize(
-    ("mode", "reverse_port", "when", "state", "premise"),
-    (
-        ("reciprocal", "b1", NOW, "S1", "SATISFIED"),
-        ("incompatible-time", "b1", NOW + timedelta(minutes=3), "S1", "UNKNOWN"),
-        ("incompatible-version", "b1", NOW, "S2", "UNKNOWN"),
-        ("scoped-table-omits-port", "b2", NOW, "S1", "REFUTED"),
-    ),
+    ("reverse_port", "when", "state"),
+    (("b1", NOW, "S1"), ("b1", NOW + timedelta(minutes=3), "S1"),
+     ("b1", NOW, "S2"), ("b2", NOW, "S1")),
 )
-def test_reciprocity_requires_both_directions_and_a_joint_slice(
-    mode,
-    reverse_port,
-    when,
-    state,
-    premise,
-):
+def test_directional_reports_keep_independent_sources(reverse_port, when, state):
     a = lldp("A", "a1", "B", "b1")
     b = lldp("B", reverse_port, "A", "a1", observed_at=when, state=state)
     aliases = inventory((a, "B", "b1", "B"), (b, "A", "a1", "A"))
@@ -173,25 +161,22 @@ def test_reciprocity_requires_both_directions_and_a_joint_slice(
 
     assert len(projected.edges) == 2
     projection = detail(projected, next(iter(view.edges)))
-    corroboration = projection.compositions[0]
-    reverse = corroboration.required_premises[-1]
-    assert reverse.status == premise
-    assert (len(corroboration.supporting_relation_refs) == 2) == (mode == "reciprocal")
-    assert projection.relation_type == "NEIGHBOR_REPORTED"
-    if mode == "scoped-table-omits-port":
-        assert reverse.evidence_refs and reverse.observation_refs == (b.observation_id,)
+    assert projection.sources[0].observation_refs == (a.observation_id,)
+    reverse = next(g.summary for g in projected.edges if g.summary.id != projection.id)
+    assert reverse.source_object.identity["name"] == reverse_port
+    assert reverse.sources[0].observation_refs == (b.observation_id,)
+    assert reverse.sources[0].applicability == ("CURRENT" if state == "S1" else "STALE")
 
 
-def test_reverse_transport_failure_leaves_an_unknown_premise():
+def test_reverse_transport_failure_does_not_create_reverse_link():
     a = lldp("A", "a1", "B", "b1")
     b = lldp("B", "b1", "A", "a1").model_copy(update={"status": ObservationStatus.FAILED})
     view, projected = project_lldp((a, b), (inventory((a, "B", "b1", "B")),))
-    required = detail(projected, next(iter(view.edges))).compositions[0].unmet_premises[0]
-    assert required.status == "UNKNOWN"
-    assert required.reason == "REVERSE_QUERY_FAILED"
+    assert len(projected.edges) == 1
+    assert detail(projected, next(iter(view.edges))).sources[0].observation_refs == (a.observation_id,)
 
 
-def test_current_config_conflict_preserves_both_sources_and_blocks_premise():
+def test_current_config_conflict_preserves_both_sources_until_invalidation():
     raw = SAMPLE_BGP_RAW.replace(
         b"  neighbor 192.0.2.6 route-map FROM-ISP in\n",
         b"  neighbor 192.0.2.6 route-map FROM-ISP in\n  neighbor 192.0.2.6 route-map SECOND in\n",
@@ -224,7 +209,6 @@ def test_current_config_conflict_preserves_both_sources_and_blocks_premise():
     group = project()
     assert len(group.sources) == 1 and len(group.sources[0].observation_refs) == 1
     assert len(group.conflicting_relation_refs) == 1
-    assert group.compositions[0].unmet_premises[0].status == "UNKNOWN"
     case = CaseRecord(
         case_id=CASE,
         task=TaskContract(
@@ -265,7 +249,6 @@ def test_current_config_conflict_preserves_both_sources_and_blocks_premise():
     ledger.mark_invalid(opposing.sources[0].refs[0], "withdrawn", kind=InvalidationKind.RELIABILITY)
     group = project()
     assert not group.conflicting_relation_refs
-    assert not group.compositions[0].unmet_premises
 
 
 def test_expiring_inventory_attestation_leaves_the_observed_endpoint_untouched():
@@ -306,7 +289,7 @@ def test_expiring_inventory_attestation_leaves_the_observed_endpoint_untouched()
     assert at(NOW + timedelta(seconds=1)) == view.endpoints(next(iter(view.edges.values())))[1].identity
 
 
-def test_p1c_path_honors_joint_time_and_bounds():
+def test_distinct_observations_leave_simultaneity_unverified():
     from anthill.topology.paths import PathQuery
     from anthill.network.path_reconstruction import reconstruct_path
 
@@ -318,15 +301,17 @@ def test_p1c_path_honors_joint_time_and_bounds():
         "start": {"object_type": "DEVICE", "identity": {"device": "C"}},
         "target": {"object_type": "DEVICE", "identity": {"device": "A"}},
     })
-    partial = reconstruct_path(goal, projection, lambda _: None)
+    partial = reconstruct_path(goal, projection)
     assert partial.completeness == "PARTIAL" and partial.paths[0].reaches_target
-    assert partial.paths[0].joint_applicability == "UNKNOWN"
+    assert partial.paths[0].root_observation_count == 2
+    assert partial.operational_status == "UNVERIFIED"
+    assert any(g.reason == "APPLICABILITY_GAP" for g in partial.gaps)
     assert all(hop.direction == "INVERSE_QUERY" for hop in partial.paths[0].hops)
     assert partial.paths[0].hops[0].original_source.identity["device"] == "B"
-    limited = reconstruct_path(goal.model_copy(update={"max_hops": 1}), projection, lambda _: None)
+    limited = reconstruct_path(goal.model_copy(update={"max_hops": 1}), projection)
     assert limited.search_limited and not limited.paths[0].reaches_target
     assert any(gap.reason == "SEARCH_LIMIT_REACHED" for gap in limited.gaps)
-    expired = reconstruct_path(goal, projection, lambda _: None, deadline=0)
+    expired = reconstruct_path(goal, projection, deadline=0)
     assert expired.search_limited and expired.completeness == "UNKNOWN"
     assert expired.gaps[-1].reason == "DEADLINE_EXCEEDED"
 
@@ -343,13 +328,13 @@ def test_p1c_same_name_without_attestation_never_joins():
         "start": {"object_type": "DEVICE", "identity": {"device": "A"}},
         "target": {"object_type": "DEVICE", "identity": {"device": "C"}},
     })
-    partial = reconstruct_path(goal, projection, lambda _: None)
+    partial = reconstruct_path(goal, projection)
     assert partial.completeness == "UNKNOWN" and not partial.paths
     assert any(gap.reason == "IDENTITY_GAP" for gap in partial.gaps)
 
 
 def test_p1_observed_reciprocal_path_retains_sources_and_operational_uncertainty():
-    from anthill.topology.paths import PathQuery, PathKind
+    from anthill.topology.paths import PathQuery
     from anthill.network.path_reconstruction import reconstruct_path
 
     a = lldp("A", "a1", "B", "b1")
@@ -362,28 +347,23 @@ def test_p1_observed_reciprocal_path_retains_sources_and_operational_uncertainty
         "start": {"object_type": "DEVICE", "identity": {"device": "A"}},
         "target": {"object_type": "DEVICE", "identity": {"device": "B"}},
     })
-    result = reconstruct_path(goal, projection, lambda _: None)
+    result = reconstruct_path(goal, projection)
     assert result.completeness == "COMPLETE"
     assert result.operational_status == "UNVERIFIED"
     hop = result.paths[0].hops[0]
-    assert hop.corroborated and hop.relation_type == "NEIGHBOR_REPORTED"
-    assert set(hop.edge_refs) == set(view.edges)
-    assert set(hop.observation_refs) == {a.observation_id, b.observation_id}
-    assert hop.evidence_refs and hop.alias_refs == ("inventory:laboratory",)
-    assert result.paths[0].root_observation_count == 2
-
-    behavior = reconstruct_path(
-        goal.model_copy(update={"kind": PathKind.DATA_DERIVED}), projection, lambda _: None
-    )
-    assert behavior.completeness == "UNKNOWN" and not behavior.paths
-    assert any(gap.reason == "CAPABILITY_GAP" for gap in behavior.gaps)
-    assert behavior.operational_status == "UNVERIFIED"
+    assert hop.relation_type == "NEIGHBOR_REPORTED"
+    hops = [path.hops[0] for path in result.paths]
+    assert {h.direction for h in hops} == {"FORWARD", "INVERSE_QUERY"}
+    assert {h.edge_refs for h in hops} == {(ref,) for ref in view.edges}
+    assert {h.observation_refs for h in hops} == {(a.observation_id,), (b.observation_id,)}
+    assert all(h.evidence_refs and h.alias_refs == ("inventory:laboratory",) for h in hops)
+    assert all(p.root_observation_count == 1 for p in result.paths)
 
     missing = reconstruct_path(
         goal.model_copy(update={
             "target": ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "C"})
         }),
-        projection, lambda _: None,
+        projection,
     )
     assert missing.completeness == "PARTIAL" and not missing.paths[0].reaches_target
     assert any(gap.reason == "RELATION_GAP" for gap in missing.gaps)
@@ -410,7 +390,7 @@ def test_topology_query_cannot_expand_hidden_endpoints_or_cross_epochs():
 
 
 def test_physical_paths_keep_alternatives_when_forwarding_is_unknown():
-    from anthill.topology.paths import PathQuery, PathKind
+    from anthill.topology.paths import PathQuery
     from anthill.network.path_reconstruction import reconstruct_path
 
     a_to_b = lldp("A", "a1", "B", "b1")
@@ -434,17 +414,13 @@ def test_physical_paths_keep_alternatives_when_forwarding_is_unknown():
         "target": {"object_type": "DEVICE", "identity": {"device": "B"}},
         "max_paths": 5,
     })
-    physical = reconstruct_path(goal, projection, lambda _: None)
+    physical = reconstruct_path(goal, projection)
     assert physical.completeness == "COMPLETE"
     assert any(a_to_b.observation_id in path.hops[0].observation_refs for path in physical.paths)
     assert any(c_to_b.observation_id in hop.observation_refs for path in physical.paths for hop in path.hops)
-    forwarding = reconstruct_path(
-        goal.model_copy(update={"kind": PathKind.DATA_DERIVED}), projection, lambda _: None,
-    )
-    assert forwarding.completeness == "UNKNOWN" and forwarding.operational_status == "UNVERIFIED"
-    assert any(gap.reason == "CAPABILITY_GAP" for gap in forwarding.gaps)
+    assert physical.operational_status == "UNVERIFIED"
     assert not any(hop.end is not None and hop.end.identity.get("device") == "unattested"
-                   for path in forwarding.paths for hop in path.hops)
+                   for path in physical.paths for hop in path.hops)
 
 
 def test_path_no_physical_connectivity_for_logical_configuration():
@@ -479,7 +455,7 @@ def test_path_no_physical_connectivity_for_logical_configuration():
             topology=topology, observations=(), ledger=InMemoryEvidenceLedger(),
             capabilities=containerlab_capabilities(), epochs=EPOCHS,
         )
-        return reconstruct_path(goal, selection, lambda _: None)
+        return reconstruct_path(goal, selection)
 
     absent = path(graph)
     assert absent.completeness == "UNKNOWN" and not absent.paths
@@ -506,13 +482,15 @@ def test_path_state_budget_and_required_target(monkeypatch):
         (a, "B", "b1", "B"), (b, "C", "c1", "C"), (c, "A", "a2", "A"),
     ),))
     start = ObjectRef(object_type="DEVICE", identity={"device": "A"})
-    with pytest.raises(ValidationError, match="Provide either target"):
+    with pytest.raises(ValidationError, match="target_prefix_list"):
+        PathQuery(kind="STRUCTURAL", start=start, target_prefix_list="not-an-endpoint")
+    with pytest.raises(ValidationError, match="Provide a structural target"):
         PathQuery(kind="STRUCTURAL", start=start)
     goal = PathQuery(
         kind="STRUCTURAL", start=start, target=ObjectRef(object_type="DEVICE", identity={"device": "X"}),
     )
     monkeypatch.setattr(path_reconstruction, "_MAX_STATES", 1)
-    limited = path_reconstruction.reconstruct_path(goal, selection, lambda _: None)
+    limited = path_reconstruction.reconstruct_path(goal, selection)
     assert limited.search_limited and limited.states_examined == 1
     assert limited.completeness in {"PARTIAL", "UNKNOWN"}
     assert "SEARCH_LIMIT_REACHED" in {gap.reason for gap in limited.gaps}
@@ -549,7 +527,7 @@ def test_path_refuses_proposal_only_and_preserves_independent_current_support():
         )
 
     current = selection()
-    path = reconstruct_path(goal, current, ledger.get)
+    path = reconstruct_path(goal, current)
     assert path.completeness == "COMPLETE" and path.paths[0].reaches_target
     assert path.paths[0].hops[0].origin == RelationOrigin.OBSERVATION_DERIVED
     ledger.mark_invalid(evidence.evidence_id, "withdrawn", kind=InvalidationKind.RELIABILITY)
@@ -558,12 +536,11 @@ def test_path_refuses_proposal_only_and_preserves_independent_current_support():
         mode="GET_RELATIONS", device="A", relation_type=None, offset=0, edge_ref=None,
     )
     assert [item.origin for item in visible.sources] == [RelationOrigin.AGENT_PROPOSED]
-    for kind in (PathKind.STRUCTURAL, PathKind.DATA_DERIVED):
-        path = reconstruct_path(goal.model_copy(update={"kind": kind}), proposal_only, ledger.get)
-        assert path.completeness == "UNKNOWN" and not path.paths
-        expected = "EVIDENCE_GAP" if kind is PathKind.STRUCTURAL else "CAPABILITY_GAP"
-        assert any(gap.reason == expected for gap in path.gaps)
-        assert path.operational_status == "UNVERIFIED"
+    path = reconstruct_path(goal, proposal_only)
+    assert path.completeness == "UNKNOWN" and not path.paths
+    assert {gap.reason for gap in path.gaps} == {"EVIDENCE_GAP", "APPLICABILITY_GAP", "RELATION_GAP"}
+    assert next(g for g in path.gaps if g.reason == "APPLICABILITY_GAP").evidence_refs == (evidence.evidence_id,)
+    assert path.operational_status == "UNVERIFIED"
 
 
 def test_proposed_alias_cannot_veto_independently_supported_path():
@@ -600,7 +577,7 @@ def test_proposed_alias_cannot_veto_independently_supported_path():
         result = reconstruct_path(PathQuery(
             kind="STRUCTURAL", start=ObjectRef(object_type="DEVICE", identity={"device": "A"}),
             target=ObjectRef(object_type="DEVICE", identity={"device": target}),
-        ), projection, ledger.get)
+        ), projection)
         assert result.completeness == completeness
         assert all(hop.origin == RelationOrigin.OBSERVATION_DERIVED for path in result.paths for hop in path.hops)
         assert any(path.reaches_target for path in result.paths) == (target == "B")
@@ -667,10 +644,9 @@ def test_open_association_is_citable_in_authorized_queries_without_path_or_addre
         mode="GET_RELATIONS", device="A", relation_type=None, offset=0, edge_ref=None,
     )
     assert visible.find_interface_address("192.0.2.8", None, None) == []
-    for kind in (PathKind.STRUCTURAL, PathKind.DATA_DERIVED):
-        result = reconstruct_path(PathQuery(kind=kind, start=device_a.object, target=device_b.object),
-                                  visible, lambda _: None)
-        assert result.completeness == "UNKNOWN" and not result.paths
+    result = reconstruct_path(PathQuery(kind=PathKind.STRUCTURAL, start=device_a.object,
+                                        target=device_b.object), visible)
+    assert result.completeness == "UNKNOWN" and not result.paths
     view = {
         "nodes": [node.model_dump(mode="json") for node in visible.nodes if node.id == open_target.id],
         "edges": [row.summary.model_dump(mode="json") for row in visible.edges],
@@ -688,7 +664,7 @@ def test_open_association_is_citable_in_authorized_queries_without_path_or_addre
 
 def test_inline_routes_prune_only_affected_support_and_project_no_private_locators():
 
-    from anthill.host.evidence_execution import EvidenceAccess
+    from anthill.topology.inspection import inspect_topology
     from anthill.topology.requests import QueryTopologyAction
     from anthill.topology.relations import SourcedRouteObservation, RouteObservation, TopologySource
     from anthill.topology.versions import project_topology_material
@@ -698,25 +674,30 @@ def test_inline_routes_prune_only_affected_support_and_project_no_private_locato
     first_id, second_id = first.observation_id, second.observation_id
     first_line = f"cli-topology-v1:{first_id}:{'a' * 64}:0:10"
     second_line = f"cli-topology-v1:{second_id}:{'b' * 64}:0:10"
-    agent = TopologySource.model_validate({
-        "origin": "AGENT_PROPOSED", "refs": ["span:route-wrapper"],
-        "producer": {"actor": "private-actor", "delegation_id": "delegation", "invocation": "invocation",
-                     "tool_call_id": "tool", "index": 0},
-        "validation": {"rule": "cli_route_record:v1", "fields": ["prefix"], "locators": [first_line]},
-    })
+    initial = TopologySource(origin="OBSERVATION_DERIVED", refs=(first_line,))
     parsed = TopologySource(origin="OBSERVATION_DERIVED", refs=(second_line,))
     graph = TopologyPool(case_id=CASE)
     node = graph.put_node(ObjectRef(object_type="INTERFACE", identity={"device": "A", "name": "a1"}), parsed)
-    for prefix, material in (("0.0.0.0/0", agent), ("192.0.2.0/24", parsed)):
+    for prefix, material in (("0.0.0.0/0", initial), ("192.0.2.0/24", parsed)):
         graph.put_route_observation(node.id, SourcedRouteObservation(
             value=RouteObservation(prefix=prefix, routing_context="default", out_interface="a1"),
             sources=(material,),
         ))
 
+    proposal = TopologySource(
+        origin="AGENT_PROPOSED", refs=("span:route-wrapper",),
+        producer=dict(actor="private-actor", delegation_id="delegation", invocation="invocation",
+                      tool_call_id="tool", index=0),
+    )
+    graph.nodes[node.id] = graph.nodes[node.id].model_copy(update={
+        "attributes": {"open:observed_route": "203.0.113.0/24"},
+        "attribute_sources": {"open:observed_route": (proposal,)},
+    })
+
     def project(*, first_available):
-        sources = {second_line: second_id, "span:route-wrapper": first_id}
+        sources = {second_line: second_id}
         if first_available:
-            sources[first_line] = first_id
+            sources[first_line] = sources["span:route-wrapper"] = first_id
         return select_topology(
             topology=graph, observations=(first, second), ledger=InMemoryEvidenceLedger(),
             capabilities=containerlab_capabilities(), epochs=EPOCHS, raw_material=sources.get,
@@ -731,20 +712,60 @@ def test_inline_routes_prune_only_affected_support_and_project_no_private_locato
     assert surviving.nodes[0].id == full.nodes[0].id == node.id
     assert surviving.citation_basis() != full.citation_basis()
     view = {"edges": [row.summary.model_dump(mode="json") for row in full.edges]}
+    view["nodes"] = [row.model_dump(mode="json") for row in full.nodes]
+    assert "open:observed_route" in str(view)
+    assert "open:observed_route" not in str(surviving.nodes)
     project_topology_material(view)
     assert "span:route-wrapper" not in str(view) and "private-actor" not in str(view)
     assert first_line not in str(view) and second_line not in str(view)
 
-    access = object.__new__(EvidenceAccess)
-    access.relations = lambda: full
-    access.topology_devices = lambda: frozenset({"A"})
-    access._delivered_topology_versions = {}
-    access.path_query = None
-    feedback = access._topology(QueryTopologyAction(
+    feedback = inspect_topology(QueryTopologyAction(
         operation="query_topology", mode="GET_RELATIONS", device="A",
         relation_type="ROUTE_NEXT_HOP",
-    ), "test", 0)
+    ), offset=0, device="A", devices=frozenset({"A"}), relations=lambda: full,
+        path_query=None, delivered={}, cursor=str)
     assert {row["target_object"]["prefix"] for row in feedback["edges"]} == {
         "0.0.0.0/0", "192.0.2.0/24",
     }
     assert "private-actor" not in str(feedback) and first_line not in str(feedback)
+
+def test_separate_configuration_captures_do_not_create_a_slot_conflict():
+    ledger = InMemoryEvidenceLedger()
+    graph = TopologyPool(case_id=CASE)
+    observations = []
+    for name in ("FIRST", "SECOND"):
+        raw = SAMPLE_BGP_RAW.replace(b"FROM-ISP", name.encode())
+        observation, records = produce_config_material(raw, CASE, f"obs:{name}", "CE")
+        observations.append(observation)
+        for row in records:
+            ledger.append_once(row)
+        graph = graph.ingest(relations_from_observation_evidence(observation, records).relations)
+    selection = select_topology(
+        topology=graph, observations=tuple(observations), ledger=ledger,
+        capabilities=containerlab_capabilities(), epochs=EPOCHS,
+    )
+    bindings = [group.summary for group in selection.edges
+                if group.summary.source_object.identity.get("policy_name") in {"FIRST", "SECOND"}]
+    assert {binding.source_object.identity["policy_name"] for binding in bindings} == {"FIRST", "SECOND"}
+    assert all(not binding.conflicting_relation_refs for binding in bindings)
+    assert {source.observation_refs for binding in bindings for source in binding.sources} == {
+        ("obs:FIRST",), ("obs:SECOND",),
+    }
+
+
+def test_three_reports_across_three_links_keep_exact_roots():
+    from anthill.topology.paths import PathQuery
+    from anthill.network.path_reconstruction import reconstruct_path
+    a = lldp("A", "a1", "B", "b1")
+    b = lldp("B", "b2", "C", "c1", observed_at=NOW + timedelta(seconds=5))
+    c = lldp("C", "c2", "D", "d1", observed_at=NOW + timedelta(seconds=10))
+    aliases = inventory((a, "B", "b1", "B"), (b, "C", "c1", "C"), (c, "D", "d1", "D"), devices=frozenset("ABCD"))
+    _, projection = project_lldp((a, b, c), (aliases,), devices=frozenset("ABCD"))
+    result = reconstruct_path(PathQuery(
+        kind="STRUCTURAL", start=ObjectRef(object_type="DEVICE", identity={"device": "A"}),
+        target=ObjectRef(object_type="DEVICE", identity={"device": "D"}),
+    ), projection)
+    assert result.operational_status == "UNVERIFIED"
+    [path] = result.paths
+    assert path.root_observation_count == 3
+    assert [hop.observation_refs for hop in path.hops] == [(row.observation_id,) for row in (a, b, c)]

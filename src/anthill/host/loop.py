@@ -44,6 +44,8 @@ def _quiescence(tx, case_id, owner, limits):
             return
         if event["kind"] == "action" and (
             event["outcome"] == "EXECUTED"
+            and not (isinstance(event.get("result"), dict)
+                     and event["result"].get("status") in {"REJECTED", "FAILED", "READ_FAILED"})
             or event["outcome"] == "ACCEPTED" and event["name"] in {"request", "inform", "handoff"}
         ):
             break
@@ -98,7 +100,10 @@ async def _invoke(store, case_id, actor, roles, invoke, authorize, resolve, proj
     try:
         async with asyncio.timeout(row["deadline"] - time()):
             message, finish, tokens, confirmed, materials = await invoke(
-                definition, context, communication_tools() + [t[0] for t in tools.values()],
+                definition, context,
+                [item for item in communication_tools()
+                 if item["function"]["name"] != "finish" or (actor == owner and "propose_result" in tools)]
+                + [t[0] for t in tools.values()],
                 limits["token_bound"],
             )
         native_actions(message, finish)
@@ -166,7 +171,11 @@ async def _turn(
 ):
     """Resume from the committed action prefix, never by issuing a second model request."""
     definition = roles.get(row["capability"])
-    available = {tag: tools[tag] for tag in definition.tool_tags if tag in tools}
+    available = {tag: tools[tag] for tag in definition.tool_tags}
+    if "list_commands" in available:
+        with store.transaction(write=False) as tx:
+            if not authorize(tx, case_id, actor, "menu", "list_commands"):
+                del available["list_commands"]
     turn = row["turn"] or await _invoke(
         store, case_id, actor, roles, invoke, authorize, resolve, project, available, retry,
     )
@@ -260,6 +269,9 @@ async def run_case(
     recover=False, recover_context=None,
 ):
     """Run one Case; an explicit restart safely continues its durable execution."""
+    for role in roles.ids():
+        if missing := set(roles.get(role).tool_tags) - set(tools or {}):
+            raise ContractViolation(f"MISSING_REQUIRED_TOOLS {role}: {', '.join(sorted(missing))}")
     with store.exclusive_execution(case_id):
         with store.transaction() as tx:
             if recover:

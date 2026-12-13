@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.reasoning.records import IndependentEvaluation
+from anthill.host.report_authority import IndependentEvaluation
 from anthill.evidence.epochs import ContextEpochs
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.executor import runtime_hooks

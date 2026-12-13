@@ -40,7 +40,7 @@ def test_all_migrated_vendor_examples_are_loadable():
             assert item.applicability_status == "PLATFORM_AGNOSTIC"
             assert not item.truncated
             assert all(vendor in item.content for vendor in ("Huawei", "Cisco", "H3C"))
-            assert "LIST_COMMANDS" in item.content
+            assert "list_commands" in item.content
             assert "http://" not in item.content and "requests.post" not in item.content
             [source] = [name for name in sources if f"skills/{name}/SKILL.md" in item.content]
             sources[source] += sum(

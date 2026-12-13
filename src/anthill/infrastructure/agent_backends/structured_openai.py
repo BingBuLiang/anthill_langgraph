@@ -128,8 +128,14 @@ class OpenAIStructuredModel:
             self.token_bound is not None and bound < self.token_bound
         ):
             raise _unsent("COST_BOUND_UNAVAILABLE")
+        history = context.get("workbench", {}).get("native_history", ())
+        if history:
+            current = dict(context["workbench"])
+            current.pop("native_history")
+            context = {**context, "workbench": current}
         messages = [
             {"role": "system", "content": instructions},
+            *history,
             {"role": "user", "content": dumps(context, ensure_ascii=False, allow_nan=False)},
         ]
         model = self._model or definition.model

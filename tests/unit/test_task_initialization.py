@@ -22,10 +22,6 @@ from anthill.entrypoints.interpretation import (
     infer_protocol_domains,
     object_hints,
 )
-from anthill.reasoning.fault_targets import (
-    ensure_decision_fault_target,
-    ensure_hypothesis_fault_targets,
-)
 from anthill.host.policy import (
     HostPolicy,
     default_lab_host_policy,
@@ -35,9 +31,9 @@ from anthill.host.scope import grant_exact_targets, initialize_scope, revise_sco
 from anthill.case.records import DiagnosisGoal, TaskContract
 from anthill.case.errors import TaskInterpretationError
 from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.network.read_types import InvestigationTarget
 from anthill.host.scopes import (
     InvestigationScope,
-    InvestigationTarget,
     ScopeExpansionRequest,
     ScopeReadiness,
 )
@@ -543,13 +539,11 @@ def test_excluded_fault_target_keeps_read_access_but_loses_attribution() -> None
     assert scope.readiness is ScopeReadiness.READY
 
     with pytest.raises(PermissionDenied, match="EXCLUDED_FAULT_TARGET"):
-        ensure_hypothesis_fault_targets(
-            task, {"CORE_SW_01", "CORE_SW_02"}, hypothesis_id="h-vlan"
-        )
+        task.require_fault_targets({"CORE_SW_01", "CORE_SW_02"})
     with pytest.raises(PermissionDenied, match="EXCLUDED_FAULT_TARGET"):
-        ensure_decision_fault_target(task, "CORE_SW_02")
+        task.require_fault_targets(["CORE_SW_02"])
     # 允许把没被排除的设备作为归因目标。
-    ensure_hypothesis_fault_targets(task, {"CORE_SW_01"}, hypothesis_id="h-vlan")
+    task.require_fault_targets({"CORE_SW_01"})
 
 
 def test_grant_exact_targets_can_only_narrow_the_footprint() -> None:

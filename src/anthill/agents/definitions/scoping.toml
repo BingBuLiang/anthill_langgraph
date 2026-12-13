@@ -1,10 +1,10 @@
 id = "diagnosis.scoping"
-version = 24
+version = 26
 name = "Diagnosis Scoping Agent"
 description = "Discover and refine network context, structural relationships, and dependencies relevant to diagnosis"
 model = "deepseek-flash"
 capabilities = ["scenario_analysis", "task_planning"]
-tool_tags = ["inspect_evidence", "restore_evidence", "search_evidence", "recall", "query_topology", "read_network", "read_cli", "assert_structure", "revise_scope", "load_skill"]
+tool_tags = ["inspect_evidence", "restore_evidence", "search_evidence", "recall", "query_topology", "read_network", "read_cli", "list_commands", "assert_structure", "revise_scope", "load_skill"]
 max_turns = 12
 max_seconds = 240
 # 独立 HANDOFF 的超时秒数，仍受 Case 总截止时间约束。

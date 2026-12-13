@@ -3,7 +3,7 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from anthill.contracts.base import StrictModel
-from anthill.reasoning.records import EvidenceAssessment, Ref, RelationKind, Text
+from anthill.reasoning.records import Ref, RelationKind, Text
 
 LOCAL_ALIAS = (
     "local:<name> (1–58 ASCII characters. Start with a letter, digit or underscore, then use "
@@ -20,19 +20,24 @@ DEVICE_TARGETS = "Exact Case-authorized, non-excluded device IDs only. Put inter
 class ProposeHypothesis(StrictModel):
     ref: Ref | None = Field(
         default=None,
+        pattern=r"^local:",
         description=f"Omit ref to get a formal hyp: ID from the Host. Never invent a hyp: ID. "
         f"Optional unique alias in this response: {LOCAL_ALIAS}",
     )
     mechanism: Text
-    rationale: Text
-    fault_targets: tuple[Ref, ...] = Field(default=(), max_length=10, description=DEVICE_TARGETS + " Omit if uncertain.")
+    rationale: Text | None = None
+    fault_targets: tuple[Ref, ...] = Field(
+        default=(), max_length=10, description=DEVICE_TARGETS + " Omit if uncertain."
+    )
     basis_refs: tuple[Ref, ...] = Field(
-        default=(), max_length=8, description="Optional for an unassessed candidate. " + NEUTRAL_BASIS,
+        default=(),
+        max_length=8,
+        description="Optional. " + NEUTRAL_BASIS,
     )
 
 
 class ProposeHypotheses(StrictModel):
-    """Create unassessed candidates from a mechanism, rationale and legal fault targets. The Host returns committed hypothesis references for subsequent actions."""
+    """Create candidates from a mechanism, rationale and legal fault targets. The Host returns committed hypothesis references for subsequent actions."""
 
     hypotheses: tuple[ProposeHypothesis, ...] = Field(min_length=1, max_length=8)
 
@@ -40,13 +45,17 @@ class ProposeHypotheses(StrictModel):
 class ReviseHypothesis(StrictModel):
     """Edit a committed hypothesis by its Host-issued hyp: ID."""
 
-    ref: Ref = Field(description="Formal hyp: ID from a prior accepted submission. Local aliases cannot be used here.")
+    ref: Ref = Field(
+        pattern=r"^hyp:",
+        description="Formal hyp: ID from a prior accepted submission. Local aliases cannot be used here.",
+    )
     mechanism: Text | None = None
     rationale: Text | None = None
     fault_targets: tuple[Ref, ...] | None = Field(
-        default=None, max_length=10, description=DEVICE_TARGETS + " Omit to preserve existing targets.",
+        default=None,
+        max_length=10,
+        description=DEVICE_TARGETS + " Omit to preserve existing targets.",
     )
-    status: EvidenceAssessment | None = None
     basis_refs: tuple[Ref, ...] = Field(default=(), max_length=8, description=NEUTRAL_BASIS)
 
     @model_validator(mode="after")
@@ -65,17 +74,18 @@ class ClaimUpdate(StrictModel):
     ref: Ref = Field(
         description=f"Use a delivered formal claim: ID to edit, or a unique same-submission {LOCAL_ALIAS} to create.",
     )
-    statement: Text | None = None
-    status: EvidenceAssessment | None = None
-    rationale: Text | None = None
+    statement: Text
     basis_refs: tuple[Ref, ...] = Field(
-        default=(), max_length=12,
+        default=(),
+        max_length=12,
         description=NEUTRAL_BASIS + " A Claim alias from this submit_claims call can also be used.",
     )
 
 
 class RelationUpdate(StrictModel):
-    source_ref: Ref = Field(description=NEUTRAL_BASIS + " A same-submission Claim alias can also be used.")
+    source_ref: Ref = Field(
+        description=NEUTRAL_BASIS + " A same-submission Claim alias can also be used."
+    )
     target_ref: Ref = Field(
         description="A delivered claim: ID, a same-submission Claim alias, or a committed hyp: ID in task scope.",
     )

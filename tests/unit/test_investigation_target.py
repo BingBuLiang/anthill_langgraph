@@ -10,7 +10,8 @@ from anthill.network.selectors import (
 )
 from anthill.network.object_ref import ObjectRef
 from anthill.network.reads import ReadRequest, ReadScope
-from anthill.host.scopes import InvestigationScope, InvestigationTarget
+from anthill.network.read_types import InvestigationTarget
+from anthill.host.scopes import InvestigationScope
 from anthill.network.objects import (
     IncompleteObjectIdentity,
     ObjectSchemaRegistry,

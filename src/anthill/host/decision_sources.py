@@ -4,22 +4,22 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 
-from anthill.evidence.epochs import ContextEpochs
-from anthill.reasoning.diagnosis import FaultAnchor
-from anthill.evidence.status import EvidenceOrigin
+from anthill.case.decision_basis import bind_decision_basis
+from anthill.case.result_contract import FaultAnchor
 from anthill.contracts.errors import ContractViolation, DomainError
-from anthill.evidence.observation_records import observation_fresh
-from anthill.ctbench.scoring import scoring_locators
+from anthill.ctbench.output import scoring_locators
 from anthill.evidence.anchors import bind_missing_entry, cited_lines
 from anthill.evidence.capture import capture_within_projection
 from anthill.evidence.decision_basis import bind_source
+from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.observation_records import observation_fresh
 from anthill.evidence.references import ReferenceIssue, evidence_pin, resolve_evidence
+from anthill.evidence.status import EvidenceOrigin
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.network.config_scope import (
     is_configuration_source,
     match_config_entry,
 )
-from anthill.reasoning.decision_basis import bind_decision_basis
 
 
 def current_epochs(tx, case_id):
@@ -93,12 +93,17 @@ def evidence_source(tx, case_id, ref, *, epochs=None, verify_archive=True):
 
 def material_delivered(tx, case_id, actor):
     """Host-confirmed model input, never a mere tool execution or queued projection."""
-    return {
-        ref
-        for event in tx.diagnosis_events(case_id)
-        if event["kind"] == "material_delivered" and event["actor"] == actor
-        for ref in event["refs"]
-    }
+    delivered = set()
+    for event in tx.diagnosis_events(case_id):
+        if event.get("actor") != actor:
+            continue
+        if event["kind"] == "material_delivered":
+            delivered.update(event["refs"])
+        elif event["kind"] == "delivery":
+            for sequence in event["confirmed"]:
+                delivered.update(pin for pin in event["references"].get(str(sequence), ())
+                                 if pin.startswith(("claim:", "hyp:", "topology:")))
+    return delivered
 
 
 def source_is_current(tx, case_id, pin):
@@ -111,17 +116,24 @@ def source_is_current(tx, case_id, pin):
     return True
 
 
-def response_sources(tx, case_id, actor, epochs, state, bind_version):
+def response_sources(tx, case_id, actor, epochs, state, bind_version, *, topology_version=lambda ref: None):
     case = tx.get(case_id)
     received = material_delivered(tx, case_id, actor)
 
     names = tx.material_index(case_id)
 
-    def bind_reference(reference, version, receipts, field, *, verify_archive=True):
+    def bind_reference(reference, version, receipts, field, *, verify_archive=True, producer=None):
+        # A shared Claim carries the original citation, not a grant to read its raw source.
+        delivered = received
+        if producer:
+            party = tx.instances(case_id).get(producer.instance_handle)
+            if not party or party["capability"] != producer.role:
+                raise ContractViolation("INVALID_CITATION_PRODUCER")
+            delivered = material_delivered(tx,case_id,producer.instance_handle)
         reference = names.get(reference, reference)
         candidates = [
             pin
-            for pin in received
+            for pin in delivered
             if pin == reference or pin.startswith("ev:") and pin.partition("@")[0] == reference
         ]
         if version is not None:
@@ -136,12 +148,15 @@ def response_sources(tx, case_id, actor, epochs, state, bind_version):
             epochs=epochs,
             verify_archive=verify_archive,
         )
+        if producer and span and span.receipt_id not in receipts:
+            raise ContractViolation("INVALID_CITATION_RECEIPT")
         binding = bind_source(evidence, observation, span)
-        return span.span_id if span else evidence.evidence_id, binding, ()
+        return span.span_id if span else evidence.evidence_id, binding, receipts
 
     def bind_basis(reference, field):
         return bind_decision_basis(
-            reference, field, state=state, bind_version=bind_version, bind_source=bind_reference
+            reference, field, state=state, bind_version=bind_version, bind_source=bind_reference,
+            topology_version=topology_version,
         )
 
     def bind_anchor(anchor, hypothesis, field):

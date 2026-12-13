@@ -1,32 +1,6 @@
-"""The persistent hypothesis track and its bounded typed view."""
-
-from anthill.reasoning.epistemic_state import EpistemicState
-from anthill.reasoning.records import Hypothesis
 from anthill.workbench.views import ContextPack, ContextPackFocus, EpistemicStateSummary
 
 _RTR = "rtr-1"
-
-
-def test_empty_state_has_no_hypotheses():
-    state = EpistemicState(case_id="case:p1")
-    assert state.summary().hypotheses == state.hypothesis_refs == ()
-
-
-def test_hypothesis_history_changes_mechanism_version_only_for_substantive_changes():
-    state = EpistemicState(case_id="case:p1")
-    initial = Hypothesis(
-        ref="hyp:import", mechanism="Policy rejects the route", rationale="The route is missing.",
-        fault_targets=(_RTR,),
-    )
-    state.record_hypothesis(initial, revision=1)
-    state.record_hypothesis(initial, revision=2)
-    state.record_hypothesis(initial.model_copy(update={"evidence_assessment": "PROVISIONAL"}), revision=3)
-    current = state.hypothesis(initial.ref)
-    assert current.mechanism_version == 1 and current.revision == 3
-    state.record_hypothesis(current.hypothesis.model_copy(update={"fault_targets": ("rtr-2",)}), revision=4)
-    [summary] = state.summary().hypotheses
-    assert summary.mechanism_version == 2 and summary.revisions == (1, 3, 4)
-    assert EpistemicStateSummary.model_validate_json(state.summary().model_dump_json()) == state.summary()
 
 
 def test_context_pack_carries_empty_epistemic_state_by_default() -> None:

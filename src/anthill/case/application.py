@@ -34,7 +34,6 @@ from anthill.network.capabilities import containerlab_capabilities
 from anthill.network.inventory import attested_inventory
 from anthill.network.raw_outputs import RawOutputStore
 from anthill.topology.ingestion import initial_topology
-from anthill.workbench.context_pack import build_context_pack, initial_context
 
 
 def _deployment(network):
@@ -55,7 +54,7 @@ class VerificationCaseApplication:
         self, *, environment, host_policy=None, quotas=resources.DEFAULT_QUOTAS,
         wall_time_seconds=600, case_timeout_seconds=None, capabilities=None, domain_store=None,
         allow_model_raw_output=False, model_factory=None, roles=None,
-        root="diagnosis.scoping", runtime_limits=None,
+        root="diagnosis.scoping", runtime_limits=None, workbench_enabled=True,
     ):
         self._environment = environment
         self._host_policy = host_policy
@@ -67,6 +66,7 @@ class VerificationCaseApplication:
         if model_factory is not None and roles is None:
             self._roles = AgentRoleRegistry.from_package()
         self._root = root
+        self._workbench_enabled = workbench_enabled
         self._allow_raw = allow_model_raw_output
         self._read_seconds = wall_time_seconds
         self._runtime_limits = dict(runtime_limits or {})
@@ -101,7 +101,6 @@ class VerificationCaseApplication:
         budget = resources.diagnosis_budget(
             {BudgetResource.LLM_TOKEN: None, **self._quotas}, model_calls=CASE_MODEL_CALL_LIMIT,
             persistent=store is not None,
-            scoping_research=False,
         )
         if model is not None:
             if not {"capacity", "depth", "max_handoffs"} <= limits.keys():
@@ -138,7 +137,7 @@ class VerificationCaseApplication:
                 epochs=epochs, roles=self._roles, model=model, root=self._root,
                 limits=limits, quotas=self._quotas, budget=budget,
                 initial=(case, scope, topology, inventory, trace.events),
-                trace=trace, allow_model_raw_output=self._allow_raw,
+                trace=trace, allow_model_raw_output=self._allow_raw, workbench_enabled=self._workbench_enabled,
                 read_seconds=self._read_seconds,
             )
             return await to_thread(finalize_diagnosis, store, case_id)
@@ -148,11 +147,14 @@ class VerificationCaseApplication:
                 persist_initial, store, case, scope, topology, inventory, trace.events,
                 initialization_budget=budget,
             )
+        if self._workbench_enabled:
+            from anthill.workbench.context_pack import build_context_pack, initial_context
         return CaseRunResult(
             case_id=case_id, status=CaseStatus.CREATED,
             rendered_answer=render_task_initialization(
                 task=task, scope=scope,
-                context=initial_context(lab=inventory.lab_name, task=task, epochs=epochs),
+                context=initial_context(lab=inventory.lab_name, task=task, epochs=epochs)
+                if self._workbench_enabled else None,
                 notes=notes, network_context=topology, network_gaps=gaps,
                 capabilities=self._capabilities,
             ),
@@ -160,13 +162,17 @@ class VerificationCaseApplication:
                 case=case, scope=scope, network_view=topology, ledger=InMemoryEvidenceLedger(),
                 capabilities=self._capabilities, budget=budget, budget_stage="INITIALIZATION",
                 epochs=epochs,
-            ),
+            ) if self._workbench_enabled else None,
         )
 
     async def recover_diagnosis(self, case_id: str, *, execute: bool = True) -> dict:
         store = self._store
         if store is None:
             raise ContractViolation("diagnosis recovery requires a SQLite domain store")
+        from anthill.host.cognition import recover_cognition
+
+        with store.transaction(write=False) as tx:
+            recover_cognition(tx, case_id)
         if not execute:
             return await to_thread(recover_diagnosis_trace, store, case_id)
         with store.transaction(write=False) as tx:
@@ -211,6 +217,6 @@ class VerificationCaseApplication:
             store, case_id, network=network, capabilities=self._capabilities,
             epochs=epochs, roles=self._roles, model=model, root=self._root, limits=limits,
             quotas=self._quotas, recover=True, trace=trace, read_seconds=self._read_seconds,
-            allow_model_raw_output=self._allow_raw,
+            allow_model_raw_output=self._allow_raw, workbench_enabled=self._workbench_enabled,
         )
         return await to_thread(recover_diagnosis_trace, store, case_id)

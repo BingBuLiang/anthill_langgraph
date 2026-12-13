@@ -1,39 +1,25 @@
 """Final, request-local presentation of Host-checked knowledge and interactions."""
 
+from time import time
+from json import dumps
+from anthill.host.decision_sources import material_delivered
+from anthill.host.evidence_execution import EvidenceAccess
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
+from anthill.infrastructure.agent_backends.structured_openai import MAX_INPUT_BYTES
+from anthill.evidence.receipts import Receipt
+from anthill.network.selectors import network_view_hints
+from anthill.reasoning.graph import EpistemicState
+from anthill.topology.versions import topology_version
+from anthill.workbench.cognition import cognition_view
+from anthill.workbench.context_pack import build_context_pack
+from anthill.workbench.working_set import projection_basis, select_working_set
 from copy import deepcopy
 from json import loads
-from typing import Any
+from anthill.host.native_tools import compact_schema
 
 from pydantic_core import to_json
 
 from anthill.topology.versions import project_topology_material
-
-
-def compact_schema(
-    value: object, *, named_members: bool = False, description_limit: int | None = None,
-) -> Any:
-    """Trim presentation text while preserving schema constraints and field names."""
-    if isinstance(value, list):
-        return [compact_schema(item, description_limit=description_limit) for item in value]
-    if not isinstance(value, dict):
-        return value
-    return {
-        key: (
-            item if not named_members and key in {"default", "const", "enum"}
-            else compact_schema(
-                item, description_limit=description_limit,
-                named_members=not named_members and key in {
-                    "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
-                },
-            )
-        )
-        for key, item in value.items()
-        if named_members or (
-            key not in {"title", "examples"}
-            and not (key == "description" and description_limit is not None
-                     and isinstance(item, str) and len(item) > description_limit)
-        )
-    }
 
 
 def project_workbench(context: dict) -> dict:
@@ -66,7 +52,7 @@ def project_workbench(context: dict) -> dict:
         row["ref"]: row for row in context.get("epistemic_state", {}).get("hypotheses", ())
     }
     for ref, row in hypotheses.items():
-        version = row.setdefault("snapshot_version", 1)
+        version = row["version"]
         row["version_ref"] = f"{ref}@{version}"
     for node in (context.get("cognition_graph") or {}).get("nodes", ()):
         if node.get("kind") == "hypothesis" and (summary := hypotheses.get(node["ref"])):
@@ -340,17 +326,101 @@ def project_request(messages: list[dict], current: dict) -> list[dict]:
     return projected
 
 
-def material_ranges(payload: dict) -> list[dict]:
-    """Enumerate resident bytes with their observation and stream coordinates."""
-    view = payload.get("context_pack", payload.get("context", payload))
-    return [
-        {
-            **_pick(item, "ref", "device", "operation", "command", "epoch_match"),
-            **_pick(data, "captured_bytes", "capture_complete", "truncated"),
-            "stream": name,
-            **part,
-        }
-        for item in view.get("materials", ())
-        for name, data in item.get("streams", {"stdout": item}).items()
-        for part in data.get("ranges", ())
-    ]
+
+def project_archive_windows(tx, case_id, actor, history, budget, output, *, store, epochs, material):
+    if store is None:
+        return []
+    authorized = material_delivered(tx, case_id, actor)
+    case = tx.get(case_id)
+    row = tx.instances(case_id)[actor]
+    access = EvidenceAccess(
+        store=store, case=lambda: case, actor=actor, allow_text=True, budget=budget,
+        trace=DiagnosisTrace(case_id, store), epochs=epochs,
+        remaining_seconds=lambda: row["deadline"] - time(),
+        persist_budget=lambda _: None,
+        raw_turn_bytes=(row.get("limits") or {}).get("model_raw_bytes"),
+    )
+    quoted = {}
+    for turn, (_, entries) in enumerate(history, 1):
+        for action in entries:
+            result = action.get("result")
+            if action["name"] != "restore_evidence" or not isinstance(result, dict):
+                continue
+            pin = result.get("material_ref")
+            if not pin or (turn != len(history) and pin not in authorized):
+                continue
+            if material(tx, case_id, pin) != pin:
+                continue
+            span = tx.span(case_id, pin)
+            source = tx.observation(case_id, span.observation_id)
+            raw = next(item for item in source.raw_output_refs if item.stream == span.stream)
+            receipt = Receipt(
+                case_id, source.observation_id, span.stream, span.start_byte, span.end_byte,
+                span.blob_digest, span.slice_digest, raw, access.epoch_match(source),
+                access.epoch_snapshot(source)[1], case.task.revision,
+            )
+            # The tool has already reserved/settled transmission and verified this range.
+            # This temporary projection cache cannot be used as independent delivery authority.
+            access.receipts[span.receipt_id] = receipt
+            access.working_set.access_recency[receipt.locator] = turn
+            if pin in authorized:
+                access.working_set.recent_exploration[receipt.locator] = turn
+            window = {
+                **receipt.audit(span.receipt_id), "text": result["text"],
+                "device": source.device, "operation": source.operation,
+                "epoch_match": receipt.epoch_match, "evidence_ref": pin,
+                "captured_bytes": raw.captured_bytes, "truncated": raw.truncated,
+                "capture_complete": raw.capture_complete,
+                "projection_source": "TOOL_RESULT" if turn == len(history) else "REPROJECT",
+            }
+            quoted[pin] = {"operation": "restore", "status": "OK", "windows": [window]}
+    if not quoted:
+        return []
+    access.working_set.sequence = len(history)
+    decision_refs, associated_refs = projection_basis(output)
+    windows = select_working_set(
+        access, list(quoted.values()), decision_refs=decision_refs,
+        associated_refs=associated_refs, current_stdout_only=True,
+        fits=lambda items: len(dumps([output, items], ensure_ascii=False).encode()) <= MAX_INPUT_BYTES,
+    )
+    for item in windows:
+        item.pop("receipt_id", None)
+        item.pop("source_ref", None)
+        if item.get("evidence_ref") not in quoted:
+            item.pop("evidence_ref", None)
+    return windows
+
+def project_case(tx, case_id, actor, history, snapshot, budget, *, capabilities, epochs, store, material, allow_raw):
+    case, ledger, topology, selection, observations = snapshot
+    pack = build_context_pack(
+        case=case, scope=tx.scope(case_id), network_view=topology, ledger=ledger,
+        capabilities=capabilities, budget=budget, budget_stage="VERIFICATION",
+        epochs=epochs, observations=observations, relation_projection=selection,
+    )
+    state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
+    structure = selection.citation_basis()
+    graph = cognition_view(state, lambda ref, _: topology_version(structure[ref])
+                           if ref in structure else (material(tx, case_id, ref) or "").rsplit("@", 1)[-1] or None)
+    output = project_workbench(pack.model_dump(mode="json", exclude_none=True))
+    if supported_views := network_view_hints(observations, epochs):
+        output.setdefault("authorized_investigation", {})["network_view_capabilities"] = supported_views
+    output["cognition"] = graph
+    refs = set()
+    topology_pins = {ref: f"{ref}@{topology_version(basis)}" for ref, basis in structure.items()}
+    for row in (*output["topology"]["nodes"], *output["topology"]["edges"]):
+        if pin := topology_pins.get(row["id"]):
+            row["version_ref"] = pin
+            refs.add(pin)
+    for item in output["evidence_summary"]:
+        if item.get("fact") and (pin := material(tx, case_id, item["evidence_id"])):
+            item["version_ref"] = pin
+            refs.add(pin)
+    refs.update(row["ref"] for row in graph["relations"])
+    for item in graph.get("nodes", ()):
+        if "version_ref" in item:
+            refs.add(item["version_ref"])
+    windows = project_archive_windows(tx, case_id, actor, history, budget, output, store=store, epochs=epochs, material=material) if allow_raw else []
+    if windows:
+        output["evidence_working_set"] = windows
+        refs.update(row["evidence_ref"] for row in windows if "evidence_ref" in row)
+    return output, refs

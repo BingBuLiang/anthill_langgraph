@@ -65,7 +65,7 @@ async def test_open_notes_do_not_override_interface_state_or_imply_vrrp_absence(
     assert "open:vrrp_configured" not in node.attributes and not graph(store).edges
 
 
-async def test_route_mirrors_rejected_but_two_sided_interpretation_keeps_both_sources(
+async def test_route_interpretations_stay_open_and_keep_both_sources(
     tmp_path, monkeypatch,
 ):
     store = SQLiteDomainStore(tmp_path / "relations.db")
@@ -112,19 +112,18 @@ async def test_route_mirrors_rejected_but_two_sided_interpretation_keeps_both_so
     )
     _, submitted = records(store, "assert_structure")
     scores = submitted["result"]["assertions"]
-    assert [e.get("code") for e in scores[:3]] == [
-        "STRUCTURAL_ROUTE_REQUIRES_CANONICAL_KEY", "STRUCTURAL_ROUTE_REQUIRES_CANONICAL_KEY",
-        "STRUCTURAL_GATEWAY_RELATION_REQUIRED",
-    ]
-    assert scores[3]["assurance"] == "GROUNDED_INTERPRETATION"
+    assert [item["outcome"] for item in scores] == ["WRITTEN"] * 4
     assert scores[3]["basis_indices"] == [0, 1]
     topology = graph(store)
     [relation] = topology.edges.values()
     assert relation.relation_label == "open:shares_reported_service_context"
     for sources in (relation.sources, relation.attribute_sources["open:interpretation_scope"]):
         assert {ref for source in sources for ref in source.refs} == set(saved)
-        assert all(source.validation is None for source in sources)
-    forbidden = {
+        assert all(source.origin == "AGENT_PROPOSED" and source.producer.index == 3 for source in sources)
+    interpretations = {
         "open:default_route_next_hop", "open:has_route_to_192_0_2_1", "open:gateway_owner",
     }
-    assert all(forbidden.isdisjoint(node.attributes) for node in topology.nodes.values())
+    local = topology.nodes[relation.source]
+    assert set(local.attributes) == interpretations
+    assert all(local.attribute_sources[key][0].refs == (saved[0],) for key in interpretations)
+    assert not topology.route_observations(local.id)

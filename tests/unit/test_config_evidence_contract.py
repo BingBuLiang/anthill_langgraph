@@ -1,15 +1,4 @@
-r"""Step 2 / 2-0 契约微调的回归测试。
-
-本轮只冻结**类型边界**，不实现配置读取、Parser 或 Checker。这些用例钉住
-评审里最容易被"保存了字段"冒充"字段参与了裁决"的六条边界：
-
-1. `ConfigPath` 的双行号与恒定 banner 偏移（人工复核能回到原始回显）；
-2. `EvidenceRecord` 的两个新字段是**可选增强**，历史证据不重算、不重解释；
-3. `source_config_digest` 格式唯一（规范化正文的 `sha256:<64hex>`）；
-4. `config_facts_can_be_combined` 真正让 Digest 参与裁决，且 `None` 不通配；
-5. 组合判据与 `assess_joint_applicability` **职责不同**（后者强制同主体）；
-6. Digest 不等只表示"不可组合"，绝不是 `INCONSISTENT`。
-"""
+"""配置行号、来源定位和快照身份。摘要缺失时不能确认快照相同。"""
 
 from datetime import UTC, datetime
 
@@ -23,9 +12,7 @@ from anthill.evidence.status import (
 )
 from anthill.evidence.records import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
 from anthill.evidence.applicability import (
-    EvidenceApplicability,
-    assess_joint_applicability,
-    config_facts_can_be_combined,
+    same_config_snapshot,
 )
 
 _CASE = "case-2-0"
@@ -166,7 +153,7 @@ def test_source_config_digest_has_one_stable_definition(bad: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# config_facts_can_be_combined：Digest 真正参与裁决
+# same_config_snapshot：Digest 真正参与裁决
 # ---------------------------------------------------------------------------
 
 
@@ -174,7 +161,7 @@ def test_config_facts_from_one_observation_and_digest_can_be_combined() -> None:
     peer_fact = _evidence(evidence_id="ev:1", subject_key="peer-config")
     binding_fact = _evidence(evidence_id="ev:2", subject_key="route-map-binding")
 
-    assert config_facts_can_be_combined(peer_fact, binding_fact) is True
+    assert same_config_snapshot(peer_fact, binding_fact) is True
 
 
 def test_config_facts_from_different_observations_cannot_be_combined() -> None:
@@ -182,7 +169,7 @@ def test_config_facts_from_different_observations_cannot_be_combined() -> None:
     left = _evidence(observation_id=_OBS)
     right = _evidence(observation_id="obs:ce:running-config:bgp:2")
 
-    assert config_facts_can_be_combined(left, right) is False
+    assert same_config_snapshot(left, right) is False
 
 
 def test_same_epoch_different_digest_cannot_be_combined() -> None:
@@ -191,14 +178,14 @@ def test_same_epoch_different_digest_cannot_be_combined() -> None:
     right = _evidence(digest=_DIGEST_B, evidence_id="ev:2")
 
     assert left.version.config_epoch == right.version.config_epoch
-    assert config_facts_can_be_combined(left, right) is False
+    assert same_config_snapshot(left, right) is False
 
 
 def test_config_facts_from_different_cases_cannot_be_combined() -> None:
     left = _evidence()
     right = _evidence(evidence_id="ev:2", case_id="case-other")
 
-    assert config_facts_can_be_combined(left, right) is False
+    assert same_config_snapshot(left, right) is False
 
 
 @pytest.mark.parametrize(
@@ -212,7 +199,7 @@ def test_missing_digest_is_not_a_wildcard(
     right = _evidence(evidence_id="ev:2", digest=right_digest)
 
     # None 表示"未声明"，不能解释成"与任意配置兼容"。
-    assert config_facts_can_be_combined(left, right) is False
+    assert same_config_snapshot(left, right) is False
 
 
 def test_combination_does_not_require_same_subject_key() -> None:
@@ -221,19 +208,7 @@ def test_combination_does_not_require_same_subject_key() -> None:
     binding_fact = _evidence(evidence_id="ev:2", subject_key="route-map-binding")
 
     assert peer_fact.subject_key != binding_fact.subject_key
-    assert config_facts_can_be_combined(peer_fact, binding_fact) is True
-
-
-def test_combination_is_not_assess_joint_applicability() -> None:
-    # 实测：assess_joint_applicability 强制同 subject_key，不能拿来组合配置事实。
-    peer_fact = _evidence(subject_key="peer-config")
-    binding_fact = _evidence(evidence_id="ev:2", subject_key="route-map-binding")
-
-    assert (
-        assess_joint_applicability(peer_fact, binding_fact)
-        is EvidenceApplicability.NOT_APPLICABLE
-    )
-    assert config_facts_can_be_combined(peer_fact, binding_fact) is True
+    assert same_config_snapshot(peer_fact, binding_fact) is True
 
 
 def test_digest_inequality_is_not_inconsistency() -> None:
@@ -242,7 +217,7 @@ def test_digest_inequality_is_not_inconsistency() -> None:
     left = _evidence(digest=_DIGEST_A)
     right = _evidence(evidence_id="ev:2", digest=_DIGEST_B)
 
-    assert config_facts_can_be_combined(left, right) is False
+    assert same_config_snapshot(left, right) is False
     assert left.evidence_id != right.evidence_id
     assert left.fact == right.fact  # 相同事实可以来自不同快照，不构成矛盾
     assert left.origin is EvidenceOrigin.EXPLICIT_CONFIG

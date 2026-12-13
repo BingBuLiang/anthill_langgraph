@@ -12,7 +12,7 @@ import pytest
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.case.records import CaseRecord
+from anthill.case.records import TaskContract
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.observation_records import ObservationRecord
 from anthill.ctbench.session import CTBenchReadPolicy, capture_commands
@@ -39,22 +39,24 @@ def test_supplemental_ospf_witness_uses_real_same_actor_receipts_and_static_byte
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         cases = db.execute("SELECT payload FROM cases").fetchall()
         assert len(cases) == 1
-        case = CaseRecord.model_validate_json(cases[0][0])
+        archive = json.loads(cases[0][0])
+        case_id = archive["case_id"]
+        task = TaskContract.model_validate(archive["task"])
         trace = [
             json.loads(payload) for (payload,) in db.execute(
-                "SELECT payload FROM diagnosis_events WHERE case_id = ? ORDER BY sequence", (case.case_id,),
+                "SELECT payload FROM diagnosis_events WHERE case_id = ? ORDER BY sequence", (case_id,),
             )
         ]
         observations = {
             observation.observation_id: observation
-            for (payload,) in db.execute("SELECT payload FROM observations WHERE case_id = ?", (case.case_id,))
+            for (payload,) in db.execute("SELECT payload FROM observations WHERE case_id = ?", (case_id,))
             for observation in (ObservationRecord.model_validate_json(payload),)
         }
         invalidated = {ref for (ref,) in db.execute(
-            "SELECT evidence_id FROM evidence_invalidations WHERE case_id = ?", (case.case_id,),
+            "SELECT evidence_id FROM evidence_invalidations WHERE case_id = ?", (case_id,),
         )}
     policy = CTBenchReadPolicy(capture_commands(frozen), 37)
-    raw = RawOutputStore(db_path.with_name(db_path.name + ".raw_outputs"), case.case_id)
+    raw = RawOutputStore(db_path.with_name(db_path.name + ".raw_outputs"), case_id)
     relevant = (
         ("1dc0a682b190473b98c6a07262c86104", 13, "Core_SW_01", "display ospf peer", 0, 3908),
         ("d03b0732fdb54cb18c35e54144248b11", 17, "FW_01", "display current-configuration", 0, 4096),
@@ -79,7 +81,7 @@ def test_supplemental_ospf_witness_uses_real_same_actor_receipts_and_static_byte
         assert all(wire[key] == delivered[key] for key in (
             "observation_id", "stream", "start_byte", "end_byte", "blob_digest", "slice_digest",
         ))
-        assert wire["task_revision"] == case.task.revision == 0
+        assert wire["task_revision"] == task.revision == 0
         assert any(
             row["actor"] == delivered["actor"] and row["invocation"] == delivered["invocation"]
             and identity in row["receipt_ids"] for row in events("evidence_working_set_confirmed")
@@ -88,7 +90,7 @@ def test_supplemental_ospf_witness_uses_real_same_actor_receipts_and_static_byte
         observation = observations[wire["observation_id"]]
         assert observation.status == "SUCCEEDED" and observation.device == device.upper()
         assert observation.request is not None and observation.request.args["command"] == command
-        ReadPermissionPolicy.for_task(case.task).check(case.task, observation.request)
+        ReadPermissionPolicy.for_task(task).check(task, observation.request)
         assert f"ev:{observation.observation_id}:raw-cli" not in invalidated
         actors.add(delivered["actor"])
         epochs.add(tuple(delivered[name] for name in ("config_epoch", "state_epoch")))

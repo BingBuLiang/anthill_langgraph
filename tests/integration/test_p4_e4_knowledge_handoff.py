@@ -77,8 +77,8 @@ async def test_local_structure_does_not_accept_remote_basis_or_uncommitted_refs(
     [submission] = records(store, "assert_structure")
     local, remote = submission["result"]["assertions"]
     assert local["outcome"] == "WRITTEN"
-    assert remote["outcome"] == "INSUFFICIENT_BASIS"
-    assert remote["code"] == "STRUCTURAL_SUBJECT_NOT_ESTABLISHED"
+    assert remote["outcome"] == "SOURCE_NOT_AUTHORIZED"
+    assert remote["code"] == "STRUCTURAL_SOURCE_UNAVAILABLE"
     [node] = [node for node in graph(store).nodes.values()
               if node.object.identity.get("name") == "eth0"]
     assert node.attributes["open:circuit_label"] == "copper"

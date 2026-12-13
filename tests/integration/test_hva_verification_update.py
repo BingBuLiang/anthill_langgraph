@@ -83,8 +83,6 @@ async def test_independent_judgment_can_use_a_delivered_exact_claim_basis(tmp_pa
                             {
                                 "ref": "local:basis",
                                 "statement": "The observed state was not open.",
-                                "status": "SUPPORTED",
-                                "rationale": "The source states it directly.",
                                 "basis_refs": [FACT],
                             }
                         ]

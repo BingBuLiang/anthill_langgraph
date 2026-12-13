@@ -19,9 +19,7 @@ from anthill.topology.relations import (
     RelationOrigin,
     SourcedRouteObservation,
     RouteObservation,
-    TopologyProducer,
     TopologySource,
-    TopologyValidation,
     object_fingerprint,
 )
 from anthill.topology.pool import TopologyPool, semantic_attributes, topology_id
@@ -61,20 +59,6 @@ def _open(vrf: str, label: str = "tenant-contract") -> OpenTopologyObject:
     return OpenTopologyObject(
         object_type="OPEN", domain_type=label, identity={"device": "core", "local_id": "10"},
         scope={"vrf": vrf},
-    )
-
-
-def _verified(source: TopologySource, ref: str, index: int) -> TopologySource:
-    return TopologySource(
-        origin=RelationOrigin.AGENT_PROPOSED, refs=(ref,),
-        producer=TopologyProducer(
-            actor="diagnosis.scoping:d", delegation_id="d", invocation="d:2",
-            tool_call_id="call-route", index=index,
-        ),
-        validation=TopologyValidation(
-            rule="cli_route_record:v1", locators=source.refs,
-            fields=("prefix", "routing_context", "next_hop", "out_interface"),
-        ),
     )
 
 
@@ -145,20 +129,16 @@ def test_repair_one_route_preserves_siblings_and_progress_while_sources_version(
     node = graph.put_node(_interface(), sibling)
     other = graph.put_route_observation(node.id, second)
     saved = graph.put_route_observation(node.id, first)
-    witness = first.model_copy(update={"sources": (_verified(original, "span:first", 0),)})
-    assert graph.put_route_observation(node.id, witness) == saved
     assert graph.put_route_observation(node.id, first) == saved
 
     missing = TopologyPool(case_id=CASE)
     missing.put_node(_interface(), sibling)
     assert missing.put_route_observation(node.id, second) == other
-    restored = missing.put_route_observation(node.id, witness)
+    restored = missing.put_route_observation(node.id, first)
     assert missing.edges[other.id] == other and restored.id == saved.id
-    assert restored.sources[0].origin == "AGENT_PROPOSED"
-    assert missing.put_route_observation(
-        node.id, first.model_copy(update={"sources": (_verified(original, "span:overlap", 1),)}),
-    ) == restored
-    independent = _verified(_route_source("new-observation", 425), "span:second", 2)
+    assert restored.sources == (original,)
+    assert missing.put_route_observation(node.id, first) == restored
+    independent = _route_source("new-observation", 425)
     before = missing.fingerprints()
     updated = missing.put_route_observation(
         node.id, first.model_copy(update={"sources": (independent,)}),
@@ -179,7 +159,7 @@ def test_new_topology_graph_reopens_from_current_sqlite_and_v14_files_are_untouc
         readable_devices=frozenset({"CORE"}),
     )
     graph = TopologyPool(case_id=CASE)
-    material = _verified(_route_source("original", 425), "span:actual", 1)
+    material = _route_source("original", 425)
     iface = graph.put_node(_interface(), material)
     obj = graph.put_node(_open("blue"), material)
     graph.put_edge(

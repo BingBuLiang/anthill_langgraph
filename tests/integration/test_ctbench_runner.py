@@ -185,7 +185,11 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
     assert audit["recorded_wire_hashes_missing_sample"] == 0
     assert len(audit["attempts"]) == len(wires)
     samples = [row["components"] for row in audit["sdk"] if "components" in row]
-    current = [row for row in samples if row["role"] == "diagnosis.scoping"]
-    assert current and all(item["workbench_bytes"] > 0 and item["inbox_bytes"] >= 2
-                           for item in current)
+    assert len(samples) == len(wires)
+    for sample, wire in zip(samples, wires, strict=True):
+        assert sample["message_count"] == len(wire["messages"])
+        assert sample["tools_bytes"] == len(json.dumps(
+            wire["tools"], ensure_ascii=False, separators=(",", ":"),
+        ).encode())
+        assert sample["messages_bytes_by_role"]["user"] > 0
     assert "offline-only-key" not in json.dumps(audit)

@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from anthill.agents.inspection import EvidenceAction
 from anthill.host.validation import validation_detail
+from anthill.topology.requests import QueryTopologyAction
 
 
 def test_af1_evidence_action_discriminated_union_and_precise_errors():
@@ -33,6 +34,9 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors():
     for payload in (
         {"operation": "search", "observation_ids": ["obs:1"], "stream": "stdout", "query": "fixture"},
         request,
+    ):
+        assert EvidenceAction.model_validate(payload).operation == payload["operation"]
+    for payload in (
         {"operation": "query_topology", "mode": "GET_RELATION_DETAIL", "relation_ref": "rel:1"},
         {"operation": "query_topology", "mode": "GET_RELATIONS", "device": "EXAMPLE"},
         {"operation": "query_topology", "mode": "FIND_PATH", "path_query": {
@@ -40,7 +44,9 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors():
             "target": {"object_type": "DEVICE", "identity": {"device": "RIGHT"}},
         }},
     ):
-        assert EvidenceAction.model_validate(payload).operation == payload["operation"]
+        assert QueryTopologyAction.model_validate(payload).operation == payload["operation"]
+        with pytest.raises(ValidationError):
+            EvidenceAction.model_validate(payload)
     for payload in (
         {"operation": "inspect", "ref": "span:1"},
         {"operation": "inspect", "ref": "ev:1"},

@@ -5,6 +5,8 @@ from collections.abc import Callable, Collection
 from pydantic import JsonValue
 
 from anthill.network.object_ref import ObjectRef
+from anthill.network.config_scope import captured_config_view
+from anthill.network.capabilities import READ_LLDP_NEIGHBORS
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.records import EvidenceRecord
 from anthill.evidence.observation_records import ObservationRecord
@@ -13,6 +15,29 @@ from anthill.topology.updates import DirectedRemovals
 from anthill.evidence.topology_sources import require_removal_coverage
 from anthill.topology.pool import TopologyPool, compare_sources
 from anthill.topology.query import material_anchor, object_within_devices
+
+
+def covers_target(row, objects, entity):
+    """Only an attested collection scope can cover a structural target."""
+    if not row.request or not row.matches_request(row.request):
+        return False
+    local = [obj for obj in objects if obj.identity.get("device") == row.device.upper()]
+    if not local:
+        return False
+    if row.operation == READ_LLDP_NEIGHBORS:
+        return isinstance(entity, TopologyEdge) and entity.relation_type == "NEIGHBOR_REPORTED" and (
+            objects[0] in local and not row.request.args
+        )
+    view = captured_config_view(row)
+    if not view or row.payload.get("completeness") not in (None, "COMPLETE"):
+        return False
+    _, restriction, _ = view
+    if restriction is None:
+        return all(obj.object_type != "DEVICE" for obj in local) and (
+            row.payload.get("completeness") == "COMPLETE" or bool(row.raw_output_refs)
+        )
+    return any(obj.object_type == "INTERFACE" and restriction == f"interface {obj.identity['name']}"
+               for obj in local)
 
 
 def stage_topology_removals(
@@ -71,7 +96,13 @@ def stage_topology_removals(
         require_removal_coverage(
             selected, field, evidence=evidence, observed=observed, stdout_coverage=stdout_coverage,
         )
-        support = entity.attribute_sources.get(item.attribute, ()) if item.attribute else entity.sources
+        for root in {key for roots in selected.values() for key in roots}:
+            row = observed[root]
+            if not covers_target(row, objects, entity):
+                raise ContractViolation(f"TOPOLOGY_REMOVAL_SCOPE_MISMATCH at {field}")
+        support = entity.attribute_sources.get(item.attribute, ()) if item.attribute else (
+            *entity.sources, *(s for sources in entity.attribute_sources.values() for s in sources)
+        )
         if compare_sources(support, material, locate) != 1:
             raise ContractViolation(f"TOPOLOGY_REMOVAL_REQUIRES_CURRENT_MATERIAL at {field}")
         removals.append({
@@ -92,6 +123,12 @@ def stage_topology_removals(
             if not set(incident) <= allowed:
                 raise PermissionDenied(f"TOPOLOGY_REMOVAL_OUTSIDE_SCOPE at {field}")
             for edge_ref in incident:
+                neighbor = graph.edges[edge_ref]
+                sources = (*neighbor.sources, *(s for rows in neighbor.attribute_sources.values() for s in rows))
+                if any(source not in entity.sources for source in sources) or compare_sources(
+                    sources, material, locate
+                ) != 1:
+                    raise ContractViolation(f"TOPOLOGY_INDEPENDENT_EDGE at {field}")
                 del graph.edges[edge_ref]
                 allowed.discard(edge_ref)
                 removed.append(edge_ref)

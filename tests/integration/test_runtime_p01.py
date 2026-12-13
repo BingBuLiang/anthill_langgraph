@@ -23,7 +23,7 @@ from anthill.host.resources import BudgetResource
 from anthill.case.records import CaseStatus
 from anthill.host.report_authority import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.reasoning.epistemic_state import EpistemicState
+from anthill.reasoning.graph import EpistemicState
 
 SCOPING = "diagnosis.scoping"
 HANDOFF = ("handoff", {"receiver": GDA, "content": "Continue the investigation."})
@@ -143,7 +143,6 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
                         {
                             "ref": target,
                             "rationale": f"Independent local status: {item['verdict']}.",
-                            "status": item["verdict"],
                             "basis_refs": [FACT],
                         },
                     )
@@ -182,8 +181,8 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
     with store.transaction(write=False) as tx:
         state = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE))
         subject = state.hypothesis(target.partition("@")[0])
-        assert subject.snapshot_version == 2 and subject.evidence_assessment == verdict
-        assert verdict in subject.rationale
+        assert subject.version == 1
+        assert verdict in state.explanation(subject.ref,subject.version)
 
 
 async def test_scope_revision_uses_dispatched_scope_and_rejects_concurrent_change(
@@ -243,5 +242,5 @@ async def test_dispatched_mechanism_revision_must_still_be_current(tmp_path, mon
         assert len(tx.instances(CASE)) == 1 and not tx.relations(CASE)
         state = EpistemicState.from_events(CASE, tx.diagnosis_events(CASE))
         revised = state.hypothesis(target.partition("@")[0])
-        assert revised.snapshot_version == 2 and revised.mechanism == "A different condition."
+        assert revised.version == 2 and revised.mechanism == "A different condition."
         assert not any(e["kind"] == "independent_evaluation" for e in tx.diagnosis_events(CASE))

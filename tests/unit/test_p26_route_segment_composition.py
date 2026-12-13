@@ -68,7 +68,7 @@ def test_independent_segments_preserve_remote_context_and_stop_on_device_recurre
         _route("C","c",context="blue",endpoint=_endpoint("A")), _binding("c","C",_endpoint("A")),
         _route("D","unrelated"),
     )
-    result=reconstruct_path(_query(),TopologySelection(edges),lambda _:None)
+    result=reconstruct_path(_query(),TopologySelection(edges))
     assert result.completeness=="PARTIAL" and result.operational_status=="UNVERIFIED" and not result.paths
     assert [c.report_ref for c in result.route_candidates]==["route:a"]
     assert [(s.after_report_ref,s.candidate.report_ref,s.candidate.report.routing_context,s.continuity)
@@ -77,9 +77,9 @@ def test_independent_segments_preserve_remote_context_and_stop_on_device_recurre
         ("route:b","route:c","blue","LOOKUP_CONTEXT_UNVERIFIED"),
     ]
     for kw in ({"max_hops":1},{"max_paths":1}):
-        limited=reconstruct_path(_query(**kw),TopologySelection(edges),lambda _:None)
+        limited=reconstruct_path(_query(**kw),TopologySelection(edges))
         assert limited.search_limited and len(limited.related_route_segments)<2
-    timed=reconstruct_path(_query(),TopologySelection(edges),lambda _:None,deadline=monotonic()-1)
+    timed=reconstruct_path(_query(),TopologySelection(edges),deadline=monotonic()-1)
     assert timed.search_limited and not timed.related_route_segments
 
 
@@ -96,5 +96,5 @@ def test_no_cross_observer_expansion_without_a_current_canonical_identity_witnes
     else:
         bind=_binding("a","A",b)
     projection=TopologySelection((route,_route("B","b"),*((bind,) if issue!="none" else ())))
-    result=reconstruct_path(_query(),projection,lambda _:None)
+    result=reconstruct_path(_query(),projection)
     assert result.completeness=="PARTIAL" and not result.paths and not result.related_route_segments

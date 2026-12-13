@@ -9,7 +9,6 @@ from anthill.network.reads import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadReq
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.ctbench.session import (
     CONFIG_CAPTURE,
-    SCOPED_CONFIG,
     CTBenchEnvironment,
     CTBenchReadPolicy,
 )
@@ -107,13 +106,13 @@ def test_ctbench_denial_returns_the_target_device_command_catalog() -> None:
 
 
 @pytest.mark.parametrize("mismatched", [False, True])
-async def test_scoped_replay_preserves_http_capture_and_validates_identity(tmp_path, mismatched):
+async def test_config_replay_preserves_http_capture_and_validates_identity(tmp_path, mismatched):
     client = ReplayClient(mismatched=mismatched)
     archive = RawOutputStore(tmp_path / "outputs", "case:ctbench")
-    session = (await CTBenchEnvironment(client).connect()).with_raw_outputs(archive)
+    session = (await CTBenchEnvironment(client, 1, {"CORE_SW_01": (CONFIG_CAPTURE, "display vlan")}).connect()).with_raw_outputs(archive)
     request = ReadRequest(
         request_id="request:1", case_id="case:ctbench", device="CORE_SW_01",
-        operation=READ_CLI, args={"command": SCOPED_CONFIG},
+        operation=READ_CLI, args={"command": CONFIG_CAPTURE},
     )
     observation = await session.read(request)
     assert observation.matches_request(request)
@@ -126,28 +125,21 @@ async def test_scoped_replay_preserves_http_capture_and_validates_identity(tmp_p
         assert "command_family" not in observation.payload
         assert not observation.raw_output_refs
     else:
-        assert observation.normalization_status == "READY"
+        assert observation.normalization_status == "UNSUPPORTED"
         assert observation.status == ObservationStatus.SUCCEEDED
         assert observation.payload["command_family"] == STATIC_REPLAY_CONFIGURATION
-        assert observation.payload["source_command"] == CONFIG_CAPTURE
-        assert observation.payload["capture_projection"] == {
-            "interface": "Vlanif120", "start_line": 3, "end_line": 5,
-        }
         [stdout] = observation.raw_output_refs
         window = archive.read_range(stdout.digest, stdout.captured_bytes, 0, stdout.captured_bytes)
         assert window.data == (
+            b"sysname Core_SW_01\n#\n"
             b"interface Vlanif120\n ip address 192.0.2.1 255.255.255.0\n"
             b" vrrp vrid 1 virtual-ip 192.0.2.254\n"
+            b"#\ninterface Vlanif121\n description outside the approved scope\n"
         )
-        facts = tuple(vrp_facts(observation).values())
-        assert any(fact.binding == "vrrp_interface" and fact.interface == "Vlanif120" for fact in facts)
-        assert all(
-            0 <= start < end <= len(window.data) and b"Vlanif121" not in window.data[start:end]
-            for fact in facts for start, end in fact.ranges
-        )
+        assert not vrp_facts(observation)
 
     with pytest.raises(PermissionDenied, match="CTBENCH_REPLAY_NOT_ALLOWED"):
-        denied = request.model_copy(update={"args": {"command": "display current-configuration"}})
+        denied = request.model_copy(update={"args": {"command": "display current-configuration interface Vlanif120"}})
         await session.read(denied)
     assert len(client.requests) == 3
 
@@ -161,7 +153,7 @@ async def test_scoped_replay_preserves_http_capture_and_validates_identity(tmp_p
 ])
 async def test_failure_status_and_captured_bytes_are_preserved(tmp_path, reply, code, truncated):
     client = ReplayClient()
-    session = await CTBenchEnvironment(client).connect()
+    session = await CTBenchEnvironment(client, 1, {"CORE_SW_01": (CONFIG_CAPTURE, "display vlan")}).connect()
     async def respond(path, payload=None):
         return reply
     client.request = respond
@@ -179,7 +171,7 @@ async def test_failure_status_and_captured_bytes_are_preserved(tmp_path, reply, 
 
 async def test_large_response_is_archived_in_full(tmp_path):
     client = ReplayClient()
-    session = await CTBenchEnvironment(client).connect()
+    session = await CTBenchEnvironment(client, 1, {"CORE_SW_01": (CONFIG_CAPTURE, "display vlan")}).connect()
     text = "x" * (1024 * 1024 + 7)
     reply = HTTPReply(200, json.dumps({"device_name": "Core_SW_01", "command_executed":
         "display vlan", "result": text, "status": "success"}).encode())

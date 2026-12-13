@@ -30,7 +30,6 @@ class DirectedRemovals(StrictModel):
 MAX_STRUCTURAL_ASSERTIONS = 4
 MAX_STRUCTURAL_ITEM_BYTES = 12 * 1024
 MAX_STRUCTURAL_RESULT_BYTES = 8 * 1024
-MAX_STRUCTURAL_ITEM_OUTCOME_BYTES = 2 * 1024
 
 
 def _bounded_utf8(max_bytes: int):
@@ -134,10 +133,13 @@ class StructuralAssertion(_AssertionModel):
 
 
 class StructuralAssertionArguments(_AssertionModel):
-    """Provider-facing envelope; actual admission validates each item independently."""
+    """Provide either individual assertions or an atomic list of explicit removals."""
+
+    model_config = ConfigDict(json_schema_extra={"minProperties": 1, "maxProperties": 1})
+    removals: list[TopologyRemoval] = Field(default_factory=list, min_length=1, max_length=8)
 
     assertions: Annotated[
-        list[StructuralAssertion], Field(min_length=1, max_length=MAX_STRUCTURAL_ASSERTIONS)
+        list[StructuralAssertion], Field(default_factory=list, min_length=1, max_length=MAX_STRUCTURAL_ASSERTIONS)
     ]
 
 
@@ -166,89 +168,3 @@ _MAX_ITEM = TypeAdapter(Annotated[JsonValue, AfterValidator(_check_item_size)])
 def validate_structural_assertion(item: JsonValue) -> StructuralAssertion:
     """Bind one assertion without coupling its validation to any sibling item."""
     return _ASSERTION_ITEM.validate_python(_MAX_ITEM.validate_python(item))
-
-
-type StructuralAssertionStatus = Literal[
-    "WRITTEN",
-    "ALREADY_EXISTS",
-    "AMBIGUOUS_SUBJECT",
-    "INSUFFICIENT_BASIS",
-    "INVALID_RELATION",
-    "UNSUPPORTED_REPRESENTATION",
-    "SOURCE_NOT_AUTHORIZED",
-    "INVALID_ARGUMENTS",
-    "SYSTEM_FAILURE",
-    "NOT_EXECUTED",
-]
-
-
-type StructuralChange = Literal["STRUCTURE", "ATTRIBUTES", "SOURCE"]
-
-
-type StructuralAggregateStatus = Literal["COMPLETED", "PARTIAL", "REJECTED", "STOPPED"]
-
-
-class StructuralAssertionOutcome(_AssertionModel):
-    """Host-only result for one real assertion position, private before any aggregate."""
-
-    index: Annotated[int, Field(ge=0, lt=MAX_STRUCTURAL_ASSERTIONS)]
-    outcome: StructuralAssertionStatus
-    refs: Annotated[list[_Identifier], Field(min_length=1, max_length=3)] | None = None
-    changes: Annotated[list[StructuralChange], Field(min_length=1, max_length=3)] | None = None
-    code: _Code | None = None
-    field_path: _FieldPath | None = None
-    detail: _Text | None = None
-    basis_indices: (
-        Annotated[list[Annotated[int, Field(ge=0, lt=8)]], Field(min_length=1, max_length=8)] | None
-    ) = None
-
-    @model_validator(mode="after")
-    def check_record(self) -> Self:
-        written = self.outcome == "WRITTEN"
-        if written != bool(self.changes):
-            raise ValueError("Only actual writes may carry changes.")
-        if self.basis_indices is not None and self.basis_indices != sorted(set(self.basis_indices)):
-            raise ValueError("Consumed basis positions must be unique and ordered.")
-        return self
-
-
-class _StructuralAssertionResult(_AssertionModel):
-    status: StructuralAggregateStatus
-    results: Annotated[
-        list[StructuralAssertionOutcome], Field(min_length=1, max_length=MAX_STRUCTURAL_ASSERTIONS)
-    ]
-
-    @model_validator(mode="after")
-    def check_record(self) -> Self:
-        if [row.index for row in self.results] != list(range(len(self.results))):
-            raise ValueError("Assertion results must follow real array positions.")
-        halted = any(row.outcome in {"SYSTEM_FAILURE", "NOT_EXECUTED"} for row in self.results)
-        successes = sum(row.outcome in {"WRITTEN", "ALREADY_EXISTS"} for row in self.results)
-        expected = (
-            "STOPPED"
-            if halted
-            else "REJECTED"
-            if not successes
-            else "COMPLETED"
-            if successes == len(self.results)
-            else "PARTIAL"
-        )
-        if self.status != expected:
-            raise ValueError("Aggregate status must reflect real item outcomes.")
-        return self
-
-
-def structural_assertion_result(
-    status: StructuralAggregateStatus,
-    outcomes: list[StructuralAssertionOutcome],
-) -> dict[str, JsonValue]:
-    """Build a bounded aggregate for the original real call ID, without truncation."""
-    result = _StructuralAssertionResult(status=status, results=outcomes).model_dump(
-        mode="json", exclude_none=True
-    )
-    if (
-        len(dumps(result, ensure_ascii=False, separators=(",", ":")).encode())
-        > MAX_STRUCTURAL_RESULT_BYTES
-    ):
-        raise ValueError("Structural assertion result exceeds the approved wire bound.")
-    return result

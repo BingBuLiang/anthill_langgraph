@@ -21,7 +21,6 @@ from anthill.network.reads import ReadRequest, ReadScope
 from anthill.evidence.applicability import (
     EvidenceApplicability,
     assess_applicability,
-    assess_joint_applicability,
 )
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
@@ -300,14 +299,7 @@ async def test_epoch_scope_and_time_control_evidence_reuse() -> None:
 
     later_version = record.version.model_copy(update={"state_epoch": "S2"})
     later = record.model_copy(update={"version": later_version, "fact": {"present": False}})
-    assert assess_joint_applicability(record, later) is EvidenceApplicability.NOT_APPLICABLE
-
-    another_time = record.version.model_copy(update={"observed_at": TIME + timedelta(seconds=1)})
-    later = record.model_copy(update={"version": another_time})
-    # 两次不同瞬间的观测不是同一个时片：没有共同瞬间依据 → UNKNOWN（保守，
-    # 不臆断矛盾，也不选边；高频震荡与“不是同刻”由版本标签区分，Checker 不猜）。
-    assert assess_joint_applicability(record, later) is EvidenceApplicability.UNKNOWN
-    assert assess_joint_applicability(record, record) is EvidenceApplicability.APPLICABLE
+    assert assess_applicability(later, context, **target) is EvidenceApplicability.NOT_APPLICABLE
 
 
 async def test_fake_supports_multiple_reads_with_distinct_observation_lineage() -> None:
@@ -370,9 +362,9 @@ async def test_fake_supports_multiple_reads_with_distinct_observation_lineage() 
     (later,) = interpreter.interpret(retry, later_observation)
     assert initial.fact["present"] is True
     assert later.fact["present"] is False
-    # 时间不同（+1s）且状态版本不同：没有共同瞬间 → UNKNOWN（不是“同刻看到两个
-    # 结果”的矛盾，也不是可复用的同一切片；发力于分离时间/版本的语义）。
-    assert assess_joint_applicability(initial, later) is EvidenceApplicability.UNKNOWN
+    assert initial.version.observed_at < later.version.observed_at
+    assert initial.version.state_epoch != later.version.state_epoch
+    assert initial.observation_id != later.observation_id
 
 
 @pytest.mark.parametrize(

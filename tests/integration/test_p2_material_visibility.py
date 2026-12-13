@@ -91,3 +91,169 @@ async def test_archive_locator_differs_from_authorized_restored_material(
         ledger = tx.budget(CASE, "execution")[1]
         assert ledger.used[BudgetResource.NETWORK_READ] == 1
         assert bool(ledger.used.get(BudgetResource.MODEL_RAW_BYTES)) == allow_raw
+
+
+async def test_case_without_workbench_preserves_native_history_and_scoped_delivery(tmp_path, monkeypatch):
+    import sys
+    from test_runtime_evaluation import GDA
+    from test_runtime_p2a import ABSTAIN, finish
+    from anthill.case.application import VerificationCaseApplication
+    from anthill.case.records import CaseStatus
+
+    monkeypatch.setitem(sys.modules, "anthill.workbench", None)
+    replay = Replay()
+    store = SQLiteDomainStore(tmp_path / "native.db")
+    calls, turns, pins = [], Counter(), []
+    scoping = "diagnosis.scoping"
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        feedback = ctx["workbench"]["feedback"]
+        menu = {t["function"]["name"] for t in calls[-1]["tools"]}
+        assert "list_commands" in menu
+        assert ("finish" in menu) == (role == GDA)
+        assert "cognition" not in ctx["workbench"]
+        if role == scoping:
+            assert MARKER not in json.dumps(calls[-1])
+            if n == 1:
+                request = ctx["events"][0]["message"]
+                assert request["references"] == [pins[1]]
+                return [("recall", {"target": {"kind": "cognition", "ref": pins[1]}})]
+            assert feedback[0]["result"]["cognition_graph"]["nodes"][0]["statement"] == "Report available."
+            assert pins[0] not in ctx["workbench"]["material_refs"]
+            return [("report", {"content": "Only a claim was delivered."})]
+        assert role == GDA
+        if n == 1:
+            return [READ]
+        if n == 2:
+            assert [m["role"] for m in calls[-1]["messages"]] == ["system", "assistant", "tool", "user"]
+            oid = feedback[0]["result"]["observation_id"]
+            return [("restore_evidence", {"observation_ids": [oid]})]
+        if n == 3:
+            assert MARKER in feedback[0]["result"]["text"]
+            pins.append(feedback[0]["result"]["material_ref"])
+            return [("submit_claims", {"claims": [{
+                "ref": "local:c", "statement": "Report available.", "basis_refs": pins,
+            }]})]
+        if n == 4:
+            pins.append(feedback[0]["result"]["claims"][0])
+            return [("request", {"receiver": scoping, "content": "Check statement.", "references": [pins[1]]}), WAIT]
+        if n == 5:
+            assert ctx["events"][0]["message"]["content"] == "Only a claim was delivered."
+            return [ABSTAIN]
+        return [finish(feedback)]
+
+    result, wires = await diagnose(
+        store, monkeypatch, respond, submitted=calls, environment=replay.environment(),
+        host_policy=READ_POLICY, capabilities=CapabilityRegistry(()), allow_model_raw_output=True,
+        workbench_enabled=False,
+    )
+    assert result.status is CaseStatus.ABSTAINED and replay.reads == 1
+    reopened = SQLiteDomainStore(store.path)
+    application = VerificationCaseApplication(
+        environment=replay.environment(), domain_store=reopened, workbench_enabled=False,
+    )
+    assert (await application.recover_diagnosis(CASE, execute=False))["execution_status"] == "ABSTAINED"
+    with reopened.transaction(write=False) as tx:
+        receiver = next(w["instance_handle"] for w in wires if w["capability"] == scoping)
+        assert pins[1] in material_delivered(tx, CASE, receiver)
+        assert pins[0] not in material_delivered(tx, CASE, receiver)
+        assert len([e for e in tx.diagnosis_events(CASE) if e["kind"] == "delivery"]) >= 2
+
+
+@pytest.mark.parametrize("catalog", [False, True])
+async def test_catalog_hidden_without_backend_or_cli_permission(tmp_path, monkeypatch, catalog):
+    menus = []
+    options = dict(environment=Replay().environment(), host_policy=HostPolicy(
+        readable_devices={"EXAMPLE"}, allowed_operations={"READ_LLDP_NEIGHBORS"},
+    )) if catalog else {}
+    await diagnose(SQLiteDomainStore(tmp_path / "menu.db"), monkeypatch, lambda ctx: [WAIT],
+                   menus=menus, **options)
+    assert menus and all("list_commands" not in menu for menu in menus)
+
+
+async def test_partial_reply_and_out_of_catalog_read_are_not_disclosed(tmp_path, monkeypatch):
+    class Interrupted(Replay):
+        async def request(self, path, payload=None):
+            if path.endswith("/execute"):
+                assert payload["command"] == COMMAND
+                self.reads += 1
+                return HTTPReply(200, MARKER.encode(), error="TIMEOUT")
+            return await super().request(path, payload)
+
+    replay = Interrupted()
+    store = SQLiteDomainStore(tmp_path / "partial.db")
+    calls = []
+
+    def respond(ctx):
+        feedback = ctx["workbench"]["feedback"]
+        if len(calls) == 1:
+            return [("read_cli", {**READ[1], "command": "display current-configuration"})]
+        if len(calls) == 2:
+            assert feedback[0]["outcome"] == "REJECTED"
+            return [READ]
+        if len(calls) == 3:
+            with store.transaction(write=False) as tx:
+                [obs] = tx.observations(CASE)
+                [stream] = obs.raw_output_refs
+                assert stream.stream == "stderr" and not stream.capture_complete
+                return [("restore_evidence", {"observation_ids": [obs.observation_id]})]
+        if len(calls) == 4:
+            assert feedback[0]["name"] == "restore_evidence"
+            assert feedback[0]["outcome"] == "REJECTED"
+            assert feedback[0]["reason_code"] == "POLICY_DENIED"
+        return [WAIT]
+
+    await diagnose(store, monkeypatch, respond, submitted=calls, environment=replay.environment(),
+                   host_policy=READ_POLICY, capabilities=CapabilityRegistry(()), allow_model_raw_output=True)
+    assert len(calls) >= 4 and replay.reads == 1
+    assert MARKER not in json.dumps(calls)
+
+
+async def test_interface_only_catalog_limits_read_and_restore(tmp_path, monkeypatch):
+    scoped = "display current-configuration interface Vlanif20"
+    local = "interface Vlanif20\n description customer-20\n#\nreturn"
+    outside = "private-other-interface-51"
+
+    class Local(Replay):
+        async def request(self, path, payload=None):
+            if not path.endswith("/execute"):
+                return await super().request(path, payload)
+            self.reads += 1
+            command = payload["command"]
+            return HTTPReply(200, json.dumps({
+                "status": "success", "device_name": "EXAMPLE", "command_executed": command,
+                "result": local if command == scoped else local + outside,
+            }).encode())
+
+    client = Local()
+    store = SQLiteDomainStore(tmp_path / "scoped.db")
+    wires = []
+
+    def respond(ctx):
+        if len(wires) == 1:
+            return [("list_commands", {"device": "EXAMPLE"})]
+        [event] = ctx["workbench"]["feedback"]
+        if len(wires) == 2:
+            assert event["result"]["commands"] == [scoped]
+            return [("read_cli", {**READ[1], "command": "display current-configuration"})]
+        if len(wires) == 3:
+            assert event["outcome"] == "REJECTED" and not client.reads
+            return [("read_cli", {**READ[1], "command": scoped})]
+        if len(wires) == 4:
+            return [("restore_evidence", {"observation_ids": [event["result"]["observation_id"]]})]
+        if len(wires) == 5:
+            assert event["result"]["text"] == local
+            assert event["result"]["material_ref"] in ctx["workbench"]["material_refs"]
+        return [WAIT]
+
+    await diagnose(store, monkeypatch, respond, submitted=wires,
+                   environment=CTBenchEnvironment(client, 98, {"EXAMPLE": (scoped,)}),
+                   host_policy=READ_POLICY, capabilities=CapabilityRegistry(()), allow_model_raw_output=True)
+    assert len(wires) >= 5 and client.reads == 1 and outside not in json.dumps(wires)
+    with store.transaction(write=False) as tx:
+        [obs] = tx.observations(CASE)
+        assert obs.request.args["command"] == scoped
+        assert outside not in str(tx.evidence(CASE, include_invalid=True))

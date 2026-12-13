@@ -39,8 +39,6 @@ async def test_interrupted_hva_preserves_claim_before_honest_failure(tmp_path, m
                                 {
                                     "ref": "local:proof",
                                     "statement": "The recorded state was closed.",
-                                    "status": "SUPPORTED",
-                                    "rationale": "The independent viewer saw the source.",
                                     "basis_refs": [FACT],
                                 }
                             ]

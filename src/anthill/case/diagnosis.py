@@ -1,13 +1,13 @@
 from typing import Literal
 
-from anthill.contracts.base import StrictModel
-from anthill.evidence.records import ConfigPath, VersionAnchor
-from anthill.reasoning.diagnosis import (
+from anthill.case.result_contract import (
     DiagnosisBasisBinding,
     DiagnosisDecision,
     DiagnosisDecisionProposal,
     FaultAnchorBinding,
 )
+from anthill.contracts.base import StrictModel
+from anthill.evidence.records import VersionAnchor
 
 
 class DiagnosisResult(StrictModel):
@@ -16,11 +16,8 @@ class DiagnosisResult(StrictModel):
     case_id: str
     case_revision: int
     proposal: DiagnosisDecisionProposal
-    localization: dict[str, str]
     mechanisms: dict[str, str]
-    configuration_sources: dict[str, ConfigPath] = {}
-    anchor_bindings: dict[str, FaultAnchorBinding] = {}
-    fault_reasons: dict[str, str] = {}
+    anchor_bindings: tuple[FaultAnchorBinding, ...] = ()
     evidence_versions: dict[str, VersionAnchor]
     evidence_ids: tuple[str, ...] = ()
     basis_bindings: tuple[DiagnosisBasisBinding, ...] = ()
@@ -32,8 +29,10 @@ class DiagnosisResult(StrictModel):
 
     @property
     def diagnostic_decision(self) -> Literal["complete", "partial", "abstain"]:
-        return {
-            DiagnosisDecision.CONCLUDE: "complete",
-            DiagnosisDecision.PARTIAL: "partial",
-            DiagnosisDecision.ABSTAIN: "abstain",
-        }[self.proposal.decision]
+        match self.proposal.decision:
+            case DiagnosisDecision.CONCLUDE:
+                return "complete"
+            case DiagnosisDecision.PARTIAL:
+                return "partial"
+            case DiagnosisDecision.ABSTAIN:
+                return "abstain"

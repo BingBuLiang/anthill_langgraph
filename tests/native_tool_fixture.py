@@ -1,9 +1,8 @@
 """Provider-shaped completions for scripted model doubles."""
 
-from anthill.workbench.projection import material_ranges
+from anthill.evidence.material_names import material_ranges
 from json import dumps, loads
 
-named_refs: dict[str, str] | None = None
 
 
 def primitive_call(name, arguments):
@@ -72,10 +71,6 @@ def primitive_call(name, arguments):
             **{key: arguments[key] for key in ("reference_cues",) if key in arguments},
         }
     if name == "propose_hypotheses":
-        if named_refs is not None:
-            named_refs.update({f"local:h{i}": row["ref"].removeprefix("local:")
-                               for i, row in enumerate(arguments["hypotheses"], start=1)
-                               if isinstance(row.get("ref"), str) and row["ref"].startswith("local:")})
         return "hypothesize", {"hypotheses": [
             {"fault_targets": ["CE"], **{
                 ("grounds" if key == "basis_refs" else key): value
@@ -86,10 +81,6 @@ def primitive_call(name, arguments):
     if name == "submit_claims":
         if not arguments.get("claims"):
             return "relate", arguments
-        if named_refs is not None:
-            named_refs.update({f"local:c{i}": row["ref"].removeprefix("local:")
-                               for i, row in enumerate(arguments["claims"], start=1)
-                               if isinstance(row.get("ref"), str) and row["ref"].startswith("local:")})
         return "claim", {**arguments, "claims": [
             {key: value for key, value in row.items()
              if key != "ref" or not str(value).startswith("local:")}

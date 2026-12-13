@@ -4,7 +4,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from anthill.reasoning.diagnosis import ResponseAnchor
+from anthill.case.result_contract import ResponseAnchor
 from anthill.network.reads import READ_CLI, STATIC_REPLAY_CONFIGURATION
 from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.capabilities import READ_DEVICE_CONFIG

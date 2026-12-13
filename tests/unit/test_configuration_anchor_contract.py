@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.evidence.epochs import ContextEpochs
-from anthill.reasoning.diagnosis import ResponseAnchor
+from anthill.case.result_contract import ResponseAnchor
 from anthill.evidence.status import ObservationStatus
 from anthill.evidence.excerpts import EvidenceSpan
 from anthill.evidence.observation_records import RawOutputRef
@@ -88,22 +88,22 @@ def test_anchor_native_schema_and_binder_agree(change, accepted):
         "kind": "CONCLUDE",
         "summary": "Controlled example.",
         "selected": [
-            {"hypothesis": "hyp:edge@1", "evaluations": ["v:fixture"], "anchor": MISSING | change}
+            {"hypothesis": "hyp:edge@1", "evaluations": ["v:fixture"], "anchors": [MISSING | change]}
         ],
         "basis": ["E1"],
-        "explained_symptoms": ["The control failed."],
+        "explained_symptoms": [dict(symptom="symptom-1",explanation="The control failed.",hypotheses=["hyp:edge@1"])],
     }
     assert schema_library.Draft202012Validator(tool["parameters"]).is_valid(use) is accepted
     if accepted:
-        from anthill.reasoning.decision import TERMINAL_PROPOSAL
+        from anthill.case.decision import TERMINAL_PROPOSAL
 
         assert TERMINAL_PROPOSAL.validate_python(use).selected[
             0
-        ].anchor == ResponseAnchor.model_validate(
+        ].anchors[0] == ResponseAnchor.model_validate(
             MISSING | change,
         )
     else:
-        from anthill.reasoning.decision import TERMINAL_PROPOSAL
+        from anthill.case.decision import TERMINAL_PROPOSAL
 
         with pytest.raises(ValidationError):
             TERMINAL_PROPOSAL.validate_python(use)

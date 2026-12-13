@@ -50,7 +50,7 @@ async def test_rejected_span_does_not_commit_domain_delta(tmp_path, monkeypatch)
             snapshots.append(snapshot())
             [feedback] = ctx["workbench"]["feedback"]
             assert feedback["outcome"] == "REJECTED", feedback
-            assert not ctx["workbench"]["cognition"].get("hypotheses")
+            assert not any(n["kind"]=="hypothesis" for n in ctx["workbench"]["cognition"]["nodes"])
         return [WAIT]
 
     result, _ = await diagnose(store, monkeypatch, respond)

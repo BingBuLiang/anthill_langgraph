@@ -88,7 +88,7 @@ async def test_only_authorized_real_capture_can_refine_a_prior_empty_topology_qu
         if n == 2:
             [empty] = feedback
             assert empty["outcome"] == "EXECUTED" and not empty["result"].get("nodes")
-            return [query("LIST_COMMANDS", device=DEVICE), read("ip addr", "PRIVATE")]
+            return [("list_commands", {"device": DEVICE}), read("ip addr", "PRIVATE")]
         if n == 3:
             commands, denied = feedback
             assert "ip addr" in str(commands["result"])

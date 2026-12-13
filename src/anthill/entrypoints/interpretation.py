@@ -75,7 +75,7 @@ from anthill.case.records import (
     ReportedSymptom,
 )
 from anthill.case.errors import TaskInterpretationError
-from anthill.ctbench.scoring import _closed_reason_set, scoring_fields
+from anthill.ctbench.output import _closed_reason_set, scoring_fields
 from anthill.knowledge import protocol_acronyms, protocol_knowledge_for_text
 
 # 确定性解释“识别到了要求，却没能提取出对象”的说明前缀。

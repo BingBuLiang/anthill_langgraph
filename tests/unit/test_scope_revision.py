@@ -7,7 +7,8 @@ from anthill.entrypoints.interpretation import draft_interpretation
 from anthill.host.scope import initialize_scope, revise_scope
 from anthill.case.records import TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.host.scopes import InvestigationTarget, ScopeExpansionRequest
+from anthill.network.read_types import InvestigationTarget
+from anthill.host.scopes import ScopeExpansionRequest
 
 
 def _task_and_scope():

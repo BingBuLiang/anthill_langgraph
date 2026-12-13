@@ -13,8 +13,6 @@ from anthill.evidence.epochs import ContextEpochs
 from anthill.topology.updates import (
     MAX_STRUCTURAL_ITEM_BYTES,
     ScopingStructuralAssertions,
-    StructuralAssertionOutcome,
-    structural_assertion_result,
     validate_structural_assertion,
 )
 from anthill.host.exceptions import ModelCallFailed
@@ -46,7 +44,9 @@ def _item_schema(parameters):
 def test_structural_discovery_has_one_typed_schema_without_internal_authority():
     schema = _write_tool(AgentRoleRegistry.from_package())["function"]["parameters"]
     assert schema["additionalProperties"] is False
-    assert schema["required"] == ["assertions"]
+    assert schema["minProperties"] == schema["maxProperties"] == 1
+    assert set(schema["properties"]) == {"assertions", "removals"}
+    assert schema["properties"]["removals"]["maxItems"] == 8
     assert schema["properties"]["assertions"]["maxItems"] == 4
     item = _item_schema(schema)
     assert item["properties"]["subject"]["type"] == "string"
@@ -151,33 +151,6 @@ async def test_common_native_assertion_menu_and_provider_argument_identity(monke
         assert native_action(call, {"assert_structure"})[1] == {"assertions": [OBSERVED]}
         assert replies[-1]["tools"] == tools
         assert replies[-1]["messages"][0] == {"role": "system", "content": role.instructions}
-
-
-def test_aggregate_is_one_real_result_and_mixed_status_cannot_claim_success():
-    committed = StructuralAssertionOutcome(
-        index=0,
-        outcome="WRITTEN",
-        changes=["ATTRIBUTES"],
-        assurance="DETERMINISTIC",
-        refs=["topology:node:c0"],
-        basis_indices=[0],
-    )
-    rejected = StructuralAssertionOutcome(
-        index=1,
-        outcome="INSUFFICIENT_BASIS",
-        code="ROUTE_RECORD_NOT_PRESENT",
-    )
-    result = structural_assertion_result("PARTIAL", [committed, rejected])
-    reply = tool_result("actual-provider-call", result)
-    assert reply["role"] == "tool" and reply["tool_call_id"] == "actual-provider-call"
-    assert [row["outcome"] for row in json.loads(reply["content"])["results"]] == [
-        "WRITTEN",
-        "INSUFFICIENT_BASIS",
-    ]
-    with pytest.raises(ValidationError):
-        structural_assertion_result("COMPLETED", [committed, rejected])
-    with pytest.raises(ValidationError):
-        structural_assertion_result("PARTIAL", [rejected, committed])
 
 
 @pytest.mark.parametrize("cap", [96, 216])

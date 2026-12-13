@@ -21,7 +21,7 @@ from anthill.host.policy import HostPolicy
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.frr import READ_LLDP_NEIGHBORS
-from anthill.reasoning.epistemic_state import EpistemicState
+from anthill.reasoning.graph import EpistemicState
 
 
 async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_review_complete(
@@ -49,8 +49,6 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
                                 {
                                     "ref": "local:premise",
                                     "statement": "The state is closed.",
-                                    "status": "SUPPORTED",
-                                    "rationale": "The source states it.",
                                     "basis_refs": [FACT],
                                 }
                             ],
@@ -144,7 +142,7 @@ async def test_tentative_hypothesis_guides_follow_up_without_making_a_partial_re
     state = EpistemicState.from_events(CASE, restored["events"])
     assert any(
         edge.relation == "SUPPORTS" and edge.source.ref.startswith("claim:")
-        for edge in state.relations.values()
+        for edge in state.relations
     )
 
 
@@ -224,7 +222,7 @@ async def test_invalid_candidate_target_or_source_does_not_commit(tmp_path, monk
             return [("propose_hypotheses", {"hypotheses": [item]})]
         if n == 2:
             assert feedback[0]["outcome"] == "REJECTED", feedback
-            assert not ctx["workbench"]["cognition"].get("hypotheses")
+            assert not any(n["kind"]=="hypothesis" for n in ctx["workbench"]["cognition"]["nodes"])
             return [("propose_result", {"kind": "ABSTAIN", "reason": "No authorized candidate."})]
         return [("finish", {"content": "No candidate.", "references": [feedback[0]["result"]]})]
 

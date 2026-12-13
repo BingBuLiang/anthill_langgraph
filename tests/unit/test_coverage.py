@@ -2,7 +2,6 @@ import pytest
 
 from anthill.evidence.status import CoverageCompleteness, NegativeProofStatus
 from anthill.evidence.records import Coverage
-from anthill.evidence.coverage import can_prove_absence
 
 
 @pytest.mark.parametrize(
@@ -64,7 +63,4 @@ def test_can_prove_absence(
     requested_domain: str,
     expected: bool,
 ) -> None:
-    # 模块独立函数调用
-    assert can_prove_absence(coverage, requested_domain) is expected
-    # Coverage 模型方法调用
     assert coverage.can_prove_absence(requested_domain) is expected

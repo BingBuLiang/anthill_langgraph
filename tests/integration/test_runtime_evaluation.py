@@ -93,14 +93,14 @@ def proposal(target, refs, *, second=None):
         "evidence": FACT,
     }
     selected = [
-        {"hypothesis": t, "evaluations": refs, "anchor": anchor} for t in (target, second) if t
+        {"hypothesis": t, "evaluations": refs, "anchors": [anchor]} for t in (target, second) if t
     ]
     return "propose_result", {
         "kind": "CONCLUDE",
         "summary": "The closed state explains the missing entry.",
         "selected": selected,
         "basis": [FACT],
-        "explained_symptoms": ["The observed state blocked the recorded operation."],
+        "explained_symptoms": [dict(symptom="symptom-1",explanation="The observed state blocked the recorded operation.",hypotheses=[row["hypothesis"] for row in selected])],
     }
 
 
@@ -297,6 +297,7 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                             "revise_hypothesis",
                             {
                                 "ref": targets[0],
+                                "mechanism": "A lock keeps the service closed even after a restart.",
                                 "rationale": "Revised after receiving the report.",
                             },
                         )

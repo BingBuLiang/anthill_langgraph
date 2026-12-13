@@ -4,9 +4,10 @@ from collections.abc import Mapping
 from enum import StrEnum
 from typing import Any, Self
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, model_validator
 
 from anthill.contracts.base import StrictModel
+from anthill.network.read_types import InvestigationTarget
 
 
 class ScopeReadiness(StrEnum):
@@ -15,51 +16,6 @@ class ScopeReadiness(StrEnum):
     READY = "READY"
     DISCOVERY_REQUIRED = "DISCOVERY_REQUIRED"
     BLOCKED = "BLOCKED"
-
-
-class InvestigationTarget(StrictModel):
-    r"""一个具体的“打算查看哪里”的精确目标；`None` 表示**未指定**，不是“任意”。
-
-    精确授权使用 `matches_exactly()` 比较设备与各维度。读取时由 Host
-    按受支持的操作校验参数，比较实际读取范围及委派范围。
-
-    """
-
-    device: str = Field(min_length=1)
-    vrf: str | None = None
-    afi_safi: str | None = None
-    stage: str | None = None  # e.g. bgp_import, bgp_export
-    table: str | None = None  # e.g. adj_rib_in_pre_policy
-    peer: str | None = None
-    prefix: str | None = None
-    path_ref: str | None = None
-    policy_name: str | None = Field(default=None, min_length=1)
-    # INTERFACE 对象的 identities.name，映射到本字段（唯一改名点）。
-    interface: str | None = Field(default=None, min_length=1)
-    # VRRP_INSTANCE 的整数身份键；取值约束与身份模型一致。
-    vrid: int | None = Field(default=None, ge=1, le=255)
-    # VRRP_INSTANCE 的地址族（"ipv4" / "ipv6"），与已注册身份一致。
-    family: str | None = None
-    # ROUTE_MAP_ENTRY 的整数身份键；取值约束与身份模型一致。
-    sequence: int | None = Field(default=None, gt=0)
-
-    @field_validator("family")
-    @classmethod
-    def _normalize_family(cls, value: str | None) -> str | None:
-        """与身份模型使用同一套地址族归一化规则。"""
-        if value is None:
-            return None
-        normalized = value.strip().lower().replace("-", "_")
-        if normalized in ("ipv4_unicast", "ipv6_unicast"):
-            return normalized[:4]
-        return normalized
-
-    def matches_exactly(self, target: "InvestigationTarget") -> bool:
-        """Match each selector dimension. An unspecified dimension matches only itself."""
-        return all(
-            getattr(self, field) == getattr(target, field)
-            for field in InvestigationTarget.model_fields
-        )
 
 
 class InvestigationScope(StrictModel):

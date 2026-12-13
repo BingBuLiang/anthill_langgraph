@@ -5,12 +5,11 @@ def cognition_svg_view(snapshot: dict) -> dict:
     nodes = []
     for row in graph["nodes"]:
         ref = row["ref"]
-        evaluations = sorted({item["status"] for item in row.get("evaluations", ())})
         locator = snapshot["material_locators"].get(ref, {})
         nodes.append({
             "id": ref, "role": row["kind"].upper(),
             "label": row.get("statement") or row.get("mechanism") or ref,
-            "status": row.get("status") or " / ".join(evaluations),
+            "status": None,
             "details": {"source_label": locator["observation_id"]} if locator else {},
             "refs": [{"id": ref}],
         })

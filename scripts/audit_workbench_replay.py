@@ -5,7 +5,7 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 from pydantic_core import to_json
-from anthill.ctbench.sdk_audit import _raw_bytes
+
 
 def objects(value):
     if isinstance(value, dict):
@@ -90,7 +90,6 @@ def measure(path):
         last_user=len(messages[-1]["content"].encode()),
         sdk=len(to_json(body)),
         fields=fields,
-        raw=_raw_bytes([part for _, part in parts]),
         overlap=duplicate,
         core_route=sorted(core),
         legacy_views=sum(

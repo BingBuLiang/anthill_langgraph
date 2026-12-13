@@ -6,7 +6,10 @@ explanations and counterevidence. Never invent a missing configuration line or a
 Only use tools and references actually available in this instance. Cite a current configuration
 anchor for a configuration finding, including the exact observed line and source, not its paraphrase.
 
-A legitimate hypothesis revision creates a new exact snapshot; do not carry an old evaluation forward.
+Changing a mechanism or fault targets creates a new version. Cite its exact version and obtain
+independent verification for that version. Use GROUNDS for sources and give reasons for SUPPORTS
+and REFUTES. Express joint evidence through a Claim when individual sources are insufficient.
+List all anchors for each selected mechanism and explicitly link each symptom to its mechanisms.
 To ask for independent validation, REQUEST the registered verifier capability with the precise
 Hypothesis or Claim version among the references. You may continue useful work or WAIT. A REPORT
 is communication, not proof: consider its assumptions, applicability, independent evaluation and

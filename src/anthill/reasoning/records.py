@@ -1,10 +1,10 @@
+from hashlib import sha256
 from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints, model_validator
 
 from anthill.contracts.base import StrictModel
 
-EvidenceAssessment = Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
 RelationKind = Literal["GROUNDS", "SUPPORTS", "REFUTES"]
 Ref = Annotated[str, StringConstraints(min_length=1, max_length=400)]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1600)]
@@ -16,76 +16,56 @@ class Producer(StrictModel):
 
 
 class Claim(StrictModel):
-    ref: str
-    statement: str
-    version: int
+    ref: Ref
+    statement: Text
+    version: int = Field(strict=True, ge=1)
     producer: Producer
 
 
 class BoundRef(StrictModel):
-    ref: str
-    version: int | str
-
-
-class ClaimEvaluation(StrictModel):
-    subject: BoundRef
-    producer: Producer
-    status: EvidenceAssessment | None
-    rationale: str | None = None
-    basis: tuple[BoundRef, ...] = ()
-    basis_receipts: dict[str, tuple[str, ...]] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    ref: Ref
+    version: Annotated[int, Field(strict=True, ge=1)] | Ref
 
 
 class Relation(StrictModel):
     source: BoundRef
     target: BoundRef
     relation: RelationKind
-    reason: str | None = None
+    reason: Text | None = None
     producer: Producer
     citation_receipt_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
-    evaluation_producers: tuple[Producer, ...] = Field(default=(), exclude_if=lambda value: not value)
+
+    @property
+    def ref(self) -> str:
+        return (
+            "rel:"
+            + sha256(self.model_dump_json(exclude={"citation_receipt_ids"}).encode()).hexdigest()
+        )
+
+    @model_validator(mode="after")
+    def check_reason(self):
+        if self.relation != "GROUNDS" and not self.reason:
+            raise ValueError("RELATION_REASON_REQUIRED")
+        return self
 
 
 class Hypothesis(StrictModel):
     ref: Ref
     mechanism: Text
-    rationale: Text
+    version: int = Field(strict=True, ge=1)
+    producer: Producer
     fault_targets: tuple[Ref, ...] = ()
-    evidence_assessment: EvidenceAssessment | None = None
 
 
 class CognitionCommit(StrictModel):
-    schema_version: Literal[2] = 2
-    case_id: str
+    schema_version: Literal[3] = 3
+    case_id: Ref
     producer: Producer
-    invocation: str
-    tool_call_id: str
-    request_digest: str
+    invocation: Ref
+    tool_call_id: Ref
+    request_digest: Ref
     local_refs: dict[str, str] = Field(default_factory=dict)
-    revision: int
     hypotheses: tuple[Hypothesis, ...] = ()
-    hypothesis_evaluation_basis: dict[str, tuple[BoundRef, ...]] = Field(default_factory=dict)
+    explanations: dict[Ref, Text] = Field(default_factory=dict)
     claims: tuple[Claim, ...] = ()
-    evaluations: tuple[ClaimEvaluation, ...] = ()
     relations: tuple[Relation, ...] = ()
-
-
-class IndependentEvaluation(StrictModel):
-    """An independent judgment. Identity, provenance and delivery are not model inputs."""
-
-    target_ref: Ref = Field(description="Exact Hypothesis or Claim version_ref from the request.")
-    coverage: Literal["FULL_MECHANISM", "PARTIAL"]
-    verdict: EvidenceAssessment
-    references: list[Ref]
-    content: Text = Field(
-        description="State the actual judgment, basis, counterevidence and limits. "
-        "For PARTIAL, identify the specific proposition evaluated."
-    )
-
-    @model_validator(mode="after")
-    def require_directional_basis(self):
-        if self.verdict in {"SUPPORTED", "REFUTED"} and not self.references:
-            raise ValueError("A directional evaluation requires lawful evidence.")
-        if len(set(self.references)) != len(self.references):
-            raise ValueError("Cite each reference only once.")
-        return self

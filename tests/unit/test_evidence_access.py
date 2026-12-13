@@ -2,7 +2,6 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from sqlite3 import IntegrityError
-from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -17,10 +16,8 @@ from anthill.host.budget import ACCESS_LIMITS
 from anthill.evidence.references import ReferenceIssue
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.network.object_ref import ObjectRef
 from anthill.evidence.epochs import ContextEpochs
 from anthill.host.resources import BudgetResource
-from anthill.network.read_types import ObjectType
 from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
@@ -230,36 +227,6 @@ def test_scoping_closing_retains_multiple_slices_and_never_grants_undelivered(ar
         assert omission["code"] == ("MODEL_INPUT_CAPACITY" if via_wire else "WORKING_SET_CAPACITY")
     session.confirm_working_set("closing", windows)
     assert set(session.receipts) == prior
-
-
-def test_topology_reuse_requires_same_authority_and_visible_result(archive):
-    _, access, _, _ = archive
-    session = access()
-    authority = ["CE"]
-    backend = []
-
-    def projection():
-        backend.append(tuple(authority))
-        return SimpleNamespace(nodes=tuple(SimpleNamespace(
-            object=ObjectRef(object_type=ObjectType.DEVICE, identity={"device": device}),
-            model_dump=lambda *, device=device, **_: {"id": device, "object": {"device": device}},
-        ) for device in authority))
-
-    session.relations = projection
-    session.topology_devices = lambda: frozenset(authority)
-    session.topology_query_stamp = lambda: tuple(authority)
-    args = {"operation": "query_topology", "mode": "LIST_DEVICES"}
-    first = perform(session, **args)
-    assert first["devices"][0]["id"] == "CE"
-    assert session.prepare_delivery(first, "first")["devices"] == first["devices"]
-    session.delivered(first, "first")
-    reused = perform(session, **args)
-    assert reused["status"] == "REUSED_QUERY" and reused["new_knowledge"] is False
-    assert backend == [("CE",)]
-    authority.append("CE2")
-    assert session.prepare_delivery(reused, "next")["code"] == "QUERY_CONTEXT_CHANGED"
-    assert [row["id"] for row in perform(session, **args)["devices"]] == ["CE", "CE2"]
-    assert backend == [("CE",), ("CE", "CE2")]
 
 
 def test_rejected_read_audits_target_without_raw_content(archive):
