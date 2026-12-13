@@ -21,7 +21,7 @@ from anthill.topology.updates import (
 )
 from anthill.host.exceptions import BudgetExceeded
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
-from anthill.host.dispatch import lineage
+from anthill.host.history import delivered_requests
 from anthill.host.evidence_execution import EvidenceAccess
 from anthill.host.scopes import ScopeExpansionProposal, ScopeExpansionRequest
 from anthill.evidence.capture import capture_within_projection
@@ -91,32 +91,8 @@ def _authorize_observation(task, observation):
     return True
 
 
-_PROTECTED_RESERVES = {
-    BudgetResource.NETWORK_READ: "reserve_network_reads",
-    BudgetResource.EVIDENCE_ACCESS: "reserve_evidence_accesses",
-    BudgetResource.ARCHIVE_SCAN_BYTES: "reserve_archive_scan_bytes",
-    BudgetResource.MODEL_RAW_BYTES: "reserve_model_raw_bytes",
-}
-
-
 def _reserve(tx, case_id, actor, quotas, identity, *, settle=False):
     revision, ledger = tx.budget(case_id, "execution")
-    limits = tx.instances(case_id)[actor].get("limits") or {}
-    raw = BudgetResource.MODEL_RAW_BYTES
-    if raw in quotas and (local_limit := limits.get("model_raw_bytes")) is not None:
-        charged = sum(amounts.get(raw, 0) for charged_id, amounts in (
-            ledger.completed | ledger.reservations
-        ).items() if charged_id.startswith(f"archive:{actor}:"))
-        if charged + quotas[raw] > local_limit:
-            raise BudgetExceeded("INSTANCE_RAW_BYTES_EXHAUSTED")
-    def protected(resource):
-        floor = limits.get(_PROTECTED_RESERVES.get(resource), 0)
-        authorized = ledger.limits.get(resource)
-        return floor if authorized is None or authorized >= floor else 0
-
-    if any(ledger.available(resource) < amount + protected(resource)
-           for resource, amount in quotas.items()):
-        raise BudgetExceeded("RESOURCE_RESERVE_REQUIRED")
     ledger.reserve(identity, quotas)
     if settle:
         ledger.commit(identity, quotas)
@@ -178,7 +154,7 @@ def runtime_hooks(
         return pin if pin in material_delivered(tx, case_id, actor) else None
 
     def authorize(tx, case_id, actor, op, target):
-        if op in {"start", "discover", "invoke", "request", "handoff"}:
+        if op in {"start", "discover", "invoke", "request", "handoff", "inform", "report"}:
             return target in registered
         if op == "disclose":
             ref = target[1]
@@ -188,10 +164,9 @@ def runtime_hooks(
             if ref.startswith(("ev:", "span:")):
                 return ref in material_delivered(tx, case_id, actor) and material(tx, case_id, ref) == ref
             return not ref.startswith("result:") and resolve(tx, case_id, actor, ref) == ref
-        if op in {"receive", "discover_instance", "describe_task", "inform", "report",
-                  "accept_handoff"}:
+        if op in {"receive", "accept_handoff"}:
             return target in tx.instances(case_id)
-        return op in {"dispatch", "inherit_request", "inherit_event", "cancel", "finish"}
+        return op in {"dispatch", "finish"}
 
     def snapshot(tx, case_id):
         ledger = InMemoryEvidenceLedger()
@@ -226,13 +201,12 @@ def runtime_hooks(
             return []
         authorized = material_delivered(tx, case_id, actor)
         case = tx.get(case_id)
-        row = tx.instances(case_id)[actor]
+        _, limits = tx.execution(case_id)
         access = EvidenceAccess(
             store=store, case=lambda: case, actor=actor, allow_text=True, budget=budget,
             trace=DiagnosisTrace(case_id, store), epochs=epochs,
-            remaining_seconds=lambda: row["deadline"] - time(),
+            remaining_seconds=lambda: limits["deadline"] - time(),
             persist_budget=lambda _: None,
-            raw_turn_bytes=(row.get("limits") or {}).get("model_raw_bytes"),
         )
         quoted = {}
         for turn, (_, entries) in enumerate(history, 1):
@@ -365,15 +339,14 @@ def runtime_hooks(
     def write_cognition(tx, case_id, actor, proposal):
         _require_current_basis(tx, case_id, actor)
         capability = tx.instances(case_id)[actor]["capability"]
-        inbound = next((ref for ref, (_, callee) in tx.relations(case_id).items() if callee == actor),
-                       None)
+        inbound = delivered_requests(tx, case_id, actor) & tx.relations(case_id).keys()
         producer = Producer(role=capability, instance_handle=actor)
         state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
         delivered = material_delivered(tx, case_id, actor)
         targets = {}
         inbound_sequences = {
             str(sequence) for sequence, event in tx.confirmed(case_id, actor)
-            if event.get("message_id") == inbound
+            if event.get("message_id") in inbound
         }
         pins = {pin for event in tx.diagnosis_events(case_id)
                 if event["kind"] == "delivery" and event["actor"] == actor
@@ -458,7 +431,7 @@ def runtime_hooks(
             query, offset=offset, device=device, devices=devices, relations=lambda: selection,
             path_query=lambda requested: query_path(
                 requested, relations=lambda: selection, ledger=ledger,
-                seconds=tx.instances(case_id)[actor]["deadline"] - time(),
+                seconds=tx.execution(case_id)[1]["deadline"] - time(),
                 case_revision=case.revision,
             ),
             delivered=delivered, cursor=lambda position: f"{stamp}:{position}",
@@ -487,8 +460,8 @@ def runtime_hooks(
         request_id = f"read:{uuid4().hex}"
         observations = InMemoryObservationStore()
         gateway = read_gateway(case, observations, actor)
-        binding = next((ref for ref, (_, callee) in tx.relations(case_id).items() if callee == actor),
-                       None)
+        requests = delivered_requests(tx, case_id, actor) & tx.relations(case_id).keys()
+        binding = next(iter(requests)) if len(requests) == 1 else None
         if isinstance(proposal, CliReadProposal):
             request, _ = gateway.admit_cli_request(ReadRequest(
                 case_id=case_id, request_id=request_id, device=proposal.device, operation=READ_CLI,
@@ -511,12 +484,13 @@ def runtime_hooks(
             raise PermissionDenied("EVIDENCE_UNAVAILABLE")
         state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
         delivered = material_delivered(tx, case_id, actor)
-        formal = formal_request(tx, case_id, binding)
+        assigned = {pin for ref in requests if (formal := formal_request(tx, case_id, ref))
+                    for pin in formal[1]}
         hypotheses = {
             ref: f"{ref}@{state.hypothesis(ref).snapshot_version}" for ref in state.hypothesis_refs
         }
         current_refs = {key: pin for key, pin in hypotheses.items()
-                        if pin in delivered and (formal is None or pin in formal[1])}
+                        if pin in delivered and (not assigned or pin in assigned)}
 
         def bind(ref, _field):
             if ref not in current_refs.values():
@@ -525,7 +499,7 @@ def runtime_hooks(
 
         bound = bind_read_hypotheses(proposal.hypothesis_refs, current_refs, bind)
         bound = tuple(current_refs.get(ref, ref) for ref in bound)
-        seconds = max(0, tx.instances(case_id)[actor]["deadline"] - time())
+        seconds = max(0, tx.execution(case_id)[1]["deadline"] - time())
         if read_seconds is not None:
             seconds = min(seconds, read_seconds)
         if not proposal.refresh_reason:
@@ -797,8 +771,8 @@ def runtime_hooks(
         invocation = context["turn"]
         _, reply, _ = tx.turn(case_id, invocation)
         call_id = reply["tool_calls"][len(tx.actions(case_id, invocation))]["id"]
-        parents = tx.relations(case_id)
-        request = next((ref for ref, (_, callee) in parents.items() if callee == actor), None)
+        requests = delivered_requests(tx, case_id, actor) & tx.relations(case_id).keys()
+        request = next(iter(requests)) if len(requests) == 1 else None
         captures = {}
 
         def current(row):
@@ -996,8 +970,8 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
     with store.transaction(write=False) as tx:
         owner, limits = tx.execution(case_id)
         rows = tx.instances(case_id)
-        if (lineage(owner, rows, tx.relations(case_id), actor) is None
-                or time() >= min(rows[actor]["deadline"], limits["deadline"])
+        if (actor not in rows or rows[actor]["status"] != "RUNNING" or rows[owner]["status"] == "DONE"
+                or time() >= limits["deadline"]
                 or not authorize(tx, case_id, actor, "invoke", rows[actor]["capability"])):
             raise PermissionDenied("MODEL_INPUT_INACTIVE")
         pending = {sequence for sequence, _ in tx.pending(case_id, actor)}
@@ -1009,12 +983,10 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
                     raise PermissionDenied("MODEL_INPUT_POLICY_CHANGED")
                 if any(resolve(tx, case_id, actor, ref) != ref for ref in message["references"]):
                     raise PermissionDenied("MODEL_INPUT_REFERENCE_CHANGED")
-        for item in context["active"]:
-            key = item["instance_handle"]
-            if (key not in rows or rows[key]["capability"] != item["capability"]
-                    or not authorize(tx, case_id, actor, "discover_instance", key)
-                    or "task" in item and not authorize(tx, case_id, actor, "describe_task", key)):
-                raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
+        if context["owner"] != owner or any(
+            not authorize(tx, case_id, actor, "discover", role) for role in context["capabilities"]
+        ):
+            raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
         for event in context["workbench"].get("feedback", ()):
             if event["name"] == "search_evidence" and isinstance(result := event.get("result"), dict):
                 from anthill.evidence.access import search_locator_current

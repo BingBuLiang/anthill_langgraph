@@ -2,9 +2,9 @@
 
 from secrets import token_urlsafe
 
-from anthill.reasoning.records import IndependentEvaluation
 from anthill.contracts.errors import ContractViolation
 from anthill.reasoning.epistemic_state import EpistemicState
+from anthill.reasoning.records import IndependentEvaluation
 
 VERIFIER = "diagnosis.verifier"
 GENERAL = "diagnosis.general"
@@ -63,9 +63,11 @@ def formal_request(tx, case_id, inbound):
         and event["outcome"] == "ACCEPTED"
         and event["actor"] == message["sender"]
         and event.get("request_id") == inbound
-        and event.get("instance_handle") == message["receiver"]
         for event in tx.diagnosis_events(case_id)
     ):
+        raise ContractViolation("EVALUATION_REQUEST_PROVENANCE")
+    endpoints = tx.relations(case_id).get(inbound)
+    if endpoints is not None and endpoints != (message["sender"], message["receiver"]):
         raise ContractViolation("EVALUATION_REQUEST_PROVENANCE")
     return message, targets
 
@@ -80,6 +82,7 @@ def authentic_evaluation(tx, case_id, row, request, targets):
     return (
         producer is not None
         and producer["capability"] == VERIFIER
+        and actor == request["receiver"]
         and actor != request["sender"]
         and evidence.target_ref in targets
         and any(
@@ -94,38 +97,41 @@ def authentic_evaluation(tx, case_id, row, request, targets):
 
 
 def record_evaluation(tx, case_id, actor, evaluation, *, resolve, freeze_basis, delivered_material):
-    relation = next(
-        (ref for ref, (_, callee) in tx.relations(case_id).items() if callee == actor), None
-    )
-    context = formal_request(tx, case_id, relation)
-    if context is None or tx.instances(case_id)[actor]["capability"] != VERIFIER:
+    if actor != VERIFIER or tx.instances(case_id).get(actor, {}).get("capability") != actor:
         raise ContractViolation("EVALUATION_REQUIRES_FORMAL_REQUEST")
-    request, targets = context
-    if (
-        evaluation.target_ref not in targets
-        or resolve(tx, case_id, actor, evaluation.target_ref) != evaluation.target_ref
-    ):
+    formal = [
+        context
+        for ref, (_, callee) in tx.relations(case_id).items()
+        if callee == actor
+        if (context := formal_request(tx, case_id, ref)) is not None
+        and context[0]["receiver"] == actor
+    ]
+    if not formal:
+        raise ContractViolation("EVALUATION_REQUIRES_FORMAL_REQUEST")
+    matches = {
+        request["message_id"] for request, targets in formal if evaluation.target_ref in targets
+    }
+    if not matches:
         raise ContractViolation("EVALUATION_TARGET_MISMATCH")
-    # SQLite binds all confirmations to actual active turns. A legitimate handoff
-    # may follow confirmed receipt to the previous owner or move an unconfirmed REQUEST.
     confirmed = {
         sequence
         for event in tx.diagnosis_events(case_id)
-        if event["kind"] == "delivery"
+        if event["kind"] == "delivery" and event["actor"] == actor
         for sequence, pins in event.get("references", {}).items()
         if evaluation.target_ref in pins
     }
-
-    def received_by(recipient):
-        return any(
-            str(sequence) in confirmed and event.get("message_id") == relation
-            for sequence, event in tx.confirmed(case_id, recipient)
-        )
-
-    if not received_by(actor) and not (
-        evaluation.target_ref in delivered_material and received_by(request["receiver"])
-    ):
+    delivered = matches & {
+        event.get("message_id")
+        for sequence, event in tx.confirmed(case_id, actor)
+        if str(sequence) in confirmed
+    }
+    if not delivered:
         raise ContractViolation("EVALUATION_REQUEST_NOT_DELIVERED")
+    if len(delivered) != 1:
+        raise ContractViolation("EVALUATION_REQUEST_AMBIGUOUS")
+    if resolve(tx, case_id, actor, evaluation.target_ref) != evaluation.target_ref:
+        raise ContractViolation("EVALUATION_TARGET_MISMATCH")
+    (relation,) = delivered
     pins = [resolve(tx, case_id, actor, ref) for ref in evaluation.references]
     if len(set(pins)) != len(pins) or any(pin not in delivered_material for pin in pins):
         raise ContractViolation("EVALUATION_EVIDENCE_DENIED")

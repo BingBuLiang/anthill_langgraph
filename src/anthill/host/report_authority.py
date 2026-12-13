@@ -40,6 +40,8 @@ def evaluation_delivered(tx, case_id, actor, ref):
         message = tx.message(case_id, event["message_id"])
         if (
             message["primitive"] == "REPORT"
+            and message["receiver"] == actor
+            and tx.message(case_id, row["request_id"])["sender"] == actor
             and message["request_id"] == row["request_id"]
             and message["sender"] == row["actor"]
             and ref in message["references"]

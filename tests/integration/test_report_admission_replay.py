@@ -9,7 +9,7 @@ from anthill.contracts.errors import ContractViolation
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
-@pytest.mark.parametrize("version", [16, 19, 20, 21])
+@pytest.mark.parametrize("version", [16, 19, 20, 21, 22])
 def test_archived_pre_runtime_journal_is_rejected_without_rewriting(tmp_path, version):
     path = tmp_path / "legacy.db"
     with sqlite3.connect(path) as db:

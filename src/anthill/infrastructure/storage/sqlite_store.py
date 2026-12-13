@@ -597,26 +597,27 @@ class DomainTransaction:
         )
         _check_cas(result.rowcount, "ROOT_OWNER", case_id)
 
-    def add_instance(
-        self, case_id: str, handle: str, capability: str, deadline: float, *,
-        limits: Mapping[str, int] | None = None, fingerprint: str = "",
-    ) -> None:
+    def add_instance(self, case_id: str, role: str, *, fingerprint: str = "") -> None:
         self._db.execute(
-            "INSERT INTO instances VALUES (?,?,?,'RUNNING',?,?,?)",
-            (case_id, handle, capability, deadline, dumps(dict(limits or {})), fingerprint),
+            """INSERT INTO instances(case_id,capability,status,ready,fingerprint)
+               SELECT ?,?,'RUNNING',COALESCE(MAX(ready),0)+1,? FROM instances WHERE case_id=?""",
+            (case_id, role, fingerprint, case_id),
         )
 
     def instances(self, case_id: str) -> dict[str, dict]:
-        return {r["handle"]: {**dict(r), "limits": loads(r["limits"])} for r in self._db.execute(
+        """The ready position is the FIFO; an interrupted turn stays at its head."""
+        return {r["capability"]: dict(r) for r in self._db.execute(
             """SELECT i.*, m.turn FROM instances i LEFT JOIN model_turns m
-               ON m.case_id=i.case_id AND m.actor=i.handle AND m.finished=0
-               WHERE i.case_id=? ORDER BY i.rowid""", (case_id,),
+               ON m.case_id=i.case_id AND m.actor=i.capability AND m.finished=0
+               WHERE i.case_id=? ORDER BY i.ready NULLS LAST, i.rowid""", (case_id,),
         )}
 
     def change_status(self, case_id: str, actor: str, expected: str, status: str) -> bool:
         return bool(self._db.execute(
-            "UPDATE instances SET status=? WHERE case_id=? AND handle=? AND status=?",
-            (status, case_id, actor, expected),
+            """UPDATE instances SET status=?, ready=CASE WHEN ?='RUNNING' THEN
+                   (SELECT COALESCE(MAX(ready),0)+1 FROM instances WHERE case_id=?) END
+               WHERE case_id=? AND capability=? AND status=?""",
+            (status, status, case_id, case_id, actor, expected),
         ).rowcount)
 
     def relations(self, case_id: str) -> dict[str, tuple[str, str]]:
@@ -640,28 +641,11 @@ class DomainTransaction:
             "SELECT COUNT(*) AS n FROM messages WHERE case_id=? AND primitive='HANDOFF'", case_id,
         )["n"]
 
-    def transfer_task(self, case_id: str, actor: str, target: str, inbound: str | None) -> None:
-        """CAS the current task, then move only open relations and unconfirmed queue entries."""
-        if inbound is None:
-            result = self._db.execute(
-                "UPDATE cases SET owner=? WHERE case_id=? AND owner=?", (target, case_id, actor),
-            )
-        else:
-            result = self._db.execute(
-                """UPDATE open_requests SET callee=?
-                   WHERE case_id=? AND request_id=? AND callee=?""",
-                (target, case_id, inbound, actor),
-            )
-        _check_cas(result.rowcount, "TASK_OWNER", actor)
-        self._db.execute(
-            "UPDATE open_requests SET caller=? WHERE case_id=? AND caller=?",
-            (target, case_id, actor),
+    def transfer_owner(self, case_id: str, actor: str, target: str) -> None:
+        result = self._db.execute(
+            "UPDATE cases SET owner=? WHERE case_id=? AND owner=?", (target, case_id, actor),
         )
-        self._db.execute(
-            """UPDATE inbox SET recipient=?
-               WHERE case_id=? AND recipient=? AND confirmed IS NULL""",
-            (target, case_id, actor),
-        )
+        _check_cas(result.rowcount, "ROOT_OWNER", actor)
 
     def add_message(
         self, case_id, message_id, primitive, sender, receiver, content, pins, request_id=None,
@@ -691,7 +675,7 @@ class DomainTransaction:
             "INSERT INTO inbox(case_id,recipient,sequence) VALUES (?,?,?)",
             (case_id, actor, sequence),
         )
-        self.change_status(case_id, actor, "WAITING", "RUNNING")
+        self.change_status(case_id, actor, "SUSPENDED", "RUNNING")
 
     def invocation(self, case_id: str, turn: str) -> dict:
         row = self._one(
@@ -727,16 +711,11 @@ class DomainTransaction:
             )
             _check_cas(result.rowcount, "DELIVERY", str(sequence))
 
-    def model_turn_count(self, case_id: str, actor: str) -> int:
-        return self._one(
-            "SELECT COUNT(*) AS n FROM model_turns WHERE case_id=? AND actor=?", case_id, actor,
-        )["n"]
-
     def claim_turn(self, case_id: str, actor: str, turn: str) -> None:
         result = self._db.execute(
             """INSERT INTO model_turns(case_id,actor,turn)
-               SELECT case_id,handle,? FROM instances
-               WHERE case_id=? AND handle=? AND status='RUNNING'""", (turn, case_id, actor),
+               SELECT case_id,capability,? FROM instances
+               WHERE case_id=? AND capability=? AND status='RUNNING'""", (turn, case_id, actor),
         )
         _check_cas(result.rowcount, "ACTIVE_TURN", actor)
 
@@ -748,9 +727,12 @@ class DomainTransaction:
         _check_cas(result.rowcount, "MODEL_REPLY", turn)
 
     def end_turn(self, case_id: str, turn: str) -> None:
-        self._db.execute(
-            "UPDATE model_turns SET finished=1 WHERE case_id=? AND turn=?", (case_id, turn),
-        )
+        closed = self._db.execute(
+            """UPDATE model_turns SET finished=1
+               WHERE case_id=? AND turn=? AND finished=0 RETURNING actor""", (case_id, turn),
+        ).fetchone()
+        if closed:
+            self.change_status(case_id, closed["actor"], "RUNNING", "RUNNING")
 
     def turn(self, case_id: str, turn: str) -> tuple[str, dict | None, bool]:
         row = self._one(
@@ -763,6 +745,14 @@ class DomainTransaction:
             """SELECT turn, reply FROM model_turns WHERE case_id=? AND actor=?
                AND reply IS NOT NULL AND finished=1 ORDER BY rowid""", (case_id, actor),
         )]
+
+    def actor_events(self, case_id: str, actor: str):
+        rows = self._db.execute(
+            """SELECT sequence, payload FROM diagnosis_events WHERE case_id=?
+               AND json_extract(payload,'$.actor')=? ORDER BY sequence""", (case_id, actor),
+        )
+        for row in rows:
+            yield row["sequence"], loads(row["payload"])
 
     def external_started(self, case_id: str, turn: str, ordinal: int) -> bool:
         return self._db.execute(

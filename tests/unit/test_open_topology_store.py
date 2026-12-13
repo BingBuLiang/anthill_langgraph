@@ -196,7 +196,7 @@ def test_new_topology_graph_reopens_from_current_sqlite_and_v14_files_are_untouc
         assert tx.topology(CASE) == graph
         assert tx.topology(CASE).fingerprints() == graph.fingerprints()
     with sqlite3.connect(path) as db:
-        assert db.execute("pragma user_version").fetchone() == (SCHEMA_VERSION,) == (22,)
+        assert db.execute("pragma user_version").fetchone() == (SCHEMA_VERSION,) == (23,)
 
     legacy = tmp_path / "legacy.sqlite3"
     with sqlite3.connect(legacy) as db:

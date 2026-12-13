@@ -2,11 +2,10 @@
 
 PARAMETERS = {
     "request": ("receiver", "content", "references"),
-    "report": ("content", "references"),
+    "report": ("request_id", "content", "references"),
     "inform": ("receiver", "content", "references"),
     "handoff": ("receiver", "content", "references"),
     "wait": (),
-    "cancel": ("request_id",),
     "finish": ("content", "references"),
 }
 
@@ -28,25 +27,19 @@ def validate_action(name: str, arguments: dict) -> dict:
     return arguments
 
 
-def resolve_receiver(name, receiver, *, capabilities, actor, inbound, relations, visible):
-    """Resolve an address in one supplied snapshot, without granting access."""
-    if name in {"request", "handoff"}:
-        if receiver not in capabilities:
-            raise ValueError("INVALID_TARGET")
-        return receiver
-    if name == "inform":
-        if receiver.startswith("r:"):
-            if receiver not in relations:
-                raise ValueError("REQUEST_CLOSED")
-            caller, callee = relations[receiver]
-            if actor == caller:
-                return callee
-            if actor == callee:
-                return caller
+def resolve_receiver(name, arguments, *, capabilities, actor, relations):
+    """Role addresses are explicit. A REPORT gets its caller only from its open REQUEST."""
+    if name == "report":
+        endpoints = relations.get(arguments["request_id"])
+        if endpoints is None:
+            raise ValueError("REQUEST_CLOSED")
+        caller, callee = endpoints
+        if actor != callee:
             raise ValueError("POLICY_DENIED")
-        if receiver.startswith("i:") and receiver in visible and receiver != actor:
-            return receiver
+        return caller
+    target = arguments["receiver"]
+    if target not in capabilities:
         raise ValueError("INVALID_TARGET")
-    if name == "report" and inbound is not None:
-        return relations[inbound][0]
-    raise ValueError("INVALID_ACTION")
+    if target == actor and name in {"request", "handoff"}:
+        raise ValueError("SELF_TARGET")
+    return target
