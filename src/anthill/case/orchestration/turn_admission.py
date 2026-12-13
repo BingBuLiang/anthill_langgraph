@@ -10,7 +10,6 @@ from hashlib import sha256
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.evidence.citations import merge_ranges
 from anthill.evidence.coverage import unread_handoffs
 from anthill.communication.messages import AgentEndpoint, RequestEnvelope, communication_message_id, root_task_ref
 from anthill.contracts.scopes import InvestigationTarget
@@ -67,7 +66,7 @@ from anthill.communication.messages import (
     VerificationRequestPayload,
     VerificationTargetBinding,
 )
-from anthill.workbench.general import project_general_windows
+from anthill.workbench.general import general_handoffs, project_general_windows
 from anthill.topology.versions import project_topology_material
 from anthill.host.exceptions import ModelCallFailed
 from anthill.agents.general_diagnosis.supervisor import (
@@ -85,7 +84,7 @@ from anthill.agents.general_diagnosis.supervisor import (
     ReviseScopeAction,
     VerifyOpenAction,
 )
-from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
+from anthill.network.raw_outputs import RawOutputError
 
 
 @dataclass(frozen=True)
@@ -1136,7 +1135,19 @@ class TurnAdmissionService:
             session.verification_handoff_windows = unread_handoffs(
                 session.verification_handoff_windows, coverage=access.stdout_coverage,
             )
-            handoffs = self._general_handoffs(invocation)
+            handoffs, self.observe_preparation = general_handoffs(
+                access, invocation, observe_pins=session.observe_window_pins,
+                verification_windows=session.verification_handoff_windows.keys(),
+                observations=tuple(
+                    row for row in session.committed_observations if session.permits_relation_source(row)
+                ),
+                raw_observations={
+                    row.observation_id for row in session.ledger.active_for_case(session.case.case_id)
+                    if row.fact.get("kind") == "raw_cli"
+                },
+                excluded=session.case.task.excluded_fault_targets,
+                handoff=original.scoping_result,
+            )
         all_feedback = [row for row in (feedback, *batch_feedback, *handoffs) if row is not None]
         allow_terminal_restore = (
             terminal and payload.get("settlement", {}).get("may_restore_missing_range", False)
@@ -1171,110 +1182,6 @@ class TurnAdmissionService:
             name: wire_balance(balance) for name, balance in remaining.items()
         }
         return payload
-
-    def _general_handoffs(self, invocation: str) -> list[dict]:
-        access = self.session.access
-        assert access is not None
-        pending = access.unconfirmed_dispatch_windows()
-        locators: dict[tuple[str, int, int | None], str] = {
-            (ref, 0, None): "TOOL_RESULT" for ref in self.session.observe_window_pins
-        }
-        for key in self.session.verification_handoff_windows:
-            locators.setdefault(key, "HANDOFF")
-        sources = {row.observation_id: row for row in self.session.committed_observations}
-        raw_observations = {
-            row.observation_id for row in self.session.ledger.active_for_case(self.session.case.case_id)
-            if row.fact.get("kind") == "raw_cli"
-        }
-        excluded = self.session.case.task.excluded_fault_targets
-
-        def pin_capture(observation_id: str, source: str) -> None:
-            locators.setdefault((observation_id, 0, None), source)
-
-        scoping_preview_bytes = {}
-        scoping_sizes = {}
-        if access.raw_turn_capacity() and (
-            self.projector.model_context is not None
-            and (handoff := self.projector.model_context.scoping_result) is not None
-        ):
-            for row in self.session.committed_observations:
-                if (
-                    row.observation_id in raw_observations
-                    and row.status is ObservationStatus.SUCCEEDED
-                    and self.session.permits_relation_source(row)
-                    and (
-                        row.observation_id in handoff.observation_refs
-                        or row.device in excluded
-                    )
-                    and (hint := access.archived_stdout_hint(row.observation_id))
-                ):
-                    scoping_sizes[row.observation_id] = hint["captured_bytes"]
-            scoping_order = list(scoping_sizes)
-            if sum(scoping_sizes.values()) > access.raw_turn_capacity():
-                scoping_order.sort(key=scoping_sizes.__getitem__)
-                scoping_preview_bytes = {
-                    ref: min(MAX_WINDOW_BYTES, size) for ref, size in scoping_sizes.items()
-                }
-            for observation_id in scoping_order:
-                pin_capture(observation_id, "HANDOFF")
-        feedbacks = []
-        for index, locator in enumerate(locators):
-            observation_id, start, end = locator
-            source = locators[locator]
-            row = sources.get(observation_id)
-            if row is None or not self.session.permits_relation_source(row):
-                continue
-            if (hint := access.archived_stdout_hint(
-                observation_id, include_incomplete=True, current_only=source == "TOOL_RESULT",
-            )) is None:
-                continue
-            requested_end = end if end is not None else hint["captured_bytes"]
-            if not isinstance(requested_end, int):
-                continue
-            raw_capacity = scoping_preview_bytes.get(observation_id) if (
-                source == "HANDOFF" and locator not in self.session.verification_handoff_windows
-            ) else None
-            request_end = end
-            if source == "HANDOFF" and locator not in self.session.verification_handoff_windows:
-                coverage = access.stdout_coverage(observation_id)
-                if coverage is None:
-                    continue
-                limit = requested_end if raw_capacity is None else min(requested_end, raw_capacity)
-                gap = next(((left, right) for left, right in coverage["unread_ranges"] if left < limit), None)
-                if gap is None:
-                    continue
-                start, right = gap
-                if start or right < requested_end:
-                    request_end = min(right, limit)
-            if source == "TOOL_RESULT":
-                stdout = next(ref for ref in row.raw_output_refs if ref.stream == "stdout")
-                ranges = merge_ranges(pending.get((observation_id, "stdout", stdout.digest), ()))
-                if ranges:
-                    # Do not re-read a fully unresolved capture. For a partial
-                    # unknown use the next lawful interval, within look limits.
-                    request_end = requested_end
-                    for left, right in ranges:
-                        if start < left:
-                            request_end = min(request_end, left)
-                            break
-                        start = max(start, right)
-                    if start >= request_end:
-                        continue
-                    request_end = min(request_end, start + MAX_WINDOW_BYTES)
-                elif not hint["capture_complete"]:
-                    request_end = min(requested_end, start + MAX_WINDOW_BYTES)
-            state = access.prepare_handoff(observation_id, request_end, start=start, raw_capacity=raw_capacity)
-            if state is not None:
-                feedback = {
-                    **access.revalidate_detached(
-                        state, f"{invocation}:handoff:{index}", current_only=source == "TOOL_RESULT",
-                    )[0],
-                    "_projection_source": source,
-                }
-                feedbacks.append(feedback)
-                if source == "TOOL_RESULT":
-                    self.observe_preparation[observation_id] = feedback
-        return feedbacks
 
     def annotate_general_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
         access = self.session.access

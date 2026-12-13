@@ -1,12 +1,17 @@
 """Render General Diagnosis inputs from current, receiver-authorized facts."""
 
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from itertools import islice
 
 from anthill.communication.delivery import report_wire
 from anthill.communication.messages import HandoffEnvelope, VerificationReport
 from anthill.contracts.case import OutputSpec
 from anthill.contracts.context_pack import ContextPack
+from anthill.contracts.enums import ObservationStatus
+from anthill.contracts.observations import ObservationRecord
+from anthill.contracts.scoping import ScopingResult
+from anthill.evidence.citations import merge_ranges
+from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 from anthill.topology.versions import present_topology_versions
 from anthill.workbench import working_set
@@ -269,3 +274,100 @@ def project_general_windows(
     if terminal and payload.get("settlement"):
         payload["settlement"]["may_restore_missing_range"] = bool(payload.get("settlement_restore_available"))
     return windows
+
+
+def general_handoffs(
+    access, invocation: str, *, observe_pins: Sequence[str],
+    verification_windows: Collection[tuple[str, int, int | None]],
+    observations: Sequence[ObservationRecord], raw_observations: set[str],
+    excluded: Collection[str], handoff: ScopingResult | None,
+) -> tuple[list[dict], dict[str, dict]]:
+    """Prepare only receiver-owned materials under the existing window and archive limits."""
+    pending = access.unconfirmed_dispatch_windows()
+    locators: dict[tuple[str, int, int | None], str] = {
+        (ref, 0, None): "TOOL_RESULT" for ref in observe_pins
+    }
+    for key in verification_windows:
+        locators.setdefault(key, "HANDOFF")
+    sources = {row.observation_id: row for row in observations}
+    observe_preparation = {}
+    scoping_preview_bytes = {}
+    scoping_sizes = {}
+    if access.raw_turn_capacity() and handoff is not None:
+        for row in observations:
+            if (
+                row.observation_id in raw_observations
+                and row.status is ObservationStatus.SUCCEEDED
+                and (
+                    row.observation_id in handoff.observation_refs
+                    or row.device in excluded
+                )
+                and (hint := access.archived_stdout_hint(row.observation_id))
+            ):
+                scoping_sizes[row.observation_id] = hint["captured_bytes"]
+        scoping_order = list(scoping_sizes)
+        if sum(scoping_sizes.values()) > access.raw_turn_capacity():
+            scoping_order.sort(key=scoping_sizes.__getitem__)
+            scoping_preview_bytes = {
+                ref: min(MAX_WINDOW_BYTES, size) for ref, size in scoping_sizes.items()
+            }
+        for observation_id in scoping_order:
+            locators.setdefault((observation_id, 0, None), "HANDOFF")
+    feedbacks = []
+    for index, locator in enumerate(locators):
+        observation_id, start, end = locator
+        source = locators[locator]
+        row = sources.get(observation_id)
+        if row is None:
+            continue
+        if (hint := access.archived_stdout_hint(
+            observation_id, include_incomplete=True, current_only=source == "TOOL_RESULT",
+        )) is None:
+            continue
+        requested_end = end if end is not None else hint["captured_bytes"]
+        if not isinstance(requested_end, int):
+            continue
+        raw_capacity = scoping_preview_bytes.get(observation_id) if (
+            source == "HANDOFF" and locator not in verification_windows
+        ) else None
+        request_end = end
+        if source == "HANDOFF" and locator not in verification_windows:
+            coverage = access.stdout_coverage(observation_id)
+            if coverage is None:
+                continue
+            limit = requested_end if raw_capacity is None else min(requested_end, raw_capacity)
+            gap = next(((left, right) for left, right in coverage["unread_ranges"] if left < limit), None)
+            if gap is None:
+                continue
+            start, right = gap
+            if start or right < requested_end:
+                request_end = min(right, limit)
+        if source == "TOOL_RESULT":
+            stdout = next(ref for ref in row.raw_output_refs if ref.stream == "stdout")
+            ranges = merge_ranges(pending.get((observation_id, "stdout", stdout.digest), ()))
+            if ranges:
+                # Do not re-read a fully unresolved capture. For a partial
+                # unknown use the next lawful interval, within look limits.
+                request_end = requested_end
+                for left, right in ranges:
+                    if start < left:
+                        request_end = min(request_end, left)
+                        break
+                    start = max(start, right)
+                if start >= request_end:
+                    continue
+                request_end = min(request_end, start + MAX_WINDOW_BYTES)
+            elif not hint["capture_complete"]:
+                request_end = min(requested_end, start + MAX_WINDOW_BYTES)
+        state = access.prepare_handoff(observation_id, request_end, start=start, raw_capacity=raw_capacity)
+        if state is not None:
+            feedback = {
+                **access.revalidate_detached(
+                    state, f"{invocation}:handoff:{index}", current_only=source == "TOOL_RESULT",
+                )[0],
+                "_projection_source": source,
+            }
+            feedbacks.append(feedback)
+            if source == "TOOL_RESULT":
+                observe_preparation[observation_id] = feedback
+    return feedbacks, observe_preparation
