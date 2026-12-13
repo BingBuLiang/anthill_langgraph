@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.orchestration import decision_admission
+from anthill.case import results
 from anthill.evidence.references import evidence_pin
 from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.evidence.references import resolve_evidence
@@ -160,7 +160,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
         ),
     )
     # Independent report production and verification are covered by the SDK tests.
-    monkeypatch.setattr(decision_admission, "require_selected_reports", lambda *args, **kw: None)
+    monkeypatch.setattr(results, "require_selected_reports", lambda *args, **kw: None)
     anchor = ResponseAnchor(
         device=DEVICE, object="IMPORT-UPLINK", entry="route-map IMPORT-UPLINK deny 5",
         fault_kind="INCORRECT",
@@ -178,7 +178,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     }
 
     def admit(action):
-        return decision_admission.admit_response(
+        return results.admit_response(
             projector, DiagnosisTurn.model_validate({"action": action}),
             action_identity=("test", "test-call"), action_digest="test",
         )

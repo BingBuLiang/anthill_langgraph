@@ -1,20 +1,14 @@
-"""Structural admission of a Diagnosis Agent's version-bound conclusion."""
+"""Validate a diagnosis against bound evidence, hypotheses and independent reports."""
 
 from collections.abc import Callable
 
-from anthill.host.decision_sources import response_sources
-from anthill.reasoning.decision_basis import index_cited_claims
-from anthill.topology.versions import topology_ref
-from anthill.reasoning.reports import report_is_current
-from anthill.host.report_authority import require_selected_reports
-from anthill.communication.delivery import delivered_report_refs, report_fingerprint
-from anthill.reasoning.fault_targets import (
-    ensure_decision_fault_target,
-    ensure_hypothesis_fault_targets,
+from anthill.agents.general_diagnosis.supervisor import (
+    AbstainAction,
+    ConcludeAction,
+    DiagnosisTurn,
+    PartialAction,
 )
-from anthill.ctbench.scoring import scoring_line
-from anthill.evidence.references import ReferenceIssue
-from anthill.reasoning.versions import canonical_ref
+from anthill.communication.delivery import report_fingerprint
 from anthill.contracts.cognition import BoundRef
 from anthill.contracts.diagnosis import (
     DiagnosisDecisionProposal,
@@ -22,27 +16,25 @@ from anthill.contracts.diagnosis import (
     SymptomExplanation,
 )
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.agents.general_diagnosis.supervisor import (
-    AbstainAction,
-    ConcludeAction,
-    DiagnosisTurn,
-    PartialAction,
-)
+from anthill.evidence.references import ReferenceIssue
 from anthill.network.raw_outputs import RawOutputError
+from anthill.reasoning.fault_targets import (
+    ensure_decision_fault_target,
+    ensure_hypothesis_fault_targets,
+)
+from anthill.reasoning.reports import report_is_current
+from anthill.reasoning.versions import canonical_ref
+from anthill.topology.versions import topology_ref
 
 
-def admit_response(
-    projector, turn: DiagnosisTurn, *, action_identity: tuple[str, str],
-    action_digest: str, validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
+def evaluate_response(
+    turn: DiagnosisTurn, *, case, state, scope_revision: int, evidence_version: str,
+    reports: dict, delivered: set[str], material: Callable, bind_version: Callable,
+    sources: Callable, require_reports: Callable, check_output: Callable, assemble: Callable,
 ) -> tuple[DiagnosisResult | None, dict | None]:
-    """Validate the response against the confirmed Case snapshot without mutating authority."""
+    """Check the argument and its exact version pins without taking a session or writing storage."""
     action = turn.action
     assert isinstance(action, (ConcludeAction, PartialAction, AbstainAction))
-    session = projector.session
-    case = session.case
-    snapshot = projector.model_snapshot
-    assert snapshot is not None
-    state = session.epistemic
     errors: list[dict] = []
     unchecked: list[dict] = []
 
@@ -99,7 +91,7 @@ def admit_response(
                   reference=ref)
             return None
         try:
-            session.bind_cognition_version(ref, field, row.snapshot_version, "HYPOTHESIS")
+            bind_version(ref, field, row.snapshot_version, "HYPOTHESIS")
             ensure_hypothesis_fault_targets(case.task, row.fault_targets, hypothesis_id=row.ref)
         except ReferenceIssue as exc:
             error(exc.field, exc.code, exc.guidance, reference=exc.ref)
@@ -131,7 +123,7 @@ def admit_response(
     unresolved = action.unresolved
     summary = action.reason if isinstance(action, AbstainAction) else action.summary
     if complete or partial:
-        bind_basis, bind_anchor = response_sources(projector)
+        bind_basis, bind_anchor = sources()
         basis_bindings.extend(citations(action.basis, "basis"))
 
     if complete:
@@ -148,7 +140,7 @@ def admit_response(
                 field, bind_anchor, item.anchor, canonical_ref(item.hypothesis), field,
             )
             if output is not None and output.fault_reasons_by_locator:
-                check(field, scoring_line, anchor[0] if anchor else item.anchor, output, field)
+                check(field, check_output, anchor[0] if anchor else item.anchor, output, field)
 
             for report_index, ref in enumerate(item.reports):
                 if ref in adopted:
@@ -170,10 +162,7 @@ def admit_response(
                       "Select an anchor within this hypothesis's allowed attribution targets.")
             if anchor:
                 anchors[subject.ref], bindings[subject.ref] = anchor
-            check(
-                f"{path}.reports", require_selected_reports, session, (subject.ref,), item.reports,
-                projector.cognition_material, state=state,
-            )
+            check(f"{path}.reports", require_reports, (subject.ref,), item.reports)
             reports_by_hypothesis[subject.ref] = item.reports
         report_refs = tuple(dict.fromkeys(ref for item in action.selected for ref in item.reports))
 
@@ -245,16 +234,14 @@ def admit_response(
             if subject := hypothesis(ref, f"hypotheses[{index}]"):
                 chosen[subject.ref] = subject
         report_refs = action.reports
-        delivered = delivered_report_refs(session.trace.events)
-        records = {row.report_ref: row for row in session.completed_reports.values() if row.report_ref}
         grounded_report = False
         for index, ref in enumerate(report_refs):
-            report = records.get(ref)
+            report = reports.get(ref)
             if (report is None or ref not in delivered or not report.agent_reported
                 or report.case_id != case.case_id or report.interaction_error is not None
                 or report.execution_outcome not in {"COMPLETED", "PARTIAL"}
-                or not report_is_current(report, state, session.scope.revision, case.task.revision,
-                                         projector.cognition_material)
+                or not report_is_current(report, state, scope_revision, case.task.revision,
+                                         material)
             ):
                 error(f"reports[{index}]", "REPORT_NOT_CURRENT_OR_DELIVERED",
                       "Adopt an applicable report actually delivered for this Case.", reference=ref)
@@ -267,7 +254,6 @@ def admit_response(
                   "Cite substantive material or a grounded independent finding for the partial diagnosis.",
                   blocked=True)
 
-    reports = {row.report_ref: row for row in session.completed_reports.values()}
     if not errors:
         for index, ref in enumerate(report_refs):
             report = reports[ref]
@@ -284,38 +270,20 @@ def admit_response(
             "outcome": "BLOCKED" if any(item["blocked"] for item in errors) else "RECOVERABLE_ERROR",
             "errors": errors, "unchecked": unchecked,
         }
-    versions = {
-        source.evidence_id: source.version
-        for source in (*bindings.values(), *(source for ref in basis_bindings for source in ref.sources))
-    }
-    result = DiagnosisResult(
-        case_id=case.case_id, case_revision=case.revision + 1,
-        action_identity=action_identity, action_digest=action_digest,
-        proposal=DiagnosisDecisionProposal(
-            decision=turn.decision, case_revision=case.revision, scope_revision=session.scope.revision,
-            evidence_version=snapshot[2], summary=summary,
-            selected_hypotheses=tuple(chosen), report_refs=report_refs,
-            hypothesis_bindings=tuple(BoundRef(ref=row.ref, version=row.snapshot_version)
-                                      for row in chosen.values()),
-            mechanism_versions={ref: row.mechanism_version for ref, row in chosen.items()},
-            reports_by_hypothesis=reports_by_hypothesis,
-            report_fingerprints={ref: report_fingerprint(reports[ref]) for ref in report_refs},
-            anchors=tuple(anchors.values()), basis=action.basis if complete or partial else (),
-            explained_symptoms=tuple(row.symptom for row in symptoms),
-            symptom_explanations=tuple(symptoms), alternatives=tuple(comparisons),
-            contradictions=action.contradictions if complete else (),
-            limitations=limitations, unresolved=unresolved,
-            follow_up=action.follow_up if not complete else None,
-        ),
-        localization={ref: anchor.localization for ref, anchor in anchors.items()},
-        mechanisms={ref: row.mechanism for ref, row in chosen.items()},
-        anchor_bindings=bindings,
-        configuration_sources={ref: item.config_path for ref, item in bindings.items()
-                               if item.config_path is not None and anchors[ref].kind == "CONFIGURATION"},
-        fault_reasons={ref: anchor.fault_reason for ref, anchor in anchors.items() if anchor.fault_reason},
-        basis_bindings=index_cited_claims(basis_bindings), evidence_ids=tuple(sorted(versions)),
-        evidence_versions=versions, config_epoch=session.epochs.config_epoch,
+    proposal = DiagnosisDecisionProposal(
+        decision=turn.decision, case_revision=case.revision, scope_revision=scope_revision,
+        evidence_version=evidence_version, summary=summary,
+        selected_hypotheses=tuple(chosen), report_refs=report_refs,
+        hypothesis_bindings=tuple(BoundRef(ref=row.ref, version=row.snapshot_version)
+                                  for row in chosen.values()),
+        mechanism_versions={ref: row.mechanism_version for ref, row in chosen.items()},
+        reports_by_hypothesis=reports_by_hypothesis,
+        report_fingerprints={ref: report_fingerprint(reports[ref]) for ref in report_refs},
+        anchors=tuple(anchors.values()), basis=action.basis if complete or partial else (),
+        explained_symptoms=tuple(row.symptom for row in symptoms),
+        symptom_explanations=tuple(symptoms), alternatives=tuple(comparisons),
+        contradictions=action.contradictions if complete else (),
+        limitations=limitations, unresolved=unresolved,
+        follow_up=action.follow_up if not complete else None,
     )
-    if complete and validate_conclusion is not None:
-        validate_conclusion(result)
-    return result, None
+    return assemble(proposal, chosen, anchors, bindings, basis_bindings), None
