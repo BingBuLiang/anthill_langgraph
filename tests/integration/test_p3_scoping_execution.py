@@ -66,7 +66,7 @@ async def test_scoping_repeated_query_tracks_material_and_stops(tmp_path, monkey
         tools = {row["function"]["name"] for row in wire["tools"]}
         rounds.append([row.get("evidence_access_feedback") for row in sdk_feedback(wire["messages"]).values()])
         if tools == {"handoff"}:
-            return runtime.tools_reply("handoff", {"summary": "Collected the local interface configuration."})
+            return runtime.tools_reply("handoff", {"handoff_readiness": "PARTIAL"})
         if len(rounds) == 1:
             return runtime.tools_reply("explore", query, ("learn", {"unknown_field": True}))
         if len(rounds) == 3:
@@ -109,7 +109,7 @@ async def test_scoping_repeated_query_tracks_material_and_stops(tmp_path, monkey
     assert any("COMMITTED_TOPOLOGY" in row["progress_basis"] for row in progress)
     assert progress[0]["progress_effect"] == "FREEZE"
     [stop] = [event["payload"] for event in events if event["kind"] == "scoping_return_only_dispatched"]
-    assert stop["trigger"] == "NO_PROGRESS"
+    assert stop["trigger"] == "MODEL_BUDGET"
     with store.transaction(write=False) as tx:
         _, budget = tx.budget(result.case_id, "VERIFICATION")
         record_property("budget", json.dumps(budget.used))

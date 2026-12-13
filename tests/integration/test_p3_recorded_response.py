@@ -265,8 +265,11 @@ async def test_recorded_response_uses_confirmed_historical_scope(
         if event["kind"] == "cognition_committed":
             state.record_cognition(CognitionCommit.model_validate(event["payload"]))
         elif event["kind"] == "verification_report":
-            report = VerificationReport.model_validate(event["payload"])
-            reports[report.goal_id] = report
+            # Preserve the historical correlation key within this archived trace only.
+            recorded = dict(event["payload"])
+            recorded["request_ref"] = recorded.pop("goal_id")
+            report = VerificationReport.model_validate(recorded)
+            reports[report.request_ref] = report
 
     request = body(sequence, "request", archive)
     workbench = json.loads(request["messages"][-1]["content"])["context_pack"]

@@ -169,30 +169,22 @@ def recover_verification_tasks(
             continue
         kind = event["kind"]
         ref = payload.get("assignment_ref")
-        goal_id = payload.get("goal_id") or assignments.get(ref)
+        request_ref = payload.get("request_ref") or assignments.get(ref)
         if kind == "diagnosis_turn":
             for previous in delivered:
                 tasks[previous]["parent_resumed"] = True
             delivered.clear()
-            if isinstance(accepted := payload.get("verification_goal_id"), str):
-                tasks[accepted] = {
-                    "goal_id": accepted,
-                    "request": payload.get("verification_goal"),
-                    "state": "ACCEPTED",
-                }
         elif kind == "verification_assignment":
-            goal = payload.get("goal")
-            if not isinstance(goal, dict) or not isinstance(ref, str):
+            if not isinstance(request_ref, str) or not isinstance(ref, str):
                 continue
-            goal_id = goal["goal_id"]
-            assignments[ref] = goal_id
-            leases[goal_id] = payload["budget"]["lease_ref"]
-            tasks.setdefault(goal_id, {"goal_id": goal_id, "request": goal}).update(
+            assignments[ref] = request_ref
+            leases[request_ref] = payload["budget"]["lease_ref"]
+            tasks.setdefault(request_ref, {"request_ref": request_ref}).update(
                 assignment_ref=ref, state="ISSUED",
             )
         elif kind in {"verification_read_dispatching", "verification_read_returned"}:
-            if isinstance(goal_id, str) and isinstance(request_id := payload.get("request_id"), str):
-                reads[request_id] = (goal_id, {
+            if isinstance(request_ref, str) and isinstance(request_id := payload.get("request_id"), str):
+                reads[request_id] = (request_ref, {
                     **payload,
                     "state": "RETURNED_UNCOMMITTED" if kind == "verification_read_returned"
                     else "DISPATCH_UNCONFIRMED",
@@ -201,8 +193,8 @@ def recover_verification_tasks(
             request = payload.get("request")
             if isinstance(request, dict):
                 reads.pop(request.get("request_id"), None)
-        elif isinstance(goal_id, str):
-            task = tasks.setdefault(goal_id, {"goal_id": goal_id})
+        elif isinstance(request_ref, str):
+            task = tasks.setdefault(request_ref, {"request_ref": request_ref})
             if kind == "verification_started":
                 task["state"] = "INTERRUPTED"
                 task["started"] = True
@@ -215,23 +207,23 @@ def recover_verification_tasks(
                 )
             elif kind == "verification_report_delivered":
                 task.setdefault("delivery_invocations", []).append(payload.get("invocation"))
-                delivered.add(goal_id)
+                delivered.add(request_ref)
             elif kind == "verification_status_delivered":
                 task.setdefault("status_delivery_invocations", []).append(payload.get("invocation"))
 
     current_reports = {
-        row["goal_id"] for row in (projection or {}).get("verification_reports", ())
+        row["request_ref"] for row in (projection or {}).get("verification_reports", ())
         if row["applicable"] and row["delivered"]
     }
-    for goal_id, operation in reads.values():
-        tasks[goal_id].setdefault("uncommitted_reads", []).append(operation)
-    for goal_id, task in tasks.items():
+    for request_ref, operation in reads.values():
+        tasks[request_ref].setdefault("uncommitted_reads", []).append(operation)
+    for request_ref, task in tasks.items():
         if task.get("report") is not None:
             task["report_applicability"] = (
-                "CURRENT" if goal_id in current_reports
+                "CURRENT" if request_ref in current_reports
                 else "HISTORICAL_OR_UNCHECKED"
             )
-        if budget is None or (lease := leases.get(goal_id)) is None:
+        if budget is None or (lease := leases.get(request_ref)) is None:
             continue
         if lease in budget.completed:
             if task["state"] == "ISSUED":

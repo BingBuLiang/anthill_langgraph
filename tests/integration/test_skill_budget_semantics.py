@@ -19,6 +19,9 @@ async def test_t17_t18_t20_gda_skill_optional_at_different_stages(tmp_path, load
                 return validate_scripted_turn(schema, payload, {"goal": {"symptoms": [{
                     "symptom_id": "s1", "description": "CE route is missing", "object_hints": ["CE"],
                 }]}})
+        async def propose_tools(self, role, instructions, messages, tools):
+            from native_tool_fixture import native_call, native_payload
+            payload = native_payload(messages)
             assert role == "diagnosis.general"
             self.general.append(payload)
             step = len(self.general)
@@ -36,7 +39,7 @@ async def test_t17_t18_t20_gda_skill_optional_at_different_stages(tmp_path, load
                 }}
             else:
                 action = {"kind": "ABSTAIN", "reason": "Further evidence needed"}
-            return schema.model_validate({"action": action})
+            return native_call(action.pop("kind").lower(), action.get("request", action))
 
     model = Model()
     app, _ = _app(tmp_path, model)

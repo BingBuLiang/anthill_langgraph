@@ -22,7 +22,6 @@ from anthill.case.scoping import initialize_scope
 from anthill.contracts.case import DiagnosisGoal, SymptomType, TaskContract
 from anthill.contracts.errors import TaskInterpretationError
 from anthill.contracts.scopes import ScopeReadiness
-from anthill.contracts.scoping import ScopingReturnResult
 from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.diagnosis.scoping.merge import (
     TaskInterpretationProposal, SymptomTypeAssignment, merge_interpretation,
@@ -33,12 +32,6 @@ _BGP_NODES = ("CLIENT", "CE", "ISP", "ORIGIN", "SERVER")
 _VRRP_NODES = ("CORE_SW_01", "CORE_SW_02", "AGG_SW_01")
 _OPERATIONS = frozenset({"READ_BGP_ROUTE", "READ_BGP_PEER_STATUS"})
 
-
-def test_scoping_return_result_preserves_long_summary():
-    payload = {"kind": "RETURN_RESULT", "summary": "证" * 2001, "unresolved": ["Peer state"]}
-    result = ScopingReturnResult.model_validate(payload)
-    assert isinstance(result, ScopingReturnResult)
-    assert result.summary == payload["summary"]
 
 
 def question(name: str) -> str:

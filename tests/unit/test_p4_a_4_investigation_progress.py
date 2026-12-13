@@ -27,6 +27,7 @@ def test_host_reports_local_read_quota_while_case_can_still_fund_other_assignmen
         wall_time_seconds=60, observation_operations={READ_CLI},
     )
     host = VerificationHost(
+        request=goal,
         case=case, active_scope=scope, diagnosis_revision=goal.diagnosis_revision,
         assignments={grant.assignment_ref: grant}, budget=budget, permissions=permission,
         capabilities=setup.capabilities, now=setup.now,

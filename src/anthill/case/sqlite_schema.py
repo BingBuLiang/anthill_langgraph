@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 """Current Case topology and formal communication. Previous Case schemas require their original Anthill version."""
 
 SCHEMA = """
@@ -20,20 +20,18 @@ SCHEMA = """
         message_id TEXT NOT NULL,
         primitive TEXT NOT NULL CHECK (primitive IN ('REQUEST', 'REPORT', 'HANDOFF')),
         sender_role TEXT NOT NULL,
-        sender_ref TEXT NOT NULL,
         receiver_role TEXT NOT NULL,
-        receiver_ref TEXT NOT NULL,
         invocation TEXT NOT NULL,
         call_id TEXT NOT NULL,
         correlation_ref TEXT,
         payload TEXT NOT NULL,
         PRIMARY KEY (case_id, message_id),
-        UNIQUE (case_id, sender_role, sender_ref, invocation, call_id, primitive)
+        UNIQUE (case_id, sender_role, invocation, call_id, primitive)
     );
     CREATE INDEX communication_by_recipient
-        ON communication_envelopes(case_id, receiver_role, receiver_ref, correlation_ref, primitive);
-    CREATE UNIQUE INDEX single_handoff_per_execution
-        ON communication_envelopes(case_id, sender_ref) WHERE primitive = 'HANDOFF';
+        ON communication_envelopes(case_id, receiver_role, correlation_ref, primitive);
+    CREATE UNIQUE INDEX single_handoff_per_case
+        ON communication_envelopes(case_id, sender_role) WHERE primitive = 'HANDOFF';
     CREATE UNIQUE INDEX single_report_per_request
         ON communication_envelopes(case_id, correlation_ref) WHERE primitive = 'REPORT';
     CREATE TABLE scopes (

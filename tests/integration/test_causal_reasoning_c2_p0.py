@@ -251,17 +251,20 @@ async def test_c2_p0_real_host(s5, tmp_path, slot, arm):
     [delivery] = rows("verification_report_delivered")
     feedback = p["feedback"]
     assignment = rows("verification_assignment")[0]
-    [target] = assignment["goal"]["target_bindings"]
-    assert assignment["goal"]["causal_scope"] == "ACTUAL_FAULT_CONTRIBUTION"
+    from anthill.contracts.communication import AgentEndpoint
+    db = SQLiteDomainStore(directory / "state.sqlite3", read_only=True)
+    with db.transaction(write=False) as tx:
+        [case_id] = tx.case_ids()
+        request = tx.communication(case_id, assignment["request_ref"],
+                                   receiver=AgentEndpoint(role="diagnosis.verifier"))
+    [target] = request.payload.model_dump(mode="json")["target_bindings"]
+    assert request.payload.causal_scope == "ACTUAL_FAULT_CONTRIBUTION"
     assert report["agent_reported"] and report["coverage"] == "FULL_MECHANISM"
     assert report["execution_outcome"] == "COMPLETED"
     assert report["assignment_ref"] == assignment["assignment_ref"]
     assert feedback["proposition"] == report["mechanism"] == target["mechanism"]
     assert report["target_ref"] == target["hypothesis"]["ref"]
     assert report["target_version"] == target["mechanism_version"] == 1
-    db = SQLiteDomainStore(directory / "state.sqlite3", read_only=True)
-    with db.transaction(write=False) as tx:
-        [case_id] = tx.case_ids()
     index = stored_material(db, case_id)
     assert set(report["basis_refs"]) == {index[hva_window["evidence_ref"]], index[rib(hva[1][1])["evidence_ref"]]}
     assert delivery["invocation"] == "diagnosis:2"

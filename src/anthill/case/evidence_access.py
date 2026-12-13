@@ -304,6 +304,7 @@ class EvidenceAccess:
         observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
         publish_evidence: Callable[[EvidenceRecord], None] | None = None,
         principal_confirmed_coverage: dict | None = None,
+        role_windows: dict[tuple[str, int, int], str] | None = None,
     ) -> None:
         self.store = store
         self.case = case
@@ -331,6 +332,7 @@ class EvidenceAccess:
         self.observation_is_fresh = observation_is_fresh
         self._substantive_receipts: set[str] = set()
         self._working_set: dict[str, tuple[int, int]] = {}
+        self._role_windows = role_windows
         self._working_plan: dict[str, tuple[Receipt, int, int]] = {}
         # Projection-local metadata, never a source of Evidence or delivery authority.
         self._recent_exploration: dict[tuple, int] = {}
@@ -1375,6 +1377,25 @@ class EvidenceAccess:
             return materialized[identity]
 
         original_windows = [(feedback, feedback.pop("windows", [])) for feedback in feedbacks]
+        if (self._role_windows and not self._access_sequence and self.allow_text
+                and not confirmed_only and capacity > 0):
+            # Another activation owns new credentials. Resume only previously visible
+            # ranges, rechecking current authorization, epoch and immutable identity.
+            supplied = {window["observation_id"] for _, windows in original_windows for window in windows}
+            for (oid, start, end), digest in self._role_windows.items():
+                if oid in supplied:
+                    continue
+                try:
+                    row, raw = self._require_current_stdout(oid)
+                    if raw.digest != digest or self._epoch(row) != "MATCH":
+                        continue
+                    if self.observation_is_fresh and not self.observation_is_fresh(row):
+                        continue
+                    state = self.prepare_handoff(oid, end, start=start)
+                except _ACCESS_ERRORS:
+                    continue
+                if state and state[0].get("windows"):
+                    original_windows.append(({"_projection_source": "HANDOFF"}, state[0]["windows"]))
         for feedback, original in original_windows:
             demand = list(original)
             source = feedback.pop("_projection_source", "ACCESS")
@@ -2056,6 +2077,12 @@ class EvidenceAccess:
                 del self._pending_projection[locator]
         self._visible_receipts = tuple(visible)
         self._working_set = visible
+        if self._role_windows is not None:
+            self._role_windows.clear()
+            for identity in visible:
+                receipt = self.receipts[identity]
+                if receipt.stream == "stdout" and receipt.epoch_match == "MATCH":
+                    self._role_windows[receipt.observation_id, receipt.start, receipt.end] = receipt.blob_digest
         self._working_plan.clear()
         self._projection_exploration.clear()
         self._projection_touches.clear()

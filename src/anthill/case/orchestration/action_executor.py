@@ -50,9 +50,6 @@ class DiagnosisActionExecutor:
         )
         mechanical = status == "REJECTED"
         if isinstance(action.root, SearchEvidenceAction) and session.access.exhausted_empty_search:
-            self.progress.note_stall(
-                action.root.model_dump(mode="json", exclude_none=True), "EMPTY_ARCHIVE_SEARCH"
-            )
             new_material = False
         elif new_material:
             self.progress.pending_evidence_progress = True

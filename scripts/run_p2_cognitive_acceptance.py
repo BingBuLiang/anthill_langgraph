@@ -474,7 +474,7 @@ def audit(directory, store, case, requests):
                 raise ValueError("The saved and confirmed REPORT could not be matched to GDA Wire")
             saved = report_events[ref]
             if any(saved[key] != delivered[key] for key in (
-                "goal_id", "assignment_ref", "coverage", "rationale", "execution_outcome",
+                "request_ref", "assignment_ref", "coverage", "rationale", "execution_outcome",
             )) or (saved["conclusion"] != delivered["status"]
                    or saved.get("basis_refs", []) != delivered["basis_refs"]
                    or saved.get("unresolved_conditions", []) != delivered["unresolved"]):
@@ -486,7 +486,7 @@ def audit(directory, store, case, requests):
     goals = by_kind.get("verification_requested", [])
     first_h = next((row for row in cognition if row["hypotheses"]), None)
     first_goal = next((row for row in by_kind.get("diagnosis_turn", ())
-                       if row.get("verification_goal")), None)
+                       if row.get("action", {}).get("kind") == "VERIFY_OPEN"), None)
     gda_rounds = {row["invocation"]: int(row["invocation"].split(":")[1]) + 1
                   for row in wire if row["role"] == "gda" and row["invocation"]}
     return {

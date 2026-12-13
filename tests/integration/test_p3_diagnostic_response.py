@@ -390,21 +390,16 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
 @pytest.mark.parametrize(("mode", "code"), [
     ("budget", "LLM_CALL_BUDGET_EXHAUSTED"),
     ("network_knowledge", "INVESTIGATION_BUDGET_EXHAUSTED"),
-    ("no_progress", "NO_PROGRESS"),
     ("role", "GDA_ROLE_CALL_LIMIT"),
     ("provider", "MODEL_AUTHENTICATION_FAILED"),
-    ("mechanical", "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"),
 ])
 async def test_execution_end_without_formal_response(tmp_path, monkeypatch, mode, code):
     import httpx
 
-    from anthill.case.orchestration.progress import ProgressAndStallTracker
     from anthill.case.orchestration.session import DiagnosisSession
     from anthill.contracts.enums import BudgetResource
     from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
-    if mode == "no_progress":
-        monkeypatch.setattr(ProgressAndStallTracker, "required_stop", lambda _: "NO_PROGRESS")
     if mode == "network_knowledge":
         start = DiagnosisSession.start
 
@@ -428,7 +423,7 @@ async def test_execution_end_without_formal_response(tmp_path, monkeypatch, mode
             return completion(content=SCOPING)
         if mode == "provider":
             return httpx.Response(401, json={"error": {"message": "Controlled SDK failure."}})
-        if mode in {"no_progress", "network_knowledge", "mechanical"}:
+        if mode == "network_knowledge":
             return tools_reply("respond", {
                 "decision": "partial", "summary": "The cause is unknown.", "unresolved": ["Cause."],
             })
@@ -443,10 +438,9 @@ async def test_execution_end_without_formal_response(tmp_path, monkeypatch, mode
     result, store = await run_case(tmp_path, monkeypatch, provider, quotas=quotas)
     assert result.diagnosis_result is None and result.diagnostic_decision is None
     assert result.status.value == ("FAILED" if mode == "provider" else "STOPPED")
-    if mode in {"network_knowledge", "no_progress"}:
+    if mode == "network_knowledge":
         assert result.termination["trigger"] == code
         assert result.termination["terminal_response"] == "rejected"
-        code = "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
     assert result.termination["stop_code"] == code
     assert "supporting_spans" not in result.investigation_snapshot
     recovered = recover_diagnosis_trace(store, result.case_id)
@@ -460,7 +454,7 @@ async def test_connection_failure_preserves_terminal_rejection(tmp_path, monkeyp
 
     from anthill.case.orchestration.progress import ProgressAndStallTracker
 
-    monkeypatch.setattr(ProgressAndStallTracker, "required_stop", lambda _: "NO_PROGRESS")
+    monkeypatch.setattr(ProgressAndStallTracker, "required_stop", lambda _: "INVESTIGATION_BUDGET_EXHAUSTED")
     seen = []
 
     def provider(request):
@@ -479,7 +473,7 @@ async def test_connection_failure_preserves_terminal_rejection(tmp_path, monkeyp
     assert seen[-1]["admission_feedback"]["available_responses"] == ["partial", "abstain"]
     assert result.diagnostic_decision is None
     for stop in (result.termination, recover_diagnosis_trace(store, result.case_id)["termination"]):
-        assert stop["trigger"] == "NO_PROGRESS"
+        assert stop["trigger"] == "INVESTIGATION_BUDGET_EXHAUSTED"
         assert stop["stop_code"] == "APIConnectionError"
         assert stop["interaction_error"] == "PARTIAL_SUBSTANTIVE_BASIS_REQUIRED"
         assert stop["terminal_action"] == "PARTIAL"
@@ -487,7 +481,7 @@ async def test_connection_failure_preserves_terminal_rejection(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("owners", [("HOST",), ("INVESTIGATION",), ("AGENT", "HOST")])
-async def test_admission_charges_only_mechanical_errors(tmp_path, monkeypatch, owners):
+async def test_admission_feedback_preserves_investigation(tmp_path, monkeypatch, owners):
     from anthill.case.orchestration import turn_admission
 
     original = turn_admission.admit_response
@@ -519,10 +513,5 @@ async def test_admission_charges_only_mechanical_errors(tmp_path, monkeypatch, o
     counts = [row for row in events(result, "diagnosis_correction") if "detail" in row]
     if "HOST" in owners:
         assert "cannot resolve" in attempts[1]["admission_feedback"]["resubmission"]
-    if "AGENT" in owners:
-        assert [row["consecutive_rejections"] for row in counts] == [1, 2, 3]
-        assert counts[-1]["repeated"]
-        assert attempts[-1]["final_turn"]
-    else:
-        assert [row["consecutive_rejections"] for row in counts] == [0] * 6
-        assert all("observe" in row["available_tools"] and not row["final_turn"] for row in attempts)
+    assert [row["consecutive_rejections"] for row in counts] == list(range(1, len(attempts)))
+    assert all("observe" in row["available_tools"] and not row["final_turn"] for row in attempts)

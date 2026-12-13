@@ -1,4 +1,4 @@
-"""Track material progress and stalled investigative actions."""
+"""Track material progress for diagnostics."""
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -21,16 +21,12 @@ from anthill.network.context import semantic_attributes
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 from anthill.network.topology_query import TopologySelection
 
-MAX_NO_PROGRESS = 3
 
 
 @dataclass
 class ProgressAndStallTracker:
     session: DiagnosisSession
     relation_projection: Callable[[], TopologySelection]
-    stalled_actions: dict[tuple[str, str], dict[str, JsonValue]] = field(default_factory=dict)
-    stalled_devices: tuple[str, ...] = ()
-    consecutive_stalls: int = 0
     no_progress: int = 0
     pending_evidence_progress: bool = False
     # The Assignment outcome is kept until final preparation determines whether
@@ -40,79 +36,8 @@ class ProgressAndStallTracker:
     known_gaps: set[tuple[int, str]] = field(default_factory=set)
     known_context: set[tuple[str, str]] = field(default_factory=set)
     known_knowledge: set[tuple[object, ...]] = field(default_factory=set)
-    replanning_used: bool = False
     round_invocation: str | None = None
     last_round: dict[str, JsonValue] = field(default_factory=dict)
-
-    def stall_scope(self) -> str:
-        session = self.session
-        return dumps(
-            [session.case.task.revision, session.scope.revision,
-             session.epochs.config_epoch, session.epochs.state_epoch]
-        )
-
-    def stall_key(self, identity: dict[str, JsonValue]) -> tuple[str, str]:
-        return self.stall_scope(), dumps(identity, sort_keys=True)
-
-    def activity_devices(self, identity: dict[str, JsonValue]) -> tuple[str, ...]:
-        session = self.session
-        ids = identity.get("observation_ids")
-        device = identity.get("device")
-        return (
-            (device,)
-            if isinstance(device, str)
-            else tuple(
-                sorted(
-                    {
-                        obs.device
-                        for obs in session.committed_observations
-                        if isinstance(ids, list) and obs.observation_id in ids
-                    }
-                )
-            )
-        )
-
-    def note_stall(self, identity: dict[str, JsonValue], reason: str) -> dict[str, JsonValue]:
-        session = self.session
-        devices = self.activity_devices(identity)
-        self.consecutive_stalls = (
-            self.consecutive_stalls + 1 if devices == self.stalled_devices else 1
-        )
-        self.stalled_devices = devices
-        record = self.stalled_actions.setdefault(
-            self.stall_key(identity),
-            {"request": identity, "reason": reason},
-        )
-        session.trace.append(
-            "diagnosis_investigation_stalled",
-            {
-                **record,
-                "devices": list(devices),
-                "consecutive_stalls": self.consecutive_stalls,
-            },
-        )
-        return record
-
-    def stall_alternatives(self) -> list[str]:
-        session = self.session
-        if self.consecutive_stalls < 2 or not self.stalled_devices:
-            return []
-        return sorted(
-            session.readable_devices()
-            - set(self.stalled_devices),
-        )
-
-    def stall_guidance(self) -> str:
-        if self.stall_alternatives():
-            return (
-                "Stop retrying these devices. Switch to an authorized alternative on the "
-                "investigated path, such as an evidence-backed next hop. If none is relevant, "
-                "report the gap and use ABSTAIN when it blocks the diagnosis."
-            )
-        return (
-            "Do not retry the listed actions. Use a different authorized device or a new read, "
-            "search term, or archive window that can answer the remaining question."
-        )
 
     def trusted_context(
         self, *,
@@ -242,15 +167,4 @@ class ProgressAndStallTracker:
         return None
 
     def required_stop(self) -> str | None:
-        return self.hard_stop() or ("NO_PROGRESS" if self.no_progress >= MAX_NO_PROGRESS else None)
-
-    def begin_replanning(self, paths: list[str], invocation: str) -> bool:
-        if self.replanning_used or not paths:
-            return False
-        self.replanning_used = True
-        self.session.trace.append("diagnosis_replanning", {
-            "invocation": invocation,
-            "reason": "NO_PROGRESS", "consecutive_no_progress": self.no_progress,
-            "conditional_paths": list[JsonValue](paths),
-        })
-        return True
+        return self.hard_stop()

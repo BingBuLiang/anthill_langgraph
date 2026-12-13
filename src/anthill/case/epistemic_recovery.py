@@ -17,7 +17,7 @@ from anthill.case.orchestration.epistemic_state import (
     EpistemicState,
 )
 from anthill.case.orchestration.report_admission import (
-    committed_report, hypothesis_report_pin, independent_report_gate, matches_assignment, native_report_action,
+    committed_report, hypothesis_report_pin, independent_report_gate, matches_assignment, verification_request, native_report_action,
     report_assignment_started,
     report_audit, report_is_current, report_delivery_record_matches,
 )
@@ -124,17 +124,17 @@ def recover_epistemic_projection(
             )
             checkpoint = EpistemicCommit.model_validate(raw_commit)
             assignment = checkpoint.assignment
-            if assignment.goal.case_id != case_id:
+            if assignment.granted_scope.case_id != case_id:
                 raise ContractViolation("EPISTEMIC_CROSS_CASE_REFERENCE")
             if not report_assignment_started(events[:index - 1], assignment):
                 raise ContractViolation("EPISTEMIC_ASSIGNMENT_NOT_STARTED")
-            if report is not None and (report.case_id, report.goal_id, report.assignment_ref) != (
-                case_id, assignment.goal.goal_id, assignment.assignment_ref,
+            if report is not None and (report.case_id, report.request_ref, report.assignment_ref) != (
+                case_id, assignment.request_ref, assignment.assignment_ref,
             ):
                 raise ContractViolation("EPISTEMIC_REPORT_IDENTITY_MISMATCH")
             if report is not None and report.report_ref:
                 if (
-                    not matches_assignment(report, assignment)
+                    not matches_assignment(report, assignment, verification_request(tx, assignment))
                     or report.scope_revision != assignment.granted_scope.revision
                     or report.task_revision != checkpoint.task.revision
                     or not report_assignment_started(events[:index - 1], assignment)

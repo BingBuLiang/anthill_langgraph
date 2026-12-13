@@ -1,4 +1,4 @@
-"""VerificationGoal is intent; Host-issued VerificationAssignment is execution authority.
+"""VerificationRequestPayload is intent; Host-issued VerificationAssignment is execution authority.
 
 Contracts are frozen Pydantic records; enforcement still belongs to the trusted Host,
 Case budget ledger, and Gateway. A deserialized assignment is never proof of authority.
@@ -36,15 +36,13 @@ class VerificationPurpose(StrEnum):
     RESOLVE_CONTRADICTION = "RESOLVE_CONTRADICTION"
 
 
-def _validate_goal_fields(
+def _validate_request_fields(
     *,
     purpose: VerificationPurpose,
     hypothesis_refs: tuple[str, ...],
     object_refs: tuple[str, ...],
     evidence_refs: tuple[str, ...],
     span_refs: tuple[str, ...],
-    parent_goal_ref: str | None,
-    goal_id: str | None = None,
 ) -> None:
     for name, refs in (
         ("hypothesis_refs", hypothesis_refs),
@@ -57,11 +55,6 @@ def _validate_goal_fields(
                 "diagnosis_duplicate_goal_ref", "Use unique refs in this field.",
                 {"field": name},
             )
-    if goal_id is not None and parent_goal_ref == goal_id:
-        raise PydanticCustomError(
-            "diagnosis_self_parent_goal", "A goal must not reference itself as its parent.",
-            {"field": "parent_goal_ref"},
-        )
     if (
         purpose
         in {
@@ -86,11 +79,6 @@ def _validate_goal_fields(
         )
 
 
-class _VerificationCoverage(StrictModel):
-    conclusion_scope: Ref | None = None
-    causal_scope: CausalScope | None = None
-    verification_scope: VerificationScope = "PREMISE_ONLY"
-
 class VerificationTargetBinding(StrictModel):
     hypothesis: BoundRef
     mechanism_version: int = Field(ge=1)
@@ -98,72 +86,17 @@ class VerificationTargetBinding(StrictModel):
     fault_targets: tuple[Ref, ...]
 
 
-class VerificationGoalProposal(_VerificationCoverage):
-    """Verification intent and selected targets. The Host binds IDs and authority."""
+class VerificationRequestPayload(StrictModel):
+    """Host-bound content of the formal verification REQUEST."""
 
+    conclusion_scope: Ref | None = None
+    causal_scope: CausalScope | None = None
+    verification_scope: VerificationScope = "PREMISE_ONLY"
+
+    kind: Literal["VERIFICATION"] = "VERIFICATION"
     targets: tuple[InvestigationTarget, ...] = Field(default=(), max_length=4)
-    question: str = Field(min_length=1)
-    purpose: VerificationPurpose = VerificationPurpose.CONFIRM_MECHANISM
-    hypothesis_refs: tuple[Ref, ...] = ()
-    hypothesis_bindings: tuple[BoundRef, ...] = ()
-    target_bindings: tuple[VerificationTargetBinding, ...] = ()
-    object_refs: tuple[Ref, ...] = ()
-    span_refs: tuple[Ref, ...] = Field(default=(), max_length=8)
-    evidence_refs: tuple[Ref, ...] = ()
-    reference_cues: tuple[Ref, ...] = Field(default=(), max_length=12)
-    expected_decision_impact: str = Field(
-        default="Determine whether the targeted hypothesis mechanism holds.",
-        min_length=1,
-    )
-    parent_goal_ref: Ref | None = None
 
-    @model_validator(mode="after")
-    def validate_purpose_and_refs(self) -> "VerificationGoalProposal":
-        _validate_goal_fields(
-            purpose=self.purpose,
-            hypothesis_refs=self.hypothesis_refs,
-            object_refs=self.object_refs,
-            evidence_refs=self.evidence_refs,
-            span_refs=self.span_refs,
-            parent_goal_ref=self.parent_goal_ref,
-        )
-        return self
-
-    def bind(
-        self,
-        *,
-        goal_id: str,
-        case_id: str,
-        diagnosis_revision: int,
-        requested_scope_ref: str,
-    ) -> "VerificationGoal":
-        """Bind Host-owned identity, case, scope, and revision into a full VerificationGoal."""
-        return VerificationGoal(
-            goal_id=goal_id,
-            case_id=case_id,
-            diagnosis_revision=diagnosis_revision,
-            question=self.question,
-            purpose=self.purpose,
-            requested_scope_ref=requested_scope_ref,
-            hypothesis_refs=self.hypothesis_refs,
-            hypothesis_bindings=self.hypothesis_bindings,
-            target_bindings=self.target_bindings,
-            object_refs=self.object_refs,
-            span_refs=self.span_refs,
-            evidence_refs=self.evidence_refs,
-            reference_cues=self.reference_cues,
-            expected_decision_impact=self.expected_decision_impact,
-            parent_goal_ref=self.parent_goal_ref,
-            conclusion_scope=self.conclusion_scope,
-            causal_scope=self.causal_scope,
-            verification_scope=self.verification_scope,
-        )
-
-
-class VerificationGoal(_VerificationCoverage):
-    """Agent-proposed verification QUESTION, never a permission grant."""
-
-    goal_id: Ref
+    request_ref: Ref
     case_id: Ref
     diagnosis_revision: int = Field(strict=True, ge=0)
     question: str = Field(min_length=1)
@@ -179,7 +112,6 @@ class VerificationGoal(_VerificationCoverage):
     evidence_refs: tuple[Ref, ...] = ()
     reference_cues: tuple[Ref, ...] = Field(default=(), max_length=12)
     expected_decision_impact: str = Field(min_length=1)
-    parent_goal_ref: Ref | None = None
     mechanism_subject: Ref | None = None
     mechanism_statement: Ref | None = None
     mechanism_version: int | None = Field(default=None, ge=1)
@@ -187,7 +119,7 @@ class VerificationGoal(_VerificationCoverage):
 
     @property
     def subject_ref(self) -> str:
-        return self.mechanism_subject or self.goal_id
+        return self.mechanism_subject or self.request_ref
 
     @property
     def proposition(self) -> str:
@@ -195,15 +127,13 @@ class VerificationGoal(_VerificationCoverage):
 
 
     @model_validator(mode="after")
-    def validate_purpose_and_refs(self) -> "VerificationGoal":
-        _validate_goal_fields(
+    def validate_purpose_and_refs(self) -> "VerificationRequestPayload":
+        _validate_request_fields(
             purpose=self.purpose,
             hypothesis_refs=self.hypothesis_refs,
             object_refs=self.object_refs,
             evidence_refs=self.evidence_refs,
             span_refs=self.span_refs,
-            parent_goal_ref=self.parent_goal_ref,
-            goal_id=self.goal_id,
         )
         return self
 
@@ -230,7 +160,7 @@ class LocalBudgetGrant(StrictModel):
 
 
 class VerificationAssignment(StrictModel):
-    """Host 签发的 VerificationGoal 执行委派。
+    """Host 签发的 VerificationRequestPayload 执行委派。
 
     定义 Verifier 可以调查什么、使用什么能力、
     消耗多少资源，以及委派的有效期限。
@@ -242,7 +172,8 @@ class VerificationAssignment(StrictModel):
     assignment_ref: Ref
 
     # 验证目标
-    goal: VerificationGoal
+    request_ref: Ref
+    diagnosis_revision: int = Field(strict=True, ge=0)
 
     # Host 批准的实际调查范围
     granted_scope: InvestigationScope
@@ -266,8 +197,8 @@ class VerificationAssignment(StrictModel):
     @model_validator(mode="after")
     def verify_local_consistency(self) -> "VerificationAssignment":
 
-        if self.goal.case_id != self.granted_scope.case_id:
-            raise ValueError("scope belongs to a different case")
+
+
         if not self.cli_capture_commands.keys() <= self.granted_scope.devices:
             raise ValueError("CLI capture devices must belong to the assignment")
         if self.cli_capture_commands and "READ_CLI" not in self.observation_operations:
@@ -394,13 +325,11 @@ class InvestigationFeedback(StrictModel):
 
 
 class InvestigationProgress(StrictModel):
-    stop_reason: Ref | None = None
     recent_changes: tuple[Ref, ...] = ()
     acquisition_directions: tuple[InvestigationFeedback, ...] = ()
     feedback: tuple[InvestigationFeedback, ...] = ()
     completed_cycles: int = 0
     material_progress_cycles: int = 0
-    consecutive_no_progress: int = 0
     repeated_actions: int = 0
     unavailable_actions: int = 0
     observation_reuses: int = 0
@@ -415,7 +344,7 @@ class InvestigationProgress(StrictModel):
 class VerificationReport(StrictModel):
     """Host terminal record. Goal coverage and current Agent judgment are independent."""
 
-    goal_id: Ref
+    request_ref: Ref
     case_id: Ref
     assignment_ref: Ref
     report_ref: Ref | None = None

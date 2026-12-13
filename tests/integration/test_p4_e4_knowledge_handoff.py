@@ -133,9 +133,7 @@ async def test_authorized_config_assertions_and_partial_handoff(tmp_path, monkey
     assert rounds == (6 if unsafe_return else 4), events(result, 'scoping_turn')
     writes = events(result, "scoping_structural_assertion_committed")
     assert len(writes) == (1 if unsafe_return else 2)
-    assert result.context_pack.scoping_result.stop_reason == (
-        "RETURN_RESULT_ASSISTED" if unsafe_return else "RETURN_RESULT"
-    )
+    assert result.context_pack.scoping_result.stop_reason == "SUBMITTED"
     if unsafe_return:
         assert any((row.get("code") or "").startswith("SCOPING_HANDOFF_")
                    for row in events(result, "scoping_tool_result"))

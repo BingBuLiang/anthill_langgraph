@@ -120,20 +120,6 @@ class DiagnosisReadCoordinator:
             row.raw_archive_status == "FAILED" for row in session.committed_observations
         )
 
-    @staticmethod
-    def read_identity(
-        request: DiagnosisReadProposal | CliReadProposal,
-    ) -> dict[str, JsonValue]:
-        device = request.device.upper()
-        if isinstance(request, CliReadProposal):
-            return {"device": device, "command": request.command.strip()}
-        return {
-            "device": device,
-            "operation": request.operation,
-            "scope": request.scope.model_dump(mode="json"),
-            "args": request.args,
-        }
-
     def prepare_read(
         self,
         proposal: DiagnosisReadProposal,
@@ -582,10 +568,6 @@ class DiagnosisReadCoordinator:
             # A committed prefix is still a first presentation candidate. The
             # full-output digest remains the separate novelty/progress signal.
             session.observe_window_pins.append(source.observation_id)
-        if feedback.status is ObservationStatus.PERMISSION_DENIED:
-            self.progress.note_stall(self.read_identity(proposal), "PERMISSION_DENIED")
-        else:
-            self.progress.consecutive_stalls = 0
         if not defer_progress:
             self.progress.record_progress(
                 outcome=(

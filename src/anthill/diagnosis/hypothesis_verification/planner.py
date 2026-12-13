@@ -12,6 +12,8 @@ from uuid import uuid4
 from pydantic import JsonValue
 from pydantic_core import to_json
 
+from anthill.contracts.communication import ReportEnvelope, VerificationReportPayload
+from anthill.diagnosis.agents.turns import RoleSession, invoke_native
 from anthill.case.references import ReferenceIssue
 from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.case import ReportedSymptom
@@ -30,7 +32,7 @@ from anthill.contracts.goals import (
     ReportVerification,
     VerificationAction,
     VerificationAssignment,
-    VerificationGoal,
+    VerificationRequestPayload,
     VerificationReferenceIssue,
     VerificationReport,
 )
@@ -51,7 +53,6 @@ from anthill.diagnosis.agents.structured import (
     NativeHistoryBatch,
     StructuredModel,
     VerificationModelCall,
-    invoke_with_delivery,
     verification_model_call,
 )
 from anthill.diagnosis.agents.validation import bounded_issues
@@ -81,7 +82,7 @@ class PlannerExhausted(Exception):
 
 class VerificationPlanner(Protocol):
     async def propose_next(
-        self, goal: VerificationGoal, progress: VerificationProgress
+        self, goal: VerificationRequestPayload, progress: VerificationProgress
     ) -> VerificationAction | VerificationReport: ...
 
 
@@ -95,6 +96,7 @@ class ModelVerificationPlanner:
         context: ContextPack,
         *,
         record: Callable[[str, dict[str, JsonValue]], None],
+        role_session: RoleSession | None = None,
         capabilities: CapabilityRegistry | None = None,
         evidence_delivered: Callable[[dict, tuple[dict, ...], str], None] = lambda *_: None,
         evidence_prepare: Callable[
@@ -127,6 +129,7 @@ class ModelVerificationPlanner:
         if structured_retries < 0:
             raise ValueError("structured_retries must be non-negative")
         self._model = model
+        self.role_session = role_session or RoleSession()
         self._assignment = assignment
         self._read_capabilities = capabilities
         role = AgentRoleRegistry.from_package().get("diagnosis.verifier")
@@ -187,6 +190,7 @@ class ModelVerificationPlanner:
             return {}
         record = (self._archive.append(kind, binding, payload) if self._archive is not None
                   else {"status": "UNAVAILABLE"})
+        self.role_session.remember(kind, invocation, payload, record)
         self._record("verification_interaction_" + kind, {**binding, "record": record})
         if record["status"] not in {"SAVED", "SAVED_WITH_OMISSION"}:
             raise self._fail_archive()
@@ -315,32 +319,31 @@ class ModelVerificationPlanner:
             self._record_outcome(self._pending_invocation, call_id, result)
 
     async def propose_next(
-        self, goal: VerificationGoal, progress: VerificationProgress
+        self, goal: VerificationRequestPayload, progress: VerificationProgress
     ) -> VerificationAction | VerificationReport:
         if self._archive_failure is not None:
             raise self._archive_failure
         if self._require_private_history and self._archive is None:
             self._record("verification_interaction_archive_unavailable", {"assignment_ref": self._actor})
             raise self._fail_archive()
-        if (goal.case_id, goal.goal_id) != (
-            self._assignment.goal.case_id, self._assignment.goal.goal_id,
+        if (goal.case_id, goal.request_ref) != (
+            self._assignment.granted_scope.case_id, self._assignment.request_ref,
         ):
             raise ValueError("Goal mismatch")
-        goal = self._assignment.goal
         corrections: dict[str, str] = {}
         correction = ""
         transport_retried = False
         actual_calls = 0
         confirmed = False
         binding = {
-            "case_id": goal.case_id, "goal_id": goal.goal_id,
+            "case_id": goal.case_id, "request_ref": goal.request_ref,
             "assignment_ref": self._assignment.assignment_ref, "round": progress.rounds,
         }
         dispatch_tools = getattr(self._model, "propose_tools", None)
         if dispatch_tools is None:
             raise ModelCallFailed("MODEL_TOOLS_UNSUPPORTED", code="MODEL_TOOLS_UNSUPPORTED")
         try:
-            def prepare() -> object:
+            def prepare() -> list[dict]:
                 self._authorize_model_call()
                 if self._refresh_context is not None:
                     refreshed = self._refresh_context()
@@ -349,7 +352,20 @@ class ModelVerificationPlanner:
                             update={"skill_feedback": self._context.skill_feedback},
                         )
                     self._context = refreshed
-                payload = self._payload(goal, progress)
+                payload = {**self.role_session.project(), **self._payload(goal, progress)}
+                # Advertise only the scope of our own prior reports for the currently
+                # authorized candidate. Re-evaluate each new request independently.
+                targets = {row.hypothesis.ref for row in goal.target_bindings}
+                prior_scopes = [
+                    {"ref": item.target_ref, "mechanism_version": item.target_version,
+                     "coverage": item.coverage}
+                    for envelope in self.role_session.messages.values()
+                    if isinstance(envelope, ReportEnvelope)
+                    and isinstance(item := envelope.payload, VerificationReportPayload)
+                    and item.target_ref in targets
+                ]
+                if prior_scopes:
+                    payload["previous_verification_scopes"] = prior_scopes[-8:]
                 payload["available_tools"] = sorted(exposed)
                 if "observe" not in exposed:
                     for capability in payload["context"].get("available_capabilities", ()):
@@ -426,13 +442,12 @@ class ModelVerificationPlanner:
                 exposed = exposed_tools(tools)
                 correction = self._correction_text(corrections)
                 call = VerificationModelCall(
-                    call_id=f"llm:{uuid4().hex}", case_id=goal.case_id, goal_id=goal.goal_id,
+                    call_id=f"llm:{uuid4().hex}", case_id=goal.case_id, request_ref=goal.request_ref,
                     assignment_ref=self._assignment.assignment_ref, round=progress.rounds,
                     attempt=attempt, prepare=prepare, on_dispatch=dispatch,
                     instructions=lambda: self._instructions,
                     correction_bytes=len(correction.encode()),
                 )
-                instructions = ""
                 previous = self._current
                 previous_invocation = self._current_invocation
                 previous_dependencies = dict(self._dependencies[previous_invocation]) if previous_invocation else {}
@@ -512,22 +527,16 @@ class ModelVerificationPlanner:
                 rejected: dict[str, dict] = {}
                 try:
                     admitted_report = None
-                    messages = []
-                    if not getattr(self._model, "manages_verification_dispatch", False):
-                        messages = delivery.prepare_native_current(prepare())
-                        if delivery.prepare is not None:
-                            messages = delivery.prepare(messages, lambda _: True)
-                        instructions = call.instructions()
-                        messages = delivery.render(messages)
-                        delivery.check_wire_authority(messages)
-                        delivery.record_wire(messages)
+                    def charge_dispatch() -> None:
                         dispatch()
                         call.dispatched = True
-                        delivery.dispatch(messages)
-                    response = await invoke_with_delivery(
-                        dispatch_tools("diagnosis.verifier", instructions, messages, tools),
-                        delivery, messages,
-                        managed=getattr(self._model, "manages_model_delivery", False), native=True,
+
+                    prepare_here = not getattr(self._model, "manages_verification_dispatch", False)
+                    response = await invoke_native(
+                        delivery, prepare() if prepare_here else [],
+                        lambda wire: dispatch_tools("diagnosis.verifier", call.instructions() if prepare_here else "", wire, tools),
+                        managed=getattr(self._model, "manages_model_delivery", False),
+                        prepare=prepare_here, before_dispatch=charge_dispatch,
                     )
                     calls = tool_calls(response)
                     observes = any(row["function"]["name"] == "observe" for row in calls)
@@ -584,7 +593,11 @@ class ModelVerificationPlanner:
                     action = self.take_pending_action()
                     assert action is not None
                 except ModelCallFailed as failure:
-                    if self._pending_invocation == call.call_id:
+                    if failure.code == "MODEL_TOOL_RESPONSE_TRUNCATED":
+                        self._pending_message = self._pending_invocation = None
+                        self._current = ()
+                        self._current_invocation = None
+                    elif self._pending_invocation == call.call_id:
                         if self._archive_failure is None and delivery.confirmed:
                             self._reject_response(failure, rejected)
                         self.finish_batch("VERIFICATION_RESPONSE_NOT_CONFIRMED")
@@ -700,7 +713,7 @@ class ModelVerificationPlanner:
                 stage="TOOL_ARGUMENT_VALIDATION",
             ) from None
 
-    def _payload(self, goal: VerificationGoal, progress: VerificationProgress) -> dict[str, object]:
+    def _payload(self, goal: VerificationRequestPayload, progress: VerificationProgress) -> dict[str, object]:
         cli_only = (
             self._assignment.observation_operations == {"READ_CLI"}
         )
@@ -738,7 +751,7 @@ class ModelVerificationPlanner:
                 constraints.pop("denied_config_sections", None)
             context.get("evidence_access_options", {}).pop("remaining", None)
         goal_view = goal.model_dump(mode="json", exclude={
-            "case_id", "goal_id", "diagnosis_revision", "scope_revision",
+            "case_id", "request_ref", "kind", "targets", "diagnosis_revision", "scope_revision",
             "mechanism_subject", "mechanism_revision", "mechanism_statement", "hypothesis_bindings", "target_bindings",
             "requested_scope_ref", "question", "hypothesis_refs",
         })

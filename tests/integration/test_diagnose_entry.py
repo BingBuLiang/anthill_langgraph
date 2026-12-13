@@ -506,31 +506,36 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
             calls.append(role)
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {"seed_hints": ["CE"]})
+            raise AssertionError(role)
+
+        async def propose_tools(self, role, instructions, messages, tools):
+            from native_tool_fixture import native_action, native_payload
+            payload = native_payload(messages)
+            calls.append(role)
 
             assert role == "diagnosis.general"
             revision = payload["diagnosis_revision"]
             context = payload["context_pack"]
             scope = context["investigation_scope"]
             assert not scope["protocol_domains"]
-            state = {}
             if revision in {1, 3, 4}:
                 evidence_refs = [row["evidence_id"] for key in ("evidence_summary", "materials")
                                  for row in context.get(key, ()) if row.get("evidence_id")]
                 if revision != 4:
                     assert evidence_refs
                 dependency = {1: "ISP", 3: "ORIGIN", 4: "CLIENT"}[revision]
-                return validate_scripted_turn(schema, payload, {**state, "action": {
+                return native_action({
                     "kind": "REVISE_SCOPE",
                     "proposed_targets": [{"device": dependency}],
                     "rationale": "Compare the selected route with the upstream hop.",
                     "supporting_evidence_refs": evidence_refs,
-                }})
+                })
             if revision == 2 and restrict:
                 assert "OUTSIDE_AUTHORIZED_SCOPE" in payload["feedback"]
-                return validate_scripted_turn(schema, payload, {**state, "action": {"kind": "ABSTAIN", "reason": "Upstream access is restricted."}})
+                return native_action({"kind": "ABSTAIN", "reason": "Upstream access is restricted."})
             if revision == 5:
                 assert "SCOPE_PIVOT" in payload["feedback"]
-                return validate_scripted_turn(schema, payload, {**state, "action": {"kind": "ABSTAIN", "reason": "Pivot budget is exhausted."}})
+                return native_action({"kind": "ABSTAIN", "reason": "Pivot budget is exhausted."})
             device = "CE" if revision == 0 else "ISP"
             if device == "ISP":
                 assert set(scope["observation_targets"]) == {"CE", "ISP"}
@@ -538,7 +543,7 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
                 fake_docker.scenario_path.write_text(json.dumps(data), encoding="utf-8")
             else:
                 assert scope["observation_targets"] == ["CE"]
-            return validate_scripted_turn(schema, payload, {**state, "action": {
+            return native_action({
                 "kind": "READ_NETWORK",
                 "request": {
                     "device": device, "operation": "READ_BGP_ROUTE",
@@ -546,7 +551,7 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
                     "args": {"prefix": PREFIX},
                     "purpose": "Compare the selected route at this hop.",
                 },
-            }})
+            })
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
@@ -667,10 +672,15 @@ async def test_p0a_direct_read_guards_and_feedback(
             roles.append(role)
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {"seed_hints": ["CE"]})
+            raise AssertionError(role)
+
+        async def propose_tools(self, role, instructions, messages, tools):
+            from native_tool_fixture import native_action, native_payload, native_call
+            payload = native_payload(messages)
+            roles.append(role)
             assert role == "diagnosis.general"
             rev = payload["diagnosis_revision"]
             context = payload["context_pack"]
-            turn = {}
             if rev == 0:
                 if mode == "out-of-focus-excluded":
                     assert device not in context["investigation_scope"]["observation_targets"]
@@ -682,8 +692,8 @@ async def test_p0a_direct_read_guards_and_feedback(
                             current = tx.get(case_id)
                             tx.replace(current.advance(CaseStatus.RUNNING), current.revision)
                             concurrent_revisions.append(current.revision + 1)
-                    return validate_scripted_turn(schema, payload, turn | {"action": {
-                        "kind": "CONCLUDE", "summary": "No grounded basis.",
+                    return native_call("respond", {
+                        "decision": "complete", "summary": "No grounded basis.",
                         "selected": [{
                             "hypothesis": "hyp:missing", "reports": [],
                             "anchor": {
@@ -692,26 +702,26 @@ async def test_p0a_direct_read_guards_and_feedback(
                             },
                         }],
                         "explained_symptoms": ["Unproven."], "basis": ["ev:missing"],
-                    }})
+                    })
                 if mode == "deadline":
                     self.deadline_expired = True
                 action_payload = {"kind": "READ_NETWORK", "request": read}
-                return validate_scripted_turn(schema, payload, turn | {"action": action_payload})
+                return native_action(action_payload)
 
             if mode == "invalidated-resample" and rev == 1:
                 assert context.get("read_feedback") is not None
                 for ref in context["read_feedback"].get("evidence_refs"):
                     ledger.mark_invalid(ref, "source version superseded")
-                return schema.model_validate({"action": {"kind": "READ_NETWORK", "request": {
+                return native_action({"kind": "READ_NETWORK", "request": {
                     **read, "refresh_reason": "The prior capture was invalidated.",
-                }}})
+                }})
             if mode in {"unreachable", "timeout"}:
                 assert context.get("read_feedback") is not None
                 expected_execution = "TIMED_OUT" if mode == "timeout" else "FAILED"
                 assert context["read_feedback"].get("status") == expected_execution
                 assert context["read_feedback"].get("error_code") == reason
                 assert not context["read_feedback"].get("evidence_refs")
-            return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "ABSTAIN", "reason": "The remaining cause is unknown."}})
+            return native_action({"kind": "ABSTAIN", "reason": "The remaining cause is unknown."})
 
     allowed_ops = {"READ_BGP_ROUTE"} if mode != "denied-operation" else {"READ_DEVICE_CONFIG"}
     policy = HostPolicy(
@@ -789,6 +799,15 @@ async def test_p0a_direct_read_guards_and_feedback(
         assert not observations and not reads and not evidence
         assert budget.used.get(BudgetResource.NETWORK_READ, 0) == 0
     if mode not in failures and reason:
+        if mode == "deadline":
+            assert any(item.get("code") == "LLM_CASE_DEADLINE" and not item["executed"]
+                       for event in result.diagnosis_trace if event["kind"] == "native_tool_batch"
+                       for item in event["payload"]["results"])
+            return
+        if mode == "no-network-budget":
+            assert any(event["kind"] == "diagnosis_correction" and "TOOL_NOT_EXPOSED" in str(event["payload"])
+                       for event in result.diagnosis_trace)
+            return
         (rejected,) = [
             event["payload"] for event in result.diagnosis_trace
             if event["kind"] == "diagnosis_turn_rejected"
@@ -832,18 +851,20 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
             assert isinstance(payload, dict)
             if role == "diagnosis.scoping":
                 return validate_scripted_turn(schema, payload, {"seed_hints": ["CE"]})
+            raise AssertionError(role)
+
+        async def propose_tools(self, role, instructions, messages, tools):
+            from native_tool_fixture import native_action, native_payload
+            payload = native_payload(messages)
             assert role == "diagnosis.general"
-            empty = {}
             if payload["diagnosis_revision"] == 0:
-                return validate_scripted_turn(schema, payload, empty | {
-                    "action": {
+                return native_action({
                         "kind": "READ_NETWORK",
                         "request": {
                             "device": "CE", "operation": "READ_DEVICE_CONFIG",
                             "args": {"section": "bgp"}, "purpose": "Inspect the reported device.",
                         },
-                    },
-                })
+                    })
 
             context = payload["context_pack"]
             assert context.get("read_feedback") is not None
@@ -858,7 +879,7 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
                 assert summary["raw_archive_error"] == "RAW_OUTPUT_WRITE_FAILED"
             else:
                 assert summary.get("raw_archive_status", "AVAILABLE") == archive
-            return validate_scripted_turn(schema, payload, empty | {"action": {"kind": "ABSTAIN", "reason": "No applicable semantic evidence."}})
+            return native_action({"kind": "ABSTAIN", "reason": "No applicable semantic evidence."})
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store if mode != "ephemeral" else None,
@@ -941,8 +962,8 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
                 for row in reversed(messages[:-1]) if row.get("role") == "tool"
                 and loads(row["content"]).get("evidence_access_feedback") is not None), None)
             if role == "diagnosis.general":
-                from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
-                proposal = await self.propose(role, instructions, payload, DiagnosisProposal)
+                from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+                proposal = await self.propose(role, instructions, payload, DiagnosisTurn)
                 data = proposal.action.model_dump(mode="json", exclude_none=True)
                 name = data.pop("kind").lower()
                 if name in {"read_network", "load_skill"}:
@@ -1017,7 +1038,7 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
             if rev == 1:
                 old_observation = ctx["read_feedback"]["observation_id"]
                 return validate_scripted_turn(schema, payload, turn | {
-                    "action": {"kind": "DELEGATE_SCOPING", "goal": goal},
+                    "action": {"kind": "DELEGATE_SCOPING", **goal},
                 })
             if rev == 2 and corrupt_at_ack:
                 assert "original sample" not in json.dumps(self.native_input)
@@ -1032,7 +1053,7 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
                 }}})
             if rev == 3:
                 assert ctx["read_feedback"]["request"]["device"] == "ISP"
-                return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "DELEGATE_SCOPING", "goal": goal}})
+                return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "DELEGATE_SCOPING", **goal}})
             assert rev == 4
             return validate_scripted_turn(schema, payload, turn | {"action": {"kind": "ABSTAIN", "reason": "The structural premise remains open."}})
 
@@ -1050,12 +1071,12 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
     with store.transaction(write=False) as tx:
         observations = tx.observations(case_id)
         assert len(observations) == (1 if corrupt_at_ack else 3)
-        directed = [row for row in tx.scoping_results(case_id) if row.goal.mode != "INITIAL_SCOPE"]
+        directed = [row for row in tx.scoping_results(case_id) if row.request_ref is not None]
         journal = tx.diagnosis_events(case_id)
         delivered = [row["payload"] for row in journal if row["kind"] == "scoping_report_delivered"]
         assert [row.physical_reads for row in directed] == ([0] if corrupt_at_ack else [1, 0])
         for row in directed:
-            recipient = AgentEndpoint(role="diagnosis.scoping", execution_ref=f"diagnosis.scoping:{row.delegation_id}")
+            recipient = AgentEndpoint(role="diagnosis.scoping")
             request = tx.communication(case_id, row.request_ref, receiver=recipient)
             assert isinstance(request, RequestEnvelope)
             assert request.payload.question == goal["question"]

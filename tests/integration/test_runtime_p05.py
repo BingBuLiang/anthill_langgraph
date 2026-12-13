@@ -6,7 +6,7 @@ import pytest
 from fixtures.route_evidence import RECEIVED_RAW
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
-from gda_fixtures import material_index, verifier_evidence_feedback, sdk_feedback
+from gda_fixtures import sdk_feedback
 
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -58,7 +58,7 @@ def _read_peer(target=PEER_TARGET):
 
 
 
-async def test_gda_retry_exhaustion_uses_one_terminal_opportunity(tmp_path, monkeypatch):
+async def test_gda_preserves_tools_after_repeated_invalid_batches(tmp_path, monkeypatch):
     general = 0
 
     def provider(request):
@@ -68,11 +68,10 @@ async def test_gda_retry_exhaustion_uses_one_terminal_opportunity(tmp_path, monk
             return completion(content=SCOPING)
         general += 1
         messages = wire["messages"]
-        if general <= 2:
+        if general <= 7:
             return tools_reply("abstain", {"reason": "first"}, ("abstain", {"reason": "second"}))
         payload = json.loads(messages[-1]["content"])
-        assert payload["required_stop"] == "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
-        assert payload["available_tools"] == ["respond"] and payload["remaining_llm_calls"] > 1
+        assert not payload["required_stop"] and "observe" in payload["available_tools"]
         paired = sdk_feedback(messages)
         assert set(paired) == {"call-0", "call-1"}
         assert all(row["code"] == "SINGLE_ACTION_REQUIRED" and not row["executed"]
@@ -80,10 +79,10 @@ async def test_gda_retry_exhaustion_uses_one_terminal_opportunity(tmp_path, monk
         return tools_reply("abstain", {"reason": "The permitted terminal action is sufficient."})
 
     result, _ = await run_case(tmp_path, monkeypatch, provider)
-    assert general == 3
+    assert general == 8
     [stop] = events(result, "diagnosis_stopped")
     assert stop["terminal_action"] == "ABSTAIN"
-    assert stop["trigger"] == "DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED"
+    assert stop["trigger"] == "ABSTAIN"
     assert stop["stop_code"] == "ABSTAIN"
 
 
@@ -104,15 +103,13 @@ async def test_hypothesis_rephrasing_does_not_reset_case_stall_count(tmp_path, m
             })
         messages = wire["messages"]
         payload = json.loads(messages[-1]["content"])
-        assert payload["required_stop"] == "NO_PROGRESS"
-        assert payload["available_tools"] == ["respond"]
+        assert not payload["required_stop"] and "hypothesize" in payload["available_tools"]
         return tools_reply("abstain", {"reason": "Rephrasing supplied no further evidence."})
 
     result, _ = await run_case(
         tmp_path, monkeypatch, provider, quotas={BudgetResource.NETWORK_READ: 0},
     )
     assert general == 5 and result.status is CaseStatus.ABSTAINED
-    assert not events(result, "diagnosis_replanning")
     steps = [row for row in events(result, "diagnosis_progress")
              if row["outcome"] == "COGNITION_COMMITTED"]
     assert [step["consecutive_no_progress"] for step in steps] == [0, 1, 2, 3]

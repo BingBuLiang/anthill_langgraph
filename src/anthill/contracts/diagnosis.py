@@ -27,7 +27,10 @@ ConfigToken = Annotated[str, StringConstraints(
 class ExpectedConfigEntry(StrictModel):
     """A literal command or token prefix, never an effective configuration assertion."""
 
-    match: Literal["EXACT_ENTRY", "ENTRY_PREFIX"]
+    match: Literal["EXACT_ENTRY", "ENTRY_PREFIX"] = Field(
+        description="Use ENTRY_PREFIX for absence of a literal command family in its view, "
+                    "EXACT_ENTRY for one fully specified entry.",
+    )
     tokens: tuple[ConfigToken, ...] = Field(min_length=1, max_length=32)
 
 

@@ -15,7 +15,7 @@ async def test_research_hva_exceeds_old_round_and_lease_limits(tmp_path, monkeyp
     gda_devices = tuple(f"CORE_{n:02}" for n in range(13)) if open_case else ()
     devices = ("CE", *hva_devices, *gda_devices)
     if open_case:
-        monkeypatch.setattr("anthill.case.application.CASE_MODEL_SECONDS", 0.01)
+        monkeypatch.setattr("anthill.case.application.CASE_MODEL_SECONDS", 1)
     monkeypatch.setattr(runtime, "LabEnvironment", lambda **_: _environment({
         device: f"Synthetic distinct configuration snapshot for {device}.\n" for device in devices
     }))

@@ -19,10 +19,10 @@ from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation
 
 CASE_ID = "case:communication"
-GDA = AgentEndpoint(role="diagnosis.general", execution_ref="diagnosis.general:actual")
-HVA = AgentEndpoint(role="diagnosis.verifier", execution_ref="assignment:actual")
-SCOPING = AgentEndpoint(role="diagnosis.scoping", execution_ref="scoping:actual")
-OTHER_GDA = AgentEndpoint(role="diagnosis.general", execution_ref="diagnosis.general:wrong")
+GDA = AgentEndpoint(role="diagnosis.general")
+HVA = AgentEndpoint(role="diagnosis.verifier")
+SCOPING = AgentEndpoint(role="diagnosis.scoping")
+OTHER_GDA = HVA
 ACTION = CommunicationAction(invocation="diagnosis:1", call_id="call-0")
 SECOND = CommunicationAction(invocation="diagnosis:2", call_id="call-0")
 
@@ -94,7 +94,7 @@ def test_action_conflict_and_second_terminal_message_are_rejected(store):
     with store.transaction() as tx:
         tx.append_communication(handoff(), action=ACTION)
     with pytest.raises(ContractViolation, match="ACTION_CONFLICT"), store.transaction() as tx:
-        tx.append_communication(handoff(receiver=OTHER_GDA), action=ACTION)
+        tx.append_communication(handoff(case_revision=999), action=ACTION)
     with pytest.raises(ContractViolation, match="ACTION_ID_MISMATCH"), store.transaction() as tx:
         tx.append_communication(handoff(), action=SECOND)
     with pytest.raises(ContractViolation, match="UNIQUE"), store.transaction() as tx:
@@ -114,14 +114,18 @@ def test_acceptance_uses_live_case_scope_and_task(store, overrides, code):
 @pytest.mark.parametrize("parent", [GDA, HVA])
 def test_directed_report_reverses_exact_request_endpoints(store, parent):
     request = RequestEnvelope(
-        **metadata("REQUEST", parent, SCOPING, correlation_ref=parent.execution_ref if parent == HVA else None),
+        **metadata("REQUEST", parent, SCOPING, correlation_ref="verification:parent" if parent == HVA else None),
         payload=ScopingRequestPayload(question="Which endpoint was observed?", purpose="Resolve attribution."),
     )
     report = ReportEnvelope(
         **metadata("REPORT", SCOPING, parent, SECOND, correlation_ref=request.message_id),
         payload=ScopingReportPayload(answer_status="PARTIAL"),
     )
-    wrong_parent = AgentEndpoint(role=parent.role, execution_ref="other-execution")
+    if parent == HVA:
+        with pytest.raises(ContractViolation, match="PARENT_REQUEST_MISMATCH"), store.transaction() as tx:
+            tx.append_communication(request, action=ACTION)
+        return
+    wrong_parent = HVA
     with store.transaction() as tx:
         tx.append_communication(request, action=ACTION)
     for bad in (
@@ -164,14 +168,14 @@ def test_closed_types_and_illegal_routes():
 
 def test_verification_route_retains_formal_evaluation_and_checks_assignment(store):
     goal = VerificationRequestPayload(
-        goal_id="goal:1", case_id=CASE_ID, diagnosis_revision=1,
+        request_ref=metadata("REQUEST", GDA, HVA)["message_id"], case_id=CASE_ID, diagnosis_revision=1,
         question="Does the condition contribute?", purpose="CONFIRM_MECHANISM",
         requested_scope_ref="scope:1", hypothesis_refs=("hyp:test",),
         expected_decision_impact="Verify premise.",
     )
     request = RequestEnvelope(**metadata("REQUEST", GDA, HVA), payload=goal)
     fields = dict(
-        goal_id=goal.goal_id, case_id=CASE_ID, assignment_ref=HVA.execution_ref,
+        request_ref=goal.request_ref, case_id=CASE_ID, assignment_ref="assignment:actual",
         report_ref="REPORT:formal", execution_outcome="PARTIAL", answer="Still unknown.",
         conclusion="PROVISIONAL", reason_codes=(), decision_impact="Keep open",
         agent_reported=True, stop_reason="REPORT", rounds=2, target_version=1,
@@ -183,16 +187,35 @@ def test_verification_route_retains_formal_evaluation_and_checks_assignment(stor
     )
     with pytest.raises(ValidationError):
         VerificationReportPayload(**(fields | {"agent_reported": False}))
-    with pytest.raises(ValidationError):
-        ReportEnvelope(
-            **metadata("REPORT", HVA, GDA, SECOND, correlation_ref=request.message_id),
-            payload=VerificationReportPayload(**(fields | {"assignment_ref": "assignment:other"})),
-        )
     with store.transaction() as tx:
         tx.append_communication(request, action=ACTION)
     with pytest.raises(ContractViolation, match="GOAL_MISMATCH"), store.transaction() as tx:
         tx.append_communication(report.model_copy(update={
-            "payload": proposal.model_copy(update={"goal_id": "goal:other"}),
+            "payload": proposal.model_copy(update={"request_ref": "goal:other"}),
         }), action=SECOND)
-    with store.transaction() as tx:
-        assert tx.append_communication(report, action=SECOND) == report
+    with pytest.raises(ContractViolation, match="GOAL_MISMATCH"), store.transaction() as tx:
+        tx.append_communication(report, action=SECOND)
+
+
+async def test_case_sessions_yield_without_permitting_same_role_reentry():
+    from anthill.diagnosis.agents.turns import RoleSession, run_agent_turns
+
+    general, verifier = RoleSession(), RoleSession()
+
+    async def verify(index):
+        assert index == 0 and general.active and verifier.active
+        with pytest.raises(ContractViolation, match="ROLE_ALREADY_ACTIVE"):
+            await run_agent_turns(general, diagnose)
+        assert general.active
+        return "done"
+
+    async def diagnose(index):
+        if index == 0:
+            assert await run_agent_turns(verifier, verify) == "done"
+            assert not verifier.active
+            return None
+        assert index == 1
+        return "complete"
+
+    assert await run_agent_turns(general, diagnose) == "complete"
+    assert not general.active and not verifier.active

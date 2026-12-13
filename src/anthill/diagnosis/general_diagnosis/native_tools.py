@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
-from pydantic import Field, model_validator
+from pydantic import Field
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
 from anthill.contracts.diagnosis import CliReadProposal, SymptomExplanation, Text
 from anthill.contracts.evidence_access import QueryTopologyAction
-from anthill.contracts.goals import ProposalText, VerificationPurpose
 from anthill.contracts.network import READ_CLI
-from anthill.contracts.scopes import InvestigationTarget
 from anthill.diagnosis.agents.native_tools import (
     Hypothesize,
     RelateAction,
@@ -36,14 +34,12 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     ConcludeAction,
     DelegateScopingAction,
     DiagnosisAction,
-    FullMechanism,
     InspectEvidenceDiagnosisAction,
     LoadSkillDiagnosisAction,
     PartialAction,
     ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
     ReviseScopeAction,
-    VerificationPremise,
     VerifyOpenAction,
 )
 
@@ -78,58 +74,6 @@ def independent_investigation(action: DiagnosisAction) -> bool:
     )
 
 
-class Verify(StrictModel):
-    """Delegate a decision-relevant question about a registered candidate, including an unresolved condition of an unassessed mechanism. The verifier chooses its own authorized reads and archive material."""
-
-    question: ProposalText = Field(max_length=600, description="Proposition to evaluate.")
-    rationale: ProposalText = Field(max_length=600, description="How the answer would change your assessment.")
-    coverage: Literal["premise", "full_mechanism"] = Field(
-        default="premise", description="A local condition, or one candidate's entire mechanism.",
-    )
-    purpose: Literal["confirm", "challenge", "distinguish"] = Field(
-        default="confirm", description="Use distinguish with two or more candidates and premise coverage.",
-    )
-    target_hypotheses: tuple[ProposalText, ...] = Field(
-        min_length=1, max_length=4, description="Use current Hypothesis version_ref values from the Workbench.",
-    )
-    focus_devices: tuple[ProposalText | InvestigationTarget, ...] = Field(
-        default=(), max_length=4, description="Optional authorized starting points for the investigation.",
-    )
-    reference_cues: tuple[ProposalText, ...] = Field(
-        default=(), max_length=12, description="Optional capture_ref leads. The verifier receives its own material.",
-    )
-
-    @model_validator(mode="after")
-    def check_coverage(self):
-        count = len(set(self.target_hypotheses))
-        if count != len(self.target_hypotheses):
-            raise ValueError("Use distinct hypothesis references.")
-        if self.coverage == "full_mechanism" and count != 1:
-            raise ValueError("Full mechanism coverage requires exactly one hypothesis reference.")
-        if self.purpose == "distinguish" and count < 2:
-            raise ValueError("Distinguishing requires at least two hypothesis references.")
-        return self
-
-    def action(self) -> VerifyOpenAction:
-        purpose = {
-            "confirm": VerificationPurpose.CONFIRM_MECHANISM,
-            "challenge": VerificationPurpose.FALSIFY_MECHANISM,
-            "distinguish": VerificationPurpose.DISTINGUISH_HYPOTHESES,
-        }[self.purpose]
-        if self.coverage == "full_mechanism":
-            goal = FullMechanism(mode="full_mechanism", hypothesis=self.target_hypotheses[0],
-                                 investigation_focus=self.question, purpose=purpose)
-        else:
-            goal = VerificationPremise(mode="premise", question=self.question,
-                                       related_hypotheses=self.target_hypotheses,
-                                       purpose=purpose)
-        return VerifyOpenAction(
-            goal=goal, targets=tuple(InvestigationTarget(device=row) if isinstance(row, str) else row for row in self.focus_devices),
-            expected_decision_impact=self.rationale,
-            reference_cues=self.reference_cues,
-        )
-
-
 _ACTIONS = {
     "hypothesize": Hypothesize,
     "revise": ReviseHypothesis,
@@ -138,7 +82,7 @@ _ACTIONS = {
     "learn": LoadSkillDiagnosisAction,
     "request_discovery": DelegateScopingAction,
     "request_scope": ReviseScopeAction,
-    "verify": Verify,
+    "verify": VerifyOpenAction,
 }
 _GRAPH_TOOLS = {"hypothesize", "revise", "relate"}
 
@@ -403,7 +347,7 @@ def bind_diagnosis_action(
     if name == "relate":
         return cognition_action(name, args)
     model = _ACTIONS[name]
-    if name in {"hypothesize", "verify"}:
+    if name == "hypothesize":
         return validate_arguments(model, args).action()
     if name == "revise":
         return validate_arguments(model, args)

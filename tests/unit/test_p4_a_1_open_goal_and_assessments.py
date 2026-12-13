@@ -24,8 +24,7 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import PermissionDenied
 from anthill.contracts.goals import (
-    VerificationGoal,
-    VerificationGoalProposal,
+    VerificationRequestPayload,
     VerificationPurpose,
 )
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
@@ -72,9 +71,9 @@ def _case_and_scope(case_id: str = "case:p4a1") -> tuple[CaseRecord, Investigati
     return case, scope
 
 
-def _open_goal(case_id: str = "case:p4a1", scope_id: str = "scope:case:p4a1") -> VerificationGoal:
-    return VerificationGoal(
-        goal_id="goal:open-1",
+def _open_goal(case_id: str = "case:p4a1", scope_id: str = "scope:case:p4a1") -> VerificationRequestPayload:
+    return VerificationRequestPayload(
+        request_ref="goal:open-1",
         case_id=case_id,
         diagnosis_revision=0,
         question="Whether CE and ISP interface MTU mismatch causes OSPF ExStart?",
@@ -89,7 +88,7 @@ def _host_env(
     *,
     case: CaseRecord,
     scope: InvestigationScope,
-    goal: VerificationGoal,
+    goal: VerificationRequestPayload,
     has_span=None,
     available_knowledge_refs=None,
     available_interpretation_refs=None,
@@ -125,6 +124,7 @@ def _host_env(
         wall_time_seconds=300,
     )
     host = VerificationHost(
+        request=goal,
         case=case,
         active_scope=active_scope or scope,
         diagnosis_revision=0,
@@ -147,12 +147,6 @@ def test_open_goal_has_no_implicit_read_grant() -> None:
     goal = _open_goal(case.case_id, scope.scope_id)
     assert goal.hypothesis_refs == ("h-mtu",)
 
-    call = VerificationGoalProposal(
-        question=goal.question,
-        purpose="CONFIRM_MECHANISM",
-        hypothesis_refs=["h-mtu"],
-        targets=[{"device": "CE"}],
-    )
 
     host, assignment, _, _ = _host_env(
         case=case, scope=scope, goal=goal
@@ -226,7 +220,7 @@ async def test_model_verification_planner_receives_direct_report_prompt_and_sche
     from anthill.diagnosis.hypothesis_verification.planner import VerificationProgress
 
     action = await planner.propose_next(
-        assignment.goal, VerificationProgress(rounds=1, gaps=()),
+        goal, VerificationProgress(rounds=1, gaps=()),
     )
     assert action.kind == "REPORT_VERIFICATION"
     assert action.status == "SUPPORTED" and action.basis_refs == ("span:ce-mtu",)

@@ -37,6 +37,7 @@ def archive(tmp_path):
 
     def record(
         oid: str, data: bytes, *, truncated: bool = False, device: str = "CE", stderr: bytes = b"",
+        state_epoch: str | None = None,
     ):
         archive = store.raw_outputs(case.case_id)
         digest = archive.put(data)
@@ -53,7 +54,7 @@ def archive(tmp_path):
             case_id=case.case_id, observation_id=oid, request_id=oid, device=device,
             operation=request.operation, request=request, collected_at=datetime.now(UTC),
             status=ObservationStatus.SUCCEEDED, raw_archive_status="AVAILABLE",
-            payload={"config_epoch": "old"}, truncated=truncated, raw_output_refs=tuple(refs),
+            payload={"config_epoch": "old", **({"state_epoch": state_epoch} if state_epoch else {})}, truncated=truncated, raw_output_refs=tuple(refs),
         )
         with store.transaction() as tx:
             tx.append_observation(observation)
@@ -61,13 +62,13 @@ def archive(tmp_path):
 
     trace = DiagnosisTrace(case.case_id, store)
 
-    def access(allowed=True, *, limits=None, remaining=60, actor="diagnosis", coverage=None, budget=None):
+    def access(allowed=True, *, limits=None, remaining=60, actor="diagnosis", coverage=None, budget=None, windows=None):
         return EvidenceAccess(
             store=store, case=lambda: case, actor=actor, allow_text=allowed, trace=trace,
             budget=budget if budget is not None else BudgetLedger(dict(ACCESS_LIMITS) if limits is None else limits),
             epochs=ContextEpochs(config_epoch="new"), remaining_seconds=lambda: remaining,
             persist_budget=lambda _: None,
-            principal_confirmed_coverage=coverage,
+            principal_confirmed_coverage=coverage, role_windows=windows,
         )
 
     return record, access, store, case
@@ -1336,3 +1337,31 @@ def test_report_handoff_locates_confirmed_context_without_granting_receiver_cita
     assert gda.resolve_span(middle.span_id, "anchor", delivered=True)[0] == middle
     hva.permits_observation = lambda _: False
     assert not hva.confirmed_stdout_locators({oid})
+
+
+@pytest.mark.parametrize("change", ["same", "denied", "stale", "digest"])
+def test_role_window_reactivation_requires_new_grant_and_receipt(archive, change):
+    record, open_access, _, _ = archive
+    oid = "obs:previous"
+    record(oid, b"local interface state", state_epoch="s1")
+    windows = {}
+    prior = open_access(actor="assignment:prior", windows=windows)
+    prior.epochs = ContextEpochs(config_epoch="old", state_epoch="s1")
+    [sent] = send(prior, "first", read(prior, oid, 0, 5))
+    prior.release_working_set()
+    assert set(windows) == {(oid, 0, 5)}
+    current = open_access(actor="assignment:new", windows=windows)
+    assert not current.receipts
+    if change != "stale":
+        current.epochs = prior.epochs
+    if change == "denied":
+        current.permits_raw = lambda *_: False
+    if change == "digest":
+        windows[oid, 0, 5] = "0" * 64
+    resumed = send(current, "second")
+    if change == "same":
+        [restored] = resumed
+        assert restored["text"] == "local"
+        assert restored["receipt_id"] != sent["receipt_id"]
+    else:
+        assert resumed == [] and not current.receipts

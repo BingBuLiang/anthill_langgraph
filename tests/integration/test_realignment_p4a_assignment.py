@@ -362,7 +362,7 @@ async def test_verification_assignment_has_bound_neutral_candidates_and_current_
     assert counter["material"][0]["ref"] != stored_material(store, result.case_id)[state["gda_receipt"]]
     assert second.get("reviewed_report_refs", []) == ([] if updated else [state["counter"]])
     if coverage == "premise":
-        assert second["coverage"] == "PREMISE_ONLY" and second["target_ref"] == second["goal_id"]
+        assert second["coverage"] == "PREMISE_ONLY" and second["target_ref"] == second["request_ref"]
         assert not second.get("target_version")
     assert [row["report_ref"] for row in events(result, "verification_report_delivered")] == [
         counter["report_ref"],

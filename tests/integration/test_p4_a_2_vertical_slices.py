@@ -70,25 +70,26 @@ async def test_duplicate_direct_cli_read_reuses_existing_observation(tmp_path):
                 return schema.model_validate({"goal": {"symptoms": [{
                     "symptom_id": "sym-1", "description": CE_MTU, "object_hints": ["CE"],
                 }]}})
+            raise AssertionError(role)
+
+        async def propose_tools(self, role, instructions, messages, tools):
+            from native_tool_fixture import native_action, native_feedback
             assert role == "diagnosis.general"
             self.calls += 1
             if self.calls == 1:
-                return schema.model_validate({"action": {"kind": "READ_CLI", "request": cli()}})
+                return native_action({"kind": "READ_CLI", "request": cli()})
             if self.calls == 2:
-                return schema.model_validate({"action": {"kind": "READ_CLI", "request": cli()}})
-            feedback = payload["context_pack"]["read_feedback"]
-            assert feedback["reused"] is True
-            assert feedback["physical_reads"] == 0
+                return native_action({"kind": "READ_CLI", "request": cli()})
+            feedback = native_feedback(messages)
             if self.calls == 3:
-                return schema.model_validate({"action": {"kind": "READ_CLI", "request": cli()}})
-            assert payload["admission_feedback"]["code"] == "DIAGNOSIS_READ_ALREADY_OBSERVED"
-            assert payload["admission_feedback"]["existing_observation_id"] == feedback["observation_id"]
-            return schema.model_validate({
-                "action": {"kind": "ABSTAIN", "reason": "Already observed."},
-            })
+                assert feedback["reused"] is True
+                return native_action({"kind": "READ_CLI", "request": cli()})
+            assert feedback["code"] == "DIAGNOSIS_READ_ALREADY_OBSERVED"
+            assert feedback["issue"]["existing_observation_id"]
+            return native_action({"kind": "ABSTAIN", "reason": "Already observed."})
 
     model = Model()
-    app, store = _app(tmp_path, model, quota_overrides={BudgetResource.NETWORK_READ: 1})
+    app, store = _app(tmp_path, model, quota_overrides={BudgetResource.NETWORK_READ: 2})
     result = await app.start(StartDiagnosisCommand(
         case_id="case:p4a2", scenario_id="scenario:p4a2", question=CE_MTU,
         requested_read_devices=("CE", "ISP"),
@@ -117,12 +118,17 @@ async def test_case_denied_cli_cannot_be_read_by_diagnosis(tmp_path):
                 return schema.model_validate({"goal": {"symptoms": [{
                     "symptom_id": "sym-1", "description": CE_MTU, "object_hints": ["CE"],
                 }]}})
+            raise AssertionError(role)
+
+        async def propose_tools(self, role, instructions, messages, tools):
+            from native_tool_fixture import native_action, native_feedback
+            self.roles.append(role)
             assert role == "diagnosis.general"
             self.calls += 1
             if self.calls == 1:
-                return schema.model_validate({"action": {"kind": "READ_CLI", "request": cli()}})
-            assert payload["admission_feedback"]["code"] == "READ_NOT_AUTHORIZED"
-            return schema.model_validate({"action": {"kind": "ABSTAIN", "reason": "CLI denied."}})
+                return native_action({"kind": "READ_CLI", "request": cli()})
+            assert native_feedback(messages)["code"] == "READ_NOT_AUTHORIZED"
+            return native_action({"kind": "ABSTAIN", "reason": "CLI denied."})
 
     model = Model()
     app, store = _app(tmp_path, model, host_policy=HostPolicy(

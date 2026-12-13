@@ -19,7 +19,7 @@ RAW = "S* 0.0.0.0/0 [1/0] via 192.0.2.1\n"
 
 @pytest.mark.parametrize("scenario,access_budget", [
     ("recovery", 24), ("oversize_corrected", 24), ("missing_basis", 24),
-    ("visible", 24), ("access_exhausted", 4),
+    ("visible", 24), ("access_exhausted", 2),
 ])
 async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(
     tmp_path, monkeypatch, scenario, access_budget,
@@ -29,6 +29,9 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(
     delivered = {}
     folded = False
     settlement_turns = 0
+    from anthill.case.orchestration.progress import ProgressAndStallTracker
+    monkeypatch.setattr(ProgressAndStallTracker, "required_stop",
+                        lambda _: "INVESTIGATION_BUDGET_EXHAUSTED" if gda_turns >= 4 else None)
     gda_turns = 0
     native_correction_seen = False
 
@@ -62,7 +65,7 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(
         if not payload["required_stop"]:
             return tools_reply(*search)
         settlement_turns += 1
-        assert payload["required_stop"] == "NO_PROGRESS"
+        assert payload["required_stop"] == "INVESTIGATION_BUDGET_EXHAUSTED"
         assert not set(payload["available_tools"]) & {"observe", "verify", "request_scope", "hypothesize", "explore"}
         policy = payload["settlement"]
         if scenario in {"visible", "access_exhausted"}:
@@ -116,7 +119,7 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(
     )
     if errors:
         raise errors[0]
-    assert result.termination["trigger"] == "NO_PROGRESS"
+    assert result.termination["trigger"] == "INVESTIGATION_BUDGET_EXHAUSTED"
     if scenario == "missing_basis":
         assert result.status.value == "STOPPED" and not result.diagnostic_decision
         assert not result.diagnosis_result

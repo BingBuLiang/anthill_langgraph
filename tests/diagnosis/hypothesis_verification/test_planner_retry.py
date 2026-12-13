@@ -15,7 +15,7 @@ from anthill.contracts.enums import BudgetResource, NegativeProofStatus
 from anthill.contracts.goals import (
     VerificationAction,
     VerificationAssignment,
-    VerificationGoal,
+    VerificationRequestPayload,
 )
 from anthill.contracts.network import ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
@@ -50,9 +50,9 @@ def harness() -> tuple[VerificationAssignment, ContextPack]:
         revision=1,
         targets=(InvestigationTarget(device="CE", prefix=PREFIX, **READ_SCOPE.model_dump()),),
     )
-    goal = VerificationGoal.model_validate(
+    goal = VerificationRequestPayload.model_validate(
         {
-            "goal_id": "goal",
+            "request_ref": "goal",
             "case_id": case.case_id,
             "diagnosis_revision": 1,
             "question": case.task.question,
@@ -110,9 +110,9 @@ def build_planner(
 
 
 async def _propose_once(planner: ModelVerificationPlanner) -> VerificationAction:
-    goal = VerificationGoal.model_validate(
+    goal = VerificationRequestPayload.model_validate(
         {
-            "goal_id": "goal",
+            "request_ref": "goal",
             "case_id": "case",
             "diagnosis_revision": 1,
             "question": "question",
@@ -427,7 +427,7 @@ async def test_verifier_wire_receives_compacted_progress_and_context():
 
     planner = build_planner(Model(), assignment, context)
     progress = VerificationProgress(rounds=1, gaps=("A related route needs investigation.",))
-    await planner.propose_next(assignment.goal, progress)
+    await planner.propose_next(VerificationRequestPayload(request_ref=assignment.request_ref, case_id=assignment.granted_scope.case_id, diagnosis_revision=1, question="Test route", purpose="DISCOVER_DEPENDENCY", requested_scope_ref="scope", expected_decision_impact="Verify route."), progress)
     payload = payloads[0]
     parameters = payload["context"]["available_capabilities"][0]["parameters"]
     assert "description" not in parameters

@@ -620,8 +620,8 @@ class DomainTransaction:
         """
         row = self._db.execute(
             """SELECT payload FROM communication_envelopes
-               WHERE case_id = ? AND message_id = ? AND receiver_role = ? AND receiver_ref = ?""",
-            (case_id, message_id, receiver.role, receiver.execution_ref),
+               WHERE case_id = ? AND message_id = ? AND receiver_role = ?""",
+            (case_id, message_id, receiver.role),
         ).fetchone()
         return _COMMUNICATION.validate_json(row["payload"]) if row is not None else None
 
@@ -631,8 +631,8 @@ class DomainTransaction:
         """Lookup for Host deduplication by original actor, not recipient delivery."""
         row = self._db.execute(
             """SELECT payload FROM communication_envelopes
-               WHERE case_id = ? AND message_id = ? AND sender_role = ? AND sender_ref = ?""",
-            (case_id, message_id, sender.role, sender.execution_ref),
+               WHERE case_id = ? AND message_id = ? AND sender_role = ?""",
+            (case_id, message_id, sender.role),
         ).fetchone()
         return _COMMUNICATION.validate_json(row["payload"]) if row is not None else None
 
@@ -666,6 +666,21 @@ class DomainTransaction:
             or scope.task_contract_revision != case.task.revision
         ):
             raise ContractViolation("COMMUNICATION_ACCEPTANCE_CONTEXT_CHANGED")
+        if isinstance(envelope, RequestEnvelope) and envelope.sender.role == "diagnosis.verifier":
+            assert envelope.correlation_ref is not None
+            parent = self.communication(case_id, envelope.correlation_ref, receiver=envelope.sender)
+            if (
+                not isinstance(parent, RequestEnvelope)
+                or not isinstance(parent.payload, VerificationRequestPayload)
+                or parent.task_ref != envelope.task_ref
+                or not any(
+                    event["kind"] == "verification_assignment"
+                    and isinstance(event["payload"], dict)
+                    and event["payload"].get("request_ref") == parent.message_id
+                    for event in self.diagnosis_events(case_id)
+                )
+            ):
+                raise ContractViolation("COMMUNICATION_PARENT_REQUEST_MISMATCH")
         if isinstance(envelope, ReportEnvelope):
             request = self.communication(case_id, envelope.correlation_ref, receiver=envelope.sender)
             if (
@@ -677,17 +692,23 @@ class DomainTransaction:
                 raise ContractViolation("COMMUNICATION_REQUEST_MISMATCH")
             if isinstance(envelope.payload, VerificationReportPayload):
                 assert isinstance(request.payload, VerificationRequestPayload)
-                if envelope.payload.goal_id != request.payload.goal_id:
+                if envelope.payload.request_ref != request.message_id or not any(
+                    event["kind"] == "verification_assignment"
+                    and isinstance(event["payload"], dict)
+                    and event["payload"].get("request_ref") == request.message_id
+                    and event["payload"].get("assignment_ref") == envelope.payload.assignment_ref
+                    for event in self.diagnosis_events(case_id)
+                ):
                     raise ContractViolation("COMMUNICATION_VERIFICATION_GOAL_MISMATCH")
         self._db.execute(
             """INSERT INTO communication_envelopes (
-                case_id, message_id, primitive, sender_role, sender_ref, receiver_role,
-                receiver_ref, invocation, call_id, correlation_ref, payload
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                case_id, message_id, primitive, sender_role, receiver_role,
+                invocation, call_id, correlation_ref, payload
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 case_id, envelope.message_id, envelope.primitive,
-                envelope.sender.role, envelope.sender.execution_ref,
-                envelope.receiver.role, envelope.receiver.execution_ref,
+                envelope.sender.role,
+                envelope.receiver.role,
                 action.invocation, action.call_id, envelope.correlation_ref,
                 envelope.model_dump_json(),
             ),

@@ -3,8 +3,6 @@ from pydantic import BaseModel
 from anthill.contracts.context_pack import EpistemicStateSummary, HypothesisStateSummary
 from anthill.diagnosis.agents.native_tools import project_workbench, suppress_delivered_fact_duplicates
 from anthill.diagnosis.general_diagnosis.supervisor import (
-    AbstainAction,
-    DiagnosisProposal,
     GeneralDiagnosisAgent,
 )
 
@@ -37,9 +35,10 @@ async def test_supervisor_sends_one_view_without_changing_pack():
         raise AssertionError("Unexpected action")
 
     class Model:
-        async def propose(self, role, instructions, payload, schema):
-            payloads.append(payload)
-            return DiagnosisProposal(action=AbstainAction(reason="Insufficient evidence."))
+        async def propose_tools(self, role, instructions, messages, tools):
+            from native_tool_fixture import native_call, native_payload
+            payloads.append(native_payload(messages))
+            return native_call("abstain", {"reason": "Insufficient evidence."})
 
     pack = Pack(
         evidence_summary=[{"evidence_id": "ev:fact", "observation_id": "obs:state",

@@ -144,13 +144,12 @@ async def test_nested_child_archive_limit_is_local_and_fails_closed(
         assert first.request_ref != second.request_ref and first.delegation_id != second.delegation_id
         assert first.parent_assignment_ref == second.parent_assignment_ref
         [first_actor, second_actor] = [
-            AgentEndpoint(role="diagnosis.scoping", execution_ref=actor) for actor, _ in children
+            AgentEndpoint(role="diagnosis.scoping") for actor, _ in children
         ]
         first_request = tx.communication(result.case_id, first.request_ref, receiver=first_actor)
         second_request = tx.communication(result.case_id, second.request_ref, receiver=second_actor)
         assert first_request and second_request and first_request.sender == second_request.sender
-        assert tx.communication(result.case_id, first.request_ref, receiver=second_actor) is None
-        assert tx.communication(result.case_id, second.request_ref, receiver=first_actor) is None
+        assert first_request.message_id != second_request.message_id
         second_report = tx.communication(result.case_id, second.communication_ref, receiver=second_request.sender)
         assert second_report and second_report.sender == second_actor
         assert second_report.correlation_ref == second.request_ref
@@ -172,7 +171,7 @@ async def test_nested_child_archive_limit_is_local_and_fails_closed(
             for observation_ref in first.observation_refs:
                 deliveries = [row for row in events(result, "evidence_window_delivered")
                               if row["observation_id"] == observation_ref]
-                assert deliveries and all(row["actor"] != first_actor.execution_ref for row in deliveries)
+                assert deliveries and all(row["actor"] != children[0][0] for row in deliveries)
                 assert any(row["actor"] == first.parent_assignment_ref for row in deliveries)
         else:
             first_report = tx.communication(result.case_id, first.communication_ref, receiver=first_request.sender)
@@ -199,14 +198,14 @@ async def test_nested_child_archive_limit_is_local_and_fails_closed(
             [prior] = [row for row in events(result, "scoping_interaction_assistant_received")
                        if row["delegation_id"] == first.delegation_id]
             frame = model_debug.read_grouped_interaction_frame(
-                tmp_path / "p01.db.model_debug", result.case_id, first_actor.execution_ref,
+                tmp_path / "p01.db.model_debug", result.case_id, children[0][0],
                 role="diagnosis.scoping", record_ref=prior["record"],
             )
             assert prior["record"]["record_bytes"] <= first_child_capacity
             assert frame["payload"]["tool_calls"][0]["function"]["name"] == "observe"
             with pytest.raises(ValueError):
                 model_debug.read_grouped_interaction_frame(
-                    tmp_path / "p01.db.model_debug", result.case_id, second_actor.execution_ref,
+                    tmp_path / "p01.db.model_debug", result.case_id, children[1][0],
                     role="diagnosis.scoping", record_ref=prior["record"],
                 )
     assert second.physical_reads == 1 and second.evidence_refs

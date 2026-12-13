@@ -44,7 +44,7 @@ B3 = (
 )
 FORBIDDEN = re.compile(
     r"standard_answer|ground[_ ]truth|EXPECTED=REFUTED|EXPECTED=SUPPORTED|"
-    r"DIAGNOSIS_ADMISSION_RETRY_EXHAUSTED|REPORT:4f5f56fdbbb6608884b784ad",
+    r"REPORT:4f5f56fdbbb6608884b784ad",
     re.I,
 )
 

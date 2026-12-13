@@ -19,7 +19,7 @@ from anthill.contracts.diagnosis import ResponseAnchor
 from anthill.network.capabilities import CapabilityRegistry
 
 
-def test_q37_report_across_recorded_response_times(tmp_path, monkeypatch):
+def test_archived_descriptor_and_receipts_without_upgrading_v16_report(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[2]
     archive = root / ".anthill/ctbench/20261212-125220-Q37"
     db_path = archive / "state.sqlite3"
@@ -81,9 +81,10 @@ def test_q37_report_across_recorded_response_times(tmp_path, monkeypatch):
                 capabilities=CapabilityRegistry(()),
                 parser_versions=frozenset(),
             )
-            [report] = projection["verification_reports"]
-            assert report["delivered"] and report["applicable"] and report["eligible_for_rca"]
+            # A v16 assignment has no v19 REQUEST. Never upgrade it into an eligible report.
+            assert not projection["verification_reports"]
 
+        [report] = [event["payload"] for event in events if event["kind"] == "verification_report"]
         for number in range(33, 39):
             call = sdk_record(archive, number, "response")["body"]["choices"][0]["message"][
                 "tool_calls"

@@ -7,6 +7,8 @@ from typing import Protocol
 
 from pydantic import JsonValue
 
+from anthill.contracts.communication import CommunicationAction, communication_message_id
+from anthill.diagnosis.agents.turns import RoleSession
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.epistemic_history import KnowledgeProjection
@@ -25,7 +27,7 @@ from anthill.case.policies.fault_targets import fault_search_targets
 from anthill.case.policies.permissions import ReadPermissionPolicy
 from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.contracts.communication import AgentEndpoint, CommunicationSourceProof, RequestEnvelope
+from anthill.contracts.communication import AgentEndpoint, AgentRole, CommunicationSourceProof, RequestEnvelope
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextEpochs,
@@ -56,12 +58,6 @@ from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
-from anthill.contracts.scoping import (
-    ScopingGoal,
-)
-from anthill.diagnosis.general_diagnosis.supervisor import (
-    DiagnosisTurn,
-)
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.knowledge.skills import SkillSessionState
@@ -102,6 +98,9 @@ class DiagnosisSession:
     model_seconds: Callable[[], float | None]
     allow_model_raw_output: bool
     validate_read_request: Callable[[ReadRequest], None]
+    roles: dict[str, RoleSession] = field(default_factory=lambda: {
+        role: RoleSession() for role in ("diagnosis.scoping", "diagnosis.general", "diagnosis.verifier")
+    })
     epistemic: EpistemicState = field(init=False)
     general_endpoint: AgentEndpoint | None = None
     wide_initial_topology: bool = False
@@ -109,11 +108,9 @@ class DiagnosisSession:
     case_skill_loads: int = 0
     access: EvidenceAccess | None = None
     known_hypotheses: set[str] = field(default_factory=set)
-    goal_ids: set[str] = field(default_factory=set)
     assignment_hosts: list[VerificationHost] = field(default_factory=list)
     committed_observations: list[ObservationRecord] = field(default_factory=list)
     archive_failed: bool = False
-    approved_turn: DiagnosisTurn | None = None
     decision_conflict: bool = False
     read_feedback: ReadFeedback | None = None
     uncommitted_read: ReadFeedback | None = None
@@ -121,7 +118,6 @@ class DiagnosisSession:
     pending_cli_read: tuple[CliReadProposal, AdmittedDiagnosisRead] | None = None
     pending_skill_load: SkillLoadProposal | None = None
     pending_access: tuple[EvidenceAction, tuple[str, str] | None] | None = None
-    pending_scoping: tuple[ScopingGoal, RequestEnvelope] | None = None
     general_source_proofs: list[CommunicationSourceProof] = field(default_factory=list)
     general_source_gap: bool = False
     general_disclosures: list[Callable] = field(default_factory=list)
@@ -136,6 +132,7 @@ class DiagnosisSession:
     observe_window_pins: list[str] = field(default_factory=list)
     completed_reports: dict[str, VerificationReport] = field(default_factory=dict)
     principal_coverage: dict[str, dict] = field(default_factory=dict)
+
     def read_seconds(self) -> float:
         remaining = (
             self.single_read_timeout if self.read_deadline is None
@@ -206,6 +203,7 @@ class DiagnosisSession:
             observation_is_fresh=observation_is_fresh,
             publish_evidence=self.ledger.append_once if project_route_captures else None,
             persist_budget=self.persist_budget,
+            role_windows=self.roles[f"diagnosis.{raw_role}"].windows,
             principal_confirmed_coverage=self.principal_coverage.setdefault(
                 coverage_principal(actor), {},
             ),
@@ -449,6 +447,22 @@ class DiagnosisSession:
                 },
             )
         return fb.status
+
+    @property
+    def general_actor(self) -> str:
+        return f"diagnosis.general:{self.case.case_id}"
+
+    def accepted_request(self, action: CommunicationAction, role: AgentRole) -> RequestEnvelope:
+        if self.general_endpoint is None or self.store is None:
+            raise ContractViolation("REQUEST_AUTHORITY_UNAVAILABLE")
+        ref = communication_message_id("REQUEST", self.case.case_id, self.general_endpoint, action)
+        with self.store.transaction(write=False) as tx:
+            self.require_current_read_context(tx, ())
+            message = tx.communication(self.case.case_id, ref, receiver=AgentEndpoint(role=role))
+        if (not isinstance(message, RequestEnvelope) or message.sender != self.general_endpoint
+                or message.case_revision != self.case.revision or message.scope_revision != self.scope.revision):
+            raise ContractViolation("REQUEST_NOT_COMMITTED")
+        return message
 
     def start(self) -> None:
         self.epistemic = EpistemicState(case_id=self.case.case_id)

@@ -7,7 +7,7 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, StringConstraints, model_validator
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.goals import VerificationGoal, VerificationReport
+from anthill.contracts.goals import VerificationRequestPayload, VerificationReport
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Identity = Annotated[str, StringConstraints(min_length=1)]
@@ -21,7 +21,6 @@ def root_task_ref(case_id: str, task_revision: int) -> str:
 
 class AgentEndpoint(StrictModel):
     role: AgentRole
-    execution_ref: Identity
 
 
 class CommunicationAction(StrictModel):
@@ -74,9 +73,6 @@ class ScopingReportPayload(_ScopingContextPayload):
     kind: Literal["SCOPING"] = "SCOPING"
     answer_status: Literal["ANSWERED", "PARTIAL", "UNANSWERED"]
 
-
-class VerificationRequestPayload(VerificationGoal):
-    kind: Literal["VERIFICATION"] = "VERIFICATION"
 
 
 class VerificationReportPayload(VerificationReport):
@@ -131,7 +127,7 @@ class RequestEnvelope(EnvelopeBase):
                 and (
                     self.sender.role == "diagnosis.general" and self.correlation_ref is None
                     or self.sender.role == "diagnosis.verifier"
-                    and self.correlation_ref == self.sender.execution_ref
+                    and self.correlation_ref is not None
                 )
             )
         else:
@@ -139,6 +135,7 @@ class RequestEnvelope(EnvelopeBase):
                 self.sender.role == "diagnosis.general"
                 and self.receiver.role == "diagnosis.verifier"
                 and self.payload.case_id == self.case_ref
+                and self.payload.request_ref == self.message_id
                 and self.correlation_ref is None
             )
         if not accepted:
@@ -164,7 +161,6 @@ class ReportEnvelope(EnvelopeBase):
                 self.sender.role == "diagnosis.verifier"
                 and self.receiver.role == "diagnosis.general"
                 and self.payload.case_id == self.case_ref
-                and self.payload.assignment_ref == self.sender.execution_ref
             )
         if not accepted:
             raise ValueError("invalid communication report route")
@@ -196,5 +192,5 @@ def communication_message_id(
     action: CommunicationAction,
 ) -> str:
     """Compute one stable message ID per actual Host action, not per proposal text."""
-    key = (case_id, sender.role, sender.execution_ref, action.invocation, action.call_id, envelope_primitive)
+    key = (case_id, sender.role, action.invocation, action.call_id, envelope_primitive)
     return "communication:" + sha256(dumps(key, separators=(",", ":")).encode()).hexdigest()

@@ -106,6 +106,11 @@ async def test_vrrp_checklist_is_loaded_on_request(tmp_path, monkeypatch, mode):
         async def propose(self, role, instructions, payload, schema):
             if role == "diagnosis.scoping":
                 return schema.model_validate({})
+            raise AssertionError(role)
+
+        async def propose_tools(self, role, instructions, messages, tools):
+            from native_tool_fixture import native_action, native_payload
+            payload = native_payload(messages)
             self.calls += 1
             pack = payload["context_pack"]
             if self.calls == 1:
@@ -113,9 +118,9 @@ async def test_vrrp_checklist_is_loaded_on_request(tmp_path, monkeypatch, mode):
                 assert any(row["skill_id"] == "diagnostic.vrrp" and not row.get("loaded_sections")
                            for row in pack["skill_catalog"])
                 if load_skill:
-                    return schema.model_validate({"action": {"kind": "LOAD_SKILL", "request": {
+                    return native_action({"kind": "LOAD_SKILL", "request": {
                         "skill_id": "diagnostic.vrrp", "purpose": "Understand VRRP before investigation",
-                    }}})
+                    }})
             else:
                 assert load_skill and self.calls == 2
                 assert pack["skill_feedback"]["status"] == "LOADED"
@@ -125,9 +130,9 @@ async def test_vrrp_checklist_is_loaded_on_request(tmp_path, monkeypatch, mode):
                     [skill] = pack["knowledge_slices"]
                     assert skill["skill_id"] == "diagnostic.vrrp"
                     assert "real interface address" in skill["content"]
-            return schema.model_validate({"action": {
+            return native_action({
                 "kind": "ABSTAIN", "reason": "Peer observations have not been collected.",
-            }})
+            })
 
     model = VrrpModel()
     app, _ = _app(tmp_path, model)

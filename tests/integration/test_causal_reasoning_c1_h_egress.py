@@ -78,7 +78,7 @@ def request(case, *, mutate=None, url=URL):
     user = json.loads(body["messages"][-1]["content"])
     call = SimpleNamespace(
         case_id=case,
-        goal_id=case + ":goal",
+        request_ref=case + ":goal",
         assignment_ref=case + ":a",
         call_id="call",
         precharged=True,
@@ -88,9 +88,10 @@ def request(case, *, mutate=None, url=URL):
     href, version = version_ref.rsplit("@", 1)
     assignment = {
         "assignment_ref": call.assignment_ref,
-        "goal": {
+        "request_ref": call.request_ref,
+        "request": {
             "case_id": call.case_id,
-            "goal_id": call.goal_id,
+            "request_ref": call.request_ref,
             "mechanism_version": 1,
             "hypothesis_refs": [href],
             "target_bindings": [
@@ -242,7 +243,7 @@ async def test_sensitive_or_drifted_request_never_leaves(guarded, issue):
         elif issue == "goal":
             user["goal"]["proposition"] += " drift"
         elif issue == "identity":
-            assignment["goal"]["goal_id"] = "another goal"
+            assignment["request_ref"] = "another goal"
         elif issue == "prompt":
             body["messages"][0]["content"] += " drift"
         elif issue == "schema":
@@ -270,12 +271,14 @@ def current_topology_host_schema(monkeypatch):
     # Only the three new-host executions using httpx.MockTransport use this
     # profile. The saved-wire and original egress freeze do not change.
     monkeypatch.setattr(historical_runner, "PROMPT",
-                        "91a4884c6f24a1de6fbe3449f3fb894cf9754d86bdca05e652c1131fe6196245")
+                        "f5b1471cd289b516e7211aecf2208c1230fea0e6d01a3589633396e7ec34cfa6")
     monkeypatch.setattr(historical_runner, "TOOLS", {
         **historical_runner.TOOLS,
         "explore": "8c18dbf4ab74a20718e9a73e09c3b184300cc86270352c8e074be3ca56daa2f3",
         "request_discovery": "3c071503f732832657be2c1ff440b843f5487f1dc7fc1969398df213f7f6b392",
-        "report": "7a5dd627d70bdaf6ed9bf7816a7013c0c352af314ae72b6727a19cfada56de2c",
+        "claim": "7d68323635a3ee534e1f3c78ed01de02c16f0f57b3be2288b9353a17c8187e1f",
+        "look": "f8490ed531f47dd325567c74694e6053173cc1b8a08f626ce62228abc6c0dc73",
+        "report": "c9cba0e01287efc8c8a51675ec945cf8d8bcd0510d4f28ed65a74ed4abdcff51",
     })
 
 
@@ -371,9 +374,11 @@ def recorded_closing():
     [assignment] = [
         e["payload"] for e in original["diagnosis_trace"] if e["kind"] == "verification_assignment"
     ]
+    recorded = assignment.pop("goal")
+    assignment.update(request=recorded, request_ref=recorded["goal_id"])
     call = SimpleNamespace(
-        case_id=assignment["goal"]["case_id"],
-        goal_id=assignment["goal"]["goal_id"],
+        case_id=recorded["case_id"],
+        request_ref=recorded["goal_id"],
         assignment_ref=assignment["assignment_ref"],
         call_id="recorded-offline",
         precharged=True,
@@ -469,7 +474,7 @@ def test_correction_closing_needs_real_prior_host_failure():
     planner = SimpleNamespace(
         _assignment=SimpleNamespace(
             assignment_ref=call.assignment_ref,
-            goal=SimpleNamespace(case_id=call.case_id, goal_id=call.goal_id),
+            granted_scope=SimpleNamespace(case_id=call.case_id), request_ref=call.request_ref,
         ),
         closing_reason="INVALID_VERIFY_TOOL_ARGUMENTS",
     )
@@ -498,7 +503,7 @@ def test_correction_closing_needs_real_prior_host_failure():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("closing", ["INVESTIGATION_NO_PROGRESS", "BUDGET_EXCEEDED"])
+@pytest.mark.parametrize("closing", ["BUDGET_EXCEEDED"])
 async def test_production_natural_closing_passes_and_persists(
     s5, tmp_path, closing, current_topology_host_schema,
 ):

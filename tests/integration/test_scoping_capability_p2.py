@@ -277,7 +277,7 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
         scoping = {row["receipt_id"] for row in delivered if row["actor"].startswith("diagnosis.scoping:")}
         assert gda_wire_receipts and {index[r].removeprefix("receipt:") for r in gda_wire_receipts} <= general
         assert {row["actor"] for row in delivered if row["receipt_id"] in general} == {
-            started["reserved_receiver"]["execution_ref"],
+            f"diagnosis.general:{result.case_id}",
         }
         assert scoping and not general & scoping
         if research:

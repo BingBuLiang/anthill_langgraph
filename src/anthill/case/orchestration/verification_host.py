@@ -3,6 +3,7 @@
 from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 
+from anthill.contracts.goals import VerificationRequestPayload
 from anthill.case.budget import BudgetLedger, protected_resources, set_protected_resources
 from anthill.case.orchestration.diagnosis_read import bind_unique_afi
 from anthill.case.orchestration.verification_admission import (
@@ -34,6 +35,7 @@ class VerificationHost:
         case: CaseRecord,
         active_scope: InvestigationScope,
         diagnosis_revision: int,
+        request: VerificationRequestPayload,
         assignments: Mapping[str, VerificationAssignment],
         budget: BudgetLedger,
         permissions: ReadPermissionPolicy,
@@ -41,6 +43,7 @@ class VerificationHost:
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         protected_lease: Mapping[BudgetResource, int] | None = None,
     ) -> None:
+        self.request = request
         self.case = case
         self.active_scope = active_scope
         self.diagnosis_revision = diagnosis_revision
@@ -67,8 +70,8 @@ class VerificationHost:
         )
         if issue is not None:
             raise PermissionDenied(issue)
-        if authoritative is not None and authoritative.goal.goal_id != assignment.goal.goal_id:
-            raise PermissionDenied("GOAL_MISMATCH")
+        if self.request.request_ref != assignment.request_ref:
+            raise PermissionDenied("REQUEST_MISMATCH")
         if authoritative != assignment:
             raise PermissionDenied("ASSIGNMENT_MISMATCH")
 
@@ -334,11 +337,11 @@ class VerificationHost:
         if assignment is None:
             raise PermissionDenied("ASSIGNMENT_NOT_FOUND")
         if (
-            report.case_id != self.case.case_id or report.goal_id != assignment.goal.goal_id
-            or (report.report_ref is not None and not matches_assignment(report, assignment))
+            report.case_id != self.case.case_id or report.request_ref != assignment.request_ref
+            or (report.report_ref is not None and not matches_assignment(report, assignment, self.request))
             or (report.report_ref is None and report.agent_reported)
         ):
             raise PermissionDenied("VERIFICATION_REPORT_MISMATCH")
         if report.report_ref is not None:
             return report
-        return report.model_copy(update={"goal_question": assignment.goal.proposition})
+        return report.model_copy(update={"goal_question": self.request.proposition})

@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from anthill.case.budget import BudgetLedger
-from anthill.contracts.goals import VerificationAssignment, VerificationGoal
+from anthill.contracts.goals import VerificationAssignment, VerificationRequestPayload
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 
 
@@ -21,7 +21,7 @@ class Assembly[HostT]:
 type AssembleDelegation[HostT] = Callable[
     [
         InvestigationScope,
-        VerificationGoal,
+        VerificationRequestPayload,
         Sequence[InvestigationTarget],
         BudgetLedger,
     ],

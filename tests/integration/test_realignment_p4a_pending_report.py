@@ -53,7 +53,7 @@ async def test_live_gda_recovers_same_durable_report_only_on_trusted_delivery(tm
             return body
         assert body["report_ref"] == feedback.report_ref
         return None if scenario == "absent" else {
-            "goal_id": feedback.goal_id, "report_ref": feedback.report_ref,
+            "request_ref": feedback.request_ref, "report_ref": feedback.report_ref,
         }
 
     monkeypatch.setattr(supervisor, "_compact_verification_feedback", transient_projection)
@@ -64,10 +64,10 @@ async def test_live_gda_recovers_same_durable_report_only_on_trusted_delivery(tm
             if counts["general"] >= 4:
                 authentic = self.session.completed_reports[seen["goal"]]
                 clone = authentic.model_copy(update={
-                    "report_ref": UNTRUSTED_REF, "goal_id": "goal:p4a-not-issued",
+                    "report_ref": UNTRUSTED_REF, "request_ref": "goal:p4a-not-issued",
                     "assignment_ref": OTHER_ASSIGNMENT, "rationale": UNTRUSTED_TEXT,
                 })
-                self.session.completed_reports[clone.goal_id] = clone
+                self.session.completed_reports[clone.request_ref] = clone
             return project(self, context)
 
         monkeypatch.setattr(DiagnosisContextProjector, "model_input", inject_untrusted_report)
@@ -167,12 +167,12 @@ async def test_live_gda_recovers_same_durable_report_only_on_trusted_delivery(tm
             report = assert_running_delivery()
             assert report.conclusion == "SUPPORTED" and report.coverage == "FULL_MECHANISM"
             assert report.target_ref == seen["hypothesis"] and report.target_version == 1
-            seen.update(report=report, goal=report.goal_id, ref=report.report_ref)
+            seen.update(report=report, goal=report.request_ref, ref=report.report_ref)
             assert RATIONALE not in json.dumps(wire)
             if scenario == "absent":
                 assert payload.get("feedback") is None
             else:
-                assert payload["feedback"] == {"goal_id": seen["goal"], "report_ref": seen["ref"]}
+                assert payload["feedback"] == {"request_ref": seen["goal"], "report_ref": seen["ref"]}
             assert pack["conclusion_readiness"][seen["hypothesis"]]["eligible_hva_report_refs"] == []
             if scenario == "stale_mechanism":
                 return tools_reply("revise", {"ref": seen["version"], "mechanism": UNRELATED})

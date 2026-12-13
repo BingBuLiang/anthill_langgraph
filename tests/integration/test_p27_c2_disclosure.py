@@ -119,7 +119,7 @@ async def test_hva_disclosure_uses_acknowledged_inputs_not_basis(tmp_path, monke
         assert saved.rationale == MARKER and saved.limitations == (MARKER,)
         assert saved.basis_refs == ()
         envelope = tx.communication(result.case_id, pin["communication_ref"], receiver=AgentEndpoint(
-            role="diagnosis.general", execution_ref=pin["receiver_ref"],
+            role="diagnosis.general",
         ))
         assert envelope is not None and envelope.correlation_ref in actual["communications"]
     if scenario == "same":

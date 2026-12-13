@@ -11,6 +11,9 @@ from typing import Protocol
 
 from pydantic import JsonValue, ValidationError
 
+from anthill.contracts.communication import AgentEndpoint, RequestEnvelope, communication_message_id, root_task_ref
+from anthill.contracts.scopes import InvestigationTarget
+from anthill.contracts.goals import VerificationPurpose
 from anthill.case.orchestration.cognition import (
     CognitionUpdate, commit_cognition, note_cognition_delivery,
 )
@@ -63,7 +66,7 @@ from anthill.contracts.errors import (
     UnsupportedCapability,
 )
 from anthill.contracts.goals import (
-    VerificationGoalProposal,
+    VerificationRequestPayload,
     VerificationTargetBinding,
 )
 from anthill.diagnosis.agents.native_tools import project_topology_material, suppress_delivered_fact_duplicates
@@ -75,14 +78,12 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     TerminalAction,
     DelegateScopingAction,
     DiagnosisAction,
-    DiagnosisProposal,
     DiagnosisTurn,
     InspectEvidenceDiagnosisAction,
     LoadSkillDiagnosisAction,
     ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
     ReviseScopeAction,
-    FullMechanism,
     VerifyOpenAction,
 )
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
@@ -98,15 +99,11 @@ class _AdmissionVerdict:
 
 class _ScopingAdmission(Protocol):
     @property
-    def previous_delegations(self) -> dict[str, tuple[object, ...]]: ...
-
-    @property
     def delivered_scoping_id(self) -> str | None: ...
 
     @delivered_scoping_id.setter
     def delivered_scoping_id(self, value: str | None) -> None: ...
 
-    def scoping_snapshot(self) -> tuple[object, ...]: ...
 
 
 @dataclass
@@ -329,7 +326,6 @@ class TurnAdmissionService:
             completed = saved
             session.trace.events[:] = events
         session.case = completed
-        session.approved_turn = turn.model_copy(update={"decision_proposal": candidate.proposal})
         return None
 
     def review_native_action(
@@ -348,7 +344,7 @@ class TurnAdmissionService:
         return self.review_turn(action, revision, required_stop, tool_call=tool_call)
 
     def review_turn(
-        self, incoming: DiagnosisAction | DiagnosisProposal, revision: int, required_stop: str | None,
+        self, incoming: DiagnosisAction, revision: int, required_stop: str | None,
         *, tool_call: tuple[str, str] | None = None,
     ) -> JsonValue | None:
         try:
@@ -379,16 +375,16 @@ class TurnAdmissionService:
 
     def _admit_action(
         self,
-        incoming: DiagnosisAction | DiagnosisProposal,
+        action: DiagnosisAction,
         revision: int,
         required_stop: str | None,
         *,
         tool_call: tuple[str, str] | None = None,
     ) -> JsonValue | None:
-        action = incoming.action if isinstance(incoming, DiagnosisProposal) else incoming
         if isinstance(action, (ConcludeAction, PartialAction, AbstainAction)):
+            assert tool_call is not None
             return self.review_native_decision(
-                action, revision, required_stop, tool_call or (f"structured:{revision}", action.kind),
+                action, revision, required_stop, tool_call,
             )
         turn = DiagnosisTurn(action=action)
         session = self.session
@@ -431,12 +427,15 @@ class TurnAdmissionService:
             context = self.projector.pack()
         else:
             context = context.model_copy(update={"epistemic_state": self.projector.current_epistemic()})
+        outgoing = None
+        origin_action = None
         try:
             if isinstance(turn.action, VerifyOpenAction):
                 action = turn.action
-                spec = action.goal
-                full = isinstance(spec, FullMechanism)
-                refs = (spec.hypothesis,) if full else spec.related_hypotheses
+                if not tool_call or not session.general_endpoint or not session.store:
+                    raise ContractViolation("VERIFICATION_REQUEST_REQUIRES_NATIVE_AUTHORITY")
+                full = action.coverage == "full_mechanism"
+                refs = action.target_hypotheses
                 bindings = tuple(
                     self.bind_hypothesis(ref, f"target_hypotheses[{index}]")
                     for index, ref in enumerate(refs)
@@ -458,27 +457,38 @@ class TurnAdmissionService:
                         for device in selected.fault_targets
                     ):
                         raise ContractViolation("VERIFICATION_FAULT_TARGET_EXCLUDED")
-                    focus = spec.investigation_focus or (
-                        selected.mechanism
-                    )
-                else:
-                    focus = spec.question
-                request = VerificationGoalProposal(
-                    question=focus,
-                    purpose=spec.purpose,
-                    expected_decision_impact=action.expected_decision_impact,
-                    object_refs=action.object_refs,
+                origin = CommunicationAction(invocation=tool_call[0], call_id=tool_call[1])
+                case = session.case
+                identity = communication_message_id("REQUEST", case.case_id, session.general_endpoint, origin)
+                target = target_bindings[0] if full else None
+                request = VerificationRequestPayload(
+                    request_ref=identity, case_id=case.case_id, diagnosis_revision=revision,
+                    requested_scope_ref=session.scope.scope_id,
+                    question=action.question,
+                    purpose={"confirm": VerificationPurpose.CONFIRM_MECHANISM,
+                             "challenge": VerificationPurpose.FALSIFY_MECHANISM,
+                             "distinguish": VerificationPurpose.DISTINGUISH_HYPOTHESES}[action.purpose],
+                    expected_decision_impact=action.rationale,
                     hypothesis_refs=tuple(pin.ref for pin in bindings),
-                    hypothesis_bindings=bindings,
-                    target_bindings=tuple(target_bindings),
-                    conclusion_scope=action.conclusion_scope,
-                    causal_scope="ACTUAL_FAULT_CONTRIBUTION" if full else spec.causal_scope,
+                    hypothesis_bindings=bindings, target_bindings=tuple(target_bindings),
+                    mechanism_version=target.mechanism_version if target else None,
+                    mechanism_subject=target.hypothesis.ref if target else None,
+                    mechanism_statement=target.mechanism if target else None,
+                    mechanism_fault_targets=target.fault_targets if target else (),
+                    causal_scope="ACTUAL_FAULT_CONTRIBUTION" if full else None,
                     verification_scope="FULL_MECHANISM" if full else "PREMISE_ONLY",
-                    parent_goal_ref=action.parent_goal_ref,
                     reference_cues=action.reference_cues,
-                    targets=action.targets,
+                    targets=tuple(InvestigationTarget(device=t) if isinstance(t, str) else t
+                                  for t in action.focus_devices),
                 )
-                turn = turn.model_copy(update={"verification_goal": request})
+                origin_action = origin
+                outgoing = RequestEnvelope(
+                    message_id=identity, sender=session.general_endpoint,
+                    receiver=AgentEndpoint(role="diagnosis.verifier"), case_ref=case.case_id,
+                    task_ref=root_task_ref(case.case_id, case.task.revision),
+                    case_revision=case.revision + 1, scope_revision=session.scope.revision,
+                    payload=request,
+                )
         except (ContractViolation, ValidationError) as exc:
             reason = (
                 str(exc)
@@ -533,9 +543,6 @@ class TurnAdmissionService:
             else:
                 reason = f"{required_stop}: further investigation is unavailable"
                 verdict = _AdmissionVerdict(reason=reason, feedback=reason)
-        activity = None
-        if isinstance(action, (ReadCliDiagnosisAction, ReadNetworkDiagnosisAction)):
-            activity = self.read_coordinator.read_identity(action.request)
         if (
             verdict is None
             and isinstance(action, InspectEvidenceDiagnosisAction)
@@ -556,21 +563,10 @@ class TurnAdmissionService:
         payload.update(decision=turn.decision.value, next_action=turn.next_action.value)
         if tool_call is not None:
             payload.update(invocation=tool_call[0], tool_call_id=tool_call[1])
-        if turn.verification_goal is not None:
-            payload["verification_goal_id"] = f"goal:{session.case.case_id}:{revision}:1"
         proposal = turn.decision_proposal
         admitted_read = None
         if verdict is None:
             try:
-                if (
-                    activity is not None
-                    and self.progress.stall_key(activity) in self.progress.stalled_actions
-                ):
-                    raise ContractViolation("INVESTIGATION_ACTION_ALREADY_STALLED")
-                if activity is not None and self.progress.stall_alternatives():
-                    targets = self.progress.activity_devices(activity)
-                    if targets and set(targets) <= set(self.progress.stalled_devices):
-                        raise ContractViolation("INVESTIGATION_SWITCH_DEVICE_REQUIRED")
                 if isinstance(action, ReadNetworkDiagnosisAction):
                     admitted_read = self.read_coordinator.prepare_read(
                         action.request,
@@ -586,42 +582,34 @@ class TurnAdmissionService:
                         session.read_seconds(),
                         bind_hypothesis_version=self.bind_read_hypothesis_version,
                     )
-                scoping_request = None
-                scoping_proof = None
-                scoping_action = None
+                source_proof = None
                 if isinstance(action, DelegateScopingAction):
                     if tool_call is None or session.general_endpoint is None or session.store is None:
                         raise ContractViolation("SCOPING_REQUEST_REQUIRES_NATIVE_AUTHORITY")
                     self.scoping.require_request_sources(
-                        action.goal, session.general_disclosures, self.scoping.delegation_source_allowed,
+                        action, session.general_disclosures, self.scoping.delegation_source_allowed,
                     )
-                    goal = self.scoping.directed_goal(action.goal)
                     if session.read_seconds() <= 0:
                         raise ContractViolation("SCOPING_DEADLINE")
                     remaining = self.model_calls_remaining()
                     if remaining is not None and remaining < 2:
                         raise ContractViolation("SCOPING_REQUIRES_DIAGNOSIS_FOLLOW_UP")
-                    delegation_id = f"scoping:{session.case.case_id}:{session.case.revision + 1}"
-                    scoping_action = CommunicationAction(invocation=tool_call[0], call_id=tool_call[1])
-                    scoping_request = self.scoping.request_for(
-                        action.goal, sender=session.general_endpoint, action=scoping_action,
-                        delegation_id=delegation_id, revision=session.case.revision + 1,
+                    origin_action = CommunicationAction(invocation=tool_call[0], call_id=tool_call[1])
+                    outgoing = self.scoping.request_for(
+                        action, sender=session.general_endpoint, action=origin_action,
+                        revision=session.case.revision + 1,
                     )
-                    if self.scoping.previous_delegations.get(
-                        scoping_request.payload.model_dump_json(),
-                    ) == self.scoping.scoping_snapshot():
-                        raise ContractViolation("SCOPING_GOAL_ALREADY_INVESTIGATED")
+                if outgoing is not None:
                     from anthill.case.orchestration.history_authority import combine_source_proofs
 
                     try:
-                        scoping_proof = combine_source_proofs(tuple(
+                        source_proof = combine_source_proofs(tuple(
                             proof for proof in session.general_source_proofs
                         )) if session.general_source_proofs and not session.general_source_gap else None
                     except (DomainError, AttributeError, KeyError, ValueError):
-                        scoping_proof = None
-                    payload["scoping_delegation_id"] = delegation_id
-                    payload["communication_ref"] = scoping_request.message_id
-                    payload["action"] = {"kind": action.kind, "communication_ref": scoping_request.message_id}
+                        source_proof = None
+                    payload["communication_ref"] = outgoing.message_id
+                    payload["action"] = {"kind": action.kind, "communication_ref": outgoing.message_id}
                 successor = session.case.advance(CaseStatus.RUNNING)
 
                 def commit_turn(tx: DomainTransaction) -> None:
@@ -633,9 +621,9 @@ class TurnAdmissionService:
                         )
                         session.require_current_read_context(tx, evidence_refs)
                     tx.replace(successor, session.case.revision)
-                    if scoping_request is not None:
-                        assert scoping_action is not None
-                        tx.append_communication(scoping_request, action=scoping_action)
+                    if outgoing is not None:
+                        assert origin_action is not None
+                        tx.append_communication(outgoing, action=origin_action)
                     if admitted_read is not None and admitted_read.reused_from is None:
                         session.budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
                     session.persist_budget(tx)
@@ -647,7 +635,7 @@ class TurnAdmissionService:
                         read_role="diagnosis.general",
                         hypothesis_refs=list(admitted_read.hypothesis_refs),
                     )
-                if isinstance(action, DelegateScopingAction) or turn.verification_goal is not None:
+                if outgoing is not None:
                     payload["case_revision"] = successor.revision
                 budget_before_commit = deepcopy(session.budget)
                 previous_budget_revision = session.budget_revision
@@ -661,21 +649,20 @@ class TurnAdmissionService:
                             admitted_read.lease, {BudgetResource.NETWORK_READ: 1}
                         )
                     session.trace.append(
-                    "diagnosis_turn", payload, commit=commit_turn,
-                    communication_sources=scoping_proof.model_dump(mode="json") if scoping_proof else None,
-                )
+                        "diagnosis_turn", payload, commit=commit_turn,
+                        communication_sources=source_proof.model_dump(mode="json") if source_proof else None,
+                    )
                 except Exception:
                     session.budget.__dict__.update(deepcopy(budget_before_commit.__dict__))
                     session.budget_revision = previous_budget_revision
                     raise
                 session.case = successor
+                if outgoing is not None:
+                    session.roles[outgoing.sender.role].note_message(outgoing)
                 if admitted_read is not None and isinstance(action, ReadNetworkDiagnosisAction):
                     session.pending_read = (action.request, admitted_read)
                 if admitted_read is not None and isinstance(action, ReadCliDiagnosisAction):
                     session.pending_cli_read = (action.request, admitted_read)
-                if isinstance(action, DelegateScopingAction):
-                    assert scoping_request is not None
-                    session.pending_scoping = goal, scoping_request
             except (
                 BudgetExceeded,
                 ContractViolation,
@@ -715,21 +702,6 @@ class TurnAdmissionService:
                     feedback.update(cli_issue)
                 if isinstance(exc, ReferenceIssue):
                     feedback.update(exc.feedback())
-                if activity is not None and feedback["code"] in {
-                    "READ_NOT_AUTHORIZED",
-                    "PERMISSION_DENIED",
-                    "INVESTIGATION_ACTION_ALREADY_STALLED",
-                }:
-                    feedback["stalled_action"] = self.progress.note_stall(
-                        activity,
-                        reason.partition(":")[0],
-                    )
-                    feedback["next_step"] = self.progress.stall_guidance()
-                if feedback["code"] == "INVESTIGATION_SWITCH_DEVICE_REQUIRED":
-                    feedback["alternative_targets"] = list[JsonValue](
-                        self.progress.stall_alternatives()
-                    )
-                    feedback["next_step"] = self.progress.stall_guidance()
                 if isinstance(exc, DiagnosisReadAlreadyObserved):
                     visible = {
                         row.evidence_id: row
@@ -757,7 +729,6 @@ class TurnAdmissionService:
             payload["reason"] = verdict.reason
             session.trace.append("diagnosis_turn_rejected", payload)
             return verdict.feedback
-        session.approved_turn = turn
         session.pending_access = (
             (action.request, tool_call) if isinstance(action, InspectEvidenceDiagnosisAction) else None
         )
@@ -800,8 +771,6 @@ class TurnAdmissionService:
             for ref in (event["payload"].get("local_refs") or {}).values()
         }
         hard_stop = None
-        has_pending_coverage = False
-        empty_search = None
         results: list[dict] = []
 
         def complete(result: dict, feedback: dict | None = None) -> None:
@@ -863,10 +832,8 @@ class TurnAdmissionService:
             assert access is not None
             new_material = executor.inspect_evidence(action.request, defer_progress=True)
             if access.exhausted_empty_search:
-                empty_search = action.request.root.model_dump(mode="json", exclude_none=True)
                 new_material = False
             if new_material:
-                has_pending_coverage = True
                 if not access.has_pending_raw:
                     self.pending_pool_metadata.add(call_id)
             state = access.detach_feedback()
@@ -878,8 +845,6 @@ class TurnAdmissionService:
                 "access_attempted": True,
                 **({"code": state[0]["code"]} if status == "REJECTED" else {}),
             }, state[0])
-        if not has_pending_coverage and empty_search is not None:
-            self.progress.note_stall(empty_search, "EMPTY_ARCHIVE_SEARCH")
         return results
 
     async def execute_observe_batch(
@@ -1009,8 +974,9 @@ class TurnAdmissionService:
                        for event in session.trace.events):
                 session.trace.append("scoping_handoff_delivered", {
                     "invocation": invocation, "communication_ref": envelope.message_id,
-                    "receiver": envelope.receiver.execution_ref,
+                    "receiver": envelope.receiver.role,
                 })
+            session.roles[envelope.receiver.role].note_message(envelope)
         self.require_directed_reports(payload)
         for report in wire.get("directed_scoping_reports", ()):
             ref = report["message_id"]
@@ -1018,8 +984,10 @@ class TurnAdmissionService:
                        and event["payload"].get("communication_ref") == ref for event in session.trace.events):
                 session.trace.append("scoping_report_delivered", {
                     "communication_ref": ref, "invocation": invocation,
-                    "receiver": session.general_endpoint.execution_ref,
+                    "receiver": "diagnosis.general",
                 })
+            if message := session.roles["diagnosis.scoping"].messages.get(ref):
+                session.roles[message.receiver.role].note_message(message)
         delivered_feedback = [feedback]
         if session.access is not None:
             if self.progress.verification_settlement is not None:
@@ -1071,8 +1039,6 @@ class TurnAdmissionService:
                     for row in window_events
                 )
                 substantive = metadata_delivered or new_bytes > 0
-                if substantive:
-                    self.progress.consecutive_stalls = 0
                 batch = self.pending_batch_progress.copy()
                 freeze = batch.pop("freeze", restored_folded)
                 settle(
@@ -1126,24 +1092,33 @@ class TurnAdmissionService:
         ):
             if not isinstance(report, dict) or report.get("report_ref") in reported:
                 continue
-            persisted = session.completed_reports.get(report.get("goal_id"))
+            persisted = session.completed_reports.get(report.get("request_ref"))
             if persisted and persisted.report_ref and self.projector.can_disclose_report(persisted) and report_matches_delivery(
                 persisted, {key: value for key, value in report.items() if key != "applicable"},
             ):
                 session.trace.append("verification_report_delivered", {
                     "report_ref": persisted.report_ref, "assignment_ref": persisted.assignment_ref,
-                    "goal_id": persisted.goal_id, "wire_digest": report_delivery_digest(persisted),
+                    "request_ref": persisted.request_ref, "wire_digest": report_delivery_digest(persisted),
                     "invocation": invocation,
                 })
                 reported.add(persisted.report_ref)
+                if persisted.native_invocation and persisted.native_call_id:
+                    sender = AgentEndpoint(role="diagnosis.verifier")
+                    ref = communication_message_id(
+                        "REPORT", session.case.case_id, sender, CommunicationAction(
+                            invocation=persisted.native_invocation, call_id=persisted.native_call_id,
+                        ),
+                    )
+                    if message := session.roles[sender.role].messages.get(ref):
+                        session.roles[message.receiver.role].note_message(message)
         if isinstance(report := report_feedback, dict):
-            goal_id = report.get("goal_id")
+            request_ref = report.get("request_ref")
             if (
-                not report.get("report_ref") and isinstance(goal_id, str)
+                not report.get("report_ref") and isinstance(request_ref, str)
                 and "assignment_ref" in report and "stop_reason" in report
             ):
                 session.trace.append("verification_status_delivered", {
-                    "goal_id": goal_id, "assignment_ref": report.get("assignment_ref"),
+                    "request_ref": request_ref, "assignment_ref": report.get("assignment_ref"),
                     "status": report.get("status"), "invocation": invocation,
                 })
         session.delivered_material_refs.update(general_basis)
@@ -1524,6 +1499,8 @@ class TurnAdmissionService:
             )) is None:
                 continue
             requested_end = end if end is not None else hint["captured_bytes"]
+            if not isinstance(requested_end, int):
+                continue
             if digest := self.session.verification_handoff_windows.get(locator):
                 coverage = access.stdout_coverage(observation_id, expected_digest=digest)
                 if coverage is None or not any(
@@ -1534,15 +1511,18 @@ class TurnAdmissionService:
             raw_capacity = scoping_preview_bytes.get(observation_id) if (
                 source == "HANDOFF" and locator not in self.session.verification_handoff_windows
             ) else None
-            if raw_capacity is not None:
-                # One window per capture under pressure. Leave the remainder
-                # discoverable and restore it only when diagnosis needs it.
-                coverage = access.stdout_coverage(observation_id)
-                if coverage is not None and not any(
-                    left < raw_capacity for left, _ in coverage["unread_ranges"]
-                ):
-                    continue
             request_end = end
+            if source == "HANDOFF" and locator not in self.session.verification_handoff_windows:
+                coverage = access.stdout_coverage(observation_id)
+                if coverage is None:
+                    continue
+                limit = requested_end if raw_capacity is None else min(requested_end, raw_capacity)
+                gap = next(((left, right) for left, right in coverage["unread_ranges"] if left < limit), None)
+                if gap is None:
+                    continue
+                start, right = gap
+                if start or right < requested_end:
+                    request_end = min(right, limit)
             if source == "TOOL_RESULT":
                 stdout = next(ref for ref in row.raw_output_refs if ref.stream == "stdout")
                 ranges = access.merge_ranges(pending.get((observation_id, "stdout", stdout.digest), ()))
@@ -1685,9 +1665,6 @@ class TurnAdmissionService:
                 for resource in self.session.budget.limits
             },
         })
-        if payload.get("replanning"):
-            paths = payload["context_pack"]["investigation_progress"]["conditional_paths"]
-            self.progress.begin_replanning(paths, invocation)
 
     def record_correction(self, payload: dict[str, JsonValue]) -> None:
         session = self.session

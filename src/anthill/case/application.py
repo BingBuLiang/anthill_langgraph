@@ -96,7 +96,7 @@ from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
 from anthill.contracts.goals import (
-    VerificationGoal,
+    VerificationRequestPayload,
 )
 from anthill.contracts.network import READ_CLI
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
@@ -776,7 +776,7 @@ class VerificationCaseApplication:
         scope: InvestigationScope,
         session: DiagnosisSession,
         capabilities: CapabilityRegistry,
-        goal: VerificationGoal,
+        goal: VerificationRequestPayload,
         targets: Sequence[InvestigationTarget],
         budget: BudgetLedger,
     ) -> Assembly[VerificationHost]:
@@ -857,6 +857,7 @@ class VerificationCaseApplication:
             set_protected_resources(budget, "verification", protected)
             raise
         host = VerificationHost(
+            request=goal,
             case=case,
             active_scope=scope,
             diagnosis_revision=goal.diagnosis_revision,

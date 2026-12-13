@@ -369,7 +369,7 @@ class OpenAIStructuredModel:
             binding.update(invocation=delivery.invocation, actor=delivery.actor or role)
         if call:
             binding.update(
-                case_id=call.case_id, goal_id=call.goal_id,
+                case_id=call.case_id, request_ref=call.request_ref,
                 assignment_ref=call.assignment_ref, round=call.round, attempt=call.attempt,
             )
         failure: ModelCallFailed | None = None
@@ -724,7 +724,12 @@ class OpenAIStructuredModel:
                 usage = _usage_tokens(completion_usage)
             raw = getattr(message, "content", None)
             if tools is not None:
-                if getattr(choice.message, "refusal", None) or finish_reason in {"length", "content_filter"}:
+                if finish_reason == "length" and not getattr(choice.message, "refusal", None):
+                    raise ModelCallFailed(
+                        "MODEL_TOOL_RESPONSE_TRUNCATED", code="MODEL_TOOL_RESPONSE_TRUNCATED",
+                        stage="TOOL_PROTOCOL",
+                    )
+                if choice is None or getattr(choice.message, "refusal", None) or finish_reason == "content_filter":
                     raise ModelCallFailed(
                         "MODEL_TOOL_RESPONSE_INCOMPLETE",
                         code="MODEL_TOOL_RESPONSE_INCOMPLETE", stage="TOOL_PROTOCOL",

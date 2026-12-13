@@ -2,8 +2,6 @@ import json
 import socket
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
-from pathlib import Path
 
 import pytest
 import test_runtime_p01 as runtime_fixture
@@ -119,7 +117,9 @@ async def test_nested_last_round_and_scoped_free_text(tmp_path, monkeypatch, res
             if i == 2:
                 assert "DISCOVER_DEVICE_NOT_AUTHORIZED" in json.dumps(w)
                 return tools_reply(*_observe(device))
-            [own] = working_windows(payload, COMMAND)
+            visible = working_windows(payload, COMMAND)
+            assert {w["device"] for w in visible} <= allowed
+            [own] = [w for w in visible if w["device"] == device]
             return tools_reply("report", {
                 "answer_status":"PARTIAL", "limitations":[MARKER],
                 "network_context":[{"statement":ENV_MARKER, "epistemic_status":"OBSERVED",

@@ -35,9 +35,8 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(t
             return tools_reply(*_observe(SEED))
         [window] = material_ranges(payload)
         assert window["command"] == COMMAND
-        if payload["required_stop"]:
-            assert payload["required_stop"] == "NO_PROGRESS"
-            assert payload["available_tools"] == ["respond"]
+        if calls == 6:
+            assert not payload["required_stop"] and "look" in payload["available_tools"]
             return tools_reply("respond", {"decision": "abstain", "summary": "No additional finding."})
         if calls >= 3:
             [tool] = [msg for msg in messages[:-1] if msg["role"] == "tool"][-1:]
@@ -65,7 +64,6 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(t
     checks = events(result, "evidence_visible_range_revalidated")
     assert sum(row["archive_scan_bytes"] for row in checks) <= len(RAW)
     assert len(events(result, "diagnosis_read")) == 1
-    assert len(events(result, "diagnosis_replanning")) <= 1
     with store.transaction(write=False) as tx:
         receipts = [row["payload"] for row in tx.diagnosis_events(result.case_id)
                     if row["kind"] == "evidence_window_delivered"]
@@ -134,7 +132,6 @@ async def test_observe_and_recovery_batch_progress_is_order_independent(tmp_path
 @pytest.mark.parametrize("opportunities", [0, 1, 2, 3, 5])
 async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypatch, opportunities):
     from anthill.case.evidence_access import EvidenceAccess
-    from anthill.case.orchestration.context_projector import DiagnosisContextProjector
     from anthill.case.orchestration.progress import ProgressAndStallTracker
     from anthill.diagnosis.agents.structured import MeteredStructuredModel
 
@@ -163,8 +160,7 @@ async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypa
         MeteredStructuredModel, "role_call_limit",
         lambda _, role: max(0, initial - calls) if role == "diagnosis.general" else None,
     )
-    monkeypatch.setattr(ProgressAndStallTracker, "required_stop", lambda _: "NO_PROGRESS" if calls >= 2 else None)
-    monkeypatch.setattr(DiagnosisContextProjector, "replanning_paths", lambda *_: {})
+    monkeypatch.setattr(ProgressAndStallTracker, "required_stop", lambda _: "INVESTIGATION_BUDGET_EXHAUSTED" if calls >= 2 else None)
 
     def provider(_, payload):
         nonlocal calls
@@ -178,7 +174,7 @@ async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypa
                 "query": "unmatched-prefix",
             }})
         assert calls == 3
-        assert payload["required_stop"] == "NO_PROGRESS"
+        assert payload["required_stop"] == "INVESTIGATION_BUDGET_EXHAUSTED"
         assert payload["remaining_llm_calls"] == opportunities
         assert payload["remaining_supervisor_turns"] > opportunities
         flags = payload["settlement"]

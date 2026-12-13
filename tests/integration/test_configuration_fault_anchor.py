@@ -30,6 +30,8 @@ CONFIG = (
 TARGET = {"match": "ENTRY_PREFIX", "tokens": ["vrrp", "vrid", "1"]}
 FAILED = {
     "bad-locator-source": "CONFIGURATION_ANCHOR_WRONG_SOURCE",
+    "global-family-present": "CONFIGURATION_ANCHOR_TARGET_PRESENT",
+    "global-family-exact": "CONFIGURATION_ANCHOR_DESCRIPTOR_UNSUPPORTED",
     "present": "CONFIGURATION_ANCHOR_TARGET_PRESENT",
     "wrong-scope": "CONFIGURATION_ANCHOR_SCOPE_NOT_FOUND",
     "no-ending": "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
@@ -56,7 +58,7 @@ FAILED = {
 @pytest.mark.parametrize(
     "scenario",
     (
-        "missing",
+        "missing", "global-family", "global-family-present", "global-family-exact",
         "bad-locator-source",
         "no-newline",
         "unknown-syntax",
@@ -140,7 +142,12 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
         )
     # Independent explicit probe or task design is part of this synthetic fixture,
     # never retrieved from a real device or from a benchmark's answer.
-    if scenario == "global-ospf":
+    if scenario.startswith("global-family"):
+        intent = "The service requires a configured static route."
+        state_text = "The static routing deployment check failed."
+        if scenario == "global-family-present":
+            config = "ip route-static 192.0.2.0 24 198.51.100.2\n" + config
+    elif scenario == "global-ospf":
         intent = "VLAN 120 requires explicit local OSPF process 1."
         state_text = "Fault injection: OSPF process 1 absent; required adjacency unavailable.\n"
     elif scenario in {"global-vlan", "global-equivalent"}:
@@ -384,6 +391,11 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
             anchor["object"] = "interface Vlanif999"
         if scenario == "neighbor-scope":
             anchor["object"] = "interface Vlanif121"
+        if scenario.startswith("global-family"):
+            anchor.update(object="global", expected_spec={
+                "match": "EXACT_ENTRY" if scenario.endswith("exact") else "ENTRY_PREFIX",
+                "tokens": ["ip", "route-static"],
+            })
         if scenario == "unknown-token":
             anchor["expected_spec"] = {"match": "ENTRY_PREFIX", "tokens": ["vrrp", "vrid"]}
         if scenario == "wrong-device":

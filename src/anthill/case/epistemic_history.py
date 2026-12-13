@@ -62,11 +62,11 @@ class EpistemicCommit(StrictModel):
         self, tx: DomainTransaction, report: VerificationReport | None,
     ) -> None:
         assignment = self.assignment
-        case_id = assignment.goal.case_id
+        case_id = assignment.granted_scope.case_id
         if tx.get(case_id).task != self.task:
             raise ContractViolation("EPISTEMIC_TASK_CHANGED")
         from anthill.case.orchestration.report_admission import (
-            matches_assignment, native_report_action, report_assignment_started,
+            matches_assignment, verification_request, native_report_action, report_assignment_started,
         )
 
         if report is not None and report.report_ref:
@@ -79,7 +79,7 @@ class EpistemicCommit(StrictModel):
             ):
                 raise ContractViolation("EPISTEMIC_REPORT_ALREADY_COMMITTED")
             if (
-                not matches_assignment(report, assignment)
+                not matches_assignment(report, assignment, verification_request(tx, assignment))
                 or not any(native_report_action(event, report) for event in events)
                 or report.scope_revision != assignment.granted_scope.revision
                 or report.task_revision != self.task.revision
@@ -89,8 +89,8 @@ class EpistemicCommit(StrictModel):
             self.validate_report_material(tx, report, events)
         if not report_assignment_started(tx.diagnosis_events(case_id), assignment):
             raise ContractViolation("EPISTEMIC_ASSIGNMENT_NOT_STARTED")
-        if report is not None and (report.case_id, report.goal_id, report.assignment_ref) != (
-            case_id, assignment.goal.goal_id, assignment.assignment_ref,
+        if report is not None and (report.case_id, report.request_ref, report.assignment_ref) != (
+            case_id, assignment.request_ref, assignment.assignment_ref,
         ):
             raise ContractViolation("EPISTEMIC_REPORT_IDENTITY_MISMATCH")
     def validate_report_material(

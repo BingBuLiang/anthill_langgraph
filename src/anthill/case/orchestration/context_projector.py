@@ -8,6 +8,7 @@ from time import monotonic
 
 from pydantic import JsonValue
 
+from anthill.contracts.communication import ScopingRequestPayload
 from anthill.case.budget import protected_resources
 from anthill.case.context_pack import build_context_pack
 from anthill.case.evidence_access import EvidenceAccess, topology_source_lookup
@@ -119,7 +120,6 @@ def require_shareable_report_wire(
 @dataclass
 class ScopingContext:
     result: ScopingResult | None = None
-    initial_result: ScopingResult | None = None
     handoff_authority: Callable[..., None] | None = None
     directed_reports: dict[str, Callable[[], dict | None]] = field(default_factory=dict)
 
@@ -651,7 +651,7 @@ class DiagnosisContextProjector:
 
     def pack(
         self,
-        goal: ScopingGoal | None = None,
+        goal: ScopingGoal | ScopingRequestPayload | None = None,
         *,
         relation_refs: tuple[str, ...] = (),
         acquired_topology: Collection[str] = (),
@@ -666,22 +666,23 @@ class DiagnosisContextProjector:
         scoped_devices: frozenset[str] | None = None,
     ) -> ContextPack:
         session = self.session
+        directed = isinstance(goal, ScopingRequestPayload)
+        devices = goal.focus_devices if directed else goal.boundary_devices if goal else ()
+        cues = goal.context_cues if directed else ()
         state = self.current_epistemic() if goal is None else EpistemicStateSummary()
         scoping_evidence = (
-            (*goal.evidence_refs, *evidence_refs)
+            (*(ref for ref in cues if ref.startswith("ev:")), *evidence_refs)
             if goal
             else (self.scoping.result.evidence_refs if self.scoping.result else ())
         )
         if goal is None and self.scoping.result is not None:
             relation_refs = (*relation_refs, *self.scoping.result.topology_refs)
-        if goal is not None:
-            relation_refs = (*relation_refs, *goal.relation_refs)
         goal_hints = (
             tuple(
                 dict.fromkeys(
                     (
-                        *(value for obj in goal.known_objects for value in obj.identity.values()),
-                        *goal.boundary_devices,
+                        *(value for obj in (() if directed else goal.known_objects) for value in obj.identity.values()),
+                        *devices,
                     )
                 )
             )
@@ -698,7 +699,8 @@ class DiagnosisContextProjector:
         allowed_observations = {row.observation_id for row in observations}
         handoff = self.scoping.result if goal is None else None
         if handoff is not None and (
-            any(not session.case.task.can_read(device) for device in handoff.goal.boundary_devices)
+            handoff.goal is None
+            or any(not session.case.task.can_read(device) for device in handoff.goal.boundary_devices)
             or not set(handoff.observation_refs) <= allowed_observations
             or not session.allow_model_raw_output and bool(
                 handoff.span_refs or handoff.scoping_raw_coverage
@@ -765,13 +767,13 @@ class DiagnosisContextProjector:
             )
 
         boundary = scoped_devices if scoped_devices is not None else (
-            {name.upper() for name in goal.boundary_devices} if goal else set()
+            {name.upper() for name in devices} if goal else set()
         )
         focus = ContextPackFocus(
             object_hints=goal_hints,
             evidence_max_items=24 if goal is None else None,
             topology_refs=relation_refs,
-            observation_refs=goal.observation_refs
+            observation_refs=tuple(ref for ref in cues if ref.startswith("obs:"))
             if goal
             else (self.scoping.result.observation_refs if self.scoping.result else ()),
             evidence_detail_ids=tuple(
@@ -811,13 +813,11 @@ class DiagnosisContextProjector:
             relation_projection=projection,
             focus_handoff=for_handoff or handoff is not None,
             research_topology=(
-                ((goal is not None and goal.mode == "INITIAL_SCOPE") or
-                 (handoff is not None and handoff.goal.mode == "INITIAL_SCOPE"))
-                and session.wide_initial_topology
+                (isinstance(goal, ScopingGoal) or handoff is not None) and session.wide_initial_topology
             ),
             acquired_topology=acquired_topology,
             show_reference_associations=True,
-            prioritize_connection_ports=goal is not None and goal.mode == "INITIAL_SCOPE",
+            prioritize_connection_ports=isinstance(goal, ScopingGoal),
             permitted_context_material=context_material_visible,
             skill_catalog=skill_catalog,
             omitted_skills=omitted_skills,
@@ -855,7 +855,7 @@ class DiagnosisContextProjector:
         handoff_refs = (
             set(handoff.topology_refs) & current_refs.keys() if handoff is not None else set()
         )
-        if handoff is not None and handoff.goal.mode == "INITIAL_SCOPE":
+        if handoff is not None:
             # Retain an Initial handoff bundle only while this receiver's current
             # projection authorizes the relationship and both selected endpoints.
             for ref in tuple(handoff_refs):
@@ -908,7 +908,7 @@ class DiagnosisContextProjector:
                 }
                 if goal is None else {
                     "network_read_operations_by_device": scoped_read_operations or {},
-                    "seeds": sorted({item.upper() for item in goal.boundary_devices} & boundary),
+                    "seeds": sorted({item.upper() for item in devices} & boundary),
                     "footprint": sorted((scope or session.scope).observation_targets & boundary),
                     "network_view_capabilities": session.network_view_capabilities(permitted),
                 },
@@ -1013,7 +1013,7 @@ class DiagnosisContextProjector:
 
     def initial_handoff(self) -> HandoffEnvelope | None:
         session = self.session
-        result = self.scoping.initial_result
+        result = self.scoping.result
         authorize = self.scoping.handoff_authority
         if not (result and result.communication_ref and authorize and session.store and session.general_endpoint):
             return None
@@ -1077,7 +1077,7 @@ class DiagnosisContextProjector:
         directed = [row for load in self.scoping.directed_reports.values() if (row := load()) is not None]
         if directed:
             view["directed_scoping_reports"] = directed
-        initial_result = self.scoping.initial_result
+        initial_result = self.scoping.result
         if (envelope := self.initial_handoff()) is not None:
             view["initial_handoff"] = envelope.model_dump(mode="json", exclude_none=True)
             if initial_result is not None and initial_result.handoff_admission_partial:
@@ -1187,16 +1187,6 @@ class DiagnosisContextProjector:
             for report in reports
             if report.report_ref in recent_refs and self.can_disclose_report(report)
         ]
-        current_stalls = [
-            record
-            for (scope_key, _), record in self.progress.stalled_actions.items()
-            if scope_key == self.progress.stall_scope()
-        ]
-        if current_stalls:
-            view["stalled_investigations"] = {
-                "actions": list[JsonValue](current_stalls[-8:]),
-                "devices": list(self.progress.stalled_devices),
-            }
         view["action_availability"] = self.action_availability(context)
         view["investigation_progress"] = self.investigation_progress()
         return project_workbench(view)
@@ -1205,17 +1195,7 @@ class DiagnosisContextProjector:
         return {
             "consecutive_no_progress": self.progress.no_progress,
             "last_round": self.progress.last_round,
-            "replanning_used": self.progress.replanning_used,
             "awaiting_evidence_confirmation": self.progress.pending_evidence_progress,
-            **({
-                "guidance": (
-                    "The last completed round added none of the tracked changes. "
-                    "An OK archive reply may only reproduce confirmed material."
-                    if self.progress.no_progress == 1 else
-                    "Repeated rounds have added no observations, coverage, committed knowledge "
-                    "or verification feedback. Use a different applicable path or abstain."
-                ),
-            } if self.progress.no_progress else {}),
         }
 
     def action_availability(self, context: ContextPack) -> dict[str, JsonValue]:
@@ -1264,108 +1244,3 @@ class DiagnosisContextProjector:
             protected_resources(budget, purpose).get(BudgetResource.LLM_CALL, 0)
             for purpose in ("verification", "settlement")
         )
-
-    def replanning_paths(self, context: ContextPack) -> dict[str, str]:
-        """Find conditional guidance for the one existing replanning opportunity."""
-        session = self.session
-        if self.progress.replanning_used or self.progress.hard_stop() or session.read_seconds() <= 0:
-            return {}
-        paths = {}
-        material = any(
-            row.active and row.epoch_match is EpochMatch.MATCH
-            and row.fact.get("kind") not in {"raw_cli", *ROUTE_PROJECTION_KINDS}
-            for row in context.evidence_summary
-        )
-        access = session.access
-        delivered = bool(
-            session.current_general_evidence(strict_epochs=True)
-            or (access is not None and access.delivered_windows())
-        )
-        archive = False
-        if access is not None and access.available(BudgetResource.EVIDENCE_ACCESS) != 0:
-            for row in context.observation_summary:
-                coverage = access.stdout_coverage(row.observation_id)
-                if (
-                    coverage is not None and access.raw_turn_capacity()
-                    and 2 * coverage["captured_bytes"] <= access.available(BudgetResource.ARCHIVE_SCAN_BYTES)
-                    and coverage["unread_ranges"]
-                ):
-                    archive = True
-                    break
-        collection = self._recovery_can_collect(context)
-        candidates = context.epistemic_state.hypotheses
-        confirmed = delivered_report_refs(session.trace.events)
-        if candidates and any(
-            report.report_ref in confirmed and report.agent_reported and report.conclusion is not None
-            and report.case_id == session.case.case_id and report.interaction_error is None
-            and report.execution_outcome in {"COMPLETED", "PARTIAL"}
-            and self.can_disclose_report(report)
-            and report_is_current(
-                report, session.epistemic, session.scope.revision, session.case.task.revision,
-                self.cognition_material,
-            )
-            for report in session.completed_reports.values()
-        ):
-            paths["revise"] = (
-                "Use the applicable independent REPORT's evidence, counterevidence, and unresolved conditions "
-                "to reconsider the candidate. Retain, revise, or reject it as warranted."
-            )
-        elif (
-            candidates and (material or delivered or archive or collection)
-            and self.action_availability(context)["verify"]["available"]
-        ):
-            paths["verify"] = (
-                "A candidate mechanism is registered. Use verify if an independent check of an unresolved "
-                "condition or a competing explanation would change your assessment."
-            )
-        elif not candidates and (material or delivered):
-            paths["hypothesize"] = (
-                "No candidate mechanism is registered. If the observations suggest a defensible causal explanation, "
-                "use hypothesize while conditions are still unresolved. Use its reference to guide investigation "
-                "or formulate a later independent check."
-            )
-        if archive:
-            paths["look"] = "Inspect a different authorized archive window if it can resolve a gap."
-        if collection:
-            paths["observe"] = "Collect a materially different authorized observation if it can resolve a gap."
-        return paths
-
-    def _recovery_can_collect(self, context: ContextPack) -> bool:
-        session = self.session
-        task = session.case.task
-        if session.budget.remaining(BudgetResource.NETWORK_READ) == 0:
-            return False
-        devices = session.readable_devices()
-        if alternatives := self.progress.stall_alternatives():
-            devices &= set(alternatives)
-        allowed = task.allowed_operations - task.denied_operations
-        adapter = getattr(self.probe_gw, "_adapter", None)
-        if (supported := getattr(adapter, "supported_operations", None)) is not None:
-            allowed &= supported
-        structured = (allowed & session.capabilities.operations) - {READ_CLI}
-        if any(
-            context.device_capabilities.get(device, {}).get(operation) != "UNSUPPORTED"
-            for device in devices for operation in structured
-        ):
-            return True
-        if READ_CLI not in allowed:
-            return False
-        replay = getattr(adapter, "command_catalog", None) is not None
-        observed = {
-            (row.device, row.request.args.get("command"))
-            for row in session.committed_observations
-            if row.request is not None and row.operation == READ_CLI
-        } if replay else set()
-        for device in sorted(devices):
-            for command in self.probe_gw.cli_command_examples(device):
-                if (device, command) in observed:
-                    continue
-                try:
-                    self.probe_gw.admit_cli_request(ReadRequest(
-                        request_id="recovery-path-check", case_id=session.case.case_id,
-                        device=device, operation=READ_CLI, args={"command": command},
-                    ))
-                except (PermissionDenied, ContractViolation, UnsupportedCapability):
-                    continue
-                return True
-        return False

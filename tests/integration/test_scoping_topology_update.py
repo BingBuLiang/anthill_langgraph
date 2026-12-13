@@ -170,7 +170,7 @@ async def test_assertion_partial_batch_and_bounded_repair(tmp_path, monkeypatch,
     assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
     assert physical == [short_command, long_command]
     [handoff] = events(result, "scoping_result")
-    assert handoff["stop_reason"] == "RETURN_RESULT"
+    assert handoff["stop_reason"] == "SUBMITTED"
     assert handoff["model_calls"] == 4 and handoff["budget_used"]["MODEL_RAW_BYTES"] == 2530
     assert gda_windows and all(window["source_ref"].removeprefix("receipt:") != evidence["source_ref"].removeprefix("receipt:") for window in gda_windows)
     [delivery] = events(result, "scoping_handoff_delivered")
@@ -198,7 +198,7 @@ async def test_assertion_partial_batch_and_bounded_repair(tmp_path, monkeypatch,
         assert (window["start_byte"], window["end_byte"]) == (0, 2313)
         [committed] = tx.scoping_results(result.case_id)
         [delivered] = delivered_handoffs
-        receiver = AgentEndpoint(role="diagnosis.general", execution_ref=delivery["receiver"])
+        receiver = AgentEndpoint(role="diagnosis.general")
         envelope = tx.communication(result.case_id, committed.communication_ref, receiver=receiver)
         assert envelope.message_id == delivered["message_id"]
         assert envelope.payload.model_dump(mode="json", exclude_none=True) == delivered["payload"]
@@ -241,7 +241,7 @@ async def test_scoping_retry_consumes_the_last_model_call(tmp_path, monkeypatch)
     assert result.status is CaseStatus.ABSTAINED
     [handoff] = events(result, "scoping_result")
     assert scoping == handoff["model_calls"] == 2
-    assert handoff["stop_reason"] == "RETURN_RESULT_ASSISTED" and handoff["physical_reads"] == 0
+    assert handoff["stop_reason"] == "SUBMITTED_AT_LIMIT" and handoff["physical_reads"] == 0
     assert handoff["return_trigger"] == "MODEL_BUDGET"
     assert handoff["handoff_mode"] == "HOST_ASSISTED_RETURN"
     assert handoff["communication_ref"]

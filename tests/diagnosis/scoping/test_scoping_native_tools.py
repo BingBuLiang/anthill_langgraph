@@ -102,8 +102,8 @@ def test_evidence_and_return_keep_existing_contract_validation():
         )
     with pytest.raises(ValidationError):
         scoping_native_action("handoff", {"answered": True}, state)
-    result = scoping_native_action("handoff", {"unresolved": ["unknown path"]}, state)
-    assert result.kind == "RETURN_RESULT"
+    result = scoping_native_action("handoff", {"handoff_readiness":"PARTIAL", "limitations": ["unknown path"]}, state)
+    assert result.kind == "HANDOFF"
 
 
 def test_topology_wire_exposes_discoveries_without_storage_keys():

@@ -30,48 +30,26 @@ from anthill.contracts.relations import RelationPremise as RelationPremise
 from anthill.contracts.topology_update import DirectedRemovals
 
 
-ScopingReturnTrigger = Literal["NO_PROGRESS", "MODEL_BUDGET", "TOOL_CALL_REQUIRED"]
+ScopingReturnTrigger = Literal["MODEL_BUDGET"]
 
 
 class ScopingGoal(StrictModel):
-    mode: Literal["INITIAL_SCOPE", "SCOPE_REVISIT", "SCOPE_PIVOT"] = "SCOPE_REVISIT"
+    """Case initialization input. Directed work uses the received REQUEST."""
+
+    mode: Literal["INITIAL_SCOPE"] = "INITIAL_SCOPE"
     objective: ProposalText
     known_objects: tuple[ObjectRef, ...] = Field()
     structural_unknowns: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
     expected_result: ProposalText
     boundary_devices: tuple[ProposalText, ...]
-    hypothesis_refs: tuple[ProposalText, ...] = Field(default=(), max_length=4)
-    evidence_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-    span_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-    observation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-    relation_refs: tuple[ProposalText, ...] = Field(default=(), max_length=16)
-
-    @model_validator(mode="after")
-    def validate_anchors(self) -> Self:
-        if self.mode != "INITIAL_SCOPE" and (
-            len(self.known_objects) > 12
-        ):
-            raise ValueError("At most 12 known objects are supported")
-        return self
-
-
-class ScopingReturnResult(StrictModel):
-    """The agent's decision to end the current discovery pass."""
-
-    kind: Literal["RETURN_RESULT"]
-    summary: ProposalText | None = None
-    sufficiency: Literal["SUFFICIENT", "PARTIAL"] = "PARTIAL"
-    use_committed_only: bool = False
-    unresolved: tuple[ProposalText, ...] = Field(default=(), max_length=8)
-    limitations: tuple[ProposalText, ...] = Field(default=(), max_length=8)
 
 
 class InitialScopingHandoff(ScopingHandoffPayload):
-    kind: Literal["RETURN_RESULT"]
+    kind: Literal["HANDOFF"]
 
 
 class DirectedScopingReturn(ScopingReportPayload):
-    kind: Literal["RETURN_RESULT"]
+    kind: Literal["REPORT"]
 
 
 class ScopingRemoval(DirectedRemovals):
@@ -131,7 +109,7 @@ class ScopingResult(StrictModel):
 
     delegation_id: str
     parent_assignment_ref: str | None = None
-    goal: ScopingGoal
+    goal: ScopingGoal | None = None
     outcome: Literal["ANSWERED", "PARTIAL", "BLOCKED"]
     stop_reason: str
     return_trigger: ScopingReturnTrigger | None = None
@@ -156,12 +134,12 @@ class ScopingResult(StrictModel):
         if self.communication_ref is not None and self.local_payload is not None:
             raise ValueError("scoping communication and local cognition are mutually exclusive")
         if self.local_payload is not None and (
-            self.goal.mode != "INITIAL_SCOPE"
-            or self.stop_reason not in {"RETURN_RESULT", "RETURN_RESULT_ASSISTED"}
+            self.goal is None
+            or self.stop_reason not in {"SUBMITTED", "SUBMITTED_AT_LIMIT"}
         ):
             raise ValueError("local cognition requires an accepted Initial Scoping return")
         if self.handoff_admission_partial and (
-            self.goal.mode != "INITIAL_SCOPE"
+            self.goal is None
             or self.communication_ref is None and self.local_payload is None
         ):
             raise ValueError("partial admission requires an accepted Initial Scoping handoff")

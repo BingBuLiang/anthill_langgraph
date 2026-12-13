@@ -166,13 +166,13 @@ def test_trailing_comma_repair_preserves_strings():
 
 
 def test_missing_object_comma_repair_preserves_values_and_validates_schema():
-    from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
+    from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 
     repaired, kind = _parse_model_json(
         '{"action":{"kind":"ABSTAIN" "reason":"Retain the literal ,} and the exact value."}}'
     )
     assert kind == "MISSING_MEMBER_COMMA"
-    parsed = DiagnosisProposal.model_validate_json(repaired)
+    parsed = DiagnosisTurn.model_validate_json(repaired)
     assert parsed.action.reason == "Retain the literal ,} and the exact value."
 
 

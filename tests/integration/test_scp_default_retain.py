@@ -45,7 +45,7 @@ async def test_scp_preserves_historical_capture_through_real_host(s5, tmp_path, 
                 return [look(MATERIAL, "search", "198.51.100.42"), look(RIB, "search", "0.0.0.0/0")]
             if turn == 3:
                 return [look(RIB, "search", "10.1.110"), look(MATERIAL, "search", "DROPPED_NO_MATCHING_ROUTE")]
-            assert turn == 4 and tools == {"report"} and payload["execution_phase"] == "CLOSING"
+            assert turn == 4 and "observe" in tools and payload["execution_phase"] == "INVESTIGATION"
             return [("report", {
                 "status": "SUPPORTED", "rationale": "The matched packet was dropped at the assigned lookup.",
                 "basis_refs": [ref(RIB), ref(MATERIAL)],
@@ -62,8 +62,8 @@ async def test_scp_preserves_historical_capture_through_real_host(s5, tmp_path, 
             ]})]
         if turn == claim_turn + 1 and slot == 0:
             return [look(RIB, "restore"), look(MATERIAL, "restore")]
-        if case == "04" and payload["execution_phase"] == "CLOSING":
-            assert turn == 5 and tools == {"report"}
+        if case == "04":
+            assert turn == 5 and {"observe", "report"} <= tools
             return [("report", {"status": "REFUTED", "rationale": test_statement,
                                 "basis_refs": [ref(RIB), ref(MATERIAL)]})]
         if turn == (4 if case in {"06", "09"} else 5):
@@ -128,14 +128,14 @@ async def test_scp_preserves_historical_capture_through_real_host(s5, tmp_path, 
     if case in {"04", "09"}:
         restores = [p for p in events(result, "evidence_access")
                     if p.get("operation") == "restore" and p.get("status") == "ALREADY_IN_CONTEXT"]
-        assert len(restores) == (1 if case == "04" else 2)
+        assert len(restores) == 2
     report = persisted.model_dump(mode="json", exclude_defaults=True)
     assert report["conclusion"] == ("SUPPORTED" if case == "05" else "PROVISIONAL" if case == "06" else "REFUTED")
     assert set(report["basis_refs"]) == {stored_material(store, result.case_id)[ref(cmd)] for cmd in (RIB, MATERIAL)}
     [delivery] = events(result, "verification_report_delivered")
     assert delivery["report_ref"] == report["report_ref"]
     if case == "05":
-        assert wires[-1][1]["closing_reason"] == "INVESTIGATION_NO_PROGRESS"
+        assert not wires[-1][1].get("closing_reason")
         [capture] = working_windows(wires[-1][1], MATERIAL)
         assert json.loads(capture["text"])["observed_packet"]["forwarding_result"] == "DROPPED_NO_MATCHING_ROUTE"
     if case == "06":
@@ -275,12 +275,16 @@ async def test_report_restores_context_beyond_cited_tail_to_gda(s5, tmp_path, mo
     fixture.replies[key] = json.dumps(reply).encode()
     prepare = EvidenceAccess.prepare_handoff
 
+    reported = False
+
     def tail_only(self, observation_id, end, **kwargs):
         # Reproduce an earlier incomplete Scoping handoff. Exact requests
         # from verification still go through normal receiver authorization.
-        if self.actor.startswith("diagnosis.general:") and end is None:
+        if self.actor.startswith("diagnosis.general:") and not reported:
             size = self.archived_stdout_hint(observation_id)["captured_bytes"]
             if size > 8192:
+                if end is not None and end <= 8192:
+                    return None
                 kwargs["start"] = 8192
                 end = size
         return prepare(self, observation_id, end, **kwargs)
@@ -295,6 +299,8 @@ async def test_report_restores_context_beyond_cited_tail_to_gda(s5, tmp_path, mo
             return [("look", {"request": {"operation": "restore", "stream": "stdout",
                                            "observation_ids": [source["ref"]]}})]
         [_, middle, tail] = windows
+        nonlocal reported
+        reported = True
         assert "visible middle" in middle["text"]
         return [("report", {"status": "PROVISIONAL", "rationale": "Limited to this capture.",
                             "basis_refs": [tail["evidence_ref"]], "unresolved": [GAP]})]

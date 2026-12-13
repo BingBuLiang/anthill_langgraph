@@ -4,7 +4,6 @@ import re
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.contracts.goals import VerificationGoal
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,48}$")
@@ -176,20 +175,9 @@ def validation_detail(
             if isinstance(item, int):
                 path += f"[{item}]"
             else:
-                if index == 1 and loc[0] == "goal":
-                    # Pydantic inserts the selected discriminator tag into the error
-                    # location. It is a value of goal.mode, not an argument key.
-                    discriminator, tags = _discriminator_info(
-                        schema, _schema_node_at(schema, ("goal",))
-                    )
-                    if discriminator == "mode" and item in tags:
-                        continue
                 if error_type == "extra_forbidden" and index == len(loc) - 1:
-                    known_host_field = (
-                        path == "verify_hypothesis.goal" and item in VerificationGoal.model_fields
-                    )
                     safe_identifier = not redact_unknown and bool(_SAFE_KEY_RE.fullmatch(item))
-                    extra_field = item if (item in names or known_host_field or safe_identifier) else None
+                    extra_field = item if (item in names or safe_identifier) else None
                     name = extra_field or "<extra>"
                 elif public_labels:
                     name = item if item in public_labels else "<field>"

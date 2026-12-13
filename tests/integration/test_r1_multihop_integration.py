@@ -190,7 +190,11 @@ async def test_two_unseeded_mechanisms_are_independently_investigated_and_recove
                 round_in_assignment -= 1
             if round_in_assignment == 1:
                 visible = {row["device"] for row in payload["context"].get("materials", ())}
-                assert visible <= {device}
+                # The new grant includes both transits. Only the first has been read.
+                assert visible == ({TRANSIT[0]} if device == TRANSIT[1] else set())
+                if visible:
+                    assert any(row["text"] == CAPTURES[TRANSIT[0]]
+                               for row in working_windows(payload, COMMAND))
                 return tools_reply(*_observe(device))
             if round_in_assignment == 2:
                 [window] = [row for row in working_windows(payload, COMMAND) if row["device"] == device]
@@ -298,9 +302,9 @@ async def test_two_unseeded_mechanisms_are_independently_investigated_and_recove
     assert sum(row["adopted_in_response"] for row in reports) == (2 if decision == "complete" else 1)
 
 
-@pytest.mark.parametrize("cut", [10, 24])
+@pytest.mark.parametrize("typed_handoff", [False, True])
 async def test_latest_successful_q1_exact_replay_refuses_a_shifted_scp_role_cut(
-    tmp_path, monkeypatch, request, cut,
+    tmp_path, monkeypatch, request, typed_handoff,
 ):
     root = Path(__file__).resolve().parents[2]
     configured = os.environ.get("ANTHILL_R1_Q1_ARCHIVE")
@@ -312,12 +316,13 @@ async def test_latest_successful_q1_exact_replay_refuses_a_shifted_scp_role_cut(
 
     # This adapter is an exact role-sequence replay, not a transcript repair tool.
     # The original HANDOFF leaves Scoping active at the first GDA slot.
-    # With only the handoff migrated, also exercise the later HVA/GDA mismatch.
-    if cut == 24:
+    # After a valid HANDOFF, deliberately supply an HVA record at the first GDA slot.
+    if typed_handoff:
         request.getfixturevalue("typed_archive_handoff")
-    role = "Scoping Agent" if cut == 10 else "General Diagnosis Agent"
-    with pytest.raises(ValueError, match=rf"Request {cut}: role order changed .*{role}"):
+    role = "Scoping Agent" if not typed_handoff else "General Diagnosis Agent"
+    with pytest.raises(ValueError, match=rf"Request 10: role order changed .*{role}"):
         await replay(Namespace(
             archive=archive, run_dir=tmp_path / "q1", model="deepseek-flash",
+            recorded_sequence={10: 24} if typed_handoff else {},
             disable_query_reuse=False, stop_after=None,
         ))

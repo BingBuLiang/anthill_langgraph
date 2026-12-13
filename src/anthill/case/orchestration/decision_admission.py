@@ -285,7 +285,13 @@ def bind_missing_entry(
         any(token.lower() in {"unknown", "placeholder", "todo", "tbd"}
                for token in tokens)
         or (len(tokens) == 1 and spec.match == "ENTRY_PREFIX")
-        or (tokens[:2] in _QUALIFIED_PREFIXES and len(tokens) < 3)
+        or (
+            len(tokens) == 2 and tuple(t.casefold() for t in tokens) in _QUALIFIED_PREFIXES
+            and not (
+                spec.match == "ENTRY_PREFIX" and scope.path == "global"
+                and tokens[0] in {"ip", "ipv6"} and tokens[1] in {"route", "route-static"}
+            )
+        )
     ):
         raise issue("DESCRIPTOR_UNSUPPORTED", "expected_spec",
                     "Name the explicit entry or an identifying command prefix with literal tokens.")

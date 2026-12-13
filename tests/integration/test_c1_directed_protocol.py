@@ -82,15 +82,19 @@ async def test_c1_authority_contract(tmp_path, monkeypatch, scenario):
                 })
             if role == "gda" and steps.count(role) == 1:
                 origin = next(row["ref"] for row in windows if marker in row.get("text", ""))
-                return runtime.tools_reply("request_discovery", {"goal": {
+                return runtime.tools_reply("request_discovery", {
                     "question": "Which attachment serves this transit?",
                     "purpose": "Verify the structural dependency.",
                     "focus_devices": [SEED, child] if scenario == "same" else (
                         [] if scenario == "open" else [child]
                     ),
                     **({"question": marker} if scenario in {"unauthorized", "unproven"} else {}),
-                }})
+                })
             if role == "directed":
+                prior = payload["prior_role_interactions"]
+                assert [row["tool"] for row in prior] == ["observe", "handoff"]
+                assert prior[-1]["status"] == "VALIDATED"
+                assert marker not in str(prior)
                 scope = payload["context_pack"]["authorized_investigation"]
                 summary = {"body_sha": hashlib.sha256(request.content).hexdigest(),
                            "scope_devices": sorted(scope["network_read_operations_by_device"]),
@@ -149,6 +153,7 @@ async def test_c1_authority_contract(tmp_path, monkeypatch, scenario):
         assert not runtime.events(result, "scoping_report_delivered")
         return
     assert frames, result.termination
+    assert frames[0]["source_in_structured_windows"]
     [initial, directed] = results
     rejected = [row.get("code") for row in runtime.events(result, "scoping_tool_result")
                 if row.get("status") == "REJECTED" and row["delegation_id"] == directed.delegation_id]

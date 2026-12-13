@@ -367,14 +367,9 @@ def test_evicted_cached_projection_keeps_identity_when_skill_budget_changes(tmp_
 
 @pytest.mark.asyncio
 async def test_reused_feedback_reaches_actual_diagnosis_model_input() -> None:
-    from anthill.contracts.diagnosis import SkillLoadProposal
     from anthill.diagnosis.agents.exceptions import ModelCallFailed
     from anthill.diagnosis.general_diagnosis.supervisor import (
-        AbstainAction,
-        DiagnosisProposal,
         GeneralDiagnosisAgent,
-        LoadSkillDiagnosisAction,
-        ReviseScopeAction,
     )
 
     state = SkillSessionState(registry=DEFAULT_SKILL_REGISTRY, max_load_calls=1)
@@ -397,20 +392,18 @@ async def test_reused_feedback_reaches_actual_diagnosis_model_input() -> None:
             return {"skill_feedback": self.feedback.model_dump(mode="json")}
 
     class Model:
-        async def propose(self, role, instructions, payload, schema):
-            payloads.append(payload)
+        async def propose_tools(self, role, instructions, messages, tools):
+            from native_tool_fixture import native_call, native_payload
+            payloads.append(native_payload(messages))
             if len(payloads) == 2:
                 raise ModelCallFailed("INVALID_MODEL_OUTPUT: retry")
             if len(payloads) in (1, 4):
-                return DiagnosisProposal(action=LoadSkillDiagnosisAction(
-                    request=SkillLoadProposal(skill_id="diagnostic.ospf", purpose="Reacquire"),
-                ))
+                return native_call("learn", {"skill_id": "diagnostic.ospf", "purpose": "Reacquire"})
             if len(payloads) == 3:
-                return DiagnosisProposal(action=ReviseScopeAction.model_validate({
-                    "proposed_targets": [{"device": "router-1"}],
-                    "rationale": "Continue",
-                }))
-            return DiagnosisProposal(action=AbstainAction(reason="Done"))
+                return native_call("request_scope", {
+                    "proposed_targets": [{"device": "router-1"}], "rationale": "Continue",
+                })
+            return native_call("abstain", {"reason": "Done"})
 
     async def revise(action):
         return "Scope revised"

@@ -191,7 +191,7 @@ async def test_e0_three_clean_worlds_and_independent_report_references(s5, tmp_p
         [delivery] = events(result, "verification_report_delivered")
         [assignment] = events(result, "verification_assignment")
         assert report["conclusion"] == delivery["status"] == status
-        assert report["goal_id"] == assignment["goal"]["goal_id"]
+        assert report["request_ref"] == assignment["request_ref"]
         assert gda_payload["feedback"]["report_ref"] == delivery["report_ref"]
         assert gda_payload["feedback"]["target_version"] == report["target_version"]
         assert len(events(result, "verification_report_delivered")) == 1

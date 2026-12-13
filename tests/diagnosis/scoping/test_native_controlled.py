@@ -8,7 +8,6 @@ from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import (
-    MAX_NO_PROGRESS,
     investigate_structure,
 )
 from anthill.contracts.case import DiagnosisGoal
@@ -27,11 +26,10 @@ from anthill.contracts.enums import (
     CoverageCompleteness,
     EvidenceOrigin,
     NegativeProofStatus,
-    ObjectType,
 )
 from anthill.contracts.evidence import Coverage, VersionAnchor
 from anthill.contracts.scopes import ScopeReadiness
-from anthill.contracts.scoping import ScopingGoal
+from anthill.contracts.communication import ScopingRequestPayload
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 
 OP = "READ_BGP_PEER_STATUS"
@@ -81,7 +79,6 @@ def test_scoping_view_retains_evidence_and_authorization_without_mutating_host_c
 
 
 def test_scoping_view_uses_capture_locators_for_edges_with_multiple_sources():
-    from anthill.contracts.claims import ObjectRef
     from anthill.contracts.scoping import TopologyEdgeDetail, TopologySupport
 
     left, right = (ObjectRef(object_type="INTERFACE", identity={"device": dev, "name": "eth0"})
@@ -123,19 +120,18 @@ def invoke(name, args):
     return lambda messages, tools: (name, args)
 
 
-async def exercise(pack, model, read, *, max_no_progress=3, read_budget=8,
+async def exercise(pack, model, read, *, read_budget=8,
                    read_with_budget=False, ledger=None, max_turns=4, submit=None,
                    check_retry=lambda: None):
     events = []
-    goal = ScopingGoal(objective="Identify CE peer", known_objects=(ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"}),),
-        structural_unknowns=("Which peer?",), expected_result="Peer evidence", boundary_devices=("CE",))
+    request = ScopingRequestPayload(question="Which peer?", purpose="Identify the local peer.")
     async def dispatch(proposal, allow_new):
         if read_with_budget:
             return await read(proposal, allow_new)
         return await read(proposal)
 
     result = await investigate_structure(
-        agent=ModelScopingAgent(model), delegation_id="scope:test", goal=goal, pack=lambda: pack,
+        validate_handoff=lambda *_: None, agent=ModelScopingAgent(model), delegation_id="scope:test", goal=None, directed_payload=request, pack=lambda: pack,
         read=dispatch, load_skill=lambda _: (False, "UNAVAILABLE"), access=None,
         available=lambda r: (
             max_turns - model.calls if r is BudgetResource.LLM_CALL and isinstance(getattr(model, "calls", None), int)
@@ -149,7 +145,7 @@ async def exercise(pack, model, read, *, max_no_progress=3, read_budget=8,
     return result, events
 
 
-@pytest.mark.parametrize("sibling", ["observe", "handoff"])
+@pytest.mark.parametrize("sibling", ["observe", "report"])
 async def test_malformed_update_isolates_reads_and_blocks_dependent_end(sibling):
     seen = []
 
@@ -169,7 +165,7 @@ async def test_malformed_update_isolates_reads_and_blocks_dependent_end(sibling)
             assert json.loads(bad["content"])["code"] == "json_invalid"
             return {"role": "assistant", "tool_calls": [
                 {"type": "function", "id": "done", "function": {
-                    "name": "handoff", "arguments": "{}"}},
+                    "name": "report", "arguments": json.dumps({"answer_status":"PARTIAL"})}},
             ]}
 
     async def read(proposal):
@@ -180,21 +176,21 @@ async def test_malformed_update_isolates_reads_and_blocks_dependent_end(sibling)
         pytest.fail("Malformed arguments reached the discovery transaction")
 
     (result, stop, calls, _), events = await exercise(
-        context(), Model(), read, max_no_progress=1, submit=submit,
+        context(), Model(), read, submit=submit,
     )
-    assert result is not None and stop == "RETURN_RESULT" and calls == 2
+    assert result is not None and stop == "SUBMITTED" and calls == 2
     results = {data["tool_call_id"]: data for kind, data in events if kind == "scoping_tool_result"}
     assert results["bad"]["code"] == "json_invalid"
     if sibling == "observe":
         assert seen == ["CE"] and results["sibling"]["status"] == "EXECUTED"
     else:
-        assert not seen and results["sibling"]["code"] == "TOPOLOGY_CORRECTION_REQUIRED"
+        assert not seen and results["sibling"]["status"] == "REJECTED"
 
 
 async def test_invalid_result_does_not_start_closing_after_context_expires():
     from anthill.contracts.errors import ContractViolation
 
-    model = ScriptedNativeModel([invoke("handoff", {"observation_refs": ["obs:fake"]})])
+    model = ScriptedNativeModel([invoke("report", {"observation_refs": ["obs:fake"]})])
     checks = 0
 
     def check_context():
@@ -204,7 +200,7 @@ async def test_invalid_result_does_not_start_closing_after_context_expires():
             raise ContractViolation("SCOPING_CONTEXT_EXPIRED")
 
     (result, stop, calls, _), _ = await exercise(
-        context(), model, None, max_no_progress=1, check_retry=check_context,
+        context(), model, None, check_retry=check_context,
     )
     assert result is None and stop == "SCOPING_CONTEXT_EXPIRED" and calls == 1
 
@@ -227,7 +223,7 @@ async def test_parallel_tool_calls_execute_and_preserve_complete_history():
             assert [row["tool_call_id"] for row in messages[1:3]] == ["first", "second"]
             assert all(json.loads(row["content"])["status"] == "executed" for row in messages[1:3])
             assert "admission_feedback" not in json.loads(messages[-1]["content"])
-            return {"role": "assistant", "content": None, "tool_calls": [{"id": "final", "type": "function", "function": {"name": "handoff", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
+            return {"role": "assistant", "content": None, "tool_calls": [{"id": "final", "type": "function", "function": {"name": "report", "arguments": json.dumps({"answer_status": "PARTIAL", "limitations": ["Peer"]})}}]}
 
     seen = []
     async def read(proposal):
@@ -237,8 +233,8 @@ async def test_parallel_tool_calls_execute_and_preserve_complete_history():
     model = ParallelModel()
     (returned, stop, calls, _), events = await exercise(context(), model, read)
     assert seen == ["CE", "CE"]
-    assert stop == "RETURN_RESULT" and calls == 2 and returned.unresolved == ("Peer",)
-    assert [e[1]["status"] for e in events if e[0] == "scoping_tool_result"] == ["EXECUTED", "EXECUTED", "ACCEPTED"]
+    assert stop == "SUBMITTED" and calls == 2 and returned.limitations == ("Peer",)
+    assert [e[1]["status"] for e in events if e[0] == "scoping_tool_result"] == ["EXECUTED", "EXECUTED"]
 
 
 async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_response():
@@ -314,20 +310,19 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
             assert results[2]["code"] == "WORKING_SET_CAPACITY"
             assert results[2]["undelivered_ranges"] == [[0, 4096]]
             return {"role": "assistant", "tool_calls": [{"id": "done", "type": "function",
-                "function": {"name": "handoff", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
-    goal = ScopingGoal(objective="Identify CE peer", known_objects=(ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"}),), structural_unknowns=("Which peer?",),
-        expected_result="Peer evidence", boundary_devices=("CE",))
+                "function": {"name": "report", "arguments": json.dumps({"answer_status": "PARTIAL", "limitations": ["Peer"]})}}]}
+    request = ScopingRequestPayload(question="Which peer?", purpose="Identify the local peer.")
     read_count = 0
 
     async def read(proposal, allow_new):
         nonlocal read_count
         read_count += 1
         return True, None, f"obs:{read_count}"
-    result = await investigate_structure(agent=ModelScopingAgent(Model()), delegation_id="scope:test",
-        goal=goal, pack=context, read=read, load_skill=lambda _: (False, None), access=access,
+    result = await investigate_structure(validate_handoff=lambda *_: None, agent=ModelScopingAgent(Model()), delegation_id="scope:test",
+        goal=None, directed_payload=request, pack=context, read=read, load_skill=lambda _: (False, None), access=access,
         available=lambda r: 4 if r is BudgetResource.LLM_CALL else 8 if r is BudgetResource.NETWORK_READ else access.available(r), seconds=lambda: 30, audit=lambda *_: None,
         project=DiagnosisContextProjector.scoping_model_input)
-    assert result[1] == "RETURN_RESULT"
+    assert result[1] == "SUBMITTED"
     assert len(access.receipts) == 2
 
 
@@ -355,7 +350,7 @@ async def test_batch_revalidates_calls_and_read_budget():
             assert json.loads(responses[1]["content"])["status"] == "executed"
             assert json.loads(responses[2]["content"])["feedback"]["code"] == "NO_BUDGET"
             return {"role": "assistant", "tool_calls": [{"id": "done", "type": "function",
-                "function": {"name": "handoff", "arguments": json.dumps({"unresolved": ["Peer"]})}}]}
+                "function": {"name": "report", "arguments": json.dumps({"answer_status": "PARTIAL", "limitations": ["Peer"]})}}]}
 
     async def read(proposal, allow_new):
         seen.append(allow_new)
@@ -369,7 +364,7 @@ async def test_batch_revalidates_calls_and_read_budget():
         read_with_budget=True, ledger=ledger)
     assert seen == [True, False]
     assert ledger.used[BudgetResource.NETWORK_READ] == 1
-    assert stop == "RETURN_RESULT" and calls == 2 and returned.unresolved == ("Peer",)
+    assert stop == "SUBMITTED" and calls == 2 and returned.limitations == ("Peer",)
 
 
 async def test_terminal_action_rejects_reads_individually():
@@ -378,7 +373,7 @@ async def test_terminal_action_rejects_reads_individually():
             def call(call_id, name, args):
                 return {"id": call_id, "type": "function",
                         "function": {"name": name, "arguments": json.dumps(args)}}
-            report = call("done", "handoff", {"unresolved": ["Peer"]})
+            report = call("done", "report", {"answer_status": "PARTIAL", "limitations": ["Peer"]})
             results = [row for row in messages if row["role"] == "tool"]
             if results:
                 assert [row["tool_call_id"] for row in results] == ["first", "done", "after"]
@@ -394,14 +389,14 @@ async def test_terminal_action_rejects_reads_individually():
         return False, {"code": "READ_FAILED"}
 
     (returned, stop, calls, _), events = await exercise(context(), Model(), read)
-    assert not seen and stop == "RETURN_RESULT" and calls == 1
-    assert returned.unresolved == ("Peer",)
+    assert not seen and stop == "SUBMITTED" and calls == 1
+    assert returned.limitations == ("Peer",)
     assert [event[1]["status"] for event in events if event[0] == "scoping_tool_result"] == [
-        "REJECTED", "REJECTED", "ACCEPTED",
+        "REJECTED", "REJECTED",
     ]
 
 
-async def test_batch_actions_without_new_material_do_not_avoid_stall():
+async def test_repeated_actions_remain_available_until_budget_limit():
     class Model:
         def __init__(self):
             self.calls = 0
@@ -416,8 +411,8 @@ async def test_batch_actions_without_new_material_do_not_avoid_stall():
         seen.append(proposal.device)
         return True, None
     (_, stop, calls, _), _ = await exercise(context(), model, read, max_turns=6)
-    assert stop == "SCOPING_NO_PROGRESS" and calls == model.calls == MAX_NO_PROGRESS
-    assert len(seen) == 2 * MAX_NO_PROGRESS
+    assert stop == "SCOPING_MODEL_BUDGET" and calls == model.calls == 6
+    assert len(seen) == 10
 
 
 async def test_zero_read_budget_still_returns_existing_evidence():
@@ -425,24 +420,24 @@ async def test_zero_read_budget_still_returns_existing_evidence():
         payload = json.loads(messages[-1]["content"])
         assert payload["remaining_resources"]["NETWORK_READ"] == 0
         assert payload["context_pack"]["evidence_summary"][0]["evidence_id"] == "ev:existing"
-        return "handoff", {"summary": "Peer state was present in the context."}
+        return "report", {"answer_status": "PARTIAL"}
 
     model = ScriptedNativeModel([finish])
     (returned, stop, calls, _), _ = await exercise(context(evidence=True), model, no_read, read_budget=0)
-    assert stop == "RETURN_RESULT" and calls == 1 and returned.summary
+    assert stop == "SUBMITTED" and calls == 1 and returned.answer_status
 
 
 async def test_zero_read_budget_preserves_cache_lookup_and_finish():
     def finish(messages, tools):
         assert json.loads(messages[-1]["content"])["remaining_resources"]["NETWORK_READ"] == 0
         assert "observe" in tool_names(tools)
-        return "handoff", {"unresolved": ["Peer state"]}
+        return "report", {"answer_status": "PARTIAL", "limitations": ["Peer state"]}
 
     (returned, stop, calls, _), _ = await exercise(
         context(evidence=True), ScriptedNativeModel([finish]), no_read, read_budget=0,
     )
-    assert stop == "RETURN_RESULT" and calls == 1
-    assert returned.unresolved == ("Peer state",)
+    assert stop == "SUBMITTED" and calls == 1
+    assert returned.limitations == ("Peer state",)
 
 
 async def no_read(_):
@@ -474,43 +469,29 @@ async def test_native_messages_keep_one_projected_snapshot():
         return "learn", {"query": "bgp"}
     def finish(messages, tools):
         step(messages, tools)
-        return "handoff", {"unresolved": ["Peer"]}
-    # First skill delivery is progress. Repeats exercise the full stall threshold.
-    turns = MAX_NO_PROGRESS + 2
+        return "report", {"answer_status": "PARTIAL", "limitations": ["Peer"]}
+    turns = 6
     scripted = ScriptedNativeModel([step] * (turns - 1) + [finish])
     budget = BudgetLedger({BudgetResource.NETWORK_READ: 8, BudgetResource.LLM_CALL: 10})
     model = MeteredStructuredModel(scripted, budget, monotonic() + 60, "secret")
-    goal = ScopingGoal(objective="Peer", known_objects=(ObjectRef(object_type=ObjectType.DEVICE,
-        identity={"device": "CE"}),), structural_unknowns=("Peer?",), expected_result="Peer",
-        boundary_devices=("CE",))
+    request = ScopingRequestPayload(question="Which peer?", purpose="Identify the local peer.")
     returned, stop, calls, trigger = await investigate_structure(
-        agent=ModelScopingAgent(model), delegation_id="scope:test", goal=goal, pack=lambda: pack,
+        validate_handoff=lambda *_: None, agent=ModelScopingAgent(model), delegation_id="scope:test", goal=None, directed_payload=request, pack=lambda: pack,
         read=lambda *_: None, load_skill=lambda _: (True, None), access=None,
         available=lambda r: max(0, turns - budget.used.get(r, 0)) if r is BudgetResource.LLM_CALL else budget.available(r), seconds=lambda: 30,
         audit=lambda *_: None, project=DiagnosisContextProjector.scoping_model_input,
     )
-    assert trigger == "NO_PROGRESS"
-    assert stop == "RETURN_RESULT_ASSISTED" and calls == turns and returned.unresolved == ("Peer",)
-
-
-async def test_long_summary_is_preserved():
-    model = ScriptedNativeModel([invoke("handoff", {"summary": "证" * 2001, "unresolved": ["Peer"]})])
-    (returned, stop, _, _), events = await exercise(context(), model, no_read)
-    assert stop == "RETURN_RESULT" and returned.summary == "证" * 2001
-    assert events[-1][1]["status"] == "ACCEPTED"
-    schema = model.rounds[0][1]
-    result_tool = next(tool for tool in schema if tool["function"]["name"] == "handoff")
-    summary_schema = result_tool["function"]["parameters"]["properties"]["summary"]
-    assert all("maxLength" not in branch for branch in summary_schema["anyOf"])
+    assert trigger == "MODEL_BUDGET"
+    assert stop == "SUBMITTED_AT_LIMIT" and calls == turns and returned.limitations == ("Peer",)
 
 
 async def test_long_summary_does_not_bypass_other_field_validation():
     model = ScriptedNativeModel([
-        invoke("handoff", {"summary": "证" * 2001, "unresolved": ["Peer"], "unexpected": True}),
-        invoke("handoff", {"unresolved": ["Peer"]}),
+        invoke("report", {"summary": "证" * 2001, "answer_status": "PARTIAL", "limitations": ["Peer"], "unexpected": True}),
+        invoke("report", {"answer_status": "PARTIAL", "limitations": ["Peer"]}),
     ])
     (returned, stop, calls, _), events = await exercise(context(), model, no_read)
-    assert stop == "RETURN_RESULT" and calls == 2 and returned.summary is None
+    assert stop == "SUBMITTED" and calls == 2 and returned.answer_status == "PARTIAL"
     assert any(event[1].get("status") == "REJECTED" for event in events)
 
 
@@ -519,11 +500,10 @@ async def test_existing_evidence_is_cited_without_new_reads():
         payload = json.loads(messages[-1]["content"])
         [row] = payload["context_pack"]["evidence_summary"]
         assert row["evidence_id"] == "ev:existing" and row["fact"]["peers"][0]["state"] == "Established"
-        return "handoff", {"summary": "CE reports an established peer."}
+        return "report", {"answer_status": "PARTIAL"}
     model = ScriptedNativeModel([finish])
     (returned, stop, calls, _), events = await exercise(context(evidence=True), model, no_read)
-    assert stop == "RETURN_RESULT" and calls == 1 and returned.summary
-    assert events[-1][1]["status"] == "ACCEPTED"
+    assert stop == "SUBMITTED" and calls == 1 and returned.answer_status
 
 
 async def test_failed_read_feedback_is_returned_to_native_model():
@@ -535,11 +515,11 @@ async def test_failed_read_feedback_is_returned_to_native_model():
         reply = json.loads(messages[-2]["content"])
         assert messages[-2]["tool_call_id"] == "call-1"
         assert reply["status"] == "rejected" and reply["feedback"]["code"] == "READ_FAILED"
-        return "handoff", {"unresolved": ["Peer state"], "limitations": ["READ_FAILED"]}
+        return "report", {"answer_status": "PARTIAL", "limitations": ["READ_FAILED"]}
     model = ScriptedNativeModel([invoke("observe", READ), finish])
     (returned, stop, calls, _), _ = await exercise(context(), model, read)
-    assert len(observed) == 1 and stop == "RETURN_RESULT" and calls == 2
-    assert returned.unresolved == ("Peer state",) and returned.limitations == ("READ_FAILED",)
+    assert len(observed) == 1 and stop == "SUBMITTED" and calls == 2
+    assert returned.limitations == ("READ_FAILED",)
 
 
 async def test_unavailable_view_is_not_exposed_or_dispatched():
@@ -548,10 +528,10 @@ async def test_unavailable_view_is_not_exposed_or_dispatched():
         return "observe", READ
     def finish(messages, tools):
         assert json.loads(messages[-2]["content"])["code"] == "TOOL_NOT_EXPOSED"
-        return "handoff", {"unresolved": ["Peer state"], "limitations": ["View unavailable"]}
+        return "report", {"answer_status": "PARTIAL", "limitations": ["View unavailable"]}
     model = ScriptedNativeModel([attempt, finish])
     (returned, stop, calls, _), events = await exercise(context(operations={}), model, no_read)
-    assert stop == "RETURN_RESULT" and calls == 2 and returned.limitations == ("View unavailable",)
+    assert stop == "SUBMITTED" and calls == 2 and returned.limitations == ("View unavailable",)
     assert events[1][1]["reason"]["code"] == "TOOL_NOT_EXPOSED"
 
 
@@ -562,10 +542,10 @@ async def test_unauthorized_device_is_rejected_even_if_model_calls_it():
         return "observe", {**READ, "device": "ISP"}
     def finish(messages, tools):
         assert json.loads(messages[-2]["content"])["code"] == "DISCOVER_DEVICE_NOT_AUTHORIZED"
-        return "handoff", {"unresolved": ["ISP peer state"], "limitations": ["ISP access denied"]}
+        return "report", {"answer_status": "PARTIAL", "limitations": ["ISP access denied"]}
     model = ScriptedNativeModel([attempt, finish])
     (returned, stop, calls, _), _ = await exercise(context(), model, no_read)
-    assert stop == "RETURN_RESULT" and calls == 2 and returned.limitations == ("ISP access denied",)
+    assert stop == "SUBMITTED" and calls == 2 and returned.limitations == ("ISP access denied",)
 
 
 @pytest.mark.parametrize("failure_kind,expected_reads", [("assistant_received", 0), ("tool_outcome", 1)])
@@ -595,14 +575,9 @@ async def test_delegated_archive_failure_stops_without_repeating_a_real_read(
         return True, None, "obs:committed-before-record-failure"
 
     monkeypatch.setattr(archive, "append", save)
-    goal = ScopingGoal(
-        objective="Check the local peer.",
-        known_objects=(ObjectRef(object_type=ObjectType.DEVICE, identity={"device": "CE"}),),
-        structural_unknowns=("Peer state?",), expected_result="Peer evidence",
-        boundary_devices=("CE",),
-    )
+    request = ScopingRequestPayload(question="Which peer?", purpose="Identify the local peer.")
     result = await investigate_structure(
-        agent=ModelScopingAgent(model), goal=goal, delegation_id=delegation,
+        validate_handoff=lambda *_: None, agent=ModelScopingAgent(model), goal=None, directed_payload=request, delegation_id=delegation,
         pack=context, project=DiagnosisContextProjector.scoping_model_input, read=observe,
         load_skill=lambda _: (False, None), access=None,
         available=lambda _: 4, seconds=lambda: 30,

@@ -95,11 +95,11 @@ async def diagnose(tmp_path, monkeypatch, provide, *, max_turns=12, max_reads=6,
             role = "scoping" if messages[0]["content"].startswith("# Scoping Agent") else "diagnosis"
             if directed and role == "diagnosis" and not delegated:
                 delegated = True
-                return runtime.tools_reply("delegate_scoping", {"goal": {
+                return runtime.tools_reply("delegate_scoping", {
                     "question": "Is the previously reported port still attached?",
                     "purpose": "Return the observed connector and remaining gaps.",
                     "focus_devices": list(DEVICES),
-                }})
+                })
             if directed and role == "scoping":
                 tools = {item["function"]["name"]: item["function"] for item in wire["tools"]}
                 if "structure_update" in tools:

@@ -87,10 +87,10 @@ async def test_initial_local_cognition_terminal_controls(tmp_path, monkeypatch, 
             sources = submitted["network_context"][0]["source_refs"]
             sources[0] = stored_material(store, result.case_id)[sources[0]]
             assert row.local_payload.model_dump(mode="json") == submitted
-            assert row.stop_reason in {"RETURN_RESULT", "RETURN_RESULT_ASSISTED"}
+            assert row.stop_reason in {"SUBMITTED", "SUBMITTED_AT_LIMIT"}
         else:
             assert row.local_payload is None
-            assert row.stop_reason not in {"RETURN_RESULT", "RETURN_RESULT_ASSISTED"}
+            assert row.stop_reason not in {"SUBMITTED", "SUBMITTED_AT_LIMIT"}
         if mode in {"MISSING", "LOCATOR"}:
             [rejection] = [row for row in runtime.events(result, "scoping_tool_result")
                            if row["status"] == "REJECTED" and "invocation" in row and row["invocation"].endswith(":2")]
@@ -154,7 +154,7 @@ async def test_same_handoff_after_mock_transport_refusal(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["NO_PROGRESS", "BAD_LOCATOR", "NO_SCOPING_BUDGET"])
+@pytest.mark.parametrize("mode", ["REPEAT", "BAD_LOCATOR", "NO_SCOPING_BUDGET"])
 async def test_gda_separates_execution_fallback_from_accepted_handoff(tmp_path, monkeypatch, mode):
     scoping, gda, errors = [], [], []
 
@@ -172,9 +172,17 @@ async def test_gda_separates_execution_fallback_from_accepted_handoff(tmp_path, 
             scoping.append(payload)
             tools = {row["function"]["name"] for row in body["tools"]}
             if tools != {"handoff"}:
-                if mode == "NO_PROGRESS":
-                    # No new material: previously this could stop without a terminal request.
-                    return runtime.tools_reply("learn", {"query": "purple jaguar cello"})
+                if mode == "REPEAT":
+                    if len(scoping) <= 5:
+                        return runtime.tools_reply("learn", {"query": "purple jaguar cello"})
+                    return runtime.tools_reply("handoff", {
+                        "handoff_readiness": "PARTIAL",
+                        "unresolved_premises": [{
+                            "premise": "Next-hop ownership was not established.",
+                            "impact_on_diagnosis": "Do not assume an end-to-end path.",
+                        }],
+                        "limitations": ["No new observations were acquired."],
+                    })
                 assert mode == "BAD_LOCATOR" and len(scoping) == 1
                 return runtime.tools_reply("observe", {
                     "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
@@ -183,16 +191,6 @@ async def test_gda_separates_execution_fallback_from_accepted_handoff(tmp_path, 
             assert payload["phase"] == "RETURN_ONLY"
             assert payload["allowed_actions"] == ["handoff"]
             assert "without sources" in payload["final_instruction"]
-            if mode == "NO_PROGRESS":
-                assert payload["termination"]["trigger"] == "NO_PROGRESS"
-                return runtime.tools_reply("handoff", {
-                    "handoff_readiness": "PARTIAL",
-                    "unresolved_premises": [{
-                        "premise": "Next-hop ownership was not established.",
-                        "impact_on_diagnosis": "Do not assume an end-to-end path.",
-                    }],
-                    "limitations": ["No new observations were acquired."],
-                })
             assert mode == "BAD_LOCATOR"
             assert payload["termination"]["trigger"] == "MODEL_BUDGET"
             [window] = material_ranges(payload)
@@ -221,10 +219,10 @@ async def test_gda_separates_execution_fallback_from_accepted_handoff(tmp_path, 
         [execution] = tx.scoping_results(result.case_id)
         assert execution.local_payload is None
     [journal] = runtime.events(result, "scoping_result")
-    if mode == "NO_PROGRESS":
-        assert len(scoping) == 4
-        assert journal["handoff_mode"] == "HOST_ASSISTED_RETURN"
-        assert execution.return_trigger == "NO_PROGRESS"
+    if mode == "REPEAT":
+        assert len(scoping) == 6
+        assert journal["handoff_mode"] == "AUTONOMOUS_RETURN"
+        assert execution.return_trigger is None
         assert workbench["initial_handoff"]["message_id"] == execution.communication_ref
         assert workbench["initial_handoff"]["payload"]["handoff_readiness"] == "PARTIAL"
         assert workbench["initial_handoff"]["payload"]["unresolved_premises"]

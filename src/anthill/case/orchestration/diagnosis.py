@@ -3,7 +3,6 @@
 from asyncio import CancelledError
 from collections.abc import Callable
 from sqlite3 import Error as SQLiteError
-from uuid import uuid4
 
 from anthill.case.assembly import AssembleDelegation
 from anthill.case.budget import BudgetLedger, protected_resources, set_protected_resources
@@ -130,7 +129,7 @@ async def run_diagnosis(
         wide_initial_topology=scoping_limits.wide_topology,
         general_endpoint=(
             None if scoping_only else AgentEndpoint(
-                role="diagnosis.general", execution_ref=f"diagnosis.general:{uuid4().hex}",
+                role="diagnosis.general",
             )
         ),
     )
@@ -202,7 +201,7 @@ async def run_diagnosis(
         else:
             assert session.general_endpoint is not None
             session.access = session.local_access(
-                session.general_endpoint.execution_ref, session.read_seconds, raw_role="general",
+                session.general_actor, session.read_seconds, raw_role="general",
                 relations=projector.read_relation_projection, query_path=projector.query_path,
             )
             if session.access is not None:
@@ -231,6 +230,7 @@ async def run_diagnosis(
             stop = await GeneralDiagnosisAgent(
                 model, first_action_batch=first_action_batch, capabilities=capabilities,
             ).run(
+                role_session=session.roles["diagnosis.general"],
                 context_pack=prepare_diagnosis_input,
                 verify_hypothesis=verification.execute_verification,
                 can_disclose_report=projector.can_disclose_report,
@@ -270,7 +270,6 @@ async def run_diagnosis(
                 required_stop=progress.required_stop,
                 settlement_calls=settlement_calls,
                 begin_settlement=begin_settlement,
-                replanning_paths=projector.replanning_paths,
                 awaiting_progress_delivery=lambda: (
                     progress.pending_evidence_progress or progress.verification_settlement is not None
                 ),

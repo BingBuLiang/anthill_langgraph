@@ -10,10 +10,9 @@ from anthill.case.orchestration import scoping_runner
 from anthill.case.orchestration.dynamic_scoping import (
     ScopingLimits,
     _handoff_evidence_card,
-    scoping_goal_key,
 )
 from anthill.contracts.enums import BudgetResource, NextAction
-from anthill.contracts.scoping import ScopingGoal, ScopingReturnResult
+from anthill.contracts.scoping import ScopingGoal, InitialScopingHandoff
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 
 
@@ -101,7 +100,7 @@ def test_scoping_goal_allows_open_structural_investigation(optional):
 
 def test_diagnosis_delegation_is_an_exclusive_continue_action():
     proposal = {"question": "Where is the adjacent interface?", "purpose": "Find the relevant adjacency."}
-    turn = {"action": {"kind": "DELEGATE_SCOPING", "goal": proposal}}
+    turn = {"action": {"kind": "DELEGATE_SCOPING", **proposal}}
     assert DiagnosisTurn.model_validate(turn).next_action is NextAction.DELEGATE_SCOPING
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         DiagnosisTurn.model_validate({"action": turn["action"] | {
@@ -109,28 +108,9 @@ def test_diagnosis_delegation_is_an_exclusive_continue_action():
         }})
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         DiagnosisTurn.model_validate(turn | {"action": {
-            "kind": "DELEGATE_SCOPING", "goal": proposal,
+            "kind": "DELEGATE_SCOPING", **proposal,
             "request": {"operation": "search", "observation_ids": ["obs:1"], "query": "vrrp"},
         }})
-
-
-@pytest.mark.parametrize("payload", [
-    {"kind": "RETURN_RESULT", "summary": "Invalid sufficiency.", "sufficiency": "COMPLETE"},
-    {"kind": "RETURN_RESULT", "summary": "Unknown validity", "unresolved": ["Which VLAN?"],
-        "answered": True, "relation_refs": ["R1"],
-    },
-    {"kind": "RETURN_RESULT", "summary": "Candidate", "unresolved": ["Which VLAN?"],
-        "candidates": [{
-            "source_object": {"object_type": "DEVICE", "identity": {"device": "CE"}},
-            "target_object": {"object_type": "DEVICE", "identity": {"device": "ISP"}},
-            "interpretation": "Possible shared VLAN",
-            "conditions": ["Configuration must be effective"],
-        }],
-    },
-])
-def test_scoping_rejects_unsupported_results(payload):
-    with pytest.raises(ValidationError):
-        ScopingReturnResult.model_validate(payload)
 
 
 def test_unrelated_relation_cannot_answer_a_structural_goal():
@@ -143,7 +123,6 @@ def test_unrelated_relation_cannot_answer_a_structural_goal():
         NetworkRelationType,
         RelationOrigin,
     )
-    from anthill.contracts.scoping import ScopingReturnResult
 
     def link(device):
         return RelationInput(
@@ -158,15 +137,15 @@ def test_unrelated_relation_cannot_answer_a_structural_goal():
                    material=TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=("obs:1",)),
                )
 
-    returned = ScopingReturnResult(
-        kind="RETURN_RESULT",
-        summary="A link was observed", sufficiency="SUFFICIENT",
+    returned = InitialScopingHandoff(
+        kind="HANDOFF", handoff_readiness="SUFFICIENT",
+        network_context=[dict(statement="A link was observed", epistemic_status="OBSERVED", source_refs=["ev:1"])],
     )
 
     def result(relation):
         return build_scoping_result(
             delegation_id="d", goal=ScopingGoal.model_validate(goal()), returned=returned,
-            stop_reason="RETURN_RESULT", model_calls=1, case_revision=1, scope_revision=1,
+            stop_reason="SUBMITTED", model_calls=1, case_revision=1, scope_revision=1,
             topology_refs=("topology:edge:example",),
             relevant_topology=relation.source_object.identity["device"] == "CE",
             observation_operations={}, new_evidence=(),
@@ -174,14 +153,6 @@ def test_unrelated_relation_cannot_answer_a_structural_goal():
         )
     assert result(link("OTHER")).outcome != "ANSWERED"
     assert result(link("CE")).outcome == "ANSWERED"
-
-
-def test_ref_order_and_source_ids_do_not_create_a_new_goal():
-    first = ScopingGoal.model_validate(goal() | {"boundary_devices": ["CE", "ISP"]})
-    second = ScopingGoal.model_validate(goal() | {
-        "boundary_devices": ["isp", "ce"], "observation_refs": ["obs:latest"],
-    })
-    assert scoping_goal_key(first) == scoping_goal_key(second)
 
 
 def test_topology_identity_preserves_vrrp_namespace_and_requires_family():

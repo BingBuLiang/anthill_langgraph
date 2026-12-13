@@ -96,7 +96,7 @@ async def test_scoping_recovery_replay(tmp_path, monkeypatch, recover):
             disable_query_reuse=False,
             no_case_deadline=True,
             scoping_limits=ScopingLimits(
-                max_calls=limits["LLM_CALL"],
+                max_calls=limits["LLM_CALL"] if recover else 21,
                 max_reads=limits["NETWORK_READ"],
                 max_accesses=limits["EVIDENCE_ACCESS"],
                 max_raw_bytes=limits["MODEL_RAW_BYTES"],
@@ -130,11 +130,9 @@ async def test_scoping_recovery_replay(tmp_path, monkeypatch, recover):
         assert scope["physical_reads"] == 19
     else:
         assert scope["handoff_mode"] == "HOST_ASSISTED_RETURN"
-        assert scope["return_trigger"] == "NO_PROGRESS" and scope["physical_reads"] == 20
+        assert scope["return_trigger"] == "MODEL_BUDGET" and scope["physical_reads"] == 20
         for i in range(18, 21):
             assert [row["read_reused"] for row in outcomes(i)] == [True, True]
-        for i in (19, 20):
-            assert f"{i - 18} of 3" in user_payload(wire(i))["investigation_feedback"]
             assert "observe" in {tool["function"]["name"] for tool in wire(i)["tools"]}
         assert [tool["function"]["name"] for tool in wire(21)["tools"]] == ["handoff"]
 
@@ -236,7 +234,7 @@ async def test_discovery_uses_device_catalog_and_hands_off_conditional_dependenc
 
 
 @pytest.mark.parametrize("submit", [True, False])
-async def test_q1_text_report_gets_one_handoff_only_turn(tmp_path, monkeypatch, submit):
+async def test_text_reply_preserves_investigation_until_last_budgeted_call(tmp_path, monkeypatch, submit):
     root = Path(__file__).resolve().parents[2]
     archive = root / ".anthill/ctbench/20261212-203233-Q1"
     if not (archive / "state.sqlite3").is_file():
@@ -257,8 +255,11 @@ async def test_q1_text_report_gets_one_handoff_only_turn(tmp_path, monkeypatch, 
         seen.append(sequence)
         assert all(m.get("content") != report for m in wire["messages"])
         if sequence == 7:
-            assert [t["function"]["name"] for t in wire["tools"]] == ["handoff"]
-            assert payload["termination"]["trigger"] == "TOOL_CALL_REQUIRED"
+            menu = {t["function"]["name"] for t in wire["tools"]}
+            if submit:
+                assert {"observe", "handoff"} <= menu and "termination" not in payload
+            else:
+                assert menu == {"handoff"} and payload["termination"]["trigger"] == "MODEL_BUDGET"
             assert payload["context_pack"]["materials"]
             if not submit:
                 import httpx
@@ -283,11 +284,11 @@ async def test_q1_text_report_gets_one_handoff_only_turn(tmp_path, monkeypatch, 
         archive=archive, run_dir=tmp_path / "replay", stop_after=6,
         model=sdk_record(archive, 1, "request")["body"]["model"],
         disable_query_reuse=False, no_case_deadline=True, continuation_transport=continuation,
-        scoping_limits=ScopingLimits(max_calls=24, max_reads=None, max_raw_bytes=None,
+        scoping_limits=ScopingLimits(max_calls=24 if submit else 7, max_reads=None, max_raw_bytes=None,
                                      max_accesses=None, seconds=None, wide_topology=True),
     ))
     assert seen == [7, 8]
     [scope] = [e["payload"] for e in result.diagnosis_trace if e["kind"] == "scoping_result"]
     assert scope["model_calls"] == 7 and scope["physical_reads"] == 8
-    assert scope["handoff_mode"] == ("HOST_ASSISTED_RETURN" if submit else "HOST_FORCED_STOP")
-    assert scope["stop_reason"] == ("RETURN_RESULT_ASSISTED" if submit else "TOOL_CALL_REQUIRED")
+    assert scope["handoff_mode"] == ("AUTONOMOUS_RETURN" if submit else "HOST_FORCED_STOP")
+    assert scope["stop_reason"] == ("SUBMITTED" if submit else "TOOL_CALL_REQUIRED")

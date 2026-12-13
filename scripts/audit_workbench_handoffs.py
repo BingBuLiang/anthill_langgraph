@@ -170,9 +170,7 @@ def audit(root, directory, run, *, omit=False, capped=False):
         assert not any("MODEL_RAW_BYTES_EXHAUSTED" in str(p) for p in gda)
     expected = {1: 35 if capped else 31 if omit else 23, 2: 39, 3: 28}
     assert len(rows) == expected[run]
-    if run == 1 and not omit and not capped:
-        assert rows[-1]["required_stop"] == "NO_PROGRESS" and result["status"] == "STOPPED"
-    elif run != 2:
+    if run != 2 and (run != 1 or omit or capped):
         assert result["diagnostic_decision"] == "partial"
     if run == 2:
         assert "CONFIGURATION_ANCHOR_RANGE_MISMATCH" in rejects

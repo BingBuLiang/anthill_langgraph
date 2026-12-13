@@ -64,12 +64,11 @@ ORIGINAL_FREEZE = "f20bc5cec6d5126a86d71e6b8eb5ad190bae094e8cf9958d24120099ba84e
 INHERITED_UPPER = D("0.01040310")
 NATURAL_CLOSE = frozenset(
     {
-        "INVESTIGATION_NO_PROGRESS",
         "BUDGET_EXCEEDED",
         "EVIDENCE_ACCESS_UNAVAILABLE",
-        "EVALUATE_REJECTIONS_NO_PROGRESS",
     }
 )
+HOST_REQUEST = ContextVar("c1_h_host_request", default=None)
 HOST_PLANNER = ContextVar("c1_h_host_planner", default=None)
 HVA_HEADER = "# Hypothesis Verification Agent"
 ROLE = "diagnosis.verifier"
@@ -318,8 +317,8 @@ def attested_phase(call, trace):
     bound = planner._assignment
     need(
         bound.assignment_ref == call.assignment_ref
-        and bound.goal.goal_id == call.goal_id
-        and bound.goal.case_id == call.case_id,
+        and bound.request_ref == call.request_ref
+        and bound.granted_scope.case_id == call.case_id,
         "HOST_PHASE_IDENTITY_DRIFT",
     )
     reason = planner.closing_reason
@@ -338,7 +337,7 @@ def attested_phase(call, trace):
 
 def authority(stage, call):
     return [
-        x["payload"]
+        x["payload"] | {"request": HOST_REQUEST.get().model_dump(mode="json")}
         for x in stage.trace.events
         if x["kind"] == "verification_assignment"
         and x["payload"]["assignment_ref"] == call.assignment_ref
@@ -416,8 +415,8 @@ class Sender:
         need(
             assignment is not None
             and assignment["assignment_ref"] == call.assignment_ref
-            and assignment["goal"]["case_id"] == call.case_id
-            and assignment["goal"]["goal_id"] == call.goal_id,
+            and assignment["granted_scope"]["case_id"] == call.case_id
+            and assignment["request_ref"] == call.request_ref,
             "ASSIGNMENT_IDENTITY_DRIFT",
         )
         need(
@@ -428,7 +427,7 @@ class Sender:
             and goal["purpose"] == "FALSIFY_MECHANISM",
             "GOAL_DRIFT",
         )
-        host_goal = assignment["goal"]
+        host_goal = assignment["request"]
         [target] = host_goal["target_bindings"]
         pin = target["hypothesis"]
         need(
@@ -459,7 +458,7 @@ class Sender:
             ),
             "SCOPE_DRIFT",
         )
-        state = (call.goal_id, call.assignment_ref, enc(goal), enc(scope), enc(task))
+        state = (call.request_ref, call.assignment_ref, enc(goal), enc(scope), enc(task))
         need(self.bindings.setdefault(call.case_id, state) == state, "GOAL_IDENTITY_DRIFT")
         first = self.ledger.counts[call.case_id] == 0
         ws = material_ranges(u)
@@ -627,10 +626,12 @@ async def run_case(s5, fixture, directory, ledger, key, upstream):
     propose_next = ModelVerificationPlanner.propose_next
 
     async def with_host_phase(planner, goal, progress):
+        request_token = HOST_REQUEST.set(goal)
         token = HOST_PLANNER.set(planner)
         try:
             return await propose_next(planner, goal, progress)
         finally:
+            HOST_REQUEST.reset(request_token)
             HOST_PLANNER.reset(token)
 
     ctor = openai.AsyncOpenAI

@@ -363,8 +363,8 @@ async def test_confirmed_search_coverage_resets_stall_only_once(tmp_path, monkey
         if turn == 4:
             return tools_reply("look", {"request": {"operation": "search", "query": "Unseen",
                                                     "observation_ids": [capture]}})
-        if payload["final_turn"]:
-            assert payload["required_stop"] == "NO_PROGRESS"
+        if turn == 9:
+            assert not payload["final_turn"] and "look" in payload["available_tools"]
             return tools_reply("respond", {"decision": "abstain", "summary": "No new evidence."})
         return tools_reply("look", visible_slice)
 
@@ -375,7 +375,7 @@ async def test_confirmed_search_coverage_resets_stall_only_once(tmp_path, monkey
     assert result.diagnostic_decision == "abstain"
     assert not events(result, "diagnosis_correction")
     [stop] = events(result, "diagnosis_stopped")
-    assert stop["trigger"] == "NO_PROGRESS"
+    assert stop["trigger"] == "ABSTAIN"
     assert stop["stop_code"] == "ABSTAIN"
     [fresh] = [row for row in events(result, "diagnosis_progress")
                if row["new_confirmed_coverage_bytes"]]
@@ -388,28 +388,20 @@ async def test_confirmed_search_coverage_resets_stall_only_once(tmp_path, monkey
 
 
 @pytest.mark.parametrize(("closing_reason", "incomplete", "rationale_case", "length", "judgment"), [
-    ("INVESTIGATION_NO_PROGRESS", False, "valid", 1200, "UNDETERMINED"),
     ("BUDGET_EXCEEDED", False, "valid", 1205, "UNDETERMINED"),
     ("BUDGET_EXCEEDED", False, "valid", 1226, "PROVISIONAL"),
     ("BUDGET_EXCEEDED", False, "valid", 1393, "PROVISIONAL"),
     ("BUDGET_EXCEEDED", False, "valid", 4096, "UNDETERMINED"),
     ("BUDGET_EXCEEDED", True, "valid", 1200, "UNDETERMINED"),
-    ("INVESTIGATION_NO_PROGRESS", False, "corrected", 1393, "UNDETERMINED"),
-    ("INVESTIGATION_NO_PROGRESS", False, "still-invalid", 4097, "UNDETERMINED"),
     ("BUDGET_EXCEEDED", False, "exhausted", 4097, "UNDETERMINED"),
-    ("INVESTIGATION_NO_PROGRESS", False, "raw-locator", 1734, "UNDETERMINED"),
     ("BUDGET_EXCEEDED", False, "raw-locator-exhausted", 1734, "UNDETERMINED"),
-    ("INVESTIGATION_NO_PROGRESS", False, "reviewed-report", 1734, "UNDETERMINED"),
-    ("INVESTIGATION_NO_PROGRESS", False, "target-argument", 1734, "UNDETERMINED"),
-    ("INVESTIGATION_NO_PROGRESS", False, "undelivered-version", 1734, "UNDETERMINED"),
 ])
 async def test_hva_closing_delivers_formal_report(
     tmp_path, monkeypatch, closing_reason, incomplete, rationale_case, length, judgment,
 ):
     install_captures(monkeypatch, {OSPF: b'{"neighbor": "Init"}\n'})
-    stalled = closing_reason == "INVESTIGATION_NO_PROGRESS"
     version_case = rationale_case == "undelivered-version"
-    first_closing_turn = 5 if version_case else (3 if stalled else 2)
+    first_closing_turn = 2
     admission_cases = {"raw-locator", "reviewed-report", "undelivered-version"}
     corrects = rationale_case in admission_cases | {"corrected", "target-argument"}
     expected_turns = first_closing_turn + int(corrects or rationale_case == "still-invalid")
@@ -504,16 +496,6 @@ async def test_hva_closing_delivers_formal_report(
                 assert "Resubmit report once" in payload["schema_feedback"]
                 if rationale_case == "corrected":
                     assert budget == 1
-            elif stalled:
-                feedback = sdk_feedback(wire["messages"])
-                if not version_case:
-                    assert feedback["call-0"]["status"] == "REUSED"
-                    assert feedback["call-1"] == {
-                        "status": "SKIPPED", "executed": False, "code": closing_reason,
-                    }
-                if rationale_case == "corrected":
-                    assert budget == 2
-                if rationale_case == "raw-locator":
                     assert budget == 3
             else:
                 assert budget == 1
@@ -559,12 +541,7 @@ async def test_hva_closing_delivers_formal_report(
         return tools_reply("respond", {"decision": "abstain", "summary": "The premise remains open."})
 
     quotas = {BudgetResource.NETWORK_READ: 1}
-    if not stalled:
-        quotas[BudgetResource.LLM_CALL] = 8
-    elif rationale_case == "corrected":
-        quotas[BudgetResource.LLM_CALL] = 11
-    elif rationale_case == "raw-locator":
-        quotas[BudgetResource.LLM_CALL] = 12
+    quotas[BudgetResource.LLM_CALL] = 8
     provider_errors = []
 
     def provider(request):
@@ -616,9 +593,3 @@ async def test_hva_closing_delivers_formal_report(
     assert received["basis_refs"] == [used_claim if version_case else basis]
     assert report["basis_refs"] == [used_claim if version_case else stored_material(store, result.case_id)[basis]]
     assert report["unresolved_conditions"] == received["unresolved"] == [unresolved]
-    if stalled and not version_case:
-        accesses = [row for row in events(result, "verification_action_result")
-                    if row["action_kind"] == "INSPECT_EVIDENCE"]
-        assert [row["access_stalls"] for row in accesses] == (
-            [0, 0, 1, 2, 3] if version_case else [1, 2, 3]
-        )

@@ -43,10 +43,10 @@ async def test_gda_reuses_zero_text_matches_without_advancing_progress(tmp_path,
             assert feedback["scanned_range"] == [0, len(raw)]
             assert "does not exclude semantically applicable" in feedback["meaning"]
             assert not feedback["new_knowledge"]
-        if gda_turn <= 3 or payload.get("replanning"):
+        if gda_turn <= 4:
             return tools_reply("look", {"request": {"operation": "search", "query": "114.114",
                                                     "observation_ids": [observation_id]}})
-        assert payload["required_stop"] == "NO_PROGRESS"
+        assert not payload["required_stop"]
         return tools_reply("respond", {"decision": "abstain", "summary": "Forwarding remains unverified."})
 
     result, _ = await run_case(

@@ -291,7 +291,6 @@ def assert_business_facts(result, store, replay, expected_reads):
 @pytest.mark.parametrize("scoping_only", [True, False], ids=["scoping-only", "normal-initial"])
 async def test_run03_history_reaches_http_without_redelivery(tmp_path, monkeypatch, fixture_case, scoping_only):
     # Reproduce the archived return-only cut with its recorded progress threshold.
-    monkeypatch.setattr("anthill.case.orchestration.dynamic_scoping.MAX_NO_PROGRESS", 2)
     def choose(round_no, wire):
         if round_no < 7:
             return sdk("response", round_no)
@@ -344,7 +343,7 @@ async def test_run03_history_reaches_http_without_redelivery(tmp_path, monkeypat
         assert set(actual_tools) == set(reference_tools)
         if "structure_update" in actual_tools:
             assert "assertions" in actual_tools["structure_update"]["function"]["parameters"]["properties"]
-        for tool_name in set(actual_tools) - {"structure_update", "handoff", "explore", "look"}:
+        for tool_name in set(actual_tools) - {"structure_update", "handoff", "explore", "look", "observe"}:
             assert actual_tools[tool_name] == reference_tools[tool_name]
         old_results = tool_rows(reference["messages"])
         new_results = tool_rows(actual["messages"])
@@ -386,12 +385,12 @@ async def test_run03_history_reaches_http_without_redelivery(tmp_path, monkeypat
         newly_delivered = [row for row in delivery if row["invocation"] == invocation]
         assert event["committed_first_delivery_bytes"] == event["new_confirmed_bytes"] == first_bytes
         assert sum(row["raw_bytes"] for row in newly_delivered) == first_bytes
-    assert workbenches[-1]["termination"]["trigger"] == "NO_PROGRESS"
-    assert [tool["function"]["name"] for tool in scope_wires[-1]["tools"]] == ["handoff"]
+    assert "termination" not in workbenches[-1]
+    assert "observe" in {tool["function"]["name"] for tool in scope_wires[-1]["tools"]}
     expected_reads = [item for rnd in (1, 3) for item in observations_proposed(sdk("response", rnd))]
     assert_business_facts(result, store, replay, expected_reads)
     [handoff] = events(result, "scoping_result")
-    assert handoff["physical_reads"] == 6 and handoff["handoff_mode"] == "HOST_ASSISTED_RETURN"
+    assert handoff["physical_reads"] == 6 and handoff["handoff_mode"] == "AUTONOMOUS_RETURN"
 
 
 @pytest.mark.parametrize("sample", [
@@ -470,7 +469,7 @@ async def test_frozen_nonseed_batch_uses_only_two_physical_reads(
         assert record.name == "0033.json"
         assert sha256(record.read_bytes()).hexdigest() == metadata["record_sha256"]
         assert json.loads(read_json(record)["payload"]["content"]) == {"status": "VALIDATED"}
-        assert handoff["stop_reason"] == "RETURN_RESULT" and handoff["outcome"] == "PARTIAL"
+        assert handoff["stop_reason"] == "SUBMITTED" and handoff["outcome"] == "PARTIAL"
         assert handoff["local_payload"]["network_context"][0]["statement"] == (
             "Local readings provide an investigation starting point."
         )

@@ -32,11 +32,11 @@ async def exercise_delegated(tmp_path, monkeypatch, provider, *, max_calls=7):
             if requested:
                 return tools_reply("abstain", {"reason": "The requested structure remains open."})
             requested = True
-            return tools_reply("delegate_scoping", {"goal": {
+            return tools_reply("delegate_scoping", {
                 "question": "Which interface is attached?",
                 "purpose": "Report the observed neighborhood and any open issues.",
                 "focus_devices": [DEVICES[0]],
-            }})
+            })
         try:
             return provider(request)
         except Exception as exc:

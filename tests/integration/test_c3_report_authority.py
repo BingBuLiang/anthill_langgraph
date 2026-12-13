@@ -58,7 +58,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         def omit_report_contents(feedback, *args):
             result = compact(feedback, *args)
             if isinstance(result, dict) and result.get("report_ref"):
-                return {key: result[key] for key in ("goal_id", "report_ref")}
+                return {key: result[key] for key in ("request_ref", "report_ref")}
             return result
 
         monkeypatch.setattr(supervisor, "_compact_verification_feedback", omit_report_contents)
@@ -208,7 +208,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         if turn == 5:
             report = payload["feedback"]
             if scenario == "id_only":
-                assert "observe" in tools and set(report) == {"goal_id", "report_ref"}
+                assert "observe" in tools and set(report) == {"request_ref", "report_ref"}
                 refs["report"] = report["report_ref"]
                 return tools_reply("revise_hypothesis", {
                     "ref": refs["hypothesis"], "rationale": "The report contents have yet to arrive.",
@@ -389,7 +389,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                          if event["kind"] == "verification_action_result"
                          and event["payload"].get("outcome") == "STOPPED"
                          and event["payload"].get("action_kind") == "REPORT_VERIFICATION"]
-            sender = AgentEndpoint(role="diagnosis.verifier", execution_ref=attempt["assignment_ref"])
+            sender = AgentEndpoint(role="diagnosis.verifier")
             formal_id = communication_message_id("REPORT", result.case_id, sender, CommunicationAction(
                 invocation=attempt["native_invocation"], call_id=attempt["native_call_id"],
             ))
@@ -822,7 +822,7 @@ async def test_accepted_open_goal_with_no_read_budget_is_blocked_without_handoff
     [requested] = events(result, "verification_requested")
     assert not events(result, "verification_started")
     [report] = events(result, "verification_report")
-    assert report["goal_id"] == requested["goal_id"]
+    assert report["request_ref"] == requested["request_ref"]
     assert report["execution_outcome"] == "BLOCKED" and report["report_ref"] is None
     assert report["stop_reason"] == "NO_AUTHORIZED_VERIFICATION_PATH"
     assert not any(row.get("report_ref") for row in events(result, "verification_report_delivered"))

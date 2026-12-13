@@ -2,8 +2,6 @@ from types import SimpleNamespace
 
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.general_diagnosis.supervisor import (
-    AbstainAction,
-    DiagnosisProposal,
     GeneralDiagnosisAgent,
 )
 
@@ -13,7 +11,9 @@ async def test_latest_correction_is_projected_and_full_history_is_audited():
     recorded = []
 
     class Model:
-        async def propose(self, role, instructions, payload, schema):
+        async def propose_tools(self, role, instructions, messages, tools):
+            from native_tool_fixture import native_call, native_payload
+            payload = native_payload(messages)
             payloads.append(payload)
             revision = payload["diagnosis_revision"]
             if revision == 0:
@@ -22,12 +22,11 @@ async def test_latest_correction_is_projected_and_full_history_is_audited():
                     "field_path": "action.kind", "message": "Choose an action.",
                 },))
             if revision == 3:
-                return DiagnosisProposal.model_validate({"action": {
-                    "kind": "REVISE_SCOPE",
+                return native_call("request_scope", {
                     "proposed_targets": [{"device": "router-1"}],
                     "rationale": "Revise the scope.",
-                }})
-            return DiagnosisProposal(action=AbstainAction(reason="Insufficient evidence."))
+                })
+            return native_call("abstain", {"reason": "Insufficient evidence."})
 
     def review(turn, revision, stop_code):
         if revision in (1, 2, 4):
@@ -73,9 +72,11 @@ async def test_reference_details_survive_correction_and_distinct_ids_do_not_repe
     recorded = []
 
     class Model:
-        async def propose(self, role, instructions, payload, schema):
+        async def propose_tools(self, role, instructions, messages, tools):
+            from native_tool_fixture import native_call, native_payload
+            payload = native_payload(messages)
             payloads.append(payload)
-            return DiagnosisProposal(action=AbstainAction(reason="Insufficient evidence."))
+            return native_call("abstain", {"reason": "Insufficient evidence."})
 
     class Pack:
         investigation_scope = SimpleNamespace(scope_id="scope:fixture", revision=1)
@@ -116,17 +117,19 @@ async def test_reference_details_survive_correction_and_distinct_ids_do_not_repe
         assert detail["invalid_fields"][1]["invalid_refs"] == [f"other-{revision}"]
         assert detail["owner_ref"] == "h1"
         assert detail["committed"] is False
-        assert not entry["repeated"]
+        assert "repeated" not in entry
 
 
-async def test_missing_access_is_host_failure_without_retry():
+async def test_missing_access_is_reported_until_real_limit():
     calls = []
     recorded = []
 
     class Model:
-        async def propose(self, role, instructions, payload, schema):
+        async def propose_tools(self, role, instructions, messages, tools):
+            from native_tool_fixture import native_call, native_payload
+            payload = native_payload(messages)
             calls.append(payload)
-            return DiagnosisProposal(action=AbstainAction(reason="Insufficient evidence."))
+            return native_call("abstain", {"reason": "Insufficient evidence."})
 
     class Pack:
         investigation_scope = SimpleNamespace(scope_id="scope:fixture", revision=1)
@@ -149,7 +152,7 @@ async def test_missing_access_is_host_failure_without_retry():
         required_stop=lambda: None,
         record_correction=recorded.append,
     )
-    assert result.code == "DIAGNOSIS_HOST_ADMISSION_FAILED"
-    assert len(calls) == 1
+    assert result.code == "SUPERVISOR_TURN_LIMIT"
+    assert len(calls) > 1
     assert recorded[0]["retryable"] is False
     assert recorded[0]["detail"][0]["reference_status"] == "ACCESS_UNAVAILABLE"

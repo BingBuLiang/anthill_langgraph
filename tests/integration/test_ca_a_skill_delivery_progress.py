@@ -115,7 +115,7 @@ async def test_scoping_skill_delivery_and_progress(branch, tmp_path, monkeypatch
         assert handoff["return_trigger"] == "MODEL_BUDGET" and handoff["model_calls"] == 3
     else:
         assert progress[-1]["progress_effect"] == progress[-2]["progress_effect"] == "INCREMENT"
-        assert handoff["return_trigger"] == "NO_PROGRESS"
+        assert not handoff.get("return_trigger")
         if branch == "repeat":
             assert len(delivered) == 1
             assert [row["status"] for row in loads] == ["LOADED", "REUSED", "REUSED", "REUSED", "REUSED"]
@@ -156,8 +156,8 @@ async def test_repeated_invalid_discovery_leaves_reads_and_handoff_available(tmp
     def menu(turn):
         wire = json.loads((tmp_path / f"sdk-{turn:02d}.json").read_text())
         return {tool["function"]["name"] for tool in wire["tools"]}
-    assert "Repeated structure" in steps[4]["investigation_feedback"]
-    assert "structure_update" not in menu(5)
+    assert "investigation_feedback" not in steps[4]
+    assert "structure_update" in menu(5)
     assert {"observe", "handoff"} <= menu(5)
     assert "structure_update" in menu(6)
     [summary] = runtime.events(result, "scoping_result")

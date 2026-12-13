@@ -6,6 +6,7 @@ from re import fullmatch
 
 from pydantic import JsonValue
 
+from anthill.diagnosis.agents.turns import RoleSession, run_agent_turns
 from anthill.case.orchestration.report_admission import report_fingerprint
 from anthill.case.orchestration.verification_host import VerificationHost
 from anthill.contracts.context_pack import ReadFeedback
@@ -57,8 +58,6 @@ class HypothesisVerificationAgent:
             ]
             | None
         ) = None,
-        no_progress_limit: int = 3,
-        investigation_chain_limit: int = 8,
         material_identity: Callable[[str, str], str] = lambda ref, origin: origin,
         prepare_report: Callable[[ReportVerification, int], VerificationReport] | None = None,
         submit_claims: Callable[[SubmitClaims], tuple[bool, dict[str, str]]] | None = None,
@@ -70,10 +69,6 @@ class HypothesisVerificationAgent:
     ) -> None:
         if max_rounds is not None and max_rounds < 1:
             raise ValueError("max_rounds must be positive")
-        if min(no_progress_limit, investigation_chain_limit) < 1:
-            raise ValueError("investigation limits must be positive")
-        self._no_progress_limit = no_progress_limit
-        self._chain_limit = investigation_chain_limit
         self._material_identity = material_identity
         self._prepare_report = prepare_report
         self._submit_claims = submit_claims
@@ -83,6 +78,7 @@ class HypothesisVerificationAgent:
         self._request_discovery = request_discovery
         self._started = started
         self._planner = planner
+        self.session = getattr(planner, "role_session", None) or RoleSession()
         self._host = host
         self._ledger = ledger
         self._max_rounds = max_rounds
@@ -117,7 +113,7 @@ class HypothesisVerificationAgent:
     async def _investigation_action(
         self, assignment: VerificationAssignment,
         action: ReadNetworkAction | ReadCliAction | LoadSkillAction | InspectEvidenceAction,
-    ) -> tuple[ReadFeedback | str | None, str | None, bool, bool]:
+    ) -> tuple[ReadFeedback | str | None, str | None, bool]:
         try:
             if isinstance(action, (ReadNetworkAction, ReadCliAction)):
                 self._host.authorize_turn(assignment)
@@ -126,23 +122,22 @@ class HypothesisVerificationAgent:
                     raise ContractViolation("EVIDENCE_ACCESS_UNAVAILABLE")
                 result = self._inspect_evidence(action.request)
                 if result == "REUSED":
-                    return None, None, True, False
+                    return None, None, True
                 if result == "RESTORED_FOLDED":
-                    return result, None, False, False
+                    return "RESTORED_FOLDED", None, False
                 if isinstance(result, str):
-                    resource = result.endswith("_EXHAUSTED")
-                    return None, result, False, resource
-                return None, None, not result, False
+                    return None, result, False
+                return None, None, not result
             if self._investigate is None:
                 raise ContractViolation("INVESTIGATION_UNAVAILABLE")
             async with timeout(self._host.remaining_seconds(assignment)):
-                return await self._investigate(action), None, False, False
+                return await self._investigate(action), None, False
         except (BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
-            return None, str(exc), False, isinstance(exc, BudgetExceeded)
+            return None, str(exc), False
 
 
     async def _run(self, assignment: VerificationAssignment) -> VerificationReport:
-        goal = assignment.goal
+        goal = self._host.request
         ledger = self._ledger
         observations: list[str] = []
         statuses: list[str] = []
@@ -152,9 +147,7 @@ class HypothesisVerificationAgent:
         acquisition_gaps: set[str] = set()
         reference_issues: list[VerificationReferenceIssue] = []
         latest_reference_issues: tuple[VerificationReferenceIssue, ...] = ()
-        tracker = InvestigationProgressTracker(
-            self._no_progress_limit, self._chain_limit,
-        )
+        tracker = InvestigationProgressTracker()
         stalled_access = 0
         rejected_evaluations = 0
         rounds = 0
@@ -186,7 +179,7 @@ class HypothesisVerificationAgent:
             result_payload: dict[str, JsonValue],
         ) -> tuple[str, str | None, str | None, str | None]:
             nonlocal stalled_access
-            feedback, issue, repeated, resource = await self._investigation_action(
+            feedback, issue, repeated = await self._investigation_action(
                 assignment, action,
             )
             if feedback == "RESTORED_FOLDED":
@@ -207,14 +200,12 @@ class HypothesisVerificationAgent:
                     acquisition_gaps.add(feedback.error_code)
                 if feedback.status is not ObservationStatus.SUCCEEDED:
                     issue = feedback.error_code or feedback.status.value
-                    resource = False
             elif isinstance(feedback, str):
                 tracker.skill_loads += int(feedback == "LOADED")
                 tracker.skill_reuses += int(feedback == "REUSED")
                 repeated = feedback == "REUSED"
                 if feedback not in {"LOADED", "REUSED", "CATALOG_SEARCHED"}:
                     issue = feedback
-                    resource = feedback == "BUDGET_EXHAUSTED"
             acquisition_status = (
                 feedback.status.value if isinstance(feedback, ReadFeedback) else None
             )
@@ -227,14 +218,9 @@ class HypothesisVerificationAgent:
             key = action.kind + ":" + action.request.model_dump_json(exclude={
                 "purpose", "refresh_reason", "hypothesis_refs", "evidence_refs",
             })
-            tracker.action(action, key, issue, repeated=repeated, resource=resource)
+            tracker.action(action, key, issue, repeated=repeated)
             if isinstance(action, InspectEvidenceAction):
                 stalled_access = stalled_access + 1 if (repeated or issue) else 0
-                if issue == "EVIDENCE_ACCESS_UNAVAILABLE" or stalled_access >= 3:
-                    boundary = (
-                        issue if issue == "EVIDENCE_ACCESS_UNAVAILABLE"
-                        else "INVESTIGATION_NO_PROGRESS"
-                    )
             return outcome, acquisition_status, issue, boundary
 
         def action_refs() -> dict[str, set[str]]:
@@ -254,22 +240,24 @@ class HypothesisVerificationAgent:
             )
 
         try:
-            while True:
+            async def turn(_index: int):
+                nonlocal closing_reason, committed_cognition, interaction_error, latest_reference_issues
+                nonlocal local_refs, rejected_evaluations, rounds, stalled_access, stop, verified_report
                 if getattr(self._planner, "interaction_archive_failed", False):
                     stop = interaction_error = "VERIFICATION_INTERACTION_ARCHIVE_FAILED"
                     gaps.add(stop)
-                    break
+                    return True
                 if closing_reason is not None:
                     # A boundary reached by one action ends its investigation batch.
                     # The next model turn can use the report-only menu.
                     finish_batch(closing_reason)
                 pending = take_pending()
                 if pending is None and self._max_rounds is not None and rounds >= self._max_rounds:
-                    break
+                    return True
                 seconds = self._host.remaining_seconds(assignment)
                 if seconds <= 0:
                     stop = "DEADLINE_REACHED"
-                    break
+                    return True
                 calls = self._host.remaining_budget(assignment).get("LLM_CALL")
                 usage_before = self._host.resource_usage(assignment)
                 deliveries_before = self._confirmed_material_deliveries()
@@ -278,19 +266,9 @@ class HypothesisVerificationAgent:
                     model_progress = progress(seconds)
                 else:
                     local_refs = {}
-                    if closing_reason == "EVALUATE_REJECTIONS_NO_PROGRESS":
-                        stop = closing_reason
-                        break
                     if calls == 0:
                         stop = closing_reason or "BUDGET_EXCEEDED"
-                        break
-                    if rejected_evaluations >= 3:
-                        closing_reason = "EVALUATE_REJECTIONS_NO_PROGRESS"
-                    if end := tracker.stop:
-                        if end != "INVESTIGATION_NO_PROGRESS":
-                            stop = end
-                            break
-                        closing_reason = closing_reason or end
+                        return True
                     if calls == 1 and closing_reason is None:
                         closing_reason = "BUDGET_EXCEEDED"
                     rounds += 1
@@ -303,9 +281,13 @@ class HypothesisVerificationAgent:
                     except PlannerExhausted:
                         rounds -= 1
                         stop = "PLANNER_EXHAUSTED"
-                        break
+                        return True
                     except ModelCallFailed as exc:
                         closing_reason = getattr(self._planner, "closing_reason", None) or closing_reason
+                        if (self._host.remaining_budget(assignment).get("LLM_CALL", 0) != 0
+                                and (self._max_rounds is None or rounds < self._max_rounds)
+                                and self.session.recover_length(exc.code)):
+                            return None
                         gaps.add(exc.code)
                         interaction_error = exc.code
                         if exc.stage == "HOST_ADMISSION":
@@ -318,29 +300,27 @@ class HypothesisVerificationAgent:
                                 for issue in exc.detail
                             )
                             stop = closing_reason or exc.code
-                            break
+                            return True
                         if (
                             closing_reason is None
-                            and exc.stage in {"TOOL_ARGUMENT_VALIDATION", "TOOL_PROTOCOL"}
+                            and exc.retryable and exc.stage in {"TOOL_ARGUMENT_VALIDATION", "TOOL_PROTOCOL"}
                             and self._host.remaining_budget(assignment).get("LLM_CALL", 0) != 0
                             and (self._max_rounds is None or rounds < self._max_rounds)
                         ):
-                            closing_reason = exc.code
-                            continue
+                            return None
                         stop = (
                             closing_reason or "BUDGET_EXCEEDED"
                             if self._host.remaining_budget(assignment).get("LLM_CALL") == 0
                             else exc.code
                         )
-                        break
+                        return True
                     except ValueError as exc:
                         gaps.add(str(exc))
                         stop = "INVALID_PLAN"
-                        break
+                        return True
 
                 action = proposal
                 if self._confirmed_material_deliveries() > deliveries_before:
-                    tracker.consume_material()
                     stalled_access = 0
                 closing_reason = getattr(self._planner, "closing_reason", None) or closing_reason
                 invocation = getattr(self._planner, "last_invocation", None)
@@ -360,7 +340,7 @@ class HypothesisVerificationAgent:
                         verified_report = action
                         outcome = "STOPPED"
                         interaction_error = None
-                        break
+                        return True
                     if isinstance(action, SubmitClaims):
                         try:
                             if self._submit_claims is None:
@@ -400,7 +380,7 @@ class HypothesisVerificationAgent:
                                 tracker.action(action, action.kind, repeated=True)
                             result_payload.update(committed=changed, refs=local_refs)
                             outcome = "COMMITTED" if changed else "NO_CHANGE"
-                        continue
+                        return None
 
                     if isinstance(action, ReportVerification):
                         try:
@@ -423,11 +403,11 @@ class HypothesisVerificationAgent:
                             rejected_evaluations += 1
                             if closing_reason:
                                 stop = closing_reason
-                                break
-                            continue
+                                return True
+                            return None
                         outcome = "STOPPED"
                         interaction_error = None
-                        break
+                        return True
 
                     if isinstance(action, (
                         ReadNetworkAction, ReadCliAction, LoadSkillAction, InspectEvidenceAction,
@@ -445,9 +425,9 @@ class HypothesisVerificationAgent:
                         if boundary:
                             if closing_reason or calls is None:
                                 stop = issue or boundary
-                                break
+                                return True
                             closing_reason = boundary
-                        continue
+                        return None
 
                     if isinstance(action, RequestDiscoveryAction):
                         try:
@@ -473,7 +453,7 @@ class HypothesisVerificationAgent:
                                 "scoping_outcome": scoped_execution.outcome,
                                 "scoping_stop_reason": scoped_execution.stop_reason,
                             })
-                        continue
+                        return None
 
                 except (BudgetExceeded, ContractViolation, PermissionDenied) as exc:
                     outcome = "REJECTED"
@@ -514,7 +494,7 @@ class HypothesisVerificationAgent:
                         reason_codes: list[JsonValue] = [code for code in sorted(codes)[:16]]
                         payload: dict[str, JsonValue] = {
                             "case_id": goal.case_id,
-                            "goal_id": goal.goal_id,
+                            "request_ref": goal.request_ref,
                             "assignment_ref": assignment.assignment_ref,
                             "round": rounds,
                             "call_id": invocation,
@@ -546,6 +526,8 @@ class HypothesisVerificationAgent:
                             ]
                             payload[field] = new_refs
                         self._record_action("verification_action_result", payload)
+
+            await run_agent_turns(self.session, turn)
         except (PermissionDenied, ContractViolation) as exc:
             stop = str(exc)
             gaps.add(stop)
@@ -566,7 +548,7 @@ class HypothesisVerificationAgent:
         else:
             execution = "BLOCKED"
         return VerificationReport(
-            goal_id=goal.goal_id,
+            request_ref=goal.request_ref,
             case_id=goal.case_id,
             assignment_ref=assignment.assignment_ref,
             answer=stop,

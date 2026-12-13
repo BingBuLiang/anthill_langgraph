@@ -37,7 +37,7 @@ from anthill.contracts.enums import (
     NegativeProofStatus,
     ObservationStatus,
 )
-from anthill.contracts.goals import VerificationGoal
+from anthill.contracts.goals import VerificationRequestPayload
 from anthill.contracts.network import ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.evidence.interpreter import ObservationInterpreter
@@ -301,9 +301,9 @@ def _host_harness() -> tuple:
             InvestigationTarget(device="CE", prefix="192.0.2.0/24", **SCOPE_D.model_dump()),
         ),
     )
-    goal = VerificationGoal.model_validate(
+    goal = VerificationRequestPayload.model_validate(
         {
-            "goal_id": "goal-1",
+            "request_ref": "goal-1",
             "case_id": case.case_id,
             "diagnosis_revision": 1,
             "question": case.task.question,
@@ -335,6 +335,7 @@ def _host_harness() -> tuple:
     )
     permissions = ReadPermissionPolicy(set(registry.operations))
     host = VerificationHost(
+        request=goal,
         case=case,
         active_scope=scope,
         diagnosis_revision=1,

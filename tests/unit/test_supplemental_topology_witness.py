@@ -32,7 +32,7 @@ def test_supplemental_ospf_witness_uses_real_same_actor_receipts_and_static_byte
     wal = db_path.with_name(db_path.name + "-wal")
     assert not wal.exists() or wal.stat().st_size == 0
     db_sha = sha256(db_path.read_bytes()).hexdigest()
-    with pytest.raises(ContractViolation, match=r"unsupported SQLite schema version 13; expected 18"):
+    with pytest.raises(ContractViolation, match=r"unsupported SQLite schema version 13; expected 19"):
         SQLiteDomainStore(db_path, read_only=True)
     # An immutable evidence inspection, deliberately NOT normal v14 Case loading.
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:

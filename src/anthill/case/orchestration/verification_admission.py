@@ -21,7 +21,7 @@ from anthill.contracts.goals import (
     LocalBudgetGrant,
     ResourceQuota,
     VerificationAssignment,
-    VerificationGoal,
+    VerificationRequestPayload,
 )
 from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
@@ -34,7 +34,7 @@ from anthill.network.capabilities import (
 )
 def issue_verification_assignment(
     *,
-    goal: VerificationGoal,
+    goal: VerificationRequestPayload,
     case: CaseRecord,
     requested_scope: InvestigationScope,
     active_scope: InvestigationScope,
@@ -105,7 +105,7 @@ def issue_verification_assignment(
     ) - case.task.denied_operations
     grant = VerificationAssignment(
         assignment_ref=assignment_ref,
-        goal=goal,
+        request_ref=goal.request_ref, diagnosis_revision=goal.diagnosis_revision,
         granted_scope=granted_scope,
         observation_operations=observable,
         normalized_config_devices=(
@@ -143,7 +143,7 @@ def _check_assignment(
         return 'ASSIGNMENT_REVOKED'
     if assignment is None or assignment.assignment_ref != assignment_ref:
         return 'ASSIGNMENT_NOT_FOUND'
-    if case.case_id != assignment.goal.case_id or active_scope.case_id != case.case_id:
+    if case.case_id != assignment.granted_scope.case_id or active_scope.case_id != case.case_id:
         return 'CASE_MISMATCH'
     if case.status not in {CaseStatus.CREATED, CaseStatus.RUNNING}:
         return 'CASE_INACTIVE'
@@ -154,7 +154,7 @@ def _check_assignment(
         or active_scope.task_contract_revision != case.task.revision
     ):
         return 'STALE_TASK_CONTRACT'
-    if assignment.goal.diagnosis_revision != diagnosis_revision:
+    if assignment.diagnosis_revision != diagnosis_revision:
         return 'STALE_DIAGNOSIS_REVISION'
     deadline = min(
         assignment.expires_at,

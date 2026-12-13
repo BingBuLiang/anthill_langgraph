@@ -85,8 +85,8 @@ def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -
 
     assert "structure_update" in instructions
     assert "Leave incident-level causation to diagnosis" in instructions
-    assert "Configured membership, physical adjacency and actual forwarding" in instructions
-    assert all(field in instructions for field in ("summary", "unresolved", "limitations"))
+    assert "Configured membership, physical adjacency, and actual forwarding" in instructions
+    assert all(field in instructions for field in ("handoff_readiness", "unresolved_premises", "limitations"))
     assert "record_lead" not in instructions and "record_unknown" not in instructions
     for leaked_detail in (
         "two peers",

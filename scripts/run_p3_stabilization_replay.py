@@ -91,7 +91,7 @@ def runtime_metrics(events):
 def _recorded_replay_inputs(path: Path, case_id: str):
     """Use the committed historic fixture as inputs, not as a modern graph store."""
     with recorded_fixture_db(path) as (db, version):
-        if version in {13, 14, 16, 17}:
+        if version in {13, 14, 16, 17, 18}:
             [(record,)] = db.execute("SELECT payload FROM cases WHERE case_id = ?", (case_id,))
             observations = tuple(ObservationRecord.model_validate_json(payload) for (payload,) in db.execute(
                 "SELECT payload FROM observations WHERE case_id = ? ORDER BY rowid", (case_id,),

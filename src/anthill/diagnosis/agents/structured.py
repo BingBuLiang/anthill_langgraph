@@ -608,7 +608,7 @@ class VerificationModelCall:
 
     call_id: str
     case_id: str
-    goal_id: str
+    request_ref: str
     assignment_ref: str
     round: int
     attempt: int

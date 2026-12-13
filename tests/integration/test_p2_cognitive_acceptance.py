@@ -51,8 +51,8 @@ async def test_frozen_pipeline(
     assert all(row["invocation"] and row["response_sha256"] for row in audit["wire"])
     [assignment], [launch], [goal] = audit["assignments"], audit["starts"], audit["goals"]
     assert assignment["assignment_ref"] == launch["assignment_ref"]
-    assert assignment["goal"]["goal_id"] == launch["goal_id"] == goal["goal_id"]
-    assert assignment["goal"]["target_bindings"][0]["mechanism_version"] == 1
+    assert assignment["request_ref"] == launch["request_ref"] == goal["request_ref"]
+    assert "goal" not in assignment
     assert set(assignment["granted_scope"]["observation_targets"]) == {"CORE_SW_01", "CORE_SW_02"}
     [report], [delivery] = audit["reports"], audit["deliveries"]
     assert report["agent_reported"] and report["assignment_ref"] == launch["assignment_ref"]

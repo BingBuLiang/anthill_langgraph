@@ -173,7 +173,7 @@ async def test_handoff_only_uses_scoping_toml_timeout(tmp_path, monkeypatch, sec
 
     result, _ = await run_case(
         tmp_path, monkeypatch, provider, scoping_only=True,
-        scoping_limits=ScopingLimits(max_calls=4, seconds=5, case_reserve=()),
+        scoping_limits=ScopingLimits(max_calls=2, seconds=5, case_reserve=()),
     )
     (investigation, _), (handoff, transport) = sent
     assert 0 < investigation <= 5
@@ -202,7 +202,7 @@ async def test_text_response_cannot_create_or_extend_a_scoping_handoff(tmp_path,
         tmp_path, monkeypatch, provider, scoping_only=True,
         scoping_limits=ScopingLimits(max_calls=limit, case_reserve=()),
     )
-    assert len(menus) == min(limit, 2) and menus[-1] == ["handoff"]
+    assert len(menus) == limit and menus[-1] == ["handoff"]
     [scope] = events(result, "scoping_result")
     assert scope["model_calls"] == len(menus)
     assert scope["handoff_mode"] == "HOST_FORCED_STOP"
@@ -349,7 +349,18 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
 
 
 
-async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch):
+@pytest.mark.parametrize("truncate", [False, True])
+async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch, truncate):
+    from anthill.case.evidence_access import EvidenceAccess
+    prepared = []
+    original = EvidenceAccess.prepare_handoff
+
+    def prepare(self, observation_id, *args, **kwargs):
+        prepared.append(observation_id)
+        return original(self, observation_id, *args, **kwargs)
+
+    monkeypatch.setattr(EvidenceAccess, "prepare_handoff", prepare)
+    discarded = []
     scoping = 0
     sent = []
 
@@ -371,6 +382,14 @@ async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch):
             sent.append(window)
             return tools_reply("handoff", scoping_handoff(statements=(("Local configuration window collected.", (window["evidence_ref"],)),)))
         [window] = material_ranges(payload)
+        if truncate and not discarded:
+            discarded.append(window)
+            broken = tools_reply("read_network", READ_ROUTE).json()
+            broken["choices"][0]["finish_reason"] = "length"
+            return httpx.Response(200, json=broken)
+        if truncate:
+            assert window["source_ref"] == discarded[0]["source_ref"]
+            assert "response_limit" in payload
         sent.append(window)
         return tools_reply("abstain", {"reason": "Configuration alone leaves the fault unresolved."})
 
@@ -379,6 +398,7 @@ async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch):
         quotas={BudgetResource.EVIDENCE_ACCESS: 32, BudgetResource.ARCHIVE_SCAN_BYTES: 20 << 20},
     )
     assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-10:]
+    assert len(prepared) == 1
     scoping_window, handoff_window = sent
     assert "projection_source" not in handoff_window
     assert handoff_window["text"] == scoping_window["text"]
@@ -493,3 +513,35 @@ async def test_dispatched_mechanism_revision_must_still_be_current(tmp_path, mon
     assert not events(result, "verification_started") and not events(
         result, "verification_assignment"
     )
+
+
+@pytest.mark.parametrize("limit,finish,expected", [
+    (1, "length", 1), (4, "length", 2), (4, "content_filter", 1), (4, "refusal", 1),
+])
+async def test_incomplete_tool_response_is_never_executed(tmp_path, monkeypatch, limit, finish, expected):
+    calls = []
+
+    def provider(request):
+        wire = json.loads(request.content)
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        calls.append(wire)
+        response = tools_reply("read_network", READ_ROUTE).json()
+        choice = response["choices"][0]
+        choice["finish_reason"] = "length" if finish == "refusal" else finish
+        if finish == "refusal":
+            choice["message"]["refusal"] = "Refused."
+        return httpx.Response(200, json=response)
+
+    result, _ = await run_case(
+        tmp_path, monkeypatch, provider, scoping_only=True,
+        scoping_limits=ScopingLimits(max_calls=limit, case_reserve=()),
+    )
+    assert len(calls) == expected
+    if expected == 2:
+        assert "response_limit" in str(calls[1]["messages"])
+        assert all(row["role"] != "assistant" for row in calls[1]["messages"])
+    assert not events(result, "scoping_tool_result")
+    [scope] = events(result, "scoping_result")
+    assert scope["model_calls"] == expected
+    assert scope["handoff_mode"] == "HOST_FORCED_STOP"

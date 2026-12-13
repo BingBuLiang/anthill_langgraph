@@ -25,3 +25,5 @@ Use fact IDs from delivered evidence summaries or tool results, raw-window `sour
 Continue while important gaps are reasonably resolvable. Communicate sourced network context and functional dependencies for the assigned task. Distinguish observations from inferences and candidates. Explain unresolved premises, their impact on diagnosis and coverage limitations, especially where a different assumption would change the path.
 
 When available, use `explore` with LIST_COMMANDS and one device to see permitted replay commands. This does not grant additional access. In materials, ranges use half-open byte offsets. Cite evidence_ref for the specific text received.
+
+When starting the Case, submit handoff_readiness, sourced context, unresolved_premises and limitations via `handoff`. On a later REQUEST, continue from your own prior interactions and use `report` for this request. Prior outcomes grant no access to material.

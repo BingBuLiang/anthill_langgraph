@@ -57,7 +57,6 @@ class DecisionWindow(StageTransport):
 
     def arm_wire(self, wire, payload):
         if self.arm == "baseline":
-            old_payload = user_payload(self.original)
             wire["messages"][0]["content"] = self.original["messages"][0]["content"]
             old_tools = {tool["function"]["name"]: tool for tool in self.original["tools"]}
             old_tools["verify"] = self.verify_tool
@@ -67,13 +66,6 @@ class DecisionWindow(StageTransport):
                 else tool
                 for tool in wire["tools"]
             ]
-            if payload.get("replanning"):
-                progress = payload["context_pack"]["investigation_progress"]
-                progress.pop("conditional_paths", None)
-                payload["required_next_action"] = old_payload["required_next_action"]
-                wire["messages"][-1]["content"] = json.dumps(
-                    payload, ensure_ascii=False, separators=(",", ":")
-                )
         return wire
 
     async def __call__(self, request, sequence, trace):
@@ -129,13 +121,10 @@ class DecisionWindow(StageTransport):
             )
 
         if self.measured == 0:
-            progress = payload["context_pack"]["investigation_progress"]
             windows = [window_key(row) for row in material_ranges(payload)]
             historical = user_payload(self.original)
             if (
-                not payload.get("replanning")
-                or progress["consecutive_no_progress"] != 3
-                or payload.get("committed_hypothesis_refs")
+                payload.get("committed_hypothesis_refs")
                 or payload.get("feedback")
                 or sorted(windows)
                 != sorted(window_key(row) for row in historical["evidence_working_set"])
@@ -215,7 +204,7 @@ async def run_arm(directory, arm, *, archive=Q1, config=None, calls=MAX_CALLS, m
         )
     )
     trace = result.diagnosis_trace
-    goals = [row["payload"]["goal_id"] for row in trace if row["kind"] == "verification_requested"]
+    goals = [row["payload"]["request_ref"] for row in trace if row["kind"] == "verification_requested"]
     dump(
         directory / "experiment.json",
         {

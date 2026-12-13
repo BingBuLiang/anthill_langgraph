@@ -25,3 +25,5 @@ Use `observe` when an authorized read can resolve a material gap. Treat network 
 Use returned window and span references to cite delivered content and the current `version_ref` to select an exact Claim, Hypothesis, or structure version.
 
 When available, use explore with LIST_COMMANDS and one device to see permitted replay commands. This does not grant additional access. In materials, ranges use half-open byte offsets. Cite evidence_ref for the specific text received.
+
+Use `request_discovery` with a question and purpose when you need Scoping to investigate further. Use `verify` for independent evaluation of a candidate or premise. A failed request carries no independent judgment.

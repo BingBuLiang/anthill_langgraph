@@ -20,7 +20,7 @@ from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.network import READ_CLI
-from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisProposal
+from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.network.containerlab import DockerExecTransport
 from anthill.network.adapters.containerlab import ContainerlabReadGateway
 from anthill.network.environment import LabEnvironment
@@ -37,12 +37,12 @@ QUESTION = "Destination 203.0.113.78 is unreachable from CE."
 
 
 def test_scoping_proposal_rejects_internal_fields():
-    action = {"kind": "DELEGATE_SCOPING", "goal": {
+    action = {"kind": "DELEGATE_SCOPING",
         "question": "Which peer?", "purpose": "Locate peer", "focus_devices": ["CE"],
-    }}
-    DiagnosisProposal.model_validate({"action": action})
+    }
+    DiagnosisTurn.model_validate({"action": action})
     with pytest.raises(ValidationError):
-        DiagnosisProposal.model_validate({"action": action | {"goal": action["goal"] | {"evidence_refs": ["e1"]}}})
+        DiagnosisTurn.model_validate({"action": action | {"evidence_refs": ["e1"]}})
 BGP_READ = {
     "device": "CE",
     "operation": READ_BGP_PEER_STATUS,
@@ -400,7 +400,7 @@ async def test_failed_read_and_empty_context_still_start_gda(tmp_path, monkeypat
     assert pack["materials"][0]["error_code"]
     [premise] = pack["initial_handoff"]["payload"]["unresolved_premises"]
     assert premise["premise"] == "Peer state"
-    assert pack["scoping_result"]["stop_reason"] == "RETURN_RESULT"
+    assert pack["scoping_result"]["stop_reason"] == "SUBMITTED"
     assert pack["scoping_result"]["outcome"] == "BLOCKED"
     assert not pack["initial_handoff"]["payload"].get("network_context")
     assert not pack["evidence_summary"]
@@ -518,7 +518,7 @@ async def test_permission_failures_do_not_dispatch(tmp_path, monkeypatch, fake_d
     )
     assert not any("exec" in row for row in fake_docker.calls())
     assert (
-        event_rows(result, "scoping_result")[0]["stop_reason"] == "RETURN_RESULT"
+        event_rows(result, "scoping_result")[0]["stop_reason"] == "SUBMITTED"
     )
     assert not model.first_gda["context_pack"].get("materials")
     with store.transaction(write=False) as tx:
@@ -787,11 +787,9 @@ async def test_host_scope_pivot_after_initial_scoping(tmp_path, monkeypatch, fak
         return EMPTY_TURN | {
             "action": {
                 "kind": "DELEGATE_SCOPING",
-                "goal": {
-                    "purpose": "Identify the upstream side of the dependency.",
-                    "question": "Where does the dependency terminate?",
-                    "focus_devices": ["ISP"],
-                },
+                "purpose": "Identify the upstream side of the dependency.",
+                "question": "Where does the dependency terminate?",
+                "focus_devices": ["ISP"],
             }
         }
 
@@ -807,7 +805,7 @@ async def test_host_scope_pivot_after_initial_scoping(tmp_path, monkeypatch, fak
     _, store, result = await run(tmp_path, monkeypatch, fake_docker, model)
     with store.transaction(write=False) as tx:
         committed = tx.scoping_results(result.case_id)
-        assert [row.goal.mode for row in committed] == (
+        assert [row.goal.mode if row.goal else "SCOPE_REVISIT" for row in committed] == (
             ["INITIAL_SCOPE"] if device == "ORIGIN" else ["INITIAL_SCOPE", "SCOPE_REVISIT"]
         )
         assert tx.scope(result.case_id).fault_search_targets == {"CE"}

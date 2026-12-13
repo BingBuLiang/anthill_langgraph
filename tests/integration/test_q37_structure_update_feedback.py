@@ -163,7 +163,7 @@ async def test_q37_historical_structure_attempts_get_actionable_feedback(
                 )
             ]
         if turn == 7:
-            assert {tool["function"]["name"] for tool in wire["tools"]} == {"handoff"}
+            assert {"handoff", "observe", "structure_update"} <= {tool["function"]["name"] for tool in wire["tools"]}
             return [
                 (
                     "handoff",

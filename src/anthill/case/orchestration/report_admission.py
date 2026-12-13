@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import ValidationError
 
+from anthill.contracts.communication import RequestEnvelope, VerificationRequestPayload
 from anthill.case.references import require_reference, topology_version
 from anthill.contracts.cognition import BoundRef
 from anthill.contracts.communication import AgentEndpoint, CommunicationSourceProof, ReportEnvelope, VerificationReportPayload
@@ -30,7 +31,7 @@ def report_ref(assignment_ref: str) -> str:
 def report_wire(report: VerificationReport) -> dict:
     return {
         "report_ref": report.report_ref,
-        "goal_id": report.goal_id,
+        "request_ref": report.request_ref,
         "assignment_ref": report.assignment_ref,
         "stop_reason": report.stop_reason,
         "execution_outcome": report.execution_outcome,
@@ -56,13 +57,13 @@ def committed_report(tx: "DomainTransaction", case_id: str, pointer: dict) -> Ve
             raise ValueError("case mismatch")
         envelope = tx.communication(
             case_id, pointer["communication_ref"],
-            receiver=AgentEndpoint(role="diagnosis.general", execution_ref=pointer["receiver_ref"]),
+            receiver=AgentEndpoint(role="diagnosis.general"),
         )
         if not isinstance(envelope, ReportEnvelope) or not isinstance(envelope.payload, VerificationReportPayload):
             raise ValueError("not a verification report")
         report = VerificationReport.model_validate(envelope.payload.model_dump(exclude={"kind"}))
         if any(getattr(report, key) != pointer[key] for key in (
-            "report_ref", "assignment_ref", "goal_id", "target_ref", "conclusion", "execution_outcome",
+            "report_ref", "assignment_ref", "request_ref", "target_ref", "conclusion", "execution_outcome",
         )):
             raise ValueError("report pointer mismatch")
         return report
@@ -78,7 +79,7 @@ def report_delivery_record_matches(report: VerificationReport, payload: dict) ->
     return (
         report.report_ref is not None and payload.get("report_ref") == report.report_ref
         and payload.get("assignment_ref") == report.assignment_ref
-        and payload.get("goal_id") == report.goal_id
+        and payload.get("request_ref") == report.request_ref
         and payload.get("wire_digest") == report_delivery_digest(report)
     )
 
@@ -109,13 +110,27 @@ def report_matches_delivery(report: VerificationReport, payload: dict) -> bool:
     return payload == report_wire(report) or payload == report.model_dump(mode="json")
 
 
-def matches_assignment(report: VerificationReport, assignment: VerificationAssignment) -> bool:
-    goal = assignment.goal
+def verification_request(tx, assignment: VerificationAssignment) -> VerificationRequestPayload:
+    envelope = tx.communication(
+        assignment.granted_scope.case_id, assignment.request_ref,
+        receiver=AgentEndpoint(role="diagnosis.verifier"),
+    )
+    if (not isinstance(envelope, RequestEnvelope)
+            or not isinstance(envelope.payload, VerificationRequestPayload)
+            or envelope.payload.diagnosis_revision != assignment.diagnosis_revision
+            or envelope.message_id != assignment.request_ref):
+        raise ContractViolation("VERIFICATION_REQUEST_MISMATCH")
+    return envelope.payload
+
+
+def matches_assignment(report: VerificationReport, assignment: VerificationAssignment,
+                       goal: VerificationRequestPayload) -> bool:
     return (
+        goal.request_ref == assignment.request_ref and
         report.report_ref == report_ref(assignment.assignment_ref)
         and report.agent_reported and report.rounds > 0 and bool(report.rationale)
         and report.case_id == goal.case_id
-        and report.goal_id == goal.goal_id
+        and report.request_ref == goal.request_ref
         and report.assignment_ref == assignment.assignment_ref
         and report.coverage == goal.verification_scope
         and report.goal_question == goal.proposition
@@ -144,8 +159,8 @@ def report_assignment_started(
                 return False
         if (
             issued and event["kind"] == "verification_started"
-            and payload.get("case_id") == assignment.goal.case_id
-            and payload.get("goal_id") == assignment.goal.goal_id
+            and payload.get("case_id") == assignment.granted_scope.case_id
+            and payload.get("request_ref") == assignment.request_ref
             and payload.get("assignment_ref") == assignment.assignment_ref
         ):
             return True
@@ -556,7 +571,7 @@ def _report_authority(
         committed_report(tx, case_id, event["payload"]) != report
         or checkpoint.termination != "REPORTED" or checkpoint.task != session.case.task
         or checkpoint.assignment.granted_scope.revision != report.scope_revision
-        or not matches_assignment(report, checkpoint.assignment)
+        or not matches_assignment(report, checkpoint.assignment, verification_request(tx, checkpoint.assignment))
         or not report_assignment_started(journal, checkpoint.assignment)
         or not any(native_report_action(row, report) for row in journal)
     ):
@@ -570,7 +585,7 @@ def _report_authority(
         or hypothesis.mechanism_version != pin.mechanism_version
         or hypothesis.mechanism != pin.mechanism
         or set(hypothesis.fault_targets) != set(pin.fault_targets)
-        for pin in checkpoint.assignment.goal.target_bindings
+        for pin in verification_request(tx, checkpoint.assignment).target_bindings
     ):
         return "MECHANISM_CHANGED"
     epochs = tuple((old, getattr(session.epochs, field))

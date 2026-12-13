@@ -25,15 +25,13 @@ from scripts.run_ctbench import _diagnose
 @pytest.mark.parametrize(
     ("archive_id", "final_turn", "trigger"),
     [
-        ("ca-a/run-01", 6, "NO_PROGRESS"), ("ca-a/run-02", 7, "NO_PROGRESS"),
-        ("ca-a/run-03", 6, "NO_PROGRESS"), ("20261209-121138-Q37", 8, "MODEL_BUDGET"),
+        ("20261209-121138-Q37", 8, "MODEL_BUDGET"),
     ],
 )
 async def test_archived_scoping_closing_request(
     archive_id, final_turn, trigger, tmp_path, monkeypatch,
 ):
     # Reproduce the archived return-only cut with its recorded progress threshold.
-    monkeypatch.setattr("anthill.case.orchestration.dynamic_scoping.MAX_NO_PROGRESS", 2)
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     from ctbench_p2_inputs import StaticReplay, sdk_record, user_payload
 
@@ -140,7 +138,7 @@ async def test_archived_scoping_closing_request(
     (tmp_path / "final-sdk.json").write_text(json.dumps(requests[-1]))
     [stop] = events(result, "scoping_return_only_dispatched")
     [handoff] = events(result, "scoping_result")
-    assert handoff["stop_reason"] == "RETURN_RESULT_ASSISTED"
+    assert handoff["stop_reason"] == "SUBMITTED_AT_LIMIT"
     assert handoff["return_trigger"] == trigger
     assert stop["trigger"] == trigger and stop["reason"] == closing["termination"]["reason"]
     assert stop["remaining_resources"] == closing["remaining_resources"]
