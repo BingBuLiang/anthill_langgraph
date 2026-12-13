@@ -1195,44 +1195,13 @@ class _VerificationAssignmentSession:
             if session.store is not None:
                 with session.store.transaction(write=False) as tx:
                     session.require_current_read_context(tx, ())
-            previous = self.runner.read_coordinator.read_results.get(key)
-            cached = self.runner.read_coordinator.committed_read_feedback(admitted.request)
-            source = next(
-                (
-                    row
-                    for row in reversed(session.committed_observations)
-                    if (latest := cached or previous) and row.observation_id == latest.observation_id
-                ),
-                None,
+            access = self.verifier_access
+            cached = None if read.refresh_reason else self.runner.read_coordinator.verification_capture(
+                key, attempted=key in self.attempted_queries, permitted=self.permits_observation,
+                evaluated_at=self.host.now(),
+                has_raw=lambda ref: access is not None and access.archived_stdout_hint(ref) is not None,
             )
-            now = self.host.now()
-            fresh = (
-                source is not None
-                and self.permits_observation(source)
-                and self.observation_is_fresh(source, now)
-                and all(
-                    expected is None or source.payload.get(name) == expected
-                    for name, expected in session.epochs.model_dump().items()
-                )
-            )
-            complete = (
-                cached is not None
-                and source is not None
-                and fresh
-                and cached.status.value == "SUCCEEDED"
-                and not cached.truncated
-                and (
-                    self.verifier_access is not None
-                    and self.verifier_access.archived_stdout_hint(source.observation_id) is not None
-                    or any(
-                        (record := session.ledger.get(ref)) is not None
-                        and record.fact.get("kind") != "raw_cli"
-                        for ref in cached.evidence_refs
-                    )
-                )
-                and set(cached.evidence_refs) <= session.active_evidence_ids()
-            )
-            if complete and cached is not None and not read.refresh_reason:
+            if cached is not None:
                 session.trace.append(
                     "verification_observation_reused",
                     {
@@ -1255,8 +1224,6 @@ class _VerificationAssignmentSession:
                         (self.verifier_feedback.observation_id,), projection_source="TOOL_RESULT",
                     )
                 return self.verifier_feedback
-            if not read.refresh_reason and key in self.attempted_queries and (source is None or fresh):
-                raise ContractViolation("INVESTIGATION_READ_ALREADY_ATTEMPTED")
             self.host.charge_read(self.assignment, admitted.request)
             self.attempted_queries.add(key)
         except (

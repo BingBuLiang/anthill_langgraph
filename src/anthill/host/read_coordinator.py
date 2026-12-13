@@ -28,8 +28,7 @@ from anthill.contracts.errors import (
     BudgetExceeded,
     ContractViolation,
 )
-from anthill.contracts.network import ReadRequest
-from anthill.contracts.observations import ObservationRecord
+from anthill.contracts.observations import ObservationRecord, observation_fresh
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.verification import (
     VerificationAssignment,
@@ -40,7 +39,6 @@ from anthill.evidence.observations import InMemoryObservationStore
 from anthill.evidence.read_reuse import (
     diagnosis_read_key,
     reusable_observation,
-    reusable_read_feedback,
 )
 from anthill.host.budget import wire_balance
 from anthill.host.diagnosis_read import (
@@ -160,14 +158,49 @@ class DiagnosisReadCoordinator:
         )
         return self.bind_reusable_read(admitted, proposal.refresh_reason, available_reads=available_reads)
 
-    def committed_read_feedback(self, request: ReadRequest) -> ReadFeedback | None:
+    def committed_capture(
+        self, key: _DiagnosisReadKey,
+    ) -> tuple[ReadFeedback, ObservationRecord] | None:
         session = self.session
-        key = diagnosis_read_key(request, session.epochs)
         return reusable_observation(
             key, self.read_results.get(key), case_id=session.case.case_id,
             epochs=session.epochs, observations=session.committed_observations,
             ledger=session.ledger, evaluated_at=datetime.now(UTC),
         )
+
+    def verification_capture(
+        self, key: _DiagnosisReadKey, *, attempted: bool, permitted: Callable[[ObservationRecord], bool],
+        evaluated_at: datetime, has_raw: Callable[[str], bool],
+    ) -> ReadFeedback | None:
+        """A capture cannot satisfy an assignment without an authorized, usable source."""
+        session = self.session
+        pair = self.committed_capture(key)
+        if pair is not None:
+            cached, source = pair
+            if not permitted(source) or not observation_fresh(source, evaluated_at):
+                return None
+            if has_raw(source.observation_id) or any(
+                (record := session.ledger.get(ref)) is not None and record.fact.get("kind") != "raw_cli"
+                for ref in cached.evidence_refs
+            ):
+                return cached
+        elif attempted and (previous := self.read_results.get(key)) is not None:
+            # Stale or out-of-scope captures must never block a replacement sample.
+            last = next(
+                (row for row in reversed(session.committed_observations)
+                 if row.observation_id == previous.observation_id), None,
+            )
+            if last is not None and (
+                not permitted(last) or not observation_fresh(last, evaluated_at)
+                or any(
+                    expected is not None and last.payload.get(name) != expected
+                    for name, expected in session.epochs.model_dump().items()
+                )
+            ):
+                return None
+        if attempted:
+            raise ContractViolation("INVESTIGATION_READ_ALREADY_ATTEMPTED")
+        return None
 
     def bind_reusable_read(
         self,
@@ -192,11 +225,8 @@ class DiagnosisReadCoordinator:
                 f"{prior.error_code or prior.evidence_status}; "
                 "choose a different authorized observation or explain why the capability changed"
             )
-        reusable = reusable_read_feedback(
-            self.committed_read_feedback(admitted.request),
-            refresh_reason=refresh_reason,
-        )
-        if reusable is not None:
+        if not refresh_reason and (pair := self.committed_capture(key)) is not None:
+            reusable, _ = pair
             if (
                 session.read_feedback is not None
                 and session.read_feedback.reused

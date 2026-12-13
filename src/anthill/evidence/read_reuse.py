@@ -53,7 +53,7 @@ def reusable_observation(
     key: tuple[str, str | None, str | None], previous: ReadFeedback | None, *, case_id: str,
     epochs: ContextEpochs,
     observations: Sequence[ObservationRecord], ledger: InMemoryEvidenceLedger, evaluated_at: datetime,
-) -> ReadFeedback | None:
+) -> tuple[ReadFeedback, ObservationRecord] | None:
     if previous is not None and reusable_read_feedback(previous, refresh_reason=None) is None:
         return None
     source = next(
@@ -79,7 +79,7 @@ def reusable_observation(
     if not refs:
         return None
     if previous is not None:
-        return previous
+        return previous, source
     return ReadFeedback(
         request=source.request,
         observation_id=source.observation_id,
@@ -90,4 +90,4 @@ def reusable_observation(
         adapter_calls=0,
         physical_reads=0,
         capture_scope=source.payload.get("capture_scope"),
-    )
+    ), source
