@@ -35,6 +35,7 @@ from anthill.network.selectors import observation_grant_target, observation_targ
 from anthill.workbench.cognition import cognition_view
 from anthill.host.cognition import commit_cognition
 from anthill.evidence.references import evidence_pin
+from anthill.evidence.receipts import delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref
 from anthill.reasoning.versions import note_cognition_delivery
 from anthill.topology.versions import topology_ref
 from anthill.host.report_authority import applicable_reports, require_report_disclosure_sources
@@ -1222,28 +1223,15 @@ class _VerificationAssignmentSession:
                     "assignment_ref": self.assignment.assignment_ref, "invocation": invocation,
                     "confirmed_new_coverage_refs": list(new_refs),
                 })
-        self.delivered_verifier_evidence.update(
-            row["evidence_id"] for row in context.get("evidence_summary", [])
-            if row.get("active", True) and row.get("epoch_match") != "MISMATCH"
-            and row.get("fact")
-        )
+        self.delivered_verifier_evidence.update(delivered_fact_refs(context))
         if self.verifier_access is not None:
-            raw_refs = {
-                row["evidence_id"] for row in context.get("observation_summary", ())
-                if row.get("evidence_id") and row["active"]
-                and row["epoch_match"] != "MISMATCH"
-                and self.verifier_access.delivered_answer_receipts(row["observation_id"])
-            }
+            raw_refs = delivered_answer_refs(context, self.verifier_access.delivered_answer_receipts)
             self.delivered_verifier_evidence.update(raw_refs)
             self.verifier_material_in_context.update(raw_refs)
         for result in (payload, *results):
-            feedback = result.get("evidence_access_feedback")
-            if isinstance(feedback, dict) and feedback.get("active") is True:
-                normalized = feedback.get("normalized_evidence")
-                if (isinstance(normalized, dict) and normalized.get("fact")
-                        and feedback.get("epoch_match") != "HISTORICAL"):
-                    self.delivered_verifier_evidence.add(normalized["evidence_id"])
-                    self.verifier_material_in_context.add(normalized["evidence_id"])
+            if ref := delivered_lookup_ref(result.get("evidence_access_feedback")):
+                self.delivered_verifier_evidence.add(ref)
+                self.verifier_material_in_context.add(ref)
         delivered_knowledge = tuple(
             self.verifier_skills.canonical_ref(KnowledgeSlice.model_validate(row))
             for row in context.get("knowledge_slices", ()) if row.get("content")

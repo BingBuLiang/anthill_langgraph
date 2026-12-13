@@ -612,3 +612,18 @@ def test_wire_rechecks_revoked_observation_authority(archive):
     assert not session.receipts
     with store.transaction(write=False) as tx:
         assert tx.observation(case.case_id, observation.observation_id) == observation
+
+
+def test_delivered_fact_and_answer_qualifications_do_not_replace_receiver_receipts():
+    from anthill.evidence.receipts import delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref
+
+    fact = {"evidence_id": "ev:normalized", "fact": {"kind": "test"}}
+    summary = {"evidence_id": "ev:raw", "observation_id": "obs:1", "active": True, "epoch_match": "MATCH"}
+    wire = {"observation_summary": [summary], "evidence_summary": [fact, {"evidence_id": "ev:index"}]}
+    assert delivered_fact_refs(wire) == {"ev:normalized"}
+    assert not delivered_answer_refs(wire, lambda ref: ())
+    assert delivered_answer_refs(wire, lambda ref: ("receipt:1",) if ref == "obs:1" else ()) == {"ev:raw"}
+    feedback = {"normalized_evidence": fact, "active": True, "epoch_match": "MATCH"}
+    assert delivered_lookup_ref(feedback) == "ev:normalized"
+    for change in ({"active": False}, {"epoch_match": "MISMATCH"}, {"epoch_match": "HISTORICAL"}):
+        assert delivered_lookup_ref({**feedback, **change}) is None

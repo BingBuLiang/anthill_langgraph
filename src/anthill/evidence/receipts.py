@@ -1,5 +1,6 @@
 """Material receipts and stable archive range identities."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from json import dumps
@@ -51,3 +52,33 @@ def retained_span_id(receipt: Receipt) -> str:
 
 def _substantive_text(text: str) -> bool:
     return any(not char.isspace() and char not in '[]{},:"' for char in text)
+
+
+def delivered_fact_refs(wire: dict) -> set[str]:
+    """A summary without its active fact is an index, not a delivered fact."""
+    return {
+        row["evidence_id"] for row in wire.get("evidence_summary", ())
+        if row.get("active", True) and row.get("epoch_match") != "MISMATCH" and row.get("fact")
+    }
+
+
+def delivered_answer_refs(wire: dict, receipts: Callable[[str], tuple[str, ...]]) -> set[str]:
+    """Only the receiver's own answer receipts can qualify raw references."""
+    return {
+        row["evidence_id"] for row in wire.get("observation_summary", ())
+        if row.get("evidence_id") and row["active"]
+        and row["epoch_match"] != "MISMATCH"
+        and receipts(row["observation_id"])
+    }
+
+
+def delivered_lookup_ref(feedback: object) -> str | None:
+    if not isinstance(feedback, dict) or feedback.get("active") is not True:
+        return None
+    normalized = feedback.get("normalized_evidence")
+    if (
+        isinstance(normalized, dict) and isinstance(ref := normalized.get("evidence_id"), str)
+        and normalized.get("fact") and feedback.get("epoch_match") not in ("HISTORICAL", "MISMATCH")
+    ):
+        return ref
+    return None

@@ -10,6 +10,7 @@ from hashlib import sha256
 
 from pydantic import JsonValue, ValidationError
 
+from anthill.evidence.receipts import delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref
 from anthill.evidence.coverage import unread_handoffs
 from anthill.communication.messages import AgentEndpoint, RequestEnvelope, communication_message_id, root_task_ref
 from anthill.contracts.scopes import InvestigationTarget
@@ -903,18 +904,9 @@ class TurnAdmissionService:
                 "invocation": invocation, "knowledge_refs": refs,
             })
             session.skill_state.confirm_delivery(refs)
-        general_basis = {
-            row["evidence_id"] for row in wire.get("evidence_summary", ())
-            if row.get("active", True) and row.get("epoch_match") != "MISMATCH" and row.get("fact")
-        }
+        general_basis = delivered_fact_refs(wire)
         if session.access:
-            general_basis.update(
-                row["evidence_id"] for row in wire.get("observation_summary", ())
-                if row.get("evidence_id") and row["active"]
-                and row["epoch_match"] != "MISMATCH"
-                and session.access.delivered_answer_receipts(row["observation_id"])
-            )
-        if session.access:
+            general_basis.update(delivered_answer_refs(wire, session.access.delivered_answer_receipts))
             general_basis.update(
                 row["span_id"] for row in wire.get("retained_spans", [])
                 if session.access.delivered_span(row["span_id"], substantive=True)
@@ -945,15 +937,8 @@ class TurnAdmissionService:
             if isinstance(retained, dict) and isinstance(ref := retained.get("span_id"), str):
                 if session.access.delivered_span(ref, substantive=True):
                     session.delivered_material_refs.add(ref)
-            normalized = item.get("normalized_evidence")
-            if isinstance(normalized, dict) and isinstance(
-                ref := normalized.get("evidence_id"), str
-            ):
-                if (
-                    item.get("active") and item.get("epoch_match") != "HISTORICAL"
-                    and normalized.get("fact")
-                ):
-                    session.delivered_material_refs.add(ref)
+            if ref := delivered_lookup_ref(item):
+                session.delivered_material_refs.add(ref)
         for ref, versions in session.request_cognition_versions.items():
             session.delivered_cognition_versions.setdefault(ref, set()).update(versions)
         if session.access is not None:
