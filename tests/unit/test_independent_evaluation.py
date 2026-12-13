@@ -16,6 +16,7 @@ from anthill.evidence.references import evidence_pin
 from anthill.evidence.status import EvidenceOrigin
 from anthill.host.report_authority import IndependentEvaluation, record_evaluation, validate_report
 from anthill.host.executor import runtime_hooks
+from anthill.host.history import material_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import ReadRequest
 from anthill.reasoning.records import (
@@ -748,7 +749,6 @@ def test_t46_delivered_claim_with_only_refuting_material_cannot_supply_support(a
 def test_shared_claim_checks_original_delivery_without_granting_source_access(
     authority, producer_received
 ):
-    from anthill.host.decision_sources import material_delivered
 
     store, evidence = authority
     with store.transaction() as tx:
@@ -1102,5 +1102,7 @@ def test_authorized_request_preview_cannot_substitute_for_delivery(authority, st
         submit_hypothesis(tx, "hyp:preview", 1, "A separate investigation.")
         pin = "hyp:preview@1"
         open_parallel_request(tx, target=pin, delivered=status != "pending", visible=status != "withheld")
-        assert hooks["resolve"](tx, CASE, HVA, pin) == pin
+        assert hooks["resolve"](tx, CASE, HVA, pin) == (None if status == "withheld" else pin)
         assert hooks["authorize"](tx, CASE, HVA, "disclose", (ROOT, pin)) is (status == "confirmed")
+        delivered_pins = material_delivered(tx, CASE, HVA)
+        assert (pin in delivered_pins) is (status == "confirmed")

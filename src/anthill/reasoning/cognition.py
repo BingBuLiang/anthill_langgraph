@@ -48,7 +48,8 @@ def stage_cognition(
     if not any(data.get(k) for k in ("claims", "hypotheses", "relations")):
         raise ContractViolation("EMPTY_COGNITION")
     aliases, edits, grounds, relations = {}, {}, [], {}
-    explanations = {}
+    new_aliases, explanations = {}, {}
+    current_hypotheses = {ref: state.hypothesis(ref) for ref in state.hypothesis_refs} if data.get("hypotheses") else {}
     for kind, group in (("claim", "claims"), ("hyp", "hypotheses")):
         for i, item in enumerate(data.get(group, ())):
             path = f"{group}[{i}]"
@@ -59,11 +60,29 @@ def stage_cognition(
                 raise ContractViolation("RESERVED_COGNITION_FIELD")
             raw = item.get("ref") or f"local:h{i + 1}"
             old = None
+            exact_reuse = False
             if raw.startswith("local:"):
                 if raw in aliases or not fullmatch(r"local:[A-Za-z0-9_][A-Za-z0-9_.-]{0,57}", raw):
                     raise ReferenceIssue("COGNITION_REF", "WRONG_TYPE", path + ".ref", raw)
-                uid = uuid5(NAMESPACE_URL, repr((state.case_id, *tool_call, kind, raw)))
-                ref = aliases[raw] = f"{kind}:{uid.hex}"
+                if kind == "hyp":
+                    # Only current, same-producer hypotheses can match, using exact structured fields.
+                    desired = item.get("mechanism"), tuple(sorted(set(item.get("fault_targets", ()))))
+                    matches = [
+                        row for row in current_hypotheses.values()
+                        if row.producer == producer and (row.mechanism, row.fault_targets) == desired
+                    ]
+                    if len(matches) > 1:
+                        raise ReferenceIssue(
+                            "HYPOTHESIS", "AMBIGUOUS", path + ".ref", raw,
+                            guidance="More than one existing hypothesis has these exact fields. Choose an exact delivered version.",
+                        )
+                    if matches:
+                        old = matches[0]
+                        ref = aliases[raw] = old.ref
+                        exact_reuse = True
+                if not exact_reuse:
+                    uid = uuid5(NAMESPACE_URL, repr((state.case_id, *tool_call, kind, raw)))
+                    ref = aliases[raw] = new_aliases[raw] = f"{kind}:{uid.hex}"
             else:
                 ref = canonical_ref(raw)
                 old = state.claims.get(ref) if kind == "claim" else state.hypothesis(ref)
@@ -74,7 +93,7 @@ def stage_cognition(
                 )
                 if old.producer != producer:
                     raise ContractViolation("COGNITION_EDIT_FORBIDDEN")
-            if ref in edits:
+            if ref in edits and not exact_reuse:
                 raise ContractViolation("DUPLICATE_PROPOSITION")
             if kind == "claim":
                 assert old is None or isinstance(old, Claim)
@@ -108,6 +127,7 @@ def stage_cognition(
                     version=version,
                     producer=producer,
                 )
+                current_hypotheses[ref] = obj
                 if item.get("rationale"):
                     explanations[ref] = item["rationale"]
             edits[ref] = obj
@@ -176,7 +196,7 @@ def stage_cognition(
         invocation=tool_call[0],
         tool_call_id=tool_call[1],
         request_digest=digest,
-        local_refs=aliases,
+        local_refs=new_aliases,
         explanations=explanations,
         hypotheses=tuple(r for r in edits.values() if isinstance(r, Hypothesis)),
         claims=tuple(r for r in edits.values() if isinstance(r, Claim)),
