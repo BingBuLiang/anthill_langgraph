@@ -364,3 +364,15 @@ def test_material_preview_and_feedback_stay_with_visible_workbench(store):
     assert issue["candidates"][0] == {
         "ref": "E2", "field": "evidence_ref", "description": "EDGE · display interface",
     }
+
+
+
+def test_diagnosis_event_is_bound_to_exact_case_and_sequence(store: SQLiteDomainStore) -> None:
+    with store.transaction() as tx:
+        tx.append_diagnosis_event(CASE_ID, 1, {"kind": "first"})
+        tx.append_diagnosis_event(CASE_ID, 2, {"kind": "committed"})
+    with store.transaction(write=False) as tx:
+        assert tx.diagnosis_event(CASE_ID, 2) == {"kind": "committed"}
+        assert tx.diagnosis_event(CASE_ID, 1) == {"kind": "first"}
+        assert tx.diagnosis_event(CASE_ID, 3) is None
+        assert tx.diagnosis_event("case:other", 2) is None

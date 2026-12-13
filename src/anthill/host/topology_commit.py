@@ -1,18 +1,19 @@
 """Commit graph changes under the exact model and read authority of the active role."""
 
 from collections.abc import Callable, Collection
+from copy import deepcopy
 from typing import TYPE_CHECKING
 
 from pydantic import JsonValue
 
 from anthill.contracts.enums import CaseStatus, ObservationStatus
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import RouteObservation, TopologyProducer
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.topology_update import DirectedRemovals, StructuralAssertion
 from anthill.evidence.topology_sources import (
-    assertion_basis, recheck_assertion_basis, recheck_removal_basis, removal_basis,
+    assertion_basis, recheck_assertion_basis, recheck_removal_basis, removal_basis, require_removal_sources,
 )
 from anthill.topology.removals import stage_topology_removals
 from anthill.topology.structural_assertions import locate_assertion_subjects, stage_structural_assertion
@@ -147,7 +148,7 @@ def commit_topology_removals(
     visible_refs: Collection[str], devices: frozenset[str],
     permits: Callable[[ObservationRecord], bool], delegation_id: str,
     advance_footprint: Callable[[tuple[ObservationRecord, ...]], InvestigationScope] | None = None,
-) -> dict[str, JsonValue]:
+) -> tuple[dict[str, JsonValue], tuple[int, dict, dict] | None]:
     if session.store is None:
         raise ContractViolation("TOPOLOGY_STORE_UNAVAILABLE")
     original = session.network_context
@@ -179,7 +180,7 @@ def commit_topology_removals(
         stdout_coverage=access.stdout_coverage if access is not None else None,
     )
     if receipt["status"] == "NO_CHANGE":
-        return receipt
+        return receipt, None
     scope = session.scope
     if advance_footprint and receipt["topology_refs"]:
         scope = advance_footprint(tuple(observed[root] for root in sorted(graph_roots)))
@@ -208,4 +209,43 @@ def commit_topology_removals(
     )
     session.case, session.network_context = successor, graph
     session.scope = scope
-    return receipt
+    sequence = len(session.trace.events)
+    return receipt, (sequence, deepcopy(session.trace.events[-1]), deepcopy(receipt))
+
+
+def committed_removal_feedback(
+    results: tuple[dict, ...], *, commit: tuple[int, dict, dict] | None,
+    session: "DiagnosisSession", access: "EvidenceAccess | None",
+    permits: Callable[[ObservationRecord], bool], bind_sources: Callable,
+) -> tuple[dict, Callable[[], None]] | None:
+    """Project only the still-authorized amendment, never the removed object."""
+    if commit is None:
+        return None
+    sequence, event, receipt = commit
+    if not receipt["removed_refs"] or sum(result == receipt for result in results) != 1:
+        return None
+    material = frozenset(
+        ref for row in event["payload"]["removals"] for ref in row["material_refs"]
+    )
+    store = session.store
+    if store is None or access is None or not material:
+        return None
+    case_id = session.case.case_id
+    authorize_sources = bind_sources(
+        {"basis_refs": sorted(material)}, (), lambda *_: None,
+    )
+
+    def authorize(recipient=None) -> None:
+        authorize_sources(recipient)
+        with store.transaction(write=False) as tx:
+            if tx.diagnosis_event(case_id, sequence) != event:
+                raise PermissionDenied("SCOPING_REMOVAL_ACK_NOT_COMMITTED")
+            require_removal_sources(
+                tx, case_id, material=material, epochs=session.epochs, permits=permits, access=access,
+            )
+
+    try:
+        authorize()
+    except DomainError:
+        return None
+    return {"status": "COMMITTED", "removed_refs": list(receipt["removed_refs"])}, authorize

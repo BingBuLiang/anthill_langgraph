@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from asyncio import CancelledError
 from collections.abc import Callable, Collection
-from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
 from hashlib import sha256
@@ -35,7 +34,9 @@ from anthill.evidence.capture import complete_stdout_digest
 from anthill.host.availability import exact_replay_commands, topology_query_stamp
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.structural_batch import apply_assertion_parts
-from anthill.host.topology_commit import commit_structural_assertion, commit_topology_removals
+from anthill.host.topology_commit import (
+    commit_structural_assertion, commit_topology_removals, committed_removal_feedback,
+)
 from anthill.agents.scoping.native_tools import assertion_outcome
 from anthill.network.selectors import observation_target
 from anthill.host.verification_host import VerificationHost
@@ -90,7 +91,6 @@ from anthill.contracts.topology_update import StructuralAssertion
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.structured import StructuredModel
 from anthill.agents.scoping.agent import ModelScopingAgent
-from anthill.evidence.ledger import source_observation_ids
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import RawOutputError
@@ -407,7 +407,10 @@ class _ScopingPass:
                         skill_state=self.child_skills, check_context=self.check_action_context,
                     ) if self.initial else None,
                     delegated_archive=archive,
-                    removal_feedback=None if self.initial else self.committed_removal_feedback,
+                    removal_feedback=None if self.initial else lambda results: committed_removal_feedback(
+                        results, commit=self._removal_event, session=session, access=self.child_access,
+                        permits=self.permits_observation, bind_sources=self.bind_delegated_history,
+                    ),
                     bind_delegated_history=(
                         None if self.initial else self.bind_delegated_history
                     ),
@@ -768,10 +771,8 @@ class _ScopingPass:
         self, update: ScopingRemoval, delivered: Collection[str],
     ) -> dict[str, JsonValue]:
         selection = self.relation_projection()
-        events = self.runner.session.trace.events
-        start = len(events)
         self._removal_event = None
-        receipt = commit_topology_removals(
+        receipt, self._removal_event = commit_topology_removals(
             self.runner.session, update, access=self.child_access,
             delivered_evidence=delivered,
             visible_refs=selection.citation_basis().keys(),
@@ -780,80 +781,7 @@ class _ScopingPass:
         )
         if isinstance(items := receipt.get("topology_refs"), list):
             self.topology_refs.update(item for item in items if isinstance(item, str))
-        if receipt["status"] == "COMMITTED" and receipt["removed_refs"]:
-            commits = [
-                (index, event) for index, event in enumerate(events[start:], start)
-                if event.get("kind") == "scoping_topology_committed"
-                and event["payload"].get("delegation_id") == self.delegation_id
-                and all(event["payload"].get(key) == value for key, value in receipt.items())
-            ]
-            if len(commits) == 1:
-                index, event = commits[0]
-                self._removal_event = index, deepcopy(event), deepcopy(receipt)
         return receipt
-
-    def committed_removal_feedback(
-        self, results: tuple[dict, ...],
-    ) -> tuple[dict, Callable[[], None]] | None:
-        """Project only the still-authorized amendment, never the removed object."""
-        if self._removal_event is None:
-            return None
-        index, event, receipt = self._removal_event
-        if sum(result == receipt for result in results) != 1:
-            return None
-        material = frozenset(
-            ref for row in event["payload"]["removals"] for ref in row["material_refs"]
-        )
-        session = self.runner.session
-        store, access = session.store, self.child_access
-        if store is None or access is None or not material:
-            return None
-        case_id = session.case.case_id
-        authorize_sources = self.bind_delegated_history(
-            {"basis_refs": sorted(material)}, (), lambda *_: None,
-        )
-
-        def authorize(recipient=None) -> None:
-            authorize_sources(recipient)
-            with store.transaction(write=False) as tx:
-                durable = tx.diagnosis_events(case_id)
-                if index >= len(durable) or durable[index] != event:
-                    raise PermissionDenied("SCOPING_REMOVAL_ACK_NOT_COMMITTED")
-                facts = {
-                    row.evidence_id: row for row in tx.evidence(case_id) if row.evidence_id in material
-                }
-                for row in facts.values():
-                    roots = source_observation_ids((row,))
-                    if not roots or any(
-                        (source := tx.observation(case_id, ref)) is None
-                        or source.status is not ObservationStatus.SUCCEEDED
-                        or not self.permits_observation(source)
-                        or any(source.payload.get(key) != value
-                               for key, value in session.epochs.model_dump().items())
-                        for ref in roots
-                    ):
-                        raise PermissionDenied("SCOPING_REMOVAL_ACK_SOURCE_UNAVAILABLE")
-            resolve = access.topology_sources()
-            for ref in material:
-                if ref.startswith(("receipt:", "span:")):
-                    allowed = resolve(ref) is not None
-                elif (row := facts.get(ref)) is not None:
-                    digest = row.fact.get("archive_digest")
-                    allowed = (
-                        (row.fact.get("stdout_digest") is None or resolve(ref) == row.observation_id)
-                        and (digest is None or isinstance(digest, str) and access.projection_is_current(row)
-                             and access.permits_topology_window(row.observation_id, digest))
-                    )
-                else:
-                    allowed = False
-                if not allowed:
-                    raise PermissionDenied("SCOPING_REMOVAL_ACK_SOURCE_UNAVAILABLE")
-
-        try:
-            authorize()
-        except DomainError:
-            return None
-        return {"status": "COMMITTED", "removed_refs": list(receipt["removed_refs"])}, authorize
 
     def prepare_assertions(
         self, delivered: Collection[str], invocation: str, tool_call_id: str,

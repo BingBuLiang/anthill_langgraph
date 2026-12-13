@@ -341,3 +341,39 @@ def recheck_removal_basis(
             topology_sources is None or not topology_sources(ref)
         ):
             raise ContractViolation("TOPOLOGY_SOURCE_CHANGED")
+
+
+def require_removal_sources(
+    tx: DomainTransaction, case_id: str, *, material: Collection[str], epochs: ContextEpochs,
+    permits: Callable[[ObservationRecord], bool], access,
+) -> None:
+    """Check all current roots, receipts and raw archive versions before acknowledging a change."""
+    facts = {
+        row.evidence_id: row for row in tx.evidence(case_id) if row.evidence_id in material
+    }
+    for row in facts.values():
+        roots = source_observation_ids((row,))
+        if not roots or any(
+            (source := tx.observation(case_id, ref)) is None
+            or source.status is not ObservationStatus.SUCCEEDED
+            or not permits(source)
+            or any(source.payload.get(key) != value
+                   for key, value in epochs.model_dump().items())
+            for ref in roots
+        ):
+            raise PermissionDenied("SCOPING_REMOVAL_ACK_SOURCE_UNAVAILABLE")
+    resolve = access.topology_sources()
+    for ref in material:
+        if ref.startswith(("receipt:", "span:")):
+            allowed = resolve(ref) is not None
+        elif (row := facts.get(ref)) is not None:
+            digest = row.fact.get("archive_digest")
+            allowed = (
+                (row.fact.get("stdout_digest") is None or resolve(ref) == row.observation_id)
+                and (digest is None or isinstance(digest, str) and access.projection_is_current(row)
+                     and access.permits_topology_window(row.observation_id, digest))
+            )
+        else:
+            allowed = False
+        if not allowed:
+            raise PermissionDenied("SCOPING_REMOVAL_ACK_SOURCE_UNAVAILABLE")

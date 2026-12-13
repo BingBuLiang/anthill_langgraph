@@ -558,6 +558,13 @@ class DomainTransaction:
         if row["payload"] != dumps(event, sort_keys=True):
             raise ContractViolation(f"conflicting diagnosis event: {case_id}:{sequence}")
 
+    def diagnosis_event(self, case_id: str, sequence: int) -> dict[str, JsonValue] | None:
+        row = self._db.execute(
+            "SELECT payload FROM diagnosis_events WHERE case_id = ? AND sequence = ?",
+            (case_id, sequence),
+        ).fetchone()
+        return loads(row["payload"]) if row is not None else None
+
     def diagnosis_events(self, case_id: str) -> tuple[dict[str, JsonValue], ...]:
         rows = self._db.execute(
             "SELECT payload FROM diagnosis_events WHERE case_id = ? ORDER BY sequence",
