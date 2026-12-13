@@ -39,7 +39,8 @@ from anthill.contracts.relations import ReferenceAssociations
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.topology.inspection import inspect_topology
 from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
-from anthill.workbench.working_set import WorkingSet
+from anthill.workbench.working_set import WorkingSet, settlement_restore_options
+from anthill.workbench.recall import recall_page
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id, window_key
 from anthill.network.raw_outputs import (
@@ -353,36 +354,6 @@ class EvidenceAccess(AuthorizedEvidence):
         self.working_set.confirm(visible, self.receipts, before)
         return new_refs
 
-    def settlement_restore_options(self, windows: list[dict]) -> list[dict]:
-        """Only show actually missing, currently lawful ranges in the selected Workbench."""
-        capacity = self.raw_turn_capacity()
-        if self.available(BudgetResource.EVIDENCE_ACCESS) == 0 or not capacity:
-            return []
-        archive_bytes = self.available(BudgetResource.ARCHIVE_SCAN_BYTES)
-        options = []
-        for prior in self.delivered_windows():
-            if 2 * prior["captured_bytes"] > archive_bytes:
-                continue
-            observation = prior["observation_id"]
-            try:
-                row, raw = self.require_current_stdout(observation)
-                self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
-            except _ACCESS_ERRORS:
-                continue
-            covered = [
-                (shown["start_byte"], shown["end_byte"], "")
-                for shown in windows if window_key(shown)[:3] == (observation, "stdout", raw.digest)
-                and shown.get("receipt_id") and not shown.get("text_lossy")
-            ]
-            bounds = prior["start_byte"], prior["end_byte"]
-            for start, end in range_gaps(bounds, covered):
-                option = {"observation_id": observation, "byte_range": [start, min(end, start + capacity)]}
-                if option not in options:
-                    options.append(option)
-                if len(options) == 8:
-                    return options
-        return options
-
     def _range_feedback(
         self, row: ObservationRecord, ref: RawOutputRef, bounds: tuple[int, int],
         *, verify_archive: bool = False,
@@ -552,7 +523,7 @@ class EvidenceAccess(AuthorizedEvidence):
                     raise PermissionDenied("TOPOLOGY_ASSOCIATION_UNAVAILABLE")
         _, observations, windows = self._wire_archives(payload, results)
         if options := payload.get("settlement", {}).get("restore_options"):
-            current = self.settlement_restore_options(payload.get("evidence_working_set", []))
+            current = settlement_restore_options(self, payload.get("evidence_working_set", []))
             if any(option not in current for option in options):
                 raise PermissionDenied("SETTLEMENT_CAPTURE_UNAVAILABLE")
         for window in windows:
@@ -1067,34 +1038,8 @@ class EvidenceAccess(AuthorizedEvidence):
             previous = self._cursors.get(action.cursor)
             if previous != (key, 0, offset, (stamp,)):
                 raise PermissionDenied("RECALL_CURSOR_CHANGED")
-        selected = []
-        page_bytes = 0
-        for source in rows[offset:offset + 8]:
-            row = source
-            size = len(dumps(row, ensure_ascii=False).encode())
-            if size > 12000:
-                row = {"section": "gap", "value": {"code": "RECALL_ITEM_EXCEEDS_PAGE"}}
-                size = len(dumps(row).encode())
-            if page_bytes + size > 12000:
-                break
-            selected.append(row)
-            page_bytes += size
-
-        result = {"target": action.target.model_dump(mode="json"), "new_knowledge": False}
-        for row in selected:
-            section, value = row["section"], row["value"]
-            if section in {"nodes", "relation_group"}:
-                graph = result.setdefault("cognition_graph", {"nodes": [], "relations": []})
-                nodes = [value] if section == "nodes" else value["nodes"]
-                if section == "relation_group":
-                    graph["relations"].append(value["relation"])
-                for node in nodes:
-                    if node not in graph["nodes"]:
-                        graph["nodes"].append(node)
-            else:
-                result.setdefault(section, []).append(value)
-        if offset + len(selected) < len(rows):
-            remaining = offset + len(selected)
+        result, remaining = recall_page(action.target, rows, offset)
+        if remaining is not None:
             if prepared is None:
                 cursor = self._cursor(key, 0, remaining, (stamp,))
             else:

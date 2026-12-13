@@ -1,6 +1,7 @@
 """Page authorized, existing records without issuing any new delivery or observation."""
 
 from collections.abc import Callable, Iterable, Mapping
+from json import dumps
 
 from anthill.contracts.case import DiagnosisGoal
 from anthill.contracts.context_pack import ContextEpochs
@@ -86,3 +87,35 @@ def recall_rows(
             if interaction is not None:
                 put("interactions", interaction)
     return rows
+
+
+def recall_page(target: RecallTarget, rows: list[dict], offset: int) -> tuple[dict, int | None]:
+    """Render the existing bounded recall page without granting a continuation."""
+    selected = []
+    page_bytes = 0
+    for source in rows[offset:offset + 8]:
+        row = source
+        size = len(dumps(row, ensure_ascii=False).encode())
+        if size > 12000:
+            row = {"section": "gap", "value": {"code": "RECALL_ITEM_EXCEEDS_PAGE"}}
+            size = len(dumps(row).encode())
+        if page_bytes + size > 12000:
+            break
+        selected.append(row)
+        page_bytes += size
+
+    result = {"target": target.model_dump(mode="json"), "new_knowledge": False}
+    for row in selected:
+        section, value = row["section"], row["value"]
+        if section in {"nodes", "relation_group"}:
+            graph = result.setdefault("cognition_graph", {"nodes": [], "relations": []})
+            nodes = [value] if section == "nodes" else value["nodes"]
+            if section == "relation_group":
+                graph["relations"].append(value["relation"])
+            for node in nodes:
+                if node not in graph["nodes"]:
+                    graph["nodes"].append(node)
+        else:
+            result.setdefault(section, []).append(value)
+    end = offset + len(selected)
+    return result, end if end < len(rows) else None

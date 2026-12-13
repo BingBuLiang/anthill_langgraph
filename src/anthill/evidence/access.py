@@ -402,7 +402,9 @@ class AuthorizedEvidence:
             return receipts
         return ()
 
-    def current_receipt_source(self, receipt: Receipt) -> tuple[ObservationRecord, RawOutputRef]:
+    def current_receipt_source(
+        self, receipt: Receipt, *, for_projection: bool = False,
+    ) -> tuple[ObservationRecord, RawOutputRef]:
         if (
             not self.allow_text or receipt.case_id != self.case().case_id
             or receipt.task_revision != self.case().task.revision
@@ -414,6 +416,10 @@ class AuthorizedEvidence:
             or self.epoch_snapshot(row) != (receipt.epoch_match, receipt.epochs)
         ):
             raise ContractViolation("EVIDENCE_RECEIPT_SOURCE_CHANGED")
+        if for_projection:
+            with self.store.transaction(write=False) as tx:
+                if tx.invalidations(receipt.case_id, f"ev:{receipt.observation_id}:raw-cli"):
+                    raise ContractViolation("EVIDENCE_PROJECTION_NOT_CURRENT")
         return row, blob
 
     def scan_receipt(self, receipt: Receipt, spent: dict[BudgetResource, int]) -> bytes:
@@ -925,12 +931,16 @@ class AuthorizedEvidence:
         return Receipt(row.case_id, row.observation_id, ref.stream, start, end,
                        ref.digest, window["slice_digest"], ref, epoch, epochs, self.case().task.revision)
 
-    def require_current_stdout(self, observation_id: str) -> tuple[ObservationRecord, RawOutputRef]:
+    def require_current_stdout(
+        self, observation_id: str, *, verify_archive: bool = False,
+    ) -> tuple[ObservationRecord, RawOutputRef]:
         row, raw = self.authorized_raw_ref(observation_id, "stdout")
         with self.store.transaction(write=False) as tx:
             active = not tx.invalidations(row.case_id, f"ev:{observation_id}:raw-cli")
         if not self.allow_text or not active or self.epoch_match(row) == "HISTORICAL":
             raise ContractViolation("SETTLEMENT_CAPTURE_UNAVAILABLE")
+        if verify_archive:
+            self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
         return row, raw
 
     def require_confirmed_restore(self, request: object) -> None:

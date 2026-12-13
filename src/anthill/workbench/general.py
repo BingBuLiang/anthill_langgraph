@@ -263,7 +263,7 @@ def project_general_windows(
     else:
         payload.pop("evidence_working_set", None)
     if allow_terminal_restore:
-        options = access.settlement_restore_options(windows)
+        options = working_set.settlement_restore_options(access, windows)
         if options:
             payload["settlement_restore_available"] = True
             payload["settlement"]["restore_options"] = options

@@ -233,6 +233,36 @@ class WorkingSet:
         self.sequence = confirmed_turn
 
 
+def settlement_restore_options(access: EvidenceAccess, windows: list[dict]) -> list[dict]:
+    """Only show actually missing, currently lawful ranges in the selected Workbench."""
+    capacity = access.raw_turn_capacity()
+    if access.available(BudgetResource.EVIDENCE_ACCESS) == 0 or not capacity:
+        return []
+    archive_bytes = access.available(BudgetResource.ARCHIVE_SCAN_BYTES)
+    options = []
+    for prior in access.delivered_windows():
+        if 2 * prior["captured_bytes"] > archive_bytes:
+            continue
+        observation = prior["observation_id"]
+        try:
+            _, raw = access.require_current_stdout(observation, verify_archive=True)
+        except _ACCESS_ERRORS:
+            continue
+        covered = [
+            (shown["start_byte"], shown["end_byte"], "")
+            for shown in windows if window_key(shown)[:3] == (observation, "stdout", raw.digest)
+            and shown.get("receipt_id") and not shown.get("text_lossy")
+        ]
+        bounds = prior["start_byte"], prior["end_byte"]
+        for start, end in range_gaps(bounds, covered):
+            option = {"observation_id": observation, "byte_range": [start, min(end, start + capacity)]}
+            if option not in options:
+                options.append(option)
+            if len(options) == 8:
+                return options
+    return options
+
+
 def projection_basis(context: dict, *, explicit=(), confirmed_counter_reports=()) -> tuple[set[str], set[str]]:
     """Extract bounded signal from the existing, authorized knowledge projection.
 
@@ -313,12 +343,6 @@ def select_working_set(
             else "INVALIDATION"
         )
         ineligible.append({**receipt.audit(identity), "code": code, "reason": kind})
-
-    def require_current(receipt):
-        access.current_receipt_source(receipt)
-        with access.store.transaction(write=False) as tx:
-            if tx.invalidations(receipt.case_id, f"ev:{receipt.observation_id}:raw-cli"):
-                raise ContractViolation("EVIDENCE_PROJECTION_NOT_CURRENT")
 
     def tier_for(receipt, identity, *, immediate=False):
         if immediate:
@@ -442,7 +466,7 @@ def select_working_set(
                     observation_ids=(receipt.observation_id,), stream=receipt.stream,
                     byte_range=(receipt.start, receipt.end),
                 ))
-            require_current(receipt)
+            access.current_receipt_source(receipt, for_projection=True)
             if identity not in materialized:
                 materialized[identity] = access.active_window(identity, receipt)
             window = materialized[identity]
@@ -464,7 +488,7 @@ def select_working_set(
             # Eligibility is evaluated before priority, even when the window cannot fit.
             if (confirmed_only or current_stdout_only) and receipt.stream == "stdout":
                 access.require_current_stdout(receipt.observation_id)
-            require_current(receipt)
+            access.current_receipt_source(receipt, for_projection=True)
         except _ACCESS_ERRORS as exc:
             reject_window(receipt, identity, exc)
             continue
@@ -476,7 +500,7 @@ def select_working_set(
             if identity in active or not links(receipt, identity) & (decision_refs | associated_refs):
                 continue
             try:
-                require_current(receipt)
+                access.current_receipt_source(receipt, for_projection=True)
             except _ACCESS_ERRORS:
                 continue
             supplemental.append((tier_for(receipt, identity), len(active), receipt, identity))
