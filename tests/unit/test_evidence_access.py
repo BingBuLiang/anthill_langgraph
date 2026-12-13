@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.evidence.citations import merge_ranges
+from anthill.evidence.coverage import unread_handoffs
 from anthill.workbench import working_set
 from anthill.host.budget import BudgetLedger
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
@@ -1393,3 +1394,31 @@ def test_empty_projection_keeps_residency_but_does_not_count_as_visibility(archi
     assert not send(session, "revoked")
     assert not windows
     assert not session.working_set.active
+
+
+def test_only_matching_confirmed_ranges_retire_receiver_handoff(archive):
+    record, open_access, _, _ = archive
+    oid = "obs:partial-handoff"
+    data = b"first middle last"
+    record(oid, data, state_epoch="s1")
+    session = open_access(actor="diagnosis.general:receiver")
+    session.epochs = ContextEpochs(config_epoch="old", state_epoch="s1")
+    digest = sha256(data).hexdigest()
+    pending = {(oid, 0, None): digest}
+    exact = {(oid, 2, 15): digest}
+    windows = working_set.select_working_set(session, [read(session, oid, 6, 12)])
+    session.dispatch_working_set("pending", windows)
+    assert unread_handoffs(pending, coverage=session.stdout_coverage) == pending
+    session.confirm_working_set("pending", windows)
+    assert unread_handoffs(pending, coverage=session.stdout_coverage) == {
+        (oid, 0, 6): digest, (oid, 12, len(data)): digest,
+    }
+    assert unread_handoffs(exact, coverage=session.stdout_coverage) == {
+        (oid, 2, 6): digest, (oid, 12, 15): digest,
+    }
+    assert not unread_handoffs({(oid, 0, None): "0" * 64}, coverage=session.stdout_coverage)
+    session.permits_raw = lambda *_: False
+    assert not unread_handoffs(exact, coverage=session.stdout_coverage)
+    session.permits_raw = None
+    send(session, "finish", read(session, oid, 0, 6), read(session, oid, 12, len(data)))
+    assert not unread_handoffs(pending, coverage=session.stdout_coverage)

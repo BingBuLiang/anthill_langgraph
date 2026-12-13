@@ -4,6 +4,8 @@ This module implements coverage-based reasoning rules, determining whether an
 observation's coverage is sufficient to prove negative claims (absence of entities).
 """
 
+from collections.abc import Callable, Mapping
+
 from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.evidence import Coverage, EvidenceRecord
 
@@ -82,3 +84,31 @@ def range_gaps(
     if cursor < end:
         missing.append((cursor, end))
     return missing
+
+
+def unread_handoffs(
+    locators: Mapping[tuple[str, int, int | None], str], *, coverage: Callable[..., dict | None],
+) -> dict[tuple[str, int, int | None], str]:
+    """Intersect each handoff with the authorized receiver's unconfirmed bytes.
+
+    A proposed request or an outstanding transport reservation is not a receipt.
+    Do not donate the sender's coverage, or expand a caller's exact byte range.
+    """
+    unread = {}
+    checked = {}
+    for locator, digest in locators.items():
+        observation, start, end = locator
+        key = observation, digest
+        if key not in checked:
+            checked[key] = coverage(observation, expected_digest=digest)
+        if (source := checked[key]) is None:
+            continue
+        stop = source["captured_bytes"] if end is None else end
+        if not 0 <= start < stop <= source["captured_bytes"]:
+            continue
+        for left, right in source["unread_ranges"]:
+            lower, upper = max(left, start), min(right, stop)
+            if lower < upper:
+                gap = locator if (lower, upper) == (start, stop) else (observation, lower, upper)
+                unread[gap] = digest
+    return unread

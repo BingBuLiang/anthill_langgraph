@@ -11,6 +11,7 @@ from hashlib import sha256
 from pydantic import JsonValue, ValidationError
 
 from anthill.evidence.citations import merge_ranges
+from anthill.evidence.coverage import unread_handoffs
 from anthill.communication.messages import AgentEndpoint, RequestEnvelope, communication_message_id, root_task_ref
 from anthill.contracts.scopes import InvestigationTarget
 from anthill.communication.messages import VerificationPurpose
@@ -108,7 +109,6 @@ class TurnAdmissionService:
         default_factory=lambda: {"consecutive_rejections": 0},
         init=False,
     )
-    dispatched_handoffs: set[tuple[str, int, int | None]] = dataclass_field(default_factory=set, init=False)
     observe_preparation: dict[str, dict] = dataclass_field(default_factory=dict, init=False)
     pool_feedback: dict[str, tuple[str, object]] = dataclass_field(
         default_factory=dict, init=False,
@@ -924,9 +924,6 @@ class TurnAdmissionService:
             self.pool_feedback.clear()
             if ref := session.access.delivered_inspected_evidence(feedback):
                 session.delivered_material_refs.add(ref)
-            for locator in self.dispatched_handoffs:
-                session.verification_handoff_windows.pop(locator, None)
-            self.dispatched_handoffs.clear()
         for item in delivered_feedback:
             if not isinstance(item, dict) or item.get("operation") != "query_topology":
                 continue
@@ -1134,7 +1131,12 @@ class TurnAdmissionService:
                 ]}
             result["evidence_access_feedback"] = checked
             batch_feedback.append(checked)
-        handoffs, handoff_ranges = ([], {}) if terminal else self._general_handoffs(invocation)
+        handoffs = []
+        if not terminal:
+            session.verification_handoff_windows = unread_handoffs(
+                session.verification_handoff_windows, coverage=access.stdout_coverage,
+            )
+            handoffs = self._general_handoffs(invocation)
         all_feedback = [row for row in (feedback, *batch_feedback, *handoffs) if row is not None]
         allow_terminal_restore = (
             terminal and payload.get("settlement", {}).get("may_restore_missing_range", False)
@@ -1152,16 +1154,6 @@ class TurnAdmissionService:
             all_feedback=all_feedback, fits=fits, wide_initial_topology=session.wide_initial_topology,
             allow_terminal_restore=allow_terminal_restore,
         )
-        self.dispatched_handoffs.clear()
-        for locator, bounds in handoff_ranges.items():
-            observation_id, _, _ = locator
-            covered = merge_ranges([
-                (window["start_byte"], window["end_byte"]) for window in windows
-                if window["observation_id"] == observation_id and window["stream"] == "stdout"
-                and window.get("receipt_id")
-            ])
-            if any(left <= bounds[0] < bounds[1] <= right for left, right in covered):
-                self.dispatched_handoffs.add(locator)
         remaining.update({key: value for key, value in access.remaining().items() if isinstance(value, int)})
         remaining["MODEL_RAW_BYTES"] = access.preview_first_delivery_remaining(
             windows, feedbacks=all_feedback,
@@ -1180,9 +1172,7 @@ class TurnAdmissionService:
         }
         return payload
 
-    def _general_handoffs(
-        self, invocation: str,
-    ) -> tuple[list[dict], dict[tuple[str, int, int | None], tuple[int, int]]]:
+    def _general_handoffs(self, invocation: str) -> list[dict]:
         access = self.session.access
         assert access is not None
         pending = access.unconfirmed_dispatch_windows()
@@ -1228,7 +1218,6 @@ class TurnAdmissionService:
             for observation_id in scoping_order:
                 pin_capture(observation_id, "HANDOFF")
         feedbacks = []
-        staged = {}
         for index, locator in enumerate(locators):
             observation_id, start, end = locator
             source = locators[locator]
@@ -1242,13 +1231,6 @@ class TurnAdmissionService:
             requested_end = end if end is not None else hint["captured_bytes"]
             if not isinstance(requested_end, int):
                 continue
-            if digest := self.session.verification_handoff_windows.get(locator):
-                coverage = access.stdout_coverage(observation_id, expected_digest=digest)
-                if coverage is None or not any(
-                    left < requested_end and start < right for left, right in coverage["unread_ranges"]
-                ):
-                    self.session.verification_handoff_windows.pop(locator, None)
-                    continue
             raw_capacity = scoping_preview_bytes.get(observation_id) if (
                 source == "HANDOFF" and locator not in self.session.verification_handoff_windows
             ) else None
@@ -1292,9 +1274,7 @@ class TurnAdmissionService:
                 feedbacks.append(feedback)
                 if source == "TOOL_RESULT":
                     self.observe_preparation[observation_id] = feedback
-                if locator in self.session.verification_handoff_windows:
-                    staged[locator] = start, requested_end
-        return feedbacks, staged
+        return feedbacks
 
     def annotate_general_wire(self, payload: dict, results: tuple[dict, ...]) -> None:
         access = self.session.access
