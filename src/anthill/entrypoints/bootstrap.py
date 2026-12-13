@@ -5,7 +5,7 @@ from pathlib import Path
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.application import VerificationCaseApplication
 from anthill.host.resources import BudgetResource
-from anthill.entrypoints.pipeline import deepseek_thinking_enabled, load_pipeline_config
+from anthill.entrypoints.pipeline import deepseek_thinking_enabled, load_pipeline_config, workbench_enabled
 from anthill.host.budget import DEFAULT_QUOTAS
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
@@ -49,6 +49,7 @@ def build_application(
             **DEFAULT_QUOTAS, BudgetResource.LLM_CALL: llm_call_limit,
         },
         model_factory=model_factory if live_agents else None,
+        workbench_enabled=workbench_enabled(config),
         allow_model_raw_output=(
             live_agents and config.get("ANTHILL_ALLOW_MODEL_RAW_OUTPUT", "1") == "1"
         ),

@@ -39,6 +39,7 @@ from anthill.entrypoints.pipeline import (
     deepseek_thinking_enabled,
     load_pipeline_config,
     diagnosis_enabled,
+    workbench_enabled,
 )
 from anthill.host.structured import CASE_MODEL_SECONDS
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
@@ -179,6 +180,7 @@ async def _diagnose(
         allow_model_raw_output=True, model_factory=backend, roles=roles,
         quotas=quotas,
         case_timeout_seconds=case_timeout_seconds,
+        workbench_enabled=workbench_enabled(config),
     )
     return await app.start(StartDiagnosisCommand(
         case_id=case_prefix + uuid4().hex, scenario_id=case.scenario_id, question=case.question,

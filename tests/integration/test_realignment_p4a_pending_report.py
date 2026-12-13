@@ -141,7 +141,7 @@ async def test_committed_review_is_not_visible_until_actual_confirmed_delivery(
         restarted = VerificationCaseApplication(
             environment=OfflineEnvironment(),
             domain_store=SQLiteDomainStore(store.path),
-            root=GDA,
+            root=GDA, workbench_enabled=True,
             model_factory=lambda trace, roles: OpenAIStructuredModel(
                 trace,
                 api_key="offline",

@@ -54,7 +54,7 @@ class VerificationCaseApplication:
         self, *, environment, host_policy=None, quotas=resources.DEFAULT_QUOTAS,
         wall_time_seconds=600, case_timeout_seconds=None, capabilities=None, domain_store=None,
         allow_model_raw_output=False, model_factory=None, roles=None,
-        root="diagnosis.scoping", inbox_capacity=None, workbench_enabled=True,
+        root="diagnosis.scoping", inbox_capacity=None, workbench_enabled=False,
     ):
         self._environment = environment
         self._host_policy = host_policy

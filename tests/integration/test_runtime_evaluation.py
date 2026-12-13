@@ -176,6 +176,7 @@ async def diagnose(
             super().__init__(*args, **{**kwargs, "transport": httpx.MockTransport(upstream)})
 
     monkeypatch.setattr(httpx, "AsyncClient", LocalClient)
+    options.setdefault("workbench_enabled", True)
     app = VerificationCaseApplication(
         environment=environment or OfflineEnvironment(),
         domain_store=store,

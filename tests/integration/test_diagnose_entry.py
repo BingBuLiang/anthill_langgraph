@@ -66,13 +66,16 @@ def scenario(*, present: bool) -> dict[str, object]:
         "exec": {"stdout": route_json(present=present)},
     }
 
-def write_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_cli: Path) -> Path:
+def write_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_cli: Path, *, workbench: str | None = "true",
+) -> Path:
     for key in (
         "ANTHILL_NETWORK_MODE",
         "ANTHILL_CONTAINERLAB_NAME",
         "ANTHILL_DOCKER_ENDPOINT",
         "ANTHILL_DOCKER_ENGINE_ID",
         "ANTHILL_DOCKER_CLI",
+        "ANTHILL_WORKBENCH_ENABLED",
     ):
         monkeypatch.delenv(key, raising=False)
     path = tmp_path / ".env"
@@ -81,7 +84,8 @@ def write_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_cli: Pa
         f"ANTHILL_CONTAINERLAB_NAME={LAB}\n"
         f"ANTHILL_DOCKER_ENDPOINT={ENDPOINT}\n"
         f"ANTHILL_DOCKER_ENGINE_ID={ENGINE_ID}\n"
-        f"ANTHILL_DOCKER_CLI={docker_cli}\n",
+        f"ANTHILL_DOCKER_CLI={docker_cli}\n"
+        + (f"ANTHILL_WORKBENCH_ENABLED={workbench}\n" if workbench is not None else ""),
         encoding="utf-8",
     )
     return path
@@ -142,12 +146,13 @@ def test_preview_needs_no_lab_or_plan(tmp_path, capsys, monkeypatch) -> None:
     assert "verification_plan" not in payload
 
 
+@pytest.mark.parametrize("workbench", [None, "false", "true"])
 @pytest.mark.parametrize("devices", [(), ("CE",)])
 def test_execute_without_model_only_initializes_the_case(
-    tmp_path, capsys, fake_docker, monkeypatch, devices,
+    tmp_path, capsys, fake_docker, monkeypatch, devices, workbench,
 ) -> None:
     fake_docker.configure(scenario(present=False))
-    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary, workbench=workbench)
 
     code = main(diagnose_args(tmp_path, dotenv, devices=devices))
 
@@ -156,10 +161,13 @@ def test_execute_without_model_only_initializes_the_case(
     assert result["status"] == CaseStatus.CREATED.value
     assert result["diagnosis_ref"] is None
     pack = result["context_pack"]
-    assert set(pack["task_constraints"]["readable_devices"]) == (
-        set(devices) if devices else {node.upper() for node in NODES}
-    )
-    assert pack["investigation_scope"]["observation_targets"] == ["CE"]
+    if workbench == "true":
+        assert set(pack["task_constraints"]["readable_devices"]) == (
+            set(devices) if devices else {node.upper() for node in NODES}
+        )
+        assert pack["investigation_scope"]["observation_targets"] == ["CE"]
+    else:
+        assert pack is None
     answer = result["rendered_answer"]
     # 只完成了任务解释、策略核定与初始范围初始化。
     assert "task contract: case:entry-test" in answer

@@ -27,3 +27,7 @@ def deepseek_thinking_enabled(config: Mapping[str, str | None]) -> bool:
 
 def diagnosis_enabled(config: Mapping[str, str | None]) -> bool:
     return config_enabled(config, "ANTHILL_DIAGNOSE", True)
+
+
+def workbench_enabled(config: Mapping[str, str | None]) -> bool:
+    return config_enabled(config, "ANTHILL_WORKBENCH_ENABLED", False)

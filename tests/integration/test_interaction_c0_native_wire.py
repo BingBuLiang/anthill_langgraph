@@ -73,7 +73,7 @@ async def diagnose(tmp_path, monkeypatch, environment, scenario, mock):
             readable_devices=devices, allowed_operations=frozenset({READ_CLI}),
             excluded_fault_targets=frozenset(x.upper() for x in scenario.excluded_fault_devices),
         ),
-        domain_store=store, model_factory=factory, allow_model_raw_output=True,
+        domain_store=store, model_factory=factory, allow_model_raw_output=True, workbench_enabled=True,
     )
     result = await app.start(StartDiagnosisCommand(
         case_id="case:offline-capture", scenario_id=scenario.scenario_id,

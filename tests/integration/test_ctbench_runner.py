@@ -81,7 +81,8 @@ def test_runner_honors_diagnosis_dotenv(tmp_path, monkeypatch, diagnose):
     assert received == ([1] if diagnose else [])
 
 
-def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("workbench", [None, "true"])
+def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch, capsys, workbench):
     case_number = 2
     capture = tmp_path / str(case_number) / "EXAMPLE"
     capture.mkdir(parents=True)
@@ -97,7 +98,9 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
         )},
     }))
     env = tmp_path / "runtime.env"
-    env.write_text("ANTHILL_DIAGNOSE=true\n")
+    env.write_text("ANTHILL_DIAGNOSE=true\n"
+                   + (f"ANTHILL_WORKBENCH_ENABLED={workbench}\n" if workbench else ""))
+    monkeypatch.delenv("ANTHILL_WORKBENCH_ENABLED", raising=False)
     for key, value in {
         "OPENAI_API_KEY": "offline-only-key",
         "OPENAI_BASE_URL": "https://offline.invalid/v1",
@@ -128,6 +131,7 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
         wires.append(wire)
         context = json.loads(wire["messages"][-1]["content"])
         if "instance_handle" in context:
+            assert ("cognition" in context["workbench"]) == (workbench == "true")
             assert "static CTBench captures" in wire["messages"][0]["content"]
             assert "CANCEL" in wire["messages"][0]["content"]
             tools = {entry["function"]["name"]: entry["function"]["parameters"]
