@@ -118,7 +118,17 @@ def admit_finish(tx, case_id, actor, content, pins, identity, *, topology_basis=
     def assemble(proposal, chosen, anchors, bindings, basis):
         adopted = {ref for ref in finish_pins if ref.startswith("v:")}
         if adopted != set(proposal.evaluation_refs):
-            raise ContractViolation("FINISH_EVALUATION_CITATIONS_MISMATCH")
+            required = {
+                "CONCLUDE": "exactly the v: references in selected[].evaluations across all selected mechanisms",
+                "PARTIAL": "exactly the v: references in evaluations",
+                "ABSTAIN": "no v: references",
+            }[action.kind]
+            raise ReferenceIssue(
+                "FINISH", "EVALUATION_CITATIONS_MISMATCH", "references", proposal_ref,
+                guidance=f"Keep the same Result in finish.references and cite {required}. "
+                         "Do not copy additional evaluations from REPORT.",
+                details={"message": f"Evaluation citations do not match {action.kind} Result {proposal_ref}."},
+            )
         if proposal.relation_refs:
             valid = {edge.ref for edge in state.current_relations(material)}
             if not set(proposal.relation_refs) <= valid & received:

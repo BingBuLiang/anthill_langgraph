@@ -161,3 +161,76 @@ def test_recorded_q1_proposal_and_finish(tmp_path):
         assert result.diagnosis_result.proposal.evaluation_refs == tuple(finish["references"][1:])
         [bound] = result.diagnosis_result.proposal.anchors
         assert (bound.fault_port, bound.fault_reason) == ("Vlanif120", "interface IP error")
+
+
+def test_recorded_q1_finish_cites_only_the_evaluations_adopted_by_the_result(tmp_path):
+    root = os.environ.get("ANTHILL_TRACE_ROOT")
+    if not root:
+        pytest.skip("Set ANTHILL_TRACE_ROOT to replay the archived Q1 citation mismatch.")
+    archive = Path(root).resolve() / "20261214-031158-Q1" / "state.sqlite3"
+    replay = tmp_path / "state.sqlite3"
+    with sqlite3.connect(archive.as_uri() + "?mode=ro&immutable=1", uri=True) as source:
+        with sqlite3.connect(replay) as db:
+            source.backup(db)
+            case, actor, limits, payload = db.execute("SELECT case_id,owner,limits,payload FROM cases").fetchone()
+            original = loads(payload)["diagnosis_result"]
+            first, retry = db.execute("""
+                SELECT turn,reply FROM model_turns WHERE reply IS NOT NULL ORDER BY rowid LIMIT 2 OFFSET 29
+            """).fetchall()
+            bad, corrected = [loads(loads(reply)["tool_calls"][0]["function"]["arguments"])["references"]
+                              for _, reply in (first, retry)]
+            result_ref, evaluation = corrected
+            assert bad[:2] == corrected and len(bad) == 4
+            assert original["proposal"]["evaluation_refs"] == [evaluation]
+            # Keep every source, evaluation, REPORT receipt and proposal. Rewind only
+            # the branch's execution cursor and lifecycle for the last two responses.
+            cutoff, revision = db.execute("""
+                SELECT sequence,json_extract(payload,'$.basis.case') FROM diagnosis_events
+                WHERE json_extract(payload,'$.kind')='invoked' AND json_extract(payload,'$.turn')=?
+            """, (first[0],)).fetchone()
+            db.execute("DELETE FROM diagnosis_events WHERE sequence>=?", (cutoff,))
+            db.execute("DELETE FROM model_turns WHERE turn IN (?,?)", (first[0], retry[0]))
+            db.execute("UPDATE instances SET status='SUSPENDED'")
+            db.execute("UPDATE instances SET status='RUNNING',ready=1 WHERE capability=?", (actor,))
+            db.execute("""
+                UPDATE cases SET revision=?,payload=json_set(payload,'$.status','RUNNING','$.revision',?,
+                    '$.diagnosis_result',null),limits=? WHERE case_id=?
+            """, (revision, revision, dumps(loads(limits) | {"deadline": time() + 60}), case))
+    copytree(archive.with_name("state.sqlite3.raw_outputs"), replay.with_name("state.sqlite3.raw_outputs"))
+    store = SQLiteDomainStore(replay)
+    roles = AgentRoleRegistry.from_package()
+    with store.transaction(write=False) as tx:
+        epochs = current_epochs(tx, case)
+        [proposal] = [e for e in tx.diagnosis_events(case) if e["kind"] == "result_proposed"]
+        assert proposal["ref"] == result_ref
+        assert proposal["proposal"]["selected"][0]["evaluations"] == [evaluation]
+    hooks = runtime_hooks(roles=roles, read_gateway=None, capabilities=None, epochs=epochs,
+                          allow_model_raw_output=True, store=store, workbench_enabled=False)
+
+    def play(turn, reply):
+        with store.transaction() as tx:
+            tx.claim_turn(case, actor, turn)
+            record_reply(tx, case, actor, turn, loads(reply))
+            event = dispatch(tx, case, turn, 0, roles=roles, authorize=hooks["authorize"],
+                             resolve=hooks["resolve"], admit_finish=admit_finish)
+            tx.end_turn(case, turn)
+            return event
+
+    rejected = play(*first)
+    assert rejected["outcome"] == "REJECTED"
+    assert rejected["reason_code"] == "FINISH_EVALUATION_CITATIONS_MISMATCH"
+    with store.transaction(write=False) as tx:
+        assert tx.get(case).status is CaseStatus.RUNNING and tx.get(case).diagnosis_result is None
+        assert not any(e["kind"] == "finished" for e in tx.diagnosis_events(case))
+    [issue] = rejected["detail"]
+    assert issue["field_path"] == "references" and result_ref in issue["message"]
+    assert "finish.references" in issue["next_step"] and "selected[].evaluations" in issue["next_step"]
+    assert play(*retry)["outcome"] == "ACCEPTED"
+    with SQLiteDomainStore(replay, read_only=True).transaction(write=False) as tx:
+        record = tx.get(case)
+        assert record.status is CaseStatus.COMPLETED
+        assert record.diagnosis_result.action_digest == original["action_digest"]
+        assert record.diagnosis_result.proposal.evaluation_refs == (evaluation,)
+        events = tx.diagnosis_events(case)
+        assert [e for e in events if e["kind"] == "result_proposed"] == [proposal]
+        assert sum(e["kind"] == "finished" for e in events) == 1

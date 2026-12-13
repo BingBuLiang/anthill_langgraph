@@ -11,26 +11,33 @@ from test_runtime_evaluation import (
     WAIT,
     append_observation,
     diagnose,
+    feedback_from_wire,
     proposal,
 )
 
+from anthill.case.decision import candidate_for
 from anthill.case.records import CaseStatus
+from anthill.host.history import delivered_messages
+from anthill.host.report_authority import evaluation_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 SCP = "diagnosis.scoping"
 SECOND = "ev:review:state"
 
 
+@pytest.mark.parametrize("workbench", [True, False], ids=["workbench", "native"])
 @pytest.mark.parametrize("scenario", ["full", "partial", "borrowed", "swapped"])
 async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
     tmp_path,
     monkeypatch,
     scenario,
+    workbench,
 ):
     store = SQLiteDomainStore(tmp_path / "multiroot.db")
     subjects, requests, evaluations, continuations = [], [], [], []
     turns = Counter()
     preserved = {}
+    wires, reports = [], []
 
     def ask_verifier(index):
         return "request", {
@@ -43,7 +50,9 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
         actor = ctx["capability"]
         turns[actor] += 1
         turn = turns[actor]
-        feedback = ctx["workbench"]["feedback"]
+        feedback = feedback_from_wire(ctx, wires[-1])
+        if not workbench:
+            assert all("result" not in item for item in ctx["workbench"]["feedback"])
         if actor == HVA:
             incoming = [
                 event["message"]
@@ -79,6 +88,9 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
                 ]
             assert feedback[0]["outcome"] == "EXECUTED", feedback
             evaluations.append(feedback[0]["result"]["evaluation_ref"])
+            with store.transaction(write=False) as tx:
+                assert tx.relations(CASE)[requests[-1]] == (GDA, HVA)
+                assert not evaluation_delivered(tx, CASE, GDA, evaluations[-1])
             return [
                 (
                     "report",
@@ -139,6 +151,15 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
         if turn == 2:
             subjects.extend(feedback[0]["result"]["hypotheses"])
             return [ask_verifier(0), WAIT]
+        if turn in (3, 4):
+            [report] = [event["message"] for event in ctx["events"]]
+            assert report["primitive"] == "REPORT" and report["sender"] == HVA
+            assert report["request_id"] == requests[-1] and report["references"] == evaluations[-1:]
+            reports.append(report["message_id"])
+            # This request is closed, but the SDK has not yet acknowledged this wire.
+            with store.transaction(write=False) as tx:
+                assert requests[-1] not in tx.relations(CASE)
+                assert not evaluation_delivered(tx, CASE, GDA, evaluations[-1])
         if turn == 3:
             return [ask_verifier(1), WAIT]
         if turn == 4:
@@ -149,7 +170,9 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
             ]
             if scenario == "swapped":
                 args["selected"][0]["evaluations"] = evaluations[1:]
-            args["selected"][1]["anchors"] = [{**anchor, "evidence": SECOND} for anchor in args["selected"][1]["anchors"]]
+            args["selected"][1]["anchors"] = [
+                {**anchor, "evidence": SECOND} for anchor in args["selected"][1]["anchors"]
+            ]
             args["basis"] = [FACT, SECOND]
             return [
                 ("request", {"receiver": SCP, "content": "Continue another lawful check."}),
@@ -159,6 +182,13 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
             assert feedback[-1]["outcome"] == "EXECUTED"
             assert ctx["outbound"] == continuations
             with store.transaction(write=False) as tx:
+                draft = candidate_for(tx, CASE, feedback[-1]["result"])
+                assert draft["actor"] == GDA and draft["proposal"]["kind"] == "CONCLUDE"
+                selected = draft["proposal"]["selected"]
+                assert [item["hypothesis"] for item in selected] == subjects
+                assert all(evaluation_delivered(tx, CASE, GDA, ref) for ref in evaluations)
+                assert tx.get(CASE).status == CaseStatus.RUNNING
+                assert tx.get(CASE).diagnosis_result is None
                 preserved["history"] = tx.history(CASE, GDA)
                 preserved["request"] = tx.message(CASE, continuations[0])
                 preserved["case"] = tx.get(CASE)
@@ -205,14 +235,31 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
             )
         ]
 
-    result, _ = await diagnose(store, monkeypatch, respond)
+    result, _ = await diagnose(
+        store, monkeypatch, respond, submitted=wires, workbench_enabled=workbench,
+    )
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         assert not tx.relations(CASE)
+        assert tx.get(CASE).diagnosis_result == result.diagnosis_result
         log = tx.diagnosis_events(CASE)
         assessments = [row for row in log if row["kind"] == "independent_evaluation"]
         assert [row["request_id"] for row in assessments] == requests
         assert [row["evaluation"]["target_ref"] for row in assessments] == subjects
-        assert len(set(evaluations)) == 2
+        assert [row["ref"] for row in assessments] == evaluations
+        assert [row["evaluation"]["coverage"] for row in assessments] == [
+            "FULL_MECHANISM",
+            "PARTIAL" if scenario in {"partial", "borrowed"} else "FULL_MECHANISM",
+        ]
+        assert all(row["evaluation"]["verdict"] == "SUPPORTED" for row in assessments)
+        assert {row["actor"] for row in assessments} == {HVA}
+        assert len(set(evaluations)) == len(set(reports)) == len(set(subjects)) == 2
+        confirmed = dict(delivered_messages(tx, CASE, GDA))
+        for request, report, ref in zip(requests, reports, evaluations, strict=True):
+            message = tx.message(CASE, report)
+            assert message["request_id"] == request and message["receiver"] == GDA
+            assert message["references"] == confirmed[report] == [ref]
+            assert evaluation_delivered(tx, CASE, GDA, ref)
+        admitted = result.diagnosis_result.proposal
         [continued] = [
             row for row in log if row["kind"] == "closed" and row["request_id"] == continuations[0]
         ]
@@ -220,13 +267,19 @@ async def test_multiroot_admission_leaves_inflight_work_live_on_rejection(
         if scenario == "full":
             assert result.status == CaseStatus.COMPLETED
             assert [row["outcome"] for row in finish] == ["ACCEPTED"]
-            assert result.diagnosis_result.proposal.evaluations_by_hypothesis == {
+            bound = {f"{row.ref}@{row.version}" for row in admitted.hypothesis_bindings}
+            assert bound == set(subjects)
+            assert set(admitted.selected_hypotheses) == {pin.rsplit("@", 1)[0] for pin in subjects}
+            assert admitted.evaluation_refs == tuple(evaluations)
+            assert admitted.evaluations_by_hypothesis == {
                 target.rsplit("@", 1)[0]: (ref,)
                 for target, ref in zip(subjects, evaluations, strict=True)
             }
             assert continued["outcome"] == "CANCELLED"
         else:
             assert result.status == CaseStatus.ABSTAINED
+            assert not admitted.selected_hypotheses and not admitted.hypothesis_bindings
+            assert not admitted.evaluation_refs and not admitted.evaluations_by_hypothesis
             assert [row["outcome"] for row in finish] == ["REJECTED", "ACCEPTED"]
             assert (
                 finish[0]["reason_code"]
