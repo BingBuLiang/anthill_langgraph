@@ -119,3 +119,33 @@ def project_foreign_receipts[T](
         return item
 
     return cast(T, project(value))
+
+
+def window_key(window: dict) -> tuple:
+    return tuple(window.get(field) for field in (
+        "observation_id", "stream", "blob_digest", "start_byte", "end_byte",
+    ))
+
+
+def report_receipts(
+    events: Sequence[dict], actor: str,
+) -> tuple[dict[str, dict], Callable[[str], str | None]]:
+    """Resolve a producer's source only to identical bytes actually received by this verifier."""
+    receipts = {
+        f"receipt:{row['receipt_id']}": row
+        for event in events
+        if event["kind"] == "evidence_window_delivered"
+        and (row := event["payload"]).get("substantive")
+    }
+    own = {
+        window_key(row) + (row["slice_digest"],): ref
+        for ref, row in receipts.items() if row["actor"] == actor
+    }
+
+    def received(ref: str) -> str | None:
+        original = receipts.get(ref)
+        if original is None:
+            return None
+        return own.get(window_key(original) + (original["slice_digest"],))
+
+    return receipts, received

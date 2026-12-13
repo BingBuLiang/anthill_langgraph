@@ -12,7 +12,7 @@ from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
 from anthill.contracts.evidence_access import ReadEvidenceAction
 from anthill.evidence.coverage import range_gaps
-from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id
+from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id, window_key
 from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
 
 if TYPE_CHECKING:
@@ -560,21 +560,21 @@ def select_working_set(
     if supplemental:
         # Re-use the exact same selector; supplemental candidates follow all ordinary ones.
         chosen, gaps = choose(pressure=pressure, closing=True)
-        ordinary = {access.window_key(row[2]) for row in selected}
-        if ordinary <= {access.window_key(row[2]) for row in chosen}:
+        ordinary = {window_key(row[2]) for row in selected}
+        if ordinary <= {window_key(row[2]) for row in chosen}:
             selected, omitted = chosen, gaps
         else:
             selected, omitted = choose(pressure=pressure)
     for row in omitted:
         affected = [
             candidate for candidate in candidates + supplemental
-            if access.window_key(row)[:3] == (
+            if window_key(row)[:3] == (
                 candidate[2].observation_id, candidate[2].stream, candidate[2].blob_digest,
             )
             and candidate[2].start < row["end_byte"] and row["start_byte"] < candidate[2].end
         ]
         row["was_active"] = any(
-            access.window_key(row)[:3] == (r.observation_id, r.stream, r.blob_digest)
+            window_key(row)[:3] == (r.observation_id, r.stream, r.blob_digest)
             and r.start < row["end_byte"] and row["start_byte"] < r.end
             for identity in active if (r := access.receipts.get(identity)) is not None
         )

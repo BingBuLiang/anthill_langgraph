@@ -47,7 +47,7 @@ from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
 from anthill.evidence.ledger import InvalidationKind
 from anthill.workbench.working_set import WorkingSet
 from anthill.evidence.coverage import range_gaps
-from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id
+from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id, window_key
 from anthill.evidence.observations import observation_version_scope
 from anthill.network.cli_topology import (
     archived_cli_source,
@@ -964,12 +964,6 @@ class EvidenceAccess:
             if feedback and EvidenceAccess._projected_feedback(feedback) is not None else 0
         )
 
-    @staticmethod
-    def window_key(window: dict) -> tuple:
-        return tuple(window.get(field) for field in (
-            "observation_id", "stream", "blob_digest", "start_byte", "end_byte",
-        ))
-
     def raw_turn_capacity(self) -> int:
         """Unbounded by default. fits() checks the rendered request against provider limits."""
         return self.raw_turn_bytes
@@ -1063,7 +1057,7 @@ class EvidenceAccess:
                 reason = next((
                     row["code"] for row in omissions
                     for receipt in receipts
-                    if self.window_key(row)[:3] == (receipt.observation_id, receipt.stream, receipt.blob_digest)
+                    if window_key(row)[:3] == (receipt.observation_id, receipt.stream, receipt.blob_digest)
                     and any(row["start_byte"] < end and start < row["end_byte"] for start, end in missing)
                 ), "RAW_RANGE_INCOMPLETE")
                 feedback["undelivered_ranges"] = merge_ranges(missing)
@@ -1131,7 +1125,7 @@ class EvidenceAccess:
                 continue
             pending.remove(invocation)
             for window in row.get("unconfirmed_ranges", ()):
-                source = self.window_key(window)[:3]
+                source = window_key(window)[:3]
                 windows.setdefault(source, []).append((window["start_byte"], window["end_byte"]))
         return windows
 
@@ -1336,7 +1330,7 @@ class EvidenceAccess:
                 continue
             covered = [
                 (shown["start_byte"], shown["end_byte"], "")
-                for shown in windows if self.window_key(shown)[:3] == (observation, "stdout", raw.digest)
+                for shown in windows if window_key(shown)[:3] == (observation, "stdout", raw.digest)
                 and shown.get("receipt_id") and not shown.get("text_lossy")
             ]
             bounds = prior["start_byte"], prior["end_byte"]
@@ -1433,7 +1427,7 @@ class EvidenceAccess:
         source = observation_id, "stdout", raw.digest
         visible = [
             (window["start_byte"], window["end_byte"], "")
-            for window in windows if self.window_key(window)[:3] == source
+            for window in windows if window_key(window)[:3] == source
             and window.get("receipt_id") and not window.get("text_lossy")
         ]
         ranges = merge_ranges([(left, right) for left, right, _ in visible])
@@ -1480,7 +1474,7 @@ class EvidenceAccess:
                 "PREVIOUS_DELIVERY_UNCONFIRMED" if unconfirmed
                 else "TERMINAL_NO_NEW_COVERAGE" if terminal
                 else next((entry["code"] for entry in self.working_set.omissions
-                           if self.window_key(entry)[:3] == source
+                           if window_key(entry)[:3] == source
                            and any(entry["start_byte"] < right and left < entry["end_byte"]
                                    for left, right in missing)), None)
             )

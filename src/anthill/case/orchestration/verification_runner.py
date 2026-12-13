@@ -17,7 +17,6 @@ from anthill.workbench.verification import (
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.workbench.context_pack import build_context_pack
 from anthill.reasoning.epistemic_history import EpistemicCommit, KnowledgeProjection
-from anthill.case.evidence_access import EvidenceAccess
 from anthill.host.budget import ACCESS_RESOURCES
 from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.host.diagnosis_read import (
@@ -39,7 +38,7 @@ from anthill.workbench.cognition import cognition_view
 from anthill.host.cognition import commit_cognition
 from anthill.evidence.references import evidence_pin
 from anthill.evidence.receipts import (
-    delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref, project_foreign_receipts,
+    delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref, project_foreign_receipts, report_receipts,
 )
 from anthill.reasoning.versions import note_cognition_delivery
 from anthill.topology.versions import topology_ref
@@ -815,16 +814,7 @@ class _VerificationAssignmentSession:
         material: dict[str, BoundRef] = {}
         claim_sources: dict[str, dict[str, None]] = {}
         material_receipts: dict[str, tuple[str, ...]] = {}
-        receipts = {
-            f"receipt:{row['receipt_id']}": row
-            for event in session.trace.events
-            if event["kind"] == "evidence_window_delivered"
-            and (row := event["payload"]).get("substantive")
-        }
-        own_receipts = {
-            EvidenceAccess.window_key(row) + (row["slice_digest"],): ref
-            for ref, row in receipts.items() if row["actor"] == self.assignment.assignment_ref
-        }
+        receipts, received = report_receipts(session.trace.events, self.assignment.assignment_ref)
         pending = [(ref, None, f"basis_refs[{index}]", None) for index, ref in enumerate(action.basis_refs)]
         while pending:
             ref, version, field, source_claim = pending.pop(0)
@@ -860,11 +850,8 @@ class _VerificationAssignmentSession:
                 continue
             # A Claim may point to a window originally delivered to its producer.
             # The new verifier must have received the identical authorized bytes.
-            if version is not None and ref == version and ref in receipts:
-                original = receipts[ref]
-                key = EvidenceAccess.window_key(original) + (original["slice_digest"],)
-                if replacement := own_receipts.get(key):
-                    ref = version = replacement
+            if version is not None and ref == version and (replacement := received(ref)):
+                ref = version = replacement
             current = self.cognition_material(ref, field, delivered=True)
             if version is not None and current != version:
                 raise ReferenceIssue("EVIDENCE", "STALE", field, ref)

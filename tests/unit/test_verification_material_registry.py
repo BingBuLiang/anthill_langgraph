@@ -169,3 +169,26 @@ def test_explicit_goal_handoff_resolves_observation_and_keeps_guards(tmp_path, k
     work.host.permits_observation = lambda *_: True
     work.goal = SimpleNamespace(evidence_refs=(), span_refs=())
     assert not work.permits_raw(row)
+
+
+def test_report_requires_own_substantive_delivery_of_identical_bytes():
+    from anthill.evidence.receipts import report_receipts
+
+    def event(actor, identity, **changes):
+        return {
+            "kind": "evidence_window_delivered", "payload": {
+                "receipt_id": identity, "actor": actor, "substantive": True,
+                "observation_id": "observation", "stream": "stdout", "blob_digest": "blob",
+                "start_byte": 1, "end_byte": 9, "slice_digest": "slice", **changes,
+            },
+        }
+
+    events = [
+        event("producer", "source"), event("verifier", "other-range", start_byte=2),
+        event("verifier", "other-content", slice_digest="different"),
+        event("verifier", "locator", substantive=False),
+    ]
+    _, received = report_receipts(events, "verifier")
+    assert received("receipt:source") is None
+    _, received = report_receipts([*events, event("verifier", "actual")], "verifier")
+    assert received("receipt:source") == "receipt:actual"
