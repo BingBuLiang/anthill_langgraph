@@ -35,6 +35,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Protocol
 
 from dotenv import dotenv_values
 
@@ -53,8 +54,44 @@ from anthill.network.containerlab import (
     validate_docker_endpoint,
     validate_lab_name,
 )
+from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.output_session import OutputSession
 from anthill.network.raw_outputs import RawOutputStore
+
+
+class DiagnosisTopology(Protocol):
+    @property
+    def lab_name(self) -> str: ...
+
+    @property
+    def devices(self) -> frozenset[str]: ...
+
+    @property
+    def device_capabilities(self) -> Mapping[str, Mapping[str, str]]: ...
+
+
+class ConnectedNetwork(Protocol):
+    @property
+    def topology(self) -> DiagnosisTopology: ...
+
+    @property
+    def snapshot(self) -> LabSnapshot | None: ...
+
+    @property
+    def inventory_source_ref(self) -> str | None: ...
+
+    def with_raw_outputs(self, raw_outputs: RawOutputStore) -> ConnectedNetwork: ...
+
+    def gateway(
+        self, *, case: CaseRecord, capabilities: CapabilityRegistry,
+        observations: InMemoryObservationStore, permissions: ReadPermissionPolicy,
+        initiator: str | None = "host",
+    ) -> GatekeepingReadGateway: ...
+
+
+class DiagnosisEnvironment(Protocol):
+    async def connect(self) -> ConnectedNetwork: ...
+
 
 NETWORK_MODE = "containerlab"
 DEFAULT_DOTENV_PATH = Path(".env")

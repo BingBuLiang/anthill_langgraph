@@ -47,7 +47,6 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Protocol
 
 from pydantic import JsonValue
 
@@ -102,16 +101,14 @@ from anthill.host.structured import (
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.agents.scoping.merge import merge_interpretation, propose_task_interpretation
 from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import (
     CapabilityRegistry,
     containerlab_capabilities,
 )
-from anthill.network.containerlab import LabSnapshot
 from anthill.topology.pool import (
     TopologyPool,
 )
-from anthill.network.environment import ContainerlabSession
+from anthill.network.environment import ConnectedNetwork, ContainerlabSession, DiagnosisEnvironment
 from anthill.network.derivation import (
     DerivationGap,
     RelationDerivation,
@@ -123,41 +120,7 @@ from anthill.network.frr import (
     READ_DEVICE_CONFIG,
     VRRP_PARSER_VERSION,
 )
-from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import RawOutputStore
-
-class DiagnosisTopology(Protocol):
-    @property
-    def lab_name(self) -> str: ...
-
-    @property
-    def devices(self) -> frozenset[str]: ...
-
-    @property
-    def device_capabilities(self) -> Mapping[str, Mapping[str, str]]: ...
-
-
-class DiagnosisSession(Protocol):
-    @property
-    def topology(self) -> DiagnosisTopology: ...
-
-    @property
-    def snapshot(self) -> LabSnapshot | None: ...
-
-    @property
-    def inventory_source_ref(self) -> str | None: ...
-
-    def with_raw_outputs(self, raw_outputs: RawOutputStore) -> DiagnosisSession: ...
-
-    def gateway(
-        self, *, case: CaseRecord, capabilities: CapabilityRegistry,
-        observations: InMemoryObservationStore, permissions: ReadPermissionPolicy,
-        initiator: str | None = "host",
-    ) -> GatekeepingReadGateway: ...
-
-
-class DiagnosisEnvironment(Protocol):
-    async def connect(self) -> DiagnosisSession: ...
 
 
 class VerificationCaseApplication:
@@ -384,7 +347,7 @@ class VerificationCaseApplication:
         command: StartDiagnosisCommand,
         draft: TaskInterpretationDraft,
         *,
-        session: DiagnosisSession,
+        session: ConnectedNetwork,
         capabilities: CapabilityRegistry,
         model: StructuredModel | None = None,
         trace: DiagnosisTrace | None = None,
@@ -541,7 +504,7 @@ class VerificationCaseApplication:
         *,
         task: TaskContract,
         command: StartDiagnosisCommand,
-        session: DiagnosisSession,
+        session: ConnectedNetwork,
     ) -> tuple[InvestigationScope, CaseRecord]:
         r"""由 $g,\eta,\pi$ 建立初始范围，并生成 Case 外壳。
 
@@ -561,7 +524,7 @@ class VerificationCaseApplication:
         *,
         case: CaseRecord,
         task: TaskContract,
-        session: DiagnosisSession,
+        session: ConnectedNetwork,
     ) -> tuple[TopologyPool, RelationDerivation]:
         """Build topology from reported connections with their original provenance."""
         relation_derivation = relations_from_reported_context(
@@ -578,7 +541,7 @@ class VerificationCaseApplication:
         case: CaseRecord,
         scope: InvestigationScope,
         network_context: TopologyPool,
-        session: DiagnosisSession,
+        session: ConnectedNetwork,
         capabilities: CapabilityRegistry,
         task: TaskContract,
         notes: Sequence[str],
@@ -673,7 +636,7 @@ class VerificationCaseApplication:
         )
 
 
-    def _policy_for(self, session: DiagnosisSession, capabilities: CapabilityRegistry) -> HostPolicy:
+    def _policy_for(self, session: ConnectedNetwork, capabilities: CapabilityRegistry) -> HostPolicy:
         # The owner-operated FRR lab authorizes a daemon slice, never the full configuration.
         return self._host_policy or default_lab_host_policy(
             deployed_devices=session.topology.devices,
@@ -687,7 +650,7 @@ class VerificationCaseApplication:
     def _resolve_policy(
         self,
         *,
-        session: DiagnosisSession,
+        session: ConnectedNetwork,
         capabilities: CapabilityRegistry,
         constraints: UserTaskConstraints,
         command: StartDiagnosisCommand,
@@ -703,7 +666,7 @@ class VerificationCaseApplication:
 
 
     @staticmethod
-    def _context(session: DiagnosisSession, devices: list[str]) -> dict[str, str]:
+    def _context(session: ConnectedNetwork, devices: list[str]) -> dict[str, str]:
         r"""收集只用于展示的接入上下文（不参与判定）。"""
         context = {
             "lab": session.topology.lab_name,
