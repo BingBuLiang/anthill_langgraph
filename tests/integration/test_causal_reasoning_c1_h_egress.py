@@ -517,8 +517,8 @@ async def test_production_natural_closing_passes_and_persists(
     basis = []
     locator = []
 
-    def restrict_only_for_offline_mock(self, assignment):
-        r = original_budget(self, assignment)
+    def restrict_only_for_offline_mock(self, assignment, *, role_limit=None):
+        r = original_budget(self, assignment, role_limit=role_limit)
         if closing == "BUDGET_EXCEEDED" and ledger.paid:
             r["LLM_CALL"] = min(1, r["LLM_CALL"])
         return r
