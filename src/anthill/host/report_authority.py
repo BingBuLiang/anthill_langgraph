@@ -295,18 +295,24 @@ def pending_report_disclosable(session, report: VerificationReport, material: Ca
 def assess_reports(
     session, hypothesis_ref: str, material: Callable, *, state=None,
     tx: "DomainTransaction | None" = None, failures: dict[str, str] | None = None,
+    current_refs: list[str] | None = None,
 ) -> tuple[set[str], set[str], bool]:
     """Combine producer authority and recipient eligibility, never exporting hidden refs."""
     store = getattr(session, "store", None)
     if tx is None and store is not None:
         with store.transaction(write=False) as read:
-            return assess_reports(session, hypothesis_ref, material, state=state, tx=read, failures=failures)
+            return assess_reports(
+                session, hypothesis_ref, material, state=state, tx=read,
+                failures=failures, current_refs=current_refs,
+            )
     state = session.epistemic if state is None else state
     case_id = session.case.case_id
     events = tuple(session.trace.events) if tx is None else tx.diagnosis_events(case_id)
     recipient_reports = applicable_reports(
         session, hypothesis_ref, material, delivered=False, state=state, tx=tx,
     )
+    if current_refs is not None:
+        current_refs.extend(row.report_ref for row in recipient_reports)
     candidates, delivered, blocked = verification_candidates(
         tx, case_id, events, hypothesis_ref, session.completed_reports.values(),
     )

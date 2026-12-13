@@ -13,7 +13,7 @@ from anthill.host.availability import action_availability
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.history_authority import require_shareable_report_wire
 from anthill.host.report_authority import (
-    applicable_reports, assess_reports, pending_report_disclosable, report_disclosable,
+    assess_reports, pending_report_disclosable, report_disclosable,
 )
 from anthill.reasoning.reports import hypothesis_report_pin, report_is_current
 from anthill.communication.delivery import delivered_report_refs, report_wire
@@ -47,6 +47,7 @@ from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
+from anthill.workbench.general import general_view, project_verification_reports
 from anthill.workbench.projection import project_workbench
 from anthill.topology.versions import project_topology_material
 from anthill.contracts.scopes import InvestigationScope
@@ -824,142 +825,38 @@ class DiagnosisContextProjector:
             context.investigation_scope.revision,
             self.decision_input(context).evidence_version,
         )
-        view = context.model_dump(mode="json", exclude_defaults=True, include={
-            "question": True, "diagnosis_goal": True, "task_constraints": True,
-            "investigation_scope": True,
-            "inventory_devices": True, "omitted_inventory_devices": True,
-            "device_platforms": True, "device_capabilities": True,
-            "authorized_investigation": {"network_view_capabilities", "comparison_only_devices"},
-            "topology": True, "scoping_result": {
-                "outcome": True, "return_trigger": True,
-                "delegation_id": True, "topology_refs": True, "observation_refs": True,
-                "evidence_refs": True, "span_refs": True, "scoping_raw_coverage": True, "stop_reason": True,
-                "goal": {"mode", "objective"},
-            },
-            "observation_summary": True, "omitted_observations": True,
-            "evidence_summary": True, "omitted_evidence": True, "retained_spans": True,
-            "omitted_retained_spans": True, "cognition_graph": True,
-            "epistemic_state": {"hypotheses": {"__all__": {
-                "ref", "mechanism", "rationale", "fault_targets", "evidence_assessment",
-                "mechanism_version", "snapshot_version",
-            }}},
-            "available_capabilities": True, "evidence_access_options": True,
-            "read_feedback": True, "evidence_access_feedback": True,
-            "skill_catalog": True, "omitted_skills": True, "knowledge_slices": True,
-            "omitted_knowledge_slices": True, "skill_feedback": True,
-        })
         directed = [row for load in self.scoping.directed_reports.values() if (row := load()) is not None]
-        if directed:
-            view["directed_scoping_reports"] = directed
-        initial_result = self.scoping.result
-        if (envelope := self.initial_handoff()) is not None:
-            view["initial_handoff"] = envelope.model_dump(mode="json", exclude_none=True)
-            if initial_result is not None and initial_result.handoff_admission_partial:
-                view["initial_handoff_status"] = "PARTIAL_ADMISSION"
-                view["initial_handoff_guidance"] = (
-                    "Some submitted entries were not accepted. Treat the delivered statements as "
-                    "a subset; sender readiness is not an assessment of this subset or proof of forwarding."
-                )
-        elif initial_result is not None:
-            view["initial_handoff_status"] = (
-                "DISCLOSURE_UNAVAILABLE" if initial_result.communication_ref else "NO_ACCEPTED_HANDOFF"
-            )
-            view["initial_handoff_guidance"] = (
-                "No Initial Scoping handoff is available to you. Use only the evidence and topology "
-                "independently visible in this Workbench, with their recorded resolution and scope. "
-                "Unresolved or unexamined dependencies remain unknown; do not assume path completeness "
-                "or actual forwarding."
-            )
-        for key, fields in (
-            ("task_constraints", ("revision",)),
-            ("investigation_scope", ("scope_id", "revision")),
-        ):
-            for name in fields:
-                view.get(key, {}).pop(name, None)
-        view["evidence_summary"] = [
-            row for row in view.get("evidence_summary", ())
-            if row["fact"].get("kind") not in ROUTE_PROJECTION_KINDS
-        ]
-        present_topology_versions(view.get("topology", {}), self.structural_projection().citation_basis())
-        hypotheses = view.get("epistemic_state", {}).get("hypotheses", ())
-        if any(row.get("evidence_assessment") != "REFUTED" for row in hypotheses):
-            dormant = {
-                row["ref"] for row in hypotheses
-                if row.get("evidence_assessment") == "REFUTED"
-                and row.get("snapshot_version", 1) in session.delivered_cognition_versions.get(
-                    row["ref"], (),
-                )
-            }
-            for row in (*hypotheses, *(view.get("cognition_graph") or {}).get("nodes", ())):
-                if row["ref"] in dormant:
-                    row.pop("mechanism", None)
-                    row.pop("rationale", None)
-                    row["visibility"] = "FOLDED"
-        view["conclusion_readiness"] = {}
-        if output := session.case.task.output_spec:
-            view["output_spec"] = output.model_dump(mode="json", exclude_defaults=True)
-            if output.fault_reasons_by_locator:
-                view["output_spec"]["complete_requires"] = (
-                    "Each selected anchor needs an exact listed fault_reason and its associated "
-                    "destination (IP address) or fault_port. Partial and abstain require no scoring line."
-                )
+        initial = self.scoping.result
+        envelope = self.initial_handoff()
+        handoff_status = None
+        if initial is not None:
+            if envelope is None:
+                handoff_status = "DISCLOSURE_UNAVAILABLE" if initial.communication_ref else "NO_ACCEPTED_HANDOFF"
+            elif initial.handoff_admission_partial:
+                handoff_status = "PARTIAL_ADMISSION"
+        view = general_view(
+            context, directed=directed, envelope=envelope, handoff_status=handoff_status,
+            topology_basis=self.structural_projection().citation_basis(),
+            delivered_versions=session.delivered_cognition_versions, output=session.case.task.output_spec,
+        )
         delivered = delivered_report_refs(session.trace.events)
-        explicit_reports = set()
-        if context.epistemic_state.hypotheses:
-            for hypothesis_ref in session.epistemic.hypothesis_refs:
-                current = applicable_reports(
-                    session, hypothesis_ref, self.cognition_material, delivered=False,
-                )
-                failures: dict[str, str] = {}
-                refs, refutations, blocked_private = assess_reports(
-                    session, hypothesis_ref, self.cognition_material, failures=failures,
-                )
-                explicit_reports.update(refutations & delivered)
-                latest = next((row.report_ref for row in reversed(current) if row.report_ref in delivered), None)
-                if latest:
-                    explicit_reports.add(latest)
-                newest_support = next((row.report_ref for row in reversed(current) if row.report_ref in refs), None)
-                if newest_support:
-                    explicit_reports.add(newest_support)
-                limitations = sorted(set(failures.values()) - {"TARGET_MISMATCH", "PREMISE_ONLY"})
-                view["conclusion_readiness"][hypothesis_ref] = {
-                    "eligible_hva_report_refs": sorted(refs),
-                    **({"report_limitations": limitations} if not refs and limitations else {}),
-                    **({"authority_unavailable": True} if blocked_private else {}),
-                    "full_mechanism_refutation_refs": sorted(refutations & delivered),
-                    **({"independent_full_mechanism": "NO_APPLICABLE_REPORT_DELIVERED"}
-                       if latest is None else {}),
-                    "e_gate": (
-                        "SATISFIED" if refs else "CONTESTED" if refutations
-                        else "REQUIRES_INDEPENDENT_HVA_REPORT"
-                    ),
-                }
-        reports = [report for report in session.completed_reports.values() if report.report_ref in delivered]
-        pending = []
-        for row in reversed(tuple(session.completed_reports.values())):
-            if len(pending) == 12:
-                break
-            if row.report_ref not in delivered and pending_report_disclosable(
-                session, row, self.cognition_material,
-            ):
-                pending.append(row)
-        remaining = 12 - len(pending)
-        recent_refs = explicit_reports | {report.report_ref for report in (reports[-remaining:] if remaining else ())}
-        view["verification_reports"] = [
-            {
-                "report_ref": report.report_ref, "target_ref": report.target_ref,
-                "target_version": report.target_version, "coverage": report.coverage,
-                "indexed": True, "delivery_status": "UNCONFIRMED",
-            }
-            for report in reversed(pending)
-        ] + [
-            report_wire(report) if report.report_ref in explicit_reports else {
-                "report_ref": report.report_ref, "target_ref": report.target_ref,
-                "target_version": report.target_version, "coverage": report.coverage,
-                "status": report.conclusion, "indexed": True,
-            }
-            for report in reports
-            if report.report_ref in recent_refs and self.can_disclose_report(report)
-        ]
+        reports = tuple(session.completed_reports.values())
+        confirmed = {row.report_ref: row for row in reports if row.report_ref in delivered}
+
+        def disclose(ref: str) -> VerificationReport | None:
+            report = confirmed[ref]
+            return report if self.can_disclose_report(report) else None
+
+        project_verification_reports(
+            view, hypotheses=session.epistemic.hypothesis_refs if context.epistemic_state.hypotheses else (),
+            delivered=delivered, report_refs=tuple(confirmed), disclose=disclose,
+            pending_reports=(
+                row for row in reversed(reports)
+                if row.report_ref not in delivered and pending_report_disclosable(session, row, self.cognition_material)
+            ),
+            assess=lambda ref, failures, current: assess_reports(
+                session, ref, self.cognition_material, failures=failures, current_refs=current,
+            ),
+        )
         view["action_availability"] = action_availability(session, self.probe_gw, context)
         return project_workbench(view)
