@@ -199,7 +199,7 @@ class EvidenceAccess:
             active = not tx.invalidations(case.case_id, f"ev:{row.observation_id}:raw-cli")
         require_reference(
             "EVIDENCE_SPAN", field, span_id, exists=True,
-            applicable=not current or active and self._epoch(row) != "HISTORICAL",
+            applicable=not current or active and self.epoch_match(row) != "HISTORICAL",
             delivered=not delivered or self._delivered(span, row, substantive=True),
         )
         return span, row
@@ -221,7 +221,7 @@ class EvidenceAccess:
                    for event in tx.invalidations(row.case_id, f"ev:{observation_id}:raw-cli")):
                 raise PermissionDenied("EVIDENCE_ARCHIVE_SOURCE_INVALIDATED")
         if self.permits_raw is not None and not self.permits_raw(row, stream):
-            if self._epoch(row) == "HISTORICAL":
+            if self.epoch_match(row) == "HISTORICAL":
                 raise ContractViolation("EVIDENCE_ARCHIVE_STALE")
             raise PermissionDenied("RAW_CAPTURE_OUTSIDE_ASSIGNMENT")
         return row, ref
@@ -232,7 +232,7 @@ class EvidenceAccess:
             not self.allow_text or not self._admits(row) or row.operation != "READ_BGP_ROUTE"
             or row.status is not ObservationStatus.SUCCEEDED or row.truncated
             or row.normalization_status in {"FAILED", "UNSUPPORTED"}
-            or self._epoch(row) == "HISTORICAL"
+            or self.epoch_match(row) == "HISTORICAL"
             or (self.observation_is_fresh is not None and not self.observation_is_fresh(row))
             or any(expected is None or row.payload.get(name) != expected
                    for name, expected in self.epochs.model_dump().items())
@@ -357,7 +357,7 @@ class EvidenceAccess:
             return None
         try:
             row, ref = (
-                self._require_current_stdout(observation_id) if current_only
+                self.require_current_stdout(observation_id) if current_only
                 else self.authorized_raw_ref(observation_id, "stdout")
             )
             if (not ref.capture_complete and not include_incomplete) or not ref.captured_bytes:
@@ -410,7 +410,7 @@ class EvidenceAccess:
             span = self._staged_spans.get(span_id)
             if span is not None:
                 row, ref = self.authorized_raw_ref(span.observation_id, span.stream)
-                if self._epoch(row) != "HISTORICAL" and ref.digest == span.blob_digest:
+                if self.epoch_match(row) != "HISTORICAL" and ref.digest == span.blob_digest:
                     return row
                 return None
             span, row = self.resolve_span(span_id, "span_refs", delivered=True)
@@ -470,7 +470,7 @@ class EvidenceAccess:
             return self.span_citation_receipts(span, row)
         return ()
 
-    def _current_receipt_source(self, receipt: Receipt) -> tuple[ObservationRecord, RawOutputRef]:
+    def current_receipt_source(self, receipt: Receipt) -> tuple[ObservationRecord, RawOutputRef]:
         if (
             not self.allow_text or receipt.case_id != self.case().case_id
             or receipt.task_revision != self.case().task.revision
@@ -478,7 +478,7 @@ class EvidenceAccess:
             raise PermissionDenied("EVIDENCE_RECEIPT_CONTEXT_CHANGED")
         row, blob = self.authorized_raw_ref(receipt.observation_id, receipt.stream)
         if (
-            self._epoch(row) == "HISTORICAL" or blob != receipt.raw_ref
+            self.epoch_match(row) == "HISTORICAL" or blob != receipt.raw_ref
             or self._epoch_snapshot(row) != (receipt.epoch_match, receipt.epochs)
         ):
             raise ContractViolation("EVIDENCE_RECEIPT_SOURCE_CHANGED")
@@ -526,7 +526,7 @@ class EvidenceAccess:
             ):
                 continue
             try:
-                row, _ = self._current_receipt_source(receipt)
+                row, _ = self.current_receipt_source(receipt)
                 if row.status is not ObservationStatus.SUCCEEDED:
                     continue
                 if verify_archive:
@@ -597,7 +597,7 @@ class EvidenceAccess:
                     or receipt.stream != "stdout" or receipt.locator in self._unavailable_windows
                 ):
                     raise PermissionDenied("TOPOLOGY_SOURCE_UNAVAILABLE")
-                row, raw = self._current_receipt_source(receipt)
+                row, raw = self.current_receipt_source(receipt)
                 start, end, digest = receipt.start, receipt.end, receipt.slice_digest
             with self.store.transaction(write=False) as tx:
                 if tx.get(case.case_id).task != case.task or tx.invalidations(
@@ -605,7 +605,7 @@ class EvidenceAccess:
                 ):
                     raise PermissionDenied("TOPOLOGY_SOURCE_UNAVAILABLE")
             if (
-                row.status is not ObservationStatus.SUCCEEDED or self._epoch(row) != "MATCH"
+                row.status is not ObservationStatus.SUCCEEDED or self.epoch_match(row) != "MATCH"
                 or not 0 <= start < end <= raw.captured_bytes <= MAX_CAPTURE_BYTES
             ):
                 raise ContractViolation("TOPOLOGY_SOURCE_UNAVAILABLE")
@@ -715,7 +715,7 @@ class EvidenceAccess:
         if receipt is None or identity not in self._substantive_receipts:
             return "No applicable stdout window was confirmed for this role. Use a delivered source_ref."
         try:
-            self._current_receipt_source(receipt)
+            self.current_receipt_source(receipt)
         except (PermissionDenied, UnsupportedCapability):
             return "The window is outside current Case or role authorization."
         except ContractViolation:
@@ -737,7 +737,7 @@ class EvidenceAccess:
             return None
         if expected_digest is not None and raw.digest != expected_digest:
             return None
-        if row.status is not ObservationStatus.SUCCEEDED or self._epoch(row) != "MATCH":
+        if row.status is not ObservationStatus.SUCCEEDED or self.epoch_match(row) != "MATCH":
             return None
         return {
             "observation_id": observation_id, "captured_bytes": raw.captured_bytes,
@@ -758,7 +758,7 @@ class EvidenceAccess:
         if not self.allow_text:
             raise PermissionDenied("RAW_CAPTURE_OUTSIDE_ASSIGNMENT")
         row, raw = self.authorized_raw_ref(observation_id, "stdout")
-        if row.status is not ObservationStatus.SUCCEEDED or self._epoch(row) == "HISTORICAL":
+        if row.status is not ObservationStatus.SUCCEEDED or self.epoch_match(row) == "HISTORICAL":
             raise ContractViolation("EVIDENCE_ARCHIVE_STALE")
         with self.store.transaction(write=False) as tx:
             if tx.invalidations(row.case_id, f"ev:{observation_id}:raw-cli"):
@@ -785,7 +785,7 @@ class EvidenceAccess:
             row, root, active = self._resolve_pool_evidence(evidence_id)
             return (
                 active and row.fact.get("kind") == VRP_TOPOLOGY_FACT and row.fact == fact
-                and self._epoch(root) == "MATCH" and self.topology_sources()(evidence_id) == root.observation_id
+                and self.epoch_match(root) == "MATCH" and self.topology_sources()(evidence_id) == root.observation_id
             )
         except _ACCESS_ERRORS:
             return False
@@ -810,7 +810,7 @@ class EvidenceAccess:
             row, raw = self.authorized_raw_ref(source, anchor.stream)
         except (PermissionDenied, ContractViolation, UnsupportedCapability) as exc:
             raise ContractViolation(f"{_access_code(exc)}: {field}.source") from exc
-        if row.status is not ObservationStatus.SUCCEEDED or self._epoch(row) == "HISTORICAL" or any(
+        if row.status is not ObservationStatus.SUCCEEDED or self.epoch_match(row) == "HISTORICAL" or any(
             expected is not None and row.payload.get(key) != expected
             for key, expected in self.epochs.model_dump().items()
         ):
@@ -880,7 +880,7 @@ class EvidenceAccess:
             raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
         identity = receipts[0].removeprefix("receipt:")
         receipt = self.receipts[identity]
-        row, ref = self._current_receipt_source(receipt)
+        row, ref = self.current_receipt_source(receipt)
         if any(expected is not None and row.payload.get(key) != expected
                for key, expected in self.epochs.model_dump().items()):
             raise ContractViolation("EVIDENCE_WINDOW_EPOCH_NOT_CURRENT")
@@ -966,12 +966,12 @@ class EvidenceAccess:
         """Unbounded by default. fits() checks the rendered request against provider limits."""
         return self.raw_turn_bytes
 
-    def _active_window(self, identity: str, receipt: Receipt | None = None) -> dict:
+    def active_window(self, identity: str, receipt: Receipt | None = None) -> dict:
         receipt = receipt or self.receipts[identity]
         spent: dict[BudgetResource, int] = {}
         reason = None
         try:
-            row, ref = self._current_receipt_source(receipt)
+            row, ref = self.current_receipt_source(receipt)
             data = self._scan_receipt(receipt, spent)
             return {
                 **receipt.audit(identity), "text": data.decode(), "device": row.device,
@@ -991,7 +991,7 @@ class EvidenceAccess:
                 "archive_scan_bytes": spent.get(BudgetResource.ARCHIVE_SCAN_BYTES, 0),
             }, commit=self.persist_budget)
 
-    def _window_receipt(self, window: dict) -> Receipt:
+    def window_receipt(self, window: dict) -> Receipt:
         if not self.allow_text:
             raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
         row, ref = self.authorized_raw_ref(window["observation_id"], window["stream"])
@@ -999,7 +999,7 @@ class EvidenceAccess:
         if (
             ref.digest != window["blob_digest"] or not 0 <= start < end <= ref.captured_bytes
             or end - start > MAX_WINDOW_BYTES
-            or window.get("epoch_match", self._epoch(row)) != self._epoch(row)
+            or window.get("epoch_match", self.epoch_match(row)) != self.epoch_match(row)
             or window.get("task_revision", self.case().task.revision) != self.case().task.revision
         ):
             raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
@@ -1009,15 +1009,26 @@ class EvidenceAccess:
         return Receipt(row.case_id, row.observation_id, ref.stream, start, end,
                        ref.digest, window["slice_digest"], ref, epoch, epochs, self.case().task.revision)
 
-    def _historical_ranges(self, receipt: Receipt) -> list[tuple[int, int, str]]:
+    def uncharged_ranges(
+        self, receipt: Receipt, bounds: tuple[int, int] | None = None,
+    ) -> list[tuple[int, int]]:
+        """Only this source's confirmed ranges count towards a first-delivery debit."""
         ranges = [(other.start, other.end, identity) for identity, other in self.receipts.items()
                   if other.source == receipt.source]
         ranges.extend(self._principal_coverage["ranges"].get(receipt.source, ()))
-        return ranges
+        return range_gaps(bounds or (receipt.start, receipt.end), ranges)
 
-    def _charge_ranges(self, receipt: Receipt) -> list[tuple[int, int, str]]:
-        """Confirmed first-delivery coverage for this principal, including durable store."""
-        return self._historical_ranges(receipt)
+    def _new_coverage_bytes(self, receipt: Receipt) -> int:
+        return sum(right - left for left, right in self.uncharged_ranges(receipt))
+
+    def projection_debit(self, feedback: dict) -> int:
+        fact = self._projected_feedback(feedback)
+        if fact is None:
+            return 0
+        marker = ("route_projection", self.case().task.revision, fact["evidence_id"])
+        if marker in self._presented or marker in self._principal_coverage["projections"]:
+            return 0
+        return self._projection_size(feedback)
 
     def _record_principal_coverage(self, receipt: Receipt) -> None:
         bucket = self._principal_coverage["ranges"].setdefault(receipt.source, [])
@@ -1074,7 +1085,7 @@ class EvidenceAccess:
         unconfirmed = 0
         coverage: dict[tuple, list[tuple[int, int, str]]] = {}
         for window in windows:
-            receipt = self._window_receipt(window)
+            receipt = self.window_receipt(window)
             identity = window.get("receipt_id")
             if identity:
                 planned = self.working_set.plan.get(identity)
@@ -1089,22 +1100,10 @@ class EvidenceAccess:
             ranges.append((receipt.start, receipt.end, ""))
             if window.get("text_lossy"):
                 continue
-            historical = self._charge_ranges(receipt)
-            width = receipt.end - receipt.start
-            fresh = sum(
-                right - left for left, right in range_gaps((receipt.start, receipt.end), historical)
-            )
+            fresh = self._new_coverage_bytes(receipt)
             unconfirmed += fresh
-            reprojected += width - fresh
-        projection_extra = 0
-        for row in feedbacks:
-            fact = self._projected_feedback(row)
-            if fact is None:
-                continue
-            marker = ("route_projection", self.case().task.revision, fact["evidence_id"])
-            if marker in self._presented or marker in self._principal_coverage["projections"]:
-                continue
-            projection_extra += self._projection_size(row)
+            reprojected += receipt.end - receipt.start - fresh
+        projection_extra = sum(self.projection_debit(row) for row in feedbacks)
         return raw_bytes, reprojected, unconfirmed, unconfirmed + projection_extra
 
     def preview_first_delivery_remaining(
@@ -1142,10 +1141,8 @@ class EvidenceAccess:
             for window in windows:
                 if window.get("text_lossy"):
                     continue
-                receipt = self._window_receipt(window)
-                for left, right in range_gaps(
-                    (receipt.start, receipt.end), self._charge_ranges(receipt),
-                ):
+                receipt = self.window_receipt(window)
+                for left, right in self.uncharged_ranges(receipt):
                     outstanding.append({**receipt.audit(""), "start_byte": left, "end_byte": right})
         if raw_bytes > self.raw_turn_bytes or charged > self.available(BudgetResource.MODEL_RAW_BYTES):
             raise BudgetExceeded("MODEL_RAW_BYTES_EXHAUSTED")
@@ -1229,11 +1226,11 @@ class EvidenceAccess:
         self.working_set.confirm(visible, self.receipts, before)
         return new_refs
 
-    def _require_current_stdout(self, observation_id: str) -> tuple[ObservationRecord, RawOutputRef]:
+    def require_current_stdout(self, observation_id: str) -> tuple[ObservationRecord, RawOutputRef]:
         row, raw = self.authorized_raw_ref(observation_id, "stdout")
         with self.store.transaction(write=False) as tx:
             active = not tx.invalidations(row.case_id, f"ev:{observation_id}:raw-cli")
-        if not self.allow_text or not active or self._epoch(row) == "HISTORICAL":
+        if not self.allow_text or not active or self.epoch_match(row) == "HISTORICAL":
             raise ContractViolation("SETTLEMENT_CAPTURE_UNAVAILABLE")
         return row, raw
 
@@ -1244,7 +1241,7 @@ class EvidenceAccess:
             or request.byte_range is None or request.byte_range[1] - request.byte_range[0] > MAX_WINDOW_BYTES
         ):
             raise ContractViolation("SETTLEMENT_RESTORE_REQUIRES_EXACT_RANGE")
-        row, raw = self._require_current_stdout(request.observation_ids[0])
+        row, raw = self.require_current_stdout(request.observation_ids[0])
         if self._receipt_coverage(row, raw, request.byte_range)[1]:
             raise ContractViolation("SETTLEMENT_RANGE_NOT_DELIVERED")
 
@@ -1260,7 +1257,7 @@ class EvidenceAccess:
                 continue
             observation = prior["observation_id"]
             try:
-                row, raw = self._require_current_stdout(observation)
+                row, raw = self.require_current_stdout(observation)
                 self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
             except _ACCESS_ERRORS:
                 continue
@@ -1294,7 +1291,7 @@ class EvidenceAccess:
             if not current and receipt.locator in self._unavailable_windows:
                 continue
             try:
-                self._current_receipt_source(receipt)
+                self.current_receipt_source(receipt)
             except _ACCESS_ERRORS:
                 continue
             spans.append((max(start, receipt.start), min(end, receipt.end), identity))
@@ -1354,7 +1351,7 @@ class EvidenceAccess:
         if not self.allow_text:
             return {**empty, "code": "MODEL_RAW_OUTPUT_NOT_AUTHORIZED"}
         try:
-            row, raw = self._require_current_stdout(observation_id)
+            row, raw = self.require_current_stdout(observation_id)
             self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
         except _ACCESS_ERRORS:
             return {**empty, "code": "STDOUT_CAPTURE_UNAVAILABLE_OR_UNAUTHORIZED"}
@@ -1384,12 +1381,8 @@ class EvidenceAccess:
             # can still be restored at zero first-delivery cost.
             try:
                 raw_available -= sum(
-                    right - left
+                    self._new_coverage_bytes(self.window_receipt(window))
                     for window in windows if not window.get("text_lossy")
-                    for receipt in (self._window_receipt(window),)
-                    for left, right in range_gaps(
-                        (receipt.start, receipt.end), self._charge_ranges(receipt),
-                    )
                 )
                 if raw_available <= 0:
                     recoverable = merge_ranges([
@@ -1442,7 +1435,7 @@ class EvidenceAccess:
                 continue
             if capture != result.get("observation_id"):
                 raise PermissionDenied("MODEL_WIRE_OBSERVE_CAPTURE_CHANGED")
-            row, raw = self._require_current_stdout(capture)
+            row, raw = self.require_current_stdout(capture)
             self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
             if (view.get("captured_bytes"), view.get("capture_complete"), view.get("truncated")) != (
                 raw.captured_bytes, raw.capture_complete, raw.truncated,
@@ -1477,7 +1470,7 @@ class EvidenceAccess:
             if any(option not in current for option in options):
                 raise PermissionDenied("SETTLEMENT_CAPTURE_UNAVAILABLE")
         for window in windows:
-            self._window_receipt(window)
+            self.window_receipt(window)
         seen = set()
         case = self.case()
         policy = ReadPermissionPolicy.for_task(case.task)
@@ -1575,7 +1568,7 @@ class EvidenceAccess:
                     break
         return windows
 
-    def _epoch(self, row: ObservationRecord) -> str:
+    def epoch_match(self, row: ObservationRecord) -> str:
         actual = row.payload
         pairs = [(actual.get(key), value) for key, value in self.epochs.model_dump().items()]
         if (
@@ -1587,7 +1580,7 @@ class EvidenceAccess:
         return "UNKNOWN"
 
     def _epoch_snapshot(self, row: ObservationRecord) -> tuple[str, tuple[object, ...]]:
-        return self._epoch(row), tuple(row.payload.get(key) for key in ContextEpochs.model_fields)
+        return self.epoch_match(row), tuple(row.payload.get(key) for key in ContextEpochs.model_fields)
 
     def remaining(self) -> dict[str, JsonValue]:
         return {key.value: wire_balance(self.available(key)) for key in ACCESS_RESOURCES}
@@ -1665,10 +1658,10 @@ class EvidenceAccess:
                 ):
                     raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
                 if current_only:
-                    if self._epoch(source[0]) == "HISTORICAL":
+                    if self.epoch_match(source[0]) == "HISTORICAL":
                         raise ContractViolation("EVIDENCE_ARCHIVE_STALE")
                     if original_ref.stream == "stdout":
-                        self._require_current_stdout(observation_id)
+                        self.require_current_stdout(observation_id)
                 self._feedback_raw_ref = source[1]
             prepared = self.prepare_delivery(feedback, invocation)
             return prepared, dict(self._pending), origin, original_ref, original_epoch
@@ -1740,7 +1733,7 @@ class EvidenceAccess:
                                 raise PermissionDenied("EVIDENCE_REUSE_NO_LONGER_AVAILABLE")
                         else:
                             _, source, active = self._resolve_pool_evidence(ref)
-                            if not active or self._epoch(source) == "HISTORICAL":
+                            if not active or self.epoch_match(source) == "HISTORICAL":
                                 raise PermissionDenied("EVIDENCE_REUSE_NO_LONGER_AVAILABLE")
                 except _ACCESS_ERRORS as exc:
                     prepared = {"operation": feedback["operation"], "status": "REJECTED",
@@ -1806,7 +1799,7 @@ class EvidenceAccess:
         if self._epoch_snapshot(row) != self._feedback_epoch:
             raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
         result = dict(feedback)
-        epoch = self._epoch(row)
+        epoch = self.epoch_match(row)
         ranges: list[tuple[int, int, str, str | None]] = []
         windows = feedback.get("windows", [])
         assert isinstance(windows, list)
@@ -1999,19 +1992,6 @@ class EvidenceAccess:
                 self._unavailable_windows.discard(receipt.locator)
         return tuple(new_refs)
 
-    def _new_coverage_bytes(self, receipt: Receipt) -> int:
-        covered = sorted(
-            (max(other_start, receipt.start), min(other_end, receipt.end))
-            for other_start, other_end, _ in self._charge_ranges(receipt)
-            if other_start < receipt.end and receipt.start < other_end
-        )
-        new_bytes = receipt.end - receipt.start
-        end = receipt.start
-        for left, right in covered:
-            new_bytes -= max(0, right - max(left, end))
-            end = max(end, right)
-        return new_bytes
-
     def delivered_inspected_evidence(self, feedback: object) -> str | None:
         """Confirm the Evidence ID and its source bytes arrived in the invocation."""
         if not isinstance(feedback, dict) or feedback.get("status") != "OK":
@@ -2115,7 +2095,7 @@ class EvidenceAccess:
             receipt = uuid4().hex
             self._pending[receipt] = Receipt(
                 row.case_id, row.observation_id, ref.stream, window.start_byte, end,
-                ref.digest, sha256(data).hexdigest(), ref, self._epoch(row),
+                ref.digest, sha256(data).hexdigest(), ref, self.epoch_match(row),
                 tuple(row.payload.get(key) for key in ContextEpochs.model_fields),
                 self.case().task.revision,
             )
@@ -2133,7 +2113,7 @@ class EvidenceAccess:
             "task_revision": self.case().task.revision,
             "truncated": ref.truncated, "capture_complete": ref.capture_complete,
             "captured_bytes": ref.captured_bytes,
-            "epoch_match": self._epoch(row),
+            "epoch_match": self.epoch_match(row),
             "next_byte": end if end < ref.captured_bytes else None,
             "window_limited": len(data) < len(window.data) or len(data) == MAX_WINDOW_BYTES,
             "text_lossy": text.encode() != data,

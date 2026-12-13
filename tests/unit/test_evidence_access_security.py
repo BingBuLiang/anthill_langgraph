@@ -134,7 +134,7 @@ def test_detached_feedback_rejects_changed_complete_epoch_with_same_match(archiv
     assert state[0]["status"] == "OK" and state[1]
     assert session.revalidate_detached(state)[0]["status"] == "OK"
     updated = observation.model_copy(update={"payload": {"config_epoch": "e1", "state_epoch": "new"}})
-    assert session._epoch(observation) == session._epoch(updated)
+    assert session.epoch_match(observation) == session.epoch_match(updated)
     replace_observation(store, updated)
     checked = session.revalidate_detached(state)
     assert checked[0]["code"] == "EVIDENCE_FEEDBACK_ARCHIVE_CHANGED"
@@ -169,7 +169,7 @@ def test_feedback_without_receipt_rejects_changed_epoch(archive, operation, deta
     updated = observation.model_copy(
         update={"payload": {"config_epoch": "e1", "state_epoch": "new"}},
     )
-    assert session._epoch(observation) == session._epoch(updated)
+    assert session.epoch_match(observation) == session.epoch_match(updated)
     replace_observation(store, updated)
     checked = (session.revalidate_detached(state)[0] if detached
                else session.prepare_delivery(feedback, "after"))

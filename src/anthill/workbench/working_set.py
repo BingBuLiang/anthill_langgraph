@@ -302,7 +302,7 @@ def select_working_set(
         ineligible.append({**receipt.audit(identity), "code": code, "reason": kind})
 
     def require_current(receipt):
-        access._current_receipt_source(receipt)
+        access.current_receipt_source(receipt)
         with access.store.transaction(write=False) as tx:
             if tx.invalidations(receipt.case_id, f"ev:{receipt.observation_id}:raw-cli"):
                 raise ContractViolation("EVIDENCE_PROJECTION_NOT_CURRENT")
@@ -321,7 +321,7 @@ def select_working_set(
 
     def active_window(identity: str) -> dict:
         if identity not in materialized:
-            materialized[identity] = access._active_window(identity)
+            materialized[identity] = access.active_window(identity)
         return materialized[identity]
 
     original_windows = [(feedback, feedback.pop("windows", [])) for feedback in feedbacks]
@@ -334,8 +334,8 @@ def select_working_set(
             if oid in supplied:
                 continue
             try:
-                row, raw = access._require_current_stdout(oid)
-                if raw.digest != digest or access._epoch(row) != "MATCH":
+                row, raw = access.require_current_stdout(oid)
+                if raw.digest != digest or access.epoch_match(row) != "MATCH":
                     continue
                 if access.observation_is_fresh and not access.observation_is_fresh(row):
                     continue
@@ -364,14 +364,7 @@ def select_working_set(
                 demand.append(piece)
         projection = access.projection_bytes(feedback)
         if projection:
-            fact = access._projected_feedback(feedback)
-            novel = (
-                fact is not None
-                and ("route_projection", access.case().task.revision, fact["evidence_id"])
-                not in access._presented
-                and ("route_projection", access.case().task.revision, fact["evidence_id"])
-                not in access._principal_coverage["projections"]
-            )
+            novel = access.projection_debit(feedback) > 0
             if (
                 projection <= capacity and (not novel or projection <= fresh_quota)
                 and fits([])
@@ -391,7 +384,7 @@ def select_working_set(
         requests = []
         for window in demand:
             try:
-                receipt = access._window_receipt(window)
+                receipt = access.window_receipt(window)
             except _ACCESS_ERRORS as exc:
                 feedback.update(status="REJECTED", code=_access_code(exc))
                 continue
@@ -407,7 +400,7 @@ def select_working_set(
             kind = window.get("projection_source", source)
             identity = window.get("receipt_id", "")
             explicit = feedback.get("operation") in {"restore", "search"} and kind != "HANDOFF"
-            gaps = range_gaps((receipt.start, receipt.end), access._charge_ranges(receipt))
+            gaps = access.uncharged_ranges(receipt)
             immediate = bool(gaps) or (explicit and feedback.get("operation") == "restore")
             tier = tier_for(receipt, identity, immediate=immediate)
             if immediate and identity and not window.get("text_lossy") and receipt.epoch_match != "HISTORICAL":
@@ -438,7 +431,7 @@ def select_working_set(
                 ))
             require_current(receipt)
             if identity not in materialized:
-                materialized[identity] = access._active_window(identity, receipt)
+                materialized[identity] = access.active_window(identity, receipt)
             window = materialized[identity]
         except _ACCESS_ERRORS as exc:
             reject_window(receipt, identity, exc)
@@ -457,7 +450,7 @@ def select_working_set(
         try:
             # Eligibility is evaluated before priority, even when the window cannot fit.
             if (confirmed_only or current_stdout_only) and receipt.stream == "stdout":
-                access._require_current_stdout(receipt.observation_id)
+                access.require_current_stdout(receipt.observation_id)
             require_current(receipt)
         except _ACCESS_ERRORS as exc:
             reject_window(receipt, identity, exc)
@@ -561,9 +554,7 @@ def select_working_set(
                 if not piece.get("text_lossy"):
                     fresh = sum(
                         gap_right - gap_left
-                        for gap_left, gap_right in range_gaps(
-                            (left, right), access._charge_ranges(receipt),
-                        )
+                        for gap_left, gap_right in access.uncharged_ranges(receipt, (left, right))
                     )
                 if fresh > fresh_quota:
                     prefix = left
@@ -587,9 +578,7 @@ def select_working_set(
                     size = len(piece["text"].encode())
                     fresh = 0 if piece.get("text_lossy") else sum(
                         gap_right - gap_left
-                        for gap_left, gap_right in range_gaps(
-                            (left, right), access._charge_ranges(receipt),
-                        )
+                        for gap_left, gap_right in access.uncharged_ranges(receipt, (left, right))
                     )
                 # Selection priority is per range; display is grouped by
                 # immutable source and ordered by offset within that source.
@@ -647,9 +636,7 @@ def select_working_set(
                         continue
                     right, piece, trial = best
                     size = len(piece["text"].encode())
-                    fresh = sum(b - a for a, b in range_gaps(
-                        (left, right), access._charge_ranges(receipt),
-                    ))
+                    fresh = sum(b - a for a, b in access.uncharged_ranges(receipt, (left, right)))
                 if identity := piece["receipt_id"]:
                     working.plan[identity] = (
                         replace(receipt, start=left, end=right, slice_digest=piece["slice_digest"]),
