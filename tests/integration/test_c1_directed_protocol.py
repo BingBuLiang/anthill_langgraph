@@ -7,7 +7,7 @@ import pytest
 import test_runtime_p01 as runtime
 from anthill.workbench.projection import material_ranges
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.case.orchestration.scoping_runner import ScopingRunner
+from anthill.host.scoping import ScopingRunner
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI

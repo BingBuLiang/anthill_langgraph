@@ -26,7 +26,7 @@ from anthill.evidence.decision_basis import evidence_version
 from anthill.host.diagnosis_read import (
     DiagnosisReadAlreadyObserved,
 )
-from anthill.case.orchestration.scoping_runner import ScopingRunner
+from anthill.host.scoping import ScopingRunner
 from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.network.cli_policy import cli_admission_issue
 from anthill.host.diagnosis_session import DiagnosisSession

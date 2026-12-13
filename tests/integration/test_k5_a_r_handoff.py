@@ -281,7 +281,7 @@ async def test_run01_gateway_bundle_mock_wire(tmp_path, monkeypatch, generation,
         return response(role, turn, wire)
 
     if receiver != "authorized":
-        from anthill.case.orchestration.scoping_runner import ScopingRunner
+        from anthill.host.scoping import ScopingRunner
 
         initialize = ScopingRunner.initialize_scoping
 

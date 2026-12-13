@@ -28,7 +28,7 @@ from anthill.host.diagnosis_read import (
 )
 from anthill.host.history_authority import bind_disclosed_sources, require_shareable_report_wire
 from anthill.host.read_coordinator import DiagnosisReadCoordinator
-from anthill.case.orchestration.scoping_runner import ScopingRunner
+from anthill.host.scoping import ScopingRunner
 from anthill.host.availability import exact_replay_commands, topology_query_stamp
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.verification_host import IssueVerification, VerificationHost

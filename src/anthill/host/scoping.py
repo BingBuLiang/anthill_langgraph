@@ -1,4 +1,4 @@
-"""Run structural scoping passes and commit their handoff to diagnosis."""
+"""Bind the current read grant and transactional tools to the shared Scoping loop."""
 
 from __future__ import annotations
 
@@ -12,44 +12,28 @@ from time import monotonic
 
 from pydantic import JsonValue
 
-from anthill.communication.messages import SCOPING_ROLE
-from anthill.communication.protocol import accepted_request
-from anthill.host.budget import wire_balance
-from anthill.host.budget import ACCESS_RESOURCES
-from anthill.network.inventory import DeviceCapabilityApplicability
-from anthill.host.context_projector import DiagnosisContextProjector
-from anthill.host.scope import initial_footprint
-from anthill.host.scoping_execution import investigate_structure
-from anthill.communication.scoping import (
-    bind_scoping_return, build_scoping_result, require_scoping_replay_identity, scoping_request,
-    screen_initial_handoff,
-)
-from anthill.workbench.scoping import initial_handoff_refs, scoping_focus, scoping_model_input
-from anthill.host.scoping_budget import ScopingLimits, parent_call_capacity, scoping_availability, scoping_usage
-from anthill.communication.delivery import combine_source_proofs
-from anthill.host import history_authority
-from anthill.host.history_authority import bind_disclosed_sources
-from anthill.host.read_coordinator import DiagnosisReadCoordinator
-from anthill.network.cli_policy import cli_admission_issue
-from anthill.host.availability import exact_replay_commands, topology_query_stamp
-from anthill.host.diagnosis_session import DiagnosisSession
-from anthill.host.structural_batch import apply_assertion_parts
-from anthill.host.topology_commit import (
-    commit_structural_assertion, commit_topology_removals, committed_removal_feedback,
-)
+from anthill.agents.scoping.agent import ModelScopingAgent, initial_goal
 from anthill.agents.scoping.native_tools import assertion_outcome
-from anthill.network.selectors import observation_target
-from anthill.host.verification_host import VerificationHost
-from anthill.evidence.references import ReferenceIssue
-from anthill.evidence.disclosure import (
-    delivered_material_observation, require_scoping_cues, require_scoping_material, scoping_material_refs,
-)
-from anthill.reasoning.versions import canonical_ref
-from anthill.infrastructure.storage.sqlite_store import DomainTransaction
+from anthill.communication.delivery import combine_source_proofs
 from anthill.communication.messages import (
+    SCOPING_ROLE,
+    AgentEndpoint,
+    CommunicationAction,
     CommunicationSourceProof,
-    AgentEndpoint, CommunicationAction, HandoffEnvelope, ReportEnvelope, RequestEnvelope,
-    ScopingHandoffPayload, ScopingReportPayload, ScopingRequestPayload,
+    HandoffEnvelope,
+    ReportEnvelope,
+    RequestEnvelope,
+    ScopingHandoffPayload,
+    ScopingReportPayload,
+    ScopingRequestPayload,
+)
+from anthill.communication.protocol import accepted_request
+from anthill.communication.scoping import (
+    bind_scoping_return,
+    build_scoping_result,
+    require_scoping_replay_identity,
+    scoping_request,
+    screen_initial_handoff,
 )
 from anthill.contracts.context_pack import (
     ContextPack,
@@ -72,27 +56,61 @@ from anthill.contracts.errors import (
     PermissionDenied,
     UnsupportedCapability,
 )
-from anthill.contracts.verification import RequestDiscoveryAction, VerificationAssignment
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.contracts.scoping import (
-    ScopingGoal,
-    InitialScopingHandoff,
     DirectedScopingReturn,
+    InitialScopingHandoff,
+    ScopingGoal,
     ScopingRawCoverage,
-    ScopingResult,
     ScopingRemoval,
+    ScopingResult,
 )
 from anthill.contracts.topology_update import StructuralAssertion
+from anthill.contracts.verification import RequestDiscoveryAction, VerificationAssignment
+from anthill.evidence.disclosure import (
+    delivered_material_observation,
+    require_scoping_cues,
+    require_scoping_material,
+    scoping_material_refs,
+)
+from anthill.evidence.references import ReferenceIssue
+from anthill.host import history_authority
+from anthill.host.availability import exact_replay_commands, topology_query_stamp
+from anthill.host.budget import ACCESS_RESOURCES, wire_balance
+from anthill.host.context_projector import DiagnosisContextProjector
+from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.exceptions import ModelCallFailed
+from anthill.host.history_authority import bind_disclosed_sources
+from anthill.host.read_coordinator import DiagnosisReadCoordinator
+from anthill.host.scope import initial_footprint
+from anthill.host.scoping_budget import (
+    ScopingLimits,
+    parent_call_capacity,
+    scoping_availability,
+    scoping_usage,
+)
+from anthill.host.scoping_execution import investigate_structure
+from anthill.host.structural_batch import apply_assertion_parts
 from anthill.host.structured import StructuredModel
-from anthill.agents.scoping.agent import ModelScopingAgent, initial_goal
+from anthill.host.topology_commit import (
+    commit_structural_assertion,
+    commit_topology_removals,
+    committed_removal_feedback,
+)
+from anthill.host.verification_host import VerificationHost
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.knowledge.skills import SkillSessionState
+from anthill.network.cli_policy import cli_admission_issue
 from anthill.network.gateway import GatekeepingReadGateway
+from anthill.network.inventory import DeviceCapabilityApplicability
 from anthill.network.raw_outputs import RawOutputError
+from anthill.network.selectors import observation_target
+from anthill.reasoning.versions import canonical_ref
 from anthill.topology.query import (
     TopologySelection,
 )
+from anthill.workbench.scoping import initial_handoff_refs, scoping_focus, scoping_model_input
 
 
 @dataclass
@@ -132,7 +150,7 @@ class ScopingRunner:
             & session.case.task.readable_devices
         ))
         goal = initial_goal(devices)
-        return await _ScopingPass(self, goal, self.initial_limits).run()
+        return await _ScopingPass(self, goal).run()
 
     def delegation_source_allowed(self, row: ObservationRecord) -> bool:
         session = self.session
@@ -161,9 +179,7 @@ class ScopingRunner:
             )
 
         authorize()
-        return await _ScopingPass(
-            self, None, self.delegated_limits, request=request, request_check=authorize,
-        ).run()
+        return await _ScopingPass(self, request, request_check=authorize).run()
 
     async def discover_for_verification(
         self, proposal: RequestDiscoveryAction, assignment: VerificationAssignment, host: VerificationHost,
@@ -176,6 +192,7 @@ class ScopingRunner:
         if assignment.granted_scope.case_id != session.case.case_id or session.store is None:
             raise PermissionDenied("DISCOVER_CASE_MISMATCH")
         disclosed = tuple(disclosed)
+
         def authorize() -> None:
             host.authorize_turn(assignment)
             session.require_current_model_context()
@@ -209,6 +226,7 @@ class ScopingRunner:
                 if len(recorded) != 1:
                     raise ContractViolation("DISCOVERY_REQUEST_EXECUTION_UNCONFIRMED")
                 return recorded[0]
+
         def persist(tx: DomainTransaction) -> None:
             session.require_current_read_context(tx, ())
             tx.append_communication(request, action=action)
@@ -221,51 +239,46 @@ class ScopingRunner:
         }, commit=persist, communication_sources=proof.model_dump(mode="json") if proof else None)
         session.roles[sender.role].note_message(request)
         return await _ScopingPass(
-            self, None, self.delegated_limits,
-            parent=(assignment, host), parent_call=parent_call, permits_parent_raw=permits_raw,
-            permits_parent_observation=permits_observation, request=request, request_check=authorize,
-        ).run()
+            self, request, parent=(assignment, host), permits_parent_raw=permits_raw,
+            permits_parent_observation=permits_observation, request_check=authorize,
+        ).run(parent_call=parent_call)
 
+
+@dataclass(eq=False, repr=False)
 class _ScopingPass:
-    def __init__(
-        self,
-        runner: ScopingRunner,
-        goal: ScopingGoal | None,
-        limits: ScopingLimits,
-        *,
-        parent: tuple[VerificationAssignment, VerificationHost] | None = None,
-        parent_call: tuple[str, str] | None = None,
-        request: RequestEnvelope | None = None,
-        request_check: Callable[[], None] | None = None,
-        permits_parent_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
-        permits_parent_observation: Callable[[ObservationRecord], bool] | None = None,
-    ) -> None:
-        self.runner = runner
-        self.goal = goal
-        self.limits = limits
-        self.parent = parent
-        self.parent_call = parent_call
-        self.request = request
-        self.request_check = request_check
-        self.permits_parent_raw = permits_parent_raw
-        self.permits_parent_observation = permits_parent_observation
-        self.initial = request is None
+    """Invocation-local tool bindings. History and residency belong to the existing role session."""
+
+    runner: ScopingRunner
+    entry: ScopingGoal | RequestEnvelope
+    request_check: Callable[[], None] | None = None
+    parent: tuple[VerificationAssignment, VerificationHost] | None = None
+    permits_parent_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None
+    permits_parent_observation: Callable[[ObservationRecord], bool] | None = None
+
+    @property
+    def initial(self) -> bool:
+        return isinstance(self.entry, ScopingGoal)
+
+    @property
+    def request(self) -> RequestEnvelope | None:
+        return self.entry if isinstance(self.entry, RequestEnvelope) else None
+
+    async def run(self, *, parent_call: tuple[str, str] | None = None) -> ScopingResult:
+        session = self.runner.session
+        goal = self.entry if isinstance(self.entry, ScopingGoal) else None
+        limits = self.runner.initial_limits if self.initial else self.runner.delegated_limits
         self.advance_footprint = None
         if self.initial:
             self.advance_footprint = lambda rows: initial_footprint(
-                rows, scope=runner.session.scope, epochs=runner.session.epochs,
-                permits=self.permits_observation,
+                rows, scope=session.scope, epochs=session.epochs, permits=self.permits_observation,
             )
-
-    async def run(self) -> ScopingResult:
-        session = self.runner.session
         self.delegation_id = f"scoping:{session.case.case_id}:{session.case.revision}"
         if self.parent is not None:
-            if not self.parent_call or not all(self.parent_call):
+            if not parent_call or not all(parent_call):
                 raise ContractViolation("SCOPING_PARENT_CALL_REQUIRED")
             # A verifier may issue more than one accepted request at the same
             # Case revision. Its real action, not the revision alone, owns this child.
-            identity = dumps([self.parent[0].assignment_ref, *self.parent_call], separators=(",", ":"))
+            identity = dumps([self.parent[0].assignment_ref, *parent_call], separators=(",", ":"))
             self.delegation_id += f":{sha256(identity.encode()).hexdigest()[:32]}"
         actor = f"{SCOPING_ROLE}:{self.delegation_id}"
         archive = None
@@ -273,10 +286,10 @@ class _ScopingPass:
             create_archive = getattr(self.runner.model, "grouped_interaction_archive", None)
             if create_archive is not None:
                 archive = create_archive(SCOPING_ROLE, actor)
-        self.deadline = None if self.limits.seconds is None else monotonic() + self.limits.seconds
+        self.deadline = None if limits.seconds is None else monotonic() + limits.seconds
         initial_usage = scoping_usage(session.budget, self.parent)
         self.scoping_availability = partial(
-            scoping_availability, case=session.budget, limits=self.limits, parent=self.parent,
+            scoping_availability, case=session.budget, limits=limits, parent=self.parent,
             initial_usage=initial_usage, scoping_only=self.initial and self.runner.scoping_only,
             role_limit=getattr(self.runner.model, "role_call_limit", lambda _: None),
             model_calls_remaining=self.runner.model_calls_remaining,
@@ -296,7 +309,7 @@ class _ScopingPass:
             permits_raw=self.permits_parent_raw,
             relations=self.relation_projection, permits_observation=self.permits_observation,
             raw_role="scoping",
-            raw_turn_bytes=self.limits.working_set_bytes,
+            raw_turn_bytes=limits.working_set_bytes,
             access_budget=(self.parent[1].access_budget(self.parent[0], ACCESS_RESOURCES)
                            if self.parent is not None else None),
         )
@@ -353,9 +366,9 @@ class _ScopingPass:
             else:
                 returned, stop_reason, calls, trigger = await investigate_structure(
                     agent=self.runner.agent,
-                    role_session=self.runner.session.roles["diagnosis.scoping"],
+                    role_session=session.roles[SCOPING_ROLE],
                     delegation_id=self.delegation_id,
-                    goal=self.goal,
+                    goal=goal,
                     pack=self.prepare_model_pack,
                     project=self.model_input,
                     read=self.child_read,
@@ -382,7 +395,7 @@ class _ScopingPass:
                     confirm_directed_wire=self.confirm_directed_wire if self.request else None,
                     topology_delivered=self.delivered_topology.update,
                     named_topology=lambda ref: self.queried_topology.add(canonical_ref(ref)),
-                    research_topology=self.initial and self.runner.session.wide_initial_topology,
+                    research_topology=self.initial and session.wide_initial_topology,
                     skills=self.child_skills,
                     original_task=session.case.task.question if self.initial else None,
                     bind_history_authority=partial(
@@ -454,7 +467,7 @@ class _ScopingPass:
         handoff_view = self.child_pack(for_handoff=True).topology if research_topology else None
         result = build_scoping_result(
             delegation_id=self.delegation_id,
-            goal=self.goal,
+            goal=goal,
             returned=returned,
             stop_reason=stop_reason,
             return_trigger=trigger,
@@ -463,13 +476,13 @@ class _ScopingPass:
             scope_revision=session.scope.revision,
             topology_refs=(
                 initial_handoff_refs(
-                    session.network_context, handoff_topology, refs, self.goal,
+                    session.network_context, handoff_topology, refs, goal,
                     session.scope.observation_targets, self.topology_refs, self.delivered_topology,
                     task_edges=handoff_view.edges if handoff_view else (),
                     focus_nodes=tuple(node.id for node in handoff_view.nodes) if handoff_view else (),
                     research=research_topology,
                 )
-                if self.goal is not None
+                if goal is not None
                 else tuple(sorted(handoff_topology, key=session.network_context.semantic_key))
             ),
             relevant_topology=bool(handoff_topology),
@@ -936,7 +949,7 @@ class _ScopingPass:
             row.observation_id for row in session.committed_observations[self.first_observation :]
         }
         acquired = self.topology_refs | self.parser_refs
-        focus_goal = self.goal if self.request is None else self.request.payload
+        focus_goal = self.entry if isinstance(self.entry, ScopingGoal) else self.entry.payload
         assert isinstance(focus_goal, (ScopingGoal, ScopingRequestPayload))
         focus_refs = scoping_focus(
             initial=self.initial, wide=session.wide_initial_topology, queried=self.queried_topology,

@@ -17,7 +17,7 @@ from anthill.case.finalizer import (
     finalize_diagnosis,
 )
 from anthill.host.read_coordinator import DiagnosisReadCoordinator
-from anthill.case.orchestration.scoping_runner import ScopingRunner
+from anthill.host.scoping import ScopingRunner
 from anthill.host.diagnosis_session import (
     DiagnosisSession,
 )
