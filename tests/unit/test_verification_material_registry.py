@@ -62,7 +62,7 @@ def test_physical_route_capture_must_not_exceed_exact_prefix_grant(tmp_path, cap
 
 
 def test_host_access_reuses_current_exact_capture_without_broadening_scope(tmp_path):
-    from anthill.case.orchestration.verification_runner import _VerificationAssignmentSession
+    from anthill.host.verification import _VerificationAssignmentSession
 
     case = CaseRecord(case_id="case:test", task=TaskContract(
         question="route", goal=DiagnosisGoal.single_symptom("missing"),
@@ -112,7 +112,7 @@ def test_host_access_reuses_current_exact_capture_without_broadening_scope(tmp_p
 @pytest.mark.parametrize("kind", ["evidence", "span"])
 def test_explicit_goal_handoff_resolves_observation_and_keeps_guards(tmp_path, kind):
     from datetime import timedelta
-    from anthill.case.orchestration.verification_runner import _VerificationAssignmentSession
+    from anthill.host.verification import _VerificationAssignmentSession
     from anthill.contracts.evidence_access import EvidenceSpan
 
     case = CaseRecord(case_id="case:handoff", task=TaskContract(

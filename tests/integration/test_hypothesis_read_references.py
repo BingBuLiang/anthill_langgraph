@@ -386,7 +386,7 @@ async def test_gda_reads_with_confirmed_folded_hypothesis(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("read_type", READS)
 async def test_hva_cannot_read_after_assignment_revocation(tmp_path, monkeypatch, read_type):
-    from anthill.case.orchestration.verification_runner import _VerificationAssignmentSession
+    from anthill.host.verification import _VerificationAssignmentSession
 
     work = None
     gda = 0

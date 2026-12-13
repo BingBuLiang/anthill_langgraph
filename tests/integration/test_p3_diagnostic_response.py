@@ -196,7 +196,7 @@ async def test_joint_attribution_can_remain_partial(tmp_path, monkeypatch):
 @pytest.mark.parametrize("timing", ["undelivered", "after_gate", "evidence_after_gate", "scope_after_gate"])
 async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeypatch, timing):
     """C07 through two real Assignments and the existing SQLite authority fences."""
-    from anthill.case.orchestration import verification_runner
+    from anthill.host import verification
     from anthill.contracts.enums import BudgetResource
     from anthill.agents.general_diagnosis import supervisor
 
@@ -204,7 +204,7 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
     delayed = None
     gda_turn = 0
     assignments = []
-    commit = verification_runner._VerificationAssignmentSession.commit
+    commit = verification._VerificationAssignmentSession.commit
     admit = results.admit_response
     compact = supervisor._compact_verification_feedback
 
@@ -245,7 +245,7 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
             return {"report_ref": payload["report_ref"]}
         return payload
 
-    monkeypatch.setattr(verification_runner._VerificationAssignmentSession, "commit", delay_refutation)
+    monkeypatch.setattr(verification._VerificationAssignmentSession, "commit", delay_refutation)
     monkeypatch.setattr(results, "admit_response", after_gate)
     monkeypatch.setattr(supervisor, "_compact_verification_feedback", withhold)
 

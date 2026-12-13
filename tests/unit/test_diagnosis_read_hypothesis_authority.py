@@ -9,7 +9,7 @@ from anthill.host.budget import BudgetLedger
 from anthill.host.diagnosis_read import admit_cli_read, admit_diagnosis_read
 from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.host.diagnosis_session import DiagnosisSession
-from anthill.case.orchestration.verification_runner import _VerificationAssignmentSession
+from anthill.host.verification import _VerificationAssignmentSession
 from anthill.evidence.references import ReferenceIssue
 from anthill.contracts.cognition import BoundRef, CognitionCommit, Hypothesis, Producer
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal
