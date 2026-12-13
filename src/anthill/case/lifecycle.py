@@ -27,6 +27,7 @@ from anthill.host.diagnosis_session import (
 from anthill.host.executor import DiagnosisActionExecutor
 from anthill.host.verification_host import IssueVerification
 from anthill.infrastructure.storage.diagnosis import persist_running
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.commands import CaseRunResult
 from anthill.communication.messages import AgentEndpoint
@@ -161,7 +162,6 @@ async def run_diagnosis(
         finalize_diagnosis(
             session=session, projector=projector,
             stop=DiagnosisStop("CANCELLED", "Diagnosis execution was cancelled."),
-            consecutive_rejections=actions.consecutive_rejections,
         )
         raise
     except Exception as exc:
@@ -176,7 +176,16 @@ async def run_diagnosis(
             try:
                 set_protected_resources(budget, "verification", {})
                 set_protected_resources(budget, "settlement", {})
-                session.persist_failure(exc)
+                failed = session.case.advance(CaseStatus.FAILED)
+
+                def persist_failure(tx: DomainTransaction) -> None:
+                    tx.replace(failed, expected_revision=session.case.revision)
+                    session.persist_budget(tx)
+
+                session.trace.append(
+                    "diagnosis_failed", {"status": failed.status.value, **session.failure_details(exc)},
+                    commit=persist_failure,
+                )
             except (SQLiteError, ContractViolation):
                 raise exc from None
             failure_already_persisted = True
@@ -189,6 +198,5 @@ async def run_diagnosis(
         set_protected_resources(budget, "settlement", {})
     return finalize_diagnosis(
         session=session, projector=projector, stop=stop,
-        consecutive_rejections=actions.consecutive_rejections,
         failure_already_persisted=failure_already_persisted,
     )

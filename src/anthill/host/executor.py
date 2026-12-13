@@ -74,7 +74,6 @@ class DiagnosisActionExecutor:
     scoping: ScopingRunner
     model_calls_remaining: Callable[[], int | None]
     commit_response: Callable[[TerminalAction, int, str | None, tuple[str, str]], JsonValue | None]
-    consecutive_rejections: int = dataclass_field(default=0, init=False)
     reasoning_receipt: dict[str, JsonValue] = dataclass_field(default_factory=dict, init=False)
     processed_pool_batches: set[str] = dataclass_field(default_factory=set, init=False)
     processed_observe_batches: set[str] = dataclass_field(default_factory=set, init=False)
@@ -630,8 +629,3 @@ class DiagnosisActionExecutor:
                         "observation_id": feedback.observation_id, "reused": feedback.reused,
                         **({"code": feedback.error_code} if feedback.error_code else {})}
         return {}
-
-    def record_correction(self, payload: dict[str, JsonValue]) -> None:
-        if isinstance(count := payload.get("consecutive_rejections"), int):
-            self.consecutive_rejections = count
-        self.session.trace.append("diagnosis_correction", payload)

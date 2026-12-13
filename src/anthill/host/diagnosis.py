@@ -143,7 +143,7 @@ async def execute_diagnosis(
             reasoning_receipt=lambda: actions.reasoning_receipt,
             action_receipt=actions.action_receipt,
             committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),
-            record_correction=actions.record_correction,
+            record_correction=partial(trace.append, "diagnosis_correction"),
             model_input=projector.model_input,
             bind_history=bind_history,
             record_interaction=trace.append,

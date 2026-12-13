@@ -150,9 +150,8 @@ class DiagnosisSession:
         seconds = self.model_seconds()
         return remaining if seconds is None else min(remaining, seconds)
 
-    def persist_failure(self, error: Exception) -> None:
+    def failure_details(self, error: Exception) -> dict[str, JsonValue]:
         details: dict[str, JsonValue] = {
-            "status": CaseStatus.FAILED.value,
             "error_type": type(error).__name__,
             "reason": str(error),
             "budget_used": {key.value: value for key, value in self.budget.used.items()},
@@ -165,12 +164,7 @@ class DiagnosisSession:
                 physical_reads=self.uncommitted_read.physical_reads,
                 read_commit="ROLLED_BACK",
             )
-
-        def fail(tx: DomainTransaction) -> None:
-            tx.replace(self.case.advance(CaseStatus.FAILED), expected_revision=self.case.revision)
-            self.persist_budget(tx)
-
-        self.trace.append("diagnosis_failed", details, commit=fail)
+        return details
 
     def persist_budget(self, tx: DomainTransaction) -> None:
         tx.replace_budget(

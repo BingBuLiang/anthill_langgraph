@@ -22,7 +22,6 @@ def finalize_diagnosis(
     session: DiagnosisSession,
     projector: DiagnosisContextProjector,
     stop: DiagnosisStop,
-    consecutive_rejections: JsonValue,
     failure_already_persisted: bool = False,
 ) -> CaseRunResult:
     result = session.case.diagnosis_result
@@ -97,7 +96,6 @@ def finalize_diagnosis(
                 **({"failure_stage": stop.failure_stage} if stop.failure_stage else {}),
                 **({"presentation_error": presentation_error} if presentation_error else {}),
                 "investigation_snapshot": snapshot,
-                "consecutive_rejections": consecutive_rejections,
                 "epistemic_state": final_pack.epistemic_state.model_dump(mode="json"),
                 "verification_reports": reports,
                 "cognition_graph": cognition,
