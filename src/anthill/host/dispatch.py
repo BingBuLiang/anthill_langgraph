@@ -257,8 +257,9 @@ def dispatch(
             code if isinstance(code, str) and fullmatch("[A-Z][A-Z0-9_]{1,95}", code)
             else "CONTRACT_DENIED"
         )}
-        if isinstance(error, ReferenceIssue) and name in {"propose_result", "finish"}:
-            # Do not reflect raw model inputs or citation IDs into the error.
+        report_targets = name == "report" and code == "REPORT_EVALUATION_REQUIRED"
+        if isinstance(error, ReferenceIssue) and (name in {"propose_result", "finish"} or report_targets):
+            # Only REPORT coverage lists may carry references already delivered to this HVA.
             feedback["detail"] = [{
                 "code": feedback["reason_code"], "field_path": error.field[:160],
                 "message": str(error.details.get("message", error.guidance))[:1200],
@@ -266,6 +267,9 @@ def dispatch(
                     "Correct this field and call propose_result again."
                     if name == "propose_result" else error.guidance[:1200]
                 ),
+                **({key: error.details[key] for key in (
+                    "required_targets", "evaluated_targets", "missing_targets", "targets_withheld",
+                ) if key in error.details} if report_targets else {}),
             }]
     except (DomainError, RuntimeError):
         if name in PARAMETERS:

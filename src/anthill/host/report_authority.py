@@ -17,7 +17,7 @@ from anthill.host.decision_sources import (
 )
 from anthill.host.history import delivered_messages, material_delivered
 from anthill.reasoning.graph import EpistemicState
-from anthill.evidence.references import canonical_ref
+from anthill.evidence.references import ReferenceIssue, canonical_ref
 from anthill.reasoning.records import Ref, Text
 
 VERIFIER = "diagnosis.verifier"
@@ -187,7 +187,9 @@ def record_evaluation(tx, case_id, actor, request_id, evaluation, *, resolve, to
 class IndependentEvaluation(StrictModel):
     """An independent judgment. Identity, provenance and delivery are not model inputs."""
 
-    target_ref: Ref = Field(description="Exact Hypothesis or Claim version_ref from the request.")
+    target_ref: Ref = Field(
+        description="One exact Hypothesis or Claim version_ref delivered in the verification REQUEST references."
+    )
     coverage: Literal["FULL_MECHANISM", "PARTIAL"]
     verdict: Literal["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
     references: list[Ref]
@@ -254,7 +256,28 @@ def validate_report(tx, case_id, actor, inbound, pins):
             raise ContractViolation("REPORT_EVALUATION_PROVENANCE")
         judged.add(row["evaluation"]["target_ref"])
     if judged != set(targets):
-        raise ContractViolation("REPORT_EVALUATION_REQUIRED")
+        visible = set(dict(delivered_messages(tx, case_id, actor)).get(inbound, ()))
+        # Do not reveal a target that the caller cited but this HVA did not receive.
+        required = [target for target in dict.fromkeys(targets) if target in visible]
+        missing = [target for target in required if target not in judged]
+        withheld = not set(targets).issubset(visible)
+        guidance = (
+            "For each missing target, call evaluate_independently with this request_id and the exact "
+            "target version if not already evaluated. Cite each matching evaluation_ref in REPORT "
+            "references. Do not retry the same REPORT unchanged."
+        )
+        if withheld:
+            guidance += " Ask the caller to clarify any target not delivered to you."
+        raise ReferenceIssue(
+            "REPORT", "EVALUATION_REQUIRED", "references", "", guidance=guidance,
+            details={
+                "message": "REPORT does not cite a valid independent evaluation for every requested target.",
+                "required_targets": required,
+                "evaluated_targets": [target for target in required if target in judged],
+                "missing_targets": missing,
+                **({"targets_withheld": True} if withheld else {}),
+            },
+        )
 
 
 def current_evaluations(tx, case_id, actor, state, *, topology_version=lambda ref: None):

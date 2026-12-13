@@ -1126,8 +1126,8 @@ def runtime_hooks(
         )),
         ("evaluate_independently", _tool(
             "evaluate_independently", EvaluateIndependently, evaluate_independently,
-            "Record an independent evaluation for an exact requested version. Cite the evaluation in the "
-            "REPORT for that request.",
+            "Evaluate one exact Hypothesis or Claim version from a delivered verification REQUEST. "
+            "Bind it to request_id and cite the returned evaluation_ref in the REPORT for that request.",
         )),
         ("propose_result", _tool(
             "propose_result", TerminalAction, propose_result,

@@ -9,23 +9,25 @@ from anthill.host.report_authority import evaluation_delivered
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 from test_runtime_evaluation import (
-    CASE, FACT, GDA, HVA, INSPECT, WAIT, append_observation, diagnose, proposal,
+    CASE, FACT, GDA, HVA, INSPECT, WAIT, append_observation, diagnose, feedback_from_wire, proposal,
 )
 
 
 @pytest.mark.parametrize("verdict", ["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"])
+@pytest.mark.parametrize("workbench", [True, False])
 async def test_claim_evaluation_is_valid_report_but_cannot_support_a_different_hypothesis(
-    verdict, tmp_path, monkeypatch,
+    verdict, workbench, tmp_path, monkeypatch,
 ):
     store = SQLiteDomainStore(tmp_path / "state.db")
     turns = Counter()
     refs = {}
+    wires = []
 
     def respond(context):
         role = context["capability"]
         turns[role] += 1
         n = turns[role]
-        feedback = context["workbench"]["feedback"]
+        feedback = feedback_from_wire(context, wires[-1])
         if role == GDA:
             if n == 1:
                 append_observation(store)
@@ -67,6 +69,10 @@ async def test_claim_evaluation_is_valid_report_but_cannot_support_a_different_h
             return [("report", {"request_id": context["inbound"][0], "content": "An independent evaluation was omitted."}), INSPECT]
         if n == 2:
             assert feedback[0]["reason_code"] == "REPORT_EVALUATION_REQUIRED"
+            [detail] = feedback[0]["detail"]
+            assert detail["required_targets"] == detail["missing_targets"] == [refs["claim"]]
+            assert detail["evaluated_targets"] == []
+            assert "evaluate_independently" in detail["next_step"]
             return [("evaluate_independently", {
                 "request_id": refs["request"],
                 "evaluation": {
@@ -79,7 +85,9 @@ async def test_claim_evaluation_is_valid_report_but_cannot_support_a_different_h
         refs["evaluation"] = result["result"]["evaluation_ref"]
         return [("report", {"request_id": context["inbound"][0], "content": "Claim evaluation complete.", "references": [refs["evaluation"]]}), WAIT]
 
-    result, _ = await diagnose(store, monkeypatch, respond)
+    result, _ = await diagnose(
+        store, monkeypatch, respond, workbench_enabled=workbench, submitted=wires,
+    )
     assert result.status is CaseStatus.STOPPED
     with store.transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)

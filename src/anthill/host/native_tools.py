@@ -329,11 +329,23 @@ def tool_result(call_id: str, result: dict) -> dict:
 
 def communication_tools() -> list[dict]:
     """A single capability-independent native schema; only references are optional."""
+    descriptions = {
+        "request": (
+            "Ask another role to investigate. In a GDA-to-HVA verification REQUEST, each exact "
+            "Hypothesis or Claim version in references is a separate formal evaluation target. "
+            "Mention background-only Claims in content, not references."
+        ),
+        "report": (
+            "Answer one delivered open request. For formal verification, cite an evaluation_ref for "
+            "each requested Hypothesis or Claim version, all bound to this request_id."
+        ),
+    }
     return [
         {
             "type": "function",
             "function": {
                 "name": name,
+                **({"description": descriptions[name]} if name in descriptions else {}),
                 "parameters": {
                     "type": "object",
                     "properties": {
