@@ -12,9 +12,8 @@ StartDiagnosisCommand (question + 操作者请求)
   -> InitializeScope       ρ_0 = f(g, η, π, T_known)      # 症状驱动，不看 Claim Plan
   -> CaseRecord            权威外壳
   -> NetworkContext        T̂_0 = f(η)                   # 只有明确的连接陈述才成边
-  -> [模型诊断] Scoping 调查并交接 -> Supervisor -> Verification Agent
-  -> [无模型且无显式计划] 返回 CREATED
-  -> [开发入口] 预置 Claim Plan -> Verification Agent
+  -> [模型诊断] Host 运行注册角色，Case 汇总正式结果或停止快照
+  -> [无模型] 返回 CREATED
 ```
 
 **为什么解释分成两步**
@@ -30,13 +29,10 @@ Agent 的输出永远只是候选：`TaskInterpretationProposal` 里没有授权
 **边界**
 
 - 入口（``anthill.entrypoints``）不判断任何 RCA 语义，只调用 `start()`；
-- 解释、授权、Scope、预算与委派签发都在这里完成，不交给 Agent 或 CLI 参数；
-- 初始范围非就绪（`DISCOVERY_REQUIRED` / `BLOCKED`）时，显式验证计划不得直接执行；
-- 初始化时只从 $\eta$ 的连接陈述派生局部网络关系，派生不出的陈述记为缺口。
+- 入口核对用户输入，Host 核定授权、预算和委派；Case 负责装配与生命周期；
+- Topology 从报告的连接陈述建立初始关系，未能推导的线索保留为缺口；
 - 不部署、不重建、不销毁拓扑，只连接已经运行的实验；
-- 不伪造 L5 结论：没有 `DiagnosisDecisionProposal`，所以即使 Goal 已回答，
-  Case 状态也按 `ABSTAINED` 记录（保留最具体可信的部分成果）；
-- 没有配置诊断 Agent 或 Claim Plan 时完成初始化，结果记为 `CREATED`。
+- 没有配置诊断模型时只初始化，不能把执行失败当成 Agent 给出的结论。
 """
 
 from __future__ import annotations
@@ -51,81 +47,83 @@ from time import monotonic
 from pydantic import JsonValue
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.host import budget as resources, task_admission
-from anthill.entrypoints.input import freeze_task
-from anthill.host.budget import BudgetLedger
-from anthill.workbench.context_pack import build_context_pack
-from anthill.infrastructure.diagnosis_trace import (
-    DiagnosisTrace,
-    recover_diagnosis_trace,
-    runtime_source_identity,
-)
-from anthill.reasoning.epistemic_recovery import recover_epistemic_projection
-from anthill.entrypoints.interpretation import (
-    draft_interpretation,
-)
-from anthill.network.inventory import attested_inventory
 from anthill.case.lifecycle import run_diagnosis
-from anthill.host.scoping_budget import (
-    DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits,
-)
-from anthill.host.verification_host import open_verification
-from anthill.host.permissions import ReadPermissionPolicy
-from anthill.host.policy import (
-    HostPolicy,
-)
-from anthill.entrypoints.presentation import render_task_initialization
-from anthill.host.scope import initialize_scope
-from anthill.infrastructure.storage.diagnosis import persist_initial
-from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.case import CaseRecord, TaskContract
+from anthill.contracts.case import CaseRecord
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import ContractViolation
+from anthill.contracts.scopes import InvestigationScope
+from anthill.entrypoints.input import freeze_task
+from anthill.entrypoints.interpretation import (
+    draft_interpretation,
+)
+from anthill.entrypoints.presentation import render_task_initialization
+from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.host import budget as resources
+from anthill.host import task_admission
+from anthill.host.budget import BudgetLedger
+from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.policy import (
+    HostPolicy,
+)
+from anthill.host.scope import initialize_scope
+from anthill.host.scoping_budget import (
+    DELEGATED_SCOPING_LIMITS,
+    INITIAL_SCOPING_LIMITS,
+    RESEARCH_SCOPING_LIMITS,
+    ScopingLimits,
+)
 from anthill.host.structured import (
     CASE_MODEL_CALL_LIMIT,
     CASE_MODEL_SECONDS,
     MeteredStructuredModel,
     StructuredModel,
 )
-from anthill.evidence.ledger import InMemoryEvidenceLedger
+from anthill.host.verification_host import open_verification
+from anthill.infrastructure.diagnosis_trace import (
+    DiagnosisTrace,
+    recover_diagnosis_trace,
+    runtime_source_identity,
+)
+from anthill.infrastructure.storage.diagnosis import persist_initial
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.network.capabilities import (
     CapabilityRegistry,
     containerlab_capabilities,
 )
-from anthill.topology.pool import (
-    TopologyPool,
-)
-from anthill.network.environment import ConnectedNetwork, DiagnosisEnvironment
 from anthill.network.derivation import (
     DerivationGap,
-    RelationDerivation,
-    relations_from_reported_context,
 )
+from anthill.network.environment import ConnectedNetwork, DiagnosisEnvironment
 from anthill.network.frr import (
     CONFIG_PARSER_VERSION,
     PARSER_VERSION,
     VRRP_PARSER_VERSION,
 )
+from anthill.network.inventory import attested_inventory
 from anthill.network.raw_outputs import RawOutputStore
+from anthill.reasoning.epistemic_recovery import recover_epistemic_projection
+from anthill.topology.ingestion import initial_topology
+from anthill.topology.pool import (
+    TopologyPool,
+)
+from anthill.workbench.context_pack import build_context_pack, initial_context
 
 
 class VerificationCaseApplication:
-    r"""装配初始化、模型驱动诊断或开发用预置计划验证。
+    r"""装配初始化、模型驱动的诊断和结果恢复。
 
     Attributes:
         environment: 已部署实验的接入配置（从 ``.env`` 读出）。
-        plans: 开发用验证提案序列，可空。模型诊断由 General Diagnosis 产出 Goal。
         host_policy: 可信 Host 授权基线；默认使用个人实验环境的显式假设
             （已部署节点全部只读）。
         quotas: 单个委派的局部预算配额。
         wall_time_seconds: 单个委派的墙钟时限。
         max_rounds: Verifier 的最大规划轮数。
         domain_store: SQLite 仓储。提供时保存初始化、调查和验证的领域状态。
-        initial_scoping: 模型诊断前的自主调查上限。None 表示跳过该轮调查。
+        scoping_only: 仅执行初始范围调查，不继续启动一般诊断。
     """
 
     def __init__(
@@ -208,20 +206,19 @@ class VerificationCaseApplication:
     async def _start(
         self, command: StartDiagnosisCommand, raw_outputs: RawOutputStore,
     ) -> CaseRunResult:
-        r"""解释任务、核定授权、建立范围，再（可选）委派一次 Goal 验证。
+        r"""装配一次诊断，或仅创建已核定范围的 Case。
 
         Args:
             command: 操作者请求；其中的设备只是“希望读取”，不是授权。
 
         Returns:
-            已完成的结果。没有验证计划时 `status` 为 `CREATED`（只完成初始化）；
-            有验证计划但没有 L5 结论时 `status` 为 `ABSTAINED`。
+            未配置模型时为 CREATED；否则返回本次诊断的正式结果或停止快照。
 
         Raises:
             TaskInterpretationError: 确定性解释与 Scoping Agent 都没有给出症状。
             LabConfigurationError: ``.env`` 缺项、Engine 不可达或实验未部署。
             PermissionDenied: 请求的设备不在运行时节点清单中，或策略核定后无可用授权。
-            ContractViolation: 计划无法映射为已授权范围内的调查目标。
+            ContractViolation: 不能安全核定用户给出的限制。
         """
         # 1. 确定性解释先跑：它是纯函数，不依赖实验连接，也允许症状为空。
         draft = draft_interpretation(command.question)
@@ -275,16 +272,16 @@ class VerificationCaseApplication:
         )
 
         # 7. 初始范围来自 TaskContract，不依赖任何预设 Claim Plan。
-        scope, case = self._initialize_scope(
-            task=task, command=command, session=session
+        scope = initialize_scope(
+            task=task, case_id=command.case_id, known_topology=session.topology.devices,
+            protocol_domains=command.protocol_domains,
         )
-        network_context, relation_derivation = self._initial_topology(
-            case=case, task=task, session=session
-        )
-        context = self._context(session, sorted(policy.readable_devices))
+        case = CaseRecord(case_id=command.case_id, task=task)
+        network_context, network_gaps = initial_topology(case, known_devices=session.topology.devices)
+        snapshot = session.snapshot
         epochs = ContextEpochs(
-            config_epoch=context.get("config_epoch"), state_epoch=context.get("state_epoch")
-        )
+            config_epoch=snapshot.config_epoch, state_epoch=snapshot.state_epoch,
+        ) if snapshot is not None else ContextEpochs()
 
         # 8. 交付初始 Case，配置模型时启动诊断。
         return await self._initial_result(
@@ -293,11 +290,9 @@ class VerificationCaseApplication:
             network_context=network_context,
             session=session,
             capabilities=capabilities,
-            task=task,
             notes=notes,
-            context=context,
             epochs=epochs,
-            network_gaps=relation_derivation.gaps,
+            network_gaps=network_gaps,
             model=model,
             trace=trace,
             case_budget=case_budget,
@@ -324,42 +319,6 @@ class VerificationCaseApplication:
 
         return await to_thread(recover_diagnosis_trace, store, case_id, project=project)
 
-    def _initialize_scope(
-        self,
-        *,
-        task: TaskContract,
-        command: StartDiagnosisCommand,
-        session: ConnectedNetwork,
-    ) -> tuple[InvestigationScope, CaseRecord]:
-        r"""由 $g,\eta,\pi$ 建立初始范围，并生成 Case 外壳。
-
-        范围只由症状、已报告上下文、授权与已部署节点清单决定；就绪与否在这里定下，
-        调用方不得在非就绪时补一个“全部可读设备”的退化范围。
-        """
-        scope = initialize_scope(
-            task=task,
-            case_id=command.case_id,
-            known_topology=session.topology.devices,
-            protocol_domains=command.protocol_domains,
-        )
-        return scope, CaseRecord(case_id=command.case_id, task=task)
-
-    def _initial_topology(
-        self,
-        *,
-        case: CaseRecord,
-        task: TaskContract,
-        session: ConnectedNetwork,
-    ) -> tuple[TopologyPool, RelationDerivation]:
-        """Build topology from reported connections with their original provenance."""
-        relation_derivation = relations_from_reported_context(
-            case_id=case.case_id,
-            reported_context=task.reported_context,
-            known_devices=session.topology.devices,
-        )
-        network_context = TopologyPool(case_id=case.case_id).ingest(relation_derivation.relations)
-        return network_context, relation_derivation
-
     async def _initial_result(
         self,
         *,
@@ -368,9 +327,7 @@ class VerificationCaseApplication:
         network_context: TopologyPool,
         session: ConnectedNetwork,
         capabilities: CapabilityRegistry,
-        task: TaskContract,
         notes: Sequence[str],
-        context: Mapping[str, str],
         epochs: ContextEpochs,
         network_gaps: Sequence[DerivationGap],
         model: StructuredModel | None,
@@ -440,9 +397,9 @@ class VerificationCaseApplication:
             status=CaseStatus.CREATED,
             diagnosis_ref=None,
             rendered_answer=render_task_initialization(
-                task=task,
+                task=case.task,
                 scope=scope,
-                context=context,
+                context=initial_context(lab=session.topology.lab_name, task=case.task, epochs=epochs),
                 notes=notes,
                 network_context=network_context,
                 network_gaps=network_gaps,
@@ -459,16 +416,3 @@ class VerificationCaseApplication:
                 epochs=epochs,
             ),
         )
-
-
-    @staticmethod
-    def _context(session: ConnectedNetwork, devices: list[str]) -> dict[str, str]:
-        r"""收集只用于展示的接入上下文（不参与判定）。"""
-        context = {
-            "lab": session.topology.lab_name,
-            "devices": ",".join(devices),
-        }
-        if session.snapshot is not None:
-            context["config_epoch"] = session.snapshot.config_epoch
-            context["state_epoch"] = session.snapshot.state_epoch
-        return context

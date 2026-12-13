@@ -2,12 +2,24 @@
 
 from collections.abc import Callable, Collection, Sequence
 
+from anthill.contracts.case import CaseRecord
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import RelationInput
 from anthill.network.cli_topology import source_locator
+from anthill.network.derivation import DerivationGap, relations_from_reported_context
 from anthill.topology.pool import ObservedAttributes, TopologyPool
 from anthill.topology.query import material_anchor
+
+
+def initial_topology(
+    case: CaseRecord, *, known_devices: Collection[str],
+) -> tuple[TopologyPool, tuple[DerivationGap, ...]]:
+    """Initialize from reported connections without converting gaps into relations."""
+    derived = relations_from_reported_context(
+        case_id=case.case_id, reported_context=case.task.reported_context, known_devices=known_devices,
+    )
+    return TopologyPool(case_id=case.case_id).ingest(derived.relations), derived.gaps
 
 
 def ingest_observation(

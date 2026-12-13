@@ -35,7 +35,7 @@ from anthill.contracts.context_pack import (
     SkillLoadFeedback,
 )
 from anthill.contracts.enums import EvidenceOrigin
-from anthill.contracts.errors import ContractViolation, UnsupportedCapability
+from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.network import READ_CLI
@@ -49,7 +49,7 @@ from anthill.evidence.ledger import source_observation_ids
 from anthill.evidence.selection import (
     ContextPackEvidence, _capability_for, _epoch_match, _evidence_matches, _normalized, _select_evidence,
 )
-from anthill.network.capabilities import CapabilityRegistry, ReadCapability, capability_parameters
+from anthill.network.capabilities import CapabilityRegistry, capability_parameters
 from anthill.topology.conflicts import _has_relation_conflict
 from anthill.topology.pool import TopologyPool
 from anthill.topology.query import (
@@ -66,6 +66,16 @@ EVIDENCE_DETAIL_LIMIT = 200
 _CONNECTION_RELATIONS = {
     "ROUTE_NEXT_HOP", "PHYSICAL_LINK", "NEIGHBOR_REPORTED", "REFERENCE_BINDING", "REPORTED_CONNECTIVITY",
 }
+
+
+def initial_context(*, lab: str, task: TaskContract, epochs: ContextEpochs) -> dict[str, str]:
+    """Render authorized devices and already-bound epochs, never provide authority."""
+    context = {"lab": lab, "devices": ",".join(sorted(task.readable_devices))}
+    if epochs.config_epoch is not None:
+        context["config_epoch"] = epochs.config_epoch
+    if epochs.state_epoch is not None:
+        context["state_epoch"] = epochs.state_epoch
+    return context
 
 
 def build_context_pack(
