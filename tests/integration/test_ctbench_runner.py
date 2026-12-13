@@ -129,6 +129,13 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
         context = json.loads(wire["messages"][-1]["content"])
         if "instance_handle" in context:
             assert "static CTBench captures" in wire["messages"][0]["content"]
+            assert "CANCEL" in wire["messages"][0]["content"]
+            tools = {entry["function"]["name"]: entry["function"]["parameters"]
+                     for entry in wire["tools"]}
+            assert tools["cancel"]["required"] == ["request_id"]
+            assert set(tools["cancel"]["properties"]) == {"request_id"}
+            assert not tools["cancel"]["additionalProperties"]
+            assert tools["report"]["required"] == ["request_id", "content"]
             name = "wait"
         else:
             name = "interpret_task"

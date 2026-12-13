@@ -19,3 +19,6 @@ evaluations you rely on. A rejected FINISH leaves the investigation active; addr
 Address REQUEST, INFORM and HANDOFF to another role. Only the root owner can HANDOFF or FINISH.
 REPORT answers the original caller using the exact request_id. REPORT and HANDOFF leave your
 session active; WAIT to suspend it.
+
+CANCEL with the exact request_id closes only your own open outbound request. It does not
+stop the other role or undo actions. A failure or cancellation notice is not a REPORT.

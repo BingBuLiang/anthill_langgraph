@@ -5,6 +5,7 @@ PARAMETERS = {
     "report": ("request_id", "content", "references"),
     "inform": ("receiver", "content", "references"),
     "handoff": ("receiver", "content", "references"),
+    "cancel": ("request_id",),
     "wait": (),
     "finish": ("content", "references"),
 }
@@ -28,15 +29,16 @@ def validate_action(name: str, arguments: dict) -> dict:
 
 
 def resolve_receiver(name, arguments, *, capabilities, actor, relations):
-    """Role addresses are explicit. A REPORT gets its caller only from its open REQUEST."""
-    if name == "report":
+    """REPORT and CANCEL address the opposite endpoint of one open request."""
+    if name in {"report", "cancel"}:
         endpoints = relations.get(arguments["request_id"])
         if endpoints is None:
             raise ValueError("REQUEST_CLOSED")
         caller, callee = endpoints
-        if actor != callee:
+        sender, receiver = (callee, caller) if name == "report" else (caller, callee)
+        if actor != sender:
             raise ValueError("POLICY_DENIED")
-        return caller
+        return receiver
     target = arguments["receiver"]
     if target not in capabilities:
         raise ValueError("INVALID_TARGET")

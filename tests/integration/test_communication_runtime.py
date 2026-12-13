@@ -16,6 +16,7 @@ from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host import history, loop
 from anthill.host.dispatch import dispatch
 from anthill.host.resources import BudgetResource
+from anthill.infrastructure.agent_trajectory import export_agent_trajectory
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
 CASE = "case:offline"
@@ -876,3 +877,177 @@ async def test_t37_failed_inform_recipient_has_no_request_to_close(store):
         assert failure["actor"] == "worker" and failure["reason_code"] == "PROVIDER_ERROR"
         assert not any(e["kind"] == "closed" for e in journal)
         assert not journal_messages(tx, "REPORT") and not tx.relations(CASE)
+
+
+@pytest.mark.parametrize("report_first", [False, True])
+async def test_t35_only_caller_can_cancel_and_first_terminal_wins(store, report_first):
+    ids, reads = [], []
+    roles = AgentRoleRegistry([
+        role("origin"), role("worker", ("read",)), role("relay"),
+    ])
+
+    def read(tx, case, actor, args):
+        async def perform():
+            reads.append(actor)
+            return "recorded observation"
+
+        def commit(tx, value, error):
+            assert not error
+            tx.record(case, kind="observation", actor=actor, result=value)
+            return value
+
+        return perform, commit
+
+    def cancel(ref):
+        return "cancel", {"request_id": ref}
+
+    async def respond(ctx, n, wire):
+        actor = ctx["capability"]
+        if actor == "origin":
+            if n == 1:
+                return [ask(), ask(), handoff("relay")]
+            if n == 2:
+                assert ctx["owner"] == "relay"
+                assert ctx["outbound"] == ids[int(report_first):]
+                return [
+                    cancel("r:unknown"), ("cancel", {}),
+                    ("cancel", {"request_id": ids[0], "receiver": "worker"}),
+                    cancel(ids[0]), cancel(ids[0]), inform("worker"), WAIT,
+                ]
+            return [WAIT]
+        if actor == "relay":
+            return [cancel(ids[1]), WAIT] if n == 1 else [WAIT]
+        if n == 1:
+            ids.extend(ctx["inbound"])
+            return [cancel(ids[1]), ("read", {}), *([report(ids[0])] if report_first else []), WAIT]
+        assert n == 2 and ctx["inbound"] == [ids[1]]
+        notices = [item["system"] for item in ctx["events"] if "system" in item]
+        if report_first:
+            assert not notices
+        else:
+            [notice] = notices
+            assert notice == {
+                "kind": "closed", "actor": "origin", "request_id": ids[0],
+                "outcome": "CANCELLED", "reason_code": "CALLER_CANCELLED",
+            }
+        return [report(ids[0]), report(ids[1]), WAIT]
+
+    schema = {"type": "function", "function": {"name": "read", "parameters": {}}}
+    await run(store, respond, roles=roles, tools={"read": (schema, read, "external")})
+    assert reads == ["worker"]
+    with SQLiteDomainStore(store.path).transaction() as tx:
+        log = tx.diagnosis_events(CASE)
+        assert tx.execution(CASE)[0] == "relay"
+        assert not tx.relations(CASE) and len(tx.instances(CASE)) == 3
+        [observation] = [e for e in log if e["kind"] == "observation"]
+        assert observation["result"] == "recorded observation"
+        closed = [e for e in log if e["kind"] == "closed"]
+        assert [e["request_id"] for e in closed] == ids
+        assert [e["outcome"] for e in closed] == [
+            "REPORTED" if report_first else "CANCELLED", "REPORTED",
+        ]
+        assert len(journal_messages(tx, "REPORT")) == 1 + report_first
+        assert [e.get("reason_code", e["outcome"]) for e in actions(log, "cancel")] == [
+            "POLICY_DENIED", "POLICY_DENIED", "REQUEST_CLOSED", "INVALID_ACTION",
+            "INVALID_ACTION", "REQUEST_CLOSED" if report_first else "ACCEPTED", "REQUEST_CLOSED",
+        ]
+        assert actions(log, "report")[-2]["reason_code"] == "REQUEST_CLOSED"
+        for event in actions(log, "cancel") + actions(log, "report"):
+            assert dispatch(tx, CASE, event["turn"], event["ordinal"], roles=None,
+                            authorize=None, resolve=None) == event
+        assert tx.diagnosis_events(CASE) == log
+
+
+@pytest.mark.parametrize("crash", ["before_commit", "after_commit"])
+async def test_t37_direct_failures_and_cancellations_only_then_reject_done_after_restart(
+    store, monkeypatch, crash,
+):
+    roles = AgentRoleRegistry(map(role, ("origin", "review", "worker", "peer")))
+
+    async def respond(ctx, n, wire):
+        if ctx["capability"] == "origin":
+            return [inform("review"), ask(), ask("peer"), WAIT]
+        if ctx["capability"] == "review":
+            return [ask(), WAIT]
+        if ctx["capability"] == "peer":
+            assert len(ctx["inbound"]) == 3
+            return [ask("review"), inform("worker", "Not confirmed."), WAIT]
+        assert len(ctx["inbound"]) == 2
+        return [ask("peer"), ask("peer")] if n == 1 else None
+
+    enqueue, cleanup = DomainTransaction.enqueue, loop.drain_cleanup
+
+    def interrupt_notice(tx, case, recipient, sequence):
+        enqueue(tx, case, recipient, sequence)
+        if tx.diagnosis_event(case, sequence).get("outcome") == "CANCELLED":
+            raise RuntimeError("during direct cleanup")
+
+    def interrupt_after(tx, case):
+        if tx.instances(case).get("worker", {}).get("status") == "DONE":
+            raise RuntimeError("after direct cleanup")
+        cleanup(tx, case)
+
+    with monkeypatch.context() as fault:
+        if crash == "before_commit":
+            fault.setattr(DomainTransaction, "enqueue", interrupt_notice)
+        else:
+            fault.setattr(loop, "drain_cleanup", interrupt_after)
+        with pytest.raises(RuntimeError, match="direct cleanup"):
+            await run(store, respond, roles=roles)
+
+    reopened = SQLiteDomainStore(store.path)
+    rows, opened, log, _ = snapshot(reopened)
+    if crash == "before_commit":
+        assert rows["worker"]["status"] == "RUNNING" and len(opened) == 6
+        assert not any(e["kind"] in {"agent_failed", "closed"} for e in log)
+    else:
+        assert rows["worker"]["status"] == "DONE"
+        assert all(rows[role_id]["status"] == "RUNNING" for role_id in ("origin", "review", "peer"))
+        assert set(opened.values()) == {("origin", "peer"), ("peer", "review")}
+
+    async def resume(ctx, n, wire):
+        actor = ctx["capability"]
+        assert actor != "worker" and ctx["owner"] == "origin"
+        if actor == "origin" and n == 1:
+            return [ask(), inform("worker"), handoff("worker"), WAIT]
+        if actor in {"peer", "review"} and n == 1:
+            [live] = ctx["inbound"]
+            return [report(live), WAIT]
+        return [WAIT]
+
+    _, wires = await run(reopened, resume, roles=roles, recover=True)
+    notices = [(ctx["capability"], item["system"]) for ctx in wires for item in ctx["events"]
+               if item.get("system", {}).get("kind") == "closed"]
+    assert Counter((role_id, e["outcome"]) for role_id, e in notices) == {
+        ("origin", "FAILED"): 1, ("review", "FAILED"): 1, ("peer", "CANCELLED"): 2,
+    }
+    with SQLiteDomainStore(store.path).transaction() as tx:
+        journal = tx.diagnosis_events(CASE)
+        failures = [e for e in journal if e["kind"] == "agent_failed"]
+        expected = "PROVIDER_ERROR" if crash == "after_commit" else "PROVIDER_INTERRUPTED"
+        assert failures == [{"kind": "agent_failed", "actor": "worker", "reason_code": expected}]
+        trace = export_agent_trajectory(store.path.parent, CASE, journal).with_suffix(".json")
+        [step] = [e for e in json.loads(trace.read_text())["events"] if e["kind"] == "agent_failed"]
+        assert step["role"] == "worker" and expected in step["detail"]
+        assert len({event["request_id"] for _, event in notices}) == 4
+        for recipient, notice in notices:
+            assert notice["actor"] == "worker" and notice["reason_code"] == expected
+            request = tx.message(CASE, notice["request_id"])
+            assert request["sender" if notice["outcome"] == "FAILED" else "receiver"] == recipient
+            assert "message_id" not in notice
+            assert sum(event == notice for _, event in tx.confirmed(CASE, recipient)) == 1
+        assert sum(e["kind"] == "closed" for e in journal) == 6
+        assert len(journal_messages(tx, "REPORT")) == 2
+        assert not tx.relations(CASE) and tx.handoff_count(CASE) == 0
+        assert set(tx.instances(CASE)) == set(roles.ids()) and tx.execution(CASE)[0] == "origin"
+        [(_, pending)] = tx.pending(CASE, "worker")
+        assert tx.message(CASE, pending["message_id"])["content"] == "Not confirmed."
+        denied = [e for e in journal if e.get("outcome") == "REJECTED"]
+        assert [e["name"] for e in denied] == ["request", "inform", "handoff"]
+        for event in denied:
+            assert event["reason_code"] == "TARGET_UNAVAILABLE"
+            assert dispatch(tx, CASE, event["turn"], event["ordinal"], roles=None,
+                            authorize=None, resolve=None) == event
+        assert tx.diagnosis_events(CASE) == journal
+    _, again = await run(SQLiteDomainStore(store.path), resume, roles=roles, recover=True)
+    assert not again and snapshot(reopened)[2] == journal

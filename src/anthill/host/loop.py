@@ -45,7 +45,7 @@ def _quiescence(tx, case_id, owner, limits):
         if event["kind"] == "action" and (
             event["outcome"] == "EXECUTED"
             or event["outcome"] == "ACCEPTED"
-            and event["name"] in {"request", "report", "inform", "handoff"}
+            and event["name"] in {"request", "report", "inform", "handoff", "cancel"}
         ):
             break
     sequence = tx.record(

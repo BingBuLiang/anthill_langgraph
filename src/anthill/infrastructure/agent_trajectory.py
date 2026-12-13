@@ -11,7 +11,7 @@ from anthill.infrastructure.export_files import serialize, write_atomic
 TRACE_STEM = "multi_agent_trace"
 EVENT_KINDS = frozenset({
     "initialized", "started", "invoked", "delivery", "action", "sent", "closed",
-    "quiescence", "late_return", "retry", "independent_evaluation", "finished", "stopped",
+    "agent_failed", "quiescence", "late_return", "retry", "independent_evaluation", "finished", "stopped",
 })
 
 

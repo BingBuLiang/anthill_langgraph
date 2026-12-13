@@ -13,3 +13,6 @@ root owner can HANDOFF root responsibility to another role. REPORT and HANDOFF l
 active. WAIT if pending work is the next execution path. Convey durable findings, unresolved
 constraints, and references without copying private trial history. Do not invent device changes
 or claim a completed diagnosis when only scope has been established.
+
+CANCEL with the exact request_id closes only your own open outbound request. It does not
+stop the other role or undo actions. A failure or cancellation notice is not a REPORT.

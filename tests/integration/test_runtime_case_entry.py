@@ -66,14 +66,17 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
             wires.append(context)
             counts[capability] += 1
             if capability == SCOPING:
-                if context["inbound"]:
+                if context["inbound"] or counts[SCOPING] > 1:
                     name, args = "wait", {}
                 else:
                     name, args = "handoff", {"receiver": GENERAL, "content": "Continue inspection."}
             else:
                 assert capability == GENERAL
-                if interruption == "terminal" and counts[GENERAL] == 1:
+                if interruption in {"terminal", "cancel"} and counts[GENERAL] == 1:
                     name, args = "request", {"receiver": SCOPING, "content": "Review the draft."}
+                elif interruption == "cancel" and counts[GENERAL] == 2:
+                    [request_id] = context["outbound"]
+                    name, args = "cancel", {"request_id": request_id}
                 elif conclude and counts[GENERAL] == 1 + (interruption == "terminal"):
                     name, args = "propose_result", {
                         "kind": "ABSTAIN",
@@ -91,7 +94,7 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
             # Preserve deterministic interpretation when the fixture needs only advisory hints.
             name, args = "interpret_task", {}
         actions = [(name, args)]
-        if context.get("capability") == SCOPING and not context["inbound"]:
+        if name == "handoff":
             actions.append(("wait", {}))
         return httpx.Response(200, json={
             "id": "offline", "model": "mock", "object": "chat.completion", "created": 1,
@@ -132,11 +135,15 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
 
                 def fail_after_commit(self, case_id, turn):
                     end(self, case_id, turn)
+                    if interruption == "cancel" and any(
+                        e["name"] == "cancel" for e in self.actions(case_id, turn)
+                    ):
+                        raise RuntimeError("interrupted around cancel commit")
                     if interruption == "after" or self.get(case_id).status == "ABSTAINED":
                         raise RuntimeError("interrupted around handoff commit")
 
                 fault.setattr(DomainTransaction, "end_turn", fail_after_commit)
-            with pytest.raises(RuntimeError, match="interrupted around handoff commit"):
+            with pytest.raises(RuntimeError, match="interrupted around (handoff|cancel) commit"):
                 cli.main(args)
         with SQLiteDomainStore(state, read_only=True).transaction(write=False) as tx:
             assert tx.handoff_count(CASE) == int(interruption != "before")
@@ -144,6 +151,10 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
             assert tx.get(CASE).status == expected
             if interruption == "terminal":
                 assert tx.relations(CASE)
+            if interruption == "cancel":
+                assert not tx.relations(CASE)
+                [(_, notice)] = tx.pending(CASE, SCOPING)
+                assert notice["outcome"] == "CANCELLED" and tx.instances(CASE)[GENERAL]["turn"]
         if interruption == "terminal":
             def forbidden(*args, **kwargs):
                 pytest.fail("Terminal cleanup must not instantiate any live backend")
@@ -247,3 +258,25 @@ def test_cli_recovers_terminal_cleanup_without_lab_or_provider(monkeypatch, tmp_
                    for row in tx.instances(CASE).values())
         assert sum(event["kind"] == "finished" for event in tx.diagnosis_events(CASE)) == 1
         assert set(tx.instances(CASE)) == {SCOPING, GENERAL}
+
+
+def test_t35_cli_recovers_cancel_and_replays_single_system_receipt(monkeypatch, tmp_path, capsys):
+    path, result, wires = _run(monkeypatch, tmp_path, capsys, interruption="cancel")
+    assert result["termination"]["reason_code"] == "GLOBAL_QUIESCENCE"
+    [receipt] = [e["system"] for w in wires if w["capability"] == SCOPING
+                 for e in w["events"] if "system" in e]
+    assert receipt["outcome"] == "CANCELLED" and receipt["reason_code"] == "CALLER_CANCELLED"
+    assert cli.main(["resume", "--diagnosis", "--case-id", CASE, "--state-db", str(path)]) == 0
+    replay = json.loads(capsys.readouterr().out)
+    assert replay["checkpoint_status"] == "COMPLETE" and not replay["open_requests"]
+    assert [m["primitive"] for m in replay["messages"]] == ["HANDOFF", "REQUEST"]
+    assert receipt["request_id"] == replay["messages"][1]["message_id"]
+    assert [e for e in replay["events"] if e["kind"] == "closed"] == [receipt]
+    [action] = [e for e in replay["events"] if e.get("name") == "cancel"]
+    assert action["outcome"] == "ACCEPTED"
+    seq = replay["events"].index(receipt) + 1
+    assert sum(seq in e["confirmed"] for e in replay["deliveries"] if e["recipient"] == SCOPING) == 1
+    assert cli.main(["resume", "--export-graphs", "--case-id", CASE, "--state-db", str(path)]) == 0
+    trace = json.loads((tmp_path / "multi_agent_trace.json").read_text())
+    [step] = [row for row in trace["events"] if row["kind"] == "closed"]
+    assert step["source_sequence"] == seq and "CALLER_CANCELLED" in step["detail"]

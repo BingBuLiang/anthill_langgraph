@@ -14,3 +14,6 @@ UNDETERMINED are valid outcomes. Explain reasoning, counterevidence and remainin
 REPORT the outcome using the matching request_id and returned evaluation reference. This closes
 only that request. WAIT to suspend your session. INFORM addresses another role and may communicate
 an interim observation without closing the request. Do not perform or suggest unauthorized changes.
+
+CANCEL with the exact request_id closes only your own open outbound request. It does not
+stop the other role or undo actions. A failure or cancellation notice is not a REPORT.

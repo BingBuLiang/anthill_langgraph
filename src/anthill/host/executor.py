@@ -152,7 +152,7 @@ def runtime_hooks(
         return pin if pin in material_delivered(tx, case_id, actor) else None
 
     def authorize(tx, case_id, actor, op, target):
-        if op in {"start", "discover", "invoke", "request", "handoff", "inform", "report"}:
+        if op in {"start", "discover", "invoke", "request", "handoff", "inform", "report", "cancel"}:
             return target in registered
         if op == "disclose":
             ref = target[1]
@@ -515,7 +515,7 @@ def runtime_hooks(
                     }).model_dump(mode="json")
 
                 return load, commit_reuse
-        admitted = AdmittedDiagnosisRead(request=request, gateway=gateway, observations=observations)
+        admitted = AdmittedDiagnosisRead(request=request, gateway=gateway)
         reservation = reservation_key(case_id, request_id)
         _reserve(tx, case_id, {BudgetResource.NETWORK_READ: 1}, reservation)
         async def run():

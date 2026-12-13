@@ -215,6 +215,7 @@ async def diagnose(
         "missing",
         "wrong_target",
         "undelivered",
+        "cancelled",
         "uncited",
         "invalidated",
         "partial_sum",
@@ -296,6 +297,10 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                 if scenario == "unauthorized":
                     return [WAIT]
                 assert refs and len(ctx["events"]) == 1, ctx["events"]
+                if scenario == "cancelled":
+                    [request_id] = ctx["outbound"]
+                    assert not ctx["workbench"]["evaluations"]
+                    return [proposal(targets[0], refs), ("cancel", {"request_id": request_id})]
                 if scenario == "stale":
                     return [
                         (
@@ -348,6 +353,16 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                     assert ctx["outbound"], "Rejected FINISH did not preserve the open request"
             return [WAIT]
 
+        if scenario == "cancelled" and n == 4:
+            assert cap == HVA and not ctx["inbound"]
+            [notice] = ctx["events"]
+            assert notice["system"]["outcome"] == "CANCELLED"
+            request_id = notice["system"]["request_id"]
+            return [
+                ("report", {"request_id": request_id, "content": "Too late.", "references": refs}),
+                evaluate(request_id, verdict, "New assessment after cancellation."),
+                WAIT,
+            ]
         assert cap == HVA and ctx["inbound"]
         if n == 1:
             assert ctx["events"][0]["message"]["references"] == [targets[0]]
@@ -382,7 +397,7 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
                 return [WAIT]
             assert all(e["outcome"] == "EXECUTED" for e in feedback), feedback
             refs.extend(e["result"]["evaluation_ref"] for e in feedback)
-            if scenario == "undelivered":
+            if scenario in {"undelivered", "cancelled"}:
                 return [("inform", {"receiver": GDA, "content": "Progress only."}), WAIT]
             return [
                 (
@@ -419,13 +434,21 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
             assert not reviews and not any(e["name"] == "report" for e in actions)
         else:
             assert all(
-                evaluation_delivered(tx, CASE, root, ref) == (scenario != "undelivered")
+                evaluation_delivered(tx, CASE, root, ref) == (scenario not in {"undelivered", "cancelled"})
                 for ref in refs
             )
             [finish] = [e for e in actions if e["name"] == "finish"]
             assert finish["outcome"] == (
                 "ACCEPTED" if scenario in {"full", "missing"} else "REJECTED"
             ), finish
+        if scenario == "cancelled":
+            [review] = reviews
+            [closed] = [e for e in log if e["kind"] == "closed"]
+            assert closed["request_id"] == review["request_id"] and closed["outcome"] == "CANCELLED"
+            assert [e.get("reason_code") for e in actions if e["name"] == "report"] == ["REQUEST_CLOSED"]
+            assert [e.get("reason_code") for e in actions if e["name"] == "evaluate_independently"] == [
+                None, "EVALUATION_REQUIRES_FORMAL_REQUEST",
+            ]
         if scenario in {"full", "missing"}:
             assert case.status == CaseStatus.COMPLETED
             assert case.diagnosis_result.proposal.evaluation_refs == tuple(refs)

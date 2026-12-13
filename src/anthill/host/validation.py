@@ -4,8 +4,6 @@ import re
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.host.exceptions import ModelCallFailed
-
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,48}$")
 _SAFE_TAG_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,48}$")
 _CUSTOM_PREFIXES = (
@@ -304,13 +302,3 @@ def schema_issue(
         "message": message,
         "retryable": True,
     }
-
-
-def invalid_output(detail: tuple[dict[str, JsonValue], ...]) -> ModelCallFailed:
-    summary = ", ".join(f"{item['field_path']}:{item['error_type']}" for item in detail)
-    return ModelCallFailed(
-        f"INVALID_MODEL_OUTPUT: {summary}",
-        detail=detail, stage="MODEL_SCHEMA_VALIDATION",
-        retryable=bool(detail) and all(item.get("retryable") is True for item in detail),
-        code="INVALID_MODEL_OUTPUT",
-    )

@@ -38,10 +38,13 @@ def start(tx, case_id, root, roles, authorize, limits, quotas, *, budget=None):
     return actor
 
 
-def _close(tx, case_id, actor, request, caller, **outcome):
-    tx.close_request(case_id, request, actor)
-    seq = tx.record(case_id, kind="closed", actor=actor, request_id=request, **outcome)
-    tx.enqueue(case_id, caller, seq)
+def _close(tx, case_id, actor, request, recipient, *, outcome, **detail):
+    """Close once against the original callee; only REPORT carries an Agent message."""
+    callee = recipient if outcome == "CANCELLED" else actor
+    tx.close_request(case_id, request, callee)
+    seq = tx.record(case_id, kind="closed", actor=actor, request_id=request,
+                    outcome=outcome, **detail)
+    tx.enqueue(case_id, recipient, seq)
 
 
 def terminate(tx, case_id, actor, reason):
@@ -62,6 +65,8 @@ def terminate(tx, case_id, actor, reason):
     for ref, (caller, callee) in tx.relations(case_id).items():
         if callee == actor:
             _close(tx, case_id, actor, ref, caller, outcome="FAILED", reason_code=reason)
+        elif caller == actor:
+            _close(tx, case_id, actor, ref, callee, outcome="CANCELLED", reason_code=reason)
 
 
 def drain_cleanup(tx, case_id):
@@ -118,22 +123,26 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, validate_re
         raise ValueError("POLICY_DENIED")
     if not authorize(tx, case_id, actor, name, target):
         raise ValueError("POLICY_DENIED")
+    row = tx.instances(case_id).get(target)
+    if row is not None and row["status"] == "DONE":
+        raise ValueError("TARGET_UNAVAILABLE")
+    request = args.get("request_id")
+    if name == "cancel":
+        _close(tx, case_id, actor, request, target,
+               outcome="CANCELLED", reason_code="CALLER_CANCELLED")
+        return {"request_id": request}
     pins = _pins(tx, case_id, actor, args, resolve)
     if not all(authorize(tx, case_id, actor, "disclose", (target, pin)) for pin in pins):
         raise ValueError("REFERENCE_DENIED")
-    request = args.get("request_id")
     if name == "report":
         if not any(event.get("message_id") == request for _, event in tx.confirmed(case_id, actor)):
             raise ValueError("REQUEST_NOT_DELIVERED")
         if validate_report is not None:
             validate_report(tx, case_id, actor, request, pins)
 
-    row = tx.instances(case_id).get(target)
     if row is None:
         definition = roles.get(target)
         tx.add_instance(case_id, target, fingerprint=definition.configuration_fingerprint)
-    elif row["status"] == "DONE":
-        raise ValueError("INVALID_TARGET")
     if not authorize(tx, case_id, target, "receive", actor):
         raise ValueError("POLICY_DENIED")
     if name == "handoff":
@@ -232,7 +241,7 @@ def dispatch(
         code = str(error)
         if code not in {
             "INVALID_ACTION", "INVALID_TARGET", "REQUEST_CLOSED", "POLICY_DENIED",
-            "REFERENCE_DENIED", "REQUEST_NOT_DELIVERED", "SELF_TARGET",
+            "REFERENCE_DENIED", "REQUEST_NOT_DELIVERED", "SELF_TARGET", "TARGET_UNAVAILABLE",
         }:
             code = "INVALID_ACTION"
         feedback = {"outcome": "REJECTED", "reason_code": code}
