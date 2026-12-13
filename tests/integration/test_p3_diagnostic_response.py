@@ -486,9 +486,9 @@ async def test_admission_feedback_preserves_investigation(tmp_path, monkeypatch,
     original = results.admit_response
     attempts = []
 
-    def reject(projector, turn, **kwargs):
-        if turn.action.kind == "ABSTAIN":
-            return original(projector, turn, **kwargs)
+    def reject(projector, action, **kwargs):
+        if action.kind == "ABSTAIN":
+            return original(projector, action, **kwargs)
         failures = [{"field": "basis", "code": "FIXTURE_" + owner, "message": owner,
                      "responsibility": owner, "blocked": True} for owner in owners]
         return None, {"stage": "HOST_ADMISSION", "reason": "Controlled rejection",

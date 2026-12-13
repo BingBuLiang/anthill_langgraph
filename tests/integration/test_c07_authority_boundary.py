@@ -82,9 +82,9 @@ async def test_c07_refutation_authority_is_not_the_recipient_view(tmp_path, monk
                     session.case.case_id, f"ev:{observation}:raw-cli", "C07 fixture invalidated its source",
                 )
 
-    def inspect_complete_admission(projector, turn, **kwargs):
-        candidate, issue = original_admit(projector, turn, **kwargs)
-        if turn.action.kind == "CONCLUDE":
+    def inspect_complete_admission(projector, action, **kwargs):
+        candidate, issue = original_admit(projector, action, **kwargs)
+        if action.kind == "CONCLUDE":
             session = projector.session
             with session.store.transaction(write=False) as tx:
                 _, ledger = tx.budget(session.case.case_id, "VERIFICATION")
