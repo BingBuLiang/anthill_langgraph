@@ -27,7 +27,7 @@ r"""Step 2-a：设备运行配置读取能力（READ_DEVICE_CONFIG）。
 
 import pytest
 
-from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.contracts.case import DiagnosisGoal, ReportedSymptom, TaskContract
 from anthill.contracts.enums import (
     ConfigSection,

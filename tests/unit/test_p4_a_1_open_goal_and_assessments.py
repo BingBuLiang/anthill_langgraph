@@ -9,12 +9,12 @@ import pytest
 from pydantic import BaseModel
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.budget import BudgetLedger
-from anthill.case.orchestration.verification_admission import (
+from anthill.host.budget import BudgetLedger
+from anthill.host.grants import (
     issue_verification_assignment,
 )
-from anthill.case.orchestration.verification_host import VerificationHost
-from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.host.verification_host import VerificationHost
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
 from anthill.contracts.context_pack import (
     ContextEpochs,

@@ -6,9 +6,10 @@ from re import fullmatch
 
 from pydantic import JsonValue
 
-from anthill.diagnosis.agents.turns import RoleSession, run_agent_turns
+from anthill.host.loop import run_agent_turns
+from anthill.host.session import RoleSession
 from anthill.case.orchestration.report_admission import report_fingerprint
-from anthill.case.orchestration.verification_host import VerificationHost
+from anthill.host.verification_host import VerificationHost
 from anthill.contracts.context_pack import ReadFeedback
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import (
@@ -32,7 +33,7 @@ from anthill.contracts.goals import (
 )
 from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.scoping import ScopingResult
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.host.exceptions import ModelCallFailed
 from anthill.diagnosis.hypothesis_verification.investigation import InvestigationProgressTracker
 from anthill.diagnosis.hypothesis_verification.planner import (
     PlannerExhausted,

@@ -4,14 +4,10 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 
 from anthill.contracts.goals import VerificationRequestPayload
-from anthill.case.budget import BudgetLedger, protected_resources, set_protected_resources
-from anthill.case.orchestration.diagnosis_read import bind_unique_afi
-from anthill.case.orchestration.verification_admission import (
-    _check_assignment,
-    observation_grant_target,
-    observation_target,
-)
-from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.host.budget import BudgetLedger, protected_resources, set_protected_resources
+from anthill.host.grants import _check_assignment
+from anthill.network.selectors import bind_unique_afi, observation_grant_target, observation_target
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import (

@@ -8,10 +8,10 @@ from pydantic import ValidationError
 
 from anthill.case.orchestration import decision_admission
 from anthill.case.orchestration.cognition import evidence_pin
-from anthill.case.orchestration.epistemic_state import EpistemicState
+from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.case.references import resolve_evidence
 from anthill.case.presentation import render_diagnosis_result
-from anthill.case.scoping import initialize_scope
+from anthill.host.scope import initialize_scope
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, OutputSpec, TaskContract
 from anthill.contracts.cognition import Hypothesis
 from anthill.contracts.context_pack import ContextEpochs

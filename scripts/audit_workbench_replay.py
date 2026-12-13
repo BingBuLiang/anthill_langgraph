@@ -13,7 +13,7 @@ from run_p3_stabilization_replay import replay
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.enums import BudgetResource
 from anthill.ctbench.sdk_audit import _request_sizes
-from anthill.diagnosis.agents.workbench import project_request
+from anthill.workbench.projection import project_request
 
 
 def objects(value):

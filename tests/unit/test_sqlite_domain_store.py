@@ -12,8 +12,8 @@ from threading import Barrier
 
 import pytest
 
-from anthill.case.budget import BudgetLedger
-from anthill.case.scoping import initialize_scope
+from anthill.host.budget import BudgetLedger
+from anthill.host.scope import initialize_scope
 from anthill.case.sqlite_schema import SCHEMA_VERSION
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
@@ -283,7 +283,7 @@ def test_conflicting_observation_rolls_back_transaction(store: SQLiteDomainStore
 
 def test_material_names_are_case_stable_and_never_recycle(store):
     from anthill.case.short_references import CaseReferences
-    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+    from anthill.host.exceptions import ModelCallFailed
 
     def wire(**body):
         return [{"role": "user", "content": json.dumps(body)}]
@@ -329,7 +329,7 @@ def test_material_names_are_case_stable_and_never_recycle(store):
 
 def test_material_preview_and_feedback_stay_with_visible_workbench(store):
     from anthill.case.short_references import CaseReferences, restore_material_ids
-    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+    from anthill.host.exceptions import ModelCallFailed
 
     names = CaseReferences(CASE_ID, store)
     unsent = [{"role": "user", "content": json.dumps({"evidence_id": "ev:discarded"})}]

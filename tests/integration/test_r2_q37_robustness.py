@@ -7,7 +7,7 @@ from test_p3_s5_verification import working_windows
 from test_r1_multihop_integration import COMMAND, SEED, _checked_wire, _environment, _observe
 from test_runtime_p01 import events, run_case, tools_reply
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.enums import BudgetResource

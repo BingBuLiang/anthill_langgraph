@@ -21,7 +21,7 @@ from anthill.case.interpretation import (
     draft_interpretation,
     interpret_task,
 )
-from anthill.case.scoping import initialize_scope
+from anthill.host.scope import initialize_scope
 from anthill.contracts.case import SymptomType, TaskContract
 from anthill.diagnosis.scoping.gaps import InterpretationGap, detect_gaps
 

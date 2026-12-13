@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.case.orchestration import scoping_runner
 from anthill.case.orchestration.dynamic_scoping import (
     ScopingLimits,

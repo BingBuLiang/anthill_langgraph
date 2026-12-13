@@ -8,7 +8,7 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches, report_ref, report_wire
 from anthill.case.references import ReferenceIssue

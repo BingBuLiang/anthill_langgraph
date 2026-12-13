@@ -13,7 +13,7 @@ from anthill.case.epistemic_history import (
     EpistemicCommit,
 )
 from anthill.case.orchestration.cognition import cognition_view, evidence_pin, topology_ref, topology_version
-from anthill.case.orchestration.epistemic_state import (
+from anthill.reasoning.epistemic_state import (
     EpistemicState,
 )
 from anthill.case.orchestration.report_admission import (
@@ -21,8 +21,8 @@ from anthill.case.orchestration.report_admission import (
     report_assignment_started,
     report_audit, report_is_current, report_delivery_record_matches,
 )
-from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.case.policies.resolution import HostPolicy
+from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.policy import HostPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.cognition import CognitionCommit

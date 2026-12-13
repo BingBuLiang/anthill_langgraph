@@ -178,7 +178,7 @@ def test_exact_empty_result_does_not_cover_a_covering_prefix_query():
 
 
 def test_exact_route_observation_matches_the_assignment_selector() -> None:
-    from anthill.case.orchestration.verification_admission import observation_target
+    from anthill.network.selectors import observation_target
 
     request = pre_policy_request("10.10.10.0/24")
     target = observation_target(request)

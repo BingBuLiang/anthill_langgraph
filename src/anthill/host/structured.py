@@ -16,11 +16,11 @@ from typing import Any, Protocol
 from pydantic import BaseModel
 from pydantic_core import to_json
 
-from anthill.diagnosis.agents.workbench import project_request
-from anthill.case.budget import BudgetLedger
+from anthill.workbench.projection import project_request
+from anthill.host.budget import BudgetLedger
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import ContractViolation, DomainError
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.host.exceptions import ModelCallFailed
 from anthill.infrastructure.agent_backends.model_debug import (
     LocalGroupedInteractionArchive,
     LocalModelDebugArchive,
@@ -212,7 +212,7 @@ class NativeHistoryBatch:
             raise ContractViolation("MODEL_WIRE_HISTORY_BATCH_INVALID")
         # A protocol-invalid assistant still belongs in the private archive, but
         # only a legal, ordered unit may be used as a native replay message.
-        from anthill.diagnosis.agents.native_tools import validate_tool_history
+        from anthill.host.native_tools import validate_tool_history
 
         validate_tool_history(list(batch))
         if tuple(call["id"] for call in batch[0].get("tool_calls") or ()) != tuple(

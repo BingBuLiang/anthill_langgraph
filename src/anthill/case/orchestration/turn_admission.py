@@ -16,7 +16,7 @@ from anthill.contracts.goals import VerificationPurpose
 from anthill.case.orchestration.cognition import (
     CognitionUpdate, commit_cognition, note_cognition_delivery,
 )
-from anthill.case.orchestration.action_executor import DiagnosisActionExecutor
+from anthill.host.executor import DiagnosisActionExecutor
 from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,
 )
@@ -24,7 +24,7 @@ from anthill.case.orchestration.decision_admission import (
     admit_response,
     evidence_version,
 )
-from anthill.case.orchestration.diagnosis_read import (
+from anthill.host.diagnosis_read import (
     DiagnosisReadAlreadyObserved,
 )
 from anthill.case.orchestration.scoping_runner import ScopingRunner
@@ -35,7 +35,7 @@ from anthill.case.orchestration.read_coordinator import (
     _cli_admission_issue as _cli_admission_issue,
 )
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.case.budget import protected_resources, wire_balance
+from anthill.host.budget import protected_resources, wire_balance
 from anthill.case.orchestration.report_admission import (
     delivered_report_refs, report_delivery_digest, report_matches_delivery, require_independent_reports,
 )
@@ -68,8 +68,8 @@ from anthill.contracts.goals import (
     VerificationRequestPayload,
     VerificationTargetBinding,
 )
-from anthill.diagnosis.agents.native_tools import project_topology_material, suppress_delivered_fact_duplicates
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.host.native_tools import project_topology_material, suppress_delivered_fact_duplicates
+from anthill.host.exceptions import ModelCallFailed
 from anthill.diagnosis.general_diagnosis.supervisor import (
     AbstainAction,
     ConcludeAction,

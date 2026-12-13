@@ -1,6 +1,6 @@
 import json
 
-from anthill.diagnosis.agents.workbench import project_request
+from anthill.workbench.projection import project_request
 
 
 def test_current_report_and_handoff_survive_history_selection_once():
@@ -113,7 +113,7 @@ def test_partial_and_folded_streams_and_route_context():
 def test_delivery_cannot_reuse_proof_for_modified_public_content():
     import pytest
 
-    from anthill.diagnosis.agents.structured import ContractViolation, ModelDelivery
+    from anthill.host.structured import ContractViolation, ModelDelivery
 
     delivery = ModelDelivery("diagnosis.general", "turn", lambda *_: None)
     host = {

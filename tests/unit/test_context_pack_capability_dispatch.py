@@ -22,7 +22,7 @@ from typing import Any, ClassVar
 
 from pydantic import Field
 
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract

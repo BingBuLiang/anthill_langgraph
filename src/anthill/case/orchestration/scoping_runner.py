@@ -13,7 +13,7 @@ from time import monotonic
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
-from anthill.case.budget import wire_balance
+from anthill.host.budget import wire_balance
 from anthill.case.context_pack import _epoch_match
 from anthill.case.evidence_access import ACCESS_RESOURCES
 from anthill.case.inventory import DeviceCapabilityApplicability
@@ -35,8 +35,8 @@ from anthill.case.orchestration.read_coordinator import (
 )
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.topology_update import commit_topology_removals
-from anthill.case.orchestration.verification_admission import observation_target
-from anthill.case.orchestration.verification_host import VerificationHost
+from anthill.network.selectors import observation_target
+from anthill.host.verification_host import VerificationHost
 from anthill.case.references import ReferenceIssue, canonical_ref, resolve_evidence, topology_version
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.claims import ObjectRef
@@ -85,8 +85,8 @@ from anthill.contracts.scoping import (
     TopologyEdgeDetail,
 )
 from anthill.contracts.topology_update import StructuralAssertion
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.structured import StructuredModel
+from anthill.host.exceptions import ModelCallFailed
+from anthill.host.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
     ScopingProposal,
 )
@@ -349,7 +349,14 @@ class ScopingRunner:
         with session.store.transaction(write=False) as tx:
             prior = tx.communication_sent(session.case.case_id, request.message_id, sender=sender)
             if prior is not None:
-                if not isinstance(prior, RequestEnvelope) or prior.payload != request.payload:
+                if (
+                    not isinstance(prior, RequestEnvelope)
+                    or prior.payload != request.payload
+                    or prior.receiver != request.receiver
+                    or prior.correlation_ref != request.correlation_ref
+                    or prior.task_ref != request.task_ref
+                    or prior.scope_revision != request.scope_revision
+                ):
                     raise ContractViolation("COMMUNICATION_ACTION_CONFLICT")
                 recorded = [row for row in tx.scoping_results(session.case.case_id)
                             if row.request_ref == prior.message_id]

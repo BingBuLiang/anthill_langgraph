@@ -4,7 +4,7 @@ import re
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.host.exceptions import ModelCallFailed
 
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,48}$")
 _SAFE_TAG_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,48}$")

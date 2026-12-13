@@ -101,7 +101,7 @@ async def test_transport_retry_is_metered_and_bounded(monkeypatch):
     import httpx
     from pydantic import BaseModel
 
-    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+    from anthill.host.exceptions import ModelCallFailed
     from anthill.infrastructure.agent_backends import structured_openai
 
     openai = pytest.importorskip("openai")
@@ -181,7 +181,7 @@ def test_missing_object_comma_repair_preserves_values_and_validates_schema():
 
 @pytest.mark.parametrize("suffix", [' {"ignored":true}', ' trailing explanation', ' {broken'])
 def test_extra_data_rejects_additional_intent(suffix):
-    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+    from anthill.host.exceptions import ModelCallFailed
 
     with pytest.raises(ModelCallFailed, match="json_invalid"):
         _parse_model_json(' \n\t{"action":{"kind":"ABSTAIN","reason":"done"}}' + suffix)
@@ -194,7 +194,7 @@ def test_extra_data_rejects_additional_intent(suffix):
     ('\u00a0{"a":1} trailing', "json_invalid"),
 ])
 def test_extra_data_recovery_keeps_existing_json_validation(raw, code):
-    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+    from anthill.host.exceptions import ModelCallFailed
 
     with pytest.raises(ModelCallFailed, match=code):
         _parse_model_json(raw)
@@ -213,7 +213,7 @@ def test_json_repair_escapes_literal_control_characters_inside_values():
     ('{"action":{"kind":"ABSTAIN","reason":"an unescaped "quote" here"}}', "json_invalid"),
 ])
 def test_json_repair_rejects_incomplete_or_ambiguous_values(raw, code):
-    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+    from anthill.host.exceptions import ModelCallFailed
 
     with pytest.raises(ModelCallFailed, match=code):
         _parse_model_json(raw)
@@ -224,7 +224,7 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     import httpx
     from native_tool_fixture import native_call
 
-    from anthill.diagnosis.agents.native_tools import tool_arguments, tool_calls
+    from anthill.host.native_tools import tool_arguments, tool_calls
     from anthill.diagnosis.hypothesis_verification.native_tools import (
         _ACTIONS,
         _action_tool,

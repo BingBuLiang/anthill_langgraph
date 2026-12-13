@@ -16,7 +16,7 @@ from anthill.contracts.topology_update import (
     structural_assertion_result,
     validate_structural_assertion,
 )
-from anthill.diagnosis.agents.native_tools import tool_arguments, tool_result
+from anthill.host.native_tools import tool_arguments, tool_result
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.diagnosis.scoping.native_tools import (
     ScopingToolAvailability,

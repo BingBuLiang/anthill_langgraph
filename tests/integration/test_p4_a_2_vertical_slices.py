@@ -106,7 +106,7 @@ async def test_duplicate_direct_cli_read_reuses_existing_observation(tmp_path):
 
 @pytest.mark.asyncio
 async def test_case_denied_cli_cannot_be_read_by_diagnosis(tmp_path):
-    from anthill.case.policies.resolution import HostPolicy
+    from anthill.host.policy import HostPolicy
 
     class Model:
         calls = 0

@@ -158,7 +158,7 @@ def test_case_env_overrides_and_guard(tmp_path, monkeypatch, capsys):
 def test_backend_respects_bound_case_deadline_beyond_standalone_default():
     from time import monotonic
 
-    from anthill.case.budget import BudgetLedger
+    from anthill.host.budget import BudgetLedger
     from anthill.case.diagnosis_trace import DiagnosisTrace
     from anthill.contracts.enums import BudgetResource
 

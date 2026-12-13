@@ -29,7 +29,7 @@ from typing import Any, ClassVar
 import pytest
 
 from anthill.contracts.base import StrictModel
-from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import (
     CoverageCompleteness,

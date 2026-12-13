@@ -54,7 +54,7 @@ from pydantic import JsonValue
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.assembly import Assembly
-from anthill.case.budget import BudgetLedger, protected_resources, set_protected_resources
+from anthill.host.budget import BudgetLedger, protected_resources, set_protected_resources
 from anthill.case.context_pack import build_context_pack
 from anthill.case.diagnosis_trace import (
     DiagnosisTrace,
@@ -75,19 +75,19 @@ from anthill.case.orchestration.diagnosis import run_diagnosis
 from anthill.case.orchestration.dynamic_scoping import (
     DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits,
 )
-from anthill.case.orchestration.verification_admission import (
+from anthill.host.grants import (
     issue_verification_assignment,
 )
-from anthill.case.orchestration.verification_host import VerificationHost
-from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.case.policies.resolution import (
+from anthill.host.verification_host import VerificationHost
+from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.policy import (
     EffectivePolicy,
     HostPolicy,
     default_lab_host_policy,
     resolve_policy,
 )
 from anthill.case.presentation import render_task_initialization
-from anthill.case.scoping import grant_exact_targets, initialize_scope
+from anthill.host.scope import grant_exact_targets, initialize_scope
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.contracts.case import CaseRecord, TaskContract
@@ -100,8 +100,8 @@ from anthill.contracts.goals import (
     VerificationRequestPayload,
 )
 from anthill.contracts.network import READ_CLI
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.structured import (
+from anthill.host.exceptions import ModelCallFailed
+from anthill.host.structured import (
     CASE_MODEL_CALL_LIMIT,
     CASE_MODEL_SECONDS,
     MeteredStructuredModel,

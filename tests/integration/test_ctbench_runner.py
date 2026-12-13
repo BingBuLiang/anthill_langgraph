@@ -12,7 +12,7 @@ from test_p4_a_1_vertical_slices import IndependentRouteModel, _app
 from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
 
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus

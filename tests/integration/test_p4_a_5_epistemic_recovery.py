@@ -15,7 +15,7 @@ from test_p4_a_1_vertical_slices import (
 
 from gda_fixtures import material_index
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand

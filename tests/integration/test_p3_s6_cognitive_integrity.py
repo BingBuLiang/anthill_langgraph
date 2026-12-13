@@ -9,7 +9,7 @@ import pytest
 import test_p3_s5_verification as s5_support
 from test_p3_s5_verification import claim, claim_rows, events, sdk_role, working_windows
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.contracts.enums import CaseStatus
 from anthill.ctbench import CTBenchCase
 

@@ -56,7 +56,7 @@ v1 只做确定性规则，而且**只保证处理规则覆盖得到的部分**�
 - 症状类型只是“用户报告了哪类异常”的标签，不是根因、不是协议事实；
   规则判不出来就是 `UNCLASSIFIED`，由 Scoping Agent 补充。
 
-Scoping（`anthill.case.scoping`）与缺口判定（`anthill.diagnosis.scoping`）
+Scoping（`anthill.host.scope`）与缺口判定（`anthill.diagnosis.scoping`）
 因此都只依赖本模块，而不必互相依赖。
 """
 

@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
-from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import PermissionDenied

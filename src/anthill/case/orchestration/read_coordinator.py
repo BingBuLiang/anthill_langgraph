@@ -7,8 +7,8 @@ from datetime import UTC, datetime
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.case.budget import wire_balance
-from anthill.case.orchestration.diagnosis_read import (
+from anthill.host.budget import wire_balance
+from anthill.host.diagnosis_read import (
     AdmittedDiagnosisRead,
     DiagnosisReadAlreadyObserved,
     admit_cli_read,
@@ -20,7 +20,7 @@ from anthill.case.orchestration.dynamic_scoping import (
     SCOPING_ROLE,
 )
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.case.orchestration.verification_host import (
+from anthill.host.verification_host import (
     VerificationHost,
 )
 from anthill.case.sqlite_store import DomainTransaction

@@ -8,10 +8,10 @@ import httpx
 from native_tool_fixture import stored_material
 import pytest
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.cognition import stage_cognition
-from anthill.case.orchestration.epistemic_state import EpistemicState
+from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.contracts.cognition import CognitionCommit, Producer, ReviseHypothesis, SubmitClaims
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import CaseStatus

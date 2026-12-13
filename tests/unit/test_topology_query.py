@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from fixtures.config_evidence import SAMPLE_BGP_RAW, produce_config_material
 
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
 from anthill.case.inventory import AttestedInventory, EndpointAlias
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
@@ -609,7 +609,7 @@ def test_open_association_is_citable_in_authorized_queries_without_path_or_addre
 
     from anthill.contracts.paths import PathKind, PathQuery
     from anthill.contracts.relations import OpenTopologyObject, OpenTopologyRelation, TopologySource
-    from anthill.diagnosis.agents.native_tools import project_topology_material
+    from anthill.host.native_tools import project_topology_material
     from anthill.network.path_reconstruction import reconstruct_path
 
     reporter = lldp("A", "a1", "B", "b1")
@@ -689,7 +689,7 @@ def test_inline_routes_prune_only_affected_support_and_project_no_private_locato
     from anthill.case.evidence_access import EvidenceAccess
     from anthill.contracts.evidence_access import QueryTopologyAction
     from anthill.contracts.relations import SourcedRouteObservation, RouteObservation, TopologySource
-    from anthill.diagnosis.agents.native_tools import project_topology_material
+    from anthill.host.native_tools import project_topology_material
 
     first = lldp("A", "a1", "B", "b1")
     second = lldp("A", "a1", "B", "b1", suffix="later")

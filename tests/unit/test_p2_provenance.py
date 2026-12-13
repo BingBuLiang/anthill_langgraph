@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import (
     CoverageCompleteness,

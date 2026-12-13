@@ -10,7 +10,7 @@ import test_runtime_p01 as runtime
 from gda_fixtures import sdk_feedback
 from native_tool_fixture import primitive_call, scoping_handoff
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration import read_coordinator
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits

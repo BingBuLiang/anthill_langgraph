@@ -16,7 +16,7 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration import turn_admission
 from anthill.case.orchestration.report_admission import (
     committed_report,
@@ -137,7 +137,7 @@ async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
         return tools_reply("look", {"request": inspect_stdout(refs["observation"], ENTRY)["request"]})
 
     if placement in {"RESTORED", "INDEX_ONLY"}:
-        from anthill.diagnosis.agents.structured import ModelDelivery
+        from anthill.host.structured import ModelDelivery
 
         render = ModelDelivery.render
 

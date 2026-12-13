@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.contracts.goals import VerificationAssignment, VerificationRequestPayload
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 

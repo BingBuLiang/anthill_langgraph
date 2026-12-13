@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from anthill.case.orchestration.verification_admission import (
+from anthill.network.selectors import (
     _OPTION_SELECTORS,
     observation_target,
 )

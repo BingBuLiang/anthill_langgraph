@@ -17,8 +17,8 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.case.interpretation import UserTaskConstraints, draft_interpretation
-from anthill.case.policies.resolution import default_lab_host_policy, resolve_policy
-from anthill.case.scoping import initialize_scope
+from anthill.host.policy import default_lab_host_policy, resolve_policy
+from anthill.host.scope import initialize_scope
 from anthill.contracts.case import DiagnosisGoal, SymptomType, TaskContract
 from anthill.contracts.errors import TaskInterpretationError
 from anthill.contracts.scopes import ScopeReadiness
@@ -408,7 +408,7 @@ async def test_initial_constraints_remain_separate_from_observation_authority(
     from types import SimpleNamespace
 
     from anthill.case.application import VerificationCaseApplication
-    from anthill.case.policies.resolution import HostPolicy
+    from anthill.host.policy import HostPolicy
     from anthill.contracts.commands import StartDiagnosisCommand
     from anthill.contracts.errors import ContractViolation
     from anthill.network.capabilities import containerlab_capabilities

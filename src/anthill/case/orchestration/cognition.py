@@ -11,7 +11,7 @@ from re import fullmatch
 from uuid import NAMESPACE_URL, uuid5
 
 
-from anthill.case.orchestration.epistemic_state import EpistemicState
+from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.policies.fault_targets import ensure_hypothesis_fault_targets
 from anthill.case.references import ReferenceIssue, canonical_ref, topology_version

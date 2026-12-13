@@ -10,9 +10,9 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
-from anthill.case.budget import BudgetLedger, wire_balance
+from anthill.host.budget import BudgetLedger, wire_balance
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.references import (
     ReferenceIssue,
     bind_delivered_version,
@@ -49,7 +49,7 @@ from anthill.contracts.observations import ObservationRecord, OutputStream, RawO
 from anthill.contracts.relations import ReferenceAssociations
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.relations import RouteObservation
-from anthill.diagnosis.agents.native_tools import project_topology_material
+from anthill.host.native_tools import project_topology_material
 from anthill.evidence.ledger import InvalidationKind
 from anthill.evidence.observations import observation_version_scope
 from anthill.network.cli_topology import (

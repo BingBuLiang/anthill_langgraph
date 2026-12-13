@@ -20,8 +20,8 @@ from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence_access import EvidenceAction, QueryTopologyAction
 from anthill.contracts.goals import InspectEvidenceAction
 from anthill.contracts.network import READ_CLI
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.validation import schema_issue, validation_detail
+from anthill.host.exceptions import ModelCallFailed
+from anthill.host.validation import schema_issue, validation_detail
 
 if TYPE_CHECKING:
     from anthill.network.capabilities import CapabilityRegistry
@@ -324,7 +324,7 @@ def validate_native_actions[T](
                 f"Evidence operation {arguments['request']['operation']} must be submitted alone.",
             )
         if isinstance(getattr(action, "request", None), DiagnosisReadProposal):
-            from anthill.case.orchestration.diagnosis_read import diagnosis_read_request
+            from anthill.host.diagnosis_read import diagnosis_read_request
 
             if capabilities is None or case_id is None:
                 raise tool_failure("SINGLE_ACTION_REQUIRED", "tool_calls", rejection)

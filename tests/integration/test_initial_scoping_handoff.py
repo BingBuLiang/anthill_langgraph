@@ -11,10 +11,10 @@ from pydantic import ValidationError
 from test_diagnose_entry import LAB, _peer_summary, scenario, write_dotenv
 from test_p4_a_2_vertical_slices import event_rows
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.case.policies.resolution import HostPolicy
+from anthill.host.policy import HostPolicy
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -813,7 +813,7 @@ async def test_host_scope_pivot_after_initial_scoping(tmp_path, monkeypatch, fak
 
 
 async def test_handoff_model_failure_does_not_register_delivery(tmp_path, monkeypatch, fake_docker):
-    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+    from anthill.host.exceptions import ModelCallFailed
 
     class FailingModel(Model):
         async def propose_tools(self, role, instructions, messages, tools):
@@ -842,7 +842,7 @@ async def test_handoff_rejects_evidence_changed_before_dispatch(tmp_path, monkey
     import sqlite3
 
     from anthill.case.evidence_access import EvidenceAccess
-    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+    from anthill.host.exceptions import ModelCallFailed
 
     original = EvidenceAccess.revalidate_detached
     checked = []

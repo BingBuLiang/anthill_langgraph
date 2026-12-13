@@ -5,7 +5,7 @@ import json
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
 CLI = {"device": "CE", "command": "show interface brief", "purpose": "Inspect local interfaces"}

@@ -9,7 +9,7 @@ from time import monotonic
 from pydantic import JsonValue
 
 from anthill.contracts.communication import ScopingRequestPayload
-from anthill.case.budget import protected_resources
+from anthill.host.budget import protected_resources
 from anthill.case.context_pack import build_context_pack
 from anthill.case.evidence_access import EvidenceAccess, topology_source_lookup
 from anthill.case.interpretation import scoping_task_limits
@@ -57,8 +57,8 @@ from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
-from anthill.diagnosis.agents.native_tools import compact_schema, project_topology_material, project_workbench
-from anthill.diagnosis.agents.structured import NativeHistoryBatch
+from anthill.host.native_tools import compact_schema, project_topology_material, project_workbench
+from anthill.host.structured import NativeHistoryBatch
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.communication import HandoffEnvelope
 from anthill.contracts.scoping import (

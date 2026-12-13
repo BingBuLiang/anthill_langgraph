@@ -11,7 +11,7 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 from gda_fixtures import sdk_feedback
 from native_tool_fixture import scoping_handoff
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore

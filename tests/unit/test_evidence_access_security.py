@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.enums import BudgetResource
 from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess

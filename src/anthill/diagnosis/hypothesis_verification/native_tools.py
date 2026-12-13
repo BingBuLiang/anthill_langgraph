@@ -15,7 +15,7 @@ from anthill.contracts.goals import (
     VerificationAction,
     VerificationAssignment,
 )
-from anthill.diagnosis.agents.native_tools import (
+from anthill.host.native_tools import (
     ClaimAction,
     RelateAction,
     base_native_request,

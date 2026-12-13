@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
-from anthill.diagnosis.agents.validation import schema_vocabulary
+from anthill.host.validation import schema_vocabulary
 
 MAX_RECORD_BYTES = 256 * 1024
 MAX_RUN_BYTES = 2 * 1024 * 1024
@@ -343,7 +343,7 @@ class LocalModelDebugArchive:
 
 def _grouped_argument_inspection(raw: str, secret: str | None) -> str | None:
     """Inspect every value of a recoverable lexical object without repairing the fact."""
-    from anthill.diagnosis.agents.native_tools import _remove_json_trailing_commas
+    from anthill.host.native_tools import _remove_json_trailing_commas
 
     sensitive = False
 

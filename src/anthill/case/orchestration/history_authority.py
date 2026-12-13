@@ -9,12 +9,12 @@ from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.context_projector import require_shareable_report_wire
 from anthill.case.orchestration.report_admission import report_wire
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.references import canonical_ref, topology_version
 from anthill.contracts.communication import CommunicationSourceProof
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.observations import ObservationRecord, OutputStream
-from anthill.diagnosis.agents.native_tools import _remove_json_trailing_commas
+from anthill.host.native_tools import _remove_json_trailing_commas
 from anthill.evidence.ledger import InvalidationKind, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
 from anthill.network.cli_topology import source_locator

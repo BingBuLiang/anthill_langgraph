@@ -2,10 +2,9 @@
 
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
-from ipaddress import ip_address, ip_network
 
-from anthill.case.budget import BudgetLedger, reservation_key
-from anthill.case.orchestration.verification_admission import read_option_key
+from anthill.host.budget import BudgetLedger, reservation_key
+from anthill.network.selectors import bind_unique_afi, read_option_key
 from anthill.case.references import ReferenceIssue, canonical_ref
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import ContextEpochs, ReadFeedback
@@ -78,30 +77,6 @@ def reusable_read_feedback(
     if cached.error_code == "DEVICE_OUTPUT_UNRECOGNISED":
         return None
     return cached
-
-
-def unique_afi_from_prefix(value: object) -> str | None:
-    """Return ipv4/ipv6 only when a legal address or prefix uniquely determines it."""
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    try:
-        version = ip_network(text, strict=False).version if "/" in text else ip_address(text).version
-    except ValueError:
-        return None
-    return f"ipv{version}"
-
-
-def bind_unique_afi(request: ReadRequest) -> ReadRequest:
-    """Fill missing AFI from a unique prefix; never guess VRF or overwrite a declared family."""
-    family = unique_afi_from_prefix(request.args.get("prefix"))
-    if family is None or request.scope.afi_safi is not None:
-        return request
-    return request.model_copy(update={
-        "scope": request.scope.model_copy(update={"afi_safi": family}),
-    })
 
 
 def diagnosis_read_request(

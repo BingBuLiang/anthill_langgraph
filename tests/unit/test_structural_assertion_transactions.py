@@ -6,7 +6,7 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
 from anthill.case.orchestration.session import DiagnosisSession

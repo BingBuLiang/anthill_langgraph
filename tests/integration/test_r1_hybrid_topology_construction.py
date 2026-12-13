@@ -10,7 +10,7 @@ from gda_fixtures import sdk_feedback, verifier_evidence_feedback
 from test_runtime_p01 import completion, events, run_case, tools_reply
 from test_p3_s5_verification import claim
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration import read_coordinator
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits

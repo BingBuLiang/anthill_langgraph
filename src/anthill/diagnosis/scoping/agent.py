@@ -1,8 +1,8 @@
 """Native model interface for environmental investigation."""
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.structured import StructuredModel
+from anthill.host.exceptions import ModelCallFailed
+from anthill.host.structured import StructuredModel
 
 
 class ModelScopingAgent:

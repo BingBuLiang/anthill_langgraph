@@ -5,7 +5,7 @@ import socket
 
 import pytest
 import test_runtime_p01 as runtime
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.orchestration.scoping_runner import ScopingRunner
 from anthill.case.orchestration.turn_admission import TurnAdmissionService

@@ -7,7 +7,7 @@ from test_runtime_p01 import PREFIX, READ_ROUTE, ROUTE_SCOPE, SCOPING, completio
 
 from gda_fixtures import material_index
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
 

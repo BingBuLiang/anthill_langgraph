@@ -11,7 +11,7 @@ from ctbench_p1 import StageTransport, response
 from ctbench_p2_inputs import sdk_record, user_payload, window_key
 from run_p3_stabilization_replay import dump, replay
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS
 from anthill.ctbench.sdk_audit import CTBenchSDKArchive

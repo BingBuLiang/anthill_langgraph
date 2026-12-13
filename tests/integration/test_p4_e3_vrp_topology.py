@@ -11,7 +11,7 @@ from test_runtime_p01 import completion, events, run_case, tools_reply
 
 from gda_fixtures import sdk_feedback
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import topology_source_lookup
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits

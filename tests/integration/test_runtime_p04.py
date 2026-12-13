@@ -28,8 +28,8 @@ def raw_call(name, arguments):
 def test_unrecoverable_native_arguments(value, code):
     from native_tool_fixture import native_call
 
-    from anthill.diagnosis.agents.exceptions import ModelCallFailed
-    from anthill.diagnosis.agents.native_tools import tool_arguments
+    from anthill.host.exceptions import ModelCallFailed
+    from anthill.host.native_tools import tool_arguments
 
     [call] = native_call("evaluate", value)["tool_calls"]
     with pytest.raises(ModelCallFailed) as failure:

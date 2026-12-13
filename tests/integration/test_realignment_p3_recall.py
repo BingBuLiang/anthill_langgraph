@@ -7,7 +7,7 @@ from test_r1_multihop_integration import _checked_wire
 from test_realignment_p2_native_history import native_units, reply_with_prose, search
 from test_runtime_p01 import events, run_case, tools_reply
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.contracts.enums import BudgetResource
 
 ABSTAIN = {"decision": "abstain", "summary": "The candidate mechanism remains unresolved."}

@@ -6,11 +6,11 @@ from sqlite3 import Error as SQLiteError
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.assembly import AssembleDelegation
-from anthill.case.budget import BudgetLedger, protected_resources, set_protected_resources
+from anthill.host.budget import BudgetLedger, protected_resources, set_protected_resources
 from anthill.contracts.enums import BudgetResource
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.inventory import AttestedInventory
-from anthill.case.orchestration.action_executor import DiagnosisActionExecutor
+from anthill.host.executor import DiagnosisActionExecutor
 from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,
     ScopingContext,
@@ -34,7 +34,7 @@ from anthill.case.orchestration.turn_admission import (
 from anthill.case.orchestration.turn_admission import (
     _cli_admission_issue as _cli_admission_issue,
 )
-from anthill.case.orchestration.verification_host import VerificationHost
+from anthill.host.verification_host import VerificationHost
 from anthill.case.orchestration.verification_runner import (
     VerificationRunner,
 )
@@ -53,7 +53,7 @@ from anthill.contracts.errors import (
     ContractViolation,
 )
 from anthill.contracts.scopes import InvestigationScope
-from anthill.diagnosis.agents.structured import StructuredModel
+from anthill.host.structured import StructuredModel
 from anthill.diagnosis.general_diagnosis.supervisor import (
     DiagnosisStop,
     GeneralDiagnosisAgent,

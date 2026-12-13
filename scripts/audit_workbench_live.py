@@ -10,7 +10,7 @@ from statistics import median
 
 from audit_workbench_replay import measure, objects
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 
 
 def read(path):

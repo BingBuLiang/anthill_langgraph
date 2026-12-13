@@ -3,7 +3,7 @@ import json
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.host.exceptions import ModelCallFailed
 from anthill.diagnosis.general_diagnosis.native_tools import (
     diagnosis_native_action,
     diagnosis_native_actions,

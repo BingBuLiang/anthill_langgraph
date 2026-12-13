@@ -6,10 +6,10 @@ import pytest
 import test_runtime_p01 as runtime
 from test_r1_multihop_integration import SEED, TRANSIT, _checked_wire, _environment, _observe
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.network import READ_CLI
-from anthill.diagnosis.agents.structured import model_delivery
+from anthill.host.structured import model_delivery
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
 SKILL = "diagnostic.l3_reachability"

@@ -18,7 +18,7 @@ from test_realignment_p2_native_history import (
 )
 from test_runtime_p01 import events, run_case, tools_reply
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI

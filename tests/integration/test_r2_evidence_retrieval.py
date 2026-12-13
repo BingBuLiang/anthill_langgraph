@@ -6,7 +6,7 @@ import test_runtime_p01 as runtime_fixture
 from test_r1_multihop_integration import COMMAND, SEED, _environment, _observe
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.network import READ_CLI
 

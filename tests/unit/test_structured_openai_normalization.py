@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
+from anthill.host.exceptions import ModelCallFailed
 from anthill.infrastructure.agent_backends.structured_openai import _parse_model_json
 
 

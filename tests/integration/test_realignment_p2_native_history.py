@@ -13,7 +13,7 @@ from test_r1_multihop_integration import (
 )
 from test_runtime_p01 import completion, events, run_case, tools_reply
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.orchestration.read_coordinator import DiagnosisReadCoordinator
 from anthill.case.sqlite_store import DomainTransaction

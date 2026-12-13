@@ -14,15 +14,15 @@ import openai
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
 from anthill.case.evidence_access import EvidenceAccess, Receipt
 from anthill.case.orchestration import report_admission
 from anthill.case.orchestration.cognition import evidence_pin, note_cognition_delivery
 from anthill.case.orchestration.decision_admission import admit_response, evidence_version
-from anthill.case.orchestration.epistemic_state import EpistemicState
+from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
-from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.case import OutputSpec

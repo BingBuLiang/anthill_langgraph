@@ -646,7 +646,7 @@ async def test_p0a_direct_read_guards_and_feedback(
     tmp_path, monkeypatch, fake_docker, mode, reason,
 ) -> None:
     from anthill.case.application import DEFAULT_QUOTAS
-    from anthill.case.policies.resolution import HostPolicy
+    from anthill.host.policy import HostPolicy
     from anthill.case.sqlite_store import DomainTransaction
     from anthill.network.containerlab import DockerExecTransport
 
@@ -1052,7 +1052,7 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
                 assert payload["scoping_request"]["question"] == goal["question"]
                 assert payload["scoping_request"]["focus_devices"] == ["CE"]
                 assert "hypothesis_refs" not in payload["scoping_request"]
-                from anthill.diagnosis.agents.structured import model_delivery
+                from anthill.host.structured import model_delivery
                 identity = model_delivery.get().invocation.rsplit(":", 1)[0]
                 invocations[identity] = current = invocations.get(identity, 0) + 1
                 if len(invocations) == 1 and current == 1 and not repeat_unchanged:

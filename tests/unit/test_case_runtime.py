@@ -2,8 +2,8 @@ from typing import Any
 
 import pytest
 
-from anthill.case.budget import BudgetLedger
-from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.host.budget import BudgetLedger
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.contracts.case import DiagnosisGoal, TaskContract
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import (

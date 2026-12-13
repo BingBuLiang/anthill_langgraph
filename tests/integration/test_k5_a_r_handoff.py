@@ -30,7 +30,7 @@ from test_structural_assertions_k4 import (
     workbench,
 )
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration import context_projector
 from anthill.case.orchestration.dynamic_scoping import RESULT_RELATION_LIMIT
 from anthill.case.orchestration.scoping_runner import _initial_handoff_refs

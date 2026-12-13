@@ -12,7 +12,7 @@ from test_ca_a_structural_discovery import ARCHIVES, QUESTION, ROOT, archived_en
 from test_runtime_p01 import events, tools_reply
 from native_tool_fixture import scoping_handoff
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource

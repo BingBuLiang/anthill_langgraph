@@ -36,7 +36,7 @@ from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import DomainError
-from anthill.diagnosis.agents.structured import CASE_MODEL_CALL_LIMIT
+from anthill.host.structured import CASE_MODEL_CALL_LIMIT
 from anthill.entrypoints.bootstrap import build_application
 from anthill.entrypoints.input import (
     ScenarioInput,

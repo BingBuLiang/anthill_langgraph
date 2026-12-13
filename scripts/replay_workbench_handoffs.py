@@ -10,7 +10,7 @@ from run_ctbench import DEFAULT_QUOTAS, RESEARCH_SCOPING_LIMITS
 from run_p3_stabilization_replay import replay
 
 from anthill.contracts.enums import BudgetResource
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 
 
 def main():

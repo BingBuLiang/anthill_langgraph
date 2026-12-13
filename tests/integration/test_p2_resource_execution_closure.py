@@ -9,7 +9,7 @@ from test_runtime_p01 import (
 
 from gda_fixtures import material_index, sdk_feedback
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.evidence_access import VERIFICATION_RAW_PROTECTION
 from anthill.contracts.enums import BudgetResource, CaseStatus
 

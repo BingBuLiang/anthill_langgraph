@@ -9,7 +9,7 @@ import test_runtime_p01 as runtime
 from gda_fixtures import sdk_feedback
 from test_r1_multihop_integration import SEED, TRANSIT, _checked_wire, _environment, _observe
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.network import READ_CLI
 

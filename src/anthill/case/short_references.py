@@ -137,7 +137,7 @@ class CaseReferences:
     def project(self, messages: list[dict]) -> tuple[list[dict], Callable[[dict], dict]]:
         projected, candidates = self._project(messages, preview=False)
         # Prefer the latest workbench. Never look up a description outside it.
-        from anthill.diagnosis.agents.workbench import material_ranges
+        from anthill.workbench.projection import material_ranges
 
         descriptions = {}
         if projected and projected[-1].get("role") == "user":
@@ -161,7 +161,7 @@ class CaseReferences:
                     return value
                 if name in self._originals:
                     return self._originals[name]
-                from anthill.diagnosis.agents.native_tools import tool_failure
+                from anthill.host.native_tools import tool_failure
 
                 # Suggestions come only from this authorized request, never a Case search.
                 preferred = "ref" if key in {"observation_ids", "reference_cues", "source"} else "evidence_ref"

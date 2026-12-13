@@ -6,11 +6,11 @@ import openai
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.diagnosis.agents.structured import ModelCallFailed
+from anthill.host.structured import ModelCallFailed
 
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.contracts.enums import BudgetResource
-from anthill.diagnosis.agents.structured import MeteredStructuredModel
+from anthill.host.structured import MeteredStructuredModel
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
 
@@ -134,7 +134,7 @@ async def test_scoping_transport_failure_never_replays_sensitive_tool_result(mon
 
 
 async def test_native_input_fit_accounts_for_tool_history_and_output_tokens(monkeypatch):
-    from anthill.diagnosis.agents.structured import ModelDelivery, invoke_with_delivery
+    from anthill.host.structured import ModelDelivery, invoke_with_delivery
 
     requests = []
 

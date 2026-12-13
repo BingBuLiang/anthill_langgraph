@@ -5,8 +5,8 @@ from datetime import timedelta
 import pytest
 from test_p4_a_1_open_goal_and_assessments import NOW, _case_and_scope, _host_env, _open_goal
 
-from anthill.case.orchestration.verification_admission import issue_verification_assignment
-from anthill.case.orchestration.verification_host import VerificationHost
+from anthill.host.grants import issue_verification_assignment
+from anthill.host.verification_host import VerificationHost
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded
 from anthill.contracts.network import READ_CLI, ReadRequest

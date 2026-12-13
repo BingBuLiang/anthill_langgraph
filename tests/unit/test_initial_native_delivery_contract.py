@@ -9,8 +9,8 @@ import pytest
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.errors import PermissionDenied
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.structured import ModelDelivery, invoke_with_delivery
+from anthill.host.exceptions import ModelCallFailed
+from anthill.host.structured import ModelDelivery, invoke_with_delivery
 from anthill.infrastructure.agent_backends import structured_openai
 
 ROLE = "diagnosis.scoping"

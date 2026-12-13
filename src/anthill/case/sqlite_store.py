@@ -21,9 +21,9 @@ from time import monotonic, sleep
 
 from pydantic import JsonValue, TypeAdapter
 
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.case.inventory import AttestedInventory
-from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.sqlite_schema import SCHEMA, SCHEMA_VERSION
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.communication import (

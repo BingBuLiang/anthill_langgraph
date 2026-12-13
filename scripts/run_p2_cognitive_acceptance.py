@@ -28,7 +28,7 @@ from ctbench_p2_inputs import (
 from pydantic import ValidationError
 from run_ctbench import _diagnose
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.orchestration.report_admission import project_report_audit_events, report_wire

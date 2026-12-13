@@ -28,7 +28,7 @@ from anthill.contracts.topology_update import (
     ScopingStructuralAssertions,
     StructuralAssertionArguments,
 )
-from anthill.diagnosis.agents.native_tools import (
+from anthill.host.native_tools import (
     base_native_request,
     base_native_tool,
     compact_schema,

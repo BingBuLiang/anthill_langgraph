@@ -13,7 +13,8 @@ from pydantic_core import PydanticCustomError, to_json
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.contracts.communication import CommunicationAction
-from anthill.diagnosis.agents.turns import RoleSession, run_agent_turns, invoke_native
+from anthill.host.loop import run_agent_turns, invoke_native
+from anthill.host.session import RoleSession
 from anthill.case.orchestration.report_admission import report_matches_delivery, report_wire
 from anthill.contracts.scoping import ScopingResult
 from anthill.contracts.base import StrictModel
@@ -45,9 +46,9 @@ from anthill.contracts.scopes import (
     InvestigationTarget,
     ScopeExpansionRequest,
 )
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.native_tools import error_result, project_workbench, tool_result
-from anthill.diagnosis.agents.structured import (
+from anthill.host.exceptions import ModelCallFailed
+from anthill.host.native_tools import error_result, project_workbench, tool_result
+from anthill.host.structured import (
     ModelDelivery, NativeHistoryBatch, StructuredModel,
 )
 from anthill.network.capabilities import CapabilityRegistry
@@ -906,7 +907,7 @@ class GeneralDiagnosisAgent:
 
                 if evidence_prepare is not None:
                     delivery.retry = retry
-                from anthill.diagnosis.agents.native_tools import OBSERVE_BATCH_LIMIT
+                from anthill.host.native_tools import OBSERVE_BATCH_LIMIT
                 from anthill.diagnosis.general_diagnosis.native_tools import (
                     POOL_BATCH_LIMIT,
                     diagnosis_native_actions,
@@ -935,7 +936,7 @@ class GeneralDiagnosisAgent:
                 message = received
                 producing_invocation = delivery.invocation
                 proposal_dependencies = dict(response_dependencies)
-                from anthill.diagnosis.agents.native_tools import (
+                from anthill.host.native_tools import (
                     skipped_native_calls,
                     tool_calls,
                 )

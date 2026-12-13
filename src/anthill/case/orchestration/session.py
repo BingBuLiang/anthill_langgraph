@@ -8,23 +8,23 @@ from typing import Protocol
 from pydantic import JsonValue
 
 from anthill.contracts.communication import CommunicationAction, communication_message_id
-from anthill.diagnosis.agents.turns import RoleSession
-from anthill.case.budget import BudgetLedger
+from anthill.host.session import RoleSession
+from anthill.host.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.epistemic_history import KnowledgeProjection
 from anthill.case.evidence_access import EvidenceAccess, ROLE_RAW_TURN_BYTES, coverage_principal
 from anthill.case.inventory import AttestedInventory
-from anthill.case.orchestration.diagnosis_read import (
+from anthill.host.diagnosis_read import (
     AdmittedDiagnosisRead,
 )
-from anthill.case.orchestration.epistemic_state import (
+from anthill.reasoning.epistemic_state import (
     EpistemicState,
 )
-from anthill.case.orchestration.verification_host import (
+from anthill.host.verification_host import (
     VerificationHost,
 )
 from anthill.case.policies.fault_targets import fault_search_targets
-from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.communication import AgentEndpoint, AgentRole, CommunicationSourceProof, RequestEnvelope
@@ -117,7 +117,7 @@ class DiagnosisSession:
     pending_read: tuple[DiagnosisReadProposal, AdmittedDiagnosisRead] | None = None
     pending_cli_read: tuple[CliReadProposal, AdmittedDiagnosisRead] | None = None
     pending_skill_load: SkillLoadProposal | None = None
-    pending_access: tuple[EvidenceAction, tuple[str, str] | None] | None = None
+    pending_access: tuple[EvidenceAction, tuple[str, str]] | None = None
     general_source_proofs: list[CommunicationSourceProof] = field(default_factory=list)
     general_source_gap: bool = False
     general_disclosures: list[Callable] = field(default_factory=list)

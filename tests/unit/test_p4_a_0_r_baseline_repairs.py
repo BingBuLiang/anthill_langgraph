@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
 from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus

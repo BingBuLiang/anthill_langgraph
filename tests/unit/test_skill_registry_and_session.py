@@ -368,7 +368,7 @@ def test_evicted_cached_projection_keeps_identity_when_skill_budget_changes(tmp_
 
 @pytest.mark.asyncio
 async def test_reused_feedback_reaches_actual_diagnosis_model_input() -> None:
-    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+    from anthill.host.exceptions import ModelCallFailed
     from anthill.diagnosis.general_diagnosis.supervisor import (
         GeneralDiagnosisAgent,
     )

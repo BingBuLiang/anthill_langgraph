@@ -1,6 +1,6 @@
 """The persistent hypothesis track and its bounded typed view."""
 
-from anthill.case.orchestration.epistemic_state import EpistemicState
+from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.contracts.cognition import Hypothesis
 from anthill.contracts.context_pack import ContextPack, ContextPackFocus, EpistemicStateSummary
 
@@ -31,7 +31,7 @@ def test_hypothesis_history_changes_mechanism_version_only_for_substantive_chang
 
 def test_context_pack_carries_empty_epistemic_state_by_default() -> None:
     """构造方未注入时，ContextPack.epistemic_state 必须为零投影而非缺失。"""
-    from anthill.case.budget import BudgetLedger
+    from anthill.host.budget import BudgetLedger
     from anthill.case.context_pack import build_context_pack
     from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
     from anthill.contracts.context_pack import ContextEpochs

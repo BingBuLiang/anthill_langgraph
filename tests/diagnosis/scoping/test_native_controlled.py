@@ -5,8 +5,8 @@ from datetime import UTC, datetime
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.diagnosis.agents.workbench import material_ranges
-from anthill.case.budget import BudgetLedger
+from anthill.workbench.projection import material_ranges
+from anthill.host.budget import BudgetLedger
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import (
     investigate_structure,
@@ -453,7 +453,7 @@ async def no_read(_):
 async def test_native_messages_keep_one_projected_snapshot():
     from time import monotonic
 
-    from anthill.diagnosis.agents.structured import MeteredStructuredModel
+    from anthill.host.structured import MeteredStructuredModel
 
     pack = context(evidence=True)
     pack = pack.model_copy(update={"target_epochs": ContextEpochs(

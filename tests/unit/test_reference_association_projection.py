@@ -124,7 +124,7 @@ def test_observer_local_context_distinction_and_separate_competing_actual_proofs
 def test_versioned_relation_detail_uses_current_and_actual_delivered_version(tmp_path):
     import pytest
 
-    from anthill.case.budget import BudgetLedger
+    from anthill.host.budget import BudgetLedger
     from anthill.case.diagnosis_trace import DiagnosisTrace
     from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
     from anthill.case.references import ReferenceIssue, topology_version

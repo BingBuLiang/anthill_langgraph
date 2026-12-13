@@ -548,7 +548,7 @@ def _report_authority(
     from anthill.case.epistemic_history import EpistemicCommit
     from anthill.case.evidence_access import EvidenceAccess
     from anthill.case.orchestration.cognition import evidence_pin, topology_ref
-    from anthill.case.policies.permissions import ReadPermissionPolicy
+    from anthill.host.permissions import ReadPermissionPolicy
     from anthill.network.raw_outputs import MAX_WINDOW_BYTES
     from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 

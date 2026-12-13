@@ -9,11 +9,11 @@ import pytest
 from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import CONFIG, LOCALIZATION, SCOPING, completion, events, run_case, tools_reply
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_graph_export import export_graphs
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.case.policies.resolution import HostPolicy
+from anthill.host.policy import HostPolicy
 from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
 from anthill.contracts.communication import AgentEndpoint, CommunicationAction, communication_message_id
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
@@ -347,7 +347,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
     if scenario == "ctbench_research_e2e":
         from anthill.case.application import DEFAULT_QUOTAS
         from anthill.case.evidence_access import ACCESS_LIMITS
-        from anthill.diagnosis.agents.structured import CASE_MODEL_CALL_LIMIT
+        from anthill.host.structured import CASE_MODEL_CALL_LIMIT
         from scripts.run_ctbench import _configure_scoping, _initial_scoping_limits
 
         args = Namespace(scoping_only=False, probe=None)

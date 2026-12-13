@@ -1,6 +1,6 @@
 """Provider-shaped completions for scripted model doubles."""
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from json import dumps, loads
 
 named_refs: dict[str, str] | None = None

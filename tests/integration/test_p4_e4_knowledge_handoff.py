@@ -6,7 +6,7 @@ from native_tool_fixture import stored_material
 import pytest
 import test_runtime_p01 as runtime
 from test_runtime_p01 import completion, events, run_case, tools_reply
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import HTTPReply

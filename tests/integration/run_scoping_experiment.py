@@ -20,7 +20,7 @@ from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource as Resource
 from anthill.ctbench import CTBenchCase
-from anthill.diagnosis.agents.structured import model_delivery
+from anthill.host.structured import model_delivery
 from anthill.infrastructure.agent_backends.structured_openai import MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS
 
 

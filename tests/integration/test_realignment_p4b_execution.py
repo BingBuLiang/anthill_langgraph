@@ -7,7 +7,7 @@ import test_runtime_p01 as runtime_fixture
 from test_r1_multihop_integration import COMMAND, SEED, _checked_wire, _environment, _observe
 from test_runtime_p01 import events, run_case, tools_reply
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import HTTPReply
@@ -131,7 +131,7 @@ async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkey
 async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypatch, opportunities):
     from anthill.case.evidence_access import EvidenceAccess
     from anthill.case.orchestration.session import DiagnosisSession
-    from anthill.diagnosis.agents.structured import MeteredStructuredModel
+    from anthill.host.structured import MeteredStructuredModel
 
     monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: _environment({SEED: RAW}))
     calls = 0

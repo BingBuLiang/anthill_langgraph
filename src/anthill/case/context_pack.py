@@ -9,7 +9,7 @@ from typing import Literal, Protocol
 
 from pydantic import JsonValue
 
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.case.intent import derive_network_intents
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import ObjectRef

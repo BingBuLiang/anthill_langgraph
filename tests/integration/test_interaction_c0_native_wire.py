@@ -22,7 +22,7 @@ from dataclasses import replace
 from native_tool_fixture import stored_material, canonical_values
 import pytest
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.scoping_runner import _ScopingPass
@@ -371,7 +371,7 @@ async def test_run03_history_reaches_http_without_redelivery(tmp_path, monkeypat
             [row["evidence_access_feedback"] for row in batches[-1][1] if "evidence_access_feedback" in row]
             if batches else []
         )
-        from anthill.diagnosis.agents.workbench import _present
+        from anthill.workbench.projection import _present
         assert _present(confirmed.get(event["invocation"], []), set()) == canonical_values(stored_material(store, result.case_id), expected_feedback)
     delivery = events(result, "evidence_window_delivered")
     first_receipts = [event["receipt_id"] for event in delivery if event["invocation"] in {
@@ -818,7 +818,7 @@ async def test_cross_batch_reused_provider_id_preserves_original_identity(
     assert prior[1][0]["evidence_access_feedback"]["operation"] == "restore"
     assert current[1][0]["evidence_access_feedback"]["operation"] == "query_topology"
     third_attempt = events(result, "llm_started")[-1]
-    from anthill.diagnosis.agents.workbench import _present
+    from anthill.workbench.projection import _present
     assert _present(confirmed[third_attempt["invocation"]], set()) == [
         canonical_values(stored_material(store, result.case_id), row["evidence_access_feedback"]) for row in current[1]
     ]

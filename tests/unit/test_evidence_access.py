@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess, coverage_principal
 from anthill.case.references import ReferenceIssue
@@ -920,7 +920,7 @@ def test_wire_delivery_is_independent_by_capture_stream_actor_and_completeness(a
                    "evidence_working_set": windows}
         access.annotate_wire(payload, ())
         import json
-        from anthill.diagnosis.agents.workbench import project_request
+        from anthill.workbench.projection import project_request
 
         [message] = project_request([{"role": "user"}], payload)
         [item] = json.loads(message["content"])["context_pack"]["materials"]

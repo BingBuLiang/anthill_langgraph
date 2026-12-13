@@ -3,7 +3,7 @@
 
 
 from anthill.case.orchestration.cognition import cognition_view
-from anthill.case.orchestration.epistemic_state import EpistemicState
+from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.contracts.cognition import (
     BoundRef, Claim, ClaimEvaluation, CognitionCommit, Hypothesis, Producer, Relation,
 )

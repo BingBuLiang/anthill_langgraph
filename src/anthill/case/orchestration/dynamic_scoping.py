@@ -11,13 +11,14 @@ from sqlite3 import Error as SQLiteError
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.diagnosis.agents.turns import RoleSession, run_agent_turns, invoke_native
+from anthill.host.loop import run_agent_turns, invoke_native
+from anthill.host.session import RoleSession
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.references import ReferenceIssue
 from anthill.contracts.communication import ScopingRequestPayload
 from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
-from anthill.case.budget import wire_balance
+from anthill.host.budget import wire_balance
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
 from anthill.contracts.evidence_access import EvidenceAction
@@ -41,8 +42,8 @@ from anthill.contracts.topology_update import (
     structural_assertion_result,
     validate_structural_assertion,
 )
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.native_tools import (
+from anthill.host.exceptions import ModelCallFailed
+from anthill.host.native_tools import (
     argument_failure,
     error_result,
     exposed_tools,
@@ -53,7 +54,7 @@ from anthill.diagnosis.agents.native_tools import (
     tool_failure,
     tool_result,
 )
-from anthill.diagnosis.agents.structured import ModelDelivery, NativeHistoryBatch
+from anthill.host.structured import ModelDelivery, NativeHistoryBatch
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.diagnosis.scoping.native_tools import (
     ScopingToolAvailability,
@@ -1498,7 +1499,7 @@ async def investigate_structure(
                             ) and delivery.resolve_material and (
                                 rendered := delivery.rendered_workbench()
                             ) is not None:
-                                from anthill.diagnosis.agents.workbench import material_ranges
+                                from anthill.workbench.projection import material_ranges
 
                                 wrong = item.basis_refs[int(match[1])]
                                 observation = (wrong[3:-8] if wrong.startswith("ev:obs:")

@@ -16,15 +16,15 @@ from pydantic import BaseModel, JsonValue, ValidationError
 from pydantic_core import to_json
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.budget import BudgetLedger, wire_balance
+from anthill.host.budget import BudgetLedger, wire_balance
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.contracts.enums import BudgetResource
-from anthill.diagnosis.agents.exceptions import AgentBackendUnavailable, ModelCallFailed
-from anthill.diagnosis.agents.native_tools import (
+from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed
+from anthill.host.native_tools import (
     _remove_json_trailing_commas,
     validate_tool_history,
 )
-from anthill.diagnosis.agents.structured import (
+from anthill.host.structured import (
     CASE_MODEL_CALL_LIMIT,
     CASE_MODEL_SECONDS,
     NativeHistoryBatch,
@@ -36,8 +36,8 @@ from anthill.diagnosis.agents.structured import (
     scoping_interaction_archive,
     verification_model_call,
 )
-from anthill.diagnosis.agents.validation import invalid_output, schema_issue
-from anthill.diagnosis.agents.validation import validation_detail as _validation_detail
+from anthill.host.validation import invalid_output, schema_issue
+from anthill.host.validation import validation_detail as _validation_detail
 from anthill.infrastructure.agent_backends.model_debug import (
     LocalGroupedInteractionArchive,
     LocalModelDebugArchive,
@@ -839,7 +839,7 @@ def _wire_material_sizes(payloads: tuple[dict, ...]) -> tuple[int, int]:
         for node in (item, item.get("context_pack") or item.get("context") or {})
         if isinstance(feedback := node.get("evidence_access_feedback"), dict)
     ]
-    from anthill.diagnosis.agents.workbench import material_ranges
+    from anthill.workbench.projection import material_ranges
 
     raw_bytes = sum(EvidenceAccess.raw_bytes(row) for row in evidence_feedback)
     raw_bytes += sum(len(r["text"].encode()) for p in payloads for r in material_ranges(p))

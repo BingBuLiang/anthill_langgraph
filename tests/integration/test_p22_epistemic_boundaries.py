@@ -12,7 +12,7 @@ from ctbench_p2_inputs import StaticReplay, user_payload
 from gda_fixtures import sdk_feedback
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment
@@ -124,7 +124,7 @@ async def test_sparse_rib_and_real_static_nat_do_not_make_flow_findings(tmp_path
 async def test_scoping_sdk_capacity_fails_before_http_or_debit(monkeypatch, content_bytes, context_limit, trusted_tokens):
     from types import SimpleNamespace
 
-    from anthill.diagnosis.agents.exceptions import ModelCallFailed
+    from anthill.host.exceptions import ModelCallFailed
     from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
     requests = []

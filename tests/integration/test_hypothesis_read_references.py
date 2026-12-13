@@ -5,7 +5,7 @@ import json
 import pytest
 from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.contracts.enums import BudgetResource
 from anthill.network.gateway import GatekeepingReadGateway
 

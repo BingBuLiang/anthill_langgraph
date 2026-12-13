@@ -6,7 +6,7 @@ from test_p4_a_2_vertical_slices import event_rows
 
 from gda_fixtures import material_index
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 
 
 

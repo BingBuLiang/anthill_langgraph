@@ -27,12 +27,12 @@ from anthill.case.policies.fault_targets import (
     ensure_decision_fault_target,
     ensure_hypothesis_fault_targets,
 )
-from anthill.case.policies.resolution import (
+from anthill.host.policy import (
     HostPolicy,
     default_lab_host_policy,
     resolve_policy,
 )
-from anthill.case.scoping import grant_exact_targets, initialize_scope, revise_scope
+from anthill.host.scope import grant_exact_targets, initialize_scope, revise_scope
 from anthill.contracts.case import DiagnosisGoal, TaskContract
 from anthill.contracts.errors import (
     ContractViolation,

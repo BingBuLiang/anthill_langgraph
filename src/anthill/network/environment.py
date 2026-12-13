@@ -38,7 +38,7 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
-from anthill.case.policies.permissions import ReadPermissionPolicy
+from anthill.host.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.adapters.containerlab import ContainerlabReadGateway

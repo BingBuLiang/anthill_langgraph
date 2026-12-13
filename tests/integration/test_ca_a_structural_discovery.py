@@ -15,7 +15,7 @@ from test_p3_s5_verification import s5 as s5
 from test_p3_s5_verification import sdk_role, working_windows
 from test_r1_multihop_integration import SEED, TRANSIT, _checked_wire, _environment, _observe
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.network import READ_CLI

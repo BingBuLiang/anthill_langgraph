@@ -11,13 +11,13 @@ from audit_workbench_replay import measure
 from ctbench_p2_inputs import StaticReplay
 
 from anthill.case.application import VerificationCaseApplication
-from anthill.case.policies.resolution import HostPolicy
+from anthill.host.policy import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.session import CTBenchEnvironment
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.network.capabilities import CapabilityRegistry
 
 

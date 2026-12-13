@@ -9,8 +9,8 @@ from sqlite3 import connect
 import httpx
 import pytest
 
-from anthill.diagnosis.agents.workbench import material_ranges
-from anthill.diagnosis.agents.structured import verification_model_call
+from anthill.workbench.projection import material_ranges
+from anthill.host.structured import verification_model_call
 from anthill.network.raw_outputs import RawOutputStore
 
 

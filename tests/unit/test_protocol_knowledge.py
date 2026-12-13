@@ -155,7 +155,7 @@ def test_acronym_vocabulary_is_complete() -> None:
 
 
 def test_context_pack_does_not_inject_knowledge_for_established_domains() -> None:
-    from anthill.case.budget import BudgetLedger
+    from anthill.host.budget import BudgetLedger
     from anthill.case.context_pack import build_context_pack
     from anthill.contracts.context_pack import ContextEpochs
     from anthill.contracts.enums import BudgetResource

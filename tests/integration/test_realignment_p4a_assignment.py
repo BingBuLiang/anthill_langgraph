@@ -9,7 +9,7 @@ from test_p4_a_1_vertical_slices import inspect_stdout
 from test_realignment_p2_native_history import native_units, reply_with_prose
 from test_runtime_p01 import CONFIG, SCOPING, completion, events, run_case, tools_reply
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.report_admission import committed_report, report_delivery_record_matches
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI

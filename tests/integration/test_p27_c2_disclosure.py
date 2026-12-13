@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from native_tool_fixture import stored_material
 import pytest
 import test_runtime_p01 as runtime
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
 from anthill.case.orchestration.verification_runner import VerificationRunner
 from anthill.case.orchestration.report_admission import committed_report

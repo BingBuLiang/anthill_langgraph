@@ -1,10 +1,7 @@
 """Host reuse of exact reads and unique AFI binding from a prefix."""
 
-from anthill.case.orchestration.diagnosis_read import (
-    bind_unique_afi,
-    reusable_read_feedback,
-    unique_afi_from_prefix,
-)
+from anthill.host.diagnosis_read import reusable_read_feedback
+from anthill.network.selectors import bind_unique_afi, unique_afi_from_prefix
 from anthill.contracts.context_pack import ReadFeedback
 from anthill.contracts.enums import EvidenceReadStatus, ObservationStatus
 from anthill.contracts.network import ReadRequest, ReadScope

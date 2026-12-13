@@ -19,7 +19,7 @@ from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,
     require_shareable_report_wire,
 )
-from anthill.case.orchestration.diagnosis_read import (
+from anthill.host.diagnosis_read import (
     admit_cli_read,
     admit_diagnosis_read,
     bind_read_hypotheses,
@@ -32,11 +32,11 @@ from anthill.case.orchestration.read_coordinator import (
 )
 from anthill.case.orchestration.scoping_runner import ScopingRunner
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.case.orchestration.verification_host import (
+from anthill.host.verification_host import (
     VerificationHost,
 )
-from anthill.case.orchestration.verification_material import capture_is_exact
-from anthill.case.orchestration.verification_admission import observation_grant_target, observation_target
+from anthill.evidence.capture import capture_is_exact
+from anthill.network.selectors import observation_grant_target, observation_target
 from anthill.case.orchestration.cognition import (
     cognition_view, commit_cognition, evidence_pin, note_cognition_delivery,
     topology_ref,
@@ -98,8 +98,8 @@ from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream, observation_fresh
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.scopes import InvestigationTarget
-from anthill.diagnosis.agents.native_tools import project_topology_material
-from anthill.diagnosis.agents.structured import StructuredModel
+from anthill.host.native_tools import project_topology_material
+from anthill.host.structured import StructuredModel
 from anthill.diagnosis.hypothesis_verification import HypothesisVerificationAgent
 from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationPlanner
 from anthill.diagnosis.hypothesis_verification.tool import (

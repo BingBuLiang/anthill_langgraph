@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
-from anthill.case.scoping import initialize_scope
+from anthill.host.scope import initialize_scope
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.communication import (
@@ -198,7 +198,8 @@ def test_verification_route_retains_formal_evaluation_and_checks_assignment(stor
 
 
 async def test_case_sessions_yield_without_permitting_same_role_reentry():
-    from anthill.diagnosis.agents.turns import RoleSession, run_agent_turns
+    from anthill.host.loop import run_agent_turns
+    from anthill.host.session import RoleSession
 
     general, verifier = RoleSession(), RoleSession()
 

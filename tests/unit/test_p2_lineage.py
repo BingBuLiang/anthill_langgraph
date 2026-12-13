@@ -21,7 +21,7 @@ r"""P2-1：证据 Lineage 反同源去重消费（`source_observation_ids` → L
 
 from datetime import UTC, datetime
 
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.case.context_pack import build_context_pack
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.context_pack import ContextEpochs, EvidenceLineage

@@ -14,7 +14,8 @@ from pydantic_core import to_json
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.contracts.communication import ReportEnvelope, VerificationReportPayload
-from anthill.diagnosis.agents.turns import RoleSession, invoke_native
+from anthill.host.loop import invoke_native
+from anthill.host.session import RoleSession
 from anthill.case.references import ReferenceIssue
 from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.case import ReportedSymptom
@@ -37,8 +38,8 @@ from anthill.contracts.goals import (
     VerificationReferenceIssue,
     VerificationReport,
 )
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.native_tools import (
+from anthill.host.exceptions import ModelCallFailed
+from anthill.host.native_tools import (
     project_workbench,
     suppress_delivered_fact_duplicates,
     exposed_tools,
@@ -48,14 +49,14 @@ from anthill.diagnosis.agents.native_tools import (
     tool_result,
     validate_native_actions,
 )
-from anthill.diagnosis.agents.structured import (
+from anthill.host.structured import (
     ModelDelivery,
     NativeHistoryBatch,
     StructuredModel,
     VerificationModelCall,
     verification_model_call,
 )
-from anthill.diagnosis.agents.validation import bounded_issues
+from anthill.host.validation import bounded_issues
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.diagnosis.hypothesis_verification.native_tools import (
     check_verification_batch,

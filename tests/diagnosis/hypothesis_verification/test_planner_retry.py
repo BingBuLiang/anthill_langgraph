@@ -8,9 +8,9 @@ from native_tool_fixture import native_call, native_feedback, native_payload
 from pydantic import JsonValue
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.budget import BudgetLedger
+from anthill.host.budget import BudgetLedger
 from anthill.case.context_pack import ContextPack
-from anthill.case.orchestration.verification_admission import issue_verification_assignment
+from anthill.host.grants import issue_verification_assignment
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import BudgetResource, NegativeProofStatus
 from anthill.contracts.goals import (
@@ -20,9 +20,9 @@ from anthill.contracts.goals import (
 )
 from anthill.contracts.network import ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
-from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.native_tools import tool_failure
-from anthill.diagnosis.agents.validation import schema_issue
+from anthill.host.exceptions import ModelCallFailed
+from anthill.host.native_tools import tool_failure
+from anthill.host.validation import schema_issue
 from anthill.diagnosis.hypothesis_verification.planner import (
     ModelVerificationPlanner,
     VerificationProgress,
@@ -388,7 +388,7 @@ async def test_reordered_and_duplicated_issues_stop_as_the_same_failure():
 def test_model_context_compacts_capabilities_without_losing_data():
     from copy import deepcopy
 
-    from anthill.diagnosis.agents.native_tools import project_workbench
+    from anthill.host.native_tools import project_workbench
 
     schema = {
         "title": "Read", "description": "detail " * 100, "type": "object",

@@ -10,10 +10,10 @@ from native_tool_fixture import native_call, native_payload, report_material
 
 from gda_fixtures import material_index
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
-from anthill.case.policies.resolution import HostPolicy
+from anthill.host.policy import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus

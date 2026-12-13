@@ -16,8 +16,8 @@ from pathlib import Path
 import pytest
 
 from anthill.case.interpretation import UserTaskConstraints
-from anthill.case.policies.permissions import ReadPermissionPolicy
-from anthill.case.policies.resolution import default_lab_host_policy, resolve_policy
+from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.policy import default_lab_host_policy, resolve_policy
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import (
     ObservationStatus,

@@ -5,9 +5,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from anthill.case.budget import BudgetLedger
-from anthill.case.orchestration.diagnosis_read import admit_cli_read, admit_diagnosis_read
-from anthill.case.orchestration.epistemic_state import EpistemicState
+from anthill.host.budget import BudgetLedger
+from anthill.host.diagnosis_read import admit_cli_read, admit_diagnosis_read
+from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.case.orchestration.verification_runner import _VerificationAssignmentSession

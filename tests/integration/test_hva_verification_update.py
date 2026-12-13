@@ -10,7 +10,7 @@ from test_runtime_p2a import CLI, HYPOTHESIS
 from gda_fixtures import sdk_feedback
 
 from anthill.contracts.communication import CommunicationAction
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.diagnosis.general_diagnosis.native_tools import bind_diagnosis_action

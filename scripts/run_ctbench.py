@@ -25,7 +25,7 @@ from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.orchestration.dynamic_scoping import (
     INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits,
 )
-from anthill.case.policies.resolution import HostPolicy
+from anthill.host.policy import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.case.topology_export import export_topology
 from anthill.contracts.case import OutputSpec
@@ -36,7 +36,7 @@ from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
 from anthill.ctbench.sdk_audit import CTBenchSDKArchive, archive_sdk_http, guard_case_model_cost
 from anthill.ctbench.session import CTBenchEnvironment
-from anthill.diagnosis.agents.structured import model_delivery, verification_model_call
+from anthill.host.structured import model_delivery, verification_model_call
 from anthill.entrypoints.pipeline import (
     config_enabled,
     deepseek_thinking_enabled,
@@ -44,7 +44,7 @@ from anthill.entrypoints.pipeline import (
     diagnosis_enabled,
     trace_action_tags_enabled,
 )
-from anthill.diagnosis.agents.structured import CASE_MODEL_SECONDS
+from anthill.host.structured import CASE_MODEL_SECONDS
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.raw_outputs import RawOutputStore

@@ -29,7 +29,7 @@ from anthill.contracts.case import (
     DiagnosisGoal, OutputSpec, ReportedContextItem, ReportedSymptom, SymptomType,
 )
 from anthill.contracts.errors import TaskInterpretationError
-from anthill.diagnosis.agents.structured import StructuredModel
+from anthill.host.structured import StructuredModel
 from anthill.diagnosis.scoping.gaps import InterpretationGap
 
 

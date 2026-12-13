@@ -12,7 +12,7 @@ from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, Sub
 from anthill.contracts.diagnosis import CliReadProposal, SymptomExplanation, Text
 from anthill.contracts.evidence_access import QueryTopologyAction
 from anthill.contracts.network import READ_CLI
-from anthill.diagnosis.agents.native_tools import (
+from anthill.host.native_tools import (
     Hypothesize,
     RelateAction,
     base_native_request,

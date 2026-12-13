@@ -14,7 +14,7 @@ from ctbench_p1 import response as controlled_response
 from ctbench_p2_inputs import StaticReplay, recorded_fixture_db, sdk_record
 from run_ctbench import _diagnose
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits

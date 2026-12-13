@@ -32,7 +32,7 @@ from run_causal_e3_c1_h import (
 from test_causal_reasoning_c1_h_offline import current_protocol_fixture, make_fixture
 from test_p3_s5_verification import s5 as s5
 
-from anthill.diagnosis.agents.workbench import material_ranges
+from anthill.workbench.projection import material_ranges
 from anthill.diagnosis.hypothesis_verification.planner import PlannerExhausted
 
 
@@ -60,7 +60,7 @@ def packet(n=1000, m=30):
 
 
 def project_fixture(body, user):
-    from anthill.diagnosis.agents.workbench import project_request
+    from anthill.workbench.projection import project_request
 
     view = user["context"]
     rows = {row["observation_id"]: row for row in view.get("observation_summary", ())}
@@ -509,7 +509,7 @@ async def test_production_natural_closing_passes_and_persists(
 ):
     from unittest.mock import patch
 
-    from anthill.case.orchestration.verification_host import VerificationHost
+    from anthill.host.verification_host import VerificationHost
 
     seen = []
     ledger = Ledger(tmp_path / "ledger")
