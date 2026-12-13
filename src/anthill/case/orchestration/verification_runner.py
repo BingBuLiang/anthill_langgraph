@@ -30,7 +30,7 @@ from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.host.scoping import ScopingRunner
 from anthill.host.availability import exact_replay_commands, topology_query_stamp
 from anthill.host.diagnosis_session import DiagnosisSession
-from anthill.host.verification_host import IssueVerification, VerificationHost
+from anthill.host.verification_host import IssueVerification, VerificationHost, preview_verification_delivery
 from anthill.evidence.read_reuse import diagnosis_read_key
 from anthill.evidence.capture import capture_is_exact
 from anthill.network.selectors import observation_grant_target, observation_target
@@ -583,20 +583,11 @@ class _VerificationAssignmentSession:
             access, payload, feedbacks, fits,
             explicit=(*self.request.payload.evidence_refs, *self.request.payload.span_refs, *self.cues),
         )
-        remaining = access.remaining()
-        assignment_budget = payload["progress"]["remaining_budget"]
-        case_budget = payload.get("remaining_case_resources", {})
-        case_remaining = self.host.remaining_case_resources(self.assignment)
-        for resource in (BudgetResource.MODEL_RAW_BYTES, BudgetResource.ARCHIVE_SCAN_BYTES):
-            if resource in remaining:
-                if resource in assignment_budget:
-                    assignment_budget[resource] = remaining[resource]
-                if resource in case_budget:
-                    case_budget[resource] = case_remaining.get(resource, 0)
-        preview = access.preview_first_delivery_remaining(windows, feedbacks=feedbacks)
-        for budget in (assignment_budget, case_budget):
-            if BudgetResource.MODEL_RAW_BYTES.value in budget:
-                budget[BudgetResource.MODEL_RAW_BYTES.value] = preview
+        _, _, _, first_bytes = access.first_delivery_charge(windows, feedbacks=feedbacks)
+        preview_verification_delivery(
+            payload, assignment_remaining=access.remaining(),
+            case_remaining=self.host.remaining_case_resources(self.assignment), first_bytes=first_bytes,
+        )
         return windows
 
     def dispatch_verifier_evidence(
@@ -636,17 +627,17 @@ class _VerificationAssignmentSession:
         if self.verifier_relations().edges:
             return True
         scan_budget = resources.get("ARCHIVE_SCAN_BYTES", 0)
-        if resources.get("MODEL_RAW_BYTES", 0) == 0 or not scan_budget:
+        if resources.get("MODEL_RAW_BYTES", 0) == 0 or scan_budget == 0:
             return False
         projection_sources = {row.observation_id for row in records
                               if row.fact.get("kind") in ROUTE_PROJECTION_KINDS}
         for row in sources:
             capture = self.verifier_access.route_projection_bytes(row.observation_id)
             scans = 1 if row.observation_id in projection_sources else 2
-            if capture is not None and scans * capture <= scan_budget:
+            if capture is not None and (scan_budget is None or scans * capture <= scan_budget):
                 return True
         return any(
-            isinstance(size := hint.get("captured_bytes"), int) and 2 * size <= scan_budget
+            isinstance(size := hint.get("captured_bytes"), int) and (scan_budget is None or 2 * size <= scan_budget)
             for row in sources
             if (hint := self.verifier_access.archived_stdout_hint(
                 row.observation_id, include_incomplete=True,

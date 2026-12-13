@@ -24,6 +24,23 @@ from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
 from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 from anthill.network.capabilities import READ_DEVICE_CONFIG, CapabilityRegistry
 
+def preview_verification_delivery(
+    payload: dict, *, assignment_remaining: Mapping, case_remaining: Mapping, first_bytes: int,
+) -> None:
+    """Preview one actual debit against each balance, never replace a Case cap with a lease cap."""
+    for view, balances in (
+        (payload["progress"]["remaining_budget"], assignment_remaining),
+        (payload.get("remaining_case_resources", {}), case_remaining),
+    ):
+        for key in (BudgetResource.MODEL_RAW_BYTES.value, BudgetResource.ARCHIVE_SCAN_BYTES.value):
+            if key not in view or key not in balances:
+                continue
+            remaining = balances[key]
+            if key == BudgetResource.MODEL_RAW_BYTES.value and remaining is not None:
+                remaining = max(0, remaining - first_bytes)
+            view[key] = remaining
+
+
 class VerificationHost:
     def __init__(
         self,

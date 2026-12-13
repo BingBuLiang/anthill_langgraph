@@ -6,7 +6,7 @@ import pytest
 from test_p4_a_1_open_goal_and_assessments import NOW, _case_and_scope, _host_env, _open_goal
 
 from anthill.host.grants import issue_verification_assignment
-from anthill.host.verification_host import VerificationHost
+from anthill.host.verification_host import VerificationHost, preview_verification_delivery
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded
 from anthill.contracts.network import READ_CLI, ReadRequest
@@ -48,3 +48,17 @@ def test_host_reports_local_read_quota_while_case_can_still_fund_other_assignmen
     host.close(grant)
     assert budget.used[BudgetResource.NETWORK_READ] == 1
     assert budget.available(BudgetResource.NETWORK_READ) == 4
+
+
+@pytest.mark.parametrize(("lease", "case", "after"), [(100, 500, 475), (100, None, None), (None, None, None)])
+def test_verification_preview_preserves_case_and_lease_independently(lease, case, after):
+    raw, scan = "MODEL_RAW_BYTES", "ARCHIVE_SCAN_BYTES"
+    local = {raw: lease, scan: 128}
+    total = {raw: case, scan: 512}
+    payload = {"progress": {"remaining_budget": dict(local)}, "remaining_case_resources": dict(total)}
+    preview_verification_delivery(
+        payload, assignment_remaining=local, case_remaining=total, first_bytes=25,
+    )
+    assert payload["progress"]["remaining_budget"] == {raw: 75 if lease else None, scan: 128}
+    assert payload["remaining_case_resources"] == {raw: after, scan: 512}
+    assert local[raw] == lease and total[raw] == case
