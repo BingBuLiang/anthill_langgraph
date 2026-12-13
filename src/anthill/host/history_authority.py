@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Never
 
 from anthill.host.report_authority import pending_report_disclosable, report_disclosable
 from anthill.communication.delivery import report_disclosures
+from anthill.communication.scoping import require_scoping_wire
 from anthill.evidence.disclosure import (
     disclosed_records, freeze_disclosed_material, initial_disclosed_records, material_digest,
     verify_disclosed_archives, verify_disclosed_material,
@@ -30,6 +31,7 @@ from anthill.topology.query import TopologySelection, original_report_proof
 
 
 if TYPE_CHECKING:
+    from anthill.host.context_projector import DiagnosisContextProjector
     from anthill.case.evidence_access import EvidenceAccess
 
 
@@ -468,4 +470,43 @@ def bind_initial_history(
 
     validate.freeze = freeze
     validate()
+    return validate
+
+
+def bind_general_history(
+    projector: "DiagnosisContextProjector", payload: dict, results: tuple[dict, ...], *,
+    directed_report: Callable, archive_proofs: dict[tuple[str, str, str], tuple[int, ...]],
+) -> Callable[[], None]:
+    session = projector.session
+    authorize_sources = bind_disclosed_sources(
+        session, payload, results, permitted=session.permits_relation_source,
+        relations=projector.structural_projection, access=session.access,
+        skills=session.skill_state, report_material=projector.cognition_material,
+        archive_proofs=archive_proofs,
+    )
+
+    handoff = payload.get("context_pack", {}).get("initial_handoff")
+    directed = payload.get("context_pack", {}).get("directed_scoping_reports")
+    if not handoff and not directed:
+        return authorize_sources
+
+    disclosed = {"initial_handoff": handoff, "directed_scoping_reports": directed or ()}
+
+    def validate(recipient=None) -> None:
+        authorize_sources(recipient)
+        envelope = require_scoping_wire(
+            disclosed, projector.initial_handoff, projector.directed_reports,
+        )
+        if recipient is not None and directed:
+            sender = session.general_endpoint
+            if sender is None or any(
+                directed_report(row["message_id"], sender, recipient) is None
+                for row in directed
+            ):
+                raise PermissionDenied("SCOPING_REPORT_FURTHER_DISCLOSURE_UNPROVEN")
+        authorize_handoff = projector.handoff_authority
+        if recipient is not None and envelope is not None and authorize_handoff is not None:
+            authorize_handoff(envelope, recipient)
+
+    validate.freeze = authorize_sources.freeze
     return validate

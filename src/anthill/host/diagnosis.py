@@ -1,6 +1,10 @@
 """Execute the initial scoping call and the registered diagnosis role."""
 
+from functools import partial
+
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.host import general_delivery
+from anthill.host.history_authority import bind_general_history
 from anthill.host.availability import exact_replay_commands, topology_query_stamp
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.recall import recall_general
@@ -89,6 +93,9 @@ async def execute_diagnosis(
             session.access.topology_query_stamp = lambda: topology_query_stamp(
                 session, session.access, session.permits_relation_source,
             )
+        bind_history = partial(
+            bind_general_history, projector, directed_report=scoping_runner.directed_report, archive_proofs={},
+        )
         actions = DiagnosisActionExecutor(session)
         verification = VerificationRunner(
             session, read_coordinator, model, issue_verification, probe_gw, max_rounds,
@@ -115,16 +122,18 @@ async def execute_diagnosis(
             evidence_input=admission.take_general_evidence,
             record_tool_arguments=lambda payload: trace.append("native_tool_arguments", payload),
             record_tool_batch=lambda payload: trace.append("native_tool_batch", payload),
-            evidence_delivered=admission.note_general_delivery,
-            evidence_prepare=admission.prepare_general_evidence,
-            evidence_dispatch=admission.dispatch_general_evidence,
+            evidence_delivered=partial(
+                general_delivery.note_general_delivery, projector, bind_history=bind_history,
+            ),
+            evidence_prepare=partial(general_delivery.prepare_general_evidence, projector),
+            evidence_dispatch=partial(general_delivery.dispatch_general_evidence, session),
             evidence_release=(
                 lambda: session.access.release_projection(retain_unconfirmed=True)
             ) if session.access else None,
             evidence_transport_rejected=getattr(session.access, "release_raw_dispatch", None),
-            authorize_wire=admission.authorize_general_wire,
-            annotate_wire=admission.annotate_general_wire if session.access else None,
-            authorize_wire_material=admission.authorize_general_material,
+            authorize_wire=partial(general_delivery.authorize_general_wire, projector),
+            annotate_wire=partial(general_delivery.annotate_general_wire, session) if session.access else None,
+            authorize_wire_material=partial(general_delivery.authorize_general_material, projector),
             delivery_actor=session.access.actor if session.access else None,
             execute_pool_batch=lambda calls, revision, invocation, record_result: admission.execute_pool_batch(
                 actions, calls, revision, invocation, record_result=record_result,
@@ -142,7 +151,7 @@ async def execute_diagnosis(
             committed_hypothesis_refs=lambda: sorted(session.known_hypotheses),
             record_correction=admission.record_correction,
             model_input=projector.model_input,
-            bind_history=admission.bind_general_history,
+            bind_history=bind_history,
             record_interaction=trace.append,
         )
     return stop

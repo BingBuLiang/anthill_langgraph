@@ -108,6 +108,8 @@ class DiagnosisSession:
     pending_cli_read: tuple[CliReadProposal, AdmittedDiagnosisRead] | None = None
     pending_skill_load: SkillLoadProposal | None = None
     pending_access: tuple[EvidenceAction, tuple[str, str]] | None = None
+    pool_feedback: dict[str, tuple[str, object]] = field(default_factory=dict)
+    observe_preparation: dict[str, dict] = field(default_factory=dict)
     general_source_proofs: list[CommunicationSourceProof] = field(default_factory=list)
     general_source_gap: bool = False
     general_disclosures: list[Callable] = field(default_factory=list)

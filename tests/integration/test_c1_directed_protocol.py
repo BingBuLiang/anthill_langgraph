@@ -8,7 +8,7 @@ import test_runtime_p01 as runtime
 from anthill.workbench.projection import material_ranges
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.host.scoping import ScopingRunner
-from anthill.case.orchestration.turn_admission import TurnAdmissionService
+from anthill.host import general_delivery
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI
 from ctbench_p2_inputs import user_payload
@@ -44,11 +44,11 @@ async def test_c1_authority_contract(tmp_path, monkeypatch, scenario):
         monkeypatch.setattr(ScopingRunner, "delegation_source_allowed",
                             lambda self, row: row.device != SEED and original(self, row))
     if scenario == "unproven":
-        confirm = TurnAdmissionService.note_general_delivery
+        confirm = general_delivery.note_general_delivery
         def lose_proof(self, *args, **kwargs):
             confirm(self, *args, **kwargs)
             self.session.general_disclosures.clear()
-        monkeypatch.setattr(TurnAdmissionService, "note_general_delivery", lose_proof)
+        monkeypatch.setattr(general_delivery, "note_general_delivery", lose_proof)
 
 
     def provider(request):
