@@ -269,7 +269,7 @@ def runtime_hooks(
                 result["material_ref"]
                 for _, events in history for event in events
                 if (event["turn"], event["ordinal"]) in replayed
-                and event["name"] == "restore_evidence"
+                and event["name"] in {"restore_evidence", "read_cli"}
                 and isinstance(result := event.get("result"), dict)
                 and "text" in result and "material_ref" in result
             )
@@ -300,8 +300,14 @@ def runtime_hooks(
                 "ref": ref, **evaluation, "references": references,
                 **({"references_withheld": True} if references != evaluation["references"] else {}),
             })
-        feedback = [_project_feedback(row) for _, events in history[-1:] for row in events
-                    if _feedback_current(row, material, tx, case_id, structure)]
+        feedback = []
+        for _, events in history[-1:]:
+            for row in events:
+                if _feedback_current(row, material, tx, case_id, structure):
+                    feedback.append(_project_feedback(row))
+                elif row["name"] in {"restore_evidence", "read_cli"}:
+                    feedback.append({**row, "result": {"status": "ARCHIVE_SOURCE_UNAVAILABLE",
+                        "guidance": "The previous result cannot be safely delivered; obtain current evidence."}})
         for event in feedback:
             if event["name"] == "list_commands" and isinstance(result := event.get("result"), dict):
                 allowed = catalog(tx, case_id, actor, result["device"])
@@ -398,6 +404,100 @@ def runtime_hooks(
         )
 
         return {**result, "_selection_version": topology_version(selection.citation_basis())}
+    def cli_stdout(tx, case_id, actor, observation, result):
+        """Publish an authorized first stdout window using the existing span contract."""
+        if not allow_model_raw_output or store is None or observation.operation != READ_CLI:
+            return result
+        result = {key: value for key, value in result.items() if key != "archived_stdout"}
+        case = tx.get(case_id)
+        oid = observation.observation_id
+        raw = next((item for item in observation.raw_output_refs if item.stream == "stdout"), None)
+        def unavailable(code):
+            return {**result, "raw_delivery": code}
+        if (observation.status != ObservationStatus.SUCCEEDED
+                or observation.raw_archive_status != "AVAILABLE"
+                or not _authorize_observation(case.task, observation)
+                or not capture_within_projection(observation)
+                or tx.invalidations(case_id, f"ev:{oid}:raw-cli")
+                or any(value is not None and observation.payload.get(key) != value
+                       for key, value in epochs.model_dump().items())
+                or raw is None):
+            return unavailable("ARCHIVE_SOURCE_UNAVAILABLE")
+        if not raw.captured_bytes:
+            return unavailable("EMPTY_STDOUT")
+        end = min(raw.captured_bytes, MAX_WINDOW_BYTES)
+        # Reuse verified prior windows without charging new raw bytes or rereading the archive.
+        for _, events in reversed(tx.history(case_id, actor)):
+            for event in reversed(events):
+                old = event.get("result")
+                if (event["name"] not in {"read_cli", "restore_evidence"}
+                        or not isinstance(old, dict) or old.get("observation_id") != oid
+                        or old.get("start_byte") != 0 or old.get("end_byte") != end
+                        or not old.get("material_ref")):
+                    continue
+                if "text" in old and verified_restore(tx, case_id, old, material) is not None:
+                    visible = raw_span_visible(tx, case_id, actor, old["material_ref"])
+                    fields = ("stream", "start_byte", "end_byte", "material_ref")
+                    if not visible:
+                        fields += ("text", "_archive_digest", "_archive_stamp")
+                    return {**result, **{key: old[key] for key in fields},
+                            "raw_delivery": "ALREADY_VISIBLE" if visible else "ATTACHED",
+                            "captured_bytes": raw.captured_bytes,
+                            "next_byte": end if end < raw.captured_bytes else None}
+        revision, budget = tx.budget(case_id)
+        prior = _delivered_archive_ranges(tx, case_id, actor, oid, "stdout", raw.digest)
+        required = sum(b-a for a, b in range_gaps((0, end), prior))
+        if (budget.available(BudgetResource.ARCHIVE_SCAN_BYTES) < raw.captured_bytes
+                or budget.available(BudgetResource.MODEL_RAW_BYTES) < required):
+            return unavailable("ARCHIVE_DELIVERY_BUDGET")
+        archive = store.raw_outputs(case_id)
+        scanned = 0
+        def account(count):
+            nonlocal scanned
+            scanned += count
+        lease = f"read-stdout:{actor}:{uuid4().hex}"
+        quotas = {BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes}
+        if required:
+            quotas[BudgetResource.MODEL_RAW_BYTES] = required
+        budget.reserve(lease, quotas)
+        delivered = 0
+        try:
+            stamp = archive.archive_stamp(raw.digest, raw.captured_bytes)
+            data = archive.read_range(raw.digest, raw.captured_bytes, 0, end, account=account).data
+            if archive.archive_stamp(raw.digest, raw.captured_bytes) != stamp:
+                return unavailable("ARCHIVE_SOURCE_UNAVAILABLE")
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                if end < raw.captured_bytes and exc.reason == "unexpected end of data":
+                    data = data[:exc.start]
+                    text = data.decode("utf-8")
+                    end = len(data)
+                else:
+                    return unavailable("ARCHIVE_INVALID_UTF8_RANGE")
+            if not _substantive_text(text):
+                return unavailable("ARCHIVE_NO_SUBSTANTIVE_TEXT")
+            digest = sha256(data).hexdigest()
+            receipt = Receipt(case_id, oid, "stdout", 0, end, raw.digest, digest, raw,
+                              "CURRENT", tuple(epochs.model_dump().values()), case.task.revision)
+            span = EvidenceSpan(span_id=retained_span_id(receipt), observation_id=oid,
+                                stream="stdout", start_byte=0, end_byte=end, blob_digest=raw.digest,
+                                slice_digest=digest, retained_by=actor, receipt_id=lease)
+            tx.retain_span(case_id, span)
+            if material(tx, case_id, span.span_id) != span.span_id:
+                return unavailable("ARCHIVE_SOURCE_UNAVAILABLE")
+            delivered = sum(b-a for a, b in range_gaps((0, end), prior))
+            return {**result, "text": text, "stream": "stdout", "start_byte": 0,
+                    "end_byte": end, "material_ref": span.span_id, "_archive_digest": raw.digest,
+                    "_archive_stamp": list(stamp), "raw_delivery": "ATTACHED", "captured_bytes": raw.captured_bytes,
+                    "next_byte": end if end < raw.captured_bytes else None}
+        except DomainError:
+            return unavailable("ARCHIVE_DELIVERY_UNAVAILABLE")
+        finally:
+            budget.commit(lease, {BudgetResource.ARCHIVE_SCAN_BYTES: scanned,
+                                  **({BudgetResource.MODEL_RAW_BYTES: delivered} if delivered else {})})
+            tx.replace_budget(case_id, budget, expected_revision=revision)
+
     def prepare_read(tx, case_id, actor, proposal):
         _require_current_basis(tx, case_id, actor, topology=False)
         case = tx.get(case_id)
@@ -462,9 +562,10 @@ def runtime_hooks(
                         observations=current, ledger=ledger, evaluated_at=datetime.now(UTC),
                     ) is None:
                         raise ContractViolation("READ_REUSE_INVALIDATED")
-                    return value.model_copy(update={
+                    result = value.model_copy(update={
                         "request": request, "adapter_calls": 0, "physical_reads": 0, "reused": True,
                     }).model_dump(mode="json")
+                    return cli_stdout(fresh, case_id, actor, fresh.observation(case_id, value.observation_id), result)
 
                 return load, commit_reuse
         admitted = AdmittedDiagnosisRead(request=request, gateway=gateway)
@@ -519,7 +620,7 @@ def runtime_hooks(
             result = feedback.model_dump(mode="json")
             if not current:
                 return {"observation_id": result["observation_id"], "status": "READ_CONTEXT_CHANGED"}
-            return result
+            return cli_stdout(fresh, case_id, actor, observation, result)
         return run, commit
 
     def load_skill(tx, case_id, actor, request):
@@ -597,9 +698,15 @@ def runtime_hooks(
             for name, value in epochs.model_dump().items()
         ):
             raise PermissionDenied("ARCHIVE_SOURCE_STALE")
-        bounds = selection.byte_range or (0, min(ref.captured_bytes, 2048))
+        bounds = selection.byte_range or (0, min(ref.captured_bytes, MAX_WINDOW_BYTES))
         if bounds[1] > ref.captured_bytes or bounds[1] - bounds[0] > MAX_WINDOW_BYTES:
-            raise ContractViolation("ARCHIVE_RANGE_INVALID")
+            def invalid_range(fresh, value, error):
+                return {"status": "ARCHIVE_RANGE_INVALID", "max_window_bytes": MAX_WINDOW_BYTES,
+                        "captured_bytes": ref.captured_bytes,
+                        "guidance": "Use a half-open range within the capture and window limit."}
+            async def no_read():
+                return None
+            return no_read, invalid_range
         if selection.line is not None:
             selectors = dict(line=selection.line, before=selection.before, after=selection.after)
         else:
@@ -628,14 +735,17 @@ def runtime_hooks(
                     "status": "ALREADY_VISIBLE", "material_ref": pin,
                     "observation_id": observation_id, "stream": stream,
                     "start_byte": result["start_byte"], "end_byte": result["end_byte"],
+                    "captured_bytes": ref.captured_bytes,
+                    "next_byte": result["end_byte"] if result["end_byte"] < ref.captured_bytes else None,
                     "detail": "The exact archived text is already visible. No new evidence.",
                 }
             return None
 
         for _, events in reversed(tx.history(case_id, actor)):
             hit = next((
-                result for event in reversed(events) if event["name"] == "restore_evidence"
+                result for event in reversed(events) if event["name"] in {"restore_evidence", "read_cli"}
                 and isinstance(result := event.get("result"), dict)
+                and "text" in result
                 and result.get("observation_id") == observation_id
                 and result.get("stream") == stream
                 and (
@@ -672,7 +782,7 @@ def runtime_hooks(
                 (result["start_byte"], result["end_byte"], "")
                 for event in current_tx.diagnosis_events(case_id)
                 if event["kind"] == "action" and event["actor"] == actor
-                and event["name"] == "restore_evidence" and event["outcome"] == "EXECUTED"
+                and event["name"] in {"restore_evidence", "read_cli"} and event["outcome"] == "EXECUTED"
                 and isinstance(result := event.get("result"), dict)
                 and result.get("_archive_digest") == ref.digest
                 and result.get("observation_id") == observation_id and result.get("stream") == stream
@@ -722,7 +832,7 @@ def runtime_hooks(
                         "start_byte": value.start_byte, "end_byte": value.start_byte + len(value.data),
                         "_archive_stamp": list(stamp), "_archive_selectors": selectors,
                         "_archive_digest": ref.digest}
-            if len(value.data) <= 2048 and text.encode() == value.data and _substantive_text(text):
+            if len(value.data) <= MAX_WINDOW_BYTES and text.encode() == value.data and _substantive_text(text):
                 raw_digest = sha256(value.data).hexdigest()
                 receipt = Receipt(
                     case_id, observation_id, stream, value.start_byte,
@@ -743,9 +853,16 @@ def runtime_hooks(
                         return {"status": "FAILED", "reason_code": "SPAN_CONTENT_CONFLICT"}
                     if str(exc) != "SPAN_RETENTION_LIMIT":
                         raise
-                    feedback["retention"] = "SPAN_RETENTION_LIMIT"
+                    settle(0)
+                    return {"status": "SPAN_RETENTION_LIMIT",
+                            "guidance": "Use an already delivered span or another observation."}
                 else:
                     feedback["material_ref"] = span.span_id
+            if "material_ref" not in feedback:
+                settle(0)
+                return {"status": "ARCHIVE_NO_SUBSTANTIVE_TEXT"}
+            feedback.update(captured_bytes=ref.captured_bytes,
+                            next_byte=feedback["end_byte"] if feedback["end_byte"] < ref.captured_bytes else None)
             settle(new_bytes(fresh, (feedback["start_byte"], feedback["end_byte"])))
             return visible_feedback(fresh, feedback) or feedback
         return run, commit
@@ -989,7 +1106,7 @@ def _feedback_current(event, material, tx, case_id, structure):
         return result.get("_selection_version") == topology_version(structure)
     if event["name"] == "search_evidence":
         return search_locator_current(tx, case_id, result)
-    if event["name"] == "restore_evidence" and "text" in result:
+    if event["name"] in {"restore_evidence", "read_cli"} and "text" in result:
         return verified_restore(tx, case_id, result, material) is not None
     if pin := result.get("material_ref"):
         return material(tx, case_id, pin) == pin
@@ -1036,7 +1153,7 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
                    if row["name"] == "query_topology" and "result" in row]
         windows = context["workbench"].get("evidence_working_set", ())
         restored = [row for row in context["workbench"].get("feedback", ())
-                    if row["name"] == "restore_evidence" and "text" in row.get("result", {})]
+                    if row["name"] in {"restore_evidence", "read_cli"} and "text" in row.get("result", {})]
         if topology_pins or sent_evaluations or catalogs or history or queries or restored or windows:
             current = project(tx, case_id, actor, tx.history(case_id, actor)) if project else {}
             if (windows and current.get("evidence_working_set") != windows
@@ -1092,7 +1209,7 @@ def _require_current_basis(tx, case_id, actor, *, topology=True):
 
 def _project_feedback(event):
     result = event.get("result")
-    if isinstance(result, dict) and {"_archive_stamp", "_skill_search", "_selection_version"} & result.keys():
+    if isinstance(result, dict) and {"_archive_digest", "_archive_stamp", "_skill_search", "_selection_version"} & result.keys():
         return {**event, "result": {key: value for key, value in result.items()
                                      if not key.startswith(("_archive_", "_skill_", "_selection_version"))}}
     return event

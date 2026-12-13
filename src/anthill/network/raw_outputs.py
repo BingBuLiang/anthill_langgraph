@@ -16,7 +16,7 @@ from anthill.contracts.errors import ContractViolation
 from anthill.evidence.observation_records import RawOutputRef
 
 MAX_CAPTURE_BYTES = 1_048_576
-MAX_WINDOW_BYTES = 4096
+MAX_WINDOW_BYTES = 8192
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 

@@ -336,6 +336,22 @@ def stage_structural_assertion(
                 entity = draft.put_edge("OPEN", lnode.id, rnode.id, source(refs),
                                         open_semantics=OpenTopologyRelation(label=label, scope={**scope, **other}))
         if item.attributes:
+            if left.object_type is ObjectType.INTERFACE and item.kind == "attribute" and (
+                item.attributes.keys() & {"ip_address", "ip_addresses", "ipv4_address", "ipv6_address"}
+            ):
+                def routing_table(oid):
+                    row = roots[oid]
+                    command = row.payload.get("executed_command")
+                    return row.operation == "READ_CLI" and isinstance(command, str) and bool(re.match(
+                        r"^(?:display (?:ip|ipv6) routing-table|show (?:ip|ipv6) route|ip (?:-[46] )?route)(?:\s|$)",
+                        command.strip().casefold(),
+                    ))
+
+                if not any(
+                    mentions(left, ref) and any(not routing_table(oid) for oid in snapshots[ref])
+                    for ref in local_basis(left)
+                ):
+                    return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_INTERFACE_ADDRESS_NEEDS_DIRECT_SOURCE", "basis_refs")
             if item.kind != "relation" and not any(mentions(left, ref) for ref in local_basis(left)):
                 return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_ATTRIBUTE_OWNER_BASIS", "basis_refs")
             values = {f"open:{key}": (value, source(refs)) for key, value in item.attributes.items()}

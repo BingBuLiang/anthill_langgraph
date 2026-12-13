@@ -6,6 +6,7 @@ from pydantic_core import PydanticCustomError
 from anthill.contracts.base import StrictModel
 from anthill.evidence.excerpts import ObservationId, Offset
 from anthill.evidence.observation_records import OutputStream
+from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 
 
 def _validate_byte_range(byte_range: tuple[int, int] | None) -> None:
@@ -58,7 +59,7 @@ class ReadEvidenceAction(StrictModel):
     stream: OutputStream | None = None
     byte_range: tuple[Offset, Offset] | None = Field(
         default=None,
-        description="Optional half-open byte interval for an exact excerpt. Check the returned ranges for coverage.",
+        description=f"Half-open byte interval [start,end), at most {MAX_WINDOW_BYTES} bytes. Omit for the first window; use next_byte for the remainder.",
     )
     line: int | None = Field(default=None, ge=1, description="One-based location. Omit when using byte_range.")
     before: int = Field(default=0, ge=0, le=100)

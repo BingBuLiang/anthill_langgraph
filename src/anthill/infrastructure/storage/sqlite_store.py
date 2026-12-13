@@ -38,6 +38,7 @@ from anthill.host.permissions import authorize_raw_stream
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA, SCHEMA_VERSION
 from anthill.network.inventory import AttestedInventory
 from anthill.network.raw_outputs import (
+    MAX_WINDOW_BYTES,
     RawOutputError,
     RawOutputStore,
     RawOutputWindow,
@@ -359,7 +360,7 @@ class DomainTransaction:
         return tuple(EvidenceSpan.model_validate_json(row["payload"]) for row in rows)
 
     def retain_span(self, case_id: str, span: EvidenceSpan) -> tuple[EvidenceSpan, bool]:
-        if span.end_byte - span.start_byte > 2048:
+        if span.end_byte - span.start_byte > MAX_WINDOW_BYTES:
             raise ContractViolation("SPAN_RETENTION_LIMIT")
         existing = self.span(case_id, span.span_id)
         if existing is not None:
@@ -374,7 +375,7 @@ class DomainTransaction:
         prior = [EvidenceSpan.model_validate_json(row["payload"]) for row in rows]
         if len(prior) >= 8 or (
             sum(row.end_byte - row.start_byte for row in prior)
-            + span.end_byte - span.start_byte > 8192
+            + span.end_byte - span.start_byte > 8 * MAX_WINDOW_BYTES
         ):
             raise ContractViolation("SPAN_RETENTION_LIMIT")
         self._db.execute(
