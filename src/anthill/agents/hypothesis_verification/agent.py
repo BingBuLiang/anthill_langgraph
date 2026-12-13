@@ -8,7 +8,6 @@ from pydantic import JsonValue
 from pydantic_core import to_jsonable_python
 
 from anthill.host.loop import run_agent_turns
-from anthill.host.session import RoleSession
 from anthill.communication.delivery import report_fingerprint
 from anthill.host.verification_host import VerificationHost
 from anthill.contracts.context_pack import ReadFeedback
@@ -75,7 +74,6 @@ class HypothesisVerificationAgent:
         self._request_discovery = request_discovery
         self._started = started
         self._planner = planner
-        self.session = getattr(planner, "role_session", None) or RoleSession()
         self._host = host
         self._max_rounds = max_rounds
         self._inspect_evidence = inspect_evidence
@@ -264,7 +262,7 @@ class HypothesisVerificationAgent:
                         closing_reason = getattr(self._planner, "closing_reason", None) or closing_reason
                         if (self._host.remaining_budget(assignment).get("LLM_CALL", 0) != 0
                                 and (self._max_rounds is None or rounds < self._max_rounds)
-                                and self.session.recover_length(exc.code)):
+                                and self._planner.role_session.recover_length(exc.code)):
                             return None
                         gaps.add(exc.code)
                         interaction_error = exc.code
@@ -485,7 +483,7 @@ class HypothesisVerificationAgent:
                             payload[field] = new_refs
                         self._record_action("verification_action_result", payload)
 
-            await run_agent_turns(self.session, turn)
+            await run_agent_turns(self._planner.role_session, turn)
         except (PermissionDenied, ContractViolation) as exc:
             stop = str(exc)
             gaps.add(stop)

@@ -3,6 +3,7 @@ import json
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.host.session import RoleSession
 from anthill.host.exceptions import ModelCallFailed
 from anthill.agents.general_diagnosis.native_tools import (
     diagnosis_native_action,
@@ -165,6 +166,7 @@ async def test_validation_failure_reaches_retry_without_input_values():
     result = await GeneralDiagnosisAgent(
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=3,
     ).run(
+        role_session=RoleSession(),
         context_pack=Pack, verify_hypothesis=dispatch, revise_scope=dispatch,
         review_native_action=lambda *args: None, required_stop=lambda: None,
     )
@@ -209,6 +211,7 @@ async def test_multiple_actions_send_safe_correction_to_next_turn():
     result = await GeneralDiagnosisAgent(
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=3,
     ).run(
+        role_session=RoleSession(),
         context_pack=Pack, verify_hypothesis=dispatch, revise_scope=dispatch,
         review_native_action=lambda *args: None, required_stop=lambda: None,
     )
@@ -266,6 +269,7 @@ async def test_native_turn_uses_host_admission_before_dispatch():
     result = await GeneralDiagnosisAgent(
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=3,
     ).run(
+        role_session=RoleSession(),
         context_pack=Pack, verify_hypothesis=dispatch, revise_scope=dispatch,
         review_native_action=review, required_stop=lambda: None,
     )

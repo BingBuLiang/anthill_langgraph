@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.host.session import RoleSession
 from anthill.knowledge.skills import (
     DEFAULT_SKILL_REGISTRY,
     MAX_SKILL_FILE_BYTES,
@@ -412,6 +413,7 @@ async def test_reused_feedback_reaches_actual_diagnosis_model_input() -> None:
     result = await GeneralDiagnosisAgent(
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=6,
     ).run(
+        role_session=RoleSession(),
         context_pack=ProjectedPack,
         revise_scope=revise,
         review_native_action=lambda *_: None,

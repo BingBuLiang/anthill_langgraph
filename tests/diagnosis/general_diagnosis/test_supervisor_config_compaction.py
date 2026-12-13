@@ -1,6 +1,7 @@
 from pydantic import BaseModel
 
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.host.session import RoleSession
 from anthill.contracts.context_pack import EpistemicStateSummary, HypothesisStateSummary
 from anthill.workbench.projection import project_workbench, suppress_delivered_fact_duplicates
 from anthill.agents.general_diagnosis.supervisor import (
@@ -53,6 +54,7 @@ async def test_supervisor_sends_one_view_without_changing_pack():
     result = await GeneralDiagnosisAgent(
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=2,
     ).run(
+        role_session=RoleSession(),
         context_pack=lambda: pack, verify_hypothesis=unused, revise_scope=unused,
         review_native_action=lambda *args: None, required_stop=lambda: None,
     )

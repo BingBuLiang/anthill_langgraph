@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.host.session import RoleSession
 from anthill.host.exceptions import ModelCallFailed
 from anthill.agents.general_diagnosis.supervisor import (
     GeneralDiagnosisAgent,
@@ -53,6 +54,7 @@ async def test_latest_correction_is_projected_and_full_history_is_audited():
     result = await GeneralDiagnosisAgent(
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=8,
     ).run(
+        role_session=RoleSession(),
         context_pack=Pack, verify_hypothesis=verify, revise_scope=revise_scope,
         review_native_action=review, required_stop=lambda: None,
         record_correction=recorded.append,
@@ -111,6 +113,7 @@ async def test_reference_details_survive_correction_and_distinct_ids_do_not_repe
     result = await GeneralDiagnosisAgent(
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=4,
     ).run(
+        role_session=RoleSession(),
         context_pack=Pack, verify_hypothesis=unused, revise_scope=unused,
         review_native_action=review, required_stop=lambda: None,
         record_correction=recorded.append,
@@ -152,6 +155,7 @@ async def test_missing_access_is_reported_until_real_limit():
     result = await GeneralDiagnosisAgent(
         Model(), roles=AgentRoleRegistry.from_package(), max_turns=4,
     ).run(
+        role_session=RoleSession(),
         context_pack=Pack, verify_hypothesis=unused, revise_scope=unused,
         review_native_action=lambda *args: {
             "code": "INVALID_SPAN_REFERENCE", "reason": "Access unavailable",

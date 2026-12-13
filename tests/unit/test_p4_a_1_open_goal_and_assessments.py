@@ -9,6 +9,7 @@ import pytest
 from pydantic import BaseModel
 
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.host.session import RoleSession
 from anthill.host.budget import BudgetLedger
 from anthill.host.grants import (
     issue_verification_assignment,
@@ -217,6 +218,7 @@ async def test_model_verification_planner_receives_direct_report_prompt_and_sche
         assignment,
         context,
         roles=AgentRoleRegistry.from_package(),
+        role_session=RoleSession(),
         record=lambda kind, prop: recorded.append((kind, prop)),
     )
     from anthill.agents.hypothesis_verification.planner import VerificationProgress

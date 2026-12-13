@@ -187,7 +187,7 @@ def _removal_rejected(feedback: dict) -> None:
 async def investigate_structure(
     *,
     agent: ModelScopingAgent,
-    role_session: RoleSession | None = None,
+    role_session: RoleSession,
     delegation_id: str,
     goal: ScopingGoal | None,
     pack: Callable[[], ContextPack],
@@ -231,7 +231,6 @@ async def investigate_structure(
     ] | None = None,
 ) -> tuple[InitialScopingHandoff | DirectedScopingReturn | None, str, int, ScopingReturnTrigger | None]:
     """Execute one serial assignment against the remaining global budget."""
-    role_session = role_session or RoleSession()
     calls = 0
     if (goal is None) == (directed_payload is None):
         raise ContractViolation("SCOPING_REQUIRES_INITIAL_INPUT_OR_REQUEST")

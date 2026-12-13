@@ -406,7 +406,7 @@ class GeneralDiagnosisAgent:
         self,
         *,
         context_pack: Callable[[], ContextPack],
-        role_session: RoleSession | None = None,
+        role_session: RoleSession,
         verify_hypothesis: VerifyHypothesis | None = None,
         can_disclose_report: Callable[[VerificationReport], bool] = lambda _: True,
         revise_scope: ReviewScope,
@@ -454,7 +454,6 @@ class GeneralDiagnosisAgent:
         bind_history: Callable[[dict, tuple[dict, ...]], Callable[[], None]] | None = None,
         record_interaction: Callable[[str, dict], None] = lambda *_: None,
     ) -> DiagnosisStop:
-        role_session = role_session or RoleSession()
         propose_tools: Callable[..., Awaitable[dict]] | None = getattr(self._model, "propose_tools", None)
         if not callable(propose_tools) or not getattr(
             self._model, "supports_native_tools", True,

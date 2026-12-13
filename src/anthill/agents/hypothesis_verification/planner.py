@@ -80,6 +80,8 @@ class PlannerExhausted(Exception):
 
 
 class VerificationPlanner(Protocol):
+    role_session: RoleSession
+
     async def propose_next(
         self, goal: VerificationRequestPayload, progress: VerificationProgress
     ) -> VerificationAction | VerificationReport: ...
@@ -96,7 +98,7 @@ class ModelVerificationPlanner:
         *,
         roles: AgentRoleRegistry,
         record: Callable[[str, dict[str, JsonValue]], None],
-        role_session: RoleSession | None = None,
+        role_session: RoleSession,
         capabilities: CapabilityRegistry | None = None,
         evidence_delivered: Callable[[dict, tuple[dict, ...], str], None] = lambda *_: None,
         evidence_prepare: Callable[
@@ -129,7 +131,7 @@ class ModelVerificationPlanner:
         if structured_retries < 0:
             raise ValueError("structured_retries must be non-negative")
         self._model = model
-        self.role_session = role_session or RoleSession()
+        self.role_session = role_session
         self._assignment = assignment
         self._read_capabilities = capabilities
         role = roles.get("diagnosis.verifier")
