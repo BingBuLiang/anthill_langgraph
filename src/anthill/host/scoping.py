@@ -1034,16 +1034,7 @@ class _ScopingPass:
             }
         successor = session.case.advance(CaseStatus.RUNNING)
 
-        def reserve(tx: DomainTransaction) -> None:
-            tx.replace(successor, session.case.revision)
-            session.require_current_read_context(tx, evidence_refs)
-            if admitted.reused_from is None and self.parent is None:
-                session.budget.reserve(admitted.lease, {BudgetResource.NETWORK_READ: 1})
-            session.persist_budget(tx)
-
-        if session.store is None and admitted.reused_from is None and self.parent is None:
-            session.budget.reserve(admitted.lease, {BudgetResource.NETWORK_READ: 1})
-        session.trace.append(
+        session.record_tool(
             "scoping_read_admitted",
             {
                 "request": admitted.request.model_dump(mode="json"),
@@ -1055,9 +1046,9 @@ class _ScopingPass:
                 "parent_action_id": self.request.message_id if self.request else None,
                 "role": SCOPING_ROLE,
             },
-            commit=reserve,
+            successor=successor, evidence_refs=evidence_refs,
+            read_lease=admitted.lease if admitted.reused_from is None and self.parent is None else None,
         )
-        session.case = successor
         if self.parent is not None and admitted.reused_from is None:
             assignment, host = self.parent
             host.charge_read(

@@ -1,7 +1,6 @@
 """Case-side authority and persistence for the diagnosis supervisor's tools."""
 
 from collections.abc import Callable
-from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from functools import partial
@@ -25,14 +24,12 @@ from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.communication.scoping import scoping_request
 from anthill.evidence.references import ReferenceIssue
 from anthill.reasoning.versions import bind_hypothesis, canonical_ref
-from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.communication.messages import CommunicationAction
 from anthill.contracts.cognition import BoundRef, Producer
 from anthill.contracts.context_pack import (
     EpochMatch,
 )
 from anthill.contracts.enums import (
-    BudgetResource,
     CaseStatus,
     ObservationStatus,
 )
@@ -319,29 +316,13 @@ class TurnAdmissionService:
                     from anthill.communication.delivery import combine_source_proofs
 
                     try:
-                        source_proof = combine_source_proofs(tuple(
-                            proof for proof in session.general_source_proofs
-                        )) if session.general_source_proofs and not session.general_source_gap else None
+                        if session.general_source_proofs and not session.general_source_gap:
+                            source_proof = combine_source_proofs(tuple(session.general_source_proofs))
                     except (DomainError, AttributeError, KeyError, ValueError):
                         source_proof = None
                     payload["communication_ref"] = outgoing.message_id
                     payload["action"] = {"kind": action.kind, "communication_ref": outgoing.message_id}
                 successor = session.case.advance(CaseStatus.RUNNING)
-
-                def commit_turn(tx: DomainTransaction) -> None:
-                    evidence_refs = (
-                        action.request.evidence_refs
-                        if isinstance(action, ReadNetworkDiagnosisAction)
-                        else ()
-                    )
-                    session.require_current_read_context(tx, evidence_refs)
-                    tx.replace(successor, session.case.revision)
-                    if outgoing is not None:
-                        assert origin_action is not None
-                        tx.append_communication(outgoing, action=origin_action)
-                    if admitted_read is not None and admitted_read.reused_from is None:
-                        session.budget.reserve(admitted_read.lease, {BudgetResource.NETWORK_READ: 1})
-                    session.persist_budget(tx)
 
                 if admitted_read is not None:
                     payload.update(
@@ -352,28 +333,12 @@ class TurnAdmissionService:
                     )
                 if outgoing is not None:
                     payload["case_revision"] = successor.revision
-                budget_before_commit = deepcopy(session.budget)
-                previous_budget_revision = session.budget_revision
-                try:
-                    if (
-                        admitted_read is not None
-                        and admitted_read.reused_from is None
-                        and session.store is None
-                    ):
-                        session.budget.reserve(
-                            admitted_read.lease, {BudgetResource.NETWORK_READ: 1}
-                        )
-                    session.trace.append(
-                        "diagnosis_turn", payload, commit=commit_turn,
-                        communication_sources=source_proof.model_dump(mode="json") if source_proof else None,
-                    )
-                except Exception:
-                    session.budget.__dict__.update(deepcopy(budget_before_commit.__dict__))
-                    session.budget_revision = previous_budget_revision
-                    raise
-                session.case = successor
-                if outgoing is not None:
-                    session.roles[outgoing.sender.role].note_message(outgoing)
+                session.record_tool(
+                    "diagnosis_turn", payload, successor=successor, outgoing=outgoing,
+                    origin=origin_action, source_proof=source_proof,
+                    evidence_refs=action.request.evidence_refs if isinstance(action, ReadNetworkDiagnosisAction) else (),
+                    read_lease=(admitted_read.lease if admitted_read and admitted_read.reused_from is None else None),
+                )
                 if admitted_read is not None and isinstance(action, ReadNetworkDiagnosisAction):
                     session.pending_read = (action.request, admitted_read)
                 if admitted_read is not None and isinstance(action, ReadCliDiagnosisAction):

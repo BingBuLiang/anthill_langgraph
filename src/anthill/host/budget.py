@@ -1,3 +1,5 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from uuid import uuid4
 from math import inf
@@ -379,6 +381,19 @@ class BudgetLedger:
             raise ContractViolation("reservation request must not be empty")
         self._validate_amounts("reservation", request, positive=True)
         self._reserve(key, request)
+
+    @contextmanager
+    def reserve_for_recording(self, key: str, request: dict[BudgetResource, int]) -> Iterator[None]:
+        """Before dispatch, undo only the fresh hold if its journal write fails."""
+        fresh = key not in self.planned
+        self.reserve(key, request)
+        try:
+            yield
+        except BaseException:
+            if fresh and key in self.reservations:
+                del self.reservations[key]
+                del self.planned[key]
+            raise
 
     def commit(self, key: str, actual: dict[BudgetResource, int]) -> None:
         """提交一次预留的实际消耗。

@@ -260,3 +260,19 @@ def test_read_request_defaults_and_non_empty_identifiers() -> None:
 
     with pytest.raises(ValueError):
         ReadRequest(request_id="", case_id="case-1", device="core-1", operation="READ_X")
+
+
+def test_unrecorded_hold_rolls_back_only_the_new_pending_read() -> None:
+    request = {BudgetResource.NETWORK_READ: 1}
+    budget = BudgetLedger({BudgetResource.NETWORK_READ: 3})
+    budget.reserve("existing", request)
+    for key in ("new", "existing"):
+        with pytest.raises(OSError):
+            with budget.reserve_for_recording(key, request):
+                raise OSError("journal unavailable")
+        assert budget.reservations == budget.planned == {"existing": request}
+    with budget.reserve_for_recording("new", request):
+        assert budget.remaining(BudgetResource.NETWORK_READ) == 1
+    assert budget.reservations == {"existing": request, "new": request}
+    budget.commit("new", request)
+    assert budget.used[BudgetResource.NETWORK_READ] == 1

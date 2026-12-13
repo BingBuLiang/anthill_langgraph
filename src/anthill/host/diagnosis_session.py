@@ -1,6 +1,7 @@
 """Mutable state and persistence shared by the diagnosis collaborators."""
 
 from collections.abc import Callable, Collection
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from time import monotonic
 
@@ -26,7 +27,9 @@ from anthill.host.permissions import ReadPermissionPolicy
 from anthill.evidence.references import ReferenceIssue, resolve_evidence
 from anthill.reasoning.versions import bind_delivered_version, bind_hypothesis
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.communication.messages import AgentEndpoint, CommunicationSourceProof
+from anthill.communication.messages import (
+    AgentEndpoint, CommunicationAction, CommunicationSourceProof, RequestEnvelope,
+)
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextEpochs,
@@ -174,6 +177,38 @@ class DiagnosisSession:
             self.case.case_id, "VERIFICATION", self.budget, expected_revision=self.budget_revision
         )
         self.budget_revision, _ = tx.budget(self.case.case_id, "VERIFICATION")
+
+    def record_tool(
+        self, kind: str, payload: dict, *, successor: CaseRecord, evidence_refs: tuple[str, ...],
+        read_lease: str | None = None, outgoing: RequestEnvelope | None = None,
+        origin: CommunicationAction | None = None, source_proof: CommunicationSourceProof | None = None,
+    ) -> None:
+        """Journal the authorized invocation before allowing any read or message dispatch."""
+        def persist(tx: DomainTransaction) -> None:
+            self.require_current_read_context(tx, evidence_refs)
+            tx.replace(successor, self.case.revision)
+            if outgoing is not None:
+                assert origin is not None
+                tx.append_communication(outgoing, action=origin)
+            self.persist_budget(tx)
+
+        hold = (
+            self.budget.reserve_for_recording(read_lease, {BudgetResource.NETWORK_READ: 1})
+            if read_lease is not None else nullcontext()
+        )
+        previous_revision = self.budget_revision
+        try:
+            with hold:
+                self.trace.append(
+                    kind, payload, commit=persist,
+                    communication_sources=source_proof.model_dump(mode="json") if source_proof else None,
+                )
+        except BaseException:
+            self.budget_revision = previous_revision
+            raise
+        self.case = successor
+        if outgoing is not None:
+            self.roles[outgoing.sender.role].note_message(outgoing)
 
     def local_access(
         self,
