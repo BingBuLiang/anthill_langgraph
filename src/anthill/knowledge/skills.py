@@ -416,8 +416,11 @@ class SkillSessionState:
             "PLATFORM_MISMATCH", "PLATFORM_MATCH_VERSION_MISMATCH", "PROTOCOL_UNSCOPED",
         }
 
+    def unconfirmed_refs(self, refs: Collection[str]) -> frozenset[str]:
+        return self.knowledge_refs().intersection(refs) - self._confirmed_slices
+
     def confirm_delivery(self, refs: Collection[str]) -> None:
-        self._confirmed_slices.update(self.knowledge_refs().intersection(refs))
+        self._confirmed_slices.update(self.unconfirmed_refs(refs))
 
     def reuse_confirmed(self, source: SkillSessionState) -> None:
         """Reuse exact, applicable content while retaining independent delivery."""

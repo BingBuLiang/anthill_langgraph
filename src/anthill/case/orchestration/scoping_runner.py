@@ -394,7 +394,7 @@ class _ScopingPass:
                     check_retry=self.check_action_context,
                     remove=self.submit_removals if not self.initial and session.store is not None else None,
                     prepare_assertions=self.prepare_assertions if session.store is not None else None,
-                    evidence_delivered=self.delivered_evidence.update,
+                    delivered_evidence=self.delivered_evidence,
                     available=self.scoping_availability,
                     seconds=self.seconds,
                     case_seconds=session.model_seconds,
@@ -410,7 +410,7 @@ class _ScopingPass:
                     topology_delivered=self.delivered_topology.update,
                     named_topology=lambda ref: self.queried_topology.add(canonical_ref(ref)),
                     research_topology=self.initial and self.runner.session.wide_initial_topology,
-                    knowledge_delivered=self.child_skills.confirm_delivery,
+                    skills=self.child_skills,
                     original_task=session.case.task.question if self.initial else None,
                     bind_history_authority=partial(
                         history_authority.bind_initial_history, session, access=self.child_access,

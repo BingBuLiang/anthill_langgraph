@@ -118,7 +118,7 @@ async def investigate_structure(
     prepare_assertions: Callable[
         [Collection[str], str, str], Callable[[StructuralAssertion, int], dict[str, JsonValue]]
     ] | None = None,
-    evidence_delivered: Callable[[Collection[str]], None] = lambda _: None,
+    delivered_evidence: set[str],
     available: Callable[[BudgetResource], int | float | None],
     seconds: Callable[[], float],
     case_seconds: Callable[[], float | None] = lambda: None,
@@ -137,7 +137,7 @@ async def investigate_structure(
     prepare_initial_handoff: Callable[
         [dict, Callable[[dict], dict] | None], tuple[dict | None, dict]
     ] | None = None,
-    knowledge_delivered: Callable[[Collection[str]], None] = lambda _: None,
+    skills: SkillSessionState,
     original_task: str | None = None,
     bind_history_authority: Callable[[list[dict]], Callable[[], None]] | None = None,
     delegated_archive: LocalGroupedInteractionArchive | None = None,
@@ -171,8 +171,6 @@ async def investigate_structure(
 
     producing_invocation = None
     task_message = None
-    retrieved: set[str] = set()
-    confirmed_knowledge: set[str] = set()
     pending_tool_deliveries = []
     pending_hints = []
     correction = None
@@ -583,25 +581,23 @@ async def investigate_structure(
                         access.topology_progress(wire.get("topology") or {}, confirm=True)
                         for row in batch:
                             access.delivered(row, invocation)
-                    retrieved.update(delivered_scoping_facts(
+                    delivered_evidence.update(delivered_scoping_facts(
                         context.evidence_summary, wire, batch,
                         confirmed=(lambda ref, fact: access.confirmed_topology_fact(ref, fact)) if access else None,
                     ))
-                    evidence_delivered(retrieved)
                     topology_delivered(delivered_topology_refs(wire.get("topology", {}), batch))
                     sent_knowledge = {
                         knowledge_refs[key] for item in wire.get("knowledge_slices", ())
                         if (key := (item["skill_id"], item["section_id"], item["content_digest"]))
                         in knowledge_refs
                     }
-                    new_knowledge = sent_knowledge - confirmed_knowledge
+                    new_knowledge = skills.unconfirmed_refs(sent_knowledge)
                     if new_knowledge:
-                        confirmed_knowledge.update(new_knowledge)
                         audit("scoping_knowledge_delivered", {
                             "invocation": invocation,
                             "knowledge_refs": sorted(new_knowledge),
                         })
-                        knowledge_delivered(new_knowledge)
+                        skills.confirm_delivery(new_knowledge)
 
                 def retry(wire: object, attempt: int) -> object:
                     nonlocal invocation, terminal, trigger
@@ -968,7 +964,7 @@ async def investigate_structure(
                     })
                     return None, "SCOPING_INTERACTION_RECORD_FAILED", calls, trigger
                 try:
-                    submit_item = prepare_assertions(frozenset(retrieved), invocation, tool_id)
+                    submit_item = prepare_assertions(frozenset(delivered_evidence), invocation, tool_id)
                 except (ContractViolation, PermissionDenied, BudgetExceeded, SQLiteError, OSError):
                     audit("scoping_tool_result", {
                         "invocation": invocation, "tool_call_id": tool_id, "status": "NOT_EXECUTED",
@@ -992,7 +988,7 @@ async def investigate_structure(
             if action == "REMOVE_TOPOLOGY":
                 assert not initial and remove is not None and isinstance(turn, ScopingRemoval)
                 try:
-                    receipt = remove(turn, retrieved)
+                    receipt = remove(turn, delivered_evidence)
                 except ReferenceIssue as exc:
                     feedback = {"stage": "HOST_ADMISSION", **exc.feedback()}
                     removal_rejected(feedback)

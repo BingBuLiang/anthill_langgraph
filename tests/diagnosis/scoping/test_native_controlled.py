@@ -6,6 +6,7 @@ import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.session import RoleSession
+from anthill.knowledge.skills import SkillRegistry, SkillSessionState
 from anthill.workbench.projection import material_ranges
 from anthill.host.budget import BudgetLedger
 from anthill.workbench.scoping import scoping_model_input
@@ -133,7 +134,7 @@ async def exercise(pack, model, read, *, read_budget=8,
         return await read(proposal)
 
     result = await investigate_structure(
-        role_session=RoleSession(),
+        role_session=RoleSession(), delivered_evidence=set(), skills=SkillSessionState(SkillRegistry({})),
         validate_handoff=lambda *_: None,
         agent=ModelScopingAgent(model, roles=AgentRoleRegistry.from_package()),
         delegation_id="scope:test", goal=None, directed_payload=request, pack=lambda: pack,
@@ -328,7 +329,7 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
         read_count += 1
         return True, None, f"obs:{read_count}"
     result = await investigate_structure(
-        role_session=RoleSession(),
+        role_session=RoleSession(), delivered_evidence=set(), skills=SkillSessionState(SkillRegistry({})),
         validate_handoff=lambda *_: None,
         agent=ModelScopingAgent(Model(), roles=AgentRoleRegistry.from_package()),
         delegation_id="scope:test",
@@ -489,7 +490,7 @@ async def test_native_messages_keep_one_projected_snapshot():
     model = MeteredStructuredModel(scripted, budget, monotonic() + 60, "secret")
     request = ScopingRequestPayload(question="Which peer?", purpose="Identify the local peer.")
     returned, stop, calls, trigger = await investigate_structure(
-        role_session=RoleSession(),
+        role_session=RoleSession(), delivered_evidence=set(), skills=SkillSessionState(SkillRegistry({})),
         validate_handoff=lambda *_: None,
         agent=ModelScopingAgent(model, roles=AgentRoleRegistry.from_package()),
         delegation_id="scope:test", goal=None, directed_payload=request, pack=lambda: pack,
@@ -593,7 +594,7 @@ async def test_delegated_archive_failure_stops_without_repeating_a_real_read(
     monkeypatch.setattr(archive, "append", save)
     request = ScopingRequestPayload(question="Which peer?", purpose="Identify the local peer.")
     result = await investigate_structure(
-        role_session=RoleSession(),
+        role_session=RoleSession(), delivered_evidence=set(), skills=SkillSessionState(SkillRegistry({})),
         validate_handoff=lambda *_: None,
         agent=ModelScopingAgent(model, roles=AgentRoleRegistry.from_package()),
         goal=None, directed_payload=request, delegation_id=delegation,
