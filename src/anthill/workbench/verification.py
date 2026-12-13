@@ -2,14 +2,18 @@
 
 from collections.abc import Callable, Collection, Iterator, Sequence
 
-from anthill.communication.messages import VerificationRequestPayload
-from anthill.contracts.context_pack import ContextPackFocus, ReadFeedback
+from anthill.communication.delivery import report_wire
+from anthill.communication.messages import VerificationReport, VerificationRequestPayload
+from anthill.contracts.context_pack import ContextPack, ContextPackFocus, ReadFeedback
+from anthill.contracts.enums import BudgetResource
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.observations import ObservationRecord
+from anthill.contracts.verification import VerificationAssignment
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
-
+from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.workbench import working_set
+from anthill.workbench.cognition import cognition_view
 
 
 def verification_handoffs(
@@ -158,3 +162,50 @@ def verification_options(
         "remaining": remaining,
         "query_topology": True,
     }
+
+
+def verification_view(
+    result: ContextPack, *, goal: VerificationRequestPayload, assignment: VerificationAssignment,
+    state: EpistemicState, material: Callable, project_sources: Callable,
+    prior_reports: Collection[VerificationReport], network_views: dict, remaining_budget: dict,
+    records: tuple[EvidenceRecord, ...], observations: tuple[ObservationRecord, ...],
+    reference_cues: tuple[str, ...], feedback: ReadFeedback | None, access,
+    permits_raw: Callable, unavailable: Callable[[str], str], delivered: Collection[str],
+) -> ContextPack:
+    """Retain the existing selection rules and keep the grant-specific projection local."""
+    raw_sources = {
+        row.observation_id for row in observations
+        if access and access.archived_stdout_hint(
+            row.observation_id, include_incomplete=True,
+        ) is not None
+    }
+    return result.model_copy(
+        update={
+            "authorized_investigation": {"network_view_capabilities": network_views},
+            "prior_verification_reports": project_sources([
+                report_wire(report) for report in prior_reports
+            ]),
+            "cognition_graph": project_sources(cognition_view(
+                state, material,
+                hypothesis_refs=goal.hypothesis_refs,
+                assignment_ref=assignment.assignment_ref,
+            )) if state.has_cognition else None,
+            "evidence_access_options": verification_options(
+                goal, records=records, observations=observations, raw_sources=raw_sources,
+                reference_cues=reference_cues, feedback=feedback, permits_raw=permits_raw,
+                unavailable=unavailable,
+                delivered=delivered,
+                normalized_config_devices=assignment.normalized_config_devices,
+                delivered_windows=access.delivered_windows(), remaining=access.remaining(),
+            ) if access else {},
+            "available_capabilities": tuple(
+                item
+                for item in result.available_capabilities
+                if item.operation in assignment.observation_operations
+            ),
+            "remaining_budget": {
+                BudgetResource(resource): amount
+                for resource, amount in remaining_budget.items()
+            },
+        }
+    )

@@ -12,7 +12,7 @@ from typing import Literal
 from anthill.communication.protocol import accepted_request, verification_reference_issue
 from anthill.workbench.history_projection import detached_sources
 from anthill.workbench.verification import (
-    project_verification_windows, verification_focus, verification_handoffs, verification_options,
+    project_verification_windows, verification_focus, verification_handoffs, verification_view,
 )
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.workbench.context_pack import build_context_pack
@@ -34,7 +34,6 @@ from anthill.host.verification_host import IssueVerification, VerificationHost, 
 from anthill.evidence.read_reuse import diagnosis_read_key
 from anthill.evidence.capture import capture_is_exact
 from anthill.network.selectors import observation_grant_target, observation_target
-from anthill.workbench.cognition import cognition_view
 from anthill.host.cognition import commit_cognition
 from anthill.evidence.references import evidence_pin
 from anthill.evidence.selection import (
@@ -1103,49 +1102,21 @@ class _VerificationAssignmentSession:
             retained_spans=self.verifier_access.spans(limit=None) if self.verifier_access else (),
             focus=focus,
         )
-        raw_sources = {
-            row.observation_id for row in observations
-            if self.verifier_access and self.verifier_access.archived_stdout_hint(
-                row.observation_id, include_incomplete=True,
-            ) is not None
-        }
-        return result.model_copy(
-            update={
-                "authorized_investigation": {
-                    "network_view_capabilities": session.network_view_capabilities(
-                        lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
-                    ),
-                },
-                "prior_verification_reports": self.project_foreign_receipts([
-                    report_wire(report) for report in self.relevant_counter_reports()
-                ]),
-                "cognition_graph": self.project_foreign_receipts(cognition_view(
-                    session.epistemic, self.cognition_material,
-                    hypothesis_refs=self.request.payload.hypothesis_refs,
-                    assignment_ref=self.assignment.assignment_ref,
-                )) if session.epistemic.has_cognition else None,
-                "evidence_access_options": verification_options(
-                    self.request.payload, records=records, observations=observations, raw_sources=raw_sources,
-                    reference_cues=reference_cues, feedback=feedback, permits_raw=self.permits_raw,
-                    unavailable=partial(
-                        unavailable_verification_material, ledger=session.ledger,
-                        observations=session.committed_observations, permits=self.permits_observation,
-                        fresh=self.observation_is_fresh, epochs=session.epochs,
-                    ),
-                    delivered=self.delivered_verifier_evidence,
-                    normalized_config_devices=self.assignment.normalized_config_devices,
-                    delivered_windows=access.delivered_windows(), remaining=access.remaining(),
-                ) if access else {},
-                "available_capabilities": tuple(
-                    item
-                    for item in result.available_capabilities
-                    if item.operation in self.assignment.observation_operations
-                ),
-                "remaining_budget": {
-                    BudgetResource(resource): amount
-                    for resource, amount in self.host.remaining_budget(self.assignment).items()
-                },
-            }
+        return verification_view(
+            result, goal=self.request.payload, assignment=self.assignment,
+            state=session.epistemic, material=self.cognition_material,
+            project_sources=self.project_foreign_receipts, prior_reports=self.relevant_counter_reports(),
+            network_views=session.network_view_capabilities(
+                lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
+            ),
+            remaining_budget=self.host.remaining_budget(self.assignment),
+            records=records, observations=observations, reference_cues=reference_cues,
+            feedback=feedback, access=access, delivered=self.delivered_verifier_evidence,
+            permits_raw=self.permits_raw, unavailable=partial(
+                unavailable_verification_material, ledger=session.ledger,
+                observations=session.committed_observations, permits=self.permits_observation,
+                fresh=self.observation_is_fresh, epochs=session.epochs,
+            ),
         )
 
     def check_verifier_context(self) -> None:
