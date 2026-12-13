@@ -24,7 +24,7 @@ from anthill.communication.scoping import (
     bind_scoping_return, build_scoping_result, require_scoping_replay_identity, scoping_request,
     screen_initial_handoff,
 )
-from anthill.workbench.scoping import initial_handoff_refs, scoping_model_input
+from anthill.workbench.scoping import initial_handoff_refs, scoping_focus, scoping_model_input
 from anthill.host.scoping_budget import ScopingLimits, scoping_availability, scoping_usage
 from anthill.communication.delivery import combine_source_proofs
 from anthill.host import history_authority
@@ -46,7 +46,6 @@ from anthill.evidence.disclosure import (
 )
 from anthill.reasoning.versions import canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
-from anthill.contracts.claims import ObjectRef
 from anthill.communication.messages import (
     CommunicationSourceProof,
     AgentEndpoint, CommunicationAction, HandoffEnvelope, ReportEnvelope, RequestEnvelope,
@@ -64,7 +63,6 @@ from anthill.contracts.diagnosis import (
 from anthill.contracts.enums import (
     BudgetResource,
     CaseStatus,
-    ObjectType,
     ObservationStatus,
 )
 from anthill.contracts.errors import (
@@ -89,7 +87,7 @@ from anthill.contracts.scoping import (
 from anthill.contracts.topology_update import StructuralAssertion
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.structured import StructuredModel
-from anthill.agents.scoping.agent import ModelScopingAgent
+from anthill.agents.scoping.agent import ModelScopingAgent, initial_goal
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import RawOutputError
@@ -134,19 +132,7 @@ class ScopingRunner:
             session.scope.observation_targets & session.inventory.devices
             & session.case.task.readable_devices
         ))
-        goal = ScopingGoal(
-            mode="INITIAL_SCOPE",
-            objective="Establish the initial network context for the reported symptoms.",
-            known_objects=tuple(
-                ObjectRef(object_type=ObjectType.DEVICE, identity={"device": name})
-                for name in devices
-            ),
-            structural_unknowns=(
-                "Which observed dependencies and runtime state bear on the reported symptoms?",
-            ),
-            expected_result="Give a source-backed starting point and identify remaining gaps.",
-            boundary_devices=devices,
-        )
+        goal = initial_goal(devices)
         return await _ScopingPass(self, goal, self.initial_limits).run()
 
     def delegation_source_allowed(self, row: ObservationRecord) -> bool:
@@ -911,28 +897,22 @@ class _ScopingPass:
         self.runner.session.refresh_projection_evidence()
         return self.child_pack(take_skill_feedback=True)
 
+    def parent_targets(self) -> dict[str, list[dict]] | None:
+        if self.parent is None:
+            return None
+        assignment, host = self.parent
+        return host.executable_read_targets(
+            assignment, cli_candidates=self.runner.probe_gw.cli_command_examples,
+            admit_cli=self.runner.probe_gw.admit_cli_request,
+            require_network_view=self.runner.session.require_available_network_view,
+        )
+
     def model_input(self, context: ContextPack) -> dict:
-        basis = self.relation_projection().citation_basis()
-        selectors = []
-        if self.parent is not None:
-            assignment, host = self.parent
-            selectors = host.executable_read_targets(
-                assignment, cli_candidates=self.runner.probe_gw.cli_command_examples,
-                admit_cli=self.runner.probe_gw.admit_cli_request,
-                require_network_view=self.runner.session.require_available_network_view,
-            )
-            selectors = {
-                operation: [row for row in rows if row["device"] in self.boundary_devices]
-                for operation, rows in selectors.items() if operation != READ_CLI
-            }
-            selectors = {operation: rows for operation, rows in selectors.items() if rows}
-        elif self.runner.session.scope.targets:
-            selectors = [
-                target.model_dump(mode="json", exclude_defaults=True)
-                for target in self.runner.session.scope.targets
-                if target.device in self.boundary_devices
-            ]
-        return scoping_model_input(context, basis=basis, selectors=selectors)
+        return scoping_model_input(
+            context, basis=self.relation_projection().citation_basis(),
+            devices=self.boundary_devices, targets=self.runner.session.scope.targets,
+            parent_targets=self.parent_targets(),
+        )
 
     def read_operations(self) -> dict[str, list[str]]:
         session = self.runner.session
@@ -940,14 +920,8 @@ class _ScopingPass:
         supported = self.runner.probe_gw.supported_operations
         if supported is not None:
             allowed &= supported
-        parent_targets = None
-        if self.parent is not None:
-            assignment, host = self.parent
-            parent_targets = host.executable_read_targets(
-                assignment, cli_candidates=self.runner.probe_gw.cli_command_examples,
-                admit_cli=self.runner.probe_gw.admit_cli_request,
-                require_network_view=session.require_available_network_view,
-            )
+        parent_targets = self.parent_targets()
+        if parent_targets is not None:
             allowed &= parent_targets.keys()
         return {
             device: sorted(
@@ -971,14 +945,14 @@ class _ScopingPass:
         acquired = self.topology_refs | self.parser_refs
         focus_goal = self.goal if self.request is None else self.request.payload
         assert isinstance(focus_goal, (ScopingGoal, ScopingRequestPayload))
-        # In a bounded view keep explicit writes alongside queries ahead of parser bulk.
-        focus_refs = self.queried_topology if self.initial else acquired
-        if self.initial and not session.wide_initial_topology:
-            focus_refs = focus_refs | self.topology_refs
+        focus_refs = scoping_focus(
+            initial=self.initial, wide=session.wide_initial_topology, queried=self.queried_topology,
+            acquired=acquired, writes=self.topology_refs,
+        )
         return self.runner.projector.pack(
             focus_goal,
             for_handoff=for_handoff,
-            relation_refs=tuple(sorted(focus_refs)),
+            relation_refs=focus_refs,
             acquired_topology=acquired if self.initial else (),
             evidence_refs=tuple(
                 row.evidence_id

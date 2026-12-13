@@ -1,6 +1,9 @@
 """Native model interface for environmental investigation."""
 
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.contracts.claims import ObjectRef
+from anthill.contracts.enums import ObjectType
+from anthill.contracts.scoping import ScopingGoal
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.structured import StructuredModel
 
@@ -54,3 +57,19 @@ class ModelScopingAgent:
         if method is None:
             raise ModelCallFailed("MODEL_TOOLS_UNSUPPORTED")
         return await method("diagnosis.scoping", self._role.instructions, messages, tools)
+
+
+def initial_goal(devices: tuple[str, ...]) -> ScopingGoal:
+    return ScopingGoal(
+        mode="INITIAL_SCOPE",
+        objective="Establish the initial network context for the reported symptoms.",
+        known_objects=tuple(
+            ObjectRef(object_type=ObjectType.DEVICE, identity={"device": name})
+            for name in devices
+        ),
+        structural_unknowns=(
+            "Which observed dependencies and runtime state bear on the reported symptoms?",
+        ),
+        expected_result="Give a source-backed starting point and identify remaining gaps.",
+        boundary_devices=devices,
+    )

@@ -8,6 +8,8 @@ from re import fullmatch
 from anthill.agents.scoping.task_limits import scoping_task_limits
 from anthill.communication.scoping import RESULT_RELATION_LIMIT
 from anthill.contracts.context_pack import ContextPack, EpochMatch
+from anthill.contracts.network import READ_CLI
+from anthill.contracts.scopes import InvestigationTarget
 from anthill.contracts.scoping import ScopingGoal, ScopingResult, TopologyEdgeDetail
 from anthill.network.cli_topology import source_locator
 from anthill.topology.pool import TopologyPool
@@ -21,8 +23,20 @@ from anthill.workbench.projection import (
 _PARSER_UPDATE_EXAMPLES = 4
 
 
+def scoping_focus(
+    *, initial: bool, wide: bool, queried: set[str], acquired: set[str], writes: set[str],
+) -> tuple[str, ...]:
+    # In a bounded initial view explicit writes and queries precede parser bulk.
+    refs = queried if initial else acquired
+    if initial and not wide:
+        refs = refs | writes
+    return tuple(sorted(refs))
+
+
 def scoping_model_input(
-    context: ContextPack, *, basis: dict | None = None, selectors: list | dict | None = None,
+    context: ContextPack, *, basis: dict | None = None,
+    devices: Collection[str] = (), targets: Collection[InvestigationTarget] = (),
+    parent_targets: dict[str, list[dict]] | None = None,
 ) -> dict:
     """Project only the materials and authorization needed by Scoping."""
     view = context.model_dump(
@@ -53,6 +67,17 @@ def scoping_model_input(
     view = project_workbench(view)
     if basis is not None:
         present_topology_versions(view.get("topology", {}), basis)
+    if parent_targets is not None:
+        selectors = {
+            operation: [row for row in rows if row["device"] in devices]
+            for operation, rows in parent_targets.items() if operation != READ_CLI
+        }
+        selectors = {operation: rows for operation, rows in selectors.items() if rows}
+    else:
+        selectors = [
+            target.model_dump(mode="json", exclude_defaults=True)
+            for target in targets if target.device in devices
+        ]
     if selectors:
         view.setdefault("authorized_investigation", {})["exact_read_selectors"] = selectors
     return view
