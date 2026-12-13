@@ -18,7 +18,6 @@ from anthill.host.native_tools import (
     base_native_request,
     base_native_tool,
     cognition_action,
-    compact_schema,
     exposed_tools,
     function_tool,
     observe_request,
@@ -29,6 +28,7 @@ from anthill.host.native_tools import (
     validate_arguments,
     validate_native_actions,
 )
+from anthill.workbench.projection import compact_schema
 from anthill.agents.general_diagnosis.supervisor import (
     AbstainAction,
     ConcludeAction,

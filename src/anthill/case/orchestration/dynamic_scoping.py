@@ -50,12 +50,12 @@ from anthill.host.native_tools import (
     error_result,
     exposed_tools,
     rejected_exchange,
-    suppress_delivered_fact_duplicates,
     tool_arguments,
     tool_calls,
     tool_failure,
     tool_result,
 )
+from anthill.workbench.projection import suppress_delivered_fact_duplicates
 from anthill.host.structured import ModelDelivery, NativeHistoryBatch
 from anthill.agents.scoping.agent import ModelScopingAgent
 from anthill.agents.scoping.native_tools import (

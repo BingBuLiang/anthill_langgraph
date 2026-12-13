@@ -21,13 +21,13 @@ from anthill.host.native_tools import (
     base_native_request,
     base_native_tool,
     cognition_action,
-    compact_schema,
     function_tool,
     observe_request,
     observe_tool,
     tool_failure,
     validate_arguments,
 )
+from anthill.workbench.projection import compact_schema
 
 
 _ACTIONS = {

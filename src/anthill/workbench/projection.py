@@ -2,8 +2,135 @@
 
 from copy import deepcopy
 from json import loads
+from typing import Any
 
 from pydantic_core import to_json
+
+from anthill.topology.versions import project_topology_material
+
+
+def compact_schema(
+    value: object, *, named_members: bool = False, description_limit: int | None = None,
+) -> Any:
+    """Trim presentation text while preserving schema constraints and field names."""
+    if isinstance(value, list):
+        return [compact_schema(item, description_limit=description_limit) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: (
+            item if not named_members and key in {"default", "const", "enum"}
+            else compact_schema(
+                item, description_limit=description_limit,
+                named_members=not named_members and key in {
+                    "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
+                },
+            )
+        )
+        for key, item in value.items()
+        if named_members or (
+            key not in {"title", "examples"}
+            and not (key == "description" and description_limit is not None
+                     and isinstance(item, str) and len(item) > description_limit)
+        )
+    }
+
+
+def project_workbench(context: dict) -> dict:
+    """Separate projected facts from locators on all three model views."""
+    context.pop("evidence_lineage", None)
+    observations = {row["observation_id"]: row for row in context.get("observation_summary", ())}
+    for row in observations.values():
+        row.pop("epochs", None)
+    facts = []
+    for row in context.get("evidence_summary", ()):
+        fact = row.get("fact")
+        if fact and fact.get("kind") != "raw_cli":
+            facts.append(row)
+            continue
+        ref = row["observation_id"]
+        capture = observations.setdefault(ref, {"observation_id": ref})
+        if fact:
+            capture.update(evidence_id=row["evidence_id"], active=row.get("active", True),
+                           epoch_match=row.get("epoch_match"))
+        else:
+            capture.setdefault("fact_locators", []).append({
+                k: row[k] for k in ("evidence_id", "subject_key", "origin", "active", "epoch_match")
+                if k in row
+            })
+    if "evidence_summary" in context:
+        context["evidence_summary"] = facts
+    if observations:
+        context["observation_summary"] = list(observations.values())
+    hypotheses = {
+        row["ref"]: row for row in context.get("epistemic_state", {}).get("hypotheses", ())
+    }
+    for ref, row in hypotheses.items():
+        version = row.setdefault("snapshot_version", 1)
+        row["version_ref"] = f"{ref}@{version}"
+    for node in (context.get("cognition_graph") or {}).get("nodes", ()):
+        if node.get("kind") == "hypothesis" and (summary := hypotheses.get(node["ref"])):
+            for key in ("mechanism", "rationale"):
+                if key in summary and node.get(key) == summary[key]:
+                    node.pop(key, None)
+    constraints = context.get("task_constraints", {})
+    if not {"READ_DEVICE_CONFIG", "READ_CLI"}.intersection(
+        constraints.get("allowed_operations", ())
+    ):
+        constraints.pop("allowed_config_sections", None)
+        constraints.pop("denied_config_sections", None)
+    feedback = context.get("read_feedback") or {}
+    observation = next((row for row in context.get("observation_summary", ())
+                        if row.get("observation_id") == feedback.get("observation_id")), None)
+    if observation:
+        hint = feedback.get("archived_stdout") or {}
+        raw = next((row for row in observation.get("raw_output_refs", ())
+                    if row.get("stream") == "stdout"), None)
+        if raw and hint.get("observation_ids") == [observation["observation_id"]] and all(
+            raw.get(key, False) == hint.get(key, False)
+            for key in ("captured_bytes", "capture_complete", "truncated")
+        ):
+            feedback.pop("archived_stdout", None)
+    for row in context.get("evidence_summary", ()):
+        if row.get("semantic_model_version") is None:
+            row.pop("semantic_model_version", None)
+    project_topology_material(context.get("topology") or {})
+    if (context.get("evidence_access_feedback") or {}).get("operation") == "query_topology":
+        project_topology_material(context["evidence_access_feedback"])
+    if constraints.get("allowed_operations") and (
+        transparency := context.get("capability_transparency")
+    ):
+        transparency.pop("policy_allowed_operations", None)
+
+    if isinstance(capabilities := context.get("available_capabilities"), list):
+        context["available_capabilities"] = [
+            {**item, "parameters": compact_schema(item["parameters"], description_limit=200)}
+            if isinstance(item, dict) and "parameters" in item else item
+            for item in capabilities
+        ]
+    return context
+
+
+def suppress_delivered_fact_duplicates(view: dict, *feedbacks: object) -> dict:
+    """Prefer explicit, active inspection content when its fact also occurs in the view."""
+    inspected = {
+        row["evidence_id"]: row["fact"]
+        for feedback in feedbacks
+        if isinstance(feedback, dict) and feedback.get("active")
+        and feedback.get("epoch_match") != "HISTORICAL"
+        and isinstance(row := feedback.get("normalized_evidence"), dict) and row.get("fact")
+    }
+    if not inspected:
+        return view
+    filtered = [
+        row for row in view.get("evidence_summary", ())
+        if not (
+            row.get("active", True) and row.get("epoch_match") != "MISMATCH"
+            and (explicit := inspected.get(row["evidence_id"]))
+            and all(explicit.get(key) == value for key, value in row["fact"].items())
+        )
+    ]
+    return {**view, "evidence_summary": filtered}
 
 
 def _pick(row, *keys):

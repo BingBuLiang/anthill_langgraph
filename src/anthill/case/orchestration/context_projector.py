@@ -54,7 +54,7 @@ from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
-from anthill.host.native_tools import compact_schema, project_workbench
+from anthill.workbench.projection import compact_schema, project_workbench
 from anthill.topology.versions import project_topology_material
 from anthill.contracts.scopes import InvestigationScope
 from anthill.communication.messages import HandoffEnvelope

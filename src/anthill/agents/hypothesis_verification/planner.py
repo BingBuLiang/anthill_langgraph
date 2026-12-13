@@ -39,8 +39,6 @@ from anthill.contracts.verification import (
 from anthill.communication.messages import VerificationRequestPayload, VerificationReport
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import (
-    project_workbench,
-    suppress_delivered_fact_duplicates,
     exposed_tools,
     error_result,
     tool_calls,
@@ -48,6 +46,7 @@ from anthill.host.native_tools import (
     tool_result,
     validate_native_actions,
 )
+from anthill.workbench.projection import project_workbench, suppress_delivered_fact_duplicates
 from anthill.host.structured import (
     ModelDelivery,
     NativeHistoryBatch,

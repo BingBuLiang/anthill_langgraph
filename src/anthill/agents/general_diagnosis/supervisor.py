@@ -44,7 +44,8 @@ from anthill.contracts.scopes import (
     ScopeExpansionRequest,
 )
 from anthill.host.exceptions import ModelCallFailed
-from anthill.host.native_tools import error_result, project_workbench, tool_result
+from anthill.host.native_tools import error_result, tool_result
+from anthill.workbench.projection import project_workbench
 from anthill.host.structured import (
     ModelDelivery, NativeHistoryBatch, StructuredModel,
 )

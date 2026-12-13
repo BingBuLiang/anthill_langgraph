@@ -385,7 +385,7 @@ async def test_reordered_and_duplicated_issues_stop_as_the_same_failure():
 def test_model_context_compacts_capabilities_without_losing_data():
     from copy import deepcopy
 
-    from anthill.host.native_tools import project_workbench
+    from anthill.workbench.projection import project_workbench
 
     schema = {
         "title": "Read", "description": "detail " * 100, "type": "object",

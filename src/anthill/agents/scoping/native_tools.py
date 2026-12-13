@@ -31,12 +31,12 @@ from anthill.contracts.topology_update import (
 from anthill.host.native_tools import (
     base_native_request,
     base_native_tool,
-    compact_schema,
     function_tool,
     referenced_definitions,
     restrict_look_request,
     tool_failure,
 )
+from anthill.workbench.projection import compact_schema
 
 
 @dataclass(frozen=True)
