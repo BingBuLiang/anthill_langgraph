@@ -340,7 +340,9 @@ class _ScopingPass:
             self.child_access.topology_query_stamp = lambda: topology_query_stamp(
                 session, self.child_access, self.permits_observation,
             )
-        self.initial_topology = session.network_context.fingerprints()
+        # Only committed parser changes are acquisition facts. Explicit Agent
+        # writes and on-wire deliveries retain their separate meanings.
+        self.parser_refs: set[str] = set()
         self.topology_refs: set[str] = set()
         self.delivered_topology: set[str] = set()
         self.queried_topology: set[str] = set()
@@ -463,14 +465,7 @@ class _ScopingPass:
             self.child_access.release_working_set()
         visible = self.relation_projection()
         refs = visible.citation_basis().keys()
-        changed = {
-            ref for ref, fingerprint in session.network_context.fingerprints().items()
-            if self.initial_topology.get(ref) != fingerprint
-        }
-        handoff_topology = (self.topology_refs | changed | self.delivered_topology) & refs
-        relevant_topology = bool(
-            self.topology_refs & refs or self.delivered_topology & refs or changed & refs
-        )
+        handoff_topology = (self.topology_refs | self.parser_refs | self.delivered_topology) & refs
         used = {
             name: value - initial_usage.get(name, 0)
             for name, value in scoping_usage(session.budget, self.parent).items()
@@ -500,7 +495,7 @@ class _ScopingPass:
                 if self.goal is not None
                 else tuple(sorted(handoff_topology, key=session.network_context.semantic_key))
             ),
-            relevant_topology=relevant_topology,
+            relevant_topology=bool(handoff_topology),
             research_topology=research_topology,
             observation_operations={row.observation_id: row.operation for row in rows},
             new_evidence=new_evidence,
@@ -1303,10 +1298,7 @@ class _ScopingPass:
         observed = {
             row.observation_id for row in session.committed_observations[self.first_observation :]
         }
-        acquired = self.topology_refs | {
-            ref for ref, fingerprint in session.network_context.fingerprints().items()
-            if self.initial_topology.get(ref) != fingerprint
-        }
+        acquired = self.topology_refs | self.parser_refs
         focus_goal = self.goal if self.request is None else self.request.payload
         assert isinstance(focus_goal, (ScopingGoal, ScopingRequestPayload))
         # In a bounded view keep explicit writes alongside queries ahead of parser bulk.
@@ -1471,9 +1463,9 @@ class _ScopingPass:
                 "code": reason.partition(":")[0],
                 "reason": reason,
             }
-        after = self.relation_projection()
         updates: dict[str, JsonValue] = {}
         if admitted.reused_from is None:
+            after = self.relation_projection()
             for label, previous, current, visible in (
                 ("nodes", before.nodes, session.network_context.nodes, (row.id for row in after.nodes)),
                 ("edges", before.edges, session.network_context.edges,
@@ -1481,6 +1473,7 @@ class _ScopingPass:
             ):
                 changed = [ref for ref in visible if current.get(ref) != previous.get(ref)]
                 if changed:
+                    self.parser_refs.update(changed)
                     updates[label] = {"count": len(changed), "refs": changed[:12]}
         return (
             fresh_raw or bool(updates),
