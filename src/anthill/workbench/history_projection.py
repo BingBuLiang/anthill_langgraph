@@ -273,3 +273,15 @@ def initial_tool_history(sent_batch: Sequence[dict]) -> Iterable[dict]:
                 feedback["association_details"] = "USE_CURRENT_TOPOLOGY"
             sent = {**sent, "content": dumps(previous, ensure_ascii=False)}
         yield sent
+
+
+def detached_sources(feedback: dict, *, omit_empty: bool = False) -> dict:
+    """Archive the tool outcome and window identities without copying raw text."""
+    sources = [
+        {key: value for key, value in window.items() if key != "text"}
+        for window in feedback.get("windows", ())
+    ]
+    result = {key: value for key, value in feedback.items() if key != "windows"}
+    if sources or not omit_empty:
+        result["window_source_refs"] = sources
+    return result

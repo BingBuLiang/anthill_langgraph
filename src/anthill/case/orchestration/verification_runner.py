@@ -10,6 +10,7 @@ from typing import Literal, cast
 
 
 from anthill.communication.protocol import accepted_request
+from anthill.workbench.history_projection import detached_sources
 from anthill.workbench import working_set
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.workbench.context_pack import build_context_pack
@@ -625,14 +626,7 @@ class _VerificationAssignmentSession:
     def private_tool_feedback(self, call_id: str) -> dict | None:
         if (state := self.verifier_pool_feedback.get(call_id)) is None:
             return None
-        feedback = state[0]
-        return {
-            **{key: value for key, value in feedback.items() if key != "windows"},
-            "window_source_refs": [
-                {key: value for key, value in window.items() if key != "text"}
-                for window in feedback.get("windows", ())
-            ],
-        }
+        return detached_sources(state[0])
 
     def prepare_verifier_evidence(
         self, payload: dict, results: dict[str, dict], invocation: str,

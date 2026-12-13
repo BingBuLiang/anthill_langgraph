@@ -11,6 +11,7 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, JsonValue, model_validator
 from pydantic_core import PydanticCustomError, to_json
 
+from anthill.workbench.history_projection import detached_sources
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.communication.messages import CommunicationAction
 from anthill.host.loop import run_agent_turns, invoke_native
@@ -817,13 +818,7 @@ class GeneralDiagnosisAgent:
                     index = next(i for i, call in enumerate(calls) if call["id"] == call_id)
                     message = tool_result(call_id, result)
                     if detached is not None:
-                        message["detached_feedback"] = {
-                            **{key: value for key, value in detached.items() if key != "windows"},
-                            "window_source_refs": [
-                                {key: value for key, value in window.items() if key != "text"}
-                                for window in detached.get("windows", ())
-                            ],
-                        }
+                        message["detached_feedback"] = detached_sources(detached)
                     archive_frame("tool_outcome", delivery.invocation, message, submission_index=index)
                     recorded_outcomes.add(call_id)
 

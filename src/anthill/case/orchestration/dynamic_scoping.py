@@ -12,7 +12,7 @@ from pydantic import JsonValue, ValidationError
 
 from anthill.workbench import working_set
 from anthill.workbench.scoping import device_connections, handoff_evidence_card, present_parser_updates
-from anthill.workbench.history_projection import initial_tool_history
+from anthill.workbench.history_projection import detached_sources, initial_tool_history
 from anthill.host.loop import run_agent_turns, invoke_native
 from anthill.host.session import RoleSession
 from anthill.case.evidence_access import EvidenceAccess
@@ -318,12 +318,7 @@ async def investigate_structure(
         nonlocal record_failure
         item = message
         if detached is not None:
-            sources = [{key: item for key, item in window.items() if key != "text"}
-                       for window in detached.get("windows", ())]
-            item = {**message, "detached_feedback": {
-                **{key: value for key, value in detached.items() if key != "windows"},
-                **({"window_source_refs": sources} if sources else {}),
-            }}
+            item = {**message, "detached_feedback": detached_sources(detached, omit_empty=True)}
         record_failure |= record("tool_outcome", item, invocation).get("status") != "SAVED"
 
     def add_result(message: dict, invocation: str, detached: dict | None = None, *,
