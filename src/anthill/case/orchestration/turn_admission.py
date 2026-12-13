@@ -10,6 +10,7 @@ from hashlib import sha256
 
 from pydantic import JsonValue, ValidationError
 
+from anthill.evidence.citations import merge_ranges
 from anthill.workbench import working_set
 from anthill.communication.messages import AgentEndpoint, RequestEnvelope, communication_message_id, root_task_ref
 from anthill.contracts.scopes import InvestigationTarget
@@ -1270,7 +1271,7 @@ class TurnAdmissionService:
         self.dispatched_handoffs.clear()
         for locator, bounds in handoff_ranges.items():
             observation_id, _, _ = locator
-            covered = access.merge_ranges([
+            covered = merge_ranges([
                 (window["start_byte"], window["end_byte"]) for window in windows
                 if window["observation_id"] == observation_id and window["stream"] == "stdout"
                 and window.get("receipt_id")
@@ -1380,7 +1381,7 @@ class TurnAdmissionService:
                     request_end = min(right, limit)
             if source == "TOOL_RESULT":
                 stdout = next(ref for ref in row.raw_output_refs if ref.stream == "stdout")
-                ranges = access.merge_ranges(pending.get((observation_id, "stdout", stdout.digest), ()))
+                ranges = merge_ranges(pending.get((observation_id, "stdout", stdout.digest), ()))
                 if ranges:
                     # Do not re-read a fully unresolved capture. For a partial
                     # unknown use the next lawful interval, within look limits.

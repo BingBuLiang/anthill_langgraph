@@ -380,12 +380,12 @@ def _report_authority(
     *, pending_delivery: bool = False,
 ) -> _Authority:
     from anthill.reasoning.epistemic_history import EpistemicCommit
-    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.evidence.citations import merge_ranges
     from anthill.evidence.references import evidence_pin
     from anthill.topology.versions import topology_ref
     from anthill.host.permissions import ReadPermissionPolicy
     from anthill.network.raw_outputs import MAX_WINDOW_BYTES
-    from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
+    from anthill.network.route_projection import ROUTE_PROJECTION_KINDS, route_projection_version
 
     case_id = session.case.case_id
     scope = tx.scope(case_id)
@@ -484,7 +484,7 @@ def _report_authority(
                     ]
                     if any(
                         start <= span.start_byte < span.end_byte <= end
-                        for start, end in EvidenceAccess.merge_ranges(coverage)
+                        for start, end in merge_ranges(coverage)
                     ):
                         window = span.model_dump(mode="json")
             if window is None or ref != pin.version or window["stream"] != "stdout":
@@ -539,7 +539,7 @@ def _report_authority(
                     raw for raw in observation.raw_output_refs
                     if raw.stream == "stdout" and raw.digest == row.fact.get("archive_digest")
                 ), None)
-                version = EvidenceAccess._route_version(observation)
+                version = route_projection_version(observation)
                 if (
                     blob is None or version is None
                     or ref != f"ev:{observation.observation_id}:{version}:{blob.digest}"

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
+from anthill.evidence.citations import merge_ranges
 from anthill.workbench import working_set
 from anthill.host.budget import BudgetLedger
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
@@ -307,7 +308,7 @@ def test_working_set_exact_duplicates_and_union_coverage(archive):
     assert feedback["visible_ranges"] == [[2, 4], [8, 10]]
     assert [(row["start_byte"], row["end_byte"]) for row in feedback["windows"]] == [(4, 8)]
     sent = send(session, "joint", feedback, read(session, "obs:ranges", 3, 7))
-    assert EvidenceAccess.merge_ranges([(row["start_byte"], row["end_byte"]) for row in sent]) == [[0, 12]]
+    assert merge_ranges([(row["start_byte"], row["end_byte"]) for row in sent]) == [[0, 12]]
     assert sum(len(row["text"].encode()) for row in sent) == 12
     deliveries = [row["payload"] for row in session.trace.events if row["kind"] == "evidence_window_delivered"]
     assert sum(row["new_coverage_bytes"] for row in deliveries) == 12

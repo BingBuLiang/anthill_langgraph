@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
+from anthill.evidence.citations import merge_ranges
 from anthill.host.budget import ACCESS_RESOURCES, BudgetLedger, wire_balance
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.host.permissions import ReadPermissionPolicy
@@ -58,10 +59,10 @@ from anthill.network.raw_outputs import (
 )
 from anthill.network.route_projection import (
     LOC_RIB_PROJECTION_VERSION,
-    PEER_PROJECTION_VERSION,
     ROUTE_PROJECTION_VERSIONS,
     project_loc_rib_route,
     project_peer_route,
+    route_projection_version,
 )
 from anthill.evidence.topology_sources import topology_source_lookup
 from anthill.topology.query import TopologySelection, object_within_devices
@@ -246,7 +247,7 @@ class EvidenceAccess:
             or (self.observation_is_fresh is not None and not self.observation_is_fresh(row))
             or any(expected is None or row.payload.get(name) != expected
                    for name, expected in self.epochs.model_dump().items())
-            or self._route_version(row) is None
+            or route_projection_version(row) is None
             or ref.truncated or ref.capture_complete is not True
         ):
             raise PermissionDenied("RAW_CAPTURE_OUTSIDE_ASSIGNMENT")
@@ -278,7 +279,7 @@ class EvidenceAccess:
         raw = self.store.raw_outputs(row.case_id).read_capture(
             ref.digest, ref.captured_bytes, account=account,
         )
-        version = self._route_version(row)
+        version = route_projection_version(row)
         loc_rib = version == LOC_RIB_PROJECTION_VERSION
         parser = project_loc_rib_route if loc_rib else project_peer_route
         try:
@@ -309,19 +310,8 @@ class EvidenceAccess:
             initiator=row.initiator, executor=row.executor, task_ref=row.task_ref,
         )
 
-    @staticmethod
-    def _route_version(row: ObservationRecord) -> str | None:
-        capture = row.payload.get("capture_scope")
-        if not isinstance(capture, dict) or capture.get("requested_semantics") != "exact_prefix":
-            return None
-        if capture.get("capture") == "PEER_VIEW":
-            return PEER_PROJECTION_VERSION
-        if capture.get("capture") == "PREFIX_AND_MORE_SPECIFICS" and capture.get("view") == "loc_rib":
-            return LOC_RIB_PROJECTION_VERSION
-        return None
-
     def _route_id(self, row: ObservationRecord, ref: RawOutputRef) -> str:
-        return f"ev:{row.observation_id}:{self._route_version(row)}:{ref.digest}"
+        return f"ev:{row.observation_id}:{route_projection_version(row)}:{ref.digest}"
 
     def publish_route_projection(self, observation_id: str) -> bool:
         """Host publishes loc-rib/peer projection from an authorized capture. Not an Agent look."""
@@ -331,7 +321,7 @@ class EvidenceAccess:
             row, ref = self._route_source(observation_id)
         except _ACCESS_ERRORS:
             return False
-        if self._route_version(row) != LOC_RIB_PROJECTION_VERSION:
+        if route_projection_version(row) != LOC_RIB_PROJECTION_VERSION:
             return False
         evidence_id = self._route_id(row, ref)
         try:
@@ -854,7 +844,7 @@ class EvidenceAccess:
                 account=lambda count: spent.update({resource: count}),
             )
             match = None
-            for left, right in self.merge_ranges([(a, b) for a, b, _ in coverage]):
+            for left, right in merge_ranges([(a, b) for a, b, _ in coverage]):
                 start = data.find(needle, left, right)
                 if start == -1:
                     continue
@@ -1073,7 +1063,7 @@ class EvidenceAccess:
                            for left, right, _ in ranges if left < end and start < right]
                 refs = ["receipt:" + ref for left, right, ref in ranges
                         if ref and left < end and start < right]
-            feedback["ranges_in_this_request"] = self.merge_ranges(visible)
+            feedback["ranges_in_this_request"] = merge_ranges(visible)
             feedback["projected_receipt_refs"] = list(dict.fromkeys(refs))
             feedback["next_delivery"] = (
                 "PENDING_REQUEST_CONFIRMATION" if visible else "NO_NEW_WINDOW_SCHEDULED"
@@ -1085,7 +1075,7 @@ class EvidenceAccess:
                     if self.window_key(row)[:3] == (receipt.observation_id, receipt.stream, receipt.blob_digest)
                     and any(row["start_byte"] < end and start < row["end_byte"] for start, end in missing)
                 ), "RAW_RANGE_INCOMPLETE")
-                feedback["undelivered_ranges"] = self.merge_ranges(missing)
+                feedback["undelivered_ranges"] = merge_ranges(missing)
                 feedback.update(status="PARTIAL" if visible else "OMITTED", code=reason)
             else:
                 feedback.pop("undelivered_ranges", None)
@@ -1435,16 +1425,6 @@ class EvidenceAccess:
         return spans, self._range_gaps(bounds, spans)
 
     @staticmethod
-    def merge_ranges(ranges: Collection[tuple[int, int]]) -> list[list[int]]:
-        merged: list[list[int]] = []
-        for start, end in sorted(ranges):
-            if merged and start <= merged[-1][1]:
-                merged[-1][1] = max(end, merged[-1][1])
-            else:
-                merged.append([start, end])
-        return merged
-
-    @staticmethod
     def _range_gaps(
         bounds: tuple[int, int], spans: list[tuple[int, int, str]],
     ) -> list[tuple[int, int]]:
@@ -1489,7 +1469,7 @@ class EvidenceAccess:
                         }, commit=self.persist_budget)
         return {
             "observation_id": row.observation_id, "stream": ref.stream,
-            "visible_ranges": self.merge_ranges([(left, right) for left, right, _ in spans]),
+            "visible_ranges": merge_ranges([(left, right) for left, right, _ in spans]),
             "missing_ranges": [list(gap) for gap in missing],
             "receipt_refs": ["receipt:" + identity for _, _, identity in spans],
         }
@@ -1527,12 +1507,12 @@ class EvidenceAccess:
             for window in windows if self.window_key(window)[:3] == source
             and window.get("receipt_id") and not window.get("text_lossy")
         ]
-        ranges = self.merge_ranges([(left, right) for left, right, _ in visible])
+        ranges = merge_ranges([(left, right) for left, right, _ in visible])
         missing = self._range_gaps((0, raw.captured_bytes), visible)
         incomplete = raw.truncated or not raw.capture_complete
         outstanding = self.unconfirmed_dispatch_windows().get(source, ())
         pending = [(left, right, "") for left, right in outstanding]
-        unconfirmed = self.merge_ranges([
+        unconfirmed = merge_ranges([
             (max(left, gap_start), min(right, gap_end))
             for gap_start, gap_end in missing for left, right in outstanding
             if left < gap_end and gap_start < right
@@ -1553,7 +1533,7 @@ class EvidenceAccess:
                     )
                 )
                 if raw_available <= 0:
-                    recoverable = self.merge_ranges([
+                    recoverable = merge_ranges([
                         (left, right) for start, end in recoverable
                         for left, right, _ in self._receipt_coverage(row, raw, (start, end))[0]
                     ])
@@ -2807,7 +2787,7 @@ class EvidenceAccess:
                     details.update(
                         observation_id=source.observation_id, stream=ref.stream,
                         requested_range=list(bounds), captured_bytes=ref.captured_bytes,
-                        previously_delivered_ranges=self.merge_ranges([
+                        previously_delivered_ranges=merge_ranges([
                             (left, right) for left, right, _ in historical
                         ]),
                         not_yet_confirmed_ranges=[list(gap) for gap in unread],

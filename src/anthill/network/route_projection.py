@@ -31,6 +31,17 @@ _VTYSH_STARTUP = b"% Can't open configuration file /etc/frr/vtysh.conf due to 'N
 _VTYSH_STARTUP_DIGEST = hashlib.sha256(_VTYSH_STARTUP).hexdigest()
 
 
+def route_projection_version(row: ObservationRecord) -> str | None:
+    capture = row.payload.get("capture_scope")
+    if not isinstance(capture, dict) or capture.get("requested_semantics") != "exact_prefix":
+        return None
+    if capture.get("capture") == "PEER_VIEW":
+        return PEER_PROJECTION_VERSION
+    if capture.get("capture") == "PREFIX_AND_MORE_SPECIFICS" and capture.get("view") == "loc_rib":
+        return LOC_RIB_PROJECTION_VERSION
+    return None
+
+
 def _reject() -> None:
     raise ContractViolation("untrusted or invalid BGP route capture")
 

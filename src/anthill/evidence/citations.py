@@ -57,3 +57,13 @@ def covered_sources(
             if cursor >= hi:
                 return refs
     return set()
+
+
+def merge_ranges(ranges: Collection[tuple[int, int]]) -> list[list[int]]:
+    merged: list[list[int]] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(end, merged[-1][1])
+        else:
+            merged.append([start, end])
+    return merged
