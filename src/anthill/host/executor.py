@@ -55,6 +55,7 @@ from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.knowledge.skill_material import KnowledgeSlice
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillSessionState
 from anthill.network.cli_topology import extract_cli_topology
+from anthill.network.errors import CliCommandDenied
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES
 from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.reasoning.graph import EpistemicState
@@ -229,6 +230,13 @@ def runtime_hooks(
     def snapshot(tx, case_id):
         return topology_snapshot(tx, case_id, store, epochs, capabilities, allow_model_raw_output)
 
+    def cli_denial(event):
+        if event["name"] == "read_cli":
+            return next((detail for detail in event.get("detail", ())
+                         if isinstance(detail, dict) and detail.get("stage") == "HOST_ADMISSION"
+                         and "allowed_commands" in detail), None)
+        return None
+
     def native_history(tx, case_id, actor, history, structure, resident):
         from anthill.host.native_tools import tool_result
 
@@ -251,6 +259,17 @@ def runtime_hooks(
                             safe = set(row["commands"]) <= set(catalog(tx, case_id, actor, row["device"]))
                         except DomainError:
                             safe = False
+                    if issue := cli_denial(event):
+                        task = tx.get(case_id).task
+                        device = issue["device"]
+                        safe = safe and task.can_read(device) and (
+                            READ_CLI in task.allowed_operations and READ_CLI not in task.denied_operations
+                        )
+                        if safe and issue["allowed_commands"]:
+                            try:
+                                safe = set(issue["allowed_commands"]) <= set(catalog(tx, case_id, actor, device))
+                            except DomainError:
+                                safe = False
                     value = _project_feedback(event) if safe else {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
                     if safe:
                         replayed[event["turn"], ordinal] = call["id"]
@@ -321,6 +340,8 @@ def runtime_hooks(
         feedback = []
         for _, events in history[-1:]:
             for row in events:
+                if cli_denial(row) and (row["turn"], row["ordinal"]) not in replayed:
+                    continue  # Its historical command catalog is no longer authorized.
                 if _feedback_current(row, material, tx, case_id, structure):
                     feedback.append(_project_feedback(row))
                 elif row["name"] in {"restore_evidence", "read_cli"}:
@@ -337,7 +358,7 @@ def runtime_hooks(
             if call_id is None:
                 output["feedback"].append(event)
                 continue
-            if not workbench_enabled:
+            if not workbench_enabled or cli_denial(event):
                 entry = {key: value for key, value in event.items() if key not in {"result", "detail"}}
             else:
                 entry = dict(event)
@@ -536,10 +557,26 @@ def runtime_hooks(
         requests = delivered_requests(tx, case_id, actor) & tx.relations(case_id).keys()
         binding = next(iter(requests)) if len(requests) == 1 else None
         if isinstance(proposal, CliReadProposal):
-            request, _ = gateway.admit_cli_request(ReadRequest(
+            request = ReadRequest(
                 case_id=case_id, request_id=request_id, device=proposal.device, operation=READ_CLI,
                 args={"command": proposal.command}, task_ref=binding,
-            ))
+            )
+            ReadPermissionPolicy.for_task(case.task).check(case.task, request)
+            try:
+                request, _ = gateway.admit_cli_request(request)
+            except CliCommandDenied as error:
+                if error.code != "COMMAND_FAMILY_DENIED":
+                    raise
+                commands = gateway.replay_commands(
+                    error.device, case_id=case_id, authorized=case.task.can_read(error.device), permits=None,
+                ) or ()
+                # The underlying reason may quote the raw catalog; never leak filtered choices through it.
+                if commands != error.allowed_commands:
+                    raise CliCommandDenied(
+                        code=error.code, device=error.device, allowed_commands=commands,
+                        reason="The command is not supported by this device's current read-only CLI policy.",
+                    ) from error
+                raise
         else:
             if proposal.operation == READ_CLI:
                 raise PermissionDenied("USE_READ_CLI")

@@ -189,3 +189,69 @@ async def test_repeated_finish_rejections_warn_without_blocking_correction(tmp_p
                     if e["kind"] == "action" and e["name"] == "finish"]
     assert [e["outcome"] for e in attempts] == ["REJECTED"] * 5 + ["ACCEPTED"]
     assert all(e["reason_code"] == "FINISH_PROPOSAL_REQUIRED" for e in attempts[:-1])
+
+
+def test_failed_batch_progress_and_delegation():
+    basis = {"case": 1, "topology": "v1", "repetition": "v1"}
+
+    def batch(i):
+        calls, events = [], []
+        for command in ("display version", "display clock"):
+            args = {"device": "EXAMPLE", "command": command, "purpose": f"Check {i}."}
+            reply, [event] = exchange(str(i), "read_cli", args, error="COMMAND_FAMILY_DENIED")
+            calls.extend(reply["tool_calls"])
+            events.append(event)
+        return {"tool_calls": calls}, events
+
+    def detect(items, previous=lambda _: basis):
+        return repetition_feedback(items, basis, previous, role="diagnosis.scoping",
+                                   is_owner=False, has_request=True)
+
+    history = [batch(i) for i in range(5)]
+    assert detect(history[:2]) is None
+    assert "Change" in detect(history[:3])["guidance"]
+    assert "REPORT" not in detect(history[:4])["guidance"]
+    hint = detect(history)
+    assert "REPORT" in hint["guidance"] and "HANDOFF" not in hint["guidance"]
+    assert "EXAMPLE" not in json.dumps(hint)
+    assert detect(history, lambda t: basis if t != "2" else basis | {"topology": "v2"}) is None
+    for change in ("progress", "error", "argument", "incomplete"):
+        reply, events = batch(2)
+        if change == "progress":
+            events[1].update(outcome="EXECUTED", result={"status": "SUCCEEDED"})
+        elif change == "error":
+            events[1]["reason_code"] = "OTHER"
+        elif change == "argument":
+            reply["tool_calls"].reverse()
+        else:
+            events.pop()
+        assert detect([*history[:2], (reply, events), *history[3:]]) is None
+
+
+async def test_repeated_denied_batch_warns_without_forcing_handoff(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "batch.sqlite3")
+    replay = Replay()
+    wires = []
+
+    def respond(ctx):
+        n = len(wires)
+        hint = ctx.get("repetition_feedback")
+        if n <= 3 or n > 6:
+            assert hint is None
+        else:
+            assert hint["kind"] == "REPEATED_TOOL_BATCH" and hint["consecutive_count"] == n - 1
+            assert hint["last_tool_call_ids"] == ["call-0", "call-1"]
+            assert hint["last_tool_call_id"] == "call-1"
+            assert "Change" in hint["guidance"]
+            assert ("HANDOFF" in hint["guidance"]) == (n == 6)
+        if n <= 5:
+            return [("read_cli", {**READ[1], "command": command})
+                    for command in ("display version", "display clock")]
+        return [READ] if n == 6 else [WAIT]  # A different authorized action is still executable.
+
+    await diagnose(store, monkeypatch, respond, root="diagnosis.scoping", submitted=wires,
+                   environment=replay.environment(), host_policy=READ_POLICY,
+                   capabilities=CapabilityRegistry(()), workbench_enabled=False)
+    assert replay.reads == 1 and len(wires) >= 7
+    with store.transaction(write=False) as tx:
+        assert tx.handoff_count(CASE) == 0

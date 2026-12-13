@@ -55,7 +55,7 @@ def previous_structural_rejections(history):
 
 
 def repetition_feedback(history, basis, previous_basis, *, role, is_owner, has_request):
-    """Compare the latest three consecutive actions within one unchanged invocation basis."""
+    """Compare consecutive actions or whole failed batches under an unchanged basis."""
     recent = []
     for reply, events in reversed(history):
         calls = reply.get("tool_calls", ())
@@ -67,7 +67,8 @@ def repetition_feedback(history, basis, previous_basis, *, role, is_owner, has_r
     if len(recent) < 3:
         return None
     recent = recent[:3]
-    if any(previous_basis(turn) != basis for turn in {row["turn"] for _, row in recent}):
+    checked = {row["turn"] for _, row in recent}
+    if any(previous_basis(turn) != basis for turn in checked):
         return None
 
     def fingerprint(call, action):
@@ -113,6 +114,42 @@ def repetition_feedback(history, basis, previous_basis, *, role, is_owner, has_r
         return name, dumps(args, sort_keys=True), dumps(
             (action["outcome"], action.get("reason_code"), action.get("detail"), result), sort_keys=True,
         )
+
+    # An ordered A,B,C batch may repeat across turns without any adjacent duplicate calls.
+    def failed(event):
+        result = event.get("result")
+        return event["outcome"] in {"REJECTED", "FAILED"} or (
+            event["outcome"] == "EXECUTED" and isinstance(result, dict)
+            and result.get("status") in {"REJECTED", "FAILED", "READ_FAILED"}
+        )
+
+    batch = ()
+    streak = 0
+    for reply, events in reversed(history[-5:]):
+        calls = reply.get("tool_calls", ())
+        if len(events) < 2 or len(calls) != len(events) or not all(map(failed, events)):
+            break
+        turn = events[0]["turn"]
+        if turn not in checked and previous_basis(turn) != basis:
+            break
+        keys = tuple(fingerprint(c, e) for c, e in zip(calls, events, strict=True))
+        if None in keys or (batch and keys != batch):
+            break
+        batch = keys
+        streak += 1
+    if streak >= 3:
+        advice = "Change your action. Correct the failed calls or choose a different authorized source."
+        if streak == 5 and role == "diagnosis.scoping" and (is_owner or has_request):
+            action = "HANDOFF to General Diagnosis" if is_owner else "REPORT to the requester"
+            advice += (f" If you cannot resolve the remaining gaps, consider {action}. "
+                       "Preserve your findings, supporting evidence references and unresolved questions.")
+        return {
+            "kind": "REPEATED_TOOL_BATCH", "tools": [event["name"] for event in history[-1][1]],
+            "consecutive_count": streak, "last_tool_call_id": recent[0][0]["id"],
+            "last_tool_call_ids": [call["id"] for call in history[-1][0]["tool_calls"]],
+            "reason": f"The same tool batch failed in each of the last {streak} turns.",
+            "guidance": advice,
+        }
 
     key = fingerprint(*recent[0])
     if key is None or any(fingerprint(call, event) != key for call, event in recent[1:]):

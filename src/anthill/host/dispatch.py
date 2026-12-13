@@ -15,6 +15,8 @@ from anthill.evidence.references import ReferenceIssue
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import native_action
 from anthill.host.validation import validation_detail
+from anthill.network.cli_policy import cli_admission_issue
+from anthill.network.errors import CliCommandDenied
 
 
 _PUBLIC_PERMISSION_GUIDANCE = {
@@ -243,6 +245,10 @@ def dispatch(
         }
     except ModelCallFailed:
         feedback = {"outcome": "REJECTED", "reason_code": "INVALID_ACTION"}
+    except CliCommandDenied as error:
+        issue = cli_admission_issue(error)
+        assert issue is not None
+        feedback = {"outcome": "REJECTED", "reason_code": error.code, "detail": [issue]}
     except PermissionDenied as error:
         code = str(error)
         guidance = _PUBLIC_PERMISSION_GUIDANCE.get(code)
