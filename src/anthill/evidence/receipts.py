@@ -149,3 +149,19 @@ def report_receipts(
         return own.get(window_key(original) + (original["slice_digest"],))
 
     return receipts, received
+
+
+def report_observations(
+    material: Sequence[str], *, evidence: Callable, receipts: dict[str, dict], visible_span: Callable | None,
+) -> tuple[str, ...]:
+    """Resolve observation identities only after the cited material has been authorized."""
+    observations = []
+    for ref in material:
+        if record := evidence(ref):
+            observations.append(record.observation_id)
+        elif row := receipts.get(ref):
+            observations.append(row["observation_id"])
+        elif visible_span is not None and ref.startswith("span:"):
+            if span := visible_span(ref):
+                observations.append(span.observation_id)
+    return tuple(dict.fromkeys(observations))

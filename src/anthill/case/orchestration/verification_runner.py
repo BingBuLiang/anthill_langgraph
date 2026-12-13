@@ -38,9 +38,10 @@ from anthill.workbench.cognition import cognition_view
 from anthill.host.cognition import commit_cognition
 from anthill.evidence.references import evidence_pin
 from anthill.evidence.receipts import (
-    delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref, project_foreign_receipts, report_receipts,
+    delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref, project_foreign_receipts, report_observations, report_receipts,
 )
 from anthill.reasoning.versions import note_cognition_delivery
+from anthill.reasoning.reports import bind_report_basis
 from anthill.topology.versions import topology_ref
 from anthill.host.report_authority import applicable_reports, require_report_disclosure_sources
 from anthill.communication.delivery import bind_verification_report, require_verification_status, combine_source_proofs, replay_verification, report_ref, report_wire
@@ -805,85 +806,21 @@ class _VerificationAssignmentSession:
             raise ContractViolation("VERIFICATION_NATIVE_REPORT_REQUIRED")
         session = self.runner.session
         goal = self.goal
-        if len(set(action.basis_refs)) != len(action.basis_refs):
-            raise ReferenceIssue(
-                "REPORT", "DUPLICATE_BASIS", "basis_refs", "",
-                guidance="Submit each supporting reference only once.",
-            )
-        claims: dict[str, BoundRef] = {}
-        material: dict[str, BoundRef] = {}
-        claim_sources: dict[str, dict[str, None]] = {}
-        material_receipts: dict[str, tuple[str, ...]] = {}
         receipts, received = report_receipts(session.trace.events, self.assignment.assignment_ref)
-        pending = [(ref, None, f"basis_refs[{index}]", None) for index, ref in enumerate(action.basis_refs)]
-        while pending:
-            ref, version, field, source_claim = pending.pop(0)
-            if claim := session.epistemic.claims.get(canonical_ref(ref)):
-                if version is None:
-                    ref = self.bind_cognition_version(ref, field, claim.version, "CLAIM")
-                elif version != claim.version or version not in self.delivered_cognition_versions.get(ref, ()):
-                    raise ReferenceIssue("CLAIM", "NOT_DELIVERED", field, ref)
-                if ref in claims:
-                    continue
-                subject = BoundRef(ref=ref, version=claim.version)
-                claims[ref] = subject
-                current_bases = {
-                    row.basis for row in session.epistemic.claim_evaluations.values()
-                    if row.subject == subject and row.status is not None
-                }
-                current_bases.update(
-                    (row.source,) for row in session.epistemic.relations.values() if row.target == subject
-                )
-                stored_bases = tuple(current_bases)
-                projected_bases = self.project_foreign_receipts([
-                    [pin.model_dump(mode="json") for pin in basis] for basis in stored_bases
-                ])
-                for delivered_basis in self.report_claim_basis.get((ref, claim.version), ()):
-                    for basis, wire in zip(stored_bases, projected_bases, strict=True):
-                        # A stable exact-range span preserves the original source
-                        # identity here. An Observation locator alone does not.
-                        if all(
-                            row["ref"] == pin.ref or row["ref"].startswith("span:")
-                            for pin, row in zip(basis, wire, strict=True)
-                        ) and delivered_basis == tuple(BoundRef.model_validate(row) for row in wire):
-                            pending.extend((pin.ref, pin.version, field, subject.ref) for pin in basis)
-                continue
-            # A Claim may point to a window originally delivered to its producer.
-            # The new verifier must have received the identical authorized bytes.
-            if version is not None and ref == version and (replacement := received(ref)):
-                ref = version = replacement
-            current = self.cognition_material(ref, field, delivered=True)
-            if version is not None and current != version:
-                raise ReferenceIssue("EVIDENCE", "STALE", field, ref)
-            canonical = canonical_ref(ref) if topology_ref(ref) else ref
-            material[canonical] = BoundRef(ref=canonical, version=current)
-            if self.verifier_access is not None and (ids := self.verifier_access.citation_receipts(ref, field)):
-                material_receipts[canonical] = ids
-            if source_claim is not None:
-                claim_sources.setdefault(source_claim, {})[canonical] = None
-        if action.status in {"SUPPORTED", "REFUTED", "PROVISIONAL"} and not any(
-            not topology_ref(ref) for ref in material
-        ):
-            raise ReferenceIssue(
-                "REPORT", "EVIDENCE_BASIS_REQUIRED", "basis_refs", "",
-                guidance="Cite actual evidence delivered to this assignment for a directional assessment.",
-            )
-        refutations = {report.report_ref for report in self.relevant_counter_reports()}
-        for index, ref in enumerate(action.reviewed_report_refs):
-            if ref not in refutations or ref not in self.delivered_verification_reports:
-                raise ReferenceIssue(
-                    "REPORT", "NOT_DELIVERED", f"reviewed_report_refs[{index}]", ref,
-                    guidance="Use a current, delivered counter-report or omit an unreviewed reference.",
-                )
-        observations = []
-        for ref in material:
-            if record := session.ledger.get(ref):
-                observations.append(record.observation_id)
-            elif row := receipts.get(ref):
-                observations.append(row["observation_id"])
-            elif self.verifier_access and ref.startswith("span:"):
-                if span := self.verifier_access.visible_span(ref):
-                    observations.append(span.observation_id)
+        access = self.verifier_access
+        claims, material, claim_sources, material_receipts = bind_report_basis(
+            action, state=session.epistemic, bind_version=self.bind_cognition_version,
+            delivered_versions=self.delivered_cognition_versions, delivered_bases=self.report_claim_basis,
+            project_sources=self.project_foreign_receipts, received=received,
+            resolve_material=partial(self.cognition_material, delivered=True),
+            citation_receipts=access.citation_receipts if access is not None else None,
+            counter_reports=self.relevant_counter_reports, delivered_reports=self.delivered_verification_reports,
+        )
+        refs = tuple(pin.ref for pin in material)
+        observations = report_observations(
+            refs, evidence=session.ledger.get, receipts=receipts,
+            visible_span=access.visible_span if access is not None else None,
+        )
         closing_reason = self.planner.closing_reason
         # A constrained exit without an assessment records unfinished work.
         incomplete = action.incomplete or (action.status is None and closing_reason is not None)
@@ -905,13 +842,13 @@ class _VerificationAssignmentSession:
             conclusion=action.status,
             rationale=action.rationale,
             basis_refs=action.basis_refs,
-            material=tuple(material.values()),
-            claims=tuple(claims.values()),
-            claim_sources={claim: tuple(refs) for claim, refs in claim_sources.items()},
+            material=material,
+            claims=claims,
+            claim_sources=claim_sources,
             material_receipts=material_receipts,
-            evidence_refs=tuple(ref for ref in material if ref.startswith("ev:")),
-            observation_refs=tuple(dict.fromkeys(observations)),
-            span_refs=tuple(ref for ref in material if ref.startswith("span:")),
+            evidence_refs=tuple(ref for ref in refs if ref.startswith("ev:")),
+            observation_refs=observations,
+            span_refs=tuple(ref for ref in refs if ref.startswith("span:")),
             reviewed_report_refs=action.reviewed_report_refs,
             unresolved_conditions=action.unresolved,
             limitations=action.limitations,

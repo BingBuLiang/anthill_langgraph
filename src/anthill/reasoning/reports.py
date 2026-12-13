@@ -1,5 +1,6 @@
 """Evaluate independent mechanism coverage, versioned arguments and counterevidence."""
 
+from collections import deque
 from collections.abc import Callable, Collection, Iterable
 from typing import Literal
 
@@ -7,7 +8,10 @@ from anthill.communication.delivery import report_fingerprint
 from anthill.communication.messages import VerificationReport
 from anthill.contracts.cognition import BoundRef
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.references import require_reference
+from anthill.contracts.verification import ReportVerification
+from anthill.evidence.references import ReferenceIssue, require_reference
+from anthill.reasoning.epistemic_state import EpistemicState
+from anthill.reasoning.versions import canonical_ref
 from anthill.reasoning.cognition import material_binding
 from anthill.topology.versions import topology_ref
 
@@ -191,3 +195,87 @@ def require_independent_reports(
             if reason != "TARGET_MISMATCH":
                 raise ContractViolation(f"RCA_REPORT_{reason}: {ref}. {_REPORT_FAILURES[reason]}")
         raise ContractViolation("RCA_INVALID_REPORT_REFERENCE: report_refs")
+
+
+def bind_report_basis(
+    action: ReportVerification, *, state: EpistemicState, bind_version: Callable,
+    delivered_versions: dict[str, set[int | str]],
+    delivered_bases: dict[tuple[str, int], list[tuple[BoundRef, ...]]],
+    project_sources: Callable, received: Callable[[str], str | None],
+    resolve_material: Callable, citation_receipts: Callable | None,
+    counter_reports: Callable, delivered_reports: Collection[str],
+) -> tuple[tuple[BoundRef, ...], tuple[BoundRef, ...], dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+    """Expand only actually delivered, version-bound sources; never evaluate the Agent's conclusion."""
+    if len(set(action.basis_refs)) != len(action.basis_refs):
+        raise ReferenceIssue(
+            "REPORT", "DUPLICATE_BASIS", "basis_refs", "",
+            guidance="Submit each supporting reference only once.",
+        )
+    claims: dict[str, BoundRef] = {}
+    material: dict[str, BoundRef] = {}
+    claim_sources: dict[str, dict[str, None]] = {}
+    material_receipts: dict[str, tuple[str, ...]] = {}
+    pending = deque((ref, None, f"basis_refs[{index}]", None) for index, ref in enumerate(action.basis_refs))
+    while pending:
+        ref, version, field, source_claim = pending.popleft()
+        if claim := state.claims.get(canonical_ref(ref)):
+            if version is None:
+                ref = bind_version(ref, field, claim.version, "CLAIM")
+            elif version != claim.version or version not in delivered_versions.get(ref, ()):
+                raise ReferenceIssue("CLAIM", "NOT_DELIVERED", field, ref)
+            if ref in claims:
+                continue
+            subject = BoundRef(ref=ref, version=claim.version)
+            claims[ref] = subject
+            current_bases = {
+                row.basis for row in state.claim_evaluations.values()
+                if row.subject == subject and row.status is not None
+            }
+            current_bases.update(
+                (row.source,) for row in state.relations.values() if row.target == subject
+            )
+            stored_bases = tuple(current_bases)
+            projected_bases = project_sources([
+                [pin.model_dump(mode="json") for pin in basis] for basis in stored_bases
+            ])
+            for delivered_basis in delivered_bases.get((ref, claim.version), ()):
+                for basis, wire in zip(stored_bases, projected_bases, strict=True):
+                    # A stable exact-range span preserves the original source
+                    # identity here. An Observation locator alone does not.
+                    if all(
+                        row["ref"] == pin.ref or row["ref"].startswith("span:")
+                        for pin, row in zip(basis, wire, strict=True)
+                    ) and delivered_basis == tuple(BoundRef.model_validate(row) for row in wire):
+                        pending.extend((pin.ref, pin.version, field, subject.ref) for pin in basis)
+            continue
+        # A Claim may point to a window originally delivered to its producer.
+        # The new verifier must have received the identical authorized bytes.
+        if version is not None and ref == version and (replacement := received(ref)):
+            ref = version = replacement
+        current = resolve_material(ref, field)
+        if version is not None and current != version:
+            raise ReferenceIssue("EVIDENCE", "STALE", field, ref)
+        canonical = canonical_ref(ref) if topology_ref(ref) else ref
+        material[canonical] = BoundRef(ref=canonical, version=current)
+        if citation_receipts is not None and (ids := citation_receipts(ref, field)):
+            material_receipts[canonical] = ids
+        if source_claim is not None:
+            claim_sources.setdefault(source_claim, {})[canonical] = None
+    if action.status in {"SUPPORTED", "REFUTED", "PROVISIONAL"} and not any(
+        not topology_ref(ref) for ref in material
+    ):
+        raise ReferenceIssue(
+            "REPORT", "EVIDENCE_BASIS_REQUIRED", "basis_refs", "",
+            guidance="Cite actual evidence delivered to this assignment for a directional assessment.",
+        )
+    refutations = {report.report_ref for report in counter_reports()}
+    for index, ref in enumerate(action.reviewed_report_refs):
+        if ref not in refutations or ref not in delivered_reports:
+            raise ReferenceIssue(
+                "REPORT", "NOT_DELIVERED", f"reviewed_report_refs[{index}]", ref,
+                guidance="Use a current, delivered counter-report or omit an unreviewed reference.",
+            )
+    return (
+        tuple(claims.values()), tuple(material.values()),
+        {claim: tuple(refs) for claim, refs in claim_sources.items()}, material_receipts,
+    )
