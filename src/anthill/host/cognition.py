@@ -7,17 +7,70 @@ from typing import TYPE_CHECKING
 
 from anthill.contracts.cognition import Producer
 from anthill.contracts.errors import ContractViolation
+from anthill.contracts.evidence import EvidenceRecord
+from anthill.contracts.observations import ObservationRecord
 from anthill.evidence.decision_basis import evidence_version
-from anthill.evidence.references import ReferenceIssue
+from anthill.evidence.references import ReferenceIssue, evidence_pin
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.reasoning.cognition import (
-    CognitionUpdate, HypothesisReport, Material, cognition_request_digest, stage_cognition,
+    CognitionUpdate,
+    HypothesisReport,
+    Material,
+    cognition_request_digest,
+    stage_cognition,
 )
+from anthill.reasoning.versions import canonical_ref
+from anthill.topology.query import TopologySelection
+from anthill.topology.versions import topology_ref, topology_version
 
 if TYPE_CHECKING:
     from anthill.case.evidence_access import EvidenceAccess
 
+
+def cognition_material_pin(
+    session: DiagnosisSession, ref: str, field: str, *, delivered: bool, access: EvidenceAccess | None,
+    relations: Callable[[], TopologySelection], permitted: Callable[[ObservationRecord], bool],
+    bind_version: Callable[[str, str, int | str, str], str], resolve: Callable[[str, str, bool], EvidenceRecord],
+) -> str:
+    """Resolve references using this grant, never another role's delivery history."""
+    if topology_ref(ref):
+        basis = relations().citation_basis().get(canonical_ref(ref))
+        if basis is None:
+            raise ReferenceIssue("STRUCTURE", "NOT_CURRENT_OR_DELIVERED", field, ref)
+        stamp = topology_version(basis)
+        if delivered:
+            bind_version(ref, field, stamp, "STRUCTURE")
+        return stamp
+    if ref.startswith("receipt:"):
+        if access is None:
+            raise ReferenceIssue("EVIDENCE_RECEIPT", "OUTSIDE_SCOPE", field, ref)
+        if delivered and not access.confirmed_stdout_receipt(ref):
+            raise ReferenceIssue("EVIDENCE_RECEIPT", "NOT_DELIVERED", field, ref)
+        observation = access.topology_raw_observation(ref)
+        if observation is None or not any(
+            row.observation_id == observation and permitted(row)
+            for row in session.committed_observations
+        ):
+            raise ReferenceIssue("EVIDENCE_RECEIPT", "STALE", field, ref)
+        return ref
+    if ref.startswith("span:"):
+        if access is None:
+            raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
+        _, source = access.resolve_span(ref, field, delivered=delivered)
+        if not permitted(source):
+            raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
+        return ref
+    # Resolve authority first. A raw-cli record locates a capture, and can never
+    # itself pin an excerpt in the cognition graph.
+    candidate = session.ledger.get(ref)
+    raw = candidate is not None and candidate.fact.get("kind") == "raw_cli"
+    row = resolve(ref, field, delivered and not raw)
+    if row.fact.get("kind") == "raw_cli":
+        if access is not None:
+            raise access.raw_cognition_issue(row.observation_id, field, ref, delivered=delivered)
+        raise ReferenceIssue("EVIDENCE", "QUOTE_REQUIRED", field, ref)
+    return evidence_pin(row)
 
 def commit_cognition(
     session: DiagnosisSession,

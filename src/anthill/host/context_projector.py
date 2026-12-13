@@ -31,9 +31,9 @@ from anthill.contracts.scoping import (
 )
 from anthill.evidence.decision_basis import evidence_version
 from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
-from anthill.evidence.references import ReferenceIssue, evidence_pin
 from anthill.evidence.selection import context_material_visibility
 from anthill.evidence.topology_sources import topology_source_lookup
+from anthill.host.cognition import cognition_material_pin
 from anthill.host.availability import action_availability
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.history_authority import require_shareable_report_wire
@@ -47,9 +47,7 @@ from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 from anthill.reasoning.reports import hypothesis_report_pin
-from anthill.reasoning.versions import canonical_ref
 from anthill.topology.query import TopologySelection, select_topology
-from anthill.topology.versions import topology_ref, topology_version
 from anthill.workbench.cognition import cognition_view
 from anthill.workbench.context_pack import (
     build_context_pack,
@@ -139,43 +137,12 @@ class DiagnosisContextProjector:
 
     def cognition_material(self, ref: str, field: str, *, delivered: bool = False) -> str:
         session = self.session
-        if topology_ref(ref):
-            basis = self.structural_projection().citation_basis().get(canonical_ref(ref))
-            if basis is None:
-                raise ReferenceIssue("STRUCTURE", "NOT_CURRENT_OR_DELIVERED", field, ref)
-            stamp = topology_version(basis)
-            if delivered:
-                session.bind_cognition_version(ref, field, stamp, "STRUCTURE")
-            return stamp
-        if ref.startswith("receipt:"):
-            if session.access is None:
-                raise ReferenceIssue("EVIDENCE_RECEIPT", "OUTSIDE_SCOPE", field, ref)
-            if delivered and not session.access.confirmed_stdout_receipt(ref):
-                raise ReferenceIssue("EVIDENCE_RECEIPT", "NOT_DELIVERED", field, ref)
-            observation = session.access.topology_raw_observation(ref)
-            if observation is None or not any(
-                row.observation_id == observation and session.permits_relation_source(row)
-                for row in session.committed_observations
-            ):
-                raise ReferenceIssue("EVIDENCE_RECEIPT", "STALE", field, ref)
-            return ref
-        if ref.startswith("span:"):
-            if session.access is None:
-                raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
-            _, source = session.access.resolve_span(ref, field, delivered=delivered)
-            if not session.permits_relation_source(source):
-                raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
-            return ref
-        # Resolve authority first. A raw-cli record locates a capture, and can never
-        # itself pin an excerpt in the cognition graph.
-        candidate = session.ledger.get(ref)
-        raw = candidate is not None and candidate.fact.get("kind") == "raw_cli"
-        row = session.resolve_general_evidence(ref, field, require_delivery=delivered and not raw)
-        if raw:
-            if session.access is not None:
-                raise session.access.raw_cognition_issue(row.observation_id, field, ref, delivered=delivered)
-            raise ReferenceIssue("EVIDENCE", "QUOTE_REQUIRED", field, ref)
-        return evidence_pin(row)
+        return cognition_material_pin(
+            session, ref, field, delivered=delivered, access=session.access,
+            relations=self.structural_projection, permitted=session.permits_relation_source,
+            bind_version=session.bind_cognition_version,
+            resolve=lambda item, path, require: session.resolve_general_evidence(item, path, require_delivery=require),
+        )
 
     def hypothesis_report(self, ref, subject, directional):
         session = self.session

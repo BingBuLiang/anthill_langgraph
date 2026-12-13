@@ -34,8 +34,7 @@ from anthill.host.verification_host import IssueVerification, VerificationHost, 
 from anthill.evidence.read_reuse import diagnosis_read_key
 from anthill.evidence.capture import capture_is_exact
 from anthill.network.selectors import observation_grant_target, observation_target
-from anthill.host.cognition import commit_cognition
-from anthill.evidence.references import evidence_pin
+from anthill.host.cognition import commit_cognition, cognition_material_pin
 from anthill.evidence.selection import (
     context_material_visibility, unavailable_verification_material, verification_evidence,
 )
@@ -44,7 +43,6 @@ from anthill.evidence.receipts import (
 )
 from anthill.reasoning.versions import note_claim_delivery
 from anthill.reasoning.reports import bind_report_basis
-from anthill.topology.versions import topology_ref
 from anthill.host.report_authority import applicable_reports, require_report_disclosure_sources
 from anthill.communication.delivery import submitted_verification_report, bind_verification_report, require_verification_status, combine_source_proofs, replay_verification, report_wire
 from anthill.communication.messages import (
@@ -53,7 +51,7 @@ from anthill.communication.messages import (
 )
 from anthill.contracts.cognition import BoundRef, Producer, SubmitClaims
 from anthill.evidence.references import ReferenceIssue, resolve_evidence
-from anthill.topology.versions import topology_version, present_topology_versions, note_topology_delivery
+from anthill.topology.versions import present_topology_versions, note_topology_delivery
 from anthill.reasoning.versions import bind_delivered_version, canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.context_pack import (
@@ -755,35 +753,12 @@ class _VerificationAssignmentSession:
         )
 
     def cognition_material(self, ref: str, field: str, *, delivered: bool = False) -> str:
-        if topology_ref(ref):
-            basis = self.verifier_relations().citation_basis().get(canonical_ref(ref))
-            if basis is None:
-                raise ReferenceIssue("STRUCTURE", "NOT_CURRENT_OR_DELIVERED", field, ref)
-            stamp = topology_version(basis)
-            if delivered:
-                self.bind_cognition_version(ref, field, stamp, "STRUCTURE")
-            return stamp
-        if ref.startswith("receipt:"):
-            if self.verifier_access is None:
-                raise ReferenceIssue("EVIDENCE_RECEIPT", "OUTSIDE_SCOPE", field, ref)
-            if delivered and not self.verifier_access.confirmed_stdout_receipt(ref):
-                raise ReferenceIssue("EVIDENCE_RECEIPT", "NOT_DELIVERED", field, ref)
-            if self.verifier_access.topology_raw_observation(ref) is None:
-                raise ReferenceIssue("EVIDENCE_RECEIPT", "STALE", field, ref)
-            return ref
-        if ref.startswith("span:"):
-            if self.verifier_access is None:
-                raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
-            self.verifier_access.resolve_span(ref, field, delivered=delivered)
-            return ref
-        candidate = self.runner.session.ledger.get(ref)
-        raw = candidate is not None and candidate.fact.get("kind") == "raw_cli"
-        row = self.resolve_report_evidence(ref, field, delivered=delivered and not raw)
-        if row.fact.get("kind") == "raw_cli":
-            if self.verifier_access is not None:
-                raise self.verifier_access.raw_cognition_issue(row.observation_id, field, ref, delivered=delivered)
-            raise ReferenceIssue("EVIDENCE", "QUOTE_REQUIRED", field, ref)
-        return evidence_pin(row)
+        return cognition_material_pin(
+            self.runner.session, ref, field, delivered=delivered, access=self.verifier_access,
+            relations=self.verifier_relations, permitted=self.permits_observation,
+            bind_version=self.bind_cognition_version,
+            resolve=lambda item, path, require: self.resolve_report_evidence(item, path, delivered=require),
+        )
 
     def submit_claims(self, action: SubmitClaims) -> tuple[bool, dict[str, str]]:
         session = self.runner.session
