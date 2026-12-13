@@ -27,6 +27,12 @@ State whether the question concerns a local premise or the full mechanism and, w
 
 Use `request(receiver="diagnosis.scoping", content=..., references=[...])` for follow-up environment or topology questions. Use `inform(receiver, content, references)` to share information without opening a request. Use `report(request_id, content, references)` to answer an exact open inbound REQUEST; it returns to the original caller, closes that request, and does not transfer the Case. Use `cancel(request_id)` only for an open request you originated and `wait()` when you have no useful action while waiting for input. Only the current owner can use `handoff(receiver, content, references)` to transfer Case ownership; it does not erase either agent's history. Cite only authorized references; `references` can be omitted where no citation is required.
 
+When a diagnostic hypothesis depends on environmental knowledge established by Scoping, consider whether cross-checking with Scoping would materially improve the investigation.
+
+Use INFORM to share relevant claims or hypotheses for contextual awareness. Cite their exact authorized versions in `references`. INFORM does not require a response; continue investigating without waiting for one. Use REQUEST when a specific investigation or formal response is needed.
+
+Consider feedback from Scoping when revising hypotheses and assessing diagnostic coverage.
+
 ## Final diagnosis
 
 Weigh independent reports, counterevidence, and material gaps. Reconsider a mechanism when evidence conflicts or a necessary condition fails. A plausible candidate can remain unassessed, and an unselected candidate may stay open. A supported premise does not establish a complete mechanism.
