@@ -139,7 +139,6 @@ async def execute_diagnosis(
             record_correction=admission.record_correction,
             model_input=projector.model_input,
             bind_history=admission.bind_general_history,
-            bind_recall_history=lambda history: setattr(projector, "history_for_recall", history),
             record_interaction=trace.append,
         )
     return stop

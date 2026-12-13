@@ -434,10 +434,7 @@ async def investigate_structure(
     messages: list[dict] = []
     # 'messages' is the current exchange's disposable projection. Confirmed
     # historical tool content comes from the actual wire, not its pending plan.
-    history: list[dict] = []
-    history_authority: list[Callable[[], None]] = []
     actor = f"{SCOPING_ROLE}:{delegation_id}"
-    delegated_history: list[NativeHistoryBatch] = []
     dependencies: dict[str, dict[tuple[str, str], Callable[[], None]]] = {}
     broken_archives: set[tuple[str, OutputStream, str]] = set()
 
@@ -505,7 +502,7 @@ async def investigate_structure(
             **({"tool_call_id": message["tool_call_id"]} if "tool_call_id" in message else {}),
             "record": meta,
         })
-        role_session.remember(kind, invocation, message, meta)
+        role_session.remember(kind, invocation, message, meta, actor=actor)
         return meta
 
     def record_result(message: dict, invocation: str, detached: dict | None = None) -> None:
@@ -659,9 +656,9 @@ async def investigate_structure(
                             }), ensure_ascii=False),
                         }
                     del payload["mode"], payload["scoping_goal"]
-                    wire = [task_message, *history, *messages]
+                    wire = [task_message, *role_session.initial_history, *messages]
                     if messages:
-                        current_assistant_index = 1 + len(history)
+                        current_assistant_index = 1 + len(role_session.initial_history)
                 else:
                     wire = list(previous)
                 wire.append({"role": "user", "content": dumps(agent.project_payload(payload), ensure_ascii=False)})
@@ -690,7 +687,7 @@ async def investigate_structure(
                             received.pop(field, None)
 
                 def validate_history(actual: Sequence[dict]) -> None:
-                    for require_valid in history_authority:
+                    for require_valid in role_session.initial_proofs:
                         require_valid()
                     if bind_history_authority is not None:
                         # Audit and check the new disclosure ahead of physical dispatch.
@@ -1102,7 +1099,7 @@ async def investigate_structure(
                     on_release=(getattr(access, "release_projection", None) if access else None),
                     authorize_wire=check_retry, annotate=getattr(access, "annotate_wire", None),
                     validate_material=validate_material,
-                    actor=actor, history=None if initial else tuple(delegated_history),
+                    actor=actor, history=None if initial else tuple(role_session.native_history),
                     current_tool_ids=current_ids, current_assistant_index=current_assistant_index,
                     authorize_current=authorize_current if previous else None,
                     on_response=receive_response, on_sent=on_sent,
@@ -1122,7 +1119,7 @@ async def investigate_structure(
                 if initial:
                     if messages:
                         prior_assistant, *_ = messages
-                        history.append(prior_assistant)
+                        role_session.initial_history.append(prior_assistant)
                         for sent in sent_batch:
                             previous = loads(sent["content"])
                             feedback = previous.get("evidence_access_feedback")
@@ -1146,9 +1143,9 @@ async def investigate_structure(
                                         feedback["historical_no_visible_match_for"] = negatives
                                     feedback["association_details"] = "USE_CURRENT_TOPOLOGY"
                                 sent = {**sent, "content": dumps(previous, ensure_ascii=False)}
-                            history.append(sent)
+                            role_session.initial_history.append(sent)
                     if sent_authority is not None:
-                        history_authority.append(sent_authority)
+                        role_session.initial_proofs.append(sent_authority)
                 elif previous and previous_invocation:
                     replay_sources = dict(previous_sources)
                     if sent_exchange and bind_delegated_history is not None:
@@ -1157,7 +1154,7 @@ async def investigate_structure(
                             tuple(loads(row["content"]) for row in sent_exchange[1:]), note_archive_failure,
                         )
                     dependencies[previous_invocation] = replay_sources
-                    delegated_history.append(NativeHistoryBatch(
+                    role_session.native_history.append(NativeHistoryBatch(
                         previous_invocation, sent_exchange or previous,
                         (lambda sources=replay_sources: verify_sources(sources)) if sent_exchange else None,
                         actor=actor,
@@ -1643,7 +1640,7 @@ async def investigate_structure(
                 try:
                     validate_handoff(
                         turn, invocation, tool_id,
-                        tuple(history_authority) if initial else tuple(response_sources.values()),
+                        tuple(role_session.initial_proofs) if initial else tuple(response_sources.values()),
                     )
                 except (ContractViolation, PermissionDenied, ReferenceIssue) as exc:
                     feedback = exc.feedback() if isinstance(exc, ReferenceIssue) else _scoping_issue(str(exc))

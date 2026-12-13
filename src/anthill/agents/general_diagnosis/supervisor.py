@@ -450,7 +450,6 @@ class GeneralDiagnosisAgent:
         authorize_wire_material: Callable[[dict, tuple[dict, ...]], None] | None = None,
         delivery_actor: str | None = None,
         bind_history: Callable[[dict, tuple[dict, ...]], Callable[[], None]] | None = None,
-        bind_recall_history: Callable[[Callable[[], tuple[NativeHistoryBatch, ...]]], None] | None = None,
         record_interaction: Callable[[str, dict], None] = lambda *_: None,
     ) -> DiagnosisStop:
         role_session = role_session or RoleSession()
@@ -460,9 +459,6 @@ class GeneralDiagnosisAgent:
         ):
             raise ModelCallFailed("MODEL_TOOLS_UNSUPPORTED", code="MODEL_TOOLS_UNSUPPORTED")
         native_exchange: list[dict] = []
-        history: list[NativeHistoryBatch] = []
-        if bind_recall_history is not None:
-            bind_recall_history(lambda: tuple(history))
         history_dependencies: dict[str, dict[tuple[str, str], Callable[[], None]]] = {}
         producing_invocation: str | None = None
         proposal_dependencies: dict[tuple[str, str], Callable[[], None]] = {}
@@ -475,7 +471,7 @@ class GeneralDiagnosisAgent:
                 return {}
             binding = {"invocation": invocation, "role": "diagnosis.general", "actor": delivery_actor, **extra}
             record = archive.append(kind, binding, message)
-            role_session.remember(kind, invocation, message, record)
+            role_session.remember(kind, invocation, message, record, actor=delivery_actor)
             record_interaction("diagnosis_interaction_" + kind, {**binding, "record": record})
             if record.get("status") not in {"SAVED", "SAVED_WITH_OMISSION"}:
                 raise ModelCallFailed(
@@ -790,7 +786,7 @@ class GeneralDiagnosisAgent:
                                 proof_results,
                             )
                         history_dependencies[previous_invocation] = dependencies
-                        history.append(NativeHistoryBatch(
+                        role_session.native_history.append(NativeHistoryBatch(
                             previous_invocation, frames,
                             lambda dependencies=dependencies: verify_dependencies(dependencies),
                             actor=delivery_actor,
@@ -862,7 +858,7 @@ class GeneralDiagnosisAgent:
                     authorize_wire=authorize_wire, annotate=annotate_wire, validate_material=check_dispatch_material,
                     actor=delivery_actor,
                     history=(
-                        tuple(row for row in history if row.invocation not in recalled_invocations)
+                        tuple(row for row in role_session.native_history if row.invocation not in recalled_invocations)
                     ),
                     current_tool_ids=tuple(item["tool_call_id"] for item in previous[1:]),
                     authorize_current=(

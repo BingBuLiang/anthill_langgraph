@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from anthill.contracts.errors import ContractViolation
 from anthill.host.structured import ModelDelivery, invoke_with_delivery
 from anthill.host.session import RoleSession
+from anthill.workbench.history_projection import prior_role_interactions
 
 
 async def run_agent_turns[T](
@@ -18,10 +19,7 @@ async def run_agent_turns[T](
     session.recovered_length = False
     # Previous authorizations, arguments, raw text and judgments are not receipts
     # for this activation. The full exchanges remain in the private archive.
-    session.previous = tuple(
-        {k: row[k] for k in ("tool", "status", "executed", "code", "committed") if k in row}
-        for row in session.interactions[-16:]
-    )
+    session.previous = prior_role_interactions(session.interactions)
     try:
         revision = 0
         while limit is None or revision < limit:
@@ -30,6 +28,7 @@ async def run_agent_turns[T](
                 return result
             revision += 1
     finally:
+        session.release_grant()
         session.active = False
 
 

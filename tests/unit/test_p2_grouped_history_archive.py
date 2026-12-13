@@ -406,3 +406,38 @@ def test_grouped_refuses_a_quoted_secret_after_json_decoding(tmp_path):
     body = proposal(args=r'"fixtur\u0065-api-key"')
     assert append(archive, "assistant_received", body) == {"status": "SENSITIVE_CONTENT"}
     assert not root.exists()
+
+
+
+async def test_role_yield_keeps_actual_frame_addresses_not_the_previous_grant(tmp_path):
+    from anthill.host.loop import run_agent_turns
+    from anthill.host.session import RoleSession
+    from anthill.host.structured import NativeHistoryBatch
+
+    general, verifier = RoleSession(), RoleSession()
+    root = tmp_path / "session"
+    archive = make(root)
+    private_text = "private outcome from earlier authorization"
+    pair = proposal(), tool(status="REJECTED", reason=private_text)
+    grant = NativeHistoryBatch("r1", pair, lambda: None, actor=ACTOR)
+
+    async def first(_):
+        for kind, frame in zip(("assistant_received", "tool_outcome"), pair, strict=True):
+            pointer = append(archive, kind, frame)
+            general.remember(kind, "r1", frame, pointer, actor=ACTOR)
+        general.native_history.append(grant)
+        raise TimeoutError
+
+    async def next_request(_):
+        assert not general.native_history and not verifier.records
+        assert general.project()["prior_role_interactions"] == ({"tool": "look", "status": "REJECTED"},)
+        assert private_text not in repr(general.project())
+        records = general.records[ACTOR, "r1"]
+        assert [kind for kind, _ in records] == ["assistant_received", "tool_outcome"]
+        assert [read_grouped_interaction_frame(root, CASE, ACTOR, role=ROLE, record_ref=ptr)["payload"]
+                for _, ptr in records] == list(pair)
+        return "verified"
+
+    with pytest.raises(TimeoutError):
+        await run_agent_turns(general, first)
+    assert await run_agent_turns(general, next_request) == "verified"

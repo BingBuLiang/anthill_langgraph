@@ -55,7 +55,6 @@ from anthill.contracts.paths import PathQuery, PathResult
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 from anthill.host.native_tools import compact_schema, project_topology_material, project_workbench
-from anthill.host.structured import NativeHistoryBatch
 from anthill.contracts.scopes import InvestigationScope
 from anthill.communication.messages import HandoffEnvelope
 from anthill.contracts.scoping import (
@@ -85,7 +84,6 @@ class DiagnosisContextProjector:
     general_scoping: ScopingResult | None = None
     model_snapshot: tuple[int, int, str] | None = None
     model_context: ContextPack | None = None
-    history_for_recall: Callable[[], tuple[NativeHistoryBatch, ...]] = tuple
 
     def topology_sources(
         self, permitted: Callable[[ObservationRecord], bool] | None, role_access: EvidenceAccess | None,
@@ -286,7 +284,7 @@ class DiagnosisContextProjector:
         access = self.session.access
         if access is None:
             return False
-        for batch in self.history_for_recall():
+        for batch in self.session.roles["diagnosis.general"].native_history:
             if (batch.actor != access.actor or batch.invocation != commit.get("invocation")
                     or batch.authorize is None):
                 continue
@@ -380,7 +378,7 @@ class DiagnosisContextProjector:
         session = self.session
         if session.access is None:
             return
-        for batch in self.history_for_recall():
+        for batch in self.session.roles["diagnosis.general"].native_history:
             if batch.actor != session.access.actor or batch.authorize is None:
                 continue
             if invocation and batch.invocation != invocation:

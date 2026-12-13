@@ -168,7 +168,6 @@ class ModelVerificationPlanner:
         self._bind_history = bind_history
         self._detached_feedback = detached_feedback
         self._archive_failure: ModelCallFailed | None = None
-        self._history: list[NativeHistoryBatch] = []
         self._dependencies: dict[str, dict[tuple[str, str], Callable[[], None]]] = {}
         self._current: tuple[dict, ...] = ()
         self._current_invocation: str | None = None
@@ -191,7 +190,7 @@ class ModelVerificationPlanner:
             return {}
         record = (self._archive.append(kind, binding, payload) if self._archive is not None
                   else {"status": "UNAVAILABLE"})
-        self.role_session.remember(kind, invocation, payload, record)
+        self.role_session.remember(kind, invocation, payload, record, actor=self._actor)
         self._record("verification_interaction_" + kind, {**binding, "record": record})
         if record["status"] not in {"SAVED", "SAVED_WITH_OMISSION"}:
             raise self._fail_archive()
@@ -498,7 +497,7 @@ class ModelVerificationPlanner:
                                 {"history_assistant": frames[0]}, results,
                             )
                         self._dependencies[previous_invocation] = dependencies
-                        self._history.append(NativeHistoryBatch(
+                        self.role_session.native_history.append(NativeHistoryBatch(
                             previous_invocation, frames,
                             lambda: self._verify_dependencies(dependencies), actor=self._actor,
                         ))
@@ -519,7 +518,7 @@ class ModelVerificationPlanner:
                     prepare=project_evidence if self._evidence_prepare is not None else None,
                     authorize_wire=self._check_dispatch, annotate=self._annotate_wire,
                     validate_material=self._authorize_wire_material,
-                    actor=self._actor, history=tuple(self._history),
+                    actor=self._actor, history=tuple(self.role_session.native_history),
                     current_tool_ids=tuple(row["tool_call_id"] for row in previous[1:]),
                     authorize_current=lambda: self._verify_dependencies(previous_dependencies),
                     on_response=on_response, on_sent=on_sent,

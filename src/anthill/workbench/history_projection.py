@@ -117,3 +117,12 @@ def scan_projected_sources(
                      graph=graph or (host and key == "cognition_graph"))
 
     scan(value, host=host)
+
+
+
+def prior_role_interactions(interactions: list[dict]) -> tuple[dict, ...]:
+    """Project the existing bounded summary without raw text, receipts or earlier grants."""
+    return tuple(
+        {k: row[k] for k in ("tool", "status", "executed", "code", "committed") if k in row}
+        for row in interactions[-16:]
+    )
