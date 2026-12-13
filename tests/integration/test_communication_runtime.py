@@ -214,6 +214,32 @@ async def test_t01_t04_t05_same_worker_three_requests_one_persistent_history(sto
         assert {m["receiver"] for m in reports} == {"origin"}
 
 
+async def test_handoff_without_wait_suspends_sender_until_followup_request(store):
+    async def respond(ctx, n, wire):
+        if ctx["capability"] == "origin":
+            if n == 1:
+                return [handoff("worker")]
+            assert n == 2 and ctx["owner"] == "worker"
+            [request] = inbound(ctx)
+            [previous] = ctx["workbench"]["feedback"]
+            assert previous["name"] == "handoff" and previous["outcome"] == "ACCEPTED"
+            return [report(request), WAIT]
+        if n == 1:
+            with store.transaction(write=False) as tx:
+                sender = tx.instances(CASE)["origin"]
+                assert sender["status"] == "SUSPENDED" and sender["turn"] is None
+            return [ask("origin", refs=["record@1"]), WAIT]
+        return [WAIT]
+
+    _, wires = await run(store, respond)
+    original = [w for w in wires if w["capability"] == "origin"]
+    assert len(original) == 2 and original[0]["instance_handle"] == original[1]["instance_handle"]
+    [request] = messages(wires, "REQUEST")
+    [answer] = messages(wires, "REPORT")
+    assert request["references"] == ["record@1"]
+    assert answer["request_id"] == request["message_id"] and answer["receiver"] == "worker"
+
+
 async def test_t02_t03_t09_t33_t38_handoff_retains_the_original_caller(store):
     original_ref = []
 

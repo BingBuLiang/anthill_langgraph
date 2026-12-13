@@ -341,9 +341,14 @@ def scoped_vrrp_runtime(
 ) -> Iterator[tuple[ObjectRef, dict[str, JsonValue], tuple[ByteRange, ...]]]:
     """Read a complete positive verbose VRRP block inside cited stdout, never a RIB."""
     if (
-        vrp_stdout(observation) != stdout or observation.request is None
+        observation.request is None or not observation.matches_request(observation.request)
+        or observation.operation != READ_CLI or observation.payload.get("platform") not in {PLATFORM, "ctbench-display"}
         or observation.request.args.get("command") != "display vrrp verbose"
-        or not 0 <= start < end <= stdout.captured_bytes or len(data) != end - start
+        or observation.payload.get("executed_command") != "display vrrp verbose"
+        or observation.status != "SUCCEEDED" or observation.error_code is not None or observation.truncated
+        or observation.raw_archive_status != "AVAILABLE" or stdout not in observation.raw_output_refs
+        or stdout.stream != "stdout" or stdout.capture_complete is not True or stdout.truncated
+        or not 0 <= start < end <= stdout.captured_bytes <= _MAX_STDOUT or len(data) != end - start
     ):
         return
     lines: list[Line] = []

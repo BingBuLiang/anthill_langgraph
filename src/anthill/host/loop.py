@@ -167,6 +167,7 @@ async def _turn(
         _, message, _ = tx.turn(case_id, turn)
         _, limits = tx.execution(case_id)
     wait = not message["tool_calls"]
+    handed_off = False
     finish_rejected = False
     for ordinal in range(len(message["tool_calls"])):
         with store.transaction() as tx:
@@ -199,8 +200,11 @@ async def _turn(
             if event is None:
                 break
         wait |= event["name"] == "wait" and event["outcome"] == "ACCEPTED"
+        handed_off |= event["name"] == "handoff" and event["outcome"] == "ACCEPTED"
         finish_rejected |= event["name"] == "finish" and event["outcome"] == "REJECTED"
     with store.transaction() as tx:
+        if handed_off and not any(actor in pair for pair in tx.relations(case_id).values()):
+            wait = True
         if wait and not finish_rejected and not tx.pending(case_id, actor):
             tx.change_status(case_id, actor, "RUNNING", "SUSPENDED")
         tx.end_turn(case_id, turn)

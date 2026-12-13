@@ -38,6 +38,22 @@ def delivered_requests(tx, case_id, actor):
     }
 
 
+def previous_structural_rejections(history):
+    """Read rejected items from the latest prior assertion batch in this role's history."""
+    for reply, events in reversed(history):
+        for call, event in reversed(list(zip(reply.get("tool_calls", ()), events))):
+            if event["name"] != "assert_structure":
+                continue
+            result = event.get("result") or {}
+            rows = result.get("assertions", ())
+            if not isinstance(rows, list):
+                return set()
+            proposals = loads(call["function"]["arguments"]).get("assertions", ())
+            return {dumps(proposal, sort_keys=True) for proposal, row in zip(proposals, rows)
+                    if row["outcome"] not in {"WRITTEN", "ALREADY_EXISTS"}}
+    return set()
+
+
 def repetition_feedback(history, basis, previous_basis, *, role, is_owner, has_request):
     """Compare the latest three consecutive actions within one unchanged invocation basis."""
     recent = []
@@ -85,7 +101,7 @@ def repetition_feedback(history, basis, previous_basis, *, role, is_owner, has_r
                 "material_ref", "observation_id", "stream", "start_byte", "end_byte",
             ))
         elif isinstance(result, dict):
-            incidental = {"reused", "reused_result", "_archive_stamp"}
+            incidental = {"reused", "reused_result", "_archive_stamp", "retry_guidance"}
             if name in {"read_cli", "read_network"}:
                 incidental.update({"request", "adapter_calls", "physical_reads"})
                 if result.get("material_ref"):

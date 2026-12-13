@@ -16,7 +16,7 @@ from anthill.case.decision import candidate_for, propose_result
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.capture import capture_within_projection
 from anthill.host.budget import reservation_key
-from anthill.host.history import delivered_messages, delivered_requests, material_delivered, raw_span_visible
+from anthill.host.history import delivered_messages, delivered_requests, material_delivered, previous_structural_rejections, raw_span_visible
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.excerpts import EvidenceSpan
 from anthill.evidence.interpreter import ObservationInterpreter
@@ -71,7 +71,7 @@ from anthill.topology.updates import (
     DirectedRemovals, MAX_STRUCTURAL_RESULT_BYTES,
     ScopingStructuralAssertions,
     StructuralAssertionArguments,
-    validate_structural_assertion,
+    structural_schema_feedback, validate_structural_assertion,
 )
 from anthill.topology.versions import topology_rows, topology_version
 
@@ -910,7 +910,8 @@ def runtime_hooks(
         context = tx.instances(case_id)[actor]
         invocation = context["turn"]
         _, reply, _ = tx.turn(case_id, invocation)
-        call_id = reply["tool_calls"][len(tx.actions(case_id, invocation))]["id"]
+        current_actions = tx.actions(case_id, invocation)
+        call_id = reply["tool_calls"][len(current_actions)]["id"]
         requests = delivered_requests(tx, case_id, actor) & tx.relations(case_id).keys()
         request = next(iter(requests)) if len(requests) == 1 else None
         captures = {}
@@ -1059,13 +1060,25 @@ def runtime_hooks(
         for index, proposal in enumerate(action.assertions):
             try:
                 item = validate_structural_assertion(proposal)
-            except ValueError:
-                results.append({"outcome": "INVALID_ARGUMENTS", "code": "STRUCTURAL_SCHEMA"})
+            except ValueError as exc:
+                results.append(structural_schema_feedback(exc, proposal))
             else:
                 results.append(evaluate(item, index))
         written = sum(row["outcome"] in {"WRITTEN", "ALREADY_EXISTS"} for row in results)
         status = "COMPLETED" if written == len(results) else "PARTIAL" if written else "REJECTED"
         result = {"status": status, "assertions": results}
+        if written < len(results):
+            prior = previous_structural_rejections(
+                [*tx.history(case_id, actor), (reply, current_actions)],
+            )
+            if any(dumps(proposal, sort_keys=True) in prior and
+                   row["outcome"] not in {"WRITTEN", "ALREADY_EXISTS"}
+                   for proposal, row in zip(action.assertions, results, strict=True)):
+                result["retry_guidance"] = (
+                    "This assertion was rejected again without changes. Do not resubmit it as-is. "
+                    "Correct the indicated field or source; if it cannot be represented, pass the "
+                    "finding and its authorized evidence via HANDOFF or REPORT when appropriate."
+                )
         if len(dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) > MAX_STRUCTURAL_RESULT_BYTES:
             raise ContractViolation("STRUCTURAL_RESULT_LIMIT")
         return result
@@ -1123,7 +1136,10 @@ def runtime_hooks(
         ("assert_structure", _tool(
             "assert_structure", ScopingStructuralAssertions | DirectedRemovals, assert_structure,
             "Add missing structure supported by delivered sources. Name a device, visible node or network "
-            "object and cite its basis_refs. For a link supply both relation and target.",
+            "object and cite its basis_refs. For a link use lowercase relation and an explicit target. "
+            "Example: 'DEVICE interface Vlanif100 vrrp 6 ipv4' -> 'DEVICE interface Vlanif100' "
+            "with vrrp_instance_on_interface and a current delivered observation of that binding. "
+            "Submit properties on their owning object separately.",
             menu_model=StructuralAssertionArguments,
         )),
         ("load_skill", _tool(

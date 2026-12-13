@@ -16,12 +16,14 @@ from anthill.evidence.observation_records import ObservationRecord
 from anthill.topology.relations import (
     NetworkRelationType, OpenTopologyObject, OpenTopologyRelation, RelationOrigin,
     TopologyNode, TopologyObjectRef, TopologyProducer,
-    TopologySource, topology_domain_label,
+    RELATION_SPECS, TopologySource, require_relation_endpoints, topology_domain_label,
 )
 from anthill.topology.updates import StructuralAssertion
 from anthill.evidence.citations import Window, source_lines
 from anthill.evidence.records import EvidenceRecord
+from anthill.network.cli_topology import source_locator
 from anthill.network.structural_fields import vrrp_identity
+from anthill.network.vrp_topology import scoped_vrrp_runtime, vrp_evidence_fact, vrp_facts, vrp_stdout
 from anthill.topology.pool import TopologyPool, canonical_object, semantic_attributes, update_attributes
 from anthill.network.objects import IncompleteObjectIdentity
 from anthill.topology.query import material_anchor, object_within_devices
@@ -53,6 +55,12 @@ def _token(text: str, value: str) -> bool:
 
 def _locator(subject: str) -> TopologyObjectRef:
     """Resolve explicit network names only. Never infer an owner from a substring."""
+    if match := re.fullmatch(r"([A-Za-z0-9_.-]+):([^:\s]+)(?::VRID(\d+))?", subject, re.I):
+        device, interface, vrid = match.groups()
+        if vrid is not None:
+            return _vrrp_locator(interface, {"device": device, "vrid": vrid})
+        return canonical_object(ObjectRef(object_type=ObjectType.INTERFACE,
+                                          identity={"device": device, "name": interface}))
     parts = subject.split()
     device = parts[0]
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", device):
@@ -171,7 +179,9 @@ def locate_assertion_subjects(
             if value.startswith("topology:"):
                 return "Use an exact current node reference from a topology query, not an edge or stale version."
             return ("Use a device, a uniquely visible 'DEVICE OBJECT_NAME', or an explicit "
-                    "'DEVICE OBJECT_TYPE OBJECT_NAME' (for example, 'DEVICE interface Vlanif100').")
+                    "'DEVICE OBJECT_TYPE OBJECT_NAME' (for example, 'DEVICE interface Vlanif100'). "
+                    "For VRRP use 'DEVICE interface Vlanif100 vrrp 6 ipv4', or 'DEVICE:Vlanif100:VRID6' "
+                    "with a source identifying a unique instance.")
         return ("An address or prefix alone does not identify a topology object. "
                 "A missing route is a statement about a scoped routing table, not a link to a prefix. "
                 "Keep it as an observation or unresolved finding if it cannot be represented here.")
@@ -204,17 +214,13 @@ def stage_structural_assertion(
 
     Agent properties are namespaced separately from parser-owned attributes.
     Canonical route/identity-binding edges remain the deterministic producers'
-    responsibility. The source origin is always AGENT_PROPOSED.
+    responsibility. Typed bindings need exact positive material. New Agent
+    writes retain AGENT_PROPOSED provenance.
     """
     if original.case_id != graph.case_id:
         raise ContractViolation("TOPOLOGY_CASE_MISMATCH")
     if item.kind == "relation" and right is None:
         return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_EXPLICIT_ENDPOINT_REQUIRED", "target")
-    try:
-        left = canonical_object(left)
-        right = canonical_object(right) if right is not None else None
-    except (ValueError, ContractViolation):
-        return _failure("AMBIGUOUS_SUBJECT", "STRUCTURAL_SUBJECT_UNRESOLVED", "subject")
     endpoints = (left,) if right is None else (left, right)
     owners = {_owner(ref) for ref in endpoints}
     refs = tuple(item.basis_refs)
@@ -238,7 +244,96 @@ def stage_structural_assertion(
             roots[oid].device.upper() == _owner(obj) for oid in snapshots[ref]
         ))
 
+    # Match against cited positive protocol output, not against the proposed
+    # attributes or a substring in an unrelated observation.
+    vrrp: dict[str, set[str]] = {}
+
+    def resolve_vrrp(obj: TopologyObjectRef, field: str) -> TopologyObjectRef | dict[str, JsonValue]:
+        if obj.object_type != ObjectType.VRRP_INSTANCE:
+            return canonical_object(obj)
+        qualifiers = dict(obj.identity)
+        vip = qualifiers.pop("virtual_ip", None)
+        matches: dict[str, ObjectRef] = {}
+
+        def add(observed: ObjectRef, value: JsonValue, ref: str) -> None:
+            if (all(observed.identity.get(k) == v for k, v in qualifiers.items())
+                    and (vip is None or vip == value)):
+                exact = canonical_object(observed)
+                matches[graph.node_id(exact)] = exact
+                vrrp.setdefault(graph.node_id(exact), set()).add(ref)
+
+        for ref in local_basis(obj):
+            for row, raw, start, end, data in windows.get(ref, ()):
+                for observed, values, _ in scoped_vrrp_runtime(row, raw, start, end, data):
+                    add(observed, values.get("virtual_ip"), ref)
+                # Exact parser ranges can fit inside a smaller cited window
+                # without an entire verbose block. Do not parse outside it.
+                if vrp_stdout(row) == raw:
+                    for fact in vrp_facts(row).values():
+                        if (fact.binding == "vrrp_interface" and all(start <= a < b <= end for a, b in fact.ranges)):
+                            add(fact.object, fact.attributes.get("virtual_ip"), ref)
+            if (record := active.get(ref)) is not None:
+                row = roots[record.observation_id]
+                fact = vrp_evidence_fact(record, row, vrp_facts(row))
+                if fact is not None and fact.binding == "vrrp_interface":
+                    add(fact.object, fact.attributes.get("virtual_ip"), ref)
+        if len(matches) == 1:
+            return next(iter(matches.values()))
+        if not matches and {"interface", "vrid", "family"} <= qualifiers.keys() and vip is None:
+            exact = canonical_object(obj)
+            if graph.node_id(exact) in visible_refs:
+                return exact  # Existence only; no binding is proved.
+        return _failure(
+            "AMBIGUOUS_SUBJECT", "STRUCTURAL_VRRP_AMBIGUOUS" if matches else "STRUCTURAL_VRRP_SOURCE_REQUIRED",
+            field, "Use a unique current VRRP instance: DEVICE interface NAME vrrp VRID ipv4|ipv6 "
+            "[vip ADDRESS] [vrf NAME]. Cite positive VRRP output for that device and instance.",
+        )
+
+    located = []
+    for field, obj in zip(("subject", "target"), endpoints):
+        try:
+            candidate = resolve_vrrp(obj, field)
+        except (ValueError, ContractViolation):
+            return _failure("AMBIGUOUS_SUBJECT", "STRUCTURAL_SUBJECT_UNRESOLVED", field)
+        if isinstance(candidate, dict):
+            return candidate
+        located.append(candidate)
+    left, *rest = located
+    right = rest[0] if rest else None
+    endpoints = tuple(located)
+    label = item.relation
+    kind = NetworkRelationType.__members__.get(label.upper()) if label else None
+    if kind in {NetworkRelationType.REFERENCE_BINDING, NetworkRelationType.ROUTE_NEXT_HOP}:
+        return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_USE_OBSERVED_RELATION", "relation",
+                        "Use an existing observation-derived relation for identity binding or a scoped RIB route.")
+    if kind is not None:
+        assert right is not None
+        try:
+            if not isinstance(left, ObjectRef) or not isinstance(right, ObjectRef):
+                raise ValueError("typed relation requires canonical endpoints")
+            require_relation_endpoints(kind, left, right)
+        except ValueError:
+            return _failure("INVALID_RELATION", "STRUCTURAL_RELATION_ENDPOINTS", "relation",
+                            f"Use {kind.value.lower()}: {RELATION_SPECS[kind].endpoint_signature()} "
+                            "(subject to target).")
+        if kind is NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE and (
+            _owner(left) != _owner(right) or left.identity["interface"] != right.identity["name"]
+        ):
+            return _failure("INVALID_RELATION", "STRUCTURAL_VRRP_INTERFACE_MISMATCH", "target",
+                            "The interface must be on the same device and named in the VRRP instance.")
+
+    def cited(source_ref: str) -> bool:
+        if source_ref in refs:
+            return True
+        locator = source_locator(source_ref)
+        return locator is not None and any(
+            (row.observation_id, raw.digest) == locator[:2] and lo <= locator[2] < locator[3] <= hi
+            for ref in refs for row, raw, lo, hi, _ in windows.get(ref, ())
+        )
+
     def mentions(obj: TopologyObjectRef, ref: str) -> bool:
+        if ref in vrrp.get(graph.node_id(obj), ()):
+            return True
         if ref in active and active[ref].fact.get("object") == obj.model_dump(mode="json"):
             return True
         return any(
@@ -268,7 +363,10 @@ def stage_structural_assertion(
         key = draft.node_id(obj)
         if key in visible_refs and key in draft.nodes:
             return draft.nodes[key]
-        basis = tuple(ref for ref in local_basis(obj) if mentions(obj, ref))
+        via_vrrp = vrrp.get(graph.node_id(left), ()) if (
+            kind is NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE and obj == right
+        ) else ()
+        basis = tuple(ref for ref in local_basis(obj) if ref in via_vrrp or mentions(obj, ref))
         if not basis:
             return None
         return draft.put_node(obj, source(basis))
@@ -277,58 +375,57 @@ def stage_structural_assertion(
         return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_REASON_REQUIRED", "reason")
     if any(key in _RESERVED_ATTRIBUTES or ":" in key for key in (item.attributes or {})):
         return _failure("INVALID_ARGUMENTS", "STRUCTURAL_ATTRIBUTE_RESERVED", "attributes")
+    if item.attributes and kind is not None:
+        return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_TYPED_EDGE_ATTRIBUTES", "attributes",
+                        "Submit the typed link without attributes. Submit sourced properties separately "
+                        "on the object they describe.")
     try:
+        if kind is not None:
+            assert right is not None
+            left_id, right_id = graph.node_id(left), graph.node_id(right)
+            existing = graph.edges.get(graph.edge_id(kind, left_id, right_id))
+            if existing and any(
+                support.origin is RelationOrigin.OBSERVATION_DERIVED and all(map(cited, support.refs))
+                for support in existing.sources
+            ):
+                return {"status": "NO_CHANGE", "topology_refs": [existing.id], "changed_refs": [],
+                        "basis_indices": list(range(len(refs)))}
+            if kind is not NetworkRelationType.VRRP_INSTANCE_ON_INTERFACE or not vrrp.get(left_id):
+                return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_USE_OPEN_RELATION", "basis_refs",
+                                "Cite current material establishing this exact typed relationship, "
+                                "not just its endpoints. Use a descriptive open relation for interpretation.")
+
         lnode = ensure(left)
         if lnode is None:
             return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_SUBJECT_NOT_ESTABLISHED", "subject")
         entity = lnode
         if item.kind == "relation":
-            assert right is not None and item.relation is not None
+            assert right is not None and label is not None
             rnode = ensure(right)
             if rnode is None:
                 return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_ENDPOINT_NOT_ESTABLISHED", "target")
-            if not any(mentions(left, ref) or mentions(right, ref) for ref in refs):
-                return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_RELATION_LINK_REQUIRED", "basis_refs")
-            # A local capture may explicitly name a visible remote endpoint
-            # (for example an LLDP row). Do not require a second device read
-            # merely because the proposal spans devices. An IP alone cannot
-            # identify a remote owner; exact owner and object name are needed.
-            def relation_mentions(obj: TopologyObjectRef, ref: str) -> bool:
-                if mentions(obj, ref):
-                    return True
-                if draft.node_id(obj) not in visible_refs:
-                    return False
-                return any(
-                    window[0].observation_id in snapshots[ref] and any(
-                        _token(line, _owner(obj)) and _mentions(obj, line, existence=False)
-                        for line in source_lines(window)
-                    ) for window in windows.get(ref, ())
-                )
-
-            if _owner(left) != _owner(right) and not all(
-                any(relation_mentions(obj, ref) for ref in refs) for obj in endpoints
-            ):
-                return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_RELATION_SOURCE_SCOPE", "basis_refs")
-            label = topology_domain_label(item.relation)
-            if label in _NON_RELATIONS or lnode.id == rnode.id:
-                return _failure("INVALID_RELATION", "STRUCTURAL_RELATION_UNSPECIFIC", "relation")
-            kind = NetworkRelationType.__members__.get(label.upper())
-            if kind is NetworkRelationType.REPORTED_CONNECTIVITY:
-                entity = draft.put_edge(kind, lnode.id, rnode.id, source(refs))
-            elif kind is not None:
-                # Do not create typed, algorithm-consumed facts from an LLM
-                # assertion. Reuse an existing independently derived edge.
-                if kind in {NetworkRelationType.REFERENCE_BINDING, NetworkRelationType.ROUTE_NEXT_HOP}:
-                    return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_USE_OBSERVED_RELATION", "relation")
-                key = draft.edge_id(kind, lnode.id, rnode.id)
-                existing = draft.edges.get(key)
-                if key not in visible_refs or existing is None or not any(
-                    support.origin is RelationOrigin.OBSERVATION_DERIVED for support in existing.sources
-                ):
-                    return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_USE_OPEN_RELATION", "relation",
-                                    "Use a descriptive open relation for an Agent interpretation.")
-                entity = existing
+            if kind is not None:  # Exact positive VRRP evidence was checked above.
+                entity = draft.put_edge(kind, lnode.id, rnode.id, source(vrrp[lnode.id]))
             else:
+                if not any(mentions(left, ref) or mentions(right, ref) for ref in refs):
+                    return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_RELATION_LINK_REQUIRED", "basis_refs")
+                # A local capture may explicitly identify a visible remote endpoint.
+                def relation_mentions(obj: TopologyObjectRef, ref: str) -> bool:
+                    return mentions(obj, ref) or (
+                        draft.node_id(obj) in visible_refs and any(
+                            window[0].observation_id in snapshots[ref] and any(
+                                _token(line, _owner(obj)) and _mentions(obj, line, existence=False)
+                                for line in source_lines(window)
+                            ) for window in windows.get(ref, ())
+                        )
+                    )
+
+                if _owner(left) != _owner(right) and not all(
+                    any(relation_mentions(obj, ref) for ref in refs) for obj in endpoints
+                ):
+                    return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_RELATION_SOURCE_SCOPE", "basis_refs")
+                if label in _NON_RELATIONS or lnode.id == rnode.id:
+                    return _failure("INVALID_RELATION", "STRUCTURAL_RELATION_UNSPECIFIC", "relation")
                 scope = left.scope if isinstance(left, OpenTopologyObject) else {}
                 other = right.scope if isinstance(right, OpenTopologyObject) else {}
                 if any(scope[key] != other[key] for key in scope.keys() & other.keys()):

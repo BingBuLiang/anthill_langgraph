@@ -9,6 +9,7 @@ from pydantic import (
     FiniteFloat,
     JsonValue,
     TypeAdapter,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -102,7 +103,10 @@ class StructuralAssertion(_AssertionModel):
 
     subject: _Text = Field(description="Device, visible node, or device and named network object.")
     attributes: _Attributes | None = None
-    relation: _Label | None = None
+    relation: _Label | None = Field(default=None, description=(
+        "Lowercase snake_case. For vrrp_instance_on_interface, use the VRRP instance as "
+        "subject and its owning interface as target. Cite evidence of that exact binding."
+    ))
     target: _Text | None = None
     basis_refs: Annotated[list[_Ref], Field(min_length=1, max_length=8)]
     reason: _Text | None = None
@@ -168,3 +172,34 @@ _MAX_ITEM = TypeAdapter(Annotated[JsonValue, AfterValidator(_check_item_size)])
 def validate_structural_assertion(item: JsonValue) -> StructuralAssertion:
     """Bind one assertion without coupling its validation to any sibling item."""
     return _ASSERTION_ITEM.validate_python(_MAX_ITEM.validate_python(item))
+
+
+def structural_schema_feedback(error: ValueError, proposal: JsonValue) -> dict[str, JsonValue]:
+    """Return an actionable first error without reflecting inputs or arbitrary field names."""
+    field = "assertion"
+    detail = "Use an assertion object under 12 KiB of compact UTF-8 JSON."
+    if isinstance(error, ValidationError):
+        issue = error.errors(include_input=False, include_context=False, include_url=False)[0]
+        head = issue["loc"][0] if issue["loc"] else None
+        hints = {
+            "subject": "Use a device, current topology node ref or 'DEVICE OBJECT_TYPE OBJECT_NAME'.",
+            "target": "Use a device or an explicitly named/current topology node; supply relation too.",
+            "relation": "Use lowercase snake_case: ^[a-z][a-z0-9_]*$ (up to 64 characters), "
+                        "for example vrrp_instance_on_interface. Supply target too.",
+            "basis_refs": "Supply 1–8 distinct, current delivered evidence references as a JSON list.",
+            "attributes": "Use a JSON object with 1–8 distinct property names and bounded JSON values.",
+            "reason": "Use nonblank text under 512 UTF-8 bytes, without control characters.",
+        }
+        if head in hints:
+            field, detail = head, hints[head]
+            if issue["type"] == "missing":
+                detail = "Required field. " + detail
+        elif issue["type"] == "extra_forbidden":
+            detail = "Unknown field. Use only subject, target, relation, basis_refs, reason and attributes."
+        elif isinstance(proposal, dict) and bool(proposal.get("relation")) != bool(proposal.get("target")):
+            field = "target" if proposal.get("relation") else "relation"
+            detail = "Supply both relation and target. " + hints[field]
+        elif isinstance(proposal, dict) and isinstance(proposal.get("basis_refs"), list):
+            field, detail = "basis_refs", hints["basis_refs"]
+    return {"outcome": "INVALID_ARGUMENTS", "code": "STRUCTURAL_SCHEMA",
+            "field_path": field, "detail": detail}
