@@ -43,6 +43,23 @@ def response(*actions):
     })
 
 
+def assert_native_history(body, actor, history):
+    """Match each private assistant turn and its ordered results to the completed SQLite turns."""
+    system, *native, user = body["messages"]
+    assert (system["role"], user["role"]) == ("system", "user")
+    assert not json.loads(user["content"])["workbench"].get("native_history")
+    for reply, actions in history:
+        assert reply["role"] == "assistant" and native.pop(0) == reply
+        for call, action in zip(reply["tool_calls"], actions, strict=True):
+            tool = native.pop(0)
+            assert tool["role"] == "tool" and tool["tool_call_id"] == call["id"]
+            event = json.loads(tool["content"])
+            assert event["actor"] == actor and event["name"] == call["function"]["name"]
+            for field in ("turn", "ordinal", "outcome"):
+                assert event[field] == action[field]
+    assert not native
+
+
 async def diagnose(tmp_path, monkeypatch, environment, scenario, mock):
     wires, errors = [], []
 
@@ -116,8 +133,8 @@ async def test_recorded_observation_runs_once_and_remains_authoritative_after_pr
     async def provider(body, ctx):
         actor = ctx["instance_handle"]
         attempts[actor] += 1
-        assert [m["role"] for m in body["messages"]] == ["system", "user"]
         if attempts[actor] == 1:
+            assert [m["role"] for m in body["messages"]] == ["system", "user"]
             return response(("read_cli", {
                 "device": "PE3", "command": "display interface brief",
                 "purpose": "Read local interface status.",
@@ -132,9 +149,12 @@ async def test_recorded_observation_runs_once_and_remains_authoritative_after_pr
         assert observed.device == "PE3"
         ledger = tx.budget(result.case_id)[1]
         assert ledger.used[BudgetResource.NETWORK_READ] == 1
-        assert "PRIVATE_REASONING" not in str(tx.history(
-            result.case_id, wires[-1][1]["instance_handle"],
-        ))
+        body, ctx = wires[-1]
+        actor = ctx["instance_handle"]
+        history = tx.history(result.case_id, actor)
+        assert len(history) == 1 and history[0][1][0]["name"] == "read_cli"
+        assert_native_history(body, actor, history)
+        assert "PRIVATE_REASONING" not in str(history)
     data = recover_diagnosis_trace(store, result.case_id)
     assert data["checkpoint_status"] == "COMPLETE" and data["diagnosis_result"] is None
     assert len(wires) >= 2 and "PRIVATE_REASONING" not in str(wires)

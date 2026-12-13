@@ -11,6 +11,7 @@ from anthill.network.object_ref import ObjectRef
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
+from anthill.topology.versions import topology_version
 
 CAPTURES = ROOT / "CTBench_question/37"
 CORE = "CORE_SW_01"
@@ -86,13 +87,15 @@ async def test_vrrp_selector_preserves_canonical_instance_and_refuses_conflict(
         if stage == 4:
             [feedback] = ctx["workbench"]["feedback"]
             [result] = feedback["result"]["assertions"]
-            if selector == "ipv4":
-                assert result["outcome"] == "ALREADY_EXISTS", result
-            elif selector == "ipv6":
-                assert result["outcome"] == "INSUFFICIENT_BASIS", result
-                assert result["code"] == "STRUCTURAL_SUBJECT_NOT_ESTABLISHED"
-            else:
+            if selector == "ipv6":
+                assert feedback["result"]["status"] == "REJECTED"
                 assert result["outcome"] == "AMBIGUOUS_SUBJECT", result
+                assert result["code"] == "STRUCTURAL_VRRP_SOURCE_REQUIRED"
+                assert not result.get("refs")
+            else:
+                # The cited window identifies exactly one instance, even without a family.
+                assert result["outcome"] == "ALREADY_EXISTS", result
+                assert result["basis_indices"] == [0]
         return response(WAIT)
 
     result, store, _ = await diagnose(
@@ -105,5 +108,14 @@ async def test_vrrp_selector_preserves_canonical_instance_and_refuses_conflict(
             "device": CORE, "interface": INTERFACE, "vrid": "5", "family": "ipv4",
         }))
         assert g.nodes[identifier].attributes["virtual_ip"] == VIP
+        before = turns[2]["workbench"]["source_revision"]["topology"]
+        assert turns[3]["workbench"]["source_revision"]["topology"] == before
+        assert topology_version(g.model_dump(mode="json")) == before
+        if selector != "ipv6":
+            [feedback] = turns[3]["workbench"]["feedback"]
+            assert feedback["result"]["assertions"][0]["refs"] == [identifier]
         [observation] = tx.observations(result.case_id)
+        span = tx.span(result.case_id, refs[0])
+        assert span.observation_id == observation.observation_id
+        assert (span.start_byte, span.end_byte) == (0, len(replay.captures[CLI]))
         assert observation.raw_output_refs[0].digest == sha256(replay.captures[CLI]).hexdigest()

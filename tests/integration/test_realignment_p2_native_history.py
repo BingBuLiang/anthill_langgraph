@@ -2,7 +2,7 @@
 
 from collections import Counter
 
-from test_interaction_c0_native_wire import diagnose, response
+from test_interaction_c0_native_wire import assert_native_history, diagnose, response
 
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.client import HTTPReply
@@ -34,7 +34,6 @@ async def test_actual_sdk_reuse_of_provider_ids_keeps_private_history_and_unique
         counts[actor] += 1
         if ctx["inbound"]:
             assert actor == "diagnosis.scoping"
-            assert [m["role"] for m in body["messages"]] == ["system", "user"]
             if counts[actor] == 2:
                 for event in ctx["events"]:
                     message = event["message"]
@@ -61,8 +60,18 @@ async def test_actual_sdk_reuse_of_provider_ids_keeps_private_history_and_unique
         return response(("wait", {}))
 
     result, store, wires = await diagnose(tmp_path, monkeypatch, environment, scenario, provider)
-    assert len(children) == 2
+    assert len(children) == 2 and "PRIVATE_REASONING" not in str(wires)
     with store.transaction(write=False) as tx:
+        seen = Counter()
+        for body, ctx in wires:
+            if "capability" not in ctx:
+                continue
+            actor = ctx["instance_handle"]
+            prior = tx.history(result.case_id, actor)[:seen[actor]]
+            assert len(prior) == seen[actor]
+            assert_native_history(body, actor, prior)
+            seen[actor] += 1
+        assert seen == counts
         assert not tx.relations(result.case_id)
         ledger = tx.budget(result.case_id)[1]
         assert ledger.used[BudgetResource.LLM_CALL] == len(wires)
