@@ -11,7 +11,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.evidence_access import QueryTopologyAction
@@ -366,3 +366,29 @@ def return_only_input(trigger: ScopingReturnTrigger, *, directed: bool = False) 
 def removal_rejected(feedback: dict) -> None:
     feedback.update(status="REJECTED", knowledge_committed=False,
                     next_actions="Use current delivered material for a visible item, or report the remaining gap.")
+
+
+def assertion_outcome(receipt: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    if isinstance(items := receipt.get("topology_refs"), list):
+        # The wire returns a bounded subject/endpoint set, not the delta.
+        refs = [ref for ref in items if isinstance(ref, str) and ref.startswith("topology:")]
+    else:
+        refs = []
+    status = receipt["status"]
+    if status == "PARTIAL":
+        return {"outcome": status, "refs": refs[:3], "parts": receipt["parts"]}
+    if status not in ("COMMITTED", "NO_CHANGE"):
+        return {"outcome": status, **{
+            name: receipt[name] for name in ("code", "field_path", "detail") if name in receipt
+        }}
+    outcome = "WRITTEN" if status == "COMMITTED" else "ALREADY_EXISTS"
+    result: dict[str, JsonValue] = {"outcome": outcome}
+    if refs:
+        result["refs"] = refs[:3]
+    if outcome == "WRITTEN":
+        result["changes"] = receipt["changes"]
+    if assurance := receipt.get("assurance"):
+        result["assurance"] = assurance
+    if indices := receipt.get("basis_indices"):
+        result["basis_indices"] = indices
+    return result

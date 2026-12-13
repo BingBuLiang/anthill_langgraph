@@ -35,7 +35,9 @@ from anthill.network.cli_policy import cli_admission_issue
 from anthill.evidence.capture import complete_stdout_digest
 from anthill.host.availability import exact_replay_commands, topology_query_stamp
 from anthill.host.diagnosis_session import DiagnosisSession
-from anthill.host.topology_commit import commit_topology_removals
+from anthill.host.structural_batch import apply_assertion_parts
+from anthill.host.topology_commit import commit_structural_assertion, commit_topology_removals
+from anthill.agents.scoping.native_tools import assertion_outcome
 from anthill.network.selectors import observation_target
 from anthill.host.verification_host import VerificationHost
 from anthill.evidence.references import ReferenceIssue
@@ -869,9 +871,6 @@ class _ScopingPass:
     def prepare_assertions(
         self, delivered: Collection[str], invocation: str, tool_call_id: str,
     ) -> Callable[[StructuralAssertion, int], dict[str, JsonValue]]:
-        from anthill.host.topology_commit import commit_structural_assertion
-        from anthill.topology.structural_assertions import independent_assertion_parts
-
         visible = frozenset(self.relation_projection().citation_basis())
         devices = frozenset(self.boundary_devices)
         material_cache: dict = {}
@@ -894,79 +893,11 @@ class _ScopingPass:
                 bind_visible_version=bind_version if access is not None else None,
                 component=component, interface_owner=interface_owner,
             )
-            if isinstance(items := receipt.get("topology_refs"), list):
-                if receipt["status"] == "COMMITTED":
-                    changed = receipt.get("changed_refs")
-                    self.topology_refs.update(
-                        ref for ref in (changed if isinstance(changed, list) else items) if isinstance(ref, str)
-                    )
-                # The wire returns a bounded subject/endpoint set, not the delta.
-                refs = [ref for ref in items if isinstance(ref, str) and ref.startswith("topology:")]
-            else:
-                refs = []
-            status = receipt["status"]
-            if status == "PARTIAL":
-                return {"outcome": status, "refs": refs[:3], "parts": receipt["parts"]}
-            if status not in ("COMMITTED", "NO_CHANGE"):
-                return {"outcome": status, **{
-                    name: receipt[name] for name in ("code", "field_path", "detail") if name in receipt
-                }}
-            outcome = "WRITTEN" if status == "COMMITTED" else "ALREADY_EXISTS"
-            result: dict[str, JsonValue] = {"outcome": outcome}
-            if refs:
-                result["refs"] = refs[:3]
-            if outcome == "WRITTEN":
-                result["changes"] = receipt["changes"]
-            if assurance := receipt.get("assurance"):
-                result["assurance"] = assurance
-            if indices := receipt.get("basis_indices"):
-                result["basis_indices"] = indices
-            return result
+            if receipt["status"] == "COMMITTED":
+                self.topology_refs.update(receipt["changed_refs"])
+            return assertion_outcome(receipt)
 
-        def apply(item: StructuralAssertion, index: int) -> dict[str, JsonValue]:
-            original = evaluate(item, index)
-            if original.get("outcome") not in {
-                "AMBIGUOUS_SUBJECT", "INSUFFICIENT_BASIS", "INVALID_RELATION",
-                "INVALID_ARGUMENTS", "UNSUPPORTED_REPRESENTATION",
-            }:
-                return original
-            if original.get("code") == "STRUCTURAL_SUBJECT_UNRESOLVED" and original.get("field_path") == "subject":
-                return original
-            recovered = evaluate(item, index, component="ROUTE_PARTS") if (
-                item.relation in {"default_route_next_hop", "default_route_via", "route_next_hop", "next_hop_is"}
-                and (item.attributes or {}).keys() >= {"prefix", "next_hop"}
-            ) else None
-            if recovered and recovered.get("outcome") == "PARTIAL":
-                # The report and address are preserved as observations. The
-                # rejected cross-device ownership claim is not mutated.
-                detail = ("Reuse the accepted observations; a RIB report and an interface address "
-                          "do not establish a remote next-hop binding. Cite corroborating adjacency "
-                          "in the same routing context, or leave ownership unresolved.")
-                if any(part.get("fact") == "REMOTE_ADDRESS" and part.get("outcome") == "REJECTED"
-                       for part in recovered["parts"]):
-                    detail += " Cite the delivered remote interface address window for that separate fact."
-                return {**original, **recovered, "detail": detail}
-            parts, refs, changes = [], [], []
-            for fact, projected in independent_assertion_parts(item):
-                part = evaluate(projected, index, component=fact, interface_owner=(
-                    item.subject.strip().upper() if item.kind == "relation" else None
-                ))
-                outcome = part["outcome"]
-                if outcome not in ("WRITTEN", "ALREADY_EXISTS"):
-                    parts.append({"fact": fact, "outcome": "REJECTED", "code": part["code"]})
-                    continue
-                parts.append({"fact": fact, "outcome": outcome, **(
-                    {"basis_indices": part["basis_indices"]} if "basis_indices" in part else {}
-                )})
-                refs.extend(part.get("refs") or ())
-                changes.extend(part.get("changes") or ())
-            if not any(part["outcome"] != "REJECTED" for part in parts):
-                return original
-            return {**original, "outcome": "PARTIAL", "parts": parts,
-                    **({"refs": list(dict.fromkeys(refs))[:3]} if refs else {}),
-                    **({"changes": list(dict.fromkeys(changes))} if changes else {})}
-
-        return apply
+        return partial(apply_assertion_parts, evaluate=evaluate)
 
     def material_refs(self) -> frozenset[str]:
         session = self.runner.session
