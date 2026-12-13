@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from ipaddress import ip_address, ip_network
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Literal
 
 from pydantic import JsonValue
@@ -12,7 +12,7 @@ from pydantic import JsonValue
 from anthill.host.budget import BudgetLedger
 from anthill.entrypoints.intent import derive_network_intents
 from anthill.communication.messages import ScopingRequestPayload
-from anthill.contracts.case import CaseRecord
+from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import (
     CapabilitySummary,
@@ -38,6 +38,7 @@ from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceSpan
+from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import (
     RELATION_SPECS, EndpointRef, OpenTopologyObject, RelationOrigin, RouteNextHopRef, object_fingerprint,
@@ -57,6 +58,7 @@ from anthill.topology.query import (
     select_topology,
     edge_detail,
 )
+from anthill.network.inventory import AttestedInventory
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 # P0-2 按需明细的条目上限：比默认 `limit` 更宽，但仍是有界投影，绝不整块塞进 Pack。
@@ -745,4 +747,81 @@ def diagnosis_focus(
         evidence_detail_ids=tuple(dict.fromkeys(
             ref for ref in scoping_evidence if ref in active_ids and ledger.get(ref) is not None
         )),
+    )
+
+
+def with_investigation_view(
+    result: ContextPack, *, task: TaskContract, scope: InvestigationScope, limit: int,
+    readable: frozenset[str], inventory: AttestedInventory, per_device_platform: Mapping[str, str],
+    supported: frozenset[str] | None, network_views: list[dict[str, JsonValue]],
+    boundary: Collection[str] | None, devices: Collection[str],
+    scoped_read_operations: dict[str, list[str]] | None,
+) -> ContextPack:
+    """Present the supplied role scope. A missing boundary denotes General Diagnosis."""
+    focused_devices = scope.observation_targets
+    visible_devices = (
+        sorted(boundary) if boundary is not None else sorted(
+            readable, key=lambda name: (name not in focused_devices, name),
+        )[:limit]
+    )
+    if boundary is None and supported is not None:
+        allowed = supported & (task.allowed_operations - task.denied_operations)
+        summaries = tuple(row for row in result.available_capabilities if row.operation in allowed)
+        if READ_CLI in allowed:
+            summaries += (CapabilitySummary(operation=READ_CLI,
+                                            required_parameters=("command",)),)
+        result = result.model_copy(update={
+            "available_capabilities": summaries,
+            "capability_transparency": result.capability_transparency.model_copy(update={
+                "adapter_can_read_operations": tuple(sorted(supported)),
+                "policy_allowed_operations": tuple(sorted(allowed)),
+            }),
+        })
+    return result.model_copy(
+        update={
+            "question": task.question,
+            "inventory_devices": tuple(visible_devices) if boundary is None else (),
+            "omitted_inventory_devices": len(readable) - len(visible_devices) if boundary is None else 0,
+            "device_platforms": {
+                name: per_device_platform[name]
+                for name in visible_devices
+                if task.can_read(name) and name in per_device_platform
+            },
+            "device_capabilities": {
+                name: {
+                    op: status.value
+                    for op, status in ops.items()
+                    if op in task.allowed_operations - task.denied_operations
+                }
+                for name, ops in inventory.device_capabilities.items()
+                if name in visible_devices and task.can_read(name)
+            },
+            "authorized_investigation": {
+                "network_view_capabilities": network_views,
+                "readable_devices": sorted(
+                    task.readable_devices - task.denied_read_devices
+                ),
+                "fault_attribution_exclusions": sorted(
+                    task.excluded_fault_targets
+                ),
+                "comparison_only_devices": sorted(
+                    (task.readable_devices - task.denied_read_devices)
+                    & task.excluded_fault_targets
+                ),
+                "investigation_focus_devices": sorted(scope.observation_targets & readable),
+                "attribution_candidate_devices": sorted(
+                    device for device in readable
+                    if task.allows_fault_target(device)
+                ),
+                "allowed_operations": sorted(
+                    task.allowed_operations - task.denied_operations
+                ),
+            }
+            if boundary is None else {
+                "network_read_operations_by_device": scoped_read_operations or {},
+                "seeds": sorted({item.upper() for item in devices} & boundary),
+                "footprint": sorted(scope.observation_targets & boundary),
+                "network_view_capabilities": network_views,
+            },
+        }
     )

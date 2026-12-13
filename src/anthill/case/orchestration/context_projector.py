@@ -5,7 +5,8 @@ from dataclasses import dataclass, field
 
 
 from anthill.communication.messages import ScopingRequestPayload
-from anthill.workbench.context_pack import build_context_pack, diagnosis_focus
+from anthill.workbench.context_pack import build_context_pack, diagnosis_focus, with_investigation_view
+from anthill.workbench.scoping import projected_handoff
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.evidence.selection import context_material_visibility
 from anthill.evidence.topology_sources import topology_source_lookup
@@ -26,10 +27,8 @@ from anthill.workbench.history_projection import recalled_interaction
 from anthill.evidence.references import evidence_pin
 from anthill.topology.versions import topology_ref
 from anthill.contracts.context_pack import (
-    CapabilitySummary,
     ContextPack,
     EpistemicStateSummary,
-    EpochMatch,
 )
 from anthill.contracts.enums import (
     BudgetResource,
@@ -42,7 +41,6 @@ from anthill.contracts.errors import (
 from anthill.contracts.evidence_access import RecallTarget
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.communication.messages import VerificationReport
-from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
 from anthill.workbench.general import general_view, project_verification_reports
@@ -578,129 +576,25 @@ class DiagnosisContextProjector:
             retained_spans=access.spans() if access else (),
             focus=focus,
         )
-        focused_devices = (scope or session.scope).observation_targets
-        visible_devices = (
-            sorted(boundary) if goal else sorted(
-                session.readable_devices(), key=lambda name: (name not in focused_devices, name),
-            )[:focus.max_items]
-        )
-        per_device_platform = self.probe_gw.device_platforms
-        supported = self.probe_gw.supported_operations
-        if goal is None and supported is not None:
-            allowed = supported & (session.case.task.allowed_operations - session.case.task.denied_operations)
-            summaries = tuple(row for row in result.available_capabilities if row.operation in allowed)
-            if READ_CLI in allowed:
-                summaries += (CapabilitySummary(operation=READ_CLI,
-                                                required_parameters=("command",)),)
-            result = result.model_copy(update={
-                "available_capabilities": summaries,
-                "capability_transparency": result.capability_transparency.model_copy(update={
-                    "adapter_can_read_operations": tuple(sorted(supported)),
-                    "policy_allowed_operations": tuple(sorted(allowed)),
-                }),
-            })
-        current_refs = projection.citation_basis()
-        handoff_refs = (
-            set(handoff.topology_refs) & current_refs.keys() if handoff is not None else set()
+        result = with_investigation_view(
+            result, task=session.case.task, scope=scope or session.scope, limit=focus.max_items,
+            readable=session.readable_devices(), inventory=session.inventory,
+            per_device_platform=self.probe_gw.device_platforms, supported=self.probe_gw.supported_operations,
+            network_views=session.network_view_capabilities(permitted),
+            boundary=boundary if goal is not None else None, devices=devices,
+            scoped_read_operations=scoped_read_operations,
         )
         if handoff is not None:
-            # Retain an Initial handoff bundle only while this receiver's current
-            # projection authorizes the relationship and both selected endpoints.
-            for ref in tuple(handoff_refs):
-                if (edge := session.network_context.edges.get(ref)) is not None and (
-                    any(node not in handoff_refs for node in edge.node_refs)
-                ):
-                    handoff_refs.remove(ref)
+            handoff = projected_handoff(
+                handoff, result=result, projection=projection, topology=session.network_context,
+                has_capture=lambda oid: access is not None and access.archived_stdout_hint(
+                    oid, include_incomplete=True,
+                ) is not None,
+            )
         return result.model_copy(
             update={
-                "question": session.case.task.question,
-                "inventory_devices": tuple(visible_devices) if goal is None else (),
-                "omitted_inventory_devices": len(session.readable_devices()) - len(visible_devices) if goal is None else 0,
-                "device_platforms": {
-                    name: per_device_platform[name]
-                    for name in visible_devices
-                    if session.case.task.can_read(name) and name in per_device_platform
-                },
-                "device_capabilities": {
-                    name: {
-                        op: status.value
-                        for op, status in ops.items()
-                        if op
-                        in session.case.task.allowed_operations
-                        - session.case.task.denied_operations
-                    }
-                    for name, ops in session.inventory.device_capabilities.items()
-                    if name in visible_devices and session.case.task.can_read(name)
-                },
                 "epistemic_state": state,
-                "authorized_investigation": {
-                    "network_view_capabilities": session.network_view_capabilities(permitted),
-                    "readable_devices": sorted(
-                        session.case.task.readable_devices - session.case.task.denied_read_devices
-                    ),
-                    "fault_attribution_exclusions": sorted(
-                        session.case.task.excluded_fault_targets
-                    ),
-                    "comparison_only_devices": sorted(
-                        (session.case.task.readable_devices - session.case.task.denied_read_devices)
-                        & session.case.task.excluded_fault_targets
-                    ),
-                    "investigation_focus_devices": sorted(session.scope.observation_targets & session.readable_devices()),
-                    "attribution_candidate_devices": sorted(
-                        device for device in session.readable_devices()
-                        if session.case.task.allows_fault_target(device)
-                    ),
-                    "allowed_operations": sorted(
-                        session.case.task.allowed_operations - session.case.task.denied_operations
-                    ),
-                }
-                if goal is None else {
-                    "network_read_operations_by_device": scoped_read_operations or {},
-                    "seeds": sorted({item.upper() for item in devices} & boundary),
-                    "footprint": sorted((scope or session.scope).observation_targets & boundary),
-                    "network_view_capabilities": session.network_view_capabilities(permitted),
-                },
-                "scoping_result": (
-                    handoff.model_copy(
-                        update={
-                            "topology_refs": tuple(
-                                ref for ref in handoff.topology_refs
-                                if ref in handoff_refs
-                            ),
-                            "observation_refs": tuple(
-                                row.observation_id
-                                for row in result.observation_summary
-                                if row.observation_id in handoff.observation_refs
-                            ),
-                            "scoping_raw_coverage": tuple(
-                                coverage for coverage in handoff.scoping_raw_coverage
-                                if any(
-                                    row.observation_id == coverage.observation_id
-                                    and row.epochs == result.target_epochs
-                                    for row in result.observation_summary
-                                )
-                                and access is not None
-                                and access.archived_stdout_hint(
-                                    coverage.observation_id, include_incomplete=True,
-                                ) is not None
-                            ),
-                            "evidence_refs": tuple(
-                                row.evidence_id
-                                for row in result.evidence_summary
-                                if row.evidence_id in handoff.evidence_refs
-                                and row.active
-                                and row.epoch_match is EpochMatch.MATCH
-                            ),
-                            "span_refs": tuple(
-                                ref
-                                for ref in handoff.span_refs
-                                if any(row.span_id == ref for row in result.retained_spans)
-                            ),
-                        }
-                    )
-                    if handoff is not None
-                    else None
-                ),
+                "scoping_result": handoff,
                 "evidence_access_options": (
                     {
                         "available": True,

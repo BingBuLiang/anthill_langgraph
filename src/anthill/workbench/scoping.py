@@ -1,15 +1,16 @@
 """Project already-visible Scoping materials under the current selection limits."""
 
 from collections import defaultdict, deque
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from re import fullmatch
 
 from anthill.agents.scoping.task_limits import scoping_task_limits
 from anthill.communication.scoping import RESULT_RELATION_LIMIT
 from anthill.contracts.context_pack import ContextPack, EpochMatch
-from anthill.contracts.scoping import ScopingGoal, TopologyEdgeDetail
+from anthill.contracts.scoping import ScopingGoal, ScopingResult, TopologyEdgeDetail
 from anthill.network.cli_topology import source_locator
 from anthill.topology.pool import TopologyPool
+from anthill.topology.query import TopologySelection
 from anthill.topology.versions import present_topology_versions
 from anthill.workbench.projection import compact_schema, project_workbench
 
@@ -259,3 +260,52 @@ def initial_handoff_refs(
                                        devices[ref] not in focus, graph.semantic_key(ref))):
         take((ref,))
     return tuple(selected)
+
+
+def projected_handoff(
+    handoff: ScopingResult, *, result: ContextPack, projection: TopologySelection,
+    topology: TopologyPool, has_capture: Callable[[str], bool],
+) -> ScopingResult:
+    """Keep only current, authorized handoff sources retained in the recipient view."""
+    handoff_refs = set(handoff.topology_refs) & projection.citation_basis().keys()
+    # Retain an Initial handoff bundle only while this receiver's current
+    # projection authorizes the relationship and both selected endpoints.
+    for ref in tuple(handoff_refs):
+        if (edge := topology.edges.get(ref)) is not None and (
+            any(node not in handoff_refs for node in edge.node_refs)
+        ):
+            handoff_refs.remove(ref)
+    return handoff.model_copy(
+        update={
+            "topology_refs": tuple(
+                ref for ref in handoff.topology_refs
+                if ref in handoff_refs
+            ),
+            "observation_refs": tuple(
+                row.observation_id
+                for row in result.observation_summary
+                if row.observation_id in handoff.observation_refs
+            ),
+            "scoping_raw_coverage": tuple(
+                coverage for coverage in handoff.scoping_raw_coverage
+                if any(
+                    row.observation_id == coverage.observation_id
+                    and row.epochs == result.target_epochs
+                    for row in result.observation_summary
+                )
+                and has_capture(coverage.observation_id)
+            ),
+            "evidence_refs": tuple(
+                row.evidence_id
+                for row in result.evidence_summary
+                if row.evidence_id in handoff.evidence_refs
+                and row.active
+                and row.epoch_match is EpochMatch.MATCH
+            ),
+            "span_refs": tuple(
+                ref
+                for ref in handoff.span_refs
+                if any(row.span_id == ref for row in result.retained_spans)
+            ),
+        }
+    )
