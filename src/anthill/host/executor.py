@@ -48,6 +48,7 @@ from anthill.host.report_authority import (
     resolve_target,
 )
 from anthill.host.resources import BudgetResource
+from anthill.host.evidence_access import prepare_archive_search, search_locator_current, verified_restore
 from anthill.host.scope import revise_scope
 from anthill.host.scopes import ScopeExpansionProposal, ScopeExpansionRequest
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
@@ -600,7 +601,8 @@ def runtime_hooks(
             raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
         stream = selection.stream or "stdout"
         ref = next((item for item in row.raw_output_refs if item.stream == stream), None)
-        if ref is None or stream != "stdout" or not ref.captured_bytes:
+        if (ref is None or stream != "stdout" or not ref.captured_bytes
+                or row.status != "SUCCEEDED"):
             raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
         if tx.invalidations(case_id, f"ev:{observation_id}:raw-cli") or any(
             value is not None and row.payload.get(name) != value
@@ -608,6 +610,8 @@ def runtime_hooks(
         ):
             raise PermissionDenied("ARCHIVE_SOURCE_STALE")
         bounds = selection.byte_range or (0, min(ref.captured_bytes, 2048))
+        if bounds[1] > ref.captured_bytes or bounds[1] - bounds[0] > MAX_WINDOW_BYTES:
+            raise ContractViolation("ARCHIVE_RANGE_INVALID")
         if selection.line is not None:
             selectors = dict(line=selection.line, before=selection.before, after=selection.after)
         else:
@@ -615,7 +619,19 @@ def runtime_hooks(
         read_raw_output = store.read_raw_output
         archive = store.raw_outputs(case_id)
         stamp = tuple(archive.archive_stamp(ref.digest, ref.captured_bytes))
-        delivered = material_delivered(tx, case_id, actor)
+
+        def current(fresh):
+            source = fresh.observation(case_id, observation_id)
+            try:
+                unchanged = archive.archive_stamp(ref.digest, ref.captured_bytes) == stamp
+            except ContractViolation:
+                return False
+            return (
+                source == row and _authorize_observation(fresh.get(case_id).task, row)
+                and not fresh.invalidations(case_id, f"ev:{observation_id}:raw-cli")
+                and unchanged
+            )
+
         for _, events in reversed(tx.history(case_id, actor)):
             hit = next((
                 result for event in reversed(events) if event["name"] == "restore_evidence"
@@ -626,7 +642,7 @@ def runtime_hooks(
                     (selection.line is None and (result.get("start_byte"), result.get("end_byte")) == bounds)
                     or (selection.line is not None and result.get("_archive_selectors") == selectors)
                 )
-                and result.get("material_ref") in delivered
+                and result.get("material_ref") and result.get("_archive_digest") == ref.digest
                 and tuple(result.get("_archive_stamp", ())) == stamp
             ), None)
             if hit is None:
@@ -643,17 +659,32 @@ def runtime_hooks(
             def commit_reuse(fresh, value, error):
                 if error:
                     return {"status": error}
-                if (fresh.invalidations(case_id, f"ev:{observation_id}:raw-cli")
-                        or archive.archive_stamp(ref.digest, ref.captured_bytes) != stamp):
+                if not current(fresh):
                     raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
                 return {**value, "reused": True}
 
             return reuse, commit_reuse
         lease = f"archive:{actor}:{uuid4().hex}"
+
+        def new_bytes(current_tx, interval):
+            # Include earlier actions of this still-open turn, even before SDK delivery.
+            restored = [
+                (result["start_byte"], result["end_byte"], "")
+                for event in current_tx.diagnosis_events(case_id)
+                if event["kind"] == "action" and event["actor"] == actor
+                and event["name"] == "restore_evidence" and event["outcome"] == "EXECUTED"
+                and isinstance(result := event.get("result"), dict)
+                and result.get("_archive_digest") == ref.digest
+                and result.get("observation_id") == observation_id and result.get("stream") == stream
+            ]
+            return sum(b - a for a, b in range_gaps(interval, restored))
+
+        upper = (0, ref.captured_bytes) if selection.line is not None else bounds
         quotas = {
             BudgetResource.EVIDENCE_ACCESS: 1, BudgetResource.ARCHIVE_SCAN_BYTES: ref.captured_bytes,
-            BudgetResource.MODEL_RAW_BYTES: min(MAX_WINDOW_BYTES, ref.captured_bytes),
         }
+        if required := min(MAX_WINDOW_BYTES, new_bytes(tx, upper)):
+            quotas[BudgetResource.MODEL_RAW_BYTES] = required
         _reserve(tx, case_id, actor, quotas, lease)
         scanned = 0
 
@@ -670,29 +701,27 @@ def runtime_hooks(
             return value
 
         def commit(fresh, value, error):
-            allowed = value is not None and error is None and not fresh.invalidations(
-                case_id, f"ev:{observation_id}:raw-cli",
-            )
             revision, ledger = fresh.budget(case_id, "execution")
-            presented = 0
-            if allowed and value is not None:
-                prior_windows = _delivered_archive_ranges(fresh, case_id, actor, observation_id, stream, ref.digest)
-                bounds = value.start_byte, value.start_byte + len(value.data)
-                presented = sum(right - left for left, right in range_gaps(bounds, prior_windows))
+
             def settle(raw_bytes):
                 ledger.commit(lease, {
                     BudgetResource.EVIDENCE_ACCESS: 1, BudgetResource.ARCHIVE_SCAN_BYTES: scanned,
-                    BudgetResource.MODEL_RAW_BYTES: raw_bytes,
+                    **({BudgetResource.MODEL_RAW_BYTES: raw_bytes} if raw_bytes else {}),
                 })
                 fresh.replace_budget(case_id, "execution", ledger, expected_revision=revision)
 
-            if not allowed or value is None:
+            if value is None or error or not current(fresh):
                 settle(0)
                 return {"status": error or "ARCHIVE_SOURCE_STALE"}
-            text = value.data.decode("utf-8", errors="replace")
+            try:
+                text = value.data.decode("utf-8")
+            except UnicodeDecodeError:
+                settle(0)
+                return {"status": "FAILED", "reason_code": "ARCHIVE_INVALID_UTF8_RANGE"}
             feedback = {"text": text, "observation_id": observation_id, "stream": stream,
                         "start_byte": value.start_byte, "end_byte": value.start_byte + len(value.data),
-                        "_archive_stamp": list(stamp), "_archive_selectors": selectors}
+                        "_archive_stamp": list(stamp), "_archive_selectors": selectors,
+                        "_archive_digest": ref.digest}
             if len(value.data) <= 2048 and text.encode() == value.data and _substantive_text(text):
                 raw_digest = sha256(value.data).hexdigest()
                 receipt = Receipt(
@@ -717,7 +746,7 @@ def runtime_hooks(
                     feedback["retention"] = "SPAN_RETENTION_LIMIT"
                 else:
                     feedback["material_ref"] = span.span_id
-            settle(presented)
+            settle(new_bytes(fresh, (feedback["start_byte"], feedback["end_byte"])))
             return feedback
         return run, commit
 
@@ -896,7 +925,6 @@ def runtime_hooks(
         return result
 
     def search_archive(tx, case_id, actor, selection):
-        from anthill.host.evidence_access import prepare_archive_search
         return prepare_archive_search(
             tx, case_id, actor, selection, store=store, allow_text=allow_model_raw_output,
             epochs=epochs, reserve=_reserve,
@@ -967,8 +995,9 @@ def _feedback_current(event, material, tx, case_id, structure):
     if event["name"] == "query_topology":
         return result.get("_selection_version") == topology_version(structure)
     if event["name"] == "search_evidence":
-        from anthill.host.evidence_access import search_locator_current
         return search_locator_current(tx, case_id, result)
+    if event["name"] == "restore_evidence" and "text" in result:
+        return verified_restore(tx, case_id, result, material) is not None
     if pin := result.get("material_ref"):
         return material(tx, case_id, pin) == pin
     if "text" in result and "observation_id" in result:
@@ -1004,7 +1033,6 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
                 raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
         for event in context["workbench"].get("feedback", ()):
             if event["name"] == "search_evidence" and isinstance(result := event.get("result"), dict):
-                from anthill.host.evidence_access import search_locator_current
                 if not search_locator_current(tx, case_id, result):
                     raise PermissionDenied("MODEL_INPUT_SEARCH_SOURCE_CHANGED")
         pins = context["workbench"].get("material_refs", ())
@@ -1015,8 +1043,14 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
         history = context["workbench"].get("native_history")
         queries = [row for row in context["workbench"].get("feedback", ())
                    if row["name"] == "query_topology" and "result" in row]
-        if topology_pins or sent_evaluations or catalogs or history or queries:
+        windows = context["workbench"].get("evidence_working_set", ())
+        restored = [row for row in context["workbench"].get("feedback", ())
+                    if row["name"] == "restore_evidence" and "text" in row.get("result", {})]
+        if topology_pins or sent_evaluations or catalogs or history or queries or restored or windows:
             current = project(tx, case_id, actor, tx.history(case_id, actor)) if project else {}
+            if (windows and current.get("evidence_working_set") != windows
+                    or any(row not in current.get("feedback", ()) for row in restored)):
+                raise PermissionDenied("MODEL_INPUT_ARCHIVE_CHANGED")
             if history and current.get("native_history") != history:
                 raise PermissionDenied("MODEL_INPUT_HISTORY_CHANGED")
             if any(row not in current.get("feedback", ()) for row in queries):
@@ -1030,7 +1064,10 @@ def validate_runtime_input(store, case_id, context, resolve, authorize, *, proje
                 raise PermissionDenied("MODEL_INPUT_EVALUATION_AUTHORITY_CHANGED")
         for pin in pins:
             if pin.startswith(("ev:", "span:")):
-                evidence_source(tx, case_id, pin)
+                try:
+                    evidence_source(tx, case_id, pin)
+                except DomainError as exc:
+                    raise PermissionDenied("MODEL_INPUT_EVIDENCE_CHANGED") from exc
             elif pin.startswith(("hyp:", "claim:")) and resolve_target(tx, case_id, pin) != pin:
                 raise PermissionDenied("MODEL_INPUT_TARGET_UNAVAILABLE")
 

@@ -213,3 +213,54 @@ async def test_restore_denial_does_not_publish_or_charge_raw_bytes(tmp_path, mon
         ledger = tx.budget(CASE, "execution")[1]
         assert ledger.used.get(Budget.MODEL_RAW_BYTES, 0) == 0
         assert ledger.used.get(Budget.ARCHIVE_SCAN_BYTES, 0) == (SIZE if failure == "collision" else 0)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("lost_reply", [True, False])
+async def test_recovery_cost_wire_usage_and_receipt_are_independent(tmp_path, monkeypatch, enabled, lost_reply):
+    from anthill.host.decision_sources import material_delivered
+
+    store = SQLiteDomainStore(tmp_path / "confirm.db")
+    replay = Replay()
+    bodies = []
+    pins = []
+
+    def respond(ctx):
+        if len(bodies) == 1:
+            return [READ]
+        if len(bodies) == 2:
+            return [restore(store, (0, 20)), restore(store, (12, SIZE)), restore(store, (0, 20))]
+        if len(bodies) == 3:
+            feedback = ctx["workbench"]["feedback"]
+            assert [item["result"]["text"] for item in feedback] == [
+                MARKER[:20], (MARKER + "\n")[12:], MARKER[:20],
+            ]
+            pins.extend(item["result"]["material_ref"] for item in feedback)
+            assert pins[0] == pins[2] != pins[1]
+            with store.transaction(write=False) as tx:
+                assert tx.budget(CASE, "execution")[1].used[Budget.MODEL_RAW_BYTES] == SIZE
+                assert not material_delivered(tx, CASE, ctx["instance_handle"]).intersection(pins)
+            return [ABSTAIN]
+        return [finish(ctx["workbench"]["feedback"])]
+
+    def reply(ctx, payload):
+        if lost_reply and len(bodies) == 3:
+            payload["choices"] = []
+
+    result, wires = await recorded(store, monkeypatch, replay, respond, submitted=bodies,
+                                    workbench_enabled=enabled, wire_reply=reply)
+    actor = wires[0]["instance_handle"]
+    assert replay.reads == 1 and len(pins) == 3
+    assert result.status == (CaseStatus.STOPPED if lost_reply else CaseStatus.ABSTAINED)
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        assert material_delivered(tx, CASE, actor).intersection(pins) == (set() if lost_reply else set(pins))
+        events = tx.diagnosis_events(CASE)
+        requests = [e["payload"] for e in events if e["kind"] == "provider_request" and e["payload"]["actor"] == actor]
+        responses = [e["payload"] for e in events if e["kind"] == "provider_response" and e["payload"]["actor"] == actor]
+        assert len(requests) == len(bodies) == len(responses) + int(lost_reply)
+        assert [item["message_content_bytes"] for item in requests] == [
+            sum(len((m.get("content") or "").encode()) for m in body["messages"]) for body in bodies
+        ]
+        assert all(item["prompt_tokens"] == 20 for item in responses)
+        assert tx.budget(CASE, "execution")[1].used[Budget.MODEL_RAW_BYTES] == SIZE
+        assert len(tx.spans(CASE)) == 2

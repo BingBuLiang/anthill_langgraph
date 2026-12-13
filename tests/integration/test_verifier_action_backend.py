@@ -70,7 +70,10 @@ async def test_transport_retry_is_metered_and_bounded(monkeypatch):
     with pytest.raises(RuntimeError, match="^PROVIDER_ERROR$"):
         await backend.invoke(roles.get("diagnosis.scoping"), {"instance_handle": "i:scoping"}, WAIT, 1000)
     assert len(attempts) == 1
-    [(kind, payload)] = trace.events
+    [(sent, audit), (kind, payload)] = trace.events
+    assert sent == "provider_request" and audit["request_bytes"] == len(attempts[0].content)
+    assert audit["wire_sha256"] == payload["wire_sha256"]
+    assert "Private transport content" not in str(audit)
     assert kind == "provider_failure" and payload["actor"] == "i:scoping"
     assert "Private transport content" not in str(payload)
 

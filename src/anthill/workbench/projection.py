@@ -1,17 +1,15 @@
 """Final, request-local presentation of Host-checked knowledge and interactions."""
 
-from time import time
 from json import dumps
 from anthill.host.decision_sources import material_delivered
-from anthill.host.evidence_execution import EvidenceAccess
-from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
+from anthill.host.evidence_access import verified_restore
 from anthill.infrastructure.agent_backends.structured_openai import MAX_INPUT_BYTES
 from anthill.evidence.receipts import Receipt
 from anthill.reasoning.graph import EpistemicState
 from anthill.topology.versions import topology_version
 from anthill.workbench.cognition import cognition_view
 from anthill.workbench.context_pack import build_context_pack
-from anthill.workbench.working_set import projection_basis, select_working_set
+from anthill.workbench.working_set import select_working_set
 from copy import deepcopy
 from json import loads
 
@@ -276,19 +274,9 @@ def project_request(messages: list[dict], current: dict) -> list[dict]:
 
 
 
-def project_archive_windows(tx, case_id, actor, history, budget, output, *, store, epochs, material):
-    if store is None:
-        return []
+def project_archive_windows(tx, case_id, actor, history, output, *, epochs, material):
     authorized = material_delivered(tx, case_id, actor)
     case = tx.get(case_id)
-    row = tx.instances(case_id)[actor]
-    access = EvidenceAccess(
-        store=store, case=lambda: case, actor=actor, allow_text=True, budget=budget,
-        trace=DiagnosisTrace(case_id, store), epochs=epochs,
-        remaining_seconds=lambda: row["deadline"] - time(),
-        persist_budget=lambda _: None,
-        raw_turn_bytes=(row.get("limits") or {}).get("model_raw_bytes"),
-    )
     quoted = {}
     for turn, (_, entries) in enumerate(history, 1):
         for action in entries:
@@ -298,22 +286,19 @@ def project_archive_windows(tx, case_id, actor, history, budget, output, *, stor
             pin = result.get("material_ref")
             if not pin or (turn != len(history) and pin not in authorized):
                 continue
-            if material(tx, case_id, pin) != pin:
+            span = verified_restore(tx, case_id, result, material)
+            if span is None:
                 continue
-            span = tx.span(case_id, pin)
             source = tx.observation(case_id, span.observation_id)
             raw = next(item for item in source.raw_output_refs if item.stream == span.stream)
+            observed = tuple(source.payload.get(key) for key in type(epochs).model_fields)
+            match = all(value is not None and value == current
+                        for value, current in zip(observed, epochs.model_dump().values(), strict=True))
             receipt = Receipt(
                 case_id, source.observation_id, span.stream, span.start_byte, span.end_byte,
-                span.blob_digest, span.slice_digest, raw, access.epoch_match(source),
-                access.epoch_snapshot(source)[1], case.task.revision,
+                span.blob_digest, span.slice_digest, raw, "MATCH" if match else "UNKNOWN",
+                observed, case.task.revision,
             )
-            # The tool has already reserved/settled transmission and verified this range.
-            # This temporary projection cache cannot be used as independent delivery authority.
-            access.receipts[span.receipt_id] = receipt
-            access.working_set.access_recency[receipt.locator] = turn
-            if pin in authorized:
-                access.working_set.recent_exploration[receipt.locator] = turn
             window = {
                 **receipt.audit(span.receipt_id), "text": result["text"],
                 "device": source.device, "operation": source.operation,
@@ -322,14 +307,9 @@ def project_archive_windows(tx, case_id, actor, history, budget, output, *, stor
                 "capture_complete": raw.capture_complete,
                 "projection_source": "TOOL_RESULT" if turn == len(history) else "REPROJECT",
             }
-            quoted[pin] = {"operation": "restore", "status": "OK", "windows": [window]}
-    if not quoted:
-        return []
-    access.working_set.sequence = len(history)
-    decision_refs, associated_refs = projection_basis(output)
+            quoted[pin] = receipt, window, turn
     windows = select_working_set(
-        access, list(quoted.values()), decision_refs=decision_refs,
-        associated_refs=associated_refs, current_stdout_only=True,
+        quoted.values(),
         fits=lambda items: len(dumps([output, items], ensure_ascii=False).encode()) <= MAX_INPUT_BYTES,
     )
     for item in windows:
@@ -366,7 +346,9 @@ def project_case(tx, case_id, actor, history, snapshot, budget, *, capabilities,
     for item in graph.get("nodes", ()):
         if "version_ref" in item:
             refs.add(item["version_ref"])
-    windows = project_archive_windows(tx, case_id, actor, history, budget, output, store=store, epochs=epochs, material=material) if allow_raw else []
+    windows = project_archive_windows(
+        tx, case_id, actor, history, output, epochs=epochs, material=material,
+    ) if allow_raw and store is not None else []
     if windows:
         output["evidence_working_set"] = windows
         refs.update(row["evidence_ref"] for row in windows if "evidence_ref" in row)

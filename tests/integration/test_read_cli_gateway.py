@@ -1,4 +1,4 @@
-"""Integration tests for READ_CLI Gateway, Transport, Observation, and EvidenceAccess."""
+"""Integration tests for READ_CLI Gateway, Transport, Observation, and authorized recovery."""
 
 from __future__ import annotations
 
@@ -7,17 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from anthill.host.budget import BudgetLedger
-from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.host.evidence_execution import EvidenceAccess
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.case.records import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
 from anthill.evidence.epochs import ContextEpochs
 from anthill.evidence.status import EvidenceReadStatus, ObservationStatus
 from anthill.host.resources import BudgetResource
-from anthill.agents.inspection import EvidenceAction
-from anthill.evidence.requests import ReadEvidenceAction
 from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
@@ -180,48 +175,27 @@ async def test_read_cli_executes_without_capability_and_produces_raw_evidence(
     assert len(forged_result.records) == 1
     assert "routes" not in forged_result.records[0].fact
 
-    # Commit observation and verify EvidenceAccess works with full P0-C protections
-    with store.transaction(write=True) as tx:
+    from archive_fixture import archive_case
+    from anthill.host.decision_sources import material_delivered
+
+    with store.transaction() as tx:
         tx.append_observation(obs)
-
-    budget = BudgetLedger({
-        BudgetResource.EVIDENCE_ACCESS: 10,
-        BudgetResource.ARCHIVE_SCAN_BYTES: 10000,
-        BudgetResource.MODEL_RAW_BYTES: 10000,
-    })
-    trace = DiagnosisTrace(case.case_id, store=store)
-    access = EvidenceAccess(
-        store=store,
-        case=lambda: case,
-        actor="diagnosis.general",
-        allow_text=True,
-        budget=budget,
-        trace=trace,
-        epochs=ContextEpochs(config_epoch="cfg:1", state_epoch="st:1"),
-        remaining_seconds=lambda: 60.0,
-        persist_budget=lambda _tx: None,
+        tx.append_evidence(result.records[0])
+    _, call, context, actor, _ = archive_case(
+        store, case.case_id, existing=case, epochs=ContextEpochs(config_epoch="cfg:1", state_epoch="st:1"),
     )
-    assert access.execute(
-        EvidenceAction(
-            ReadEvidenceAction(
-                operation="restore",
-                observation_ids=(obs.observation_id,),
-                stream="stdout",
-                line=1,
-            )
-        )
-    ) is True
-    feedback = access.take_feedback()
-    assert feedback is not None
-    access.delivered(feedback, "diagnosis:0")
-    windows = feedback["windows"]
-    assert isinstance(windows, list) and isinstance(windows[0], dict)
-    receipt_id = windows[0]["receipt_id"]
-    assert isinstance(receipt_id, str)
-    assert access.confirmed_stdout_receipt(receipt_id) is not None
+    restored = await call(observation_ids=[obs.observation_id], line=1)
+    assert restored["outcome"] == "EXECUTED", restored
+    window = restored["result"]
+    assert window["text"].strip() == ospf_out
+    assert window["material_ref"] in context()["workbench"]["material_refs"]
+    with store.transaction(write=False) as tx:
+        span = tx.span(case.case_id, window["material_ref"])
+        assert span.observation_id == obs.observation_id and span.stream == "stdout"
+        assert tx.budget(case.case_id, "execution")[1].used[BudgetResource.MODEL_RAW_BYTES] == len(window["text"].encode())
+        assert not material_delivered(tx, case.case_id, actor)
 
 
-@pytest.mark.asyncio
 async def test_business_permissions_do_not_imply_read_cli_and_denials_never_dispatch(
     tmp_path: Path,
 ) -> None:

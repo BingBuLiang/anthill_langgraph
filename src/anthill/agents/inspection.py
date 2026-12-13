@@ -1,9 +1,8 @@
 from typing import Annotated, Literal
 
-from pydantic import Field, RootModel, StringConstraints
+from pydantic import StringConstraints
 
 from anthill.contracts.base import StrictModel
-from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
 
 
 class RecallTarget(StrictModel):
@@ -17,18 +16,3 @@ class RecallEvidenceAction(StrictModel):
     operation: Literal["recall"] = "recall"
     target: RecallTarget
     cursor: Annotated[str, StringConstraints(min_length=32, max_length=32)] | None = None
-
-
-EvidenceActionUnion = Annotated[
-    SearchEvidenceAction
-    | ReadEvidenceAction,
-    Field(discriminator="operation"),
-]
-
-
-class EvidenceAction(RootModel[EvidenceActionUnion]):
-    """Discriminated union of bounded EvidenceAccess operations."""
-
-    @property
-    def operation(self) -> str:
-        return self.root.operation

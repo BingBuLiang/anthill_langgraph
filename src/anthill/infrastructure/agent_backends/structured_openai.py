@@ -171,11 +171,20 @@ class OpenAIStructuredModel:
             wire_context = loads(actual["messages"][-1]["content"])
             if self.validate_input is not None and wire_context.get("instance_handle"):
                 try:
+                    if history:
+                        # The SDK carries native turns separately from the current user envelope.
+                        wire_context["workbench"]["native_history"] = actual["messages"][1:-1]
                     self.validate_input(wire_context)
                 except (ContractViolation, PermissionDenied):
                     raise _unsent("MODEL_WIRE_AUTHORITY_CHANGED") from None
             submitted = wire_context
             binding["wire_sha256"] = sha256(request.content).hexdigest()
+            self._trace.append("provider_request", {
+                **binding, "request_bytes": len(request.content),
+                "message_content_bytes": sum(
+                    len((message.get("content") or "").encode()) for message in actual["messages"]
+                ),
+            })
 
         settings = {}
         if self._thinking is not None:
@@ -211,6 +220,8 @@ class OpenAIStructuredModel:
         choice = response.choices[0]
         tokens = response.usage.total_tokens if response.usage is not None else None
         audit = {**binding, "usage_tokens": tokens, "finish_reason": choice.finish_reason}
+        if response.usage is not None:
+            audit["prompt_tokens"] = response.usage.prompt_tokens
         acknowledged = [
             [item["turn"], item["ordinal"]]
             for item in submitted.get("workbench", {}).get("feedback", ())

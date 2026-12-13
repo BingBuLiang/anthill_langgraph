@@ -93,7 +93,10 @@ async def test_production_sdk_confirms_only_the_exact_serialized_input(monkeypat
     assert len(calls) == 1 and message["tool_calls"][0]["id"] == "offline-call"
     assert set(message) == {"role", "tool_calls"} and "provider-private" not in str(message)
     assert (finish, usage, events, refs) == ("tool_calls", 43, (4,), ("record@1",))
-    [(kind, data)] = trace.events
+    [(sent, request), (kind, data)] = trace.events
+    assert sent == "provider_request" and request["wire_sha256"] == data["wire_sha256"]
+    assert request["request_bytes"] > request["message_content_bytes"] > 0
+    assert data["prompt_tokens"] == 40
     assert kind == "provider_response" and len(data["wire_sha256"]) == 64
     assert KEY not in str(trace.events)
 
@@ -152,7 +155,9 @@ async def test_provider_failure_has_one_call_and_does_not_confirm_or_leak(monkey
     with pytest.raises(RuntimeError, match="^PROVIDER_ERROR$"):
         await model.invoke(definition, {"events": [{"sequence": 8}]}, WAIT, 500)
     assert calls == 1
-    assert [kind for kind, _ in trace.events] == ["provider_failure"]
+    assert [kind for kind, _ in trace.events] == ["provider_request", "provider_failure"]
+    assert trace.events[0][1]["wire_sha256"] == trace.events[1][1]["wire_sha256"]
+    assert "acknowledged_feedback" not in str(trace.events)
     assert "private credentials" not in str(trace.events)
 
 

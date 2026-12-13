@@ -46,7 +46,7 @@ class OfflineEnvironment:
         raise AssertionError("Fixture has no physical gateway")
 
 
-def append_observation(store, fact=FACT):
+def append_observation(store, fact=FACT, *, epochs=None):
     """Only source data is pre-recorded. No request, judgment, subject or receipt is seeded."""
     now = datetime.now(UTC)
     with store.transaction() as tx:
@@ -65,6 +65,7 @@ def append_observation(store, fact=FACT):
             request=request,
             status="SUCCEEDED",
             collected_at=now,
+            payload=epochs or {},
         )
         tx.append_observation(source)
         tx.append_evidence(
@@ -77,7 +78,7 @@ def append_observation(store, fact=FACT):
                 coverage=Coverage(
                     domain="EXAMPLE/state", completeness="COMPLETE", negative_proof="CLOSED_WORLD"
                 ),
-                version=VersionAnchor(observed_at=now),
+                version=VersionAnchor(observed_at=now, **(epochs or {})),
                 origin=EvidenceOrigin.OBSERVED_STATE,
                 parser_version="fixture",
             )

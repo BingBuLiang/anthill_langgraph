@@ -7,6 +7,7 @@ class BudgetResource(StrEnum):
     EVIDENCE_ACCESS = "EVIDENCE_ACCESS"
     ARCHIVE_SCAN_BYTES = "ARCHIVE_SCAN_BYTES"
     MODEL_RAW_BYTES = "MODEL_RAW_BYTES"
+    """成功恢复的新增原文字节，按实例、观测、流、摘要和区间去重。"""
 
     NETWORK_READ = "NETWORK_READ"
     """对网络设备的采集或读取操作次数（网络 I/O 成本）。"""

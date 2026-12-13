@@ -5,29 +5,29 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from anthill.agents.inspection import EvidenceAction
+from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
 from anthill.host.validation import validation_detail
 from anthill.topology.requests import QueryTopologyAction
 
 
-def test_af1_evidence_action_discriminated_union_and_precise_errors():
-    schema = EvidenceAction.model_json_schema()
-    assert schema["oneOf"] and schema["discriminator"]["propertyName"] == "operation"
+def test_af1_registered_archive_schemas_and_precise_errors():
+    schema = ReadEvidenceAction.model_json_schema()
+    assert schema["properties"]["operation"]["const"] == "restore"
     request = {"operation": "restore", "observation_ids": ["obs:1"],
                "stream": "stdout", "byte_range": [0, 800]}
     with pytest.raises(ValidationError) as exc:
-        EvidenceAction.model_validate({**request, "line": 1})
+        ReadEvidenceAction.model_validate({**request, "line": 1})
     [detail] = validation_detail(exc.value, schema, redact_unknown=True)
     assert detail["error_type"] == "evidence_read_window_conflict"
-    assert detail["field_path"] == "restore.byte_range"
+    assert detail["field_path"] == "byte_range"
     assert "byte_range or line" in detail["message"]
 
     token = "private-fixture-value"
     with pytest.raises(ValidationError) as foreign:
-        EvidenceAction.model_validate({**request, "receipt_id": token})
+        ReadEvidenceAction.model_validate({**request, "receipt_id": token})
     [detail] = validation_detail(foreign.value, schema, redact_unknown=True)
     assert detail["error_type"] == "extra_forbidden"
-    assert detail["field_path"].endswith(".<extra>")
+    assert detail["field_path"] == "<extra>"
     assert token not in json.dumps(detail)
     assert "receipt_id" not in json.dumps(detail)
 
@@ -35,7 +35,8 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors():
         {"operation": "search", "observation_ids": ["obs:1"], "stream": "stdout", "query": "fixture"},
         request,
     ):
-        assert EvidenceAction.model_validate(payload).operation == payload["operation"]
+        model = ReadEvidenceAction if payload["operation"] == "restore" else SearchEvidenceAction
+        assert model.model_validate(payload).operation == payload["operation"]
     for payload in (
         {"operation": "query_topology", "mode": "GET_RELATION_DETAIL", "relation_ref": "rel:1"},
         {"operation": "query_topology", "mode": "GET_RELATIONS", "device": "EXAMPLE"},
@@ -45,8 +46,9 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors():
         }},
     ):
         assert QueryTopologyAction.model_validate(payload).operation == payload["operation"]
-        with pytest.raises(ValidationError):
-            EvidenceAction.model_validate(payload)
+        for model in (ReadEvidenceAction, SearchEvidenceAction):
+            with pytest.raises(ValidationError):
+                model.model_validate(payload)
     for payload in (
         {"operation": "inspect", "ref": "span:1"},
         {"operation": "inspect", "ref": "ev:1"},
@@ -54,5 +56,6 @@ def test_af1_evidence_action_discriminated_union_and_precise_errors():
         {"operation": "select_structure"},
         {"operation": "get_cognition_graph"},
     ):
-        with pytest.raises(ValidationError):
-            EvidenceAction.model_validate(payload)
+        for model in (ReadEvidenceAction, SearchEvidenceAction):
+            with pytest.raises(ValidationError):
+                model.model_validate(payload)
