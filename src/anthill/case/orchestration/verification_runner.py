@@ -44,7 +44,7 @@ from anthill.evidence.receipts import (
 from anthill.reasoning.versions import note_cognition_delivery
 from anthill.topology.versions import topology_ref
 from anthill.host.report_authority import applicable_reports, require_report_disclosure_sources
-from anthill.communication.delivery import combine_source_proofs, committed_report, report_ref, report_wire
+from anthill.communication.delivery import combine_source_proofs, replay_verification, report_ref, report_wire
 from anthill.communication.messages import (
     AgentEndpoint, CommunicationAction, CommunicationSourceProof, ReportEnvelope, RequestEnvelope,
     VerificationReportPayload, VerificationRequestPayload, communication_message_id,
@@ -345,31 +345,16 @@ class VerificationRunner:
                 session.case, session.scope, session.general_endpoint, action, "diagnosis.verifier",
                 lookup=tx.communication,
             )
-        request_ref = request.message_id
-        if session.store is None or not isinstance(request.payload, VerificationRequestPayload):
-            raise ContractViolation("VERIFICATION_REPORT_AUTHORITY_UNAVAILABLE")
-        revision = request.payload.diagnosis_revision
-        with session.store.transaction(write=False) as tx:
-            events = tx.diagnosis_events(session.case.case_id)
-            for event in events:
-                pointer = event["payload"]
-                if not isinstance(pointer, dict) or pointer.get("request_ref") != request_ref:
-                    continue
-                if event["kind"] == "verification_report":
-                    report = committed_report(tx, session.case.case_id, pointer)
-                    if not set(report.evidence_refs) <= session.active_evidence_ids():
-                        raise ContractViolation("VERIFICATION_REPORT_STALE")
-                    return report
-                if event["kind"] in {"verification_status", "verification_interrupted"}:
-                    if pointer.get("primitive") != "STATUS" or "report_ref" in pointer:
-                        raise ContractViolation("VERIFICATION_ALREADY_DISPATCHED")
-                    return pointer
-        if any(
-            event["kind"] == "verification_requested" and event["payload"].get("request_ref") == request_ref
-            for event in events
-        ):
-            raise ContractViolation("VERIFICATION_ALREADY_DISPATCHED")
+            if not isinstance(request.payload, VerificationRequestPayload):
+                raise ContractViolation("VERIFICATION_REPORT_AUTHORITY_UNAVAILABLE")
+            request_ref = request.message_id
+            previous = replay_verification(tx, session.case.case_id, request_ref)
+            if previous is not None:
+                if isinstance(previous, VerificationReport) and not set(previous.evidence_refs) <= session.active_evidence_ids():
+                    raise ContractViolation("VERIFICATION_REPORT_STALE")
+                return previous
 
+        revision = request.payload.diagnosis_revision
         session.trace.append("verification_requested", {
             "primitive": "REQUEST", "task_type": "VERIFY", "diagnosis_revision": revision,
             "request_ref": request_ref,

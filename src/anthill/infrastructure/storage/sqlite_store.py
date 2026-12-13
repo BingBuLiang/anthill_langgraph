@@ -565,6 +565,16 @@ class DomainTransaction:
         ).fetchone()
         return loads(row["payload"]) if row is not None else None
 
+    def request_events(self, case_id: str, request_ref: str) -> tuple[dict[str, JsonValue], ...]:
+        """Retrieve only events directly correlated with this request, in commit order."""
+        rows = self._db.execute(
+            """SELECT payload FROM diagnosis_events
+               WHERE case_id = ? AND json_extract(payload, '$.payload.request_ref') = ?
+               ORDER BY sequence""",
+            (case_id, request_ref),
+        )
+        return tuple(loads(row["payload"]) for row in rows)
+
     def diagnosis_events(self, case_id: str) -> tuple[dict[str, JsonValue], ...]:
         rows = self._db.execute(
             "SELECT payload FROM diagnosis_events WHERE case_id = ? ORDER BY sequence",

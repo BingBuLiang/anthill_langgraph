@@ -67,6 +67,27 @@ def committed_report(tx: "DomainTransaction", case_id: str, pointer: dict) -> Ve
         raise ContractViolation("VERIFICATION_REPORT_ENVELOPE_MISMATCH") from exc
 
 
+def replay_verification(
+    tx: "DomainTransaction", case_id: str, request_ref: str,
+) -> VerificationReport | dict | None:
+    """Resolve only a previously committed action. A pending dispatch cannot be retried as new."""
+    pending = False
+    for event in tx.request_events(case_id, request_ref):
+        pointer = event["payload"]
+        if event["kind"] == "verification_report":
+            return committed_report(tx, case_id, pointer)
+        if event["kind"] in {"verification_status", "verification_interrupted"}:
+            if pointer.get("primitive") != "STATUS" or "report_ref" in pointer:
+                raise ContractViolation("VERIFICATION_ALREADY_DISPATCHED")
+            confirmed_status_delivery(pointer, (event,))
+            return pointer
+        if event["kind"] == "verification_requested":
+            pending = True
+    if pending:
+        raise ContractViolation("VERIFICATION_ALREADY_DISPATCHED")
+    return None
+
+
 def report_delivery_digest(report: VerificationReport) -> str:
     return sha256(dumps(report_wire(report), sort_keys=True).encode()).hexdigest()
 

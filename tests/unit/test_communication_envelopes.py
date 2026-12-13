@@ -273,3 +273,26 @@ def test_repeated_scoping_question_uses_action_identity_not_knowledge_or_text(st
         require_scoping_replay_identity(first, first.model_copy(update={"case_revision": 2}))
         with pytest.raises(ContractViolation, match="COMMUNICATION_ACTION_CONFLICT"):
             require_scoping_replay_identity(first, second)
+
+
+def test_verification_replay_only_considers_the_committed_request(store):
+    from anthill.communication.delivery import replay_verification
+
+    pending = {"kind": "verification_requested", "payload": {"request_ref": "request:a"}}
+    status = {
+        "primitive": "STATUS", "case_id": CASE_ID, "request_ref": "request:a",
+        "stop_reason": "BUDGET_EXHAUSTED", "execution_outcome": "BLOCKED",
+    }
+    with store.transaction() as tx:
+        tx.append_diagnosis_event(CASE_ID, 1, pending)
+        with pytest.raises(ContractViolation, match="VERIFICATION_ALREADY_DISPATCHED"):
+            replay_verification(tx, CASE_ID, "request:a")
+        tx.append_diagnosis_event(CASE_ID, 2, {"kind": "verification_status", "payload": status})
+        assert replay_verification(tx, CASE_ID, "request:a") == status
+        assert replay_verification(tx, CASE_ID, "request:b") is None
+        assert replay_verification(tx, "case:other", "request:a") is None
+        tx.append_diagnosis_event(CASE_ID, 3, {
+            "kind": "verification_interrupted", "payload": {"request_ref": "request:b"},
+        })
+        with pytest.raises(ContractViolation, match="VERIFICATION_ALREADY_DISPATCHED"):
+            replay_verification(tx, CASE_ID, "request:b")
