@@ -28,7 +28,7 @@ def persist_initial(
         tx.create_budget(case.case_id, stage, budget)
 
 
-def _persist_material(
+def persist_material(
     tx: DomainTransaction,
     case_id: str,
     ledger: InMemoryEvidenceLedger,
