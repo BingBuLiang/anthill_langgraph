@@ -1,6 +1,6 @@
 """Bind each verification response to its request, action and confirmed delivery."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from hashlib import sha256
 from json import dumps
 from typing import TYPE_CHECKING
@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError
 
 from anthill.communication.messages import (
-    AgentEndpoint, CommunicationSourceProof, ReportEnvelope, RequestEnvelope,
+    AgentEndpoint, CommunicationAction, communication_message_id, CommunicationSourceProof, ReportEnvelope, RequestEnvelope,
     VerificationReport, VerificationReportPayload,
     VerificationRequestPayload,
 )
@@ -197,6 +197,62 @@ def delivered_report_refs(events: Iterable[dict]) -> set[str]:
         if event["kind"] == "verification_report_delivered"
         and event["payload"].get("report_ref")
     }
+
+
+def confirmed_report_deliveries(
+    feedback: object, wire: dict, delivered_feedback: Iterable[object], *,
+    completed_reports: Mapping[str, VerificationReport], events: Iterable[dict],
+    can_disclose: Callable[[VerificationReport], bool], case_id: str, invocation: str,
+) -> Iterator[tuple[dict, str | None]]:
+    """Confirm complete, matching responses, not references from an index or recall."""
+    reported = delivered_report_refs(events)
+    for report in (
+        feedback, *wire.get("verification_reports", ()),
+        *(report for item in delivered_feedback if isinstance(item, dict)
+          for report in item.get("verification_reports", ())),
+    ):
+        if not isinstance(report, dict) or report.get("report_ref") in reported:
+            continue
+        persisted = completed_reports.get(report.get("request_ref"))
+        if (
+            persisted and persisted.case_id == case_id and persisted.report_ref
+            and can_disclose(persisted) and report_matches_delivery(
+                persisted, {key: value for key, value in report.items() if key != "applicable"},
+            )
+        ):
+            record = {
+                "report_ref": persisted.report_ref, "assignment_ref": persisted.assignment_ref,
+                "request_ref": persisted.request_ref, "wire_digest": report_delivery_digest(persisted),
+                "invocation": invocation,
+            }
+            reported.add(persisted.report_ref)
+            ref = None
+            if persisted.native_invocation and persisted.native_call_id:
+                sender = AgentEndpoint(role="diagnosis.verifier")
+                ref = communication_message_id(
+                    "REPORT", case_id, sender, CommunicationAction(
+                        invocation=persisted.native_invocation, call_id=persisted.native_call_id,
+                    ),
+                )
+            yield record, ref
+
+
+def confirmed_status_delivery(feedback: object, events: Iterable[dict]) -> dict | None:
+    """A compact STATUS can acknowledge only a recorded failure or interruption."""
+    if not isinstance(feedback, dict) or feedback.get("primitive") != "STATUS":
+        return None
+    if {"report_ref", "status", "conclusion", "agent_reported"} & feedback.keys():
+        raise ContractViolation("VERIFICATION_STATUS_MISMATCH")
+    keys = ("request_ref", "assignment_ref", "execution_outcome", "stop_reason")
+    identity = {key: feedback[key] for key in keys if key in feedback}
+    if not any(
+        event["kind"] in {"verification_status", "verification_interrupted"}
+        and event["payload"].get("primitive") == "STATUS"
+        and {key: event["payload"][key] for key in keys if key in event["payload"]} == identity
+        for event in events
+    ):
+        raise ContractViolation("VERIFICATION_STATUS_MISMATCH")
+    return identity
 
 
 def combine_source_proofs(proofs: tuple[CommunicationSourceProof, ...]) -> CommunicationSourceProof:

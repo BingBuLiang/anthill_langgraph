@@ -17,7 +17,7 @@ from anthill.communication.messages import (
 )
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.communication.delivery import verify_source_closure
+from anthill.communication.delivery import confirmed_status_delivery, verify_source_closure
 
 CASE_ID = "case:communication"
 GDA = AgentEndpoint(role="diagnosis.general")
@@ -238,3 +238,18 @@ def test_disclosure_closure_verifies_shared_sources_once_and_denies_gaps_and_cyc
     for incomplete in (journal, [*journal, event("shared", "one")]):
         with pytest.raises(PermissionDenied, match="VERIFICATION_REPORT_DISCLOSURE_UNPROVEN"):
             verify_source_closure("root", incomplete, lambda proof: None)
+
+
+def test_status_delivery_is_neither_a_report_nor_an_unrecorded_interruption():
+    identity = dict(request_ref="request:1", assignment_ref="assignment:1",
+                    execution_outcome="PARTIAL", stop_reason="BUDGET_EXHAUSTED")
+    feedback = {"primitive": "STATUS", **identity}
+    events = [{"kind": "verification_interrupted", "payload": {**feedback, "rounds": 2}}]
+    assert confirmed_status_delivery(feedback, events) == identity
+    assert confirmed_status_delivery({"status": "UNDETERMINED"}, events) is None
+    for change in ({"assignment_ref": "assignment:2"}, {"report_ref": "REPORT:fake"},
+                   {"status": "UNDETERMINED"}, {"execution_outcome": "COMPLETED"}):
+        with pytest.raises(ContractViolation, match="VERIFICATION_STATUS_MISMATCH"):
+            confirmed_status_delivery({**feedback, **change}, events)
+    with pytest.raises(ContractViolation, match="VERIFICATION_STATUS_MISMATCH"):
+        confirmed_status_delivery(feedback, [{"kind": "verification_report", "payload": feedback}])

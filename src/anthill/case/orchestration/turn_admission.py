@@ -31,9 +31,8 @@ from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.budget import protected_resources, wire_balance
 from anthill.host.report_authority import require_selected_reports
 from anthill.communication.delivery import (
-    delivered_report_refs,
-    report_delivery_digest,
-    report_matches_delivery,
+    confirmed_report_deliveries,
+    confirmed_status_delivery,
 )
 from anthill.evidence.references import ReferenceIssue
 from anthill.topology.versions import note_topology_delivery
@@ -953,44 +952,17 @@ class TurnAdmissionService:
                 if session.access.delivered_span(row["span_id"], substantive=True)
             )
         report_feedback = payload.get("feedback")
-        reported = delivered_report_refs(session.trace.events)
-        for report in (
-            report_feedback, *wire.get("verification_reports", ()),
-            *(report for item in delivered_feedback if isinstance(item, dict)
-              for report in item.get("verification_reports", ())),
+        status = confirmed_status_delivery(report_feedback, session.trace.events)
+        for record, message_id in confirmed_report_deliveries(
+            report_feedback, wire, delivered_feedback, completed_reports=session.completed_reports,
+            events=session.trace.events, can_disclose=self.projector.can_disclose_report,
+            case_id=session.case.case_id, invocation=invocation,
         ):
-            if not isinstance(report, dict) or report.get("report_ref") in reported:
-                continue
-            persisted = session.completed_reports.get(report.get("request_ref"))
-            if persisted and persisted.report_ref and self.projector.can_disclose_report(persisted) and report_matches_delivery(
-                persisted, {key: value for key, value in report.items() if key != "applicable"},
-            ):
-                session.trace.append("verification_report_delivered", {
-                    "report_ref": persisted.report_ref, "assignment_ref": persisted.assignment_ref,
-                    "request_ref": persisted.request_ref, "wire_digest": report_delivery_digest(persisted),
-                    "invocation": invocation,
-                })
-                reported.add(persisted.report_ref)
-                if persisted.native_invocation and persisted.native_call_id:
-                    sender = AgentEndpoint(role="diagnosis.verifier")
-                    ref = communication_message_id(
-                        "REPORT", session.case.case_id, sender, CommunicationAction(
-                            invocation=persisted.native_invocation, call_id=persisted.native_call_id,
-                        ),
-                    )
-                    if message := session.roles[sender.role].messages.get(ref):
-                        session.roles[message.receiver.role].note_message(message)
-        if isinstance(report_feedback, dict) and report_feedback.get("primitive") == "STATUS":
-            keys = ("request_ref", "assignment_ref", "execution_outcome", "stop_reason")
-            identity = {key: report_feedback[key] for key in keys if key in report_feedback}
-            if not any(
-                event["kind"] in {"verification_status", "verification_interrupted"}
-                and event["payload"].get("primitive") == "STATUS"
-                and {key: event["payload"][key] for key in keys if key in event["payload"]} == identity
-                for event in session.trace.events
-            ):
-                raise ContractViolation("VERIFICATION_STATUS_MISMATCH")
-            session.trace.append("verification_status_delivered", {**identity, "invocation": invocation})
+            session.trace.append("verification_report_delivered", record)
+            if message_id and (message := session.roles["diagnosis.verifier"].messages.get(message_id)):
+                session.roles[message.receiver.role].note_message(message)
+        if status is not None:
+            session.trace.append("verification_status_delivered", {**status, "invocation": invocation})
         session.delivered_material_refs.update(general_basis)
         for item in delivered_feedback:
             if session.access is None or not isinstance(item, dict):
