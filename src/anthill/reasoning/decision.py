@@ -2,19 +2,18 @@
 
 from collections.abc import Callable
 
-from anthill.agents.general_diagnosis.supervisor import (
-    AbstainAction,
-    ConcludeAction,
-    DiagnosisTurn,
-    PartialAction,
-)
 from anthill.communication.delivery import report_fingerprint
 from anthill.contracts.cognition import BoundRef
 from anthill.contracts.diagnosis import (
+    AbstainAction,
+    ConcludeAction,
     DiagnosisDecisionProposal,
     DiagnosisResult,
+    PartialAction,
     SymptomExplanation,
+    TerminalAction,
 )
+from anthill.contracts.enums import DiagnosisDecision
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.references import ReferenceIssue
 from anthill.network.raw_outputs import RawOutputError
@@ -28,12 +27,11 @@ from anthill.topology.versions import topology_ref
 
 
 def evaluate_response(
-    turn: DiagnosisTurn, *, case, state, scope_revision: int, evidence_version: str,
+    action: TerminalAction, *, case, state, scope_revision: int, evidence_version: str,
     reports: dict, delivered: set[str], material: Callable, bind_version: Callable,
     sources: Callable, require_reports: Callable, check_output: Callable, assemble: Callable,
 ) -> tuple[DiagnosisResult | None, dict | None]:
     """Check the argument and its exact version pins without taking a session or writing storage."""
-    action = turn.action
     assert isinstance(action, (ConcludeAction, PartialAction, AbstainAction))
     errors: list[dict] = []
     unchecked: list[dict] = []
@@ -271,7 +269,7 @@ def evaluate_response(
             "errors": errors, "unchecked": unchecked,
         }
     proposal = DiagnosisDecisionProposal(
-        decision=turn.decision, case_revision=case.revision, scope_revision=scope_revision,
+        decision=DiagnosisDecision(action.kind), case_revision=case.revision, scope_revision=scope_revision,
         evidence_version=evidence_version, summary=summary,
         selected_hypotheses=tuple(chosen), report_refs=report_refs,
         hypothesis_bindings=tuple(BoundRef(ref=row.ref, version=row.snapshot_version)

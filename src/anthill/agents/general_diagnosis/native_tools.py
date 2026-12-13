@@ -9,7 +9,9 @@ from pydantic import Field
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
-from anthill.contracts.diagnosis import CliReadProposal, SymptomExplanation, Text
+from anthill.contracts.diagnosis import (
+    AbstainAction, CliReadProposal, ConcludeAction, PartialAction, SymptomExplanation, Text,
+)
 from anthill.contracts.evidence_access import QueryTopologyAction
 from anthill.contracts.network import READ_CLI
 from anthill.host.native_tools import (
@@ -30,13 +32,10 @@ from anthill.host.native_tools import (
 )
 from anthill.workbench.projection import compact_schema
 from anthill.agents.general_diagnosis.supervisor import (
-    AbstainAction,
-    ConcludeAction,
     DelegateScopingAction,
     DiagnosisAction,
     InspectEvidenceDiagnosisAction,
     LoadSkillDiagnosisAction,
-    PartialAction,
     ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
     ReviseScopeAction,

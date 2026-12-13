@@ -40,7 +40,6 @@ from anthill.agents.general_diagnosis.native_tools import (
     diagnosis_native_action,
     diagnosis_native_tools,
 )
-from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
 ARCHIVE_ROOT = Path(environ.get(
@@ -419,10 +418,8 @@ async def test_recorded_response_uses_confirmed_historical_scope(
     assert not basis.match("E12oops") and not basis.match("span:internal")
     action = diagnosis_native_action(returned, tools)
     if manual:
-        turn = DiagnosisTurn(action=action)
-
         def admit(action):
-            return admit_response(projector, turn.model_copy(update={"action": action}),
+            return admit_response(projector, action,
                                   action_identity=("recorded", call["id"]), action_digest="recorded")
 
         [report_event] = [row for row in history if row["kind"] == "verification_report"]

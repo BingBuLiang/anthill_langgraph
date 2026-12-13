@@ -179,7 +179,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
 
     def admit(action):
         return results.admit_response(
-            projector, DiagnosisTurn.model_validate({"action": action}),
+            projector, DiagnosisTurn.model_validate({"action": action}).action,
             action_identity=("test", "test-call"), action_digest="test",
         )
 

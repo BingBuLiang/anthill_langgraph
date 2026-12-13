@@ -6,17 +6,14 @@ from hashlib import sha256
 
 from pydantic import JsonValue
 
-from anthill.agents.general_diagnosis.supervisor import (
-    AbstainAction,
-    ConcludeAction,
-    DiagnosisTurn,
-    PartialAction,
-    TerminalAction,
-)
 from anthill.communication.delivery import delivered_report_refs
 from anthill.contracts.diagnosis import (
+    AbstainAction,
+    ConcludeAction,
     DiagnosisDecisionProposal,
     DiagnosisResult,
+    PartialAction,
+    TerminalAction,
 )
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation
@@ -31,11 +28,10 @@ from anthill.reasoning.decision_basis import index_cited_claims
 
 
 def admit_response(
-    projector, turn: DiagnosisTurn, *, action_identity: tuple[str, str],
+    projector, action: TerminalAction, *, action_identity: tuple[str, str],
     action_digest: str, validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
 ) -> tuple[DiagnosisResult | None, dict | None]:
     """Bind the response to the confirmed snapshot; persistence rechecks it in its own transaction."""
-    action = turn.action
     session = projector.session
     case = session.case
     snapshot = projector.model_snapshot
@@ -65,7 +61,7 @@ def admit_response(
         return result
 
     return evaluate_response(
-        turn, case=case, state=state, scope_revision=session.scope.revision,
+        action, case=case, state=state, scope_revision=session.scope.revision,
         evidence_version=snapshot[2], material=projector.cognition_material,
         reports={row.report_ref: row for row in session.completed_reports.values() if row.report_ref},
         delivered=delivered_report_refs(session.trace.events) if isinstance(action, PartialAction) else set(),
@@ -104,9 +100,8 @@ def commit_response(
                 row.report_ref for row in session.completed_reports.values() if row.report_ref
             }:
                 raise ContractViolation("DECISION_REPORT_AUTHORITY_UNSYNCHRONIZED")
-        turn = DiagnosisTurn(action=action)
         candidate, issue = admit_response(
-            projector, turn, action_identity=tool_call, action_digest=digest,
+            projector, action, action_identity=tool_call, action_digest=digest,
             validate_conclusion=validate_conclusion,
         )
     except ContractViolation as exc:
@@ -145,7 +140,7 @@ def commit_response(
         "action": action.model_dump(mode="json"),
         "diagnosis_revision": revision,
         "invocation": tool_call[0], "tool_call_id": tool_call[1], "action_digest": digest,
-        "decision": turn.decision.value, "diagnostic_decision": candidate.diagnostic_decision,
+        "decision": candidate.proposal.decision.value, "diagnostic_decision": candidate.diagnostic_decision,
         "proposal": candidate.proposal.model_dump(mode="json"),
         "host_admission": candidate.host_admission,
         "closing_trigger": required_stop,

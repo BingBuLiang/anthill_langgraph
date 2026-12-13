@@ -22,17 +22,11 @@ from anthill.contracts.base import StrictModel
 from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.diagnosis import (
-    AlternativeJudgment,
+    AbstainAction,
     CliReadProposal,
-    ContradictionJudgment,
     DiagnosisReadProposal,
-    DirectBasisRef,
-    HypothesisRef,
-    ReportRef,
-    SelectedMechanism,
     SkillLoadProposal,
-    SymptomExplanation,
-    Text,
+    TerminalAction,
 )
 from anthill.contracts.enums import DiagnosisDecision, NextAction
 from anthill.contracts.errors import BudgetExceeded
@@ -257,61 +251,6 @@ class ReviseScopeAction(StrictModel):
         )
 
 
-class ConcludeAction(StrictModel):
-    """Select the independently supported mechanisms and explain the task symptoms."""
-
-    kind: Literal["CONCLUDE"] = "CONCLUDE"
-    summary: Text
-    selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=16)
-    basis: tuple[DirectBasisRef, ...] = Field(
-        min_length=1, max_length=32,
-        description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID. Adopt REPORT: IDs in selected[].reports.",
-    )
-    explained_symptoms: tuple[Text | SymptomExplanation, ...] = Field(
-        min_length=1, max_length=32,
-        description="For one symptom explain it in text. For multiple symptoms give each Task ID and explanation.",
-    )
-    alternatives: tuple[AlternativeJudgment, ...] = Field(
-        default=(), description="Optional dispositions of committed, unselected hypotheses.",
-    )
-    contradictions: tuple[ContradictionJudgment, ...] = ()
-    limitations: tuple[Text, ...] = Field(default=(), max_length=16)
-    unresolved: tuple[Text, ...] = Field(
-        default=(), max_length=16,
-        description="Remaining conditions that do not prevent explaining the Task symptoms.",
-    )
-
-
-class PartialAction(StrictModel):
-    """State an evidence-grounded diagnosis with remaining causal or localization limits."""
-
-    kind: Literal["PARTIAL"] = "PARTIAL"
-    summary: Text
-    basis: tuple[DirectBasisRef, ...] = Field(
-        default=(), max_length=32, description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID.",
-    )
-    hypotheses: tuple[HypothesisRef, ...] = Field(default=(), max_length=16)
-    reports: tuple[ReportRef, ...] = Field(
-        default=(), max_length=16, description="Delivered independent reports explicitly adopted as partial findings.",
-    )
-    unresolved: tuple[Text, ...] = Field(min_length=1, max_length=16)
-    limitations: tuple[Text, ...] = Field(default=(), max_length=16)
-    follow_up: Text | None = None
-
-
-class AbstainAction(StrictModel):
-    """Stop with an explicit reason and optional material limits."""
-
-    kind: Literal["ABSTAIN"] = "ABSTAIN"
-    reason: Text
-    limitations: tuple[Text, ...] = Field(default=(), max_length=16)
-    unresolved: tuple[Text, ...] = Field(default=(), max_length=8)
-    follow_up: Text | None = None
-
-
-TerminalAction = ConcludeAction | PartialAction | AbstainAction
-
-
 class CognitionRecorded:
     """Internal marker for a completed cognition tool call."""
 
@@ -355,12 +294,8 @@ class DiagnosisTurn(StrictModel):
 
     @property
     def decision(self) -> DiagnosisDecision:
-        if isinstance(self.action, ConcludeAction):
-            return DiagnosisDecision.CONCLUDE
-        if isinstance(self.action, PartialAction):
-            return DiagnosisDecision.PARTIAL
-        if isinstance(self.action, AbstainAction):
-            return DiagnosisDecision.ABSTAIN
+        if isinstance(self.action, TerminalAction):
+            return DiagnosisDecision(self.action.kind)
         return DiagnosisDecision.CONTINUE
 
     @property
@@ -955,7 +890,7 @@ class GeneralDiagnosisAgent:
                     raise
                 if stop_code is None and (delivery_stop := required_stop()) is not None:
                     # Delivery can consume the last resources after the menu was sent.
-                    if any(action is not None and not isinstance(action, (ConcludeAction, PartialAction, AbstainAction))
+                    if any(action is not None and not isinstance(action, TerminalAction)
                            for action in actions):
                         results = [
                             receipts.get(call["id"]) or {
@@ -1204,7 +1139,7 @@ class GeneralDiagnosisAgent:
                 if issue.get("stage") == "RESOURCE" and stop_code is None:
                     correction = None
                     return None
-                responding = isinstance(action, (ConcludeAction, PartialAction, AbstainAction))
+                responding = isinstance(action, TerminalAction)
                 admission_feedback = {
                     **issue, "code": code, "reason": reason, "committed": False,
                     **({"available_responses": ["complete", "partial", "abstain"]} if responding else {}),
@@ -1266,7 +1201,7 @@ class GeneralDiagnosisAgent:
                 })
                 correction = None
                 consecutive_rejections = 0
-            if isinstance(action, (ConcludeAction, PartialAction, AbstainAction)):
+            if isinstance(action, TerminalAction):
                 decision = DiagnosisTurn(action=action).decision
                 summary = action.reason if isinstance(action, AbstainAction) else action.summary
                 if native_exchange:

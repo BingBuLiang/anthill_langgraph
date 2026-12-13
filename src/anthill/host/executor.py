@@ -8,17 +8,13 @@ from functools import partial
 from pydantic import JsonValue, ValidationError
 
 from anthill.agents.general_diagnosis.supervisor import (
-    AbstainAction,
-    ConcludeAction,
     DelegateScopingAction,
     DiagnosisAction,
     DiagnosisTurn,
     InspectEvidenceDiagnosisAction,
     LoadSkillDiagnosisAction,
-    PartialAction,
     ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
-    TerminalAction,
     VerifyOpenAction,
 )
 from anthill.communication.messages import (
@@ -32,7 +28,11 @@ from anthill.contracts.context_pack import (
     EpochMatch,
 )
 from anthill.contracts.diagnosis import (
+    AbstainAction,
+    ConcludeAction,
+    PartialAction,
     SkillLoadProposal,
+    TerminalAction,
 )
 from anthill.contracts.enums import (
     BudgetResource,

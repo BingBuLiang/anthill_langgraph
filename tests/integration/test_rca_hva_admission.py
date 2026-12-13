@@ -47,9 +47,9 @@ async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
     errors = []
     admit_response = results.admit_response
 
-    def inspect_admission(projector, turn, **kwargs):
-        candidate = admit_response(projector, turn, **kwargs)
-        if turn.action.kind != "ABSTAIN":
+    def inspect_admission(projector, action, **kwargs):
+        candidate = admit_response(projector, action, **kwargs)
+        if action.kind != "ABSTAIN":
             return candidate
         session = projector.session
         first, second = refs["subjects"]
