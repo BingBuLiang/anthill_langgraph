@@ -25,7 +25,6 @@ from anthill.contracts.diagnosis import (
     AlternativeJudgment,
     CliReadProposal,
     ContradictionJudgment,
-    DiagnosisDecisionProposal,
     DiagnosisReadProposal,
     DirectBasisRef,
     HypothesisRef,
@@ -349,7 +348,6 @@ class DiagnosisTurn(StrictModel):
     """Host-resolved diagnosis turn after binding hypothesis updates."""
 
     action: DiagnosisAction
-    decision_proposal: DiagnosisDecisionProposal | None = None
 
     @property
     def next_action(self) -> NextAction:

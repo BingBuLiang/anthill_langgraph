@@ -44,7 +44,6 @@ from anthill.contracts.context_pack import (
 from anthill.contracts.enums import (
     BudgetResource,
     CaseStatus,
-    DiagnosisDecision,
     ObservationStatus,
 )
 from anthill.contracts.errors import (
@@ -72,17 +71,8 @@ from anthill.agents.general_diagnosis.supervisor import (
     LoadSkillDiagnosisAction,
     ReadCliDiagnosisAction,
     ReadNetworkDiagnosisAction,
-    ReviseScopeAction,
     VerifyOpenAction,
 )
-
-
-@dataclass(frozen=True)
-class _AdmissionVerdict:
-    """Report a rejected action without committing its effects."""
-
-    reason: str
-    feedback: JsonValue
 
 
 @dataclass
@@ -145,16 +135,21 @@ class TurnAdmissionService:
         tool_call: tuple[str, str],
     ) -> JsonValue | None:
         try:
-            if isinstance(action, (
-                ReadNetworkDiagnosisAction, ReadCliDiagnosisAction, InspectEvidenceDiagnosisAction,
-                LoadSkillDiagnosisAction, ReviseScopeAction,
-            )):
-                self.session.refresh_projection_evidence()
+            if isinstance(action, (ConcludeAction, PartialAction, AbstainAction)):
+                return self.commit_response(action, revision, required_stop, tool_call)
+            session = self.session
+            session.refresh_projection_evidence()
+            snapshot = self.projector.model_snapshot
+            if isinstance(action, (VerifyOpenAction, DelegateScopingAction)):
+                version = evidence_version(session.epochs, session.ledger.active_for_case(session.case.case_id))
+            else:
                 try:
-                    require_response_snapshot(self.session, self.projector.model_snapshot)
+                    require_response_snapshot(session, snapshot)
                 except ContractViolation as exc:
-                    return reasoning_rejection(self.session, exc, revision, tool_call)
-            return self._admit_action(action, revision, required_stop, tool_call=tool_call)
+                    return reasoning_rejection(session, exc, revision, tool_call)
+                assert snapshot is not None
+                version = snapshot[2]
+            return self._commit_tool(action, revision, required_stop, tool_call=tool_call, version=version)
         finally:
             if self.session.access:
                 self.session.access.discard_staged_spans()
@@ -176,28 +171,18 @@ class TurnAdmissionService:
     def bind_read_hypothesis_version(self, ref: str, field: str) -> str:
         return self.bind_hypothesis(ref, field).ref
 
-    def _admit_action(
+    def _commit_tool(
         self,
         action: DiagnosisAction,
         revision: int,
         required_stop: str | None,
         *,
         tool_call: tuple[str, str],
+        version: str,
     ) -> JsonValue | None:
-        if isinstance(action, (ConcludeAction, PartialAction, AbstainAction)):
-            return self.commit_response(
-                action, revision, required_stop, tool_call,
-            )
         turn = DiagnosisTurn(action=action)
         session = self.session
-        session.refresh_projection_evidence()
-        current_version = evidence_version(
-            session.epochs, session.ledger.active_for_case(session.case.case_id),
-        )
-        if isinstance(
-            turn.action,
-            (VerifyOpenAction, DelegateScopingAction),
-        ):
+        if isinstance(action, (VerifyOpenAction, DelegateScopingAction)):
             if self.projector.model_snapshot is None:
                 raise RuntimeError("Missing model input snapshot")
             authoritative_revision = session.case.revision
@@ -207,7 +192,7 @@ class TurnAdmissionService:
             for field, proposed, actual in (
                 ("CASE_REVISION", self.projector.model_snapshot[0], authoritative_revision),
                 ("SCOPE_REVISION", self.projector.model_snapshot[1], session.scope.revision),
-                ("EVIDENCE_VERSION", self.projector.model_snapshot[2], current_version),
+                ("EVIDENCE_VERSION", self.projector.model_snapshot[2], version),
             ):
                 if proposed != actual:
                     if field == "CASE_REVISION":
@@ -222,18 +207,19 @@ class TurnAdmissionService:
                         },
                     )
                     return {"stage": "HOST_ADMISSION", "code": reason, "reason": reason}
-        context = self.projector.model_context
-        if context is None or self.projector.model_snapshot != (
-            session.case.revision, session.scope.revision, current_version,
-        ):
-            context = self.projector.pack()
-        else:
-            context = context.model_copy(update={"epistemic_state": self.projector.current_epistemic()})
+        context = None
+        if isinstance(action, (ReadNetworkDiagnosisAction, ReadCliDiagnosisAction)):
+            context = self.projector.model_context
+            if context is None or self.projector.model_snapshot != (
+                session.case.revision, session.scope.revision, version,
+            ):
+                context = self.projector.pack()
+            else:
+                context = context.model_copy(update={"epistemic_state": self.projector.current_epistemic()})
         outgoing = None
         origin_action = None
         try:
-            if isinstance(turn.action, VerifyOpenAction):
-                action = turn.action
+            if isinstance(action, VerifyOpenAction):
                 if not tool_call or not session.general_endpoint or not session.store:
                     raise ContractViolation("VERIFICATION_REQUEST_REQUIRES_NATIVE_AUTHORITY")
                 full = action.coverage == "full_mechanism"
@@ -267,11 +253,7 @@ class TurnAdmissionService:
             reason = (
                 str(exc)
                 if isinstance(exc, ContractViolation)
-                else (
-                    f"INVALID_VERIFICATION_REQUEST: {exc.errors(include_input=False)[0]['msg']}"
-                    if isinstance(turn.action, VerifyOpenAction)
-                    else "INVALID_HYPOTHESIS_UPDATE: use compatible fields and evidence references"
-                )
+                else f"INVALID_VERIFICATION_REQUEST: {exc.errors(include_input=False)[0]['msg']}"
             )
             feedback = {
                 "stage": "HOST_ADMISSION",
@@ -280,17 +262,16 @@ class TurnAdmissionService:
                 "committed": False,
                 **(exc.feedback() if isinstance(exc, ReferenceIssue) else {}),
             }
-            if isinstance(turn.action, VerifyOpenAction):
-                if isinstance(exc, ValidationError):
-                    issue = exc.errors(include_input=False)[0]
-                    field = (issue.get("ctx") or {}).get("field") or next(
-                        iter(issue["loc"]), "goal"
-                    )
-                    feedback["field_path"] = {
-                        "hypothesis_refs": "target_hypotheses", "purpose": "purpose",
-                    }.get(field, field)
-                elif feedback["code"] == "VERIFICATION_FAULT_TARGET_EXCLUDED":
-                    feedback["field_path"] = "target_hypotheses[0]"
+            if isinstance(exc, ValidationError):
+                issue = exc.errors(include_input=False)[0]
+                field = (issue.get("ctx") or {}).get("field") or next(
+                    iter(issue["loc"]), "goal"
+                )
+                feedback["field_path"] = {
+                    "hypothesis_refs": "target_hypotheses", "purpose": "purpose",
+                }.get(field, field)
+            elif feedback["code"] == "VERIFICATION_FAULT_TARGET_EXCLUDED":
+                feedback["field_path"] = "target_hypotheses[0]"
             session.trace.append(
                 "diagnosis_turn_rejected",
                 {
@@ -302,28 +283,27 @@ class TurnAdmissionService:
                 },
             )
             return feedback
-        verdict = None
-        action = turn.action
-        if required_stop is not None and turn.decision is DiagnosisDecision.CONTINUE:
+        rejection = None
+        if required_stop is not None:
             if isinstance(action, InspectEvidenceDiagnosisAction) and session.access is not None:
                 try:
                     session.access.require_confirmed_restore(action.request.root)
                 except (ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
                     reason = str(exc)
-                    verdict = _AdmissionVerdict(reason=reason, feedback={
+                    rejection = {
                         "code": reason, "reason": reason,
                         "field_path": "request.byte_range",
-                    })
+                    }
             else:
                 reason = f"{required_stop}: further investigation is unavailable"
-                verdict = _AdmissionVerdict(reason=reason, feedback=reason)
+                rejection = reason
         if (
-            verdict is None
+            rejection is None
             and isinstance(action, InspectEvidenceDiagnosisAction)
             and session.access is None
         ):
             reason = "EVIDENCE_ACCESS_UNAVAILABLE"
-            verdict = _AdmissionVerdict(reason=reason, feedback=reason)
+            rejection = reason
         payload = turn.model_dump(
             mode="json",
             exclude={"action"} if isinstance(action, InspectEvidenceDiagnosisAction) else set(),
@@ -332,15 +312,15 @@ class TurnAdmissionService:
             payload["action"] = {"kind": action.kind, "operation": action.request.operation}
         payload.update(
             diagnosis_revision=revision,
-            scope_revision=context.investigation_scope.revision,
+            scope_revision=session.scope.revision,
         )
         payload.update(decision=turn.decision.value, next_action=turn.next_action.value)
         payload.update(invocation=tool_call[0], tool_call_id=tool_call[1])
-        proposal = turn.decision_proposal
         admitted_read = None
-        if verdict is None:
+        if rejection is None:
             try:
                 if isinstance(action, ReadNetworkDiagnosisAction):
+                    assert context is not None
                     admitted_read = self.read_coordinator.prepare_read(
                         action.request,
                         context,
@@ -471,13 +451,13 @@ class TurnAdmissionService:
                     "stage": "RESOURCE" if isinstance(exc, BudgetExceeded) else "HOST_ADMISSION",
                     "code": reason.partition(":")[0],
                     "reason": reason,
-                    "selected_hypotheses": list(proposal.selected_hypotheses) if proposal else [],
                 }
                 if cli_issue is not None:
                     feedback.update(cli_issue)
                 if isinstance(exc, ReferenceIssue):
                     feedback.update(exc.feedback())
                 if isinstance(exc, DiagnosisReadAlreadyObserved):
+                    assert context is not None
                     visible = {
                         row.evidence_id: row
                         for row in context.evidence_summary
@@ -495,13 +475,13 @@ class TurnAdmissionService:
                         "The capture is already archived. Use the workbench window, "
                         "or look restore if Host folded it."
                     )
-                verdict = _AdmissionVerdict(reason=reason, feedback=feedback)
-        if verdict is not None:
-            if isinstance(verdict.feedback, dict):
-                payload["admission_issue"] = verdict.feedback
-            payload["reason"] = verdict.reason
+                rejection = feedback
+        if rejection is not None:
+            if isinstance(rejection, dict):
+                payload["admission_issue"] = rejection
+            payload["reason"] = reason
             session.trace.append("diagnosis_turn_rejected", payload)
-            return verdict.feedback
+            return rejection
         session.pending_access = (
             (action.request, tool_call) if isinstance(action, InspectEvidenceDiagnosisAction) else None
         )
@@ -584,7 +564,7 @@ class TurnAdmissionService:
                 complete({**item, "status": "REJECTED", "code": "EVIDENCE_CURSOR_MISMATCH"})
                 continue
             try:
-                issue = self._admit_action(action, revision, None, tool_call=(invocation, call_id))
+                issue = self._commit_tool(action, revision, None, tool_call=(invocation, call_id), version=version)
             finally:
                 if session.access:
                     session.access.discard_staged_spans()
@@ -645,7 +625,9 @@ class TurnAdmissionService:
                 complete({**item, "status": "SKIPPED", "code": hard_stop})
                 continue
             try:
-                issue = self._admit_action(action, revision, None, tool_call=(invocation, call_id))
+                session.refresh_projection_evidence()
+                version = evidence_version(session.epochs, session.ledger.active_for_case(session.case.case_id))
+                issue = self._commit_tool(action, revision, None, tool_call=(invocation, call_id), version=version)
             finally:
                 if session.access:
                     session.access.discard_staged_spans()
