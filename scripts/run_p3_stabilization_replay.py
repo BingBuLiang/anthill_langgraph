@@ -16,7 +16,7 @@ from run_ctbench import _diagnose
 
 from anthill.workbench.projection import material_ranges
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
-from anthill.case.evidence_access import EvidenceAccess
+from anthill.workbench.working_set import WorkingSet
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.communication.delivery import delivered_report_refs
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
@@ -297,7 +297,7 @@ async def replay(args):
     with ExitStack() as stack:
         stack.enter_context(patch.object(openai, "AsyncOpenAI", client))
         if args.disable_query_reuse:
-            stack.enter_context(patch.object(EvidenceAccess, "_reused_query", lambda *_: None))
+            stack.enter_context(patch.object(WorkingSet, "reused_query", lambda *_: None))
         config = getattr(args, "provider_config", None) or {
             "OPENAI_API_KEY": "offline-fixture", "OPENAI_BASE_URL": "https://fixture.invalid/v1",
             "ANTHILL_DEEPSEEK_THINKING": "false",

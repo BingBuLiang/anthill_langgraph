@@ -13,6 +13,7 @@ from gda_fixtures import sdk_feedback
 
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.case.evidence_access import EvidenceAccess
+from anthill.workbench.working_set import WorkingSet
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.client import CTBenchClient, HTTPReply
@@ -81,7 +82,7 @@ async def test_scoping_repeated_query_tracks_material_and_stops(tmp_path, monkey
     monkeypatch.setattr(CTBenchClient, "request", archive_request)
     monkeypatch.setattr(EvidenceAccess, "_topology", count_topology)
     if not reuse:
-        monkeypatch.setattr(EvidenceAccess, "_reused_query", lambda *_: None)
+        monkeypatch.setattr(WorkingSet, "reused_query", lambda *_: None)
     environment = CTBenchEnvironment(CTBenchClient("http://127.0.0.1:8030"),
                                      command_catalog={device: (SCOPED_CONFIG,)})
     store = SQLiteDomainStore(tmp_path / "scoping.sqlite3")
