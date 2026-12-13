@@ -304,9 +304,25 @@ class VerificationHost:
             usage.update(local.used)
         return {name.value: amount for name, amount in usage.items()}
 
-    def remaining_budget(self, assignment: VerificationAssignment) -> dict[str, int | None]:
-        return {quota.resource.value: self._remaining(assignment, quota.resource)
-                for quota in assignment.budget.quotas}
+    def remaining_budget(
+        self, assignment: VerificationAssignment, *, role_limit: Callable[[str], int | None] | None = None,
+    ) -> dict[str, int | None]:
+        remaining = {quota.resource.value: self._remaining(assignment, quota.resource)
+                     for quota in assignment.budget.quotas}
+        if role_limit is not None and (limit := role_limit("diagnosis.verifier")) is not None:
+            calls = BudgetResource.LLM_CALL.value
+            local = remaining.get(calls, 0)
+            remaining[calls] = limit if local is None else min(local, limit)
+        return remaining
+
+    def remaining_case_resources(self, assignment: VerificationAssignment) -> dict[str, int | None]:
+        """The global unreserved balance excludes the active lease; add its unspent part once."""
+        local = self.remaining_budget(assignment)
+        return {
+            resource.value: None if case_left is None or child_left is None else case_left + child_left
+            for resource in self.budget.limits
+            for case_left, child_left in [(self.budget.remaining(resource), local.get(resource.value, 0))]
+        }
 
     def _remaining(self, assignment: VerificationAssignment, resource: BudgetResource) -> int | None:
         lease = assignment.budget.lease_ref

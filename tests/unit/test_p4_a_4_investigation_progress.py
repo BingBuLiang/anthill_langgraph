@@ -37,7 +37,12 @@ def test_host_reports_local_read_quota_while_case_can_still_fund_other_assignmen
         case_id=case.case_id, request_id="read:a4", device="CE", operation=READ_CLI,
         args={"command": "show ip ospf interface json"}, task_ref=grant.assignment_ref,
     )
+    assert host.remaining_case_resources(grant)["NETWORK_READ"] == 5
+    assert host.remaining_budget(grant)["NETWORK_READ"] == 1
+    assert host.remaining_budget(grant, role_limit=lambda _: 9)["LLM_CALL"] == 0
     host.charge_read(grant, request)
+    assert host.remaining_case_resources(grant)["NETWORK_READ"] == 4
+    assert host.remaining_budget(grant)["NETWORK_READ"] == 0
     with pytest.raises(BudgetExceeded, match="NETWORK_READ_ASSIGNMENT_EXHAUSTED"):
         host.charge_read(grant, request)
     host.close(grant)

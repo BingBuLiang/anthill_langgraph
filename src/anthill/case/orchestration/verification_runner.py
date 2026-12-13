@@ -479,6 +479,9 @@ class _VerificationAssignmentSession:
             self.verifier_access.topology_query_stamp = lambda: topology_query_stamp(
                 session, self.verifier_access, lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
             )
+        self.remaining_assignment_resources = partial(
+            self.host.remaining_budget, self.assignment, role_limit=getattr(self.runner.model, "role_call_limit", None),
+        )
         planner = ModelVerificationPlanner(
             self.runner.model,
             self.assignment,
@@ -503,7 +506,7 @@ class _VerificationAssignmentSession:
             before_model_call=self.charge_verifier_model_call,
             remaining_assignment_resources=self.remaining_assignment_resources,
             remaining_seconds=self.verifier_seconds,
-            remaining_case_resources=self.remaining_case_resources,
+            remaining_case_resources=partial(self.host.remaining_case_resources, self.assignment),
             read_targets=self.executable_read_targets,
             reported_symptoms=self.context.diagnosis_goal.symptoms,
             discovery_available=(
@@ -662,12 +665,13 @@ class _VerificationAssignmentSession:
         remaining = access.remaining()
         assignment_budget = payload["progress"]["remaining_budget"]
         case_budget = payload.get("remaining_case_resources", {})
+        case_remaining = self.host.remaining_case_resources(self.assignment)
         for resource in (BudgetResource.MODEL_RAW_BYTES, BudgetResource.ARCHIVE_SCAN_BYTES):
             if resource in remaining:
                 if resource in assignment_budget:
                     assignment_budget[resource] = remaining[resource]
                 if resource in case_budget:
-                    case_budget[resource] = self.remaining_case_resources().get(resource, 0)
+                    case_budget[resource] = case_remaining.get(resource, 0)
         preview = access.preview_first_delivery_remaining(windows, feedbacks=feedbacks)
         for budget in (assignment_budget, case_budget):
             if BudgetResource.MODEL_RAW_BYTES.value in budget:
@@ -1614,24 +1618,6 @@ class _VerificationAssignmentSession:
             return changed or "REUSED"
         return rejection or changed
 
-
-    def remaining_case_resources(self) -> dict[str, int | None]:
-        session = self.runner.session
-        local = self.host.remaining_budget(self.assignment)
-        return {
-            resource.value: None if case_left is None or child_left is None else case_left + child_left
-            for resource in session.budget.limits
-            for case_left, child_left in [(session.budget.remaining(resource), local.get(resource.value, 0))]
-        }
-
-    def remaining_assignment_resources(self) -> dict[str, int | None]:
-        remaining = self.host.remaining_budget(self.assignment)
-        limit = getattr(self.runner.model, "role_call_limit", lambda _: None)("diagnosis.verifier")
-        if limit is not None:
-            calls = BudgetResource.LLM_CALL.value
-            local = remaining.get(calls, 0)
-            remaining[calls] = limit if local is None else min(local, limit)
-        return remaining
 
     def check_verifier_dispatch(self) -> None:
         self.host.authorize_turn(self.assignment)
