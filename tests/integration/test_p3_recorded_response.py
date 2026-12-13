@@ -260,7 +260,7 @@ async def test_recorded_response_uses_confirmed_historical_scope(
         receipt = Receipt(
             case_id, source.observation_id, row["stream"], row["start_byte"], row["end_byte"],
             row["blob_digest"], row["slice_digest"], raw, row["epoch_match"],
-            access._epoch_snapshot(source)[1], archived.task.revision,
+            access.epoch_snapshot(source)[1], archived.task.revision,
         )
         with replay.transaction(write=False) as tx:
             span = tx.span(case_id, row["evidence_ref"], include_delivered=True)
@@ -274,8 +274,7 @@ async def test_recorded_response_uses_confirmed_historical_scope(
             cutoff_case, source.observation_id, receipt.stream, byte_range=(receipt.start, receipt.end),
         ).data
         assert sha256(data).hexdigest() == receipt.slice_digest
-        access.receipts[row["receipt_id"]] = receipt
-        access._substantive_receipts.add(row["receipt_id"])
+        access.record_delivery(row["receipt_id"], receipt, substantive=True)
 
     state = EpistemicState(case_id=case_id)
     reports = {}
