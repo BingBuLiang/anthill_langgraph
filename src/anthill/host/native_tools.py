@@ -22,6 +22,7 @@ from anthill.contracts.verification import InspectEvidenceAction
 from anthill.contracts.network import READ_CLI
 from anthill.evidence.material_names import CaseReferences, map_material_refs, short_name
 from anthill.host.exceptions import ModelCallFailed
+from anthill.topology.versions import project_topology_material
 from anthill.workbench.projection import material_ranges
 from anthill.host.validation import schema_issue, validation_detail
 
@@ -586,71 +587,6 @@ def project_workbench(context: dict) -> dict:
             for item in capabilities
         ]
     return context
-
-
-def project_topology_material(view: dict, *, compact: bool = True) -> None:
-    """Expose delivered topology versions and capture locators, without source fact IDs."""
-    def bounded_support(source: dict, *, keep_refs: bool = False) -> dict:
-        result = {"origin": source["origin"]}
-        if keep_refs and "refs" in source:
-            result["refs"] = source["refs"]
-        if scoped := source.get("validation"):
-            result["validation"] = {"rule": scoped["rule"], "fields": scoped["fields"]}
-        return result
-
-    rows = (*view.get("nodes", ()), *view.get("edges", ()), view.get("node"))
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        sources = row.pop("sources", ()) if compact else row.get("sources", ())
-        if row.get("open_semantics") is not None:
-            row["direction"] = "DIRECTED"
-            row["relationship_guarantee"] = "OPEN_ASSOCIATION"
-        else:
-            row.pop("open_semantics", None)
-        # Detailed query projection keeps the established ref fields. The new
-        # private producer and exact validation locators never leave the Host.
-        keep_refs = not compact or view.get("mode") == "FIND_ADDRESS"
-        attributes = (row.get("attribute_sources", {}) if keep_refs
-                      else row.pop("attribute_sources", {}))
-        if keep_refs:
-            for name, entries in attributes.items():
-                attributes[name] = [bounded_support(source, keep_refs=True) for source in entries]
-        if not compact and "sources" in row:
-            row["sources"] = [
-                (bounded_support(source, keep_refs=True) if "refs" in source else {
-                    **source, "material_refs": [ref for ref in source["material_refs"]
-                                                 if not ref.startswith("cli-topology-v1:")],
-                }) if source.get("validation") or source.get("producer") or source.get("validation_rule")
-                else source
-                for source in sources
-            ]
-        open_support = {
-            name: [bounded_support(source) for source in entries]
-            for name, entries in attributes.items() if name.startswith("open:")
-        }
-        if open_support:
-            row["open_attribute_support"] = open_support
-        if compact or row.get("open_semantics") is not None or open_support:
-            proposed = sorted(name for name, entries in attributes.items()
-                              if any(source.get("origin") == "AGENT_PROPOSED" for source in entries))
-            if proposed:
-                row["agent_proposed_attributes"] = proposed
-            origins = sorted({source["origin"] for source in sources if "origin" in source})
-            if origins:
-                row["source_origins"] = origins
-            captures = sorted({ref for source in sources for ref in source.get("observation_refs", ())})
-            if captures:
-                row["source_captures"] = captures
-        scoped = [
-            {"origin": source["origin"], "rule": source["validation_rule"],
-             "fields": source["validated_fields"]}
-            for source in sources if source.get("validation_rule")
-        ]
-        if scoped:
-            row["source_validation"] = scoped
-        if any("UNQUALIFIED_IDENTITY_CONFLICT" in source.get("reasons", ()) for source in sources):
-            row["source_limits"] = ["UNQUALIFIED_IDENTITY_CONFLICT"]
 
 
 def suppress_delivered_fact_duplicates(view: dict, *feedbacks: object) -> dict:

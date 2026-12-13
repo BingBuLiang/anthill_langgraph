@@ -87,7 +87,7 @@ from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream, observation_fresh
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.scopes import InvestigationTarget
-from anthill.host.native_tools import project_topology_material
+from anthill.topology.versions import project_topology_material
 from anthill.host.structured import StructuredModel
 from anthill.agents.hypothesis_verification.agent import HypothesisVerificationAgent
 from anthill.agents.hypothesis_verification.planner import ModelVerificationPlanner

@@ -609,7 +609,7 @@ def test_open_association_is_citable_in_authorized_queries_without_path_or_addre
 
     from anthill.contracts.paths import PathKind, PathQuery
     from anthill.contracts.relations import OpenTopologyObject, OpenTopologyRelation, TopologySource
-    from anthill.host.native_tools import project_topology_material
+    from anthill.topology.versions import project_topology_material
     from anthill.network.path_reconstruction import reconstruct_path
 
     reporter = lldp("A", "a1", "B", "b1")
@@ -689,7 +689,7 @@ def test_inline_routes_prune_only_affected_support_and_project_no_private_locato
     from anthill.case.evidence_access import EvidenceAccess
     from anthill.contracts.evidence_access import QueryTopologyAction
     from anthill.contracts.relations import SourcedRouteObservation, RouteObservation, TopologySource
-    from anthill.host.native_tools import project_topology_material
+    from anthill.topology.versions import project_topology_material
 
     first = lldp("A", "a1", "B", "b1")
     second = lldp("A", "a1", "B", "b1", suffix="later")
@@ -736,7 +736,8 @@ def test_inline_routes_prune_only_affected_support_and_project_no_private_locato
     access = object.__new__(EvidenceAccess)
     access.relations = lambda: full
     access.topology_devices = lambda: frozenset({"A"})
-    access._presented = set()
+    access._delivered_topology_versions = {}
+    access.path_query = None
     feedback = access._topology(QueryTopologyAction(
         operation="query_topology", mode="GET_RELATIONS", device="A",
         relation_type="ROUTE_NEXT_HOP",

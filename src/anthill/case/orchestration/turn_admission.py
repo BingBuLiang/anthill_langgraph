@@ -69,7 +69,8 @@ from anthill.communication.messages import (
     VerificationRequestPayload,
     VerificationTargetBinding,
 )
-from anthill.host.native_tools import project_topology_material, suppress_delivered_fact_duplicates
+from anthill.host.native_tools import suppress_delivered_fact_duplicates
+from anthill.topology.versions import project_topology_material
 from anthill.host.exceptions import ModelCallFailed
 from anthill.agents.general_diagnosis.supervisor import (
     AbstainAction,
