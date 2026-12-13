@@ -148,13 +148,13 @@ def test_new_schema_only_creates_current_tables(store):
         "cases", "scopes", "observations", "evidence",
         "evidence_invalidations", "topology_nodes", "topology_edges",
         "budget_ledgers", "case_inventories", "diagnosis_events", "evidence_spans",
-        "communication_envelopes", "material_names",
+        "messages", "instances", "inbox", "model_turns", "open_requests", "material_names",
     }
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         assert tx.get(CASE_ID).status is CaseStatus.CREATED
 
 
-@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, 17, SCHEMA_VERSION + 1])
+@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, 17, 19, SCHEMA_VERSION + 1])
 def test_refuses_legacy_schema_still_in_wal_without_opening_for_write(tmp_path, monkeypatch, version):
     path = tmp_path / "legacy.db"
 

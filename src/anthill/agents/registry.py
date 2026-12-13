@@ -62,6 +62,9 @@ class AgentRoleRegistry:
             raise InvalidRoleConfiguration(f"Cannot read role directory {directory}") from exc
         return cls(_load_definition(directory, path) for path in configs)
 
+    def ids(self) -> tuple[str, ...]:
+        return tuple(self._roles)
+
     def get(self, role_id: str) -> AgentBlueprint:
         try:
             return self._roles[role_id]

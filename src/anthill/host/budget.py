@@ -539,3 +539,22 @@ def protect_collaboration(
 def release_collaboration(budget: BudgetLedger) -> None:
     for purpose in ("verification", "settlement"):
         set_protected_resources(budget, purpose, {})
+
+
+def reserve(tx, case_id: str, turn: str, token_bound: int | None) -> None:
+    """Claim the entire authorized per-call ceiling before leaving the write transaction."""
+    if type(token_bound) is not int or token_bound <= 0:
+        raise BudgetExceeded("COST_BOUND_UNAVAILABLE")
+    revision, ledger = tx.budget(case_id, "execution")
+    ledger.reserve(turn, {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: token_bound})
+    tx.replace_budget(case_id, "execution", ledger, expected_revision=revision)
+
+
+def settle(tx, case_id: str, turn: str, tokens: int | None) -> None:
+    """Unknown usage remains reserved, never converted into a zero charge."""
+    revision, ledger = tx.budget(case_id, "execution")
+    if tokens is None:
+        tx.record(case_id, kind="usage_uncertain", turn=turn)
+        return
+    ledger.commit(turn, {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: tokens})
+    tx.replace_budget(case_id, "execution", ledger, expected_revision=revision)

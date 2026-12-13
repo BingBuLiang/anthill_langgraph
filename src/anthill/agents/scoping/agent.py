@@ -1,11 +1,17 @@
 """Native model interface for environmental investigation."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType
 from anthill.contracts.scoping import ScopingGoal
 from anthill.host.exceptions import ModelCallFailed
-from anthill.host.structured import StructuredModel
+
+if TYPE_CHECKING:
+    from anthill.host.structured import StructuredModel
 
 
 class ModelScopingAgent:

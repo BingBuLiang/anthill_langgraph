@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, Field, ValidationError
 from pydantic_core import to_json
 
+from anthill.communication.messages import PARAMETERS, validate_action
 from anthill.contracts.base import StrictModel
 from anthill.contracts.cognition import (
     DEVICE_TARGETS, NEUTRAL_BASIS, ClaimUpdate, EvidenceAssessment, ProposeHypotheses,
@@ -647,3 +648,40 @@ def validate_tool_history(messages: list[dict]) -> None:
         "TOOL_RESULT_CORRELATION_INVALID", code="TOOL_RESULT_CORRELATION_INVALID",
         stage="HOST_DISPATCH",
     )
+
+
+def communication_tools() -> list[dict]:
+    """A single capability-independent native schema; only references are optional."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        key: {"type": "array", "items": {"type": "string"}}
+                        if key == "references" else {"type": "string"}
+                        for key in fields
+                    },
+                    "required": [key for key in fields if key != "references"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+        for name, fields in PARAMETERS.items()
+    ]
+
+
+def native_actions(message: dict, finish_reason: str) -> list[dict]:
+    """Fail closed on an incomplete or unbindable batch before any action is applied."""
+    if finish_reason != "tool_calls":
+        raise tool_failure("INCOMPLETE_RESPONSE", "finish_reason", "No complete action batch.")
+    return tool_calls(message)
+
+
+def native_action(call: dict, tools) -> tuple[str, dict]:
+    name, arguments = tool_arguments(
+        call, set(PARAMETERS).union(tools), allow_trailing_comma=False,
+    )
+    return name, validate_action(name, arguments) if name in PARAMETERS else arguments

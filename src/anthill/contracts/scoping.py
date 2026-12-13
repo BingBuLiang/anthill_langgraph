@@ -7,7 +7,6 @@ from pydantic import Field, JsonValue, RootModel, model_validator
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.claims import ObjectRef
-from anthill.communication.messages import ScopingHandoffPayload, ScopingReportPayload
 from anthill.contracts.relations import (
     RELATION_SPECS,
     OpenTopologyRelation,
@@ -42,14 +41,6 @@ class ScopingGoal(StrictModel):
     structural_unknowns: tuple[ProposalText, ...] = Field(min_length=1, max_length=8)
     expected_result: ProposalText
     boundary_devices: tuple[ProposalText, ...]
-
-
-class InitialScopingHandoff(ScopingHandoffPayload):
-    kind: Literal["HANDOFF"]
-
-
-class DirectedScopingReturn(ScopingReportPayload):
-    kind: Literal["REPORT"]
 
 
 class ScopingRemoval(DirectedRemovals):
@@ -126,22 +117,11 @@ class ScopingResult(StrictModel):
     span_refs: tuple[str, ...] = ()
     request_ref: str | None = None
     communication_ref: str | None = Field(default=None, min_length=1)
-    local_payload: ScopingHandoffPayload | None = None
     handoff_admission_partial: bool = False
 
     @model_validator(mode="after")
     def single_cognition_authority(self) -> Self:
-        if self.communication_ref is not None and self.local_payload is not None:
-            raise ValueError("scoping communication and local cognition are mutually exclusive")
-        if self.local_payload is not None and (
-            self.goal is None
-            or self.stop_reason not in {"SUBMITTED", "SUBMITTED_AT_LIMIT"}
-        ):
-            raise ValueError("local cognition requires an accepted Initial Scoping return")
-        if self.handoff_admission_partial and (
-            self.goal is None
-            or self.communication_ref is None and self.local_payload is None
-        ):
+        if self.handoff_admission_partial and (self.goal is None or self.communication_ref is None):
             raise ValueError("partial admission requires an accepted Initial Scoping handoff")
         return self
 
