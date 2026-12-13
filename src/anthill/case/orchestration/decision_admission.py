@@ -27,12 +27,11 @@ from anthill.contracts.diagnosis import (
     ResponseAnchor,
     SymptomExplanation,
 )
-from anthill.contracts.enums import EvidenceOrigin, ObservationStatus
+from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.communication.messages import VerificationReport
-from anthill.contracts.network import STATIC_REPLAY_CONFIGURATION
 from anthill.contracts.observations import ObservationRecord
 from anthill.agents.general_diagnosis.supervisor import (
     AbstainAction,
@@ -40,8 +39,8 @@ from anthill.agents.general_diagnosis.supervisor import (
     DiagnosisTurn,
     PartialAction,
 )
-from anthill.network.capabilities import READ_DEVICE_CONFIG
-from anthill.network.config_scope import captured_config_view, configuration_coverage
+from anthill.network.config_scope import is_configuration_source, match_config_entry
+from anthill.evidence.anchors import bind_missing_entry, cited_lines
 from anthill.network.raw_outputs import RawOutputError
 
 
@@ -207,114 +206,6 @@ def _index_cited_claims(bindings: list[DiagnosisBasisBinding]) -> tuple[Diagnosi
     return tuple(indexed.values())
 
 
-def config_object_matches(name: str, header: str) -> bool:
-    """Accept the exact block locator and existing interface or route-map identifiers."""
-    if name == header:
-        return True
-    family, _, identifier = header.partition(" ")
-    return family in {"interface", "route-map"} and bool(identifier) and name == identifier.split()[0]
-
-
-_QUALIFIED_PREFIXES = frozenset({
-    ("ip", "address"), ("ip", "route"), ("ip", "route-static"), ("ipv6", "route"),
-    ("ipv6", "route-static"), ("router", "bgp"), ("router", "ospf"), ("vrrp", "vrid"),
-})
-
-
-def bind_missing_entry(
-    session, anchor: ResponseAnchor, binding: FaultAnchorBinding, source: ObservationRecord,
-    field: str,
-):
-    """Check explicit negative existence using only the source bound to this response."""
-    def issue(code, attr, guidance):
-        return ReferenceIssue("CONFIGURATION_ANCHOR", code, f"{field}.{attr}",
-                              anchor.evidence, guidance=guidance)
-
-    span = binding.span
-    stdout = [ref for ref in source.raw_output_refs if ref.stream == "stdout"]
-    capture = captured_config_view(source)
-    if (
-        not session.epochs.config_epoch
-        or source.payload.get("config_epoch") != session.epochs.config_epoch
-    ):
-        raise issue("STALE", "evidence", "Cite configuration from the proven current epoch.")
-    if (
-        capture is None or span is None or span.stream != "stdout"
-        or len(stdout) != 1 or source.status is not ObservationStatus.SUCCEEDED
-        or source.truncated or source.error_code or not binding.citation_receipt_ids
-        or stdout[0].capture_complete is not True or stdout[0].truncated
-        or stdout[0].captured_bytes <= 0
-    ):
-        raise issue("SCOPE_INCOMPLETE", "evidence",
-                    "Cite one confirmed-delivered, complete stdout of a supported unfiltered "
-                    "configuration view. An excerpt, empty result or failed capture is not enough.")
-    blob = stdout[0]
-    if span.start_byte == 0 and span.end_byte == blob.captured_bytes:
-        receipts = binding.citation_receipt_ids
-    else:
-        access = session.access
-        receipts = access.complete_stdout_receipts(source, blob) if access else ()
-    if not receipts:
-        raise issue("SCOPE_INCOMPLETE", "evidence",
-                    "Confirmed spans leave gaps in this stdout. Complete its coverage before claiming absence.")
-    assert session.store is not None
-    data = session.store.raw_outputs(session.case.case_id).read_capture(
-        blob.digest, blob.captured_bytes, account=lambda _: None,
-    )
-    if span.blob_digest != blob.digest or sha256(data[span.start_byte:span.end_byte]).hexdigest() != span.slice_digest:
-        raise ContractViolation("DECISION_ANCHOR_ARCHIVE_INTEGRITY")
-    for identity in receipts:
-        receipt = session.access.receipts[identity]
-        if sha256(data[receipt.start:receipt.end]).hexdigest() != receipt.slice_digest:
-            raise ContractViolation("DECISION_ANCHOR_ARCHIVE_INTEGRITY")
-    try:
-        scope = configuration_coverage(data, anchor.object, capture)
-    except ValueError as exc:
-        code = str(exc)
-        if code == "SCOPE_INCOMPLETE":
-            raise issue(code, "evidence",
-                        "The capture is incomplete or restricted to another view. A complete source is required.") from None
-        if code in {"SCOPE_NOT_FOUND", "SCOPE_AMBIGUOUS"}:
-            raise issue(code, "object", "Identify a unique existing parent view for the missing entry.") from None
-        raise
-    spec = anchor.expected_spec
-    assert spec is not None
-    tokens = spec.tokens
-    if (
-        any(token.lower() in {"unknown", "placeholder", "todo", "tbd"}
-               for token in tokens)
-        or (len(tokens) == 1 and spec.match == "ENTRY_PREFIX")
-        or (
-            len(tokens) == 2 and tuple(t.casefold() for t in tokens) in _QUALIFIED_PREFIXES
-            and not (
-                spec.match == "ENTRY_PREFIX" and scope.path == "global"
-                and tokens[0] in {"ip", "ipv6"} and tokens[1] in {"route", "route-static"}
-            )
-        )
-    ):
-        raise issue("DESCRIPTOR_UNSUPPORTED", "expected_spec",
-                    "Name the explicit entry or an identifying command prefix with literal tokens.")
-    for entry in scope.entries or ():
-        subject = entry[:len(tokens)] if spec.match == "ENTRY_PREFIX" else entry
-        if subject == tokens:
-            raise issue("TARGET_PRESENT", "expected_spec",
-                        "The explicit target matches an entry in the cited scope; do not mark it missing.")
-        if tuple(token.casefold() for token in subject) == tuple(token.casefold() for token in tokens):
-            raise issue("DESCRIPTOR_UNSUPPORTED", "expected_spec",
-                        "The capture has a case-variant match. Use exact CLI spelling.")
-    interface = scope.path.split(" / ")[0].removeprefix("interface ") if (
-        scope.path.startswith("interface ")
-    ) else None
-    # Interface-scoped absence cannot be relabelled as a different interface. An absent
-    # interface itself is instead addressed by its exact name in the global descriptor.
-    if scope.path == "global" and tokens[0] == "interface" and len(tokens) == 2:
-        interface = tokens[1]
-    if anchor.fault_port and interface and anchor.fault_port.casefold() != interface.casefold():
-        raise issue("LOCATOR_MISMATCH", "fault_port",
-                    "Use the interface identified by the configuration scope or explicit missing target.")
-    return scope, interface, receipts
-
-
 def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, field: str):
     """Resolve one selected source and verify that it actually covers the stated anchor."""
     session = projector.session
@@ -327,20 +218,7 @@ def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, fie
             "CONFIGURATION_ANCHOR", "DEVICE_MISMATCH", f"{field}.device", anchor.evidence,
             guidance="Select evidence from the device named in this anchor.",
         )
-    config = (
-        binding.origin is EvidenceOrigin.EXPLICIT_CONFIG or source.operation == READ_DEVICE_CONFIG
-        or source.payload.get("command_family") in {
-            STATIC_REPLAY_CONFIGURATION, "running_config_daemon",
-        }
-    )
-    command = source.payload.get("executed_command", "")
-    # Filtered replay stdout is still configuration, not an operating-state source;
-    # classification does not imply it is complete enough for a negative citation.
-    config = config or (
-        source.payload.get("source") == "CTBENCH_STATIC_REPLAY"
-        and isinstance(command, str)
-        and command.startswith(("display current-configuration ", "show running-config "))
-    )
+    config = is_configuration_source(source, binding.origin is EvidenceOrigin.EXPLICIT_CONFIG)
     if (anchor.kind == "CONFIGURATION") != config:
         raise ReferenceIssue(
             "CONFIGURATION_ANCHOR", "WRONG_SOURCE", f"{field}.evidence", anchor.evidence,
@@ -351,82 +229,33 @@ def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, fie
     scope_name = anchor.object
     contribution = anchor.entry
     if anchor.fault_kind == "MISSING":
-        scope, interface, receipts = bind_missing_entry(session, anchor, binding, source, field)
+        scope, interface, receipts = bind_missing_entry(
+            anchor, binding, source, field, config_epoch=session.epochs.config_epoch,
+            access=session.access, read_capture=lambda digest, length: session.store.raw_outputs(
+                session.case.case_id,
+            ).read_capture(digest, length, account=lambda _: None),
+        )
         binding = binding.model_copy(update={"citation_receipt_ids": receipts})
         scope_name = scope.path
         scope_range = (scope.start, scope.end)
         spec = anchor.expected_spec
         assert spec is not None
         contribution = f"Explicit {spec.match} absent: {' '.join(spec.tokens)}"
-    elif binding.span:
-        assert session.store is not None
-        span = binding.span
-        window = session.store.read_raw_output(
-            session.case, span.observation_id, span.stream,
-            byte_range=(span.start_byte, span.end_byte),
+    else:
+        lines = None
+        if span := binding.span:
+            assert session.store is not None
+            lines = cited_lines(span, lambda start, end: session.store.read_raw_output(
+                session.case, span.observation_id, span.stream, byte_range=(start, end),
+            ))
+
+        def issue(code, attr, ref, *, guidance):
+            return ReferenceIssue("CONFIGURATION_ANCHOR", code, f"{field}.{attr}", ref, guidance=guidance)
+
+        interface = match_config_entry(
+            anchor, source, config=config, lines=lines,
+            blocks=binding.config_path.blocks if binding.config_path else (), issue=issue,
         )
-        assert window.ref is not None
-        if sha256(window.data).hexdigest() != span.slice_digest:
-            raise ContractViolation("DECISION_ANCHOR_ARCHIVE_INTEGRITY")
-        lines = window.data.decode("utf-8", errors="replace").splitlines()
-        if span.start_byte:
-            prefix = session.store.read_raw_output(
-                session.case, span.observation_id, span.stream,
-                byte_range=(span.start_byte - 1, span.start_byte),
-            )
-            if prefix.data != b"\n":
-                lines = lines[1:]
-        if not window.data.endswith(b"\n") and (
-            span.end_byte < window.ref.captured_bytes or window.ref.truncated
-        ):
-            lines = lines[:-1]
-        projection = source.payload.get("capture_projection")
-        scoped = projection.get("interface") if isinstance(projection, dict) else None
-        name = anchor.object.casefold()
-        if isinstance(scoped, str) and name not in {scoped.casefold(), f"interface {scoped.casefold()}"}:
-            raise ReferenceIssue(
-                "CONFIGURATION_ANCHOR", "RANGE_MISMATCH", f"{field}.object", anchor.evidence,
-                guidance="Select the interface covered by this scoped configuration capture.",
-            )
-        block = ""
-        matched_block = ""
-        matches = 0
-        for line in lines:
-            if line and not line[0].isspace():
-                block = line.strip()
-            if line.strip() == anchor.entry and (
-                not config or scoped or block and config_object_matches(name, block.casefold())
-            ):
-                matches += 1
-                matched_block = block
-        if matches != 1:
-            raise ReferenceIssue(
-                "CONFIGURATION_ANCHOR", "RANGE_MISMATCH", f"{field}.entry", anchor.evidence,
-                guidance="Choose one exact line inside the delivered source and object scope.",
-            )
-        if isinstance(scoped, str):
-            if anchor.fault_port and anchor.fault_port.casefold() != scoped.casefold():
-                raise ReferenceIssue(
-                    "CONFIGURATION_ANCHOR", "LOCATOR_MISMATCH", f"{field}.fault_port", anchor.fault_port,
-                    guidance=f"Use the interface covered by this configuration capture ({scoped}).",
-                )
-            if config:
-                interface = scoped
-        elif config and matched_block.casefold().startswith("interface "):
-            interface = matched_block.split()[1]
-    elif config:
-        blocks = binding.config_path.blocks if binding.config_path else ()
-        matched = {block for block in blocks if config_object_matches(anchor.object.casefold(), block.casefold())}
-        if anchor.entry not in blocks or not matched:
-            raise ReferenceIssue(
-                "CONFIGURATION_ANCHOR", "RANGE_MISMATCH", f"{field}.entry", anchor.evidence,
-                guidance="Select a configuration entry and object covered by this normalized source.",
-            )
-        # Only an explicit canonical interface path proves the entry belongs to that object.
-        if len(matched) == 1 and len(blocks) == 2:
-            [block] = matched
-            if block.casefold().startswith("interface ") and block != anchor.entry:
-                interface = block.split()[1]
     assert contribution is not None
     normalized = FaultAnchor(
         hypothesis_ref=hypothesis, kind=anchor.kind, device=source.device,

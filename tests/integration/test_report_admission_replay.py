@@ -12,7 +12,7 @@ import pytest
 from anthill.reasoning.epistemic_history import EPISTEMIC_SCHEMA_VERSION
 from anthill.reasoning.epistemic_recovery import recover_epistemic_projection
 from anthill.host import report_authority
-from anthill.case.orchestration.decision_admission import bind_missing_entry
+from anthill.evidence.anchors import bind_missing_entry
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.diagnosis import ResponseAnchor
@@ -112,8 +112,12 @@ def test_archived_descriptor_and_receipts_without_upgrading_v16_report(tmp_path,
                     )
                 }
             )
-            session = SimpleNamespace(epochs=epochs, store=store, case=case, access=access)
             binding = SimpleNamespace(span=span, citation_receipt_ids=(key,))
-            scope, _, receipts = bind_missing_entry(session, anchor, binding, source, "anchor")
+            scope, _, receipts = bind_missing_entry(
+                anchor, binding, source, "anchor", config_epoch=epochs.config_epoch, access=access,
+                read_capture=lambda digest, length: store.raw_outputs(case_id).read_capture(
+                    digest, length, account=lambda _: None,
+                ),
+            )
             assert receipts == (key,) and scope.path == anchor.object
     assert sha256(db_path.read_bytes()).digest() == digest

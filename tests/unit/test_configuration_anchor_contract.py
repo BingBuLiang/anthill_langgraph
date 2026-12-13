@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from anthill.case.orchestration.decision_admission import bind_missing_entry
+from anthill.evidence.anchors import bind_missing_entry
 from anthill.evidence.references import ReferenceIssue
 from anthill.contracts.diagnosis import ResponseAnchor
 from anthill.contracts.enums import ObservationStatus
@@ -179,12 +179,10 @@ def test_missing_guard_never_fetches_ineligible_scope(control):
         citation_receipt_ids=() if control == "no-receipt" else ("receipt",),
     )
     read = Mock(side_effect=AssertionError("must not read even local unqualified bytes"))
-    context = SimpleNamespace(
-        epochs=SimpleNamespace(config_epoch="now"), access=None, store=SimpleNamespace(read_raw_output=read)
-    )
     with pytest.raises(ReferenceIssue) as error:
         bind_missing_entry(
-            context, ResponseAnchor.model_validate(MISSING), binding, observation, "anchor"
+            ResponseAnchor.model_validate(MISSING), binding, observation, "anchor",
+            config_epoch="now", access=None, read_capture=read,
         )
     assert error.value.code == (
         "CONFIGURATION_ANCHOR_STALE"
