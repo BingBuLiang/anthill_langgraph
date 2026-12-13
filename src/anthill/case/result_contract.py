@@ -1,8 +1,8 @@
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import Field, StringConstraints, model_validator
-from pydantic_core import PydanticCustomError
+from pydantic import Field, StringConstraints, ValidationError, model_validator
+from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.evidence.excerpts import EvidenceQuote, EvidenceSpan
@@ -183,23 +183,51 @@ class ResponseAnchor(StrictModel):
         default=None, description="One allowed CTBench category label (for example 'interface IP error'), never prose. Put the causal explanation in the result summary and symptom explanation.",
     )
 
-    @model_validator(mode="after")
-    def require_consistent_location(self) -> "ResponseAnchor":
-        field = None
-        if (self.kind == "CONFIGURATION") != (self.fault_kind is not None):
-            field = "fault_kind"
-        elif (self.fault_kind == "MISSING") != (self.entry is None):
-            field = "entry"
-        elif (self.fault_kind == "MISSING") != (self.expected_spec is not None):
-            field = "expected_spec"
-        if field:
-            raise PydanticCustomError(
-                "configuration_anchor_fields",
-                "CONFIGURATION requires fault_kind. For MISSING use entry=null and expected_spec; "
-                "otherwise use an existing entry and no expected_spec.",
-                {"field": field},
-            )
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def require_consistent_location(cls, value):
+        if not isinstance(value, dict):
+            return value
+        kind, fault = value.get("kind", "CONFIGURATION"), value.get("fault_kind")
+        issues: list[InitErrorDetails] = []
+
+        def issue(field, requirement, next_step):
+            issues.append(InitErrorDetails(
+                type=PydanticCustomError(
+                    "configuration_anchor_fields",
+                    "The field does not meet the selected anchor type's requirements.",
+                    {"requirement": requirement, "next_step": next_step, "value_present": field in value},
+                ),
+                loc=(field,), input=value.get(field),
+            ))
+
+        if kind not in ("CONFIGURATION", "NON_CONFIGURATION"):
+            issue("kind", "Use CONFIGURATION or NON_CONFIGURATION.",
+                  "Choose whether the anchor identifies a configuration entry or an observed state.")
+        elif kind == "NON_CONFIGURATION" and fault is not None:
+            issue("fault_kind", "NON_CONFIGURATION allows only null or omitted fault_kind.",
+                  "Omit fault_kind or set it to null for a NON_CONFIGURATION anchor.")
+        elif kind == "CONFIGURATION" and fault not in ("MISSING", "INCORRECT", "EXTRANEOUS"):
+            issue("fault_kind", "CONFIGURATION requires MISSING, INCORRECT, or EXTRANEOUS.",
+                  "Choose the type supported by the cited configuration.")
+        elif kind == "CONFIGURATION" and fault == "MISSING":
+            if "entry" not in value or value["entry"] is not None:
+                issue("entry", "MISSING requires an explicit null entry and an expected_spec.",
+                      "Set entry to null. Put the absent command or identifying prefix in expected_spec, "
+                      "not a line naming the enclosing configuration scope.")
+            if not isinstance(value.get("expected_spec"), (dict, ExpectedConfigEntry)):
+                issue("expected_spec", "MISSING requires an expected_spec object with match and tokens.",
+                      "Supply match as EXACT_ENTRY or ENTRY_PREFIX and its literal tokens; keep entry null.")
+        elif kind in ("CONFIGURATION", "NON_CONFIGURATION"):
+            if value.get("entry") is None:
+                issue("entry", "This anchor requires the exact observed entry or state, not null.",
+                      "Supply the existing configuration entry or observed state from the cited source.")
+            if value.get("expected_spec") is not None:
+                issue("expected_spec", "Only CONFIGURATION with fault_kind=MISSING uses expected_spec.",
+                      "Remove expected_spec or set it to null; retain the observed entry.")
+        if issues:
+            raise ValidationError.from_exception_data(cls.__name__, issues)
+        return value
 
 
 class SymptomExplanation(StrictModel):

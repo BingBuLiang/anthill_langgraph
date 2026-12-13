@@ -1,6 +1,7 @@
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, ValidationError, WrapValidator
+from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from anthill.contracts.base import StrictModel
 from anthill.case.result_contract import (
@@ -92,4 +93,31 @@ class AbstainAction(StrictModel):
     follow_up: Text | None = None
 
 
-TerminalAction = ConcludeAction | PartialAction | AbstainAction
+_TERMINAL_BY_KIND = {"CONCLUDE": ConcludeAction, "PARTIAL": PartialAction, "ABSTAIN": AbstainAction}
+
+
+def _validate_terminal_kind(value, handler):
+    """Use the explicit kind without validating any of the other branches."""
+    if not isinstance(value, dict):
+        return handler(value)
+    if "kind" not in value:
+        # Preserve previously accepted untagged proposals; on failure ask for a kind.
+        try:
+            return handler(value)
+        except ValidationError:
+            pass
+    elif isinstance(kind := value["kind"], str) and kind in _TERMINAL_BY_KIND:
+        return _TERMINAL_BY_KIND[kind].model_validate(value)
+    raise ValidationError.from_exception_data("TerminalAction", [InitErrorDetails(
+        type=PydanticCustomError(
+            "diagnosis_terminal_kind",
+            "Select the diagnosis result kind before submitting its fields.",
+            {"requirement": "CONCLUDE, PARTIAL, or ABSTAIN",
+             "next_step": "Set kind to the result type you intend to submit and supply that type's fields.",
+             "value_present": "kind" in value},
+        ),
+        loc=("kind",), input=value.get("kind"),
+    )])
+
+
+TerminalAction = Annotated[ConcludeAction | PartialAction | AbstainAction, WrapValidator(_validate_terminal_kind)]

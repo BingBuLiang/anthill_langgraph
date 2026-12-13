@@ -6,6 +6,7 @@ from pydantic import JsonValue, ValidationError
 
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,48}$")
 _SAFE_TAG_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,48}$")
+_VALUE_DETAILS = {"configuration_anchor_fields", "diagnosis_terminal_kind"}
 _CUSTOM_PREFIXES = (
     "diagnosis_",
     "evidence_",
@@ -163,10 +164,20 @@ def validation_detail(
     names, literals = schema_vocabulary(schema)
     public_labels = names | literals
     details: list[dict[str, JsonValue]] = []
-    for issue in exc.errors(include_input=False, include_url=False):
+    errors = exc.errors(include_url=False)
+    for issue in errors:
         error_type = issue["type"]
         context = issue.get("ctx") or {}
         loc = issue["loc"]
+        minimum = context.get("min_length")
+        actual = issue.get("input")
+        if (error_type == "too_short" and isinstance(actual, (list, tuple))
+                and isinstance(minimum, int) and len(actual) >= minimum
+                and any(isinstance(child["loc"], tuple) and len(child["loc"]) > len(loc)
+                        and child["loc"][:len(loc)] == loc for child in errors)):
+            # Pydantic counts only the valid items for some bounded tuples.
+            # Report the invalid item, not a fictitious shortage of supplied items.
+            continue
         path = ""
         extra_field: str | None = None
         for index, item in enumerate(loc):
@@ -243,7 +254,7 @@ def validation_detail(
             limit = context.get(bound)
             constraint = f"{bound}={limit}"
             message = f"Supply a number {direction} {limit}."
-        elif error_type.startswith(_CUSTOM_PREFIXES):
+        elif error_type in _VALUE_DETAILS or error_type.startswith(_CUSTOM_PREFIXES):
             message = issue["msg"]  # Static templates from the proposal contracts.
             constraint = error_type
         elif error_type == "value_error":
@@ -270,6 +281,18 @@ def validation_detail(
 
         detail = schema_issue(error_type, path[:160] or "$", message[:480])
         detail["constraint"] = constraint
+        if error_type in _VALUE_DETAILS:
+            actual = issue.get("input")
+            if not context["value_present"]:
+                actual = "<omitted>"
+            elif isinstance(actual, str):
+                actual = "".join(c if c.isprintable() else " " for c in actual)
+                actual = actual[:240] + ("…" if len(actual) > 240 else "")
+            elif actual is not None and not isinstance(actual, (bool, int, float)):
+                actual = {"dict": "<object>", "list": "<array>"}.get(type(actual).__name__, "<invalid type>")
+            elif isinstance(actual, (int, float)) and not isinstance(actual, bool):
+                actual = str(actual)[:240] if abs(actual) < 1e100 else "<out-of-range number>"
+            detail.update(actual_value=actual, requirement=context["requirement"], next_step=context["next_step"])
         details.append(detail)
     return bounded_issues(tuple(details))
 
@@ -288,6 +311,12 @@ def bounded_issues(
             message = min(message, str(prior["message"]))
             retryable &= prior["retryable"] is True
         ordered[identity] = {**labels, "message": message, "retryable": retryable}
+        if labels["error_type"] in _VALUE_DETAILS and "actual_value" in issue:
+            ordered[identity].update(
+                actual_value=issue["actual_value"],
+                requirement=str(issue["requirement"])[:480],
+                next_step=str(issue["next_step"])[:480],
+            )
     return tuple(ordered[key] for key in sorted(ordered)[:8])
 
 

@@ -177,8 +177,15 @@ def runtime_hooks(
         if target := resolve_target(tx, case_id, ref):
             if target in material_delivered(tx, case_id, actor):
                 return target
-            for parent, (_, callee) in tx.relations(case_id).items():
-                if actor == callee and target in tx.message(case_id, parent)["references"]:
+            # The recipient's first wire can carry an authorized INFORM or open REQUEST.
+            # A queued reference alone does not authorize recall or onward disclosure.
+            for _, event in tx.pending(case_id, actor):
+                if "message_id" not in event:
+                    continue
+                message = tx.message(case_id, event["message_id"])
+                if message["receiver"] != actor or target not in message["references"]:
+                    continue
+                if message["primitive"] == "INFORM" or event["message_id"] in tx.relations(case_id):
                     return target
             return None
         if ref.startswith("topology:"):
@@ -1130,7 +1137,7 @@ def runtime_hooks(
         from anthill.host.recall import actor_recall
         _charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
         return actor_recall(
-            tx, case_id, actor, selection, resolve=resolve, epochs=epochs,
+            tx, case_id, actor, selection, epochs=epochs,
             structure=lambda ref: recalled_structure(snapshot(tx, case_id)[3], ref),
         )
 

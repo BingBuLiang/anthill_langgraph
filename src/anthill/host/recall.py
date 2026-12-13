@@ -7,11 +7,12 @@ from anthill.evidence.epochs import ContextEpochs
 from anthill.contracts.errors import PermissionDenied
 from anthill.agents.inspection import RecallTarget
 from anthill.evidence.observation_records import ObservationRecord
+from anthill.host.history import material_delivered
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.reasoning.graph import EpistemicState
 
 
-def actor_recall(tx, case_id, actor, selection, *, resolve, epochs, structure=None):
+def actor_recall(tx, case_id, actor, selection, *, epochs, structure=None):
     """Project current actor-readable records; never replay native history or receipts."""
     target = selection.target
     ref = target.ref
@@ -55,7 +56,7 @@ def actor_recall(tx, case_id, actor, selection, *, resolve, epochs, structure=No
     elif target.kind == "structure" and structure is not None:
         if detail := structure(ref):
             put("structure", detail)
-    elif target.kind == "cognition" and resolve(tx, case_id, actor, ref) == ref:
+    elif target.kind == "cognition" and ref in material_delivered(tx, case_id, actor):
         canonical, _, version = ref.rpartition("@")
         if version.isdecimal() and len(version) < 12:
             events = tx.diagnosis_events(case_id)
