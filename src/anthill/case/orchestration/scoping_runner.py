@@ -26,7 +26,7 @@ from anthill.workbench.history_projection import initial_disclosure_refs
 from anthill.workbench.scoping import initial_handoff_refs, scoping_model_input
 from anthill.host.scoping_budget import ScopingLimits, scoping_availability, scoping_usage
 from anthill.communication.delivery import combine_source_proofs
-from anthill.evidence.disclosure import material_digest
+from anthill.evidence.disclosure import initial_disclosed_records, material_digest, verify_disclosed_archives
 from anthill.host.history_authority import bind_disclosed_sources
 from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.network.cli_policy import cli_admission_issue
@@ -90,7 +90,7 @@ from anthill.agents.general_diagnosis.supervisor import (
     ScopingProposal,
 )
 from anthill.agents.scoping.agent import ModelScopingAgent
-from anthill.evidence.ledger import InvalidationKind, source_observation_ids
+from anthill.evidence.ledger import source_observation_ids
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.cli_topology import source_locator
 from anthill.network.gateway import GatekeepingReadGateway
@@ -899,39 +899,16 @@ class _ScopingPass:
         verified_raw: dict[tuple[str, str, str], tuple[int, ...]] = {}
 
         def current_material() -> tuple[dict, dict]:
-            if session.store is not None:
-                with session.store.transaction(write=False) as tx:
-                    observation_rows = {ref: tx.observation(session.case.case_id, ref) for ref in observations}
-                    records = tx.evidence(session.case.case_id, include_invalid=True) if evidence else ()
-                    facts = {}
-                    for row in records:
-                        if row.evidence_id not in evidence:
-                            continue
-                        if any(event.kind is not InvalidationKind.SUPERSEDED
-                               for event in tx.invalidations(session.case.case_id, row.evidence_id)):
-                            continue
-                        origin = tx.observation(session.case.case_id, row.observation_id)
-                        if origin is None or not self.permits_observation(origin):
-                            continue
-                        # Projected normalized facts must still resolve to the
-                        # same original archive, even if a newer fact is current.
-                        digest = row.fact.get("stdout_digest") or row.fact.get("archive_digest")
-                        if digest is not None:
-                            referenced_archives.add((origin.observation_id, "stdout", digest))
-                        facts[row.evidence_id] = (row, origin)
-            else:
-                observation_rows = {row.observation_id: row for row in session.committed_observations}
-                facts = {
-                    row.evidence_id: (row, origin)
-                    for row in session.ledger.active_for_case(session.case.case_id)
-                    if row.evidence_id in evidence
-                    and (origin := observation_rows.get(row.observation_id)) is not None
-                    and self.permits_observation(origin)
-                }
-            return ({
-                ref: row for ref, row in observation_rows.items()
-                if row is not None and self.permits_observation(row)
-            }, facts)
+            read = partial(
+                initial_disclosed_records, case_id=session.case.case_id, ledger=session.ledger,
+                committed=session.committed_observations if session.store is None else (),
+                observations=observations, evidence=evidence,
+                permits=self.permits_observation, referenced_archives=referenced_archives,
+            )
+            if session.store is None:
+                return read(None)
+            with session.store.transaction(write=False) as tx:
+                return read(tx)
 
         def bind_source(ref: str) -> bool:
             nonlocal inventory_bound
@@ -1007,19 +984,11 @@ class _ScopingPass:
                     if any(tx.invalidations(session.case.case_id, f"ev:{ref}:raw-cli")
                            for ref, _, _ in archives):
                         raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-                for ref, stream, digest in archives:
-                    row, locator = access.authorized_raw_ref(ref, stream)
-                    if locator.digest != digest:
-                        raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-                    archive = access.store.raw_outputs(row.case_id)
-                    stamp = archive.archive_stamp(digest, locator.captured_bytes)
-                    key = (ref, stream, digest)
-                    if verified_raw.get(key) != stamp:
-                        if locator.captured_bytes:
-                            archive.read_capture(digest, locator.captured_bytes, account=lambda _: None)
-                        elif digest != sha256(b"").hexdigest():
-                            raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-                        verified_raw[key] = stamp
+                verify_disclosed_archives(
+                    access, {(ref, stream, digest, None) for ref, stream, digest in archives},
+                    archive_stamps=verified_raw, error_code="SCOPING_HISTORY_SOURCE_UNAUTHORIZED",
+                    on_archive_error=None,
+                )
 
         def freeze() -> CommunicationSourceProof:
             validate()

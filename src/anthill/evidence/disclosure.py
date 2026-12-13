@@ -58,6 +58,71 @@ def disclosed_records(
 
 
 
+def initial_disclosed_records(
+    tx: "DomainTransaction | None", case_id: str, *, ledger: InMemoryEvidenceLedger,
+    committed: Collection[ObservationRecord], observations: set[str], evidence: set[str],
+    permits: Callable[[ObservationRecord], bool], referenced_archives: set[tuple[str, str, str]],
+) -> tuple[dict, dict]:
+    """Keep historical normalized facts bound to the exact original, even after supersession."""
+    if tx is not None:
+        observation_rows = {ref: tx.observation(case_id, ref) for ref in observations}
+        records = tx.evidence(case_id, include_invalid=True) if evidence else ()
+        facts = {}
+        for row in records:
+            if row.evidence_id not in evidence:
+                continue
+            if any(event.kind is not InvalidationKind.SUPERSEDED
+                   for event in tx.invalidations(case_id, row.evidence_id)):
+                continue
+            origin = tx.observation(case_id, row.observation_id)
+            if origin is None or not permits(origin):
+                continue
+            # Projected normalized facts must still resolve to the
+            # same original archive, even if a newer fact is current.
+            digest = row.fact.get("stdout_digest") or row.fact.get("archive_digest")
+            if digest is not None:
+                referenced_archives.add((origin.observation_id, "stdout", digest))
+            facts[row.evidence_id] = (row, origin)
+    else:
+        observation_rows = {row.observation_id: row for row in committed}
+        facts = {
+            row.evidence_id: (row, origin)
+            for row in ledger.active_for_case(case_id)
+            if row.evidence_id in evidence
+            and (origin := observation_rows.get(row.observation_id)) is not None
+            and permits(origin)
+        }
+    return ({
+        ref: row for ref, row in observation_rows.items()
+        if row is not None and permits(row)
+    }, facts)
+
+
+def verify_disclosed_archives(
+    access, archive_ids: Collection[ArchivePin], *, archive_stamps: dict[tuple[str, str, str], tuple[int, ...]],
+    error_code: str, on_archive_error: Callable[[str, OutputStream, str, RawOutputError], None] | None,
+) -> None:
+    """Resolve current authority on every use and reuse only a matching archive stamp."""
+    for obs, stream, digest, size in archive_ids:
+        row, raw = access.authorized_raw_ref(obs, stream)
+        if raw.digest != digest or (size is not None and size != raw.captured_bytes):
+            raise PermissionDenied(error_code)
+        archive = access.store.raw_outputs(row.case_id)
+        try:
+            stamp = archive.archive_stamp(digest, raw.captured_bytes)
+            key = obs, stream, digest
+            if archive_stamps.get(key) != stamp:
+                if raw.captured_bytes:
+                    archive.read_capture(digest, raw.captured_bytes, account=lambda _: None)
+                elif digest != sha256(b"").hexdigest():
+                    raise PermissionDenied(error_code)
+                archive_stamps[key] = stamp
+        except RawOutputError as exc:
+            if on_archive_error is not None:
+                on_archive_error(obs, stream, digest, exc)
+            raise
+
+
 def verify_disclosed_material(
     access, committed_observations: Collection[ObservationRecord], *,
     archive_ids: set[ArchivePin], spans: set[str], receipts: set[str], topology_sources: set[str],
@@ -68,24 +133,10 @@ def verify_disclosed_material(
     if archive_ids or spans or receipts:
         if access is None or not access.allow_text:
             _denied()
-        for obs, stream, digest, size in archive_ids:
-            row, raw = access.authorized_raw_ref(obs, stream)
-            if raw.digest != digest or (size is not None and size != raw.captured_bytes):
-                _denied()
-            archive = access.store.raw_outputs(row.case_id)
-            try:
-                stamp = archive.archive_stamp(digest, raw.captured_bytes)
-                key = obs, stream, digest
-                if archive_stamps.get(key) != stamp:
-                    if raw.captured_bytes:
-                        archive.read_capture(digest, raw.captured_bytes, account=lambda _: None)
-                    elif digest != sha256(b"").hexdigest():
-                        _denied()
-                    archive_stamps[key] = stamp
-            except RawOutputError as exc:
-                if on_archive_error is not None:
-                    on_archive_error(obs, stream, digest, exc)
-                raise
+        verify_disclosed_archives(
+            access, archive_ids, archive_stamps=archive_stamps,
+            error_code="MODEL_WIRE_HISTORY_SOURCE_UNAUTHORIZED", on_archive_error=on_archive_error,
+        )
         for ref in spans:
             _, row = access.resolve_span(ref, "history", current=True)
             if recipient is not None and not recipient(row):
