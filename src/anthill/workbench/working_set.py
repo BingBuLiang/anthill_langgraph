@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
 from anthill.contracts.evidence_access import ReadEvidenceAction
+from anthill.evidence.coverage import range_gaps
 from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id
 from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
 
@@ -18,6 +19,83 @@ if TYPE_CHECKING:
     from anthill.case.evidence_access import EvidenceAccess
 
 RECENT_EXPLORATION_DECISIONS = 3
+
+
+class WorkingSet:
+    """One grant's projection state. Only range locators can outlive the grant."""
+
+    def __init__(self, role_windows: dict[tuple[str, int, int], str] | None) -> None:
+        self.active: dict[str, tuple[int, int]] = {}
+        self.role_windows = role_windows
+        self.plan: dict[str, tuple[Receipt, int, int]] = {}
+        # Projection-local metadata, never a source of Evidence or delivery authority.
+        self.recent_exploration: dict[tuple, int] = {}
+        self.access_recency: dict[tuple, int] = {}
+        self.pending: dict[tuple, tuple[Receipt, str, str, list[tuple[int, int]]]] = {}
+        self.exploration: set[tuple] = set()
+        self.touches: set[tuple] = set()
+        self.sequence = 0
+        self.omissions: list[dict] = []
+        self.visible: tuple[str, ...] = ()
+
+    def release_projection(self) -> None:
+        self.plan.clear()
+        self.exploration.clear()
+        self.touches.clear()
+
+    def release(self) -> None:
+        self.active.clear()
+        self.visible = ()
+        self.pending.clear()
+        self.access_recency.clear()
+        self.recent_exploration.clear()
+
+    def confirm(
+        self, visible: dict[str, tuple[int, int]], receipts: dict[str, Receipt],
+        before: dict[str, Receipt],
+    ) -> None:
+        confirmed_turn = self.sequence + 1
+        for identity in visible:
+            row = receipts[identity]
+            if identity not in before:
+                self.access_recency[row.locator] = confirmed_turn
+                self.recent_exploration[row.locator] = confirmed_turn
+            def overlaps_range(source_key):
+                return (source_key[:-2] == row.locator[:-2] and
+                        source_key[-2] < row.end and row.start < source_key[-1])
+            if any(map(overlaps_range, self.exploration)):
+                self.recent_exploration[row.locator] = confirmed_turn
+                self.access_recency[row.locator] = confirmed_turn
+            elif any(map(overlaps_range, self.touches)):
+                self.access_recency[row.locator] = confirmed_turn
+        confirmed_ranges = {}
+        for identity in visible:
+            row = receipts[identity]
+            confirmed_ranges.setdefault(row.source, []).append((row.start, row.end, identity))
+        for locator, (receipt, identity, kind, remaining) in list(self.pending.items()):
+            outstanding = [
+                gap for interval in remaining for gap in range_gaps(
+                    interval, confirmed_ranges.get(receipt.source, []),
+                )
+            ]
+            if outstanding:
+                self.pending[locator] = (receipt, identity, kind, outstanding)
+            else:
+                del self.pending[locator]
+        self.visible = tuple(visible)
+        # Visibility is a delivery fact for just this turn. Only an actual
+        # selection or explicit displacement can replace resident locators.
+        if visible or any(row.get("was_active") for row in self.omissions):
+            self.active = visible
+            if self.role_windows is not None:
+                self.role_windows.clear()
+                for identity in visible:
+                    receipt = receipts[identity]
+                    if receipt.stream == "stdout" and receipt.epoch_match == "MATCH":
+                        key = receipt.observation_id, receipt.start, receipt.end
+                        self.role_windows[key] = receipt.blob_digest
+        self.release_projection()
+        self.sequence = confirmed_turn
 
 
 def projection_basis(context: dict, *, explicit=(), confirmed_counter_reports=()) -> tuple[set[str], set[str]]:
@@ -72,17 +150,16 @@ def select_working_set(
     associated_refs: Collection[str] = (),
 ) -> list[dict]:
     """Select one request's locators and remove inline text from tool results."""
-    access._working_plan = {}
+    working = access.working_set
+    working.release_projection()
     if access.seconds() <= 0:
         raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
     capacity = access.raw_turn_capacity()
     fresh_quota = access.available(BudgetResource.MODEL_RAW_BYTES)
     candidates = []
     requested = []
-    active = access._working_set
+    active = working.active
     ineligible = []
-    access._projection_exploration.clear()
-    access._projection_touches.clear()
     decision_refs = frozenset(decision_refs)
     associated_refs = frozenset(associated_refs)
 
@@ -114,8 +191,8 @@ def select_working_set(
         refs = links(receipt, identity) if decision_refs or associated_refs else ()
         if decision_refs.intersection(refs):
             return 1
-        q = access._recent_exploration.get(receipt.locator)
-        if q is not None and 1 <= access._access_sequence + 1 - q <= RECENT_EXPLORATION_DECISIONS:
+        q = working.recent_exploration.get(receipt.locator)
+        if q is not None and 1 <= working.sequence + 1 - q <= RECENT_EXPLORATION_DECISIONS:
             return 2
         return 3 if associated_refs.intersection(refs) else 4
     materialized: dict[str, dict] = {}
@@ -126,12 +203,12 @@ def select_working_set(
         return materialized[identity]
 
     original_windows = [(feedback, feedback.pop("windows", [])) for feedback in feedbacks]
-    if (access._role_windows and not access._access_sequence and access.allow_text
+    if (working.role_windows and not access.receipts and access.allow_text
             and not confirmed_only and capacity > 0):
         # Another activation owns new credentials. Resume only previously visible
         # ranges, rechecking current authorization, epoch and immutable identity.
         supplied = {window["observation_id"] for _, windows in original_windows for window in windows}
-        for (oid, start, end), digest in access._role_windows.items():
+        for (oid, start, end), digest in working.role_windows.items():
             if oid in supplied:
                 continue
             try:
@@ -152,7 +229,7 @@ def select_working_set(
             feedback.pop("normalized_evidence", None)
         if feedback.get("requested_range"):
             bounds = tuple(feedback["requested_range"])
-            for identity in access._visible_receipts:
+            for identity in working.visible:
                 prior = access.receipts[identity]
                 if (prior.observation_id, prior.stream) != (
                     feedback.get("observation_id"), feedback.get("stream"),
@@ -208,27 +285,27 @@ def select_working_set(
             kind = window.get("projection_source", source)
             identity = window.get("receipt_id", "")
             explicit = feedback.get("operation") in {"restore", "search"} and kind != "HANDOFF"
-            gaps = access._range_gaps((receipt.start, receipt.end), access._charge_ranges(receipt))
+            gaps = range_gaps((receipt.start, receipt.end), access._charge_ranges(receipt))
             immediate = bool(gaps) or (explicit and feedback.get("operation") == "restore")
             tier = tier_for(receipt, identity, immediate=immediate)
             if immediate and identity and not window.get("text_lossy") and receipt.epoch_match != "HISTORICAL":
-                access._pending_projection.setdefault(
+                working.pending.setdefault(
                     receipt.locator, (receipt, identity, kind, [(receipt.start, receipt.end)]),
                 )
             if explicit and feedback.get("status") in {"OK", "ALREADY_IN_CONTEXT", "REUSED_QUERY"}:
-                access._projection_touches.add(receipt.locator)
+                working.touches.add(receipt.locator)
             if kind == "TOOL_RESULT" or (
                 explicit and feedback.get("operation") == "restore"
                 and feedback.get("status") != "ALREADY_IN_CONTEXT"
             ):
-                access._projection_exploration.add(receipt.locator)
+                working.exploration.add(receipt.locator)
             candidates.append((tier, len(candidates), receipt,
                                {**window, "projection_source": kind}))
             requests.append(receipt)
         requested.append((feedback, requests, feedback.copy()))
 
     queued = {item[2].locator for item in candidates}
-    for locator, (receipt, identity, kind, ranges_left) in list(access._pending_projection.items()):
+    for locator, (receipt, identity, kind, ranges_left) in list(working.pending.items()):
         if locator in queued:
             continue
         try:
@@ -244,10 +321,10 @@ def select_working_set(
         except _ACCESS_ERRORS as exc:
             reject_window(receipt, identity, exc)
             if not confirmed_only and not isinstance(exc, BudgetExceeded):
-                del access._pending_projection[locator]
+                del working.pending[locator]
             continue
         if kind == "TOOL_RESULT":
-            access._projection_exploration.add(locator)
+            working.exploration.add(locator)
         for left, right in ranges_left:
             if (piece := _working_piece(window, left, right)) is not None:
                 candidates.append((0, len(candidates), receipt,
@@ -280,7 +357,7 @@ def select_working_set(
         tier, _, receipt, candidate = item
         size = (receipt.end - receipt.start if isinstance(candidate, str)
                 else len(candidate["text"].encode()))
-        active_at = access._access_recency.get(receipt.locator, -1)
+        active_at = working.access_recency.get(receipt.locator, -1)
         return tier, -active_at, size, (
             receipt.observation_id, str(receipt.stream),
             receipt.start if isinstance(candidate, str) else candidate["start_byte"],
@@ -293,7 +370,7 @@ def select_working_set(
     initial_capacity, initial_quota = capacity, fresh_quota
 
     def choose(*, pressure, closing=False):
-        access._working_plan.clear()
+        working.plan.clear()
         capacity, fresh_quota = initial_capacity, initial_quota
         selected: list[tuple[int, int, dict]] = []
         coverage: dict[tuple, list[tuple[int, int, str]]] = {}
@@ -320,8 +397,8 @@ def select_working_set(
                 omitted.append({**receipt.audit(""), "start_byte": left, "end_byte": right,
                                 "code": "PREVIOUS_DELIVERY_UNCONFIRMED"})
             for left, right in [
-                gap for permitted in access._range_gaps(bounds, blocked)
-                for gap in access._range_gaps(permitted, ranges)
+                gap for permitted in range_gaps(bounds, blocked)
+                for gap in range_gaps(permitted, ranges)
             ]:
                 selected_end = right
                 # First-delivery previews are bounded when staged. Confirmed,
@@ -362,7 +439,7 @@ def select_working_set(
                 if not piece.get("text_lossy"):
                     fresh = sum(
                         gap_right - gap_left
-                        for gap_left, gap_right in access._range_gaps(
+                        for gap_left, gap_right in range_gaps(
                             (left, right), access._charge_ranges(receipt),
                         )
                     )
@@ -388,7 +465,7 @@ def select_working_set(
                     size = len(piece["text"].encode())
                     fresh = 0 if piece.get("text_lossy") else sum(
                         gap_right - gap_left
-                        for gap_left, gap_right in access._range_gaps(
+                        for gap_left, gap_right in range_gaps(
                             (left, right), access._charge_ranges(receipt),
                         )
                     )
@@ -400,7 +477,7 @@ def select_working_set(
                          if access.receipts[identity].source == receipt.source),
                         default=len(active) + (selection_index if pressure else index)),
                 )
-                touched = access._access_recency.get(receipt.locator, -1)
+                touched = working.access_recency.get(receipt.locator, -1)
                 def presentation(piece, end):
                     # Material and references used by fits are the ones actually sent.
                     identity = piece.get("receipt_id")
@@ -448,11 +525,11 @@ def select_working_set(
                         continue
                     right, piece, trial = best
                     size = len(piece["text"].encode())
-                    fresh = sum(b - a for a, b in access._range_gaps(
+                    fresh = sum(b - a for a, b in range_gaps(
                         (left, right), access._charge_ranges(receipt),
                     ))
                 if identity := piece["receipt_id"]:
-                    access._working_plan[identity] = (
+                    working.plan[identity] = (
                         replace(receipt, start=left, end=right, slice_digest=piece["slice_digest"]),
                         touched, display,
                     )
@@ -467,7 +544,7 @@ def select_working_set(
             source, removed = selection_order.pop()
             selected = [entry for entry in selected if entry[2] is not removed]
             coverage[source].remove((removed["start_byte"], removed["end_byte"], removed["receipt_id"] or ""))
-            access._working_plan.pop(removed["receipt_id"], None)
+            working.plan.pop(removed["receipt_id"], None)
             omitted.append({**{key: removed[key] for key in (
                 "observation_id", "stream", "blob_digest", "start_byte", "end_byte",
             )}, "code": "MODEL_INPUT_CAPACITY"})
@@ -508,5 +585,5 @@ def select_working_set(
                                     for tier, recent, size, stable in keys]
             if any(key[0] == 0 for key in keys):
                 row["pending"] = "PENDING_NOT_FIT"
-    access._working_set_omissions = omitted
+    working.omissions = omitted
     return [entry[2] for entry in selected]

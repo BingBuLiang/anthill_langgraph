@@ -1357,6 +1357,8 @@ def test_role_window_reactivation_requires_new_grant_and_receipt(archive, change
     assert set(windows) == {(oid, 0, 5)}
     current = open_access(actor="assignment:new", windows=windows)
     assert not current.receipts
+    current.confirm_working_set("metadata-only", [])
+    assert not current.receipts and set(windows) == {(oid, 0, 5)}
     if change != "stale":
         current.epochs = prior.epochs
     if change == "denied":
@@ -1370,3 +1372,24 @@ def test_role_window_reactivation_requires_new_grant_and_receipt(archive, change
         assert restored["receipt_id"] != sent["receipt_id"]
     else:
         assert resumed == [] and not current.receipts
+
+
+def test_empty_projection_keeps_residency_but_does_not_count_as_visibility(archive):
+    record, open_access, _, _ = archive
+    oid = "obs:resident"
+    record(oid, b"local interface state", state_epoch="s1")
+    windows = {}
+    session = open_access(actor="assignment:current", windows=windows)
+    session.epochs = ContextEpochs(config_epoch="old", state_epoch="s1")
+    [sent] = send(session, "first", read(session, oid, 0, 5))
+    assert session.confirm_working_set("metadata-only", []) == ()
+    assert session.working_set.visible == ()
+    assert set(windows) == {(oid, 0, 5)}
+    [carried] = send(session, "carry")
+    assert carried["receipt_id"] == sent["receipt_id"]
+    assert _dispatched(session, "carry")["charged_bytes"] == 0
+
+    session.permits_raw = lambda *_: False
+    assert not send(session, "revoked")
+    assert not windows
+    assert not session.working_set.active

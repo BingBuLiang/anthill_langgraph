@@ -45,6 +45,8 @@ from anthill.contracts.relations import RouteObservation
 from anthill.host.native_tools import project_topology_material
 from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
 from anthill.evidence.ledger import InvalidationKind
+from anthill.workbench.working_set import WorkingSet
+from anthill.evidence.coverage import range_gaps
 from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id
 from anthill.evidence.observations import observation_version_scope
 from anthill.network.cli_topology import (
@@ -132,18 +134,7 @@ class EvidenceAccess:
         )
         self.observation_is_fresh = observation_is_fresh
         self._substantive_receipts: set[str] = set()
-        self._working_set: dict[str, tuple[int, int]] = {}
-        self._role_windows = role_windows
-        self._working_plan: dict[str, tuple[Receipt, int, int]] = {}
-        # Projection-local metadata, never a source of Evidence or delivery authority.
-        self._recent_exploration: dict[tuple, int] = {}
-        self._access_recency: dict[tuple, int] = {}
-        self._pending_projection: dict[tuple, tuple[Receipt, str, str, list[tuple[int, int]]]] = {}
-        self._projection_exploration: set[tuple] = set()
-        self._projection_touches: set[tuple] = set()
-        self._access_sequence = 0
-        self._working_set_omissions: list[dict] = []
-        self._visible_receipts: tuple[str, ...] = ()
+        self.working_set = WorkingSet(role_windows)
         self._unavailable_windows: set[tuple[object, ...]] = set()
         self.used_spans: set[str] = set()
         self._delivered_topology_versions: dict[str, set[int | str]] = {}
@@ -459,7 +450,7 @@ class EvidenceAccess:
         if (span.retained_by == self.actor
                 and span.receipt_id in self._substantive_receipts
                 and any(identity == span.receipt_id for _, _, identity in coverage)
-                and not self._range_gaps((span.start_byte, span.end_byte), coverage)):
+                and not range_gaps((span.start_byte, span.end_byte), coverage)):
             return tuple(identity for _, _, identity in coverage)
         return ()
 
@@ -468,7 +459,7 @@ class EvidenceAccess:
         bounds = (0, ref.captured_bytes)
         spans, _ = self._receipt_coverage(row, ref, bounds)
         spans = [part for part in spans if part[2] in self._substantive_receipts]
-        if self._range_gaps(bounds, spans):
+        if range_gaps(bounds, spans):
             return ()
         return tuple(identity for _, _, identity in spans)
 
@@ -904,7 +895,7 @@ class EvidenceAccess:
                 raise ContractViolation("EVIDENCE_WINDOW_INVALID_RANGE")
             coverage = [(other.start, other.end, ref_id) for ref_id, other in self.receipts.items()
                         if other.source == receipt.source and ref_id in self._substantive_receipts]
-            if self._range_gaps((start, end), coverage):
+            if range_gaps((start, end), coverage):
                 raise ContractViolation("EVIDENCE_WINDOW_NOT_DELIVERED")
         if end - start > 2048:
             raise ContractViolation(
@@ -1054,11 +1045,11 @@ class EvidenceAccess:
                                if left < receipt.end and receipt.start < right)
                 refs.extend("receipt:" + ref for left, right, ref in ranges
                             if ref and left < receipt.end and receipt.start < right)
-                missing.extend(self._range_gaps((receipt.start, receipt.end), ranges))
+                missing.extend(range_gaps((receipt.start, receipt.end), ranges))
             if (bounds := feedback.get("requested_range")) and len({r.source for r in receipts}) == 1:
                 start, end = bounds
                 ranges = coverage[receipts[0].source]
-                missing = self._range_gaps((start, end), ranges)
+                missing = range_gaps((start, end), ranges)
                 visible = [(max(left, start), min(right, end))
                            for left, right, _ in ranges if left < end and start < right]
                 refs = ["receipt:" + ref for left, right, ref in ranges
@@ -1110,23 +1101,17 @@ class EvidenceAccess:
         for identity, receipt in self.receipts.items():
             if (f"receipt:{identity}" in references
                     or retained_span_id(receipt) in references):
-                self._access_recency[receipt.locator] = self._access_sequence
+                self.working_set.access_recency[receipt.locator] = self.working_set.sequence
 
     def release_projection(self, *, retain_unconfirmed: bool = False) -> None:
         if not retain_unconfirmed:
             for invocation in tuple(self._pending_raw):
                 self.release_raw_dispatch(invocation)
-        self._working_plan.clear()
-        self._projection_exploration.clear()
-        self._projection_touches.clear()
+        self.working_set.release_projection()
 
     def release_working_set(self, *, retain_unconfirmed: bool = False) -> None:
         self.release_projection(retain_unconfirmed=retain_unconfirmed)
-        self._working_set.clear()
-        self._visible_receipts = ()
-        self._pending_projection.clear()
-        self._access_recency.clear()
-        self._recent_exploration.clear()
+        self.working_set.release()
 
     def _raw_reservation_key(self, invocation: str) -> str:
         return f"{self.actor}:{invocation}:raw"
@@ -1162,7 +1147,7 @@ class EvidenceAccess:
             receipt = self._window_receipt(window)
             identity = window.get("receipt_id")
             if identity:
-                planned = self._working_plan.get(identity)
+                planned = self.working_set.plan.get(identity)
                 if planned is not None:
                     if planned[0] != receipt:
                         raise ContractViolation("EVIDENCE_WORKING_SET_CHANGED")
@@ -1177,7 +1162,7 @@ class EvidenceAccess:
             historical = self._charge_ranges(receipt)
             width = receipt.end - receipt.start
             fresh = sum(
-                right - left for left, right in self._range_gaps((receipt.start, receipt.end), historical)
+                right - left for left, right in range_gaps((receipt.start, receipt.end), historical)
             )
             unconfirmed += fresh
             reprojected += width - fresh
@@ -1228,7 +1213,7 @@ class EvidenceAccess:
                 if window.get("text_lossy"):
                     continue
                 receipt = self._window_receipt(window)
-                for left, right in self._range_gaps(
+                for left, right in range_gaps(
                     (receipt.start, receipt.end), self._charge_ranges(receipt),
                 ):
                     outstanding.append({**receipt.audit(""), "start_byte": left, "end_byte": right})
@@ -1252,7 +1237,7 @@ class EvidenceAccess:
                  "source": window.get("projection_source", "ACCESS")}
                 for window in windows
             ],
-            "omitted_windows": self._working_set_omissions,
+            "omitted_windows": self.working_set.omissions,
             **({"unconfirmed_ranges": outstanding} if outstanding else {}),
             "remaining": self.remaining(),
         }, commit=self.persist_budget if charged else None)
@@ -1261,7 +1246,7 @@ class EvidenceAccess:
         """Check the receiver's selected, unconfirmed portion of the final request."""
         return any(
             window.get("projection_source") == "HANDOFF"
-            and (plan := self._working_plan.get(window.get("receipt_id"))) is not None
+            and (plan := self.working_set.plan.get(window.get("receipt_id"))) is not None
             and plan[0].epoch_match == "MATCH" and _substantive_text(window["text"])
             and self._new_coverage_bytes(plan[0]) > 0
             for window in windows
@@ -1271,7 +1256,7 @@ class EvidenceAccess:
         """Commit exactly the authorized locators in the trusted request."""
         old_pending = self._pending
         before = self.receipts.copy()
-        self._pending = {identity: row[0] for identity, row in self._working_plan.items()}
+        self._pending = {identity: row[0] for identity, row in self.working_set.plan.items()}
         try:
             new_refs = self.delivered({"windows": windows}, invocation)
         finally:
@@ -1279,14 +1264,14 @@ class EvidenceAccess:
         visible = {}
         for index, window in enumerate(windows):
             identity = window.get("receipt_id")
-            if identity in self._working_plan and identity in self.receipts:
-                _, access, _ = self._working_plan[identity]
+            if identity in self.working_set.plan and identity in self.receipts:
+                _, access, _ = self.working_set.plan[identity]
                 if self.receipts[identity].epoch_match != "HISTORICAL":
                     visible[identity] = (access, index)
         newly_confirmed = sum(
             right - left for identity, receipt in self.receipts.items()
-            if identity not in before and identity in self._working_plan
-            for left, right in self._range_gaps((receipt.start, receipt.end), [
+            if identity not in before and identity in self.working_set.plan
+            for left, right in range_gaps((receipt.start, receipt.end), [
                 (row.start, row.end, old_id) for old_id, row in before.items()
                 if row.source == receipt.source
             ])
@@ -1307,50 +1292,11 @@ class EvidenceAccess:
                 "receipt_ids": list(visible), "new_confirmed_bytes": newly_confirmed,
                 "committed_first_delivery_bytes": charged or 0,
             }, commit=self.persist_budget)
-        elif self._working_set_omissions:
+        elif self.working_set.omissions:
             self.trace.append("evidence_working_set_omitted", {
-                "actor": self.actor, "invocation": invocation, "windows": self._working_set_omissions,
+                "actor": self.actor, "invocation": invocation, "windows": self.working_set.omissions,
             })
-        confirmed_turn = self._access_sequence + 1
-        for identity in visible:
-            row = self.receipts[identity]
-            if identity not in before:
-                self._access_recency[row.locator] = confirmed_turn
-                self._recent_exploration[row.locator] = confirmed_turn
-            def overlaps_range(source_key):
-                return (source_key[:-2] == row.locator[:-2] and
-                        source_key[-2] < row.end and row.start < source_key[-1])
-            if any(map(overlaps_range, self._projection_exploration)):
-                self._recent_exploration[row.locator] = confirmed_turn
-                self._access_recency[row.locator] = confirmed_turn
-            elif any(map(overlaps_range, self._projection_touches)):
-                self._access_recency[row.locator] = confirmed_turn
-        confirmed_ranges = {}
-        for identity in visible:
-            row = self.receipts[identity]
-            confirmed_ranges.setdefault(row.source, []).append((row.start, row.end, identity))
-        for locator, (receipt, identity, kind, remaining) in list(self._pending_projection.items()):
-            outstanding = [
-                gap for interval in remaining for gap in self._range_gaps(
-                    interval, confirmed_ranges.get(receipt.source, []),
-                )
-            ]
-            if outstanding:
-                self._pending_projection[locator] = (receipt, identity, kind, outstanding)
-            else:
-                del self._pending_projection[locator]
-        self._visible_receipts = tuple(visible)
-        self._working_set = visible
-        if self._role_windows is not None:
-            self._role_windows.clear()
-            for identity in visible:
-                receipt = self.receipts[identity]
-                if receipt.stream == "stdout" and receipt.epoch_match == "MATCH":
-                    self._role_windows[receipt.observation_id, receipt.start, receipt.end] = receipt.blob_digest
-        self._working_plan.clear()
-        self._projection_exploration.clear()
-        self._projection_touches.clear()
-        self._access_sequence = confirmed_turn
+        self.working_set.confirm(visible, self.receipts, before)
         return new_refs
 
     def _require_current_stdout(self, observation_id: str) -> tuple[ObservationRecord, RawOutputRef]:
@@ -1394,7 +1340,7 @@ class EvidenceAccess:
                 and shown.get("receipt_id") and not shown.get("text_lossy")
             ]
             bounds = prior["start_byte"], prior["end_byte"]
-            for start, end in self._range_gaps(bounds, covered):
+            for start, end in range_gaps(bounds, covered):
                 option = {"observation_id": observation, "byte_range": [start, min(end, start + capacity)]}
                 if option not in options:
                     options.append(option)
@@ -1408,7 +1354,7 @@ class EvidenceAccess:
     ) -> tuple[list[tuple[int, int, str]], list[tuple[int, int]]]:
         start, end = bounds
         spans = []
-        identities = self._visible_receipts if current else self.receipts
+        identities = self.working_set.visible if current else self.receipts
         for identity in identities:
             receipt = self.receipts[identity]
             if (receipt.observation_id, receipt.stream, receipt.blob_digest) != (
@@ -1422,24 +1368,7 @@ class EvidenceAccess:
             except _ACCESS_ERRORS:
                 continue
             spans.append((max(start, receipt.start), min(end, receipt.end), identity))
-        return spans, self._range_gaps(bounds, spans)
-
-    @staticmethod
-    def _range_gaps(
-        bounds: tuple[int, int], spans: list[tuple[int, int, str]],
-    ) -> list[tuple[int, int]]:
-        cursor, end = bounds
-        missing = []
-        for left, right, _ in sorted(spans):
-            if right <= cursor or left >= end:
-                continue
-            right = min(right, end)
-            if left > cursor:
-                missing.append((cursor, left))
-            cursor = max(cursor, right)
-        if cursor < end:
-            missing.append((cursor, end))
-        return missing
+        return spans, range_gaps(bounds, spans)
 
     def _range_feedback(
         self, row: ObservationRecord, ref: RawOutputRef, bounds: tuple[int, int],
@@ -1508,7 +1437,7 @@ class EvidenceAccess:
             and window.get("receipt_id") and not window.get("text_lossy")
         ]
         ranges = merge_ranges([(left, right) for left, right, _ in visible])
-        missing = self._range_gaps((0, raw.captured_bytes), visible)
+        missing = range_gaps((0, raw.captured_bytes), visible)
         incomplete = raw.truncated or not raw.capture_complete
         outstanding = self.unconfirmed_dispatch_windows().get(source, ())
         pending = [(left, right, "") for left, right in outstanding]
@@ -1517,7 +1446,7 @@ class EvidenceAccess:
             for gap_start, gap_end in missing for left, right in outstanding
             if left < gap_end and gap_start < right
         ])
-        recoverable = [list(gap) for bounds in missing for gap in self._range_gaps(bounds, pending)]
+        recoverable = [list(gap) for bounds in missing for gap in range_gaps(bounds, pending)]
         raw_available = self.available(BudgetResource.MODEL_RAW_BYTES)
         if unconfirmed and recoverable:
             # Do not advertise current-request bytes again or promise a fresh tail
@@ -1528,7 +1457,7 @@ class EvidenceAccess:
                     right - left
                     for window in windows if not window.get("text_lossy")
                     for receipt in (self._window_receipt(window),)
-                    for left, right in self._range_gaps(
+                    for left, right in range_gaps(
                         (receipt.start, receipt.end), self._charge_ranges(receipt),
                     )
                 )
@@ -1550,7 +1479,7 @@ class EvidenceAccess:
             code = (
                 "PREVIOUS_DELIVERY_UNCONFIRMED" if unconfirmed
                 else "TERMINAL_NO_NEW_COVERAGE" if terminal
-                else next((entry["code"] for entry in self._working_set_omissions
+                else next((entry["code"] for entry in self.working_set.omissions
                            if self.window_key(entry)[:3] == source
                            and any(entry["start_byte"] < right and left < entry["end_byte"]
                                    for left, right in missing)), None)
@@ -2062,7 +1991,7 @@ class EvidenceAccess:
             stamp, result, seen = cached
             if feedback.get("status") == "OK" or feedback.get("status") == "REUSED_QUERY" and seen is not None:
                 if self._query_ranges_visible(result):
-                    self._query_results[cache_key] = stamp, result, self._access_sequence
+                    self._query_results[cache_key] = stamp, result, self.working_set.sequence
         new_refs = []
         if (fact := self._projected_feedback(feedback)) is not None and feedback.get("active") is True:
             marker = ("route_projection", self.case().task.revision, fact["evidence_id"])
@@ -2570,10 +2499,10 @@ class EvidenceAccess:
     def _query_ranges_visible(self, result: dict, coverage=None) -> bool:
         for receipt, start, end in result.get("query_ranges", ()):
             ranges = (coverage.get(receipt, ()) if coverage is not None else [
-                (row.start, row.end, identity) for identity in self._visible_receipts
+                (row.start, row.end, identity) for identity in self.working_set.visible
                 if (row := self.receipts[identity]).source == receipt
             ])
-            if self._range_gaps((start, end), ranges):
+            if range_gaps((start, end), ranges):
                 return False
         return True
 
@@ -2583,7 +2512,7 @@ class EvidenceAccess:
             return None
         _, result, seen = cached
         empty_search = result.get("operation") == "search" and result.get("matches") == []
-        if not empty_search and (seen != self._access_sequence or not self._query_ranges_visible(result)):
+        if not empty_search and (seen != self.working_set.sequence or not self._query_ranges_visible(result)):
             return None
         return {
             **{name: value for name, value in result.items() if name != "query_ranges"},
@@ -2799,7 +2728,7 @@ class EvidenceAccess:
                     staged = [(row["start_byte"], row["end_byte"], "")
                               for row in details.get("windows", [])]
                     current = self._receipt_coverage(source, ref, bounds, current=True)[0]
-                    if missing := self._range_gaps(bounds, current + staged):
+                    if missing := range_gaps(bounds, current + staged):
                         details.update(status="PARTIAL", code="RAW_RANGE_INCOMPLETE",
                                        undelivered_ranges=[list(gap) for gap in missing])
             finally:
