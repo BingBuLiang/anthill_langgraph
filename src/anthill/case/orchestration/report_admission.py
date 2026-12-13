@@ -95,7 +95,7 @@ def require_report_disclosure_sources(
     report_ref: str, material: Callable,
 ) -> None:
     """Check immutable actual-disclosure pins, separately from cited basis."""
-    from anthill.case.orchestration.history_authority import material_digest
+    from anthill.evidence.disclosure import material_digest
     from anthill.evidence.ledger import InvalidationKind
 
     def deny() -> None:

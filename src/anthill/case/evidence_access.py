@@ -196,7 +196,7 @@ class EvidenceAccess:
         if not self.allow_text:
             raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, span_id)
         try:
-            row, ref = self._raw_ref(span.observation_id, span.stream)
+            row, ref = self.authorized_raw_ref(span.observation_id, span.stream)
         except PermissionDenied:
             raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, span_id) from None
         except (ContractViolation, UnsupportedCapability) as exc:
@@ -217,7 +217,7 @@ class EvidenceAccess:
     def _admits(self, row: ObservationRecord) -> bool:
         return self.permits_observation is None or self.permits_observation(row)
 
-    def _raw_ref(
+    def authorized_raw_ref(
         self, observation_id: str, stream: OutputStream,
     ) -> tuple[ObservationRecord, RawOutputRef]:
         row, ref = self.store.authorized_raw_ref(self.case(), observation_id, stream)
@@ -379,7 +379,7 @@ class EvidenceAccess:
         try:
             row, ref = (
                 self._require_current_stdout(observation_id) if current_only
-                else self._raw_ref(observation_id, "stdout")
+                else self.authorized_raw_ref(observation_id, "stdout")
             )
             if (not ref.capture_complete and not include_incomplete) or not ref.captured_bytes:
                 return None
@@ -430,7 +430,7 @@ class EvidenceAccess:
                 return None
             span = self._staged_spans.get(span_id)
             if span is not None:
-                row, ref = self._raw_ref(span.observation_id, span.stream)
+                row, ref = self.authorized_raw_ref(span.observation_id, span.stream)
                 if self._epoch(row) != "HISTORICAL" and ref.digest == span.blob_digest:
                     return row
                 return None
@@ -497,7 +497,7 @@ class EvidenceAccess:
             or receipt.task_revision != self.case().task.revision
         ):
             raise PermissionDenied("EVIDENCE_RECEIPT_CONTEXT_CHANGED")
-        row, blob = self._raw_ref(receipt.observation_id, receipt.stream)
+        row, blob = self.authorized_raw_ref(receipt.observation_id, receipt.stream)
         if (
             self._epoch(row) == "HISTORICAL" or blob != receipt.raw_ref
             or self._epoch_snapshot(row) != (receipt.epoch_match, receipt.epochs)
@@ -607,7 +607,7 @@ class EvidenceAccess:
                 span, observation = self.resolve_span(ref, "basis_refs", delivered=True)
                 if span.stream != "stdout":
                     raise PermissionDenied("TOPOLOGY_SOURCE_UNAVAILABLE")
-                row, raw = self._raw_ref(observation.observation_id, "stdout")
+                row, raw = self.authorized_raw_ref(observation.observation_id, "stdout")
                 start, end, digest = span.start_byte, span.end_byte, span.slice_digest
             else:
                 # Do not bind a bare observation ID or let it choose a window.
@@ -750,7 +750,7 @@ class EvidenceAccess:
         if not self.allow_text:
             return None
         try:
-            row, raw = self._raw_ref(observation_id, "stdout")
+            row, raw = self.authorized_raw_ref(observation_id, "stdout")
             if raw.captured_bytes == 0:
                 return None
             self.store.raw_outputs(row.case_id).assert_archived(raw.digest, raw.captured_bytes)
@@ -778,7 +778,7 @@ class EvidenceAccess:
     def _topology_capture(self, observation_id: str) -> tuple[ObservationRecord, RawOutputRef]:
         if not self.allow_text:
             raise PermissionDenied("RAW_CAPTURE_OUTSIDE_ASSIGNMENT")
-        row, raw = self._raw_ref(observation_id, "stdout")
+        row, raw = self.authorized_raw_ref(observation_id, "stdout")
         if row.status is not ObservationStatus.SUCCEEDED or self._epoch(row) == "HISTORICAL":
             raise ContractViolation("EVIDENCE_ARCHIVE_STALE")
         with self.store.transaction(write=False) as tx:
@@ -828,7 +828,7 @@ class EvidenceAccess:
                 if not active or record.fact.get("kind") != "raw_cli":
                     raise ContractViolation("QUOTE_SOURCE_UNAVAILABLE")
                 source = origin.observation_id
-            row, raw = self._raw_ref(source, anchor.stream)
+            row, raw = self.authorized_raw_ref(source, anchor.stream)
         except (PermissionDenied, ContractViolation, UnsupportedCapability) as exc:
             raise ContractViolation(f"{_access_code(exc)}: {field}.source") from exc
         if row.status is not ObservationStatus.SUCCEEDED or self._epoch(row) == "HISTORICAL" or any(
@@ -1021,7 +1021,7 @@ class EvidenceAccess:
     def _window_receipt(self, window: dict) -> Receipt:
         if not self.allow_text:
             raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
-        row, ref = self._raw_ref(window["observation_id"], window["stream"])
+        row, ref = self.authorized_raw_ref(window["observation_id"], window["stream"])
         start, end = window["start_byte"], window["end_byte"]
         if (
             ref.digest != window["blob_digest"] or not 0 <= start < end <= ref.captured_bytes
@@ -1364,7 +1364,7 @@ class EvidenceAccess:
         return new_refs
 
     def _require_current_stdout(self, observation_id: str) -> tuple[ObservationRecord, RawOutputRef]:
-        row, raw = self._raw_ref(observation_id, "stdout")
+        row, raw = self.authorized_raw_ref(observation_id, "stdout")
         with self.store.transaction(write=False) as tx:
             active = not tx.invalidations(row.case_id, f"ev:{observation_id}:raw-cli")
         if not self.allow_text or not active or self._epoch(row) == "HISTORICAL":
@@ -1658,7 +1658,7 @@ class EvidenceAccess:
                     seen.add(ref)
         for row in observations:
             for raw in row.get("raw_output_refs", ()):
-                _, source = self._raw_ref(row["observation_id"], raw["stream"])
+                _, source = self.authorized_raw_ref(row["observation_id"], raw["stream"])
                 if (source.digest, source.captured_bytes) != (raw["digest"], raw["captured_bytes"]):
                     raise ContractViolation("MODEL_WIRE_ARCHIVE_CHANGED")
 
@@ -1674,7 +1674,7 @@ class EvidenceAccess:
             )
             if not self.allow_text:
                 raise PermissionDenied("MODEL_RAW_OUTPUT_NOT_AUTHORIZED")
-            row, source = self._raw_ref(obs, stream)
+            row, source = self.authorized_raw_ref(obs, stream)
             archive = self.store.raw_outputs(row.case_id)
             if source.digest != digest or archive.archive_stamp(
                 source.digest, source.captured_bytes,
@@ -1689,7 +1689,7 @@ class EvidenceAccess:
             if not self.allow_text:
                 return None
             try:
-                row, archived = self._raw_ref(capture, stream)
+                row, archived = self.authorized_raw_ref(capture, stream)
                 self.store.raw_outputs(row.case_id).assert_archived(archived.digest, archived.captured_bytes)
             except _ACCESS_ERRORS:
                 return None
@@ -1715,7 +1715,7 @@ class EvidenceAccess:
         windows: list[dict[str, JsonValue]] = []
         for identity, receipt in reversed(self.receipts.items()):
             if self.delivered_answer_receipts(identity):
-                row, source = self._raw_ref(receipt.observation_id, receipt.stream)
+                row, source = self.authorized_raw_ref(receipt.observation_id, receipt.stream)
                 windows.append({
                     "receipt_id": identity, "device": row.device, "operation": row.operation,
                     "receipt_ref": f"receipt:{identity}",
@@ -1882,7 +1882,7 @@ class EvidenceAccess:
             prepared = {**feedback, "remaining": self.remaining()}
             if feedback.get("status") == "ALREADY_IN_CONTEXT":
                 try:
-                    row, ref = self._raw_ref(feedback["observation_id"], feedback["stream"])
+                    row, ref = self.authorized_raw_ref(feedback["observation_id"], feedback["stream"])
                     if ref != self._feedback_raw_ref or self._epoch_snapshot(row) != self._feedback_epoch:
                         raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
                     if self.recall_rows is not None and feedback.get("restored") is False:
@@ -3045,7 +3045,7 @@ class EvidenceAccess:
         self, observation_id: str, stream: OutputStream | None,
     ) -> tuple[ObservationRecord, RawOutputRef]:
         if stream is not None:
-            return self._raw_ref(observation_id, stream)
+            return self.authorized_raw_ref(observation_id, stream)
         with self.store.transaction(write=False) as tx:
             row = tx.observation(self.case().case_id, observation_id)
         if row is None or not self._admits(row):
@@ -3055,7 +3055,7 @@ class EvidenceAccess:
             if not raw.captured_bytes:
                 continue
             try:
-                permitted.append(self._raw_ref(observation_id, raw.stream))
+                permitted.append(self.authorized_raw_ref(observation_id, raw.stream))
             except PermissionDenied:
                 continue
         if len(permitted) > 1:
@@ -3064,7 +3064,7 @@ class EvidenceAccess:
             if permitted[0][1].stream != "stdout":
                 raise ContractViolation("EVIDENCE_STREAM_REQUIRED")
             return permitted[0]
-        return self._raw_ref(observation_id, "stdout")
+        return self.authorized_raw_ref(observation_id, "stdout")
 
     @staticmethod
     def _restore_near_match(obs: str, stream: OutputStream, line: int) -> dict:

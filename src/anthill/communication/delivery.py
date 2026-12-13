@@ -8,10 +8,11 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError
 
 from anthill.communication.messages import (
-    AgentEndpoint, ReportEnvelope, RequestEnvelope, VerificationReport, VerificationReportPayload,
+    AgentEndpoint, CommunicationSourceProof, ReportEnvelope, RequestEnvelope,
+    VerificationReport, VerificationReportPayload,
     VerificationRequestPayload,
 )
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.verification import VerificationAssignment
 
 if TYPE_CHECKING:
@@ -195,3 +196,49 @@ def delivered_report_refs(events: Iterable[dict]) -> set[str]:
         if event["kind"] == "verification_report_delivered"
         and event["payload"].get("report_ref")
     }
+
+
+def combine_source_proofs(proofs: tuple[CommunicationSourceProof, ...]) -> CommunicationSourceProof:
+    inventories = {row.inventory for row in proofs if row.inventory}
+    if len(inventories) > 1:
+        raise PermissionDenied("COMMUNICATION_INVENTORY_CHANGED")
+    return CommunicationSourceProof(
+        **{field: tuple(sorted({item for proof in proofs for item in getattr(proof, field)}))
+           for field in CommunicationSourceProof.model_fields if field != "inventory"},
+        inventory=next(iter(inventories), None),
+    )
+
+
+def report_disclosures(
+    payload: dict, results: tuple[dict, ...], events: Iterable[dict],
+) -> tuple[set[str], set[str]]:
+    """Identify the reports selected for dispatch, distinguishing unconfirmed deliveries."""
+    refs: set[str] = set()
+    pending: set[str] = set()
+    delivered = delivered_report_refs(events)
+
+    def include(row: object, *, recall: bool = False) -> None:
+        if isinstance(row, dict) and isinstance(ref := row.get("report_ref"), str):
+            refs.add(ref)
+            if ref not in delivered and (recall or row.get("delivery_status") == "UNCONFIRMED"):
+                pending.add(ref)
+
+    def include_feedback(item: object) -> None:
+        include(item)
+        if isinstance(item, dict) and isinstance(lookup := item.get("evidence_access_feedback"), dict):
+            for graph in (lookup, lookup.get("cognition_graph") or {}):
+                for row in graph.get("verification_reports", ()):
+                    include(row, recall=lookup.get("operation") == "recall")
+
+    view = payload.get("context_pack", payload.get("context", {}))
+    include(payload.get("feedback"))
+    if isinstance(view, dict):
+        for key in ("verification_reports", "prior_verification_reports"):
+            for row in view.get(key, ()):
+                include(row)
+        for readiness in view.get("conclusion_readiness", {}).values():
+            for key in ("eligible_hva_report_refs", "full_mechanism_refutation_refs"):
+                refs.update(readiness.get(key, ()))
+    for item in (payload, view, *results):
+        include_feedback(item)
+    return refs, pending

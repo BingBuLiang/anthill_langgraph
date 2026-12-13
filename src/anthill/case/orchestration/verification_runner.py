@@ -17,10 +17,7 @@ from anthill.workbench.context_pack import build_context_pack
 from anthill.reasoning.epistemic_history import EpistemicCommit, KnowledgeProjection
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.host.budget import ACCESS_RESOURCES
-from anthill.case.orchestration.context_projector import (
-    DiagnosisContextProjector,
-    require_shareable_report_wire,
-)
+from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.host.diagnosis_read import (
     admit_cli_read,
     admit_diagnosis_read,
@@ -28,7 +25,7 @@ from anthill.host.diagnosis_read import (
     diagnosis_read_key,
     diagnosis_read_request,
 )
-from anthill.case.orchestration.history_authority import bind_disclosed_sources, combine_source_proofs
+from anthill.host.history_authority import bind_disclosed_sources, require_shareable_report_wire
 from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
 )
@@ -42,7 +39,7 @@ from anthill.case.orchestration.cognition import (
     topology_ref,
 )
 from anthill.case.orchestration.report_admission import applicable_reports, require_report_disclosure_sources
-from anthill.communication.delivery import committed_report, report_ref, report_wire
+from anthill.communication.delivery import combine_source_proofs, committed_report, report_ref, report_wire
 from anthill.communication.messages import (
     AgentEndpoint, CommunicationAction, CommunicationSourceProof, ReportEnvelope, RequestEnvelope,
     VerificationReportPayload, VerificationRequestPayload, communication_message_id,

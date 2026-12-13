@@ -26,9 +26,9 @@ from anthill.case.orchestration.dynamic_scoping import (
     build_scoping_result,
     investigate_structure,
 )
-from anthill.case.orchestration.history_authority import (
-    bind_disclosed_sources, combine_source_proofs, material_digest,
-)
+from anthill.communication.delivery import combine_source_proofs
+from anthill.evidence.disclosure import material_digest
+from anthill.host.history_authority import bind_disclosed_sources
 from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
     _cli_admission_issue,
@@ -1299,7 +1299,7 @@ class _ScopingPass:
                            for ref, _, _ in archives):
                         raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
                 for ref, stream, digest in archives:
-                    row, locator = access._raw_ref(ref, stream)
+                    row, locator = access.authorized_raw_ref(ref, stream)
                     if locator.digest != digest:
                         raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
                     archive = access.store.raw_outputs(row.case_id)
@@ -1317,7 +1317,7 @@ class _ScopingPass:
             rows = dict(previous_observations)
             captures = set()
             for obs, stream, digest in raw | referenced_archives:
-                row, archived = access._raw_ref(obs, stream)
+                row, archived = access.authorized_raw_ref(obs, stream)
                 if archived.digest != digest:
                     raise PermissionDenied("COMMUNICATION_SOURCE_ARCHIVE_CHANGED")
                 rows[obs] = row
@@ -1326,7 +1326,7 @@ class _ScopingPass:
                 obs = access.topology_sources()(source)
                 if obs is None:
                     raise PermissionDenied("COMMUNICATION_SOURCE_LOCATOR_UNAVAILABLE")
-                row, archived = access._raw_ref(obs, "stdout")
+                row, archived = access.authorized_raw_ref(obs, "stdout")
                 rows[obs] = row
                 captures.add((obs, "stdout", archived.digest, archived.captured_bytes))
             for fact, origin in previous_facts.values():

@@ -1,13 +1,16 @@
 """Verify sources of actual model disclosures without recreating delivery grants."""
 
 from collections.abc import Callable
-from hashlib import sha256
-from json import JSONDecodeError, dumps, loads
-from typing import Never
+from functools import partial
+from json import JSONDecodeError, loads
+from typing import TYPE_CHECKING, Never
 
-from anthill.case.evidence_access import EvidenceAccess
-from anthill.case.orchestration.context_projector import require_shareable_report_wire
-from anthill.communication.delivery import report_wire
+from anthill.case.orchestration.report_admission import pending_report_disclosable, report_disclosable
+from anthill.communication.delivery import report_disclosures
+from anthill.evidence.disclosure import (
+    disclosed_records, freeze_disclosed_material, verify_disclosed_material,
+)
+from anthill.workbench.history_projection import scan_projected_sources
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.topology.versions import topology_version
@@ -16,11 +19,30 @@ from anthill.communication.messages import CommunicationSourceProof
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.host.native_tools import _remove_json_trailing_commas
-from anthill.evidence.ledger import InvalidationKind, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
 from anthill.network.cli_topology import source_locator
 from anthill.network.raw_outputs import RawOutputError
 from anthill.topology.query import TopologySelection, original_report_proof
+
+
+if TYPE_CHECKING:
+    from anthill.case.evidence_access import EvidenceAccess
+
+
+def require_shareable_report_wire(
+    session: DiagnosisSession, material: Callable, payload: dict, results: tuple[dict, ...],
+) -> None:
+    """Recheck only Host-authored REPORT deliveries/indices in the selected payload."""
+    refs, pending = report_disclosures(payload, results, session.trace.events)
+    if refs:
+        known = {report.report_ref: report for report in session.completed_reports.values()}
+        if any(
+            ref not in known or not (
+                pending_report_disclosable(session, known[ref], material) if ref in pending
+                else report_disclosable(session, known[ref], material)
+            ) for ref in refs
+        ):
+            raise PermissionDenied("MODEL_WIRE_REPORT_UNAUTHORIZED")
 
 
 def bind_disclosed_sources(
@@ -30,7 +52,7 @@ def bind_disclosed_sources(
     *,
     permitted: Callable[[ObservationRecord], bool],
     relations: Callable[[], TopologySelection],
-    access: EvidenceAccess | None,
+    access: "EvidenceAccess | None",
     skills: SkillSessionState,
     report_material: Callable | None = None,
     archive_proofs: dict[tuple[str, str, str], tuple[int, ...]] | None = None,
@@ -58,9 +80,6 @@ def bind_disclosed_sources(
     skill_slices: set[tuple[str, str, str, str]] = set()
     known_reports = {
         item.report_ref: item for item in session.completed_reports.values() if item.report_ref
-    }
-    report_sources = {
-        "basis_refs", "claim_versions", "material_refs", "observation_refs", "reviewed_report_refs",
     }
 
     def source(ref: str, *, graph_provenance: bool = False) -> bool:
@@ -97,106 +116,11 @@ def bind_disclosed_sources(
             return False
         return True
 
-    reference_fields = {
-        "id",
-        "message_id",
-        "communication_ref",
-        "binding_refs",
-        "ingress_binding_refs",
-        "alias_refs",
-        "after_report_ref",
-        "ref",
-        "version_ref",
-        "source",
-        "target",
-        "source_ref",
-        "report_ref",
-        "endpoint_ref",
-        "report_observation_refs",
-        "address_observation_refs",
-        "anchor_refs",
-        "binding_refs",
-        "resolves",
-        "target_ref",
-        "reviewed_refs",
-        "observation",
-        "evidence",
-        "span",
-        "observation_id",
-        "capture_ref",
-        "evidence_id",
-        "evidence_ref",
-        "span_id",
-        "span_ref",
-        "refs",
-        "material_refs",
-        "supports",
-        "refutes",
-        "basis_refs",
-        "observation_ids",
-        "observation_refs",
-        "evidence_refs",
-        "span_refs",
-        "receipt_refs",
-        "source_captures",
-        "topology_refs",
-        "report_refs",
-        "reviewed_report_refs",
-        "eligible_hva_report_refs",
-        "full_mechanism_refutation_refs",
-    }
-
-    def scan(obj: object, *, refs: bool = False, host: bool = False, graph: bool = False) -> None:
-        if isinstance(obj, (list, tuple)):
-            for row in obj:
-                scan(row, refs=refs, host=host, graph=graph)
-        elif isinstance(obj, str):
-            if refs:
-                source(obj, graph_provenance=graph)
-        elif isinstance(obj, dict):
-            if isinstance(obs := obj.get("observation_id"), str):
-                observation_ids.add(obs)
-                for row in (obj, *obj.get("raw_output_refs", ())):
-                    digest = row.get("blob_digest", row.get("digest"))
-                    stream = row.get("stream")
-                    if isinstance(digest, str) and stream in ("stdout", "stderr"):
-                        archive_ids.add((obs, stream, digest, row.get("captured_bytes")))
-                        if isinstance(receipt := row.get("receipt_id"), str):
-                            sent_windows.add(receipt)
-            if all(
-                isinstance(obj.get(key), str)
-                for key in ("skill_id", "section_id", "skill_version", "content_digest")
-            ):
-                skill_slices.add(
-                    tuple(
-                        obj[key]
-                        for key in (
-                            "skill_id",
-                            "section_id",
-                            "skill_version",
-                            "content_digest",
-                        )
-                    )
-                )
-            scoped_report = (
-                report_wire(known_reports[ref])
-                if isinstance((ref := obj.get("report_ref")), str) and ref in known_reports
-                else {}
-            )
-            exact_report = bool(scoped_report) and all(
-                key in obj and obj[key] == value for key, value in scoped_report.items()
-            )
-            for key, item in obj.items():
-                if key in {"text", "content", "invalid_refs", "requested_refs", "decisions"}:
-                    continue
-                # Exact producer provenance in a REPORT is governed by the
-                # complete recursive REPORT disclosure gate below. The
-                # receiver is not expected to own the producer's Receipt.
-                if exact_report and key in report_sources:
-                    continue
-                scan(item, refs=key in reference_fields, host=host,
-                     graph=graph or (host and key == "cognition_graph"))
-
+    scan = partial(
+        scan_projected_sources, known_reports=known_reports, source=source,
+        observation_ids=observation_ids, archive_ids=archive_ids,
+        sent_windows=sent_windows, skill_slices=skill_slices,
+    )
     proposal = payload.get("history_assistant")
     scan((payload, *results), host=True)
     host_reports = reports.copy()
@@ -262,29 +186,10 @@ def bind_disclosed_sources(
         raise PermissionDenied("MODEL_WIRE_HISTORY_SOURCE_UNAUTHORIZED")
 
     def records(tx):
-        read = (lambda key: tx.observation(case_id, key)) if tx else observations.get
-        evidence = (
-            {
-                row.evidence_id: row
-                for row in tx.evidence(case_id, include_invalid=True)
-                if row.evidence_id in evidence_ids
-            }
-            if tx and evidence_ids
-            else {key: session.ledger.get(key) for key in evidence_ids}
+        return disclosed_records(
+            tx, case_id, ledger=session.ledger, observations=observations,
+            observation_ids=observation_ids, evidence_ids=evidence_ids, archive_ids=archive_ids,
         )
-        obs_keys = (
-            observation_ids | source_observation_ids(tuple(row for row in evidence.values() if row))
-            | {row.observation_id for row in evidence.values() if row}
-        )
-        raw_evidence = {f"ev:{key}:raw-cli" for key, *_ in archive_ids}
-        invalidations = tx.invalidations if tx else lambda _, key: session.ledger.invalidations(key)
-        if any(
-            event.kind is not InvalidationKind.SUPERSEDED
-            for key in raw_evidence | evidence_ids
-            for event in invalidations(case_id, key)
-        ):
-            denied()
-        return {key: read(key) for key in obs_keys}, evidence
 
     def snapshot():
         if session.store is None:
@@ -358,50 +263,11 @@ def bind_disclosed_sources(
                 or (inventory_bound and inventory != session.inventory)
             ):
                 denied()
-        if archive_ids or spans or receipts - sent_windows:
-            if access is None or not access.allow_text:
-                denied()
-            for obs, stream, digest, size in archive_ids:
-                row, raw = access._raw_ref(obs, stream)
-                if raw.digest != digest or (size is not None and size != raw.captured_bytes):
-                    denied()
-                archive = access.store.raw_outputs(row.case_id)
-                try:
-                    stamp = archive.archive_stamp(digest, raw.captured_bytes)
-                    key = obs, stream, digest
-                    if archive_stamps.get(key) != stamp:
-                        if raw.captured_bytes:
-                            archive.read_capture(digest, raw.captured_bytes, account=lambda _: None)
-                        elif digest != sha256(b"").hexdigest():
-                            denied()
-                        archive_stamps[key] = stamp
-                except RawOutputError as exc:
-                    if on_archive_error is not None:
-                        on_archive_error(obs, stream, digest, exc)
-                    raise
-            for ref in spans:
-                _, row = access.resolve_span(ref, "history", current=True)
-                if recipient is not None and not recipient(row):
-                    denied()
-            for ref in receipts - sent_windows:
-                receipt = access.confirmed_stdout_receipt(ref)
-                row = next((item for item in session.committed_observations
-                            if receipt and item.observation_id == receipt.observation_id), None)
-                if not receipt or (recipient is not None and (row is None or not recipient(row))):
-                    denied()
-        if topology_sources:
-            # Structured Parser provenance may be resolved without granting
-            # raw access. Only locators currently authorized by the existing
-            # role resolver can justify replay.
-            if access is None:
-                denied()
-            resolve_topology = access.topology_sources()
-            for ref in sorted(topology_sources):
-                observation = resolve_topology(ref)
-                row = next((item for item in session.committed_observations
-                            if item.observation_id == observation), None)
-                if observation is None or (recipient is not None and (row is None or not recipient(row))):
-                    denied()
+        verify_disclosed_material(
+            access, session.committed_observations, archive_ids=archive_ids, spans=spans,
+            receipts=receipts - sent_windows, topology_sources=topology_sources,
+            archive_stamps=archive_stamps, recipient=recipient, on_archive_error=on_archive_error,
+        )
         for skill, section, version, digest in skill_slices:
             doc = skills.registry.get(skill)
             if doc is None or doc.metadata.version != version:
@@ -447,42 +313,12 @@ def bind_disclosed_sources(
         verify()
         if original is None:
             denied()
-        rows = dict(original[0])
-        archives = set()
-        for obs, stream, digest, size in archive_ids:
-            row, archive = access._raw_ref(obs, stream)
-            if archive.digest != digest or (size is not None and size != archive.captured_bytes):
-                denied()
-            rows[obs] = row
-            archives.add((obs, stream, digest, archive.captured_bytes))
-        for ref in spans:
-            span, row = access.resolve_span(ref, "history", current=True)
-            rows[row.observation_id] = row
-            _, archive = access._raw_ref(row.observation_id, span.stream)
-            archives.add((row.observation_id, span.stream, archive.digest, archive.captured_bytes))
-        for key in receipts - sent_windows:
-            receipt = access.confirmed_stdout_receipt(key)
-            if not receipt:
-                denied()
-            row, archive = access._raw_ref(receipt.observation_id, "stdout")
-            rows[row.observation_id] = row
-            archives.add((row.observation_id, "stdout", archive.digest, archive.captured_bytes))
-        if topology_sources:
-            resolve = access.topology_sources()
-            for ref in topology_sources:
-                if not (origin := resolve(ref)):
-                    denied()
-                row, archive = access._raw_ref(origin, "stdout")
-                rows[origin] = row
-                archives.add((origin, "stdout", archive.digest, archive.captured_bytes))
-        if any(row is None for row in rows.values()) or any(
-            row is None for row in original[1].values()
-        ):
-            denied()
+        observation_pins, evidence_pins, archives = freeze_disclosed_material(
+            access, original, archive_ids=archive_ids, spans=spans,
+            receipts=receipts - sent_windows, topology_sources=topology_sources,
+        )
         return CommunicationSourceProof(
-            observations=tuple(sorted((key, material_digest(row)) for key, row in rows.items())),
-            evidence=tuple(sorted((key, material_digest(row)) for key, row in original[1].items())),
-            archives=tuple(sorted(archives)),
+            observations=observation_pins, evidence=evidence_pins, archives=archives,
             topology=tuple(sorted((key, topology_version(row), key in report_only)
                                   for key, row in pinned_exact.items())),
             skills=tuple(sorted(skill_slices)),
@@ -492,18 +328,3 @@ def bind_disclosed_sources(
 
     verify.freeze = freeze
     return verify
-
-
-def material_digest(row) -> str:
-    return sha256(dumps(row.model_dump(mode="json"), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-
-
-def combine_source_proofs(proofs: tuple[CommunicationSourceProof, ...]) -> CommunicationSourceProof:
-    inventories = {row.inventory for row in proofs if row.inventory}
-    if len(inventories) > 1:
-        raise PermissionDenied("COMMUNICATION_INVENTORY_CHANGED")
-    return CommunicationSourceProof(
-        **{field: tuple(sorted({item for proof in proofs for item in getattr(proof, field)}))
-           for field in CommunicationSourceProof.model_fields if field != "inventory"},
-        inventory=next(iter(inventories), None),
-    )

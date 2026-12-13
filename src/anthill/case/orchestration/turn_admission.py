@@ -561,7 +561,7 @@ class TurnAdmissionService:
                         revision=session.case.revision + 1,
                     )
                 if outgoing is not None:
-                    from anthill.case.orchestration.history_authority import combine_source_proofs
+                    from anthill.communication.delivery import combine_source_proofs
 
                     try:
                         source_proof = combine_source_proofs(tuple(
@@ -1450,7 +1450,7 @@ class TurnAdmissionService:
             self.session.access.authorize_observe_stdout(results)
 
     def bind_general_history(self, payload: dict, results: tuple[dict, ...]) -> Callable[[], None]:
-        from anthill.case.orchestration.history_authority import bind_disclosed_sources
+        from anthill.host.history_authority import bind_disclosed_sources
 
         session = self.session
         authorize_sources = bind_disclosed_sources(

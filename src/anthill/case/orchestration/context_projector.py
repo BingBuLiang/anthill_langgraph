@@ -18,6 +18,7 @@ from anthill.case.orchestration.decision_admission import (
     evidence_version,
 )
 from anthill.host.diagnosis_session import DiagnosisSession
+from anthill.host.history_authority import require_shareable_report_wire
 from anthill.case.orchestration.report_admission import (
     applicable_reports,
     hypothesis_report_pin,
@@ -73,49 +74,6 @@ from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.topology.query import TopologySelection, select_topology
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
-
-
-def require_shareable_report_wire(
-    session: DiagnosisSession, material: Callable, payload: dict, results: tuple[dict, ...],
-) -> None:
-    """Recheck only Host-authored REPORT deliveries/indices in the selected payload."""
-    refs: set[str] = set()
-    pending: set[str] = set()
-    delivered = delivered_report_refs(session.trace.events)
-
-    def include(row: object, *, recall: bool = False) -> None:
-        if isinstance(row, dict) and isinstance(ref := row.get("report_ref"), str):
-            refs.add(ref)
-            if ref not in delivered and (recall or row.get("delivery_status") == "UNCONFIRMED"):
-                pending.add(ref)
-
-    def include_feedback(item: object) -> None:
-        include(item)
-        if isinstance(item, dict) and isinstance(lookup := item.get("evidence_access_feedback"), dict):
-            for graph in (lookup, lookup.get("cognition_graph") or {}):
-                for row in graph.get("verification_reports", ()):
-                    include(row, recall=lookup.get("operation") == "recall")
-
-    view = payload.get("context_pack", payload.get("context", {}))
-    include(payload.get("feedback"))
-    if isinstance(view, dict):
-        for key in ("verification_reports", "prior_verification_reports"):
-            for row in view.get(key, ()):
-                include(row)
-        for readiness in view.get("conclusion_readiness", {}).values():
-            for key in ("eligible_hva_report_refs", "full_mechanism_refutation_refs"):
-                refs.update(readiness.get(key, ()))
-    for item in (payload, view, *results):
-        include_feedback(item)
-    if refs:
-        known = {report.report_ref: report for report in session.completed_reports.values()}
-        if any(
-            ref not in known or not (
-                pending_report_disclosable(session, known[ref], material) if ref in pending
-                else report_disclosable(session, known[ref], material)
-            ) for ref in refs
-        ):
-            raise PermissionDenied("MODEL_WIRE_REPORT_UNAUTHORIZED")
 
 
 @dataclass
