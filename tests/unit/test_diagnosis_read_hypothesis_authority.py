@@ -80,7 +80,7 @@ def test_snapshot_read_authority(variant, role, mode):
     else:
         service = SimpleNamespace(
             runner=SimpleNamespace(session=session),
-            goal=SimpleNamespace(
+            request=SimpleNamespace(payload=SimpleNamespace(
                 target_bindings=(
                     VerificationTargetBinding(
                         hypothesis=BoundRef(ref=hyp.ref, version=1),
@@ -89,7 +89,7 @@ def test_snapshot_read_authority(variant, role, mode):
                         fault_targets=hyp.fault_targets,
                     ),
                 ),
-            ),
+            )),
             delivered_cognition_versions=delivered,
             request_cognition_versions={},
         )

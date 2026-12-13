@@ -149,8 +149,10 @@ def test_explicit_goal_handoff_resolves_observation_and_keeps_guards(tmp_path, k
         investigation_scope=lambda assignment: assignment.granted_scope,
         permits_observation=lambda assignment, candidate: candidate == request)
     work.assignment = SimpleNamespace(granted_scope=SimpleNamespace(contains_exact_target=lambda _: False))
-    work.goal = SimpleNamespace(evidence_refs=("evidence:1",) if kind == "evidence" else (),
-        span_refs=("span:1",) if kind == "span" else ())
+    work.request = SimpleNamespace(payload=SimpleNamespace(
+        evidence_refs=("evidence:1",) if kind == "evidence" else (),
+        span_refs=("span:1",) if kind == "span" else (),
+    ))
     access = EvidenceAccess(store=store, case=lambda: case, actor="assignment:new", allow_text=True,
         budget=BudgetLedger(dict(ACCESS_LIMITS)), trace=DiagnosisTrace(case.case_id, store),
         epochs=session.epochs, remaining_seconds=lambda: 60, persist_budget=lambda _: None,
@@ -167,7 +169,7 @@ def test_explicit_goal_handoff_resolves_observation_and_keeps_guards(tmp_path, k
     work.host.permits_observation = lambda *_: False
     assert not work.permits_raw(row)
     work.host.permits_observation = lambda *_: True
-    work.goal = SimpleNamespace(evidence_refs=(), span_refs=())
+    work.request = SimpleNamespace(payload=SimpleNamespace(evidence_refs=(), span_refs=()))
     assert not work.permits_raw(row)
 
 

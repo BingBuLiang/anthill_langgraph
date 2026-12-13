@@ -393,10 +393,10 @@ async def test_hva_cannot_read_after_assignment_revocation(tmp_path, monkeypatch
     attempt = None
     original = _VerificationAssignmentSession.prepare_worker
 
-    def capture(self):
+    def capture(self, context):
         nonlocal work
         work = self
-        return original(self)
+        return original(self, context)
 
     monkeypatch.setattr(_VerificationAssignmentSession, "prepare_worker", capture)
 

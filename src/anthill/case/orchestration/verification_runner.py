@@ -221,9 +221,49 @@ class VerificationRunner:
                 accepted.append(ref)
         return tuple(dict.fromkeys(accepted))
 
-    def authorize(
-        self, request: RequestEnvelope,
-    ) -> "_VerificationAssignmentSession | dict":
+    async def execute_verification(
+        self,
+        action: CommunicationAction,
+    ) -> VerificationReport | dict:
+        session = self.session
+        session.verification_cue_warnings.clear()
+        if session.store is None or session.general_endpoint is None:
+            raise ContractViolation("REQUEST_AUTHORITY_UNAVAILABLE")
+        with session.store.transaction(write=False) as tx:
+            session.require_current_read_context(tx, ())
+            request = accepted_request(
+                session.case, session.scope, session.general_endpoint, action, "diagnosis.verifier",
+                lookup=tx.communication,
+            )
+            if not isinstance(request.payload, VerificationRequestPayload):
+                raise ContractViolation("VERIFICATION_REPORT_AUTHORITY_UNAVAILABLE")
+            request_ref = request.message_id
+            previous = replay_verification(tx, session.case.case_id, request_ref)
+            if previous is not None:
+                if isinstance(previous, VerificationReport) and not set(previous.evidence_refs) <= session.active_evidence_ids():
+                    raise ContractViolation("VERIFICATION_REPORT_STALE")
+                return previous
+
+        revision = request.payload.diagnosis_revision
+        session.trace.append("verification_requested", {
+            "primitive": "REQUEST", "task_type": "VERIFY", "diagnosis_revision": revision,
+            "request_ref": request_ref,
+            "source_role": "diagnosis.general", "target_role": "diagnosis.verifier",
+        })
+        report = await self._verify(request)
+        if not isinstance(report, VerificationReport):
+            return report
+        session.trace.append("verification_report_available", {
+            "primitive": "REPORT",
+            "task_type": "VERIFY", "diagnosis_revision": revision,
+            "request_ref": report.request_ref, "assignment_ref": report.assignment_ref,
+            "status": report.conclusion,
+            "report_ref": report.report_ref, "stop_reason": report.stop_reason,
+        })
+        return report
+
+
+    async def _verify(self, request: RequestEnvelope) -> VerificationReport | dict:
         goal = request.payload
         assert isinstance(goal, VerificationRequestPayload)
         session = self.session
@@ -260,8 +300,6 @@ class VerificationRunner:
                     "FULL_MECHANISM_SUBJECT_REQUIRED",
                     "Assign one current hypothesis for full mechanism verification.",
                 )
-            snapshot = session.epistemic.hypothesis(subject.ref)
-            assert snapshot is not None
 
         issue = _request_reference_issue(
             goal, context,
@@ -293,15 +331,15 @@ class VerificationRunner:
             host.cancel_unstarted(assignment)
             return blocked("ASSIGNMENT_REJECTED", "Verification requires registered durable endpoints.")
         try:
-            assignment_session = _VerificationAssignmentSession(
-                self, assignment, host, context, self.approved_focus(goal), request=request, cues=permitted_cues,
+            invocation = _VerificationAssignmentSession(
+                self, assignment, host, request=request, focus=self.approved_focus(goal), cues=permitted_cues,
             )
-            assignment_session.prepare_worker()
-            path = assignment_session.executable_path()
+            worker = invocation.prepare_worker(context)
+            path = invocation.executable_path()
         except BaseException:
             host.cancel_unstarted(assignment)
             raise
-        allowed = set(assignment_session.reference_cues())
+        allowed = set(invocation.reference_cues())
         for index, ref in enumerate(goal.reference_cues):
             if ref not in allowed:
                 self.warn_cue(index)
@@ -329,79 +367,24 @@ class VerificationRunner:
             host.cancel_unstarted(assignment)
             raise
         session.assignment_hosts.append(host)
-        return assignment_session
-
-    async def execute_verification(
-        self,
-        action: CommunicationAction,
-    ) -> VerificationReport | dict:
-        session = self.session
-        session.verification_cue_warnings.clear()
-        if session.store is None or session.general_endpoint is None:
-            raise ContractViolation("REQUEST_AUTHORITY_UNAVAILABLE")
-        with session.store.transaction(write=False) as tx:
-            session.require_current_read_context(tx, ())
-            request = accepted_request(
-                session.case, session.scope, session.general_endpoint, action, "diagnosis.verifier",
-                lookup=tx.communication,
-            )
-            if not isinstance(request.payload, VerificationRequestPayload):
-                raise ContractViolation("VERIFICATION_REPORT_AUTHORITY_UNAVAILABLE")
-            request_ref = request.message_id
-            previous = replay_verification(tx, session.case.case_id, request_ref)
-            if previous is not None:
-                if isinstance(previous, VerificationReport) and not set(previous.evidence_refs) <= session.active_evidence_ids():
-                    raise ContractViolation("VERIFICATION_REPORT_STALE")
-                return previous
-
-        revision = request.payload.diagnosis_revision
-        session.trace.append("verification_requested", {
-            "primitive": "REQUEST", "task_type": "VERIFY", "diagnosis_revision": revision,
-            "request_ref": request_ref,
-            "source_role": "diagnosis.general", "target_role": "diagnosis.verifier",
-        })
-        activation = self.authorize(request)
-        if isinstance(activation, dict):
-            return activation
-        report = await activation.run()
-        if not isinstance(report, VerificationReport):
-            return report
-        session.trace.append("verification_report_available", {
-            "primitive": "REPORT",
-            "task_type": "VERIFY", "diagnosis_revision": revision,
-            "request_ref": report.request_ref, "assignment_ref": report.assignment_ref,
-            "status": report.conclusion,
-            "report_ref": report.report_ref, "stop_reason": report.stop_reason,
-        })
-        return report
+        return await invocation.run(worker)
 
 
+@dataclass(eq=False, repr=False)
 class _VerificationAssignmentSession:
-    def __init__(
-        self,
-        runner: VerificationRunner,
-        assignment: VerificationAssignment,
-        host: VerificationHost,
-        context: ContextPack,
-        focus: tuple[InvestigationTarget, ...] = (),
-        *, request: RequestEnvelope, cues: tuple[str, ...],
-    ) -> None:
-        self.runner = runner
-        self.host = host
-        self.assignment = assignment
-        self.cues = cues
-        assert isinstance(request.payload, VerificationRequestPayload)
-        self.goal = request.payload
-        self.context = context
-        self.focus = focus
-        self.request = request
+    """Tool bindings for one real lease; the role's persistent session is owned by Host."""
 
-    def prepare_worker(self) -> None:
+    runner: VerificationRunner
+    assignment: VerificationAssignment
+    host: VerificationHost
+    request: RequestEnvelope
+    focus: tuple[InvestigationTarget, ...]
+    cues: tuple[str, ...]
+
+    def prepare_worker(self, context: ContextPack) -> HypothesisVerificationAgent:
         session = self.runner.session
-        self.verifier_role = "diagnosis.verifier"
-        self.verifier_actor = self.assignment.assignment_ref
         self.verifier_access = session.local_access(
-            self.verifier_actor,
+            self.assignment.assignment_ref,
             self.verifier_seconds,
             raw_role="verifier", relations=self.verifier_relations,
             access_budget=self.host.access_budget(self.assignment, ACCESS_RESOURCES)
@@ -413,7 +396,7 @@ class _VerificationAssignmentSession:
             project_route_captures=True,
         )
         self.project_foreign_receipts = partial(
-            project_foreign_receipts, events=session.trace.events, actor=self.verifier_actor,
+            project_foreign_receipts, events=session.trace.events, actor=self.assignment.assignment_ref,
             sources=self.verifier_access.topology_sources if self.verifier_access else None,
         )
         # The registry and immutable documents are shared. Delivery history and active
@@ -440,7 +423,7 @@ class _VerificationAssignmentSession:
         self.report_claim_basis: dict[tuple[str, int], list[tuple[BoundRef, ...]]] = {}
         self.delivered_verification_reports: set[str] = set()
         self.cognition_hypothesis_versions = {
-            target.hypothesis.ref: target.mechanism_version for target in self.goal.target_bindings
+            target.hypothesis.ref: target.mechanism_version for target in self.request.payload.target_bindings
         }
         self.verifier_material_in_context: set[str] = set()
         self.handoff_states: list[tuple] = []
@@ -451,7 +434,6 @@ class _VerificationAssignmentSession:
         self.history_archive_proofs: dict[tuple[str, str, str], tuple[int, ...]] = {}
 
         self.knowledge_deliveries: list[tuple[str, ...]] = []
-
 
         if self.verifier_access is not None:
             self.verifier_access.topology_devices = lambda: self.assignment.granted_scope.devices
@@ -470,10 +452,10 @@ class _VerificationAssignmentSession:
         planner = ModelVerificationPlanner(
             self.runner.model,
             self.assignment,
-            self.context,
+            context,
             roles=self.runner.roles,
             capabilities=session.capabilities,
-            role_session=session.roles["diagnosis.verifier"],
+            role_session=session.roles[self.request.receiver.role],
             record=session.trace.append,
             evidence_delivered=self.note_verifier_delivery,
             evidence_prepare=self.prepare_verifier_evidence if self.verifier_access else None,
@@ -493,7 +475,7 @@ class _VerificationAssignmentSession:
             remaining_seconds=self.verifier_seconds,
             remaining_case_resources=partial(self.host.remaining_case_resources, self.assignment),
             read_targets=self.executable_read_targets,
-            reported_symptoms=self.context.diagnosis_goal.symptoms,
+            reported_symptoms=context.diagnosis_goal.symptoms,
             discovery_available=(
                 self.runner.scoping_runner is not None
                 and bool(self.executable_read_targets() or self.verifier_relations().edges)
@@ -505,7 +487,7 @@ class _VerificationAssignmentSession:
         )
 
         self.planner = planner
-        self.worker = HypothesisVerificationAgent(
+        return HypothesisVerificationAgent(
             planner=planner,
             host=self.host,
             max_rounds=self.runner.max_rounds,
@@ -522,9 +504,9 @@ class _VerificationAssignmentSession:
             started=self.start_verification,
         )
 
-    async def run(self) -> VerificationReport | dict:
+    async def run(self, worker: HypothesisVerificationAgent) -> VerificationReport | dict:
         try:
-            report = await self.worker.run(self.assignment)
+            report = await worker.run(self.assignment)
         except BaseException as error:
             try:
                 session = self.runner.session
@@ -584,8 +566,8 @@ class _VerificationAssignmentSession:
     def start_verification(self) -> None:
         session = self.runner.session
         session.trace.append("verification_started", {
-            "case_id": self.goal.case_id, "assignment_ref": self.assignment.assignment_ref,
-            "request_ref": self.goal.request_ref,
+            "case_id": self.request.payload.case_id, "assignment_ref": self.assignment.assignment_ref,
+            "request_ref": self.request.payload.request_ref,
         })
         access = self.verifier_access
         if access is not None and access.raw_turn_capacity():
@@ -645,7 +627,7 @@ class _VerificationAssignmentSession:
 
         windows = project_verification_windows(
             access, payload, feedbacks, fits,
-            explicit=(*self.goal.evidence_refs, *self.goal.span_refs, *self.cues),
+            explicit=(*self.request.payload.evidence_refs, *self.request.payload.span_refs, *self.cues),
         )
         remaining = access.remaining()
         assignment_budget = payload["progress"]["remaining_budget"]
@@ -789,7 +771,7 @@ class _VerificationAssignmentSession:
         session = self.runner.session
         return tuple(
             report
-            for target in self.goal.target_bindings
+            for target in self.request.payload.target_bindings
             for report in applicable_reports(
                 session, target.hypothesis.ref, self.cognition_material, delivered=False,
             )
@@ -805,7 +787,7 @@ class _VerificationAssignmentSession:
         if self.planner.last_invocation is None or self.planner.active_call_id is None:
             raise ContractViolation("VERIFICATION_NATIVE_REPORT_REQUIRED")
         session = self.runner.session
-        goal = self.goal
+        goal = self.request.payload
         receipts, received = report_receipts(session.trace.events, self.assignment.assignment_ref)
         access = self.verifier_access
         claims, material, claim_sources, material_receipts = bind_report_basis(
@@ -909,7 +891,7 @@ class _VerificationAssignmentSession:
                 session, action, producer=Producer(
                     role="diagnosis.verifier", assignment_ref=self.assignment.assignment_ref,
                 ),
-                tool_call=(invocation, call_id), revision=self.goal.diagnosis_revision,
+                tool_call=(invocation, call_id), revision=self.request.payload.diagnosis_revision,
                 resolve_material=lambda ref, field: self.cognition_material(ref, field, delivered=True),
                 current_material=self.cognition_material,
                 bind_version=self.bind_cognition_version,
@@ -922,7 +904,7 @@ class _VerificationAssignmentSession:
     def bind_read_hypothesis_version(self, ref: str, field: str) -> str:
         identity = canonical_ref(ref)
         binding = next(
-            (target for target in self.goal.target_bindings if target.hypothesis.ref == identity), None,
+            (target for target in self.request.payload.target_bindings if target.hypothesis.ref == identity), None,
         )
         row = self.runner.session.epistemic.hypothesis(identity)
         guidance = (
@@ -960,7 +942,7 @@ class _VerificationAssignmentSession:
         if isinstance(action, (ReadCliAction, ReadNetworkAction)):
             bind_read_hypotheses(
                 action.request.hypothesis_refs,
-                self.goal.hypothesis_refs,
+                self.request.payload.hypothesis_refs,
                 self.bind_read_hypothesis_version,
             )
         if isinstance(action, ReadCliAction):
@@ -1130,15 +1112,14 @@ class _VerificationAssignmentSession:
 
     def authorize_verifier_material(self, payload: dict, results: tuple[dict, ...]) -> None:
         session = self.runner.session
-        if self.request is not None:
-            if session.store is None:
-                raise PermissionDenied("VERIFICATION_REQUEST_DISCLOSURE_UNPROVEN")
-            with session.store.transaction(write=False) as tx:
-                if tx.communication(self.goal.case_id, self.request.message_id,
-                                    receiver=self.request.receiver) != self.request:
-                    raise PermissionDenied("VERIFICATION_REQUEST_AUTHORITY_CHANGED")
-                require_report_disclosure_sources(session, tx, tx.diagnosis_events(self.goal.case_id),
-                                                  self.request.message_id, self.cognition_material)
+        if session.store is None:
+            raise PermissionDenied("VERIFICATION_REQUEST_DISCLOSURE_UNPROVEN")
+        with session.store.transaction(write=False) as tx:
+            if tx.communication(self.request.payload.case_id, self.request.message_id,
+                                receiver=self.request.receiver) != self.request:
+                raise PermissionDenied("VERIFICATION_REQUEST_AUTHORITY_CHANGED")
+            require_report_disclosure_sources(session, tx, tx.diagnosis_events(self.request.payload.case_id),
+                                              self.request.message_id, self.cognition_material)
         self.require_discovery_reports(results)
         require_shareable_report_wire(
             self.runner.session, self.cognition_material, payload, results,
@@ -1166,8 +1147,6 @@ class _VerificationAssignmentSession:
 
         def freeze() -> CommunicationSourceProof:
             sources = proof.freeze()
-            if self.request is None:
-                return sources
             return sources.model_copy(update={
                 "communications": tuple(sorted(set(sources.communications) | {self.request.message_id})),
             })
@@ -1214,12 +1193,12 @@ class _VerificationAssignmentSession:
         access = self.verifier_access
         reference_cues = self.reference_cues()
         focus, observations, records, material = verification_focus(
-            self.goal, devices={item.device for item in self.focus}, reference_cues=reference_cues,
+            self.request.payload, devices={item.device for item in self.focus}, reference_cues=reference_cues,
             records=self.visible_evidence(), visible=self.visible_rows(), feedback=self.verifier_feedback,
             delivered=self.delivered_verifier_evidence,
             received_observations=tuple(row.observation_id for row in access.receipts.values()) if access else (),
             span_observations=tuple(
-                span.observation_id for ref in self.goal.span_refs
+                span.observation_id for ref in self.request.payload.span_refs
                 if access and (span := access.visible_span(ref)) is not None
             ),
         )
@@ -1288,11 +1267,11 @@ class _VerificationAssignmentSession:
                 ]),
                 "cognition_graph": self.project_foreign_receipts(cognition_view(
                     session.epistemic, self.cognition_material,
-                    hypothesis_refs=self.goal.hypothesis_refs,
+                    hypothesis_refs=self.request.payload.hypothesis_refs,
                     assignment_ref=self.assignment.assignment_ref,
                 )) if session.epistemic.has_cognition else None,
                 "evidence_access_options": verification_options(
-                    self.goal, records=records, observations=observations, raw_sources=raw_sources,
+                    self.request.payload, records=records, observations=observations, raw_sources=raw_sources,
                     reference_cues=reference_cues, feedback=feedback, permits_raw=self.permits_raw,
                     unavailable=self.unavailable_goal_material, delivered=self.delivered_verifier_evidence,
                     normalized_config_devices=self.assignment.normalized_config_devices,
@@ -1338,8 +1317,8 @@ class _VerificationAssignmentSession:
             return session.load_skill(
                 action.request,
                 self.verifier_skills,
-                self.goal.hypothesis_refs,
-                self.verifier_actor,
+                self.request.payload.hypothesis_refs,
+                self.assignment.assignment_ref,
             )
         read = action.request
         op = action.request.operation if isinstance(action, ReadNetworkAction) else READ_CLI
@@ -1350,7 +1329,7 @@ class _VerificationAssignmentSession:
                 raise ContractViolation("USE_READ_CLI_FOR_COMMAND")
             observations = InMemoryObservationStore()
             gateway = self.runner.read_coordinator.read_gateway(
-                session.case, observations, self.verifier_role
+                session.case, observations, self.request.receiver.role
             )
             session.refresh_projection_evidence()
             seconds = self.verifier_seconds()
@@ -1358,7 +1337,7 @@ class _VerificationAssignmentSession:
                 admitted = admit_cli_read(
                     case=session.case,
                     proposal=action.request,
-                    hypothesis_refs=self.goal.hypothesis_refs,
+                    hypothesis_refs=self.request.payload.hypothesis_refs,
                     bind_hypothesis_version=self.bind_read_hypothesis_version,
                     budget=None,
                     gateway=gateway,
@@ -1371,7 +1350,7 @@ class _VerificationAssignmentSession:
                     case=session.case,
                     proposal=action.request,
                     visible_evidence_ids={row.evidence_id for row in self.visible_evidence()},
-                    hypothesis_refs=self.goal.hypothesis_refs,
+                    hypothesis_refs=self.request.payload.hypothesis_refs,
                     bind_hypothesis_version=self.bind_read_hypothesis_version,
                     budget=None,
                     gateway=gateway,
@@ -1428,7 +1407,7 @@ class _VerificationAssignmentSession:
                     "verification_observation_reused",
                     {
                         "assignment_ref": self.assignment.assignment_ref,
-                        "request_ref": self.goal.request_ref,
+                        "request_ref": self.request.payload.request_ref,
                         "observation_id": cached.observation_id,
                         "purpose": read.purpose,
                     },
@@ -1471,7 +1450,7 @@ class _VerificationAssignmentSession:
             "verification_read_admitted",
             {
                 "assignment_ref": self.assignment.assignment_ref,
-                "request_ref": self.goal.request_ref,
+                "request_ref": self.request.payload.request_ref,
                 "request": admitted.request.model_dump(mode="json"),
                 "hypothesis_refs": list(admitted.hypothesis_refs),
                 "purpose": read.purpose,
@@ -1480,7 +1459,7 @@ class _VerificationAssignmentSession:
         )
         await self.runner.read_coordinator.commit_read(
             admitted,
-            self.verifier_role,
+            self.request.receiver.role,
             self.verifier_seconds(),
             assignment=self.assignment,
             host=self.host,
@@ -1623,7 +1602,7 @@ class _VerificationAssignmentSession:
             if report is None:
                 session.trace.append(
                     "verification_interrupted",
-                    status or {"assignment_ref": self.assignment.assignment_ref, "request_ref": self.goal.request_ref,
+                    status or {"assignment_ref": self.assignment.assignment_ref, "request_ref": self.request.payload.request_ref,
                      "reason_code": interruption},
                     commit=persist_checkpoint,
                     authority=authority,
@@ -1670,4 +1649,4 @@ class _VerificationAssignmentSession:
             self.verifier_access.release_working_set()
         if report is None:
             return
-        session.completed_reports[self.goal.request_ref] = report
+        session.completed_reports[self.request.payload.request_ref] = report
