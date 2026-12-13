@@ -1,10 +1,9 @@
 from asyncio import timeout
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from uuid import uuid4
 
-from anthill.host.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import (
@@ -17,6 +16,9 @@ from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
+
+if TYPE_CHECKING:
+    from anthill.host.permissions import ReadPermissionPolicy
 
 
 @runtime_checkable
@@ -152,7 +154,7 @@ class GatekeepingReadGateway:
         case: CaseRecord,
         capabilities: CapabilityRegistry,
         observations: InMemoryObservationStore,
-        permissions: ReadPermissionPolicy,
+        permissions: "ReadPermissionPolicy",
         initiator: str | None = None,
         cli_policy: CommandSafetyPolicy | None = None,
         device_platforms: Mapping[str, str] | None = None,
