@@ -7,7 +7,6 @@ from anthill.reasoning.records import BoundRef, ClaimEvaluation, Relation
 from anthill.evidence.references import ReferenceIssue
 
 if TYPE_CHECKING:
-    from anthill.communication.messages import VerificationTargetBinding
     from anthill.reasoning.epistemic_state import EpistemicState, HypothesisSnapshot
 
 
@@ -92,30 +91,3 @@ def note_claim_delivery(
             basis = bases.setdefault(key, [])
             if (relation.source,) not in basis:
                 basis.append((relation.source,))
-
-
-def bind_assignment_hypothesis(
-    ref: str, field: str, *, state: "EpistemicState", targets: tuple["VerificationTargetBinding", ...],
-    bind_version: Callable[[str, str, int, str], str],
-) -> str:
-    """A new note does not supersede the specific mechanism delegated to the verifier."""
-    identity = canonical_ref(ref)
-    binding = next(
-        (target for target in targets if target.hypothesis.ref == identity), None,
-    )
-    row = state.hypothesis(identity)
-    guidance = (
-        "Use the exact version_ref delivered to this assignment, or omit the association."
-    )
-    if binding is None or ref != f"{identity}@{binding.hypothesis.version}":
-        raise ReferenceIssue("HYPOTHESIS", "OUTSIDE_SCOPE", field, "", guidance=guidance)
-    if row is None or (
-        row.mechanism_version != binding.mechanism_version
-        or row.mechanism != binding.mechanism
-        or set(row.fault_targets) != set(binding.fault_targets)
-    ):
-        raise ReferenceIssue(
-            "HYPOTHESIS", "STALE", field, "",
-            guidance="This assignment's bound mechanism is no longer applicable.",
-        )
-    return bind_version(ref, field, binding.hypothesis.version, "HYPOTHESIS")

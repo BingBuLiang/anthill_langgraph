@@ -6,7 +6,7 @@ from collections.abc import Collection
 
 from anthill.reasoning.records import ClaimEvaluation, Relation
 from anthill.reasoning.cognition import (
-    DIRECTIONAL, HypothesisReport, Material, current_basis, current_hypothesis_assessment,
+    DIRECTIONAL, Material, current_basis, current_hypothesis_assessment,
     grounded_claims, valid_relations,
 )
 from anthill.reasoning.epistemic_state import EpistemicState
@@ -49,9 +49,8 @@ def cognition_view(
     *,
     hypothesis_refs: Collection[str] | None = None,
     focus_refs: Collection[str] = (),
-    assignment_ref: str | None = None,
+    instance_handle: str | None = None,
     bounded: bool = True,
-    resolve_report: HypothesisReport | None = None,
     page_focus: bool = False,
     recall_index: bool = False,
 ) -> dict:
@@ -61,11 +60,11 @@ def cognition_view(
     relations = valid_relations(state, material)
     grounded = grounded_claims(state, relations, material)
     claims = set(state.claims)
-    if assignment_ref:
+    if instance_handle:
         selected = {
             ref
             for ref, claim in state.claims.items()
-            if claim.producer.assignment_ref == assignment_ref
+            if claim.producer.instance_handle == instance_handle
         } | set(hypotheses)
         while (
             upstream := {
@@ -167,7 +166,7 @@ def cognition_view(
     for ref in hypotheses:
         hyp = state.hypothesis(ref)
         assert hyp is not None
-        evaluation = current_hypothesis_assessment(state, hyp, material, grounded, resolve_report)
+        evaluation = current_hypothesis_assessment(state, hyp, material, grounded)
         nodes.append(
             {
                 "kind": "hypothesis",

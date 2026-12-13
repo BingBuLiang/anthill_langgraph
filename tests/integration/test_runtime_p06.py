@@ -1,188 +1,180 @@
-"""Plan 06 regressions at the SDK request and durable Case boundaries."""
+"""An invalid REPORT does not retract previous ECH work or weaken the domain boundary."""
 
-import json
+from collections import Counter
 
-from native_tool_fixture import stored_material
 import pytest
-from test_runtime_p01 import CONFIG_READ, SCOPING, completion, events, run_case, tools_reply
+from test_runtime_evaluation import (
+    CASE,
+    FACT,
+    GDA,
+    HVA,
+    INSPECT,
+    WAIT,
+    append_observation,
+    diagnose,
+)
+from test_runtime_p2a import ABSTAIN, PROPOSE, finish
 
-from gda_fixtures import sdk_feedback
-
-from anthill.workbench.projection import material_ranges
 from anthill.case.records import CaseStatus
-from anthill.host.resources import BudgetResource
-
-pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.reasoning.epistemic_state import EpistemicState
 
 
 @pytest.mark.parametrize("with_prior", [False, True])
 async def test_report_rejects_inline_judgments_and_preserves_committed_work(
-    tmp_path, monkeypatch, with_prior,
+    tmp_path,
+    monkeypatch,
+    with_prior,
 ):
-    from test_runtime_p05 import _goal, _hypothesis
+    store = SQLiteDomainStore(tmp_path / "inline.db")
+    counts = Counter()
 
-    gda = hva = 0
+    def respond(ctx):
+        cap = ctx["capability"]
+        counts[cap] += 1
+        items = ctx["workbench"]["feedback"]
+        if cap == GDA:
+            if counts[GDA] == 1:
+                return [("request", {"receiver": HVA, "content": "Summarize this record."}), WAIT]
+            if counts[GDA] == 2:
+                assert ctx["events"][0]["message"]["content"] == "Corrected ordinary report."
+                return [ABSTAIN]
+            return [finish(items)]
+        if counts[HVA] == 1:
+            prior = (
+                "submit_claims",
+                {
+                    "claims": [
+                        {
+                            "ref": "local:state",
+                            "statement": "One sample was available.",
+                        }
+                    ]
+                },
+            )
+            invalid = (
+                "report",
+                {
+                    "content": "Inline judgment.",
+                    "verdict": "SUPPORTED",
+                    "coverage": "FULL_MECHANISM",
+                },
+            )
+            return ([prior] if with_prior else []) + [invalid]
+        assert ctx["inbound"] and items[-1]["reason_code"] == "INVALID_ACTION", items
+        assert items[-1]["ordinal"] == int(with_prior)
+        if with_prior:
+            assert items[0]["outcome"] == "EXECUTED"
+        return [("report", {"content": "Corrected ordinary report."})]
 
-    def provider(request):
-        nonlocal gda, hva
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        messages = wire["messages"]
-        payload = json.loads(messages[-1]["content"])
-        if not messages[0]["content"].startswith("# Hypothesis Verification Agent"):
-            gda += 1
-            if gda == 1:
-                return _hypothesis()
-            if gda == 2:
-                return _goal()
-            assert payload["feedback"]["execution_outcome"] == "PARTIAL"
-            return tools_reply("abstain", {"reason": "The full explanation remains open."})
-
-        hva += 1
-        if hva == 1 and with_prior:
-            return tools_reply("submit_claims", {"claims": [{
-                "ref": "local:condition", "statement": "An earlier local proposition.",
-                "status": "UNDETERMINED", "rationale": "No complete view.",
-            }]})
-        if hva == 1 + with_prior:
-            return tools_reply("report", {
-                "status": None, "rationale": 3, "claims": [{"statement": "Uncommitted."}],
-            })
-        [receipt] = list(sdk_feedback(messages).values())
-        assert receipt["code"] == "INVALID_TOOL_ARGUMENTS"
-        assert {item["error_type"] for item in receipt["detail"]} == {
-            "extra_forbidden", "string_type",
-        }
-        return tools_reply("report", {
-            "status": "UNDETERMINED", "rationale": "No complete pre-policy view.",
-            "incomplete": True,
-        })
-
-    result, _ = await run_case(tmp_path, monkeypatch, provider)
-    assert result.status is CaseStatus.ABSTAINED
-    [report] = events(result, "verification_report")
-    assert report["agent_reported"]
-    assert report["conclusion"] == "UNDETERMINED" and "accepted_assessments" not in report
-    assert sum(row["producer"]["role"] == "diagnosis.verifier"
-               for row in events(result, "cognition_committed")) == int(with_prior)
-
-
-async def test_precise_correction_reaches_provider_as_paired_result(tmp_path, monkeypatch):
-    from test_runtime_p05 import _goal, _hypothesis
-
-    gda = hva = 0
-
-    def provider(request):
-        nonlocal gda, hva
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        messages = wire["messages"]
-        payload = json.loads(messages[-1]["content"])
-        if not messages[0]["content"].startswith("# Hypothesis Verification Agent"):
-            gda += 1
-            if gda == 1:
-                return _hypothesis()
-            if gda == 2:
-                return _goal()
-            return tools_reply("abstain", {"reason": "No tested mechanism."})
-
-        hva += 1
-        if hva == 1:
-            return tools_reply("report", {"status": "GUESSED", "rationale": "No observations."})
-        [(call_id, correction)] = sdk_feedback(messages).items()
-        [issue] = correction["detail"]
-        assert call_id == "call-0"
-        assert issue["error_type"] == "literal_error"
-        assert issue["field_path"] == "status"
-        assert "UNDETERMINED" in issue["message"]
-        assert payload["execution_phase"] == "CLOSING"
-        assert payload["available_tools"] == ["report"]
-        assert "executable_read_targets" not in payload
-        assert "allowed_operations" not in payload
-        assert "verification_capabilities" not in payload
-        return tools_reply("report", {"status": None, "rationale": "No investigation call remains."})
-
-    result, _ = await run_case(
-        tmp_path, monkeypatch, provider, quotas={BudgetResource.LLM_CALL: 7}, verification_research=False,
-    )
-    assert result.status is CaseStatus.ABSTAINED
-    assert hva == 2
-    [report] = events(result, "verification_report")
-    assert report["execution_outcome"] == "PARTIAL" and report.get("conclusion") is None
-    assert report["closing_reason"] == "BUDGET_EXCEEDED"
-    assert not events(result, "verification_read")
+    result, _ = await diagnose(store, monkeypatch, respond)
+    assert result.status == CaseStatus.ABSTAINED and counts[HVA] == 2
+    with store.transaction(write=False) as tx:
+        events = tx.diagnosis_events(CASE)
+        assert not [e for e in events if e["kind"] == "independent_evaluation"]
+        assert len(EpistemicState.from_events(CASE, events).claims) == int(with_prior)
 
 
 @pytest.mark.parametrize("explicit_link", [True, False])
-async def test_report_preserves_explicit_relation_without_inferred_edges(tmp_path, monkeypatch, explicit_link):
-    from test_p4_a_1_vertical_slices import ENDPOINT, LAB, inspect_stdout
-    from test_runtime_p05 import _hypothesis
+async def test_report_preserves_explicit_relation_without_inferred_edges(
+    tmp_path,
+    monkeypatch,
+    explicit_link,
+):
+    store = SQLiteDomainStore(tmp_path / "relations.db")
+    counts = Counter()
+    target = verifier = None
 
-    from anthill.case.application import VerificationCaseApplication
-    from anthill.network.environment import LabEnvironment
+    def respond(ctx):
+        nonlocal target, verifier
+        role = ctx["capability"]
+        counts[role] += 1
+        n = counts[role]
+        items = ctx["workbench"]["feedback"]
+        if role == GDA:
+            if n == 1:
+                append_observation(store)
+                return [PROPOSE]
+            if n == 2:
+                [target] = items[0]["result"]["hypotheses"]
+                return [
+                    (
+                        "request",
+                        {"receiver": HVA, "content": "Check the state.", "references": [target]},
+                    ),
+                    WAIT,
+                ]
+            if n == 3:
+                assert ctx["events"][0]["message"]["references"]
+                return [ABSTAIN]
+            return [finish(items)]
+        if n == 1:
+            verifier = ctx["instance_handle"]
+            return [INSPECT]
+        if n == 2:
+            relation = (
+                "submit_claims",
+                {
+                    "relations": [
+                        {
+                            "source_ref": FACT,
+                            "target_ref": target,
+                            "relation": "SUPPORTS",
+                            "reason": "This record shows the state.",
+                        }
+                    ]
+                },
+            )
+            invalid = (
+                "evaluate_independently",
+                {
+                    "target_ref": target,
+                    "coverage": "FULL_MECHANISM",
+                    "verdict": "GUESS",
+                    "references": [FACT],
+                    "content": "An invalid verdict.",
+                },
+            )
+            return ([relation] if explicit_link else []) + [invalid]
+        if n == 3:
+            rejected = items[-1]
+            assert rejected["outcome"] == "REJECTED" and rejected["ordinal"] == int(explicit_link)
+            [issue] = rejected["detail"]
+            assert issue["error_type"] == "literal_error" and issue["field_path"] == "verdict"
+            assert "UNDETERMINED" in issue["message"]
+            if explicit_link:
+                assert items[0]["outcome"] == "EXECUTED", items
+            return [
+                (
+                    "evaluate_independently",
+                    {
+                        "target_ref": target,
+                        "coverage": "PARTIAL",
+                        "verdict": "SUPPORTED",
+                        "references": [FACT],
+                        "content": "Only the closed state is established.",
+                    },
+                )
+            ]
+        return [
+            (
+                "report",
+                {
+                    "content": "The state was checked.",
+                    "references": [items[0]["result"]["evaluation_ref"]],
+                },
+            )
+        ]
 
-    gda = hva = 0
-    basis = None
-
-    def provider(request):
-        nonlocal gda, hva, basis
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        messages = wire["messages"]
-        payload = json.loads(messages[-1]["content"])
-        if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
-            hva += 1
-            if hva == 1:
-                return tools_reply("read_network", CONFIG_READ)
-            if hva == 2:
-                source = next(row for row in payload["context"]["materials"]
-                              if "evidence_id" in row)
-                return tools_reply("inspect_evidence", {"request": inspect_stdout(
-                    source["ref"], "route-map FROM-ISP",
-                )["request"]})
-            if hva == 3:
-                window = next(row for row in material_ranges(payload) if "deny 5" in row["text"])
-                basis = window["source_ref"]
-                if explicit_link:
-                    return tools_reply("submit_claims", {"relations": [{
-                        "source_ref": basis, "target_ref": "H", "relation": "SUPPORTS",
-                        "reason": "The inbound filter prevents acceptance of the selected prefix.",
-                    }]})
-            return tools_reply("report", {
-                "status": "SUPPORTED", "basis_refs": [basis],
-                "rationale": "The inbound filter prevents acceptance of the selected prefix.",
-            })
-
-        gda += 1
-        if gda == 1:
-            return _hypothesis()
-        if gda == 2:
-            return tools_reply("verify_open", {
-                "goal": {"mode": "full_mechanism", "hypothesis": "H"},
-                "targets": [{"device": "CE"}],
-            })
-        assert payload["feedback"]["basis_refs"] == [basis]
-        return tools_reply("abstain", {"reason": "The complete network explanation remains open."})
-
-    result, store = await run_case(tmp_path, monkeypatch, provider)
-    assert result.status is CaseStatus.ABSTAINED
-    graph = result.context_pack.cognition_graph
-    if explicit_link:
-        [relation] = graph["relations"]
-        assert relation["source"]["ref"] == stored_material(store, result.case_id)[basis] and relation["target"]["ref"] == "H"
-        assert relation["relation"] == "SUPPORTS"
-        [report] = events(result, "verification_report")
-        assert relation["producer"]["assignment_ref"] == report["assignment_ref"]
-    else:
-        assert not graph or not graph["relations"]
-    app = VerificationCaseApplication(
-        environment=LabEnvironment(lab_name=LAB, docker_endpoint=ENDPOINT),
-        domain_store=store, allow_model_raw_output=True,
-    )
-    recovered = await app.recover_diagnosis(
-        result.case_id, current_epochs=result.context_pack.target_epochs,
-    )
-    assert recovered["current_epistemic"].get("cognition_graph") == graph
+    result, _ = await diagnose(store, monkeypatch, respond)
+    assert result.status is CaseStatus.ABSTAINED and counts[HVA] == 4
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        events = tx.diagnosis_events(CASE)
+        assert len([e for e in events if e["kind"] == "independent_evaluation"]) == 1
+        graph = EpistemicState.from_events(CASE, events)
+        if explicit_link:
+            [edge] = graph.relations.values()
+            assert edge.source.ref == FACT and edge.target.ref == target.partition("@")[0]
+            assert edge.relation == "SUPPORTS" and edge.producer.instance_handle == verifier
+        else:
+            assert not graph.relations

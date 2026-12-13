@@ -1,8 +1,6 @@
 """Archived CLI extraction through the production commit and projection paths."""
 
 import json
-import os
-from argparse import Namespace
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,8 +8,6 @@ from sqlite3 import connect
 
 import pytest
 
-from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.evidence.topology_sources import topology_source_lookup
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.object_ref import ObjectRef
 from anthill.evidence.epochs import ContextEpochs
@@ -257,100 +253,6 @@ def test_exact_public_route_proof_uses_only_complete_cited_p7_rows():
     assert source_ranges[expected.prefix] == set(witnesses)
     assert all((425, 527) not in spans for prefix, spans in source_ranges.items()
                if prefix != expected.prefix)
-
-
-@pytest.mark.asyncio
-async def test_q37_archived_outputs_write_minimal_topology_and_filter_revoked_sources(typed_archive_handoff, tmp_path, monkeypatch):
-    configured = os.environ.get("ANTHILL_R1_Q37_ARCHIVE")
-    archive = Path(configured) if configured else ROOT / ".anthill/ctbench/20261209-082017-Q37"
-    if not configured and not (archive / "state.sqlite3").is_file():
-        pytest.skip("Recorded Q37 SDK, SQLite and raw archive required")
-    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
-    from run_p3_stabilization_replay import replay
-
-    directory = tmp_path / "q37-topology"
-    result = await replay(Namespace(
-        archive=archive, run_dir=directory, model="deepseek-flash", stop_after=12,
-        disable_query_reuse=False, capture_root=ROOT / "CTBench_question/37",
-    ))
-    store = SQLiteDomainStore(directory / "state.sqlite3", read_only=True)
-    case_id = result.case_id
-    with store.transaction(write=False) as tx:
-        case = tx.get(case_id)
-        pool = tx.topology(case_id)
-        observations = {row.observation_id: row for row in tx.observations(case_id)}
-        evidence = tx.evidence(case_id)
-    assert len(evidence) == len(observations) == 9
-    by_device = {(node.object.identity["device"], node.object.identity.get("name")): node
-                 for node in pool.nodes.values()}
-    client_node = by_device["EMPLOYEE_WIFI_CLIENT02", "eth0"]
-    client = client_node.attributes
-    assert client["ip_addresses"][0]["address"] == "10.1.110.245/24"
-    assert any(row.value.next_hop == "10.1.110.254" for row in pool.route_observations(client_node.id))
-    assert {row["ip"] for row in client["reported_neighbors"]} == {"10.1.110.253", "10.1.110.254"}
-    assert any(row.value.prefix == "0.0.0.0/0" for row in pool.route_observations(
-        by_device["CORE_SW_01", "Vlanif202"].id,
-    ))
-    [default] = pool.route_observations(by_device["BJHQ_CSR1000V_GW_01", None].id)
-    assert default.value.next_hop == "100.100.100.254" and default.value.out_interface is None
-
-    captures = store.raw_outputs(case_id)
-    for entity in (*pool.edges.values(), *pool.nodes.values()):
-        sources = (*entity.sources, *(entry for rows in entity.attribute_sources.values() for entry in rows))
-        for source in sources:
-            for locator in source.refs:
-                if not (parsed := source_locator(locator)):
-                    continue
-                origin, digest, start, end = parsed
-                [blob] = [item for item in observations[origin].raw_output_refs if item.stream == "stdout"]
-                assert digest == blob.digest and 0 <= start < end <= blob.captured_bytes
-                assert captures.read_range(digest, blob.captured_bytes, start, end).data.strip()
-
-    wire = json.loads((directory / "0013-request.json").read_bytes())
-    view = json.loads(wire["messages"][-1]["content"])["context_pack"]["topology"]
-    assert view["nodes"]
-    revoked = "CORE_SW_01"
-    epoch = ContextEpochs(**{key: next(iter(observations.values())).payload[key]
-                             for key in ContextEpochs.model_fields})
-    ledger = InMemoryEvidenceLedger()
-    for record in evidence:
-        ledger.append_once(record)
-
-    # One historical row losing its exact support must not revoke three sibling
-    # values or the independently reported interface.
-    core_interface = by_device["CORE_SW_01", "Vlanif202"]
-    core_routes = pool.route_observations(core_interface.id)
-    assert len(core_routes) == 4
-    [core_default] = [row for row in core_routes if row.value.prefix == "0.0.0.0/0"]
-    [row_locator] = [ref for source in core_default.sources for ref in source.refs
-                     if source_locator(ref)[2:] == (425, 527)]
-    resolver = topology_source_lookup(
-        store, case, DiagnosisTrace(case_id, None), epoch, allow_text=True, scan_limit=1_048_576,
-    )
-    scoped = select_topology(
-        topology=pool, observations=tuple(observations.values()), ledger=ledger, epochs=epoch,
-        capabilities=CapabilityRegistry(()),
-        raw_material=lambda ref: None if ref == row_locator else resolver(ref),
-    )
-    assert core_interface.id in {node.id for node in scoped.nodes}
-    assert {
-        row.summary.target_object.prefix for row in scoped.edges
-        if row.summary.relation_type == "ROUTE_NEXT_HOP"
-        and row.summary.source_object == core_interface.object
-    } == {row.value.prefix for row in core_routes if row != core_default}
-
-    def permitted(row):
-        return row.device != revoked
-
-    selection = select_topology(
-        topology=pool, observations=tuple(observations.values()), ledger=ledger,
-        epochs=epoch, capabilities=CapabilityRegistry(()), permits=permitted,
-        raw_material=topology_source_lookup(
-            store, case, DiagnosisTrace(case_id, None), epoch, allow_text=True, scan_limit=1_048_576,
-            permits_observation=permitted,
-        ),
-    )
-    assert selection.nodes and all(node.object.identity["device"] != revoked for node in selection.nodes)
 
 
 def test_typed_route_binding_needs_exact_observer_egress_and_rechecks_remote_evidence(make_capture):

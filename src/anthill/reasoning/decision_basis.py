@@ -2,7 +2,6 @@
 
 from collections.abc import Callable
 
-from anthill.communication.messages import VerificationReport
 from anthill.reasoning.records import BoundRef
 from anthill.reasoning.diagnosis import (
     DiagnosisBasisBinding,
@@ -14,28 +13,18 @@ from anthill.topology.versions import topology_ref
 
 
 def bind_decision_basis(
-    reference: str, field: str, *, state, bind_version: Callable, material: Callable,
-    bind_source: Callable, allow_claim: bool = True, report: VerificationReport | None = None,
+    reference: str, field: str, *, state, bind_version: Callable,
+    bind_source: Callable, allow_claim: bool = True,
 ) -> DiagnosisBasisBinding:
-    """Bind direct citations or the frozen material of an already admitted REPORT."""
-    claims = {pin.ref: pin for pin in report.claims} if report else {}
-    report_sources = {}
-    if report:
-        for claim, refs in report.claim_sources.items():
-            for ref in refs:
-                report_sources.setdefault(ref, []).append(claims[claim])
-        pending = [
-            (pin.ref, pin.version, tuple(report_sources.get(pin.ref, ())), report.material_receipts.get(pin.ref, ()))
-            for pin in report.material
-        ]
-    else:
-        pending = [(reference, None, (), ())]
+    """Resolve current exact Claim and Evidence citations."""
+    claims = {}
+    pending = [(reference, None, (), ())]
     sources: dict[str, FaultAnchorBinding] = {}
     while pending:
         ref, version, source_claims, cited_receipts = pending.pop()
         direct = version is None
         key = canonical_ref(ref)
-        if report is None and allow_claim and (claim := state.claims.get(key)) is not None:
+        if allow_claim and (claim := state.claims.get(key)) is not None:
             if direct:
                 bind_version(ref, field, claim.version, "CLAIM")
             elif version != claim.version:
@@ -50,10 +39,7 @@ def bind_decision_basis(
                            for source in row.basis)
             continue
         if not direct and topology_ref(ref):
-            if report is not None:
-                continue
-            if material(ref, field) != version:
-                raise ReferenceIssue("STRUCTURE", "STALE", field, reference)
+            # Structure is neutral only; no topology identifier is a substantive source.
             continue
         source_key, binding, cited_receipts = bind_source(ref, version, cited_receipts, field)
         previous = sources.get(source_key)

@@ -1,37 +1,29 @@
-"""K3 native assertion grammar and private record shape, all exchanges offline."""
+"""Native structural assertion grammar and offline private recording safeguards."""
 
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
-import openai
 import pytest
 from pydantic import ValidationError
 
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.evidence.epochs import ContextEpochs
 from anthill.topology.updates import (
     MAX_STRUCTURAL_ITEM_BYTES,
+    ScopingStructuralAssertions,
     StructuralAssertionOutcome,
     structural_assertion_result,
     validate_structural_assertion,
 )
-from anthill.host.native_tools import tool_arguments, tool_result
-from anthill.agents.scoping.agent import ModelScopingAgent
-from anthill.agents.scoping.native_tools import (
-    ScopingToolAvailability,
-    scoping_native_action,
-    scoping_native_tools,
-)
-from anthill.infrastructure.agent_backends.model_debug import (
-    MAX_RECORD_BYTES,
-    MAX_RUN_BYTES,
-    LocalModelDebugArchive,
-    scoping_assertion_private_bound,
-)
+from anthill.host.exceptions import ModelCallFailed
+from anthill.host.executor import runtime_hooks
+from anthill.host.native_tools import native_action, native_actions, tool_arguments, tool_result
+from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+from anthill.network.capabilities import CapabilityRegistry
 
-AVAILABLE = ScopingToolAvailability({}, evidence_available=True, relations_available=True)
 OBSERVED = {
     "subject": "CORE_SW_01 interface Vlanif202",
     "attributes": {"reported_route": {"prefix": "0.0.0.0/0", "next_hop": "10.1.200.5"}},
@@ -39,8 +31,11 @@ OBSERVED = {
 }
 
 
-def _write_tool(tools):
-    return next(row for row in tools if row["function"]["name"] == "structure_update")
+def _write_tool(roles):
+    tools = runtime_hooks(
+        roles=roles, read_gateway=None, capabilities=CapabilityRegistry(()), epochs=ContextEpochs(),
+    )["tools"]
+    return tools["assert_structure"][0]
 
 
 def _item_schema(parameters):
@@ -48,8 +43,8 @@ def _item_schema(parameters):
     return parameters["$defs"][items["$ref"].rsplit("/", 1)[-1]] if "$ref" in items else items
 
 
-def test_one_discovery_contract_with_directed_only_removal():
-    schema = _write_tool(scoping_native_tools(AVAILABLE))["function"]["parameters"]
+def test_structural_discovery_has_one_typed_schema_without_internal_authority():
+    schema = _write_tool(AgentRoleRegistry.from_package())["function"]["parameters"]
     assert schema["additionalProperties"] is False
     assert schema["required"] == ["assertions"]
     assert schema["properties"]["assertions"]["maxItems"] == 4
@@ -57,23 +52,13 @@ def test_one_discovery_contract_with_directed_only_removal():
     assert item["properties"]["subject"]["type"] == "string"
     assert set(item["required"]) == {"subject", "basis_refs"}
     assert "StructuralLocator" not in str(schema)
-    directed = _write_tool(scoping_native_tools(AVAILABLE, directed_report=True))["function"]["parameters"]
-    assert directed["oneOf"][0]["properties"] == schema["properties"]
-    assert set(directed["oneOf"][1]["properties"]) == {"removals"}
-    assert [
-        t["function"]["name"]
-        for t in scoping_native_tools(
-            ScopingToolAvailability({}, topology_update_available=False, skills_available=False),
-        )
-    ] == ["handoff"]
+    assert not {"sender", "role", "delegation_id"} & set(item["properties"])
 
 
 def test_good_items_survive_bad_siblings_only_after_strict_outer_admission():
-    admitted = scoping_native_action(
-        "structure_update",
-        {"assertions": [OBSERVED, {**OBSERVED, "legacy_field": 3}, 98]},
-        AVAILABLE,
-    )
+    admitted = ScopingStructuralAssertions.model_validate({
+        "assertions": [OBSERVED, {**OBSERVED, "legacy_field": 3}, 98],
+    })
     assert admitted.kind == "SUBMIT_STRUCTURAL_ASSERTIONS"
     validated = validate_structural_assertion(admitted.assertions[0])
     assert validated.subject == "CORE_SW_01 interface Vlanif202"
@@ -88,9 +73,9 @@ def test_good_items_survive_bad_siblings_only_after_strict_outer_admission():
         {"kind": "object", "assertions": [OBSERVED]},
     ):
         with pytest.raises(ValidationError):
-            scoping_native_action("structure_update", wrong, AVAILABLE)
+            ScopingStructuralAssertions.model_validate(wrong)
     with pytest.raises(ValidationError):
-        scoping_native_action("structure_update", {"objects": []}, AVAILABLE)
+        ScopingStructuralAssertions.model_validate({"objects": []})
 
 
 def test_route_alias_and_bounded_nesting_are_schema_checked():
@@ -130,75 +115,42 @@ def test_route_alias_and_bounded_nesting_are_schema_checked():
 
 
 @pytest.mark.asyncio
-async def test_initial_and_directed_prompt_contracts_on_real_sdk_wire(monkeypatch):
-    seen = []
-    old_client = openai.AsyncOpenAI
-    raw_argument = json.dumps({"assertions": [OBSERVED]}, ensure_ascii=False, indent=2)
-
-    async def respond(request):
-        assert str(request.url) == "https://offline-assertions.invalid/chat/completions"
-        seen.append(json.loads(request.content))
-        supplied = raw_argument
-        return httpx.Response(
-            200,
-            json={
-                "id": "completion-offline",
-                "object": "chat.completion",
-                "created": 1,
-                "model": "deepseek-flash",
-                "choices": [
-                    {
-                        "index": 0,
-                        "finish_reason": "tool_calls",
-                        "message": {
-                            "role": "assistant",
-                            "tool_calls": [
-                                {
-                                    "id": "assertions-1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "structure_update",
-                                        "arguments": supplied,
-                                    },
-                                }
-                            ],
-                        },
-                    }
-                ],
-            },
-        )
-
-    def mock_client(**kwargs):
-        return old_client(
-            **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))
-        )
-
-    monkeypatch.setattr(openai, "AsyncOpenAI", mock_client)
+async def test_common_native_assertion_menu_and_provider_argument_identity(monkeypatch):
     roles = AgentRoleRegistry.from_package()
+    role = roles.get("diagnosis.scoping")
+    tools = [_write_tool(roles)]
+    replies = []
+    raw = json.dumps({"assertions": [OBSERVED]}, ensure_ascii=False, indent=2)
+    trace = SimpleNamespace(case_id="case:offline", append=lambda *_: None)
+
+    async def receive(request):
+        replies.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "id": "completion-offline", "object": "chat.completion", "created": 1, "model": "offline",
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "tool_calls": [{
+                    "id": "assertions", "type": "function",
+                    "function": {"name": "assert_structure", "arguments": raw},
+                }],
+            }}],
+        })
+
+    class OfflineClient(httpx.AsyncClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **{**kwargs, "transport": httpx.MockTransport(receive)})
+
+    monkeypatch.setattr(httpx, "AsyncClient", OfflineClient)
     backend = OpenAIStructuredModel(
-        SimpleNamespace(case_id="case:k3-offline", append=lambda *_: None),
-        roles=roles, api_key="offline-assertions-test",
-        base_url="https://offline-assertions.invalid",
-        model="deepseek-flash",
-        deepseek_thinking=False,
+        trace, roles=roles, api_key="offline-test-key", base_url="https://offline.invalid/v1",
+        model="offline", context_limit_tokens=1000,
     )
-    for target in (False, False, True):
-        agent = ModelScopingAgent(backend, roles=roles)
-        tools = scoping_native_tools(AVAILABLE, directed_report=not target)
-        reply = await agent.propose_tools([{"role": "user", "content": "{}"}], tools)
-        assert reply["tool_calls"][0]["function"]["arguments"] == (
-            raw_argument
-        )
-        assert seen[-1]["tools"] == tools
-        assert seen[-1]["messages"][0]["role"] == "system"
-    shared = roles.get("diagnosis.scoping").instructions
-    assert {wire["messages"][0]["content"] for wire in seen} == {shared}
-    assert "node_ref" not in shared and "answer_status" not in shared
-    assert "assertions" in _write_tool(seen[0]["tools"])["function"]["parameters"]["oneOf"][0]["properties"]
-    assert set(_write_tool(seen[2]["tools"])["function"]["parameters"]["properties"]) == {"assertions"}
-    assert tool_arguments(reply["tool_calls"][0], {"structure_update"})[1] == {
-        "assertions": [OBSERVED],
-    }
+    for actor in ("i:one", "i:two"):
+        answer, finish, _, _, _ = await backend.invoke(role, {"instance_handle": actor}, tools, 1000)
+        [call] = native_actions(answer, finish)
+        assert call["function"]["arguments"] == raw
+        assert native_action(call, {"assert_structure"})[1] == {"assertions": [OBSERVED]}
+        assert replies[-1]["tools"] == tools
+        assert replies[-1]["messages"][0] == {"role": "system", "content": role.instructions}
 
 
 def test_aggregate_is_one_real_result_and_mixed_status_cannot_claim_success():
@@ -229,48 +181,28 @@ def test_aggregate_is_one_real_result_and_mixed_status_cannot_claim_success():
 
 
 @pytest.mark.parametrize("cap", [96, 216])
-def test_item_private_records_share_real_archive_count_and_are_not_tool_messages(tmp_path, cap):
+def test_private_archive_enforces_count_and_never_becomes_a_tool_message(tmp_path, cap):
     root = tmp_path / "private"
-    archive = LocalModelDebugArchive(
-        root, "case:k3-offline", "fixture-archive-private-key", max_records=cap
-    )
-    bind = {
-        "invocation": "scoping:offline:2",
-        "item_index": 1,
-        "tool_call_id": "actual-provider-call",
+    secret = "fixture-archive-private-key"
+    archive = LocalModelDebugArchive(root, "case:offline", secret, max_records=cap)
+    tool = _write_tool(AgentRoleRegistry.from_package())["function"]
+    schema = json.dumps(tool["parameters"])
+    assert archive.write_call({"actor": secret}, "", b"{}", schema, None, ()) == {
+        "status": "SENSITIVE_CONTENT",
     }
-    payload = {"result": {"index": 1, "outcome": "INVALID_ARGUMENTS", "code": "INVALID_ARGUMENTS"}}
-    assert archive.scoping_interaction_room() == (cap, MAX_RUN_BYTES)
-    assert archive.write_scoping_interaction(
-        "structure_item_outcome",
-        bind,
-        {
-            "result": {**payload["result"], "detail": "fixture-archive-private-key"},
-        },
-    ) == {"status": "SENSITIVE_CONTENT"}
-    assert archive.write_scoping_interaction(
-        "structure_item_outcome", {**bind, "item_index": 0}, payload
-    ) == {
-        "status": "UNSAFE_ENVELOPE",
-    }
-    first = archive.write_scoping_interaction("structure_item_outcome", bind, payload)
-    path = root / Path(first["ref"])
-    assert archive.scoping_interaction_room() == (cap - 1, MAX_RUN_BYTES - path.stat().st_size)
-    stored = json.loads(path.read_bytes())
-    assert stored == {"kind": "structure_item_outcome", "binding": bind, "payload": payload}
-    assert "role" not in stored["payload"]
-    for _ in range(cap - 1):
-        assert (
-            archive.write_scoping_interaction("structure_item_outcome", bind, payload)["status"]
-            == "SAVED"
-        )
-    assert archive.scoping_interaction_room()[0] == 0
-    assert archive.write_scoping_interaction("structure_item_outcome", bind, payload) == {
-        "status": "RUN_LIMIT"
-    }
+    bind = {"actor": "i:fixture", "turn": "fixture-turn"}
+    raw = json.dumps({"assertions": [{**OBSERVED, "reason": secret}]})
+    for _ in range(cap):
+        result = archive.write_call(bind, "", b"{}", schema, raw, ())
+        assert result["status"] == "SAVED"
+        path = root / Path(result["ref"])
+        saved = json.loads(path.read_bytes())
+        assert not saved["replayable"] and "tool_call_id" not in saved
+        assert secret not in json.dumps(saved)
+    assert archive.write_call(bind, "", b"{}", schema, raw, ()) == {"status": "RUN_LIMIT"}
 
 
-def test_actual_max_batch_private_preflight_uses_real_call_id_and_binding(tmp_path):
+def test_actual_max_batch_respects_wire_bound_and_provider_identity():
     value = {
         **OBSERVED,
         "attributes": {"one": ["a" * 512] * 8, "two": ["b" * 512] * 8, "three": ["c" * 512] * 8},
@@ -295,46 +227,13 @@ def test_actual_max_batch_private_preflight_uses_real_call_id_and_binding(tmp_pa
     proposal = {
         "id": call_id,
         "type": "function",
-        "function": {"name": "structure_update", "arguments": raw.decode().ljust(65_536)},
+        "function": {"name": "assert_structure", "arguments": raw.decode().ljust(65_536)},
     }
-    _, args = tool_arguments(proposal, {"structure_update"}, allow_trailing_comma=False)
-    parsed = scoping_native_action("structure_update", args, AVAILABLE)
-    assert all(
-        validate_structural_assertion(item).kind == "attribute" for item in parsed.assertions
-    )
-    bind = {"invocation": "scoping:case:run:2", "delegation_id": "scoping:case:run", "round": 2}
-    archive = LocalModelDebugArchive(tmp_path / "private", "case:k3-offline", None, max_records=96)
-    assistant = {"role": "assistant", "tool_calls": [proposal]}
-    first = archive.write_scoping_interaction("assistant_received", bind, assistant)
-    assert first["status"] == "SAVED"
-    upper = scoping_assertion_private_bound(bind, call_id, 4)
-    assert upper is not None
-    assert scoping_assertion_private_bound(bind, "b" * MAX_RECORD_BYTES, 4) is None
-    assert scoping_assertion_private_bound(bind, call_id, 5) is None
-
-    outcomes = [
-        StructuralAssertionOutcome(
-            index=index,
-            outcome="WRITTEN",
-            refs=["topology:node:" + str(n) * 82 for n in range(3)],
-            changes=["STRUCTURE", "ATTRIBUTES", "SOURCE"],
-            assurance="GROUNDED_INTERPRETATION",
-            code="C" * 64,
-            field_path="a" * 128,
-            detail='"' * 512,
-            basis_indices=list(range(8)),
-        )
-        for index in range(4)
-    ]
-    before = archive.scoping_interaction_room()
-    for result in outcomes:
-        saved = archive.write_scoping_interaction(
-            "structure_item_outcome",
-            {**bind, "tool_call_id": call_id, "item_index": result.index},
-            {"result": result.model_dump(mode="json", exclude_none=True)},
-        )
-        assert saved["status"] == "SAVED"
-    aggregate = tool_result(call_id, structural_assertion_result("COMPLETED", outcomes))
-    assert archive.write_scoping_interaction("tool_outcome", bind, aggregate)["status"] == "SAVED"
-    after = archive.scoping_interaction_room()
-    assert before[0] - after[0] == 5 and 0 < before[1] - after[1] <= upper
+    _, args = tool_arguments(proposal, {"assert_structure"}, allow_trailing_comma=False)
+    parsed = ScopingStructuralAssertions.model_validate(args)
+    assert all(validate_structural_assertion(item).kind == "attribute" for item in parsed.assertions)
+    assert tool_result(call_id, {"status": "ok"})["tool_call_id"] == call_id
+    proposal["function"]["arguments"] += " "
+    with pytest.raises(ModelCallFailed) as rejected:
+        native_action(proposal, {"assert_structure"})
+    assert rejected.value.code == "TOOL_ARGUMENTS_TOO_LARGE"

@@ -20,12 +20,12 @@ from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLit
 from anthill.case.records import CaseRecord
 from anthill.evidence.epochs import ContextEpochs
 from anthill.host.resources import BudgetResource
-from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.exceptions import BudgetExceeded
+from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.records import EvidenceRecord
 from anthill.agents.inspection import EvidenceAction, RecallEvidenceAction, RecallTarget
-from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
 from anthill.topology.requests import QueryTopologyAction
+from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
 from anthill.evidence.observation_records import ObservationRecord, OutputStream, RawOutputRef
 from anthill.topology.relations import ReferenceAssociations
 from anthill.topology.paths import PathQuery, PathResult
@@ -168,7 +168,7 @@ class EvidenceAccess(AuthorizedEvidence):
         """Locators already sent with an unresolved first-delivery reservation."""
         pending = set(self._pending_raw)
         windows: dict[tuple, list[tuple[int, int]]] = {}
-        for event in reversed(self.trace.events):
+        for event in reversed(self.access_events()):
             if not pending:
                 break
             if event["kind"] != "evidence_working_set_dispatched":
@@ -225,7 +225,7 @@ class EvidenceAccess(AuthorizedEvidence):
         if not charged:
             return
         self.budget.release(self._raw_reservation_key(invocation))
-        self.trace.append("evidence_working_set_released", {
+        self.record_access("evidence_working_set_released", {
             "actor": self.actor, "invocation": invocation, "released_bytes": charged,
             "remaining": self.remaining(),
         }, commit=self.persist_budget)
@@ -259,7 +259,7 @@ class EvidenceAccess(AuthorizedEvidence):
             self._pending_raw[invocation] = charged
         else:
             self.release_raw_dispatch(invocation)
-        self.trace.append("evidence_working_set_dispatched", {
+        self.record_access("evidence_working_set_dispatched", {
             "actor": self.actor, "invocation": invocation, "raw_bytes": raw_bytes,
             "charged_bytes": charged, "reprojected_bytes": reprojected,
             "unconfirmed_at_dispatch_bytes": unconfirmed,
@@ -321,13 +321,13 @@ class EvidenceAccess(AuthorizedEvidence):
                 continue
             self._record_principal_coverage(receipt)
         if windows:
-            self.trace.append("evidence_working_set_confirmed", {
+            self.record_access("evidence_working_set_confirmed", {
                 "actor": self.actor, "invocation": invocation,
                 "receipt_ids": list(visible), "new_confirmed_bytes": newly_confirmed,
                 "committed_first_delivery_bytes": charged or 0,
             }, commit=self.persist_budget)
         elif self.working_set.omissions:
-            self.trace.append("evidence_working_set_omitted", {
+            self.record_access("evidence_working_set_omitted", {
                 "actor": self.actor, "invocation": invocation, "windows": self.working_set.omissions,
             })
         self.working_set.confirm(visible, self.receipts, before)
@@ -355,7 +355,7 @@ class EvidenceAccess(AuthorizedEvidence):
                         self._verified_archive_stamps[key] = before
                 finally:
                     if spent:
-                        self.trace.append("evidence_visible_range_revalidated", {
+                        self.record_access("evidence_visible_range_revalidated", {
                             "actor": self.actor, "receipt_id": identity,
                             "archive_scan_bytes": spent[BudgetResource.ARCHIVE_SCAN_BYTES],
                         }, commit=self.persist_budget)
@@ -700,7 +700,7 @@ class EvidenceAccess(AuthorizedEvidence):
                     return {**feedback, "remaining": self.remaining()}
             code = "QUERY_CONTEXT_CHANGED" if reused_query else "EVIDENCE_FEEDBACK_ARCHIVE_CHANGED"
             if not reused_query:
-                self.trace.append("evidence_feedback_revalidated", {
+                self.record_access("evidence_feedback_revalidated", {
                     "actor": self.actor, "invocation": invocation, "operation": "search",
                     "status": "REJECTED", "code": code, "archive_scan_bytes": 0,
                 }, commit=self.persist_budget)
@@ -771,7 +771,7 @@ class EvidenceAccess(AuthorizedEvidence):
             if prepared["status"] == "OK" and self._query_stamp(action) == stamp:
                 prepared["query_ref"] = query_ref
         if spent or prepared["status"] == "REJECTED":
-            self.trace.append("evidence_feedback_revalidated", {
+            self.record_access("evidence_feedback_revalidated", {
                 "actor": self.actor, "invocation": invocation,
                 "operation": prepared["operation"], "status": prepared["status"],
                 "code": prepared.get("code"),
@@ -911,7 +911,7 @@ class EvidenceAccess(AuthorizedEvidence):
         if (fact := self._projected_feedback(feedback)) is not None and feedback.get("active") is True:
             marker = ("route_projection", self.case().task.revision, fact["evidence_id"])
             new_coverage = marker not in self._delivered_projections
-            self.trace.append("evidence_projection_delivered", {
+            self.record_access("evidence_projection_delivered", {
                 "actor": self.actor, "invocation": invocation,
                 "evidence_id": fact["evidence_id"], "observation_id": fact["observation_id"],
                 "parser_version": fact["parser_version"],
@@ -929,7 +929,7 @@ class EvidenceAccess(AuthorizedEvidence):
             if references := feedback.get("references"):
                 self.confirm_topology_versions({"edges": references})
             novel = self.working_set.topology_delta(feedback, confirm=True)
-            self.trace.append("topology_delivered", {
+            self.record_access("topology_delivered", {
                 "actor": self.actor, "invocation": invocation, "case_revision": self.case().revision,
                 "mode": feedback.get("mode"),
                 "new_knowledge": novel,
@@ -964,7 +964,7 @@ class EvidenceAccess(AuthorizedEvidence):
             substantive = _substantive_text(text)
             new_bytes = self._new_coverage_bytes(receipt) if substantive else 0
             new_coverage = new_bytes > 0
-            self.trace.append("evidence_window_delivered", {
+            self.record_access("evidence_window_delivered", {
                 **receipt.audit(identity), "actor": self.actor, "invocation": invocation,
                 **({"evidence_ref": retained_span_id(receipt)}
                    if substantive and receipt.stream == "stdout" else {}),
@@ -1364,7 +1364,7 @@ class EvidenceAccess(AuthorizedEvidence):
                     query_sha256=sha256(inner.query.encode()).hexdigest(),
                 )
 
-            self.trace.append(event_kind, {**event, **binding}, commit=self.persist_budget)
+            self.record_access(event_kind, {**event, **binding}, commit=self.persist_budget)
         except _ACCESS_ERRORS as exc:
             self.discard_feedback()
             code = _access_code(exc)
@@ -1419,7 +1419,7 @@ class EvidenceAccess(AuthorizedEvidence):
                     key.value: value for key, value in self.budget.completed.get(call, {}).items()
                 },
             }
-            self.trace.append(event_kind, {**event, **binding}, commit=self.persist_budget)
+            self.record_access(event_kind, {**event, **binding}, commit=self.persist_budget)
             return False
 
         self._feedback_origin = self.case().case_id, action, key, offset

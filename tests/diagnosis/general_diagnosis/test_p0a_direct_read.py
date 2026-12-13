@@ -1,12 +1,11 @@
 import pytest
 from pydantic import ValidationError
 
-from anthill.evidence.read_reuse import diagnosis_read_key
 from anthill.evidence.epochs import ContextEpochs
+from anthill.agents.reads import DiagnosisReadProposal
 from anthill.network.reads import ReadRequest
-from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
+from anthill.evidence.read_reuse import diagnosis_read_key
 
-EMPTY = {}
 READ = {
     "device": "CE",
     "operation": "READ_DEVICE_CONFIG",
@@ -16,19 +15,15 @@ READ = {
 
 
 def test_action_schema_separates_read_and_lifecycle() -> None:
-    turn = DiagnosisTurn.model_validate(EMPTY | {"action": {"kind": "READ_NETWORK", "request": READ}})
-    assert turn.action.kind == "READ_NETWORK"
+    turn = DiagnosisReadProposal.model_validate(READ)
+    assert turn.operation == "READ_DEVICE_CONFIG"
     with pytest.raises(ValidationError):
-        DiagnosisTurn.model_validate(EMPTY)
+        DiagnosisReadProposal.model_validate({})
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-        DiagnosisTurn.model_validate(EMPTY | {
-            "action": {"kind": "READ_NETWORK", "request": READ, "reason": "Stop."}
-        })
+        DiagnosisReadProposal.model_validate(READ | {"reason": "Stop."})
     for field in ("case_id", "request_id", "initiator", "observation_id", "config_epoch"):
         with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-            DiagnosisTurn.model_validate(EMPTY | {
-                "action": {"kind": "READ_NETWORK", "request": READ | {field: "forged"}}
-            })
+            DiagnosisReadProposal.model_validate(READ | {field: "forged"})
 
 
 def test_read_deduplication_is_query_and_version_bound() -> None:

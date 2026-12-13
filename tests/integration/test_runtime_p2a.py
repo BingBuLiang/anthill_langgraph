@@ -1,51 +1,66 @@
-"""Assignment granularity regressions through native SDK, Host, and SQLite."""
+"""An explicit unresolved condition survives both FINISH and reopening the Case."""
 
-import json
+from test_runtime_evaluation import CASE, diagnose
 
-from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
-
-
-from anthill.workbench.projection import material_ranges
-from anthill.case.records import CaseStatus
 from anthill.host.resources import BudgetResource
+from anthill.case.records import CaseStatus
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
-CLI = {"device": "CE", "command": "show interface brief", "purpose": "Inspect local interfaces"}
-HYPOTHESIS = {
-    "ref": "local:h",
-    "mechanism": "Interface state may explain the symptom",
-    "rationale": "Check the local path first",
-}
+PROPOSE = (
+    "propose_hypotheses",
+    {
+        "hypotheses": [
+            {
+                "mechanism": "The local state blocks this operation.",
+                "rationale": "Check the observed status.",
+                "fault_targets": ["EXAMPLE"],
+            }
+        ]
+    },
+)
+ABSTAIN = (
+    "propose_result",
+    {
+        "kind": "ABSTAIN",
+        "reason": "Independent support is unavailable.",
+    },
+)
 
 
-def verification_report(payload, window, judgment, rationale, gap=None):
-    assert window in material_ranges(payload)
-    return tools_reply("report", {
-        "status": judgment, "rationale": rationale,
-        "basis_refs": [window["source_ref"]],
-        "unresolved": [gap] if gap else [],
-    })
-
-
-
-
+def finish(feedback):
+    return "finish", {"content": "No complete diagnosis.", "references": [feedback[0]["result"]]}
 
 
 async def test_terminal_abstain_preserves_explicit_unresolved_condition(tmp_path, monkeypatch):
     unresolved = "The local interface state remains unknown."
+    store = SQLiteDomainStore(tmp_path / "limited.db")
+    turns = 0
 
-    def provider(request):
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        payload = json.loads(wire["messages"][-1]["content"])
-        if not payload["committed_hypothesis_refs"]:
-            return tools_reply("propose_hypotheses", {"hypotheses": [HYPOTHESIS]})
-        assert payload["final_turn"]
-        return tools_reply("abstain", {"reason": "A material condition is unknown.", "unresolved": [unresolved]})
+    def respond(ctx):
+        nonlocal turns
+        turns += 1
+        items = ctx["workbench"]["feedback"]
+        if turns == 1:
+            return [PROPOSE]
+        assert items[0]["outcome"] == "EXECUTED", items
+        if turns == 2:
+            return [
+                (
+                    "propose_result",
+                    {
+                        "kind": "ABSTAIN",
+                        "reason": "A material condition is unknown.",
+                        "unresolved": [unresolved],
+                        "limitations": [unresolved],
+                    },
+                )
+            ]
+        return [finish(items)]
 
-    result, _ = await run_case(tmp_path, monkeypatch, provider, quotas={BudgetResource.LLM_CALL: 3})
-    assert result.status is CaseStatus.ABSTAINED, result.diagnosis_trace[-5:]
-    [stop] = events(result, "diagnosis_stopped")
-    assert stop["terminal_action"] == "ABSTAIN"
-    assert result.diagnosis_result.proposal.limitations == (unresolved,)
-    assert stop["terminal_response"] == "accepted"
+    result, _ = await diagnose(store, monkeypatch, respond, quotas={BudgetResource.LLM_CALL: 3})
+    assert result.status is CaseStatus.ABSTAINED and turns == 3
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        saved = tx.get(CASE).diagnosis_result
+        assert saved == result.diagnosis_result
+        assert saved.proposal.limitations == saved.proposal.unresolved == (unresolved,)
+        assert len([e for e in tx.diagnosis_events(CASE) if e["kind"] == "finished"]) == 1

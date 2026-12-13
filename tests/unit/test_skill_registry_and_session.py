@@ -6,8 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from anthill.agents.registry import AgentRoleRegistry
-from anthill.host.session import RoleSession
 from anthill.knowledge.skills import (
     DEFAULT_SKILL_REGISTRY,
     MAX_SKILL_FILE_BYTES,
@@ -365,65 +363,6 @@ def test_evicted_cached_projection_keeps_identity_when_skill_budget_changes(tmp_
     slices, _ = state.slices()
     assert [(s.section_id, s.content) for s in slices] == [("SKILL", original.content)]
     assert state.historical_slices()[0].content == original.content
-
-
-@pytest.mark.asyncio
-async def test_reused_feedback_reaches_actual_diagnosis_model_input() -> None:
-    from anthill.host.exceptions import ModelCallFailed
-    from anthill.agents.general_diagnosis.supervisor import (
-        GeneralDiagnosisAgent,
-    )
-
-    state = SkillSessionState(registry=DEFAULT_SKILL_REGISTRY, max_load_calls=1)
-    assert state.load("diagnostic.ospf").status == "LOADED"
-    content = state.slices()[0][0].content
-    payloads = []
-
-    from types import SimpleNamespace
-
-    class ProjectedPack:
-        investigation_scope = SimpleNamespace(scope_id="scope:fixture", revision=0)
-        case_id = "case:test"
-        available_capabilities = ()
-
-        def __init__(self) -> None:
-            self.feedback = state.take_feedback()
-
-        def model_dump(self, **kwargs):
-            # Simulate a projection that drops the knowledge-slices field.
-            return {"skill_feedback": self.feedback.model_dump(mode="json")}
-
-    class Model:
-        async def propose_tools(self, role, instructions, messages, tools):
-            from native_tool_fixture import native_call, native_payload
-            payloads.append(native_payload(messages))
-            if len(payloads) == 2:
-                raise ModelCallFailed("INVALID_MODEL_OUTPUT: retry")
-            if len(payloads) in (1, 4):
-                return native_call("learn", {"skill_id": "diagnostic.ospf", "purpose": "Reacquire"})
-            if len(payloads) == 3:
-                return native_call("request_scope", {
-                    "proposed_targets": [{"device": "router-1"}], "rationale": "Continue",
-                })
-            return native_call("abstain", {"reason": "Done"})
-
-    async def revise(action):
-        return "Scope revised"
-
-    result = await GeneralDiagnosisAgent(
-        Model(), roles=AgentRoleRegistry.from_package(), max_turns=6,
-    ).run(
-        role_session=RoleSession(),
-        context_pack=ProjectedPack,
-        revise_scope=revise,
-        review_native_action=lambda *_: None,
-        required_stop=lambda: None,
-        load_skill=lambda proposal: state.load(proposal.skill_id, remaining_case_loads=0),
-    )
-    assert result.code == "ABSTAIN"
-    for payload in payloads[1:]:
-        assert content in payload["context_pack"]["skill_feedback"]["message"]
-    assert state.metrics["skill_load_calls"] == 1
 
 
 def test_total_budget_applies_even_to_a_single_slice() -> None:

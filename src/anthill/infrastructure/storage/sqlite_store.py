@@ -6,6 +6,8 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
+from fcntl import LOCK_EX, LOCK_NB, flock
+from hashlib import sha256
 from json import dumps, loads
 from pathlib import Path
 from sqlite3 import (
@@ -21,19 +23,9 @@ from time import monotonic, sleep
 
 from pydantic import JsonValue, TypeAdapter
 
-from anthill.host.budget import BudgetLedger
-from anthill.network.inventory import AttestedInventory
-from anthill.host.permissions import authorize_raw_stream
-from anthill.infrastructure.storage.sqlite_schema import SCHEMA, SCHEMA_VERSION
-from anthill.case.records import CaseRecord, CaseStatus
-from anthill.communication.messages import (
-    AgentEndpoint,
-    CommunicationAction,
-    CommunicationEnvelope,
-    communication_message_id,
-)
-from anthill.communication.protocol import validate_communication
+from anthill.case.records import CaseRecord
 from anthill.host.resources import BudgetResource
+from anthill.case.records import CaseStatus
 from anthill.reasoning.diagnosis import DiagnosisDecision
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.records import EvidenceRecord
@@ -41,18 +33,20 @@ from anthill.evidence.excerpts import EvidenceSpan
 from anthill.evidence.observation_records import ObservationRecord, OutputStream, RawOutputRef
 from anthill.topology.relations import TopologyEdge, TopologyNode
 from anthill.host.scopes import InvestigationScope
-from anthill.host.scoping_records import ScopingResult
 from anthill.evidence.ledger import EvidenceInvalidation
-from anthill.topology.pool import TopologyPool
+from anthill.host.budget import BudgetLedger
+from anthill.host.permissions import authorize_raw_stream
+from anthill.infrastructure.storage.sqlite_schema import SCHEMA, SCHEMA_VERSION
+from anthill.network.inventory import AttestedInventory
 from anthill.network.raw_outputs import (
     RawOutputError,
     RawOutputStore,
     RawOutputWindow,
     RawSearchPage,
 )
+from anthill.topology.pool import TopologyPool
 
 _BUDGET = TypeAdapter(BudgetLedger)
-_COMMUNICATION = TypeAdapter(CommunicationEnvelope)
 _BUSY_TIMEOUT_SECONDS = 5
 
 
@@ -150,6 +144,18 @@ class SQLiteDomainStore:
             }
         return candidates - referenced
 
+    @contextmanager
+    def exclusive_execution(self, case_id: str) -> Iterator[None]:
+        """Exclude concurrent schedulers. The kernel releases this lock even after a crash."""
+        key = sha256(case_id.encode()).hexdigest()
+        path = self.path.with_name(f".{self.path.name}.{key}.lock")
+        with path.open("ab") as lock:
+            try:
+                flock(lock, LOCK_EX | LOCK_NB)
+            except BlockingIOError as exc:
+                raise ContractViolation("EXECUTION_ALREADY_RUNNING") from exc
+            yield
+
     def _connect(self) -> Connection:
         location = self.path.as_uri() + "?mode=ro" if self.read_only else self.path
         db = connect(location, uri=self.read_only, isolation_level=None,
@@ -188,6 +194,16 @@ class DomainTransaction:
         self._db = db
         self._raw_for = raw_for
 
+    def raw_outputs(self, case_id: str) -> RawOutputStore:
+        if self._raw_for is None:
+            raise ContractViolation("ARCHIVE_UNAVAILABLE")
+        return self._raw_for(case_id)
+
+    @property
+    def changes(self) -> int:
+        """Connection-local mutation fence, including writes inside nested savepoints."""
+        return self._db.total_changes
+
     def _one(self, sql: str, *args: object) -> Row:
         row = self._db.execute(sql, args).fetchone()
         if row is None:
@@ -207,7 +223,7 @@ class DomainTransaction:
         if case.revision != 0 or case.status is not CaseStatus.CREATED or case.diagnosis_result:
             raise ContractViolation("a new Case must have status CREATED and revision 0")
         result = self._db.execute(
-            "INSERT INTO cases VALUES (?, 0, ?) ON CONFLICT(case_id) DO NOTHING",
+            "INSERT INTO cases(case_id, revision, payload) VALUES (?, 0, ?) ON CONFLICT(case_id) DO NOTHING",
             (case.case_id, case.model_dump_json()),
         )
         if result.rowcount != 1:
@@ -232,44 +248,29 @@ class DomainTransaction:
             raise ContractViolation("FORMAL_CONCLUSION_REQUIRES_ATOMIC_COMMIT")
         self._replace_case(case, expected_revision, current)
 
-    def complete(
-        self,
-        case: CaseRecord,
-        expected_revision: int,
-        *,
-        sequence: int,
-        audit: dict[str, JsonValue],
-    ) -> None:
-        _next_revision(case.revision, expected_revision)
-        current = self.get(case.case_id)
-        _check_cas(int(current.revision == expected_revision), "CASE", case.case_id)
-        result = case.diagnosis_result
+    def complete(self, case_id: str, actor: str, result, identity: tuple[str, str]) -> None:
+        """Commit the single domain result with its execution audit, never an independent copy."""
+        current = self.get(case_id)
         expected_status = {
             DiagnosisDecision.CONCLUDE: CaseStatus.COMPLETED,
             DiagnosisDecision.PARTIAL: CaseStatus.COMPLETED,
             DiagnosisDecision.ABSTAIN: CaseStatus.ABSTAINED,
-        }.get(result.proposal.decision) if result else None
-        if (current.status is not CaseStatus.RUNNING or case.status is not expected_status
-            or result is None or result.case_id != case.case_id
-            or result.case_revision != case.revision
-            or result.proposal.case_revision != expected_revision
-            or result.proposal.scope_revision != self.scope(case.case_id).revision
-        ):
+        }[result.proposal.decision]
+        if (current.status is not CaseStatus.RUNNING or self.execution(case_id)[0] != actor
+                or result.case_id != case_id or result.case_revision != current.revision + 1
+                or result.proposal.case_revision != current.revision
+                or result.proposal.scope_revision != self.scope(case_id).revision):
             raise ContractViolation("INVALID_FORMAL_CONCLUSION_COMMIT")
-        payload = audit.get("payload")
-        if (
-            audit.get("kind") != "diagnosis_turn" or not isinstance(payload, dict)
-            or payload.get("proposal") != result.proposal.model_dump(mode="json")
-            or payload.get("host_admission") != result.host_admission
-            or result.action_identity != (payload.get("invocation"), payload.get("tool_call_id"))
-            or not result.action_digest or payload.get("action_digest") != result.action_digest
-        ):
+        if (result.action_identity != identity or not result.action_digest
+                or self.instances(case_id)[actor]["turn"] != identity[0]):
             raise ContractViolation("DECISION_AUDIT_MISMATCH")
-        versions = {item.evidence_id: item.version for item in self.evidence(case.case_id)}
+        versions = {item.evidence_id: item.version for item in self.evidence(case_id)}
         if any(versions.get(ref) != version for ref, version in result.evidence_versions.items()):
             raise ContractViolation("DECISION_EVIDENCE_CHANGED")
-        self._replace_case(case, expected_revision, current)
-        self.append_diagnosis_event(case.case_id, sequence, audit)
+        completed = current.advance(expected_status, result=result)
+        self._replace_case(completed, current.revision, current)
+        self.record(case_id, kind="finished", outcome=expected_status.value, actor=actor,
+                    turn=identity[0], tool_call_id=identity[1], action_digest=result.action_digest)
 
     def _replace_case(
         self, case: CaseRecord, expected_revision: int, current: CaseRecord
@@ -566,16 +567,6 @@ class DomainTransaction:
         ).fetchone()
         return loads(row["payload"]) if row is not None else None
 
-    def request_events(self, case_id: str, request_ref: str) -> tuple[dict[str, JsonValue], ...]:
-        """Retrieve only events directly correlated with this request, in commit order."""
-        rows = self._db.execute(
-            """SELECT payload FROM diagnosis_events
-               WHERE case_id = ? AND json_extract(payload, '$.payload.request_ref') = ?
-               ORDER BY sequence""",
-            (case_id, request_ref),
-        )
-        return tuple(loads(row["payload"]) for row in rows)
-
     def diagnosis_events(self, case_id: str) -> tuple[dict[str, JsonValue], ...]:
         rows = self._db.execute(
             "SELECT payload FROM diagnosis_events WHERE case_id = ? ORDER BY sequence",
@@ -583,94 +574,210 @@ class DomainTransaction:
         )
         return tuple(loads(row["payload"]) for row in rows)
 
-    def communication(
-        self, case_id: str, message_id: str, *, receiver: AgentEndpoint,
-    ) -> CommunicationEnvelope | None:
-        """Read the named authoritative record for one actual receiver.
+    @contextmanager
+    def savepoint(self):
+        """Roll back a rejected action without losing the surrounding execution receipt."""
+        self._db.execute("SAVEPOINT action")
+        try:
+            yield
+        except BaseException:
+            self._db.execute("ROLLBACK TO action")
+            raise
+        finally:
+            self._db.execute("RELEASE action")
 
-        This lookup is not disclosure authorization or proof of delivery.
-        """
-        row = self._db.execute(
-            """SELECT payload FROM communication_envelopes
-               WHERE case_id = ? AND message_id = ? AND receiver_role = ?""",
-            (case_id, message_id, receiver.role),
-        ).fetchone()
-        return _COMMUNICATION.validate_json(row["payload"]) if row is not None else None
+    def execution(self, case_id: str) -> tuple[str | None, dict | None]:
+        row = self._one("SELECT owner, limits FROM cases WHERE case_id=?", case_id)
+        return row["owner"], loads(row["limits"]) if row["limits"] else None
 
-    def communication_sent(
-        self, case_id: str, message_id: str, *, sender: AgentEndpoint,
-    ) -> CommunicationEnvelope | None:
-        """Lookup for Host deduplication by original actor, not recipient delivery."""
-        row = self._db.execute(
-            """SELECT payload FROM communication_envelopes
-               WHERE case_id = ? AND message_id = ? AND sender_role = ?""",
-            (case_id, message_id, sender.role),
-        ).fetchone()
-        return _COMMUNICATION.validate_json(row["payload"]) if row is not None else None
+    def initialize_execution(self, case_id: str, owner: str, limits: dict) -> None:
+        result = self._db.execute(
+            "UPDATE cases SET owner=?, limits=? WHERE case_id=? AND owner IS NULL",
+            (owner, dumps(limits, allow_nan=False), case_id),
+        )
+        _check_cas(result.rowcount, "ROOT_OWNER", case_id)
 
-    def append_communication(
-        self, envelope: CommunicationEnvelope, *, action: CommunicationAction,
-    ) -> CommunicationEnvelope:
-        """Commit a Host-authorized action in the caller's domain transaction."""
-        envelope = _COMMUNICATION.validate_json(envelope.model_dump_json())
-        case_id = envelope.case_ref
-        if envelope.message_id != communication_message_id(
-            envelope.primitive, case_id, envelope.sender, action,
-        ):
-            raise ContractViolation("COMMUNICATION_ACTION_ID_MISMATCH")
-        existing = self._db.execute(
-            "SELECT payload FROM communication_envelopes WHERE case_id = ? AND message_id = ?",
-            (case_id, envelope.message_id),
-        ).fetchone()
-        if existing is not None:
-            saved = _COMMUNICATION.validate_json(existing["payload"])
-            if saved != envelope:
-                raise ContractViolation("COMMUNICATION_ACTION_CONFLICT")
-            return saved
-        case = self.get(case_id)
-        scope = self.scope(case_id)
-        validate_communication(
-            envelope, case, scope, lookup=self.communication, events=lambda: self.diagnosis_events(case_id),
+    def add_instance(
+        self, case_id: str, handle: str, capability: str, deadline: float, *,
+        limits: Mapping[str, int] | None = None, fingerprint: str = "",
+    ) -> None:
+        self._db.execute(
+            "INSERT INTO instances VALUES (?,?,?,'RUNNING',?,?,?)",
+            (case_id, handle, capability, deadline, dumps(dict(limits or {})), fingerprint),
+        )
+
+    def instances(self, case_id: str) -> dict[str, dict]:
+        return {r["handle"]: {**dict(r), "limits": loads(r["limits"])} for r in self._db.execute(
+            """SELECT i.*, m.turn FROM instances i LEFT JOIN model_turns m
+               ON m.case_id=i.case_id AND m.actor=i.handle AND m.finished=0
+               WHERE i.case_id=? ORDER BY i.rowid""", (case_id,),
+        )}
+
+    def change_status(self, case_id: str, actor: str, expected: str, status: str) -> bool:
+        return bool(self._db.execute(
+            "UPDATE instances SET status=? WHERE case_id=? AND handle=? AND status=?",
+            (status, case_id, actor, expected),
+        ).rowcount)
+
+    def relations(self, case_id: str) -> dict[str, tuple[str, str]]:
+        return {r["request_id"]: (r["caller"], r["callee"]) for r in self._db.execute(
+            "SELECT request_id, caller, callee FROM open_requests WHERE case_id=?", (case_id,),
+        )}
+
+    def open_request(self, case_id: str, request_id: str, caller: str, callee: str) -> None:
+        self._db.execute("INSERT INTO open_requests VALUES (?,?,?,?)",
+                         (case_id, request_id, caller, callee))
+
+    def close_request(self, case_id: str, request_id: str, callee: str) -> None:
+        result = self._db.execute(
+            "DELETE FROM open_requests WHERE case_id=? AND request_id=? AND callee=?",
+            (case_id, request_id, callee),
+        )
+        _check_cas(result.rowcount, "OPEN_REQUEST", request_id)
+
+    def handoff_count(self, case_id: str) -> int:
+        return self._one(
+            "SELECT COUNT(*) AS n FROM messages WHERE case_id=? AND primitive='HANDOFF'", case_id,
+        )["n"]
+
+    def transfer_task(self, case_id: str, actor: str, target: str, inbound: str | None) -> None:
+        """CAS the current task, then move only open relations and unconfirmed queue entries."""
+        if inbound is None:
+            result = self._db.execute(
+                "UPDATE cases SET owner=? WHERE case_id=? AND owner=?", (target, case_id, actor),
+            )
+        else:
+            result = self._db.execute(
+                """UPDATE open_requests SET callee=?
+                   WHERE case_id=? AND request_id=? AND callee=?""",
+                (target, case_id, inbound, actor),
+            )
+        _check_cas(result.rowcount, "TASK_OWNER", actor)
+        self._db.execute(
+            "UPDATE open_requests SET caller=? WHERE case_id=? AND caller=?",
+            (target, case_id, actor),
         )
         self._db.execute(
-            """INSERT INTO communication_envelopes (
-                case_id, message_id, primitive, sender_role, receiver_role,
-                invocation, call_id, correlation_ref, payload
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                case_id, envelope.message_id, envelope.primitive,
-                envelope.sender.role,
-                envelope.receiver.role,
-                action.invocation, action.call_id, envelope.correlation_ref,
-                envelope.model_dump_json(),
-            ),
+            """UPDATE inbox SET recipient=?
+               WHERE case_id=? AND recipient=? AND confirmed IS NULL""",
+            (target, case_id, actor),
         )
-        return envelope
 
-    def scoping_results(self, case_id: str) -> tuple[ScopingResult, ...]:
-        """Read committed results from the existing diagnosis event log."""
-        rows = self._db.execute(
-            """SELECT json_extract(payload, '$.payload') AS result FROM diagnosis_events
-               WHERE case_id = ? AND json_extract(payload, '$.kind') = 'scoping_result'
-               ORDER BY sequence""",
-            (case_id,),
+    def add_message(
+        self, case_id, message_id, primitive, sender, receiver, content, pins, request_id=None,
+    ) -> None:
+        self._db.execute(
+            "INSERT INTO messages VALUES (?,?,?,?,?,?,?,?)",
+            (case_id, message_id, primitive, sender, receiver, content, dumps(pins), request_id),
         )
-        results = []
-        for row in rows:
-            result = loads(row["result"])
-            if {"candidates", "suggested_next_steps"}.intersection(result):
-                raise ContractViolation(
-                    "LEGACY_SCOPING_RESULT_UNSUPPORTED: use the original Git revision to inspect this Case"
-                )
-            results.append(ScopingResult.model_validate({
-                key: value for key, value in result.items()
-                if key not in {
-                    "parent_action_id", "role", "remaining_llm_calls", "task_revision", "epochs",
-                    "primitive", "task_type", "handoff_mode",
-                }
-            }))
-        return tuple(results)
 
+    def message(self, case_id: str, message_id: str) -> dict:
+        row = dict(self._one(
+            "SELECT * FROM messages WHERE case_id=? AND message_id=?", case_id, message_id,
+        ))
+        row["references"] = loads(row.pop("pins"))
+        return row
+
+    def record(self, case_id: str, **event) -> int:
+        seq = self._one(
+            "SELECT COALESCE(MAX(sequence),0)+1 AS next FROM diagnosis_events WHERE case_id=?",
+            case_id,
+        )["next"]
+        self.append_diagnosis_event(case_id, seq, event)
+        return seq
+
+    def enqueue(self, case_id: str, actor: str, sequence: int) -> None:
+        self._db.execute(
+            "INSERT INTO inbox(case_id,recipient,sequence) VALUES (?,?,?)",
+            (case_id, actor, sequence),
+        )
+        self.change_status(case_id, actor, "WAITING", "RUNNING")
+
+    def invocation(self, case_id: str, turn: str) -> dict:
+        row = self._one(
+            """SELECT payload FROM diagnosis_events WHERE case_id=?
+               AND json_extract(payload,'$.kind')='invoked'
+               AND json_extract(payload,'$.turn')=?""", case_id, turn,
+        )
+        return loads(row["payload"])
+
+    def turn_basis(self, case_id: str, turn: str) -> dict | None:
+        return self.invocation(case_id, turn)["basis"]
+
+    def pending(self, case_id: str, actor: str) -> list[tuple[int, dict]]:
+        return [(r["sequence"], loads(r["payload"])) for r in self._db.execute(
+            """SELECT i.sequence,e.payload FROM inbox i JOIN diagnosis_events e
+               USING(case_id,sequence) WHERE i.case_id=? AND i.recipient=?
+               AND i.confirmed IS NULL ORDER BY i.sequence""", (case_id, actor),
+        )]
+
+    def confirmed(self, case_id: str, actor: str) -> list[tuple[int, dict]]:
+        return [(r["sequence"], loads(r["payload"])) for r in self._db.execute(
+            """SELECT i.sequence,e.payload FROM inbox i JOIN diagnosis_events e
+               USING(case_id,sequence) WHERE i.case_id=? AND i.recipient=?
+               AND i.confirmed IS NOT NULL ORDER BY i.sequence""", (case_id, actor),
+        )]
+
+    def confirm(self, case_id: str, actor: str, turn: str, sequences) -> None:
+        for sequence in sequences:
+            result = self._db.execute(
+                """UPDATE inbox SET confirmed=? WHERE case_id=? AND recipient=?
+                   AND sequence=? AND confirmed IS NULL""",
+                (turn, case_id, actor, sequence),
+            )
+            _check_cas(result.rowcount, "DELIVERY", str(sequence))
+
+    def model_turn_count(self, case_id: str, actor: str) -> int:
+        return self._one(
+            "SELECT COUNT(*) AS n FROM model_turns WHERE case_id=? AND actor=?", case_id, actor,
+        )["n"]
+
+    def claim_turn(self, case_id: str, actor: str, turn: str) -> None:
+        result = self._db.execute(
+            """INSERT INTO model_turns(case_id,actor,turn)
+               SELECT case_id,handle,? FROM instances
+               WHERE case_id=? AND handle=? AND status='RUNNING'""", (turn, case_id, actor),
+        )
+        _check_cas(result.rowcount, "ACTIVE_TURN", actor)
+
+    def save_reply(self, case_id: str, turn: str, reply: dict) -> None:
+        result = self._db.execute(
+            """UPDATE model_turns SET reply=? WHERE case_id=? AND turn=?
+               AND reply IS NULL AND finished=0""", (dumps(reply), case_id, turn),
+        )
+        _check_cas(result.rowcount, "MODEL_REPLY", turn)
+
+    def end_turn(self, case_id: str, turn: str) -> None:
+        self._db.execute(
+            "UPDATE model_turns SET finished=1 WHERE case_id=? AND turn=?", (case_id, turn),
+        )
+
+    def turn(self, case_id: str, turn: str) -> tuple[str, dict | None, bool]:
+        row = self._one(
+            "SELECT * FROM model_turns WHERE case_id=? AND turn=?", case_id, turn,
+        )
+        return row["actor"], loads(row["reply"]) if row["reply"] else None, bool(row["finished"])
+
+    def history(self, case_id: str, actor: str) -> list[tuple[dict, list[dict]]]:
+        return [(loads(r["reply"]), self.actions(case_id, r["turn"])) for r in self._db.execute(
+            """SELECT turn, reply FROM model_turns WHERE case_id=? AND actor=?
+               AND reply IS NOT NULL AND finished=1 ORDER BY rowid""", (case_id, actor),
+        )]
+
+    def external_started(self, case_id: str, turn: str, ordinal: int) -> bool:
+        return self._db.execute(
+            """SELECT 1 FROM diagnosis_events WHERE case_id=?
+               AND json_extract(payload,'$.kind')='external_started'
+               AND json_extract(payload,'$.turn')=? AND json_extract(payload,'$.ordinal')=?""",
+            (case_id, turn, ordinal),
+        ).fetchone() is not None
+
+    def actions(self, case_id: str, turn: str) -> list[dict]:
+        return [loads(r["payload"]) for r in self._db.execute(
+            """SELECT payload FROM diagnosis_events WHERE case_id=?
+               AND json_extract(payload,'$.kind')='action'
+               AND json_extract(payload,'$.turn')=? ORDER BY sequence""", (case_id, turn),
+        )]
 
     def topology(self, case_id: str) -> TopologyPool:
         self._one("SELECT case_id FROM cases WHERE case_id = ?", case_id)

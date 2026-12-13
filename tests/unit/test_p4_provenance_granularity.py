@@ -19,23 +19,20 @@ r"""Phase 4：Provenance 粒度 —— 区分 提议者 / 发起者 / 执行者 
 - **被门禁拦截的请求不产生伪造执行记录（P4 关键修复）**：越权等被拦截的请求从未
   派发到适配器，其观测 `executor` 保持 `None`、执行窗口为 `None`；只有真正调用过
   适配器（含超时/抛错）的失败才绑定 `executor`。
-- `task_ref` 按任务粒度把观测/证据关联回验证任务（`assignment_ref` / Goal 身份）；
-  生产链路由 `VerificationHost.next_authorized_read` 标注；记录/证据侧原样继承。
+- `task_ref` 不解释任务领域语义，由可信 Runtime 设置并经网关向证据传播。
 - 字段引入前的历史记录反序列化后 `task_ref=None`，不重算。
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
-from anthill.host.budget import BudgetLedger
-from anthill.host.grants import issue_verification_assignment
-from anthill.host.verification_host import VerificationHost
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.evidence.status import CoverageCompleteness, NegativeProofStatus, ObservationStatus
-from anthill.host.resources import BudgetResource
-from anthill.communication.messages import VerificationRequestPayload
+from anthill.evidence.status import (
+    CoverageCompleteness,
+    NegativeProofStatus,
+    ObservationStatus,
+)
 from anthill.network.reads import ReadRequest, ReadScope
-from anthill.host.scopes import InvestigationScope, InvestigationTarget
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.evidence.observation_records import ObservationRecord
@@ -280,89 +277,6 @@ async def test_task_ref_flows_observation_to_evidence() -> None:
     assert record.initiator == observation.initiator == "host:unit"
     assert record.executor == "FakeReadGateway"
     assert record.observation_id == observation.observation_id
-
-
-# --------------------------------------------------------------------------- #
-# § 生产链路：验证宿主签发授权读取时标注任务
-# --------------------------------------------------------------------------- #
-def _host_harness() -> tuple:
-    case = _case()
-    case = case.model_copy(update={"task": case.task.model_copy(update={
-        "allowed_operations": frozenset({READ_BGP_ROUTE}),
-    })})
-    scope = InvestigationScope(
-        scope_id="scope",
-        case_id=case.case_id,
-        revision=1,
-        targets=(
-            InvestigationTarget(device="CE", prefix="192.0.2.0/24", **SCOPE_D.model_dump()),
-        ),
-    )
-    goal = VerificationRequestPayload.model_validate(
-        {
-            "request_ref": "goal-1",
-            "case_id": case.case_id,
-            "diagnosis_revision": 1,
-            "question": case.task.question,
-            "purpose": "DISCOVER_DEPENDENCY",
-            "requested_scope_ref": "scope",
-            "expected_decision_impact": "Resolve the exact target route.",
-        }
-    )
-    registry = _registry()
-    limits = {BudgetResource.NETWORK_READ: 5}
-    budget = BudgetLedger(limits)
-    assignment = issue_verification_assignment(
-        goal=goal,
-        case=case,
-        requested_scope=scope,
-        active_scope=scope,
-        granted_scope=scope,
-        observation_operations=registry.operations,
-        host_authorized_operations=registry.operations,
-        installed_operations=registry.operations,
-        case_budget=budget,
-        quotas=limits,
-        assignment_ref="assignment",
-        authorization_ref="auth",
-        budget_lease_ref="lease",
-        now=TIME,
-        deadline=TIME + timedelta(minutes=1),
-        wall_time_seconds=60,
-    )
-    permissions = ReadPermissionPolicy(set(registry.operations))
-    host = VerificationHost(
-        request=goal,
-        case=case,
-        active_scope=scope,
-        diagnosis_revision=1,
-        assignments={"assignment": assignment},
-        budget=budget,
-        permissions=permissions,
-        capabilities=registry,
-        now=lambda: TIME,
-    )
-    return case, host, assignment, registry
-
-
-async def test_authorized_assignment_read_keeps_task_ref_through_gateway():
-    case, host, assignment, registry = _host_harness()
-    request = route_request(case_id=case.case_id, task_ref=assignment.assignment_ref)
-    gateway = GatekeepingReadGateway(
-        case=case, capabilities=registry,
-        adapter=_ForgingAdapter(), observations=InMemoryObservationStore(),
-        permissions=ReadPermissionPolicy.for_task(case.task), initiator="diagnosis.verifier",
-    )
-    host.begin(assignment)
-    try:
-        host.charge_read(assignment, request)
-        observation = await gateway.read(request)
-    finally:
-        host.close(assignment)
-    assert observation.status is ObservationStatus.SUCCEEDED
-    assert observation.task_ref == assignment.assignment_ref
-    [evidence] = ObservationInterpreter(registry).interpret(request, observation)
-    assert evidence.task_ref == assignment.assignment_ref
 
 
 # --------------------------------------------------------------------------- #

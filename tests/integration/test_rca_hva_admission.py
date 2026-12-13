@@ -1,273 +1,211 @@
-"""RCA selection against real REPORT envelopes, proof and delivery.
+"""Independent real-wire judgments; no result may borrow support from another subject."""
 
-The older unit fixture seeded a shadow REPORT body and replaced the producer
-authority check. The remaining complementary rejection controls run through
-test_c3_report_authority (target/version/current material, premise, id-only and
-failed delivery) and the C07 suites (current/hidden refutations and explicit
-independent review). This suite verifies selection across distinct hypotheses,
-grounding rejection at creation, and full-mechanism outcomes which are not
-eligible even when actually delivered.
-"""
+from collections import Counter
 
-import json
-
-from native_tool_fixture import stored_material
 import pytest
-from test_p4_a_1_vertical_slices import inspect_stdout
-from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
-
-from anthill.workbench.projection import material_ranges
-from anthill.case import results
-from anthill.host.report_authority import require_selected_reports
-from anthill.communication.delivery import committed_report, report_delivery_record_matches
-from anthill.communication.messages import AgentEndpoint, ReportEnvelope
-from anthill.contracts.errors import ContractViolation
-
-ENTRY = "route-map FROM-ISP deny 5"
-QUESTIONS = (
-    "Does the active import policy drop the prefix?",
-    "Does the second policy condition apply to the prefix?",
+from test_runtime_evaluation import (
+    CASE,
+    FACT,
+    GDA,
+    HVA,
+    INSPECT,
+    WAIT,
+    append_observation,
+    diagnose,
+    proposal,
 )
 
+from anthill.host.resources import BudgetResource
+from anthill.case.records import CaseStatus
+from anthill.host.report_authority import evaluation_delivered
+from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
-@pytest.mark.parametrize("second_outcome", [
-    "SUPPORTED", "PROVISIONAL", "PARTIAL", "UNGROUNDED", "TARGET_REVISION", "RATIONALE_ONLY", "RESTORED", "INDEX_ONLY",
-])
-async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
-    tmp_path, monkeypatch, second_outcome,
-):
-    # Hold report production, acknowledgement and the final gate constant. Only the
-    # last GDA request varies between history, restored bodies and readiness alone.
-    placement = second_outcome
-    if placement in {"RESTORED", "INDEX_ONLY"}:
-        second_outcome = "RATIONALE_ONLY"
-    refs = {}
-    stages = {"gda": 0, "hva": [0, 0]}
-    checks = []
-    errors = []
-    admit_response = results.admit_response
+SECOND = "ev:review:state"
+PRIVATE_COUNTER = "The second record contradicts the assumed closed state."
 
-    def inspect_admission(projector, action, **kwargs):
-        candidate = admit_response(projector, action, **kwargs)
-        if action.kind != "ABSTAIN":
-            return candidate
-        session = projector.session
-        first, second = refs["subjects"]
-        one, two = refs["reports"]
-        with session.store.transaction(write=False) as tx:
-            journal = tx.diagnosis_events(session.case.case_id)
-            commits = [row for row in journal if row["kind"] == "verification_report"]
-            confirmations = [row["payload"] for row in journal
-                             if row["kind"] == "verification_report_delivered"]
-            assert len(commits) == len(confirmations) == 2
-            sources = []
-            owners = []
-            for event, expected, confirmation in zip(commits, (one, two), confirmations, strict=True):
-                pointer = event["payload"]
-                assert "rationale" not in pointer and "basis_refs" not in pointer
-                report = committed_report(tx, session.case.case_id, pointer)
-                assert report.report_ref == expected
-                assert report_delivery_record_matches(report, confirmation)
-                assert confirmation["invocation"]
-                envelope = tx.communication(
-                    session.case.case_id, pointer["communication_ref"],
-                    receiver=AgentEndpoint(
-                        role="diagnosis.general",
+
+async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
+    """Two independent REQUESTs, distinct instances, observations and formal conclusions."""
+    store = SQLiteDomainStore(tmp_path / "reviews.db")
+    subjects, reports, children = [], [], []
+    counts = Counter()
+
+    def request(target):
+        return "request", {
+            "receiver": HVA,
+            "content": "Inspect just this candidate.",
+            "references": [target],
+        }
+
+    def respond(ctx):
+        actor = ctx["instance_handle"]
+        counts[actor] += 1
+        n = counts[actor]
+        feedback = ctx["workbench"]["feedback"]
+        if ctx["capability"] == GDA:
+            if n == 1:
+                append_observation(store)
+                append_observation(store, SECOND)
+                return [
+                    (
+                        "propose_hypotheses",
+                        {
+                            "hypotheses": [
+                                {
+                                    "mechanism": name,
+                                    "rationale": "An independent cause.",
+                                    "fault_targets": ["EXAMPLE"],
+                                }
+                                for name in ["The record is closed.", "A later entry is missing."][
+                                    : 1 if conflict else 2
+                                ]
+                            ]
+                        },
                     ),
-                )
-                assert isinstance(envelope, ReportEnvelope)
-                assert envelope.payload.assignment_ref == report.assignment_ref
-                proof = event["epistemic_commit"]["communication_sources"]
-                assert envelope.correlation_ref in proof["communications"]
-                assert stored_material(session.store, session.case.case_id)[refs["observation"]] in {pin[0] for pin in proof["observations"]}
-                [basis] = report.material
-                assert basis.ref.startswith("receipt:")
-                sources.append(basis.ref)
-                owners.append(report.assignment_ref)
-                [receipt] = [
-                    row["payload"] for row in journal
-                    if row["kind"] == "evidence_window_delivered"
-                    and "receipt:" + row["payload"]["receipt_id"] == basis.ref
+                    INSPECT,
                 ]
-                assert receipt["actor"] == report.assignment_ref and receipt["substantive"]
-            assert len(set(sources)) == len(set(owners)) == 2
-
-            def require(selected, reports):
-                return require_selected_reports(
-                    session, selected, reports, projector.cognition_material, tx=tx,
-                )
-
-            if second_outcome == "TARGET_REVISION":
-                revised = session.epistemic.hypothesis(second)
-                assert revised.mechanism_version == 2 and revised.fault_targets == ("ISP",)
-                original = committed_report(tx, session.case.case_id, commits[1]["payload"])
-                assert original.target_version == 1 and original.fault_targets == ("CE",)
-                assert original.mechanism == revised.mechanism
-            require((first,), (one,))
-            missing = ("RCA_REPORT_CITATION_REQUIRED"
-                       if second_outcome in {"SUPPORTED", "UNGROUNDED", "RATIONALE_ONLY"}
-                       else "RCA_INDEPENDENT_HVA_REPORT_REQUIRED")
-            with pytest.raises(ContractViolation, match=missing):
-                require((first, second), (one,))
-            with pytest.raises(ContractViolation, match="RCA_REPORT_TARGET_MISMATCH"):
-                require((first,), (two,))
-            with pytest.raises(ContractViolation, match="RCA_INVALID_REPORT_REFERENCE"):
-                require((first,), (one, two))
-            with pytest.raises(ContractViolation, match="RCA_DUPLICATE_REPORT_REFERENCE"):
-                require((first,), (one, one))
-            if second_outcome in {"SUPPORTED", "UNGROUNDED", "RATIONALE_ONLY"}:
-                require((first, second), (one, two))
-            else:
-                expected_error = {
-                    "PROVISIONAL": "RCA_REPORT_NOT_SUPPORTED",
-                    "PARTIAL": "RCA_REPORT_NOT_INDEPENDENT",
-                    "TARGET_REVISION": "RCA_REPORT_MECHANISM_CHANGED",
-                }[second_outcome]
-                with pytest.raises(ContractViolation, match=expected_error):
-                    require((first, second), (one, two))
-        checks.append("production RCA gate exercised before the terminal transaction")
-        return candidate
-
-    monkeypatch.setattr(results, "admit_response", inspect_admission)
-
-    def look():
-        return tools_reply("look", {"request": inspect_stdout(refs["observation"], ENTRY)["request"]})
-
-    if placement in {"RESTORED", "INDEX_ONLY"}:
-        from anthill.host.structured import ModelDelivery
-
-        render = ModelDelivery.render
-
-        def omit_history(delivery, messages, *, history_selection=None):
-            if stages["gda"] == 5:
-                history_selection = ()
-            return render(delivery, messages, history_selection=history_selection)
-
-        monkeypatch.setattr(ModelDelivery, "render", omit_history)
-    if placement in {"RATIONALE_ONLY", "INDEX_ONLY"}:
-        from anthill.host.context_projector import DiagnosisContextProjector
-
-        model_input = DiagnosisContextProjector.model_input
-
-        def fold_reports(projector, context):
-            view = model_input(projector, context)
-            if stages["gda"] == 5:
-                view.pop("verification_reports", None)
-            return view
-
-        monkeypatch.setattr(DiagnosisContextProjector, "model_input", fold_reports)
-
-    def reply(request):
-        assert request.url.host == "fixture.invalid"
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        messages = wire["messages"]
-        payload = json.loads(messages[-1]["content"])
-        if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
-            index = QUESTIONS.index(payload["goal"]["question"])
-            stages["hva"][index] += 1
-            round_ = stages["hva"][index]
-            if round_ == 1:
-                return look()
-            [window] = [row for row in material_ranges(payload)
-                        if row["ref"] == refs["observation"] and ENTRY in row["text"]]
-            params = {
-                "status": "PROVISIONAL" if index == 1 and second_outcome == "PROVISIONAL"
-                else "SUPPORTED",
-                "rationale": f"The observed import policy has a matching deny sequence for condition {index + 1}.",
-                "basis_refs": [window["source_ref"]],
+            if n == 2:
+                subjects.extend(feedback[0]["result"]["hypotheses"])
+                return [request(subjects[0]), WAIT]
+            if n == 3:
+                assert len(reports) == 1
+                return [request(subjects[-1]), WAIT]
+            if n == 4:
+                assert len(reports) == 2
+                if mode == "source_invalidated":
+                    with store.transaction() as tx:
+                        tx.mark_evidence_invalid(CASE, SECOND, "Source withdrawn")
+                if conflict:
+                    return [proposal(subjects[0], [reports[1]])]
+                name, args = proposal(subjects[0], [reports[0]], second=subjects[1])
+                args["selected"][1]["evaluations"] = [reports[1]]
+                if mode == "swap":
+                    args["selected"][1]["evaluations"] = [reports[0]]
+                    args["selected"][0]["evaluations"] = [reports[1]]
+                if mode == "unexplained":
+                    args["explained_symptoms"] = [
+                        {
+                            "symptom": "symptom-1",
+                            "explanation": "Only one factor.",
+                            "hypotheses": subjects[:1],
+                        },
+                    ]
+                return [(name, args)]
+            if n == 5:
+                assert feedback[-1]["outcome"] == "EXECUTED", feedback
+                if mode == "late_recipient_denial":
+                    with store.transaction() as tx:
+                        tx.mark_evidence_invalid(CASE, FACT, "Late loss of support")
+                adopted = reports[1:] if conflict else reports
+                return [
+                    (
+                        "finish",
+                        {
+                            "content": "Complete explanation.",
+                            "references": [feedback[-1]["result"], *adopted],
+                        },
+                    )
+                ]
+            return [WAIT]
+        assert ctx["capability"] == HVA
+        if actor not in children:
+            children.append(actor)
+        index = children.index(actor)
+        fact = SECOND if index == 0 else FACT
+        target = subjects[0 if conflict else index]
+        if n == 1:
+            [request_message] = ctx["events"]
+            assert request_message["message"]["references"] == [target]
+            return [("inspect_evidence", {"ref": fact})]
+        if n == 2:
+            review = {
+                "target_ref": target,
+                "coverage": "PARTIAL" if index and mode == "PARTIAL" else "FULL_MECHANISM",
+                "verdict": (
+                    "REFUTED"
+                    if conflict and not index
+                    else mode
+                    if index and mode in {"PROVISIONAL", "UNDETERMINED", "REFUTED"}
+                    else "SUPPORTED"
+                ),
+                "references": [fact],
+                "content": PRIVATE_COUNTER if conflict and not index else "This record is closed.",
             }
-            refs.setdefault("rationales", set()).add(params["rationale"])
-            if index == 1 and second_outcome == "PARTIAL":
-                params["incomplete"] = True
-            if index == 1 and second_outcome == "UNGROUNDED":
-                if round_ == 2:
-                    return tools_reply("report", params | {"basis_refs": []})
-                assert round_ == 3
-                assert "REPORT_EVIDENCE_BASIS_REQUIRED" in json.dumps(messages)
-            return tools_reply("report", params)
-
-        stages["gda"] += 1
-        turn = stages["gda"]
-        if turn == 1:
-            return tools_reply("observe", {
-                "device": "CE", "operation": "READ_DEVICE_CONFIG",
-                "args": {"section": "bgp"}, "purpose": "Inspect the inbound policy.",
-            })
-        if turn == 2:
-            [origin] = [row for row in material_ranges(payload) if ENTRY in row["text"]]
-            refs["observation"] = origin["ref"]
-            return tools_reply("hypothesize", {"hypotheses": [
-                {"mechanism": "The active peer discards the advertised route.",
-                 "rationale": "Check the active import policy.", "fault_targets": ["CE"]},
-                {"mechanism": "A second local policy condition rejects the route.",
-                 "rationale": "Independently check policy matching.", "fault_targets": ["CE"]},
-            ]})
-        hypotheses = payload["context_pack"]["epistemic_state"]["hypotheses"]
-        assert len(hypotheses) == 2
-        refs["subjects"] = tuple(row["ref"] for row in hypotheses)
-        refs.setdefault("reports", [])
-        if turn in {4, 5}:
-            body = payload["feedback"]
-            assert body["target_ref"] == refs["subjects"][turn - 4]
-            assert body["status"] == (
-                "PROVISIONAL" if turn == 5 and second_outcome == "PROVISIONAL" else "SUPPORTED"
-            )
-            assert body["execution_outcome"] == (
-                "PARTIAL" if turn == 5 and second_outcome == "PARTIAL" else "COMPLETED"
-            )
-            refs["reports"].append(body["report_ref"])
-        if turn in {3, 4}:
-            index = turn - 3
-            return tools_reply("verify", {
-                "coverage": "full_mechanism", "purpose": "confirm",
-                "target_hypotheses": [hypotheses[index]["version_ref"]], "focus_devices": ["CE"],
-                "question": QUESTIONS[index], "rationale": "Compare the candidate with the evidence.",
-            })
-        if turn == 5 and second_outcome == "RATIONALE_ONLY":
-            return tools_reply("revise", {
-                "ref": hypotheses[1]["version_ref"],
-                "rationale": "The same peer policy remains the subject after checking the import rule.",
-            })
-        if turn == 6 and second_outcome == "RATIONALE_ONLY":
-            if placement in {"RESTORED", "INDEX_ONLY"}:
-                assert payload["interaction_history_omission"]["input_capacity"] > 0
-                assert not any(
-                    call["function"]["name"] == "verify"
-                    for row in messages for call in row.get("tool_calls", ())
+            calls = []
+            if index and mode == "attempt_override":
+                calls.append(
+                    ("evaluate_independently", {**review, "reviewed_report_refs": [reports[0]]})
                 )
-                assert len(refs["rationales"]) == 2
-                for rationale in refs["rationales"]:
-                    assert json.dumps(messages).count(rationale) == int(placement == "RESTORED")
-            if placement == "RESTORED":
-                assert {r["report_ref"] for r in payload["context_pack"]["verification_reports"]
-                        if r.get("applicable", True)} == set(refs["reports"])
-            else:
-                assert not payload["context_pack"].get("verification_reports")
-            readiness = payload["context_pack"]["conclusion_readiness"][refs["subjects"][1]]
-            assert readiness["eligible_hva_report_refs"] == [refs["reports"][1]]
-        if turn == 5 and second_outcome == "TARGET_REVISION":
-            return tools_reply("revise", {
-                "ref": hypotheses[1]["version_ref"], "fault_targets": ["ISP"],
-                "rationale": "The previous fault attribution is no longer the selected target.",
-            })
-        assert turn == (6 if second_outcome in {"TARGET_REVISION", "RATIONALE_ONLY"} else 5)
-        return tools_reply("abstain", {"reason": "This fixture does not request a final RCA."})
+            if index and mode == "forged_producer":
+                calls.append(("evaluate_independently", {**review, "actor": children[0]}))
+            if index and mode == "ungrounded_then_corrected":
+                calls.append(("evaluate_independently", {**review, "references": []}))
+            if index and mode == "unknown_then_corrected":
+                calls.append(("report", {"content": "Review", "references": ["v:unknown"]}))
+            return [*calls, ("evaluate_independently", review)]
+        if n == 3:
+            if len(feedback) == 2:
+                assert feedback[0]["outcome"] == "REJECTED", feedback
+            assert feedback[-1]["outcome"] == "EXECUTED", feedback
+            ref = feedback[-1]["result"]["evaluation_ref"]
+            reports.append(ref)
+            if mode == "recipient_denied" and not index:
+                return [("inform", {"receiver": ctx["inbound"], "content": "In progress."}), WAIT]
+            return [("report", {"references": [ref], "content": "See the cited evaluation."})]
+        raise AssertionError(feedback)
 
-    def provider(request):
-        try:
-            return reply(request)
-        except Exception as error:
-            errors.append(error)
-            raise
+    result, wires = await diagnose(store, monkeypatch, respond)
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        case = tx.get(CASE)
+        owner = tx.execution(CASE)[0]
+        assert result.diagnosis_result == case.diagnosis_result
+        log = tx.diagnosis_events(CASE)
+        ledger = tx.budget(CASE, "execution")[1]
+        assert ledger.used[BudgetResource.LLM_CALL] == len(wires)
+        assert not ledger.reservations
+        reviews = [e for e in log if e["kind"] == "independent_evaluation"]
+        assert len({row["request_id"] for row in reviews}) == len(set(children)) == 2
+        assert [row["actor"] for row in reviews] == children
+        assert [row["ref"] for row in reviews] == reports
+        assert all(
+            row["evaluation"]["references"][0].split("@")[0] == fact
+            for row, fact in zip(reviews, (SECOND, FACT), strict=True)
+        )
+        assert evaluation_delivered(tx, CASE, owner, reports[0]) == (mode != "recipient_denied")
+        assert evaluation_delivered(tx, CASE, owner, reports[1])
+        assert not tx.relations(CASE)
+        [finish] = [e for e in log if e["kind"] == "action" and e["name"] == "finish"]
+        assert tx.get(CASE).status == result.status
+    restored = recover_diagnosis_trace(store, CASE)
+    assert restored["checkpoint_status"] == "COMPLETE"
+    return result, finish, wires, reviews
 
-    result, _ = await run_case(tmp_path, monkeypatch, provider, devices=("CE", "ISP"))
-    if errors:
-        raise errors[0]
-    assert result.diagnostic_decision == "abstain", result.termination
-    assert stages == {
-        "gda": 6 if second_outcome in {"TARGET_REVISION", "RATIONALE_ONLY"} else 5,
-        "hva": [2, 3 if second_outcome == "UNGROUNDED" else 2],
-    }
-    assert len(checks) == 1
+
+@pytest.mark.parametrize(
+    "second_outcome",
+    [
+        "SUPPORTED",
+        "PARTIAL",
+        "PROVISIONAL",
+        "UNDETERMINED",
+        "REFUTED",
+        "swap",
+        "unexplained",
+        "ungrounded_then_corrected",
+    ],
+)
+async def test_rca_checks_each_selected_mechanism_with_confirmed_evaluations(
+    tmp_path,
+    monkeypatch,
+    second_outcome,
+):
+    result, finish, _, reviews = await run_pair(tmp_path, monkeypatch, mode=second_outcome)
+    if second_outcome in {"SUPPORTED", "ungrounded_then_corrected"}:
+        assert result.status == CaseStatus.COMPLETED
+        assert tuple(r["ref"] for r in reviews) == result.diagnosis_result.proposal.evaluation_refs
+        assert len(result.diagnosis_result.proposal.evaluations_by_hypothesis) == 2
+        assert finish["outcome"] == "ACCEPTED"
+    else:
+        assert result.status == CaseStatus.STOPPED and not result.diagnosis_result
+        assert finish["outcome"] == "REJECTED", finish

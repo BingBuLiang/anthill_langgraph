@@ -1,444 +1,52 @@
-"""Direct Evidence conclusions survive production SQLite recovery."""
+"""The new journal and E–C–H graph replay without writing or changing identities."""
 
-import json
-import subprocess
-import sys
+from collections import Counter
 
 import pytest
-from test_p4_a_1_vertical_slices import (
-    IMPORT_CONFIG,
-    DirectRouteModel,
-    IndependentRouteModel,
-    _app,
-    inspect_stdout,
-)
+from test_runtime_evaluation import CASE, GDA, WAIT, diagnose
 
-from gda_fixtures import material_index
-
-from anthill.workbench.projection import material_ranges
-from anthill.case.application import VerificationCaseApplication
+from anthill.contracts.errors import ContractViolation
+from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.case.commands import StartDiagnosisCommand
-from anthill.evidence.epochs import ContextEpochs
-from anthill.case.records import CaseStatus
-from anthill.host.resources import BudgetResource
-from anthill.network.environment import LabEnvironment
-
-pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
-
-CASE = "case:p4a5-direct"
 
 
-@pytest.mark.asyncio
-async def test_direct_evidence_decision_survives_restart(tmp_path):
-    model = IndependentRouteModel()
-    app, store = _app(tmp_path, model)
-    result = await app.start(StartDiagnosisCommand(
-        case_id=CASE, scenario_id="scenario:p4a5", question="Does CE have the route?",
-        requested_read_devices=("CE", "ISP"),
-    ))
-    assert result.status is CaseStatus.COMPLETED
-    assert result.diagnosis_result.evidence_ids == (model.evidence_id,)
-    with store.transaction(write=False) as tx:
-        [source] = tx.observations(CASE)
-        events = tx.diagnosis_events(CASE)
-        assert tx.get(CASE).diagnosis_result == result.diagnosis_result
-    epochs = ContextEpochs(config_epoch=source.payload["config_epoch"], state_epoch=source.payload["state_epoch"])
-    restarted = VerificationCaseApplication(
-        environment=LabEnvironment(lab_name="p4a1-slice", docker_endpoint="unix:///unused",
-                                   docker_cli="/unavailable-device-transport"),
-        domain_store=SQLiteDomainStore(store.path), allow_model_raw_output=True,
-    )
-    snapshot = await restarted.recover_diagnosis(CASE, current_epochs=epochs)
-    assert snapshot["events"] == list(events)
-    [saved_report] = snapshot["current_epistemic"]["verification_reports"]
-    assert saved_report["status"] == "SUPPORTED"
-    assert saved_report["delivered"] and saved_report["eligible_for_rca"]
-    process = subprocess.run(
-        [sys.executable, "-c", """
-import asyncio, json, sys
-from pathlib import Path
-from anthill.case.application import VerificationCaseApplication
-from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.evidence.epochs import ContextEpochs
-from anthill.network.environment import LabEnvironment
-app = VerificationCaseApplication(
-    environment=LabEnvironment(lab_name='p4a1-slice', docker_endpoint='unix:///unused',
-                               docker_cli='/unavailable-device-transport'),
-    domain_store=SQLiteDomainStore(Path(sys.argv[1])), allow_model_raw_output=True,
-)
-print(json.dumps(asyncio.run(app.recover_diagnosis(
-    sys.argv[2], current_epochs=ContextEpochs.model_validate_json(sys.argv[3]),
-))))
-""", str(store.path), CASE, epochs.model_dump_json()],
-        capture_output=True, text=True, check=True, timeout=15,
-    )
-    independent = json.loads(process.stdout)
-    assert independent["events"] == list(events)
-    assert {k: v for k, v in independent["current_epistemic"].items() if k != "metrics"} == {
-        k: v for k, v in snapshot["current_epistemic"].items() if k != "metrics"
-    }
-    assert independent["current_epistemic"]["metrics"]["device_reads"] == 0
-    assert independent["current_epistemic"]["metrics"]["llm_calls"] == 0
-    with store.transaction(write=False) as tx:
-        assert tx.get(CASE).diagnosis_result == result.diagnosis_result
-        assert tx.diagnosis_events(CASE) == events
+async def test_claim_and_exact_event_replay_by_stored_case_identity(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "persist.db")
+    turns = Counter()
+    claim = []
 
+    def respond(ctx):
+        turns[GDA] += 1
+        if turns[GDA] == 1:
+            return [
+                (
+                    "submit_claims",
+                    {
+                        "claims": [
+                            {"ref": "local:record", "statement": "A neutral document exists."}
+                        ]
+                    },
+                )
+            ]
+        if turns[GDA] == 2:
+            [action] = ctx["workbench"]["feedback"]
+            claim.extend(action["result"]["claims"])
+        return [WAIT]
 
-@pytest.mark.asyncio
-async def test_identical_diagnosis_event_replay_rejects_conflicting_payload(tmp_path):
-    from anthill.contracts.errors import ContractViolation
-
-    model = IndependentRouteModel()
-    app, store = _app(tmp_path, model)
-    result = await app.start(StartDiagnosisCommand(
-        case_id=CASE, scenario_id="scenario:p4a5", question="Does CE have the route?",
-        requested_read_devices=("CE", "ISP"),
-    ))
-    assert result.status is CaseStatus.COMPLETED
-    with store.transaction() as tx:
-        events = tx.diagnosis_events(CASE)
-        sequence = next(index for index, row in enumerate(events, 1) if row["kind"] == "diagnosis_turn")
-        event = events[sequence - 1]
-        tx.append_diagnosis_event(CASE, sequence, event)
-        with pytest.raises(ContractViolation, match="conflicting diagnosis event"):
-            tx.append_diagnosis_event(CASE, sequence, {**event, "payload": {}})
-        assert tx.diagnosis_events(CASE) == events
-
-
-class FourStateVerificationModel(DirectRouteModel):
-    states = ("PROVISIONAL", "SUPPORTED", "REFUTED", "UNDETERMINED")
-    proposition = "The route observation is sufficient to explain the CE symptom."
-
-    def __init__(self, final_state):
-        super().__init__()
-        self.states = tuple(state for state in self.states if state != final_state) + (final_state,)
-        self.verifier_states = []
-        self.report = None
-        self.inspected = False
-        self.gda_assessment = "PROVISIONAL" if final_state == "UNDETERMINED" else "UNDETERMINED"
-
-    async def propose_tools(self, role, instructions, messages, tools):
-        from native_tool_fixture import native_call, native_payload, report_material
-
-        if role != "diagnosis.verifier":
-            return await super().propose_tools(role, instructions, messages, tools)
-        payload = native_payload(messages)
-        if not self.inspected:
-            self.inspected = True
-            return native_call("inspect_evidence", {"request": inspect_stdout(
-                self.observation_id, self.prefix,
-            )["request"]})
-        graph = payload["context"].get("cognition_graph") or {}
-        claim = next((node for node in graph.get("nodes", ()) if node["kind"] == "claim"), None)
-        if len(self.verifier_states) == len(self.states):
-            assert claim["evaluations"][0]["status"] == self.states[-1]
-            return native_call("report", {
-                "status": self.states[-1], "rationale": f"Agent's scoped review is {self.states[-1]}.",
-                "basis_refs": [claim["ref"]],
-                "unresolved": ["The original control-plane condition remains uncertain."],
-            })
-        if claim is None:
-            self.receipt = report_material(payload, self.prefix)
-        state = self.states[len(self.verifier_states)]
-        self.verifier_states.append(state)
-        return native_call("submit_claims", {"claims": [{
-            "ref": claim["ref"] if claim else "local:route",
-            "statement": "The captured local routing view explains the scoped symptom.",
-            "status": state, "rationale": f"Agent's local evaluation is {state}.",
-            "basis_refs": [self.receipt],
-        }]})
-
-    def general_action(self, payload):
-        from native_tool_fixture import native_call, report_material
-
-        if self.calls <= 3:
-            return super().general_action(payload)
-        [hypothesis] = payload["committed_hypothesis_refs"]
-        if self.calls == 4:
-            return native_call("verify_open", {
-                "goal": {"mode": "premise", "question": self.proposition, "related_hypotheses": [hypothesis]},
-                "targets": [{"device": "CE", **self.route_scope, "prefix": self.prefix}, {"device": "CE"}],
-            })
-        if self.calls == 5:
-            self.report = payload["feedback"]
-            graph = payload["context_pack"]["cognition_graph"]
-            [claim] = self.report["basis_refs"]
-            assert any(row["ref"] == claim for row in graph["nodes"])
-            assert payload["context_pack"]["epistemic_state"]["hypotheses"][0].get("evidence_assessment") is None
-            return native_call("inspect_evidence", {"request": inspect_stdout(
-                self.observation_id, self.prefix,
-            )["request"]})
-        if self.calls == 6:
-            return native_call("revise_hypothesis", {
-                "ref": hypothesis, "status": self.gda_assessment,
-                "rationale": "The verifier addressed a scoped proposition. The full incident is open.",
-                "basis_refs": [report_material(payload, self.prefix)],
-            })
-        return native_call("abstain", {"reason": "The investigation leaves a material gap."})
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("final_state", FourStateVerificationModel.states)
-async def test_four_states_flow_to_gda_without_auto_stop_and_survive_sqlite_recovery(
-    tmp_path, final_state,
-):
-    model = FourStateVerificationModel(final_state)
-    app, store = _app(tmp_path, model)
-    result = await app.start(StartDiagnosisCommand(
-        case_id=CASE, scenario_id="scenario:p4a5", question="Does CE have the route?",
-        requested_read_devices=("CE", "ISP"),
-    ))
-    assert result.status is CaseStatus.ABSTAINED
-    assert model.verifier_states == list(model.states), [
-        (row["kind"], row["payload"]) for row in result.diagnosis_trace
-        if row["kind"] in {"diagnosis_turn_rejected", "verification_report"}
-    ]
-    from anthill.communication.messages import VerificationReport
-
-    report = VerificationReport.model_validate(next(
-        row["payload"] for row in result.diagnosis_trace if row["kind"] == "verification_report"
-    ))
-    assert report.goal_question == model.proposition
-    assert report.conclusion == final_state
-    assert report.rationale == f"Agent's scoped review is {final_state}."
-    assert "The original control-plane condition remains uncertain." in report.unresolved_conditions
-    assert report.coverage == "PREMISE_ONLY"
-    assert report.stop_reason == "AGENT_STOPPED"
-    [claim] = report.claims
-    assert report.basis_refs == (claim.ref,)
-    assert [row.ref for row in report.material] == [model.receipt]
-    evaluations = [
-        row["payload"]["evaluations"][0] for row in result.diagnosis_trace
-        if row["kind"] == "cognition_committed" and row["payload"]["evaluations"]
-    ]
-    assert [row["status"] for row in evaluations] == list(model.states)
-    assert {row["subject"]["version"] for row in evaluations} == {claim.version}
-    assert {row["producer"]["assignment_ref"] for row in evaluations} == {report.assignment_ref}
-
-    with store.transaction(write=False) as tx:
-        [source] = tx.observations(CASE)
-        events = tx.diagnosis_events(CASE)
-    epochs = ContextEpochs(config_epoch=source.payload["config_epoch"],
-                           state_epoch=source.payload["state_epoch"])
-    restarted = VerificationCaseApplication(
-        environment=LabEnvironment(lab_name="p4a1-slice", docker_endpoint="unix:///unused",
-                                   docker_cli="/unavailable-device-transport"),
-        domain_store=SQLiteDomainStore(store.path), allow_model_raw_output=True,
-    )
-    snapshot = await restarted.recover_diagnosis(CASE, current_epochs=epochs)
-    assert snapshot["events"] == list(events)
-    [current] = snapshot["current_epistemic"]["verification_reports"]
-    assert current["status"] == final_state and current["applicable"] and current["delivered"]
-    assert current["report_ref"] == report.report_ref and current["basis_refs"] == [claim.ref]
-    [candidate] = snapshot["current_epistemic"]["epistemic_state"]["hypotheses"]
-    assert candidate["evidence_assessment"] == model.gda_assessment
-    graph = snapshot["current_epistemic"]["cognition_graph"]
-    [node] = [node for node in graph["nodes"] if node["kind"] == "claim"]
-    assert node["evaluations"][0]["status"] == final_state
-    changed = await restarted.recover_diagnosis(
-        CASE, current_epochs=epochs.model_copy(update={"config_epoch": "new-config"}),
-    )
-    [historical] = changed["current_epistemic"]["verification_reports"]
-    assert historical["status"] == final_state and not historical["applicable"]
-    assert changed["events"] == list(events)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("event_kind", "schema_version"), [
-    ("verification_assessment_committed", 1),
-    ("verification_finding_committed", 4),
-])
-async def test_previous_verification_checkpoint_is_rejected_without_rewriting_database(
-    tmp_path, event_kind, schema_version,
-):
-    from anthill.contracts.errors import ContractViolation
-
-    app, store = _app(tmp_path, IndependentRouteModel())
-    result = await app.start(StartDiagnosisCommand(
-        case_id=CASE, scenario_id="scenario:p4a5", question="Does CE have the route?",
-        requested_read_devices=("CE", "ISP"),
-    ))
-    assert result.status is CaseStatus.COMPLETED
-    with store.transaction() as tx:
-        old_checkpoint = {
-            "kind": event_kind, "payload": {},
-            "epistemic_commit": {"schema_version": schema_version},
-        }
-        tx.append_diagnosis_event(CASE, len(tx.diagnosis_events(CASE)) + 1, old_checkpoint)
+    await diagnose(store, monkeypatch, respond)
+    persisted = SQLiteDomainStore(store.path, read_only=True)
+    snapshot = recover_diagnosis_trace(persisted, CASE)
+    assert snapshot["checkpoint_status"] == "COMPLETE"
+    with persisted.transaction(write=False) as tx:
         before = tx.diagnosis_events(CASE)
-    with pytest.raises(ContractViolation, match="EPISTEMIC_SCHEMA_UNSUPPORTED.*new Case"):
-        await app.recover_diagnosis(CASE)
-    with store.transaction(write=False) as tx:
-        assert tx.diagnosis_events(CASE) == before
-
-
-
-@pytest.mark.parametrize("policy_applies", [True, False])
-async def test_shared_claims_drive_next_goal_and_configuration_rca(tmp_path, monkeypatch, policy_applies):
-    from test_runtime_p01 import READ_ROUTE, SCOPING, completion, events, run_case, tools_reply
-
-    general = 0
-    hva = {}
-    refs = {}
-    errors = []
-    action = "deny" if policy_applies else "permit"
-    needle = f"route-map IMPORT {action} 10"
-    config = IMPORT_CONFIG.replace("route-map IMPORT deny 10", needle)
-
-    def handle(request):
-        nonlocal general
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        messages = wire["messages"]
-        payload = json.loads(messages[-1]["content"])
-        if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
-            goal = payload["goal"]["proposition"]
-            route = goal.startswith("Is the target")
-            phase = hva[goal] = hva.get(goal, 0) + 1
-            context = payload["context"]
-            if route and phase == 1:
-                return tools_reply("inspect_evidence", {
-                    "request": inspect_stdout(refs["route_source"], "10.10.10.0/24")["request"],
-                })
-            if route and phase == 2:
-                [window] = material_ranges(payload)
-                return tools_reply("submit_claims", {
-                    "claims": [{
-                        "ref": "local:route", "statement": "A route is present in the archived Loc-RIB.",
-                        "status": "SUPPORTED", "basis_refs": [window["source_ref"]],
-                        "rationale": "The target prefix appears in the archive.",
-                    }],
-                })
-            if route:
-                [claim] = [row for row in context["cognition_graph"]["nodes"] if row["kind"] == "claim"]
-                refs["route_claim"] = claim["ref"]
-                if phase == 3:
-                    return tools_reply("relate", {"relations": [{
-                        "source_ref": claim["ref"], "target_ref": refs["withdrawal"], "relation": "REFUTES",
-                        "reason": "The archive contains a path, inconsistent with complete withdrawal.",
-                    }]})
-                return tools_reply("report", {
-                    "status": "SUPPORTED", "basis_refs": [claim["ref"]],
-                    "rationale": "A path exists. Selective suppression remains a separate investigation.",
-                })
-            assert refs["route_claim"] not in {row["ref"] for row in context["cognition_graph"]["nodes"]}
-            if phase == 1:
-                return tools_reply("read_cli", {"request": {
-                    "device": "CE", "command": "show running-config bgpd", "purpose": "Check import rules.",
-                }})
-            if phase == 2:
-                raw = next(row for row in context["materials"]
-                           if row["ref"] != refs["route_source"]
-                           and "evidence_id" in row)
-                refs.update(config_source=raw["ref"], config=raw["evidence_id"])
-                return tools_reply("inspect_evidence", {
-                    "request": inspect_stdout(raw["ref"], needle)["request"],
-                })
-            window = next(row for row in material_ranges(payload) if needle in row["text"])
-            return tools_reply("report", {
-                "status": "SUPPORTED" if policy_applies else "REFUTED",
-                "basis_refs": [window["source_ref"]],
-                "rationale": f"The matching sequence has a configured {action} action.",
-            })
-
-        general += 1
-        pack = payload["context_pack"]
-        if general == 1:
-            return tools_reply("read_network", READ_ROUTE)
-        if general == 2:
-            [row] = material_index(pack)
-            refs.update(route_source=row["ref"], route_evidence=row["evidence_id"])
-            return tools_reply("propose_hypotheses", {"hypotheses": [{
-                "mechanism": "Complete withdrawal", "rationale": "Possible source issue.",
-            }, {
-                "mechanism": "Selective import policy", "fault_targets": ["CE"],
-                "rationale": "Possible import issue.",
-            }]})
-        if general == 3:
-            for row in pack["epistemic_state"]["hypotheses"]:
-                refs["policy" if row["mechanism"] == "Selective import policy" else "withdrawal"] = row["ref"]
-            return tools_reply("verify_open", {
-                "goal": {"mode": "premise", "question": "Is the target network represented in the archived RIB?",
-                         "related_hypotheses": [refs["withdrawal"], refs["policy"]]},
-                "targets": [{"device": "CE", "vrf": "default", "afi_safi": "ipv4",
-                             "table": "loc_rib", "prefix": "10.10.10.0/24"}],
-            })
-        if general == 4:
-            report = payload["feedback"]
-            assert report["basis_refs"] == [refs["route_claim"]]
-            assert report["coverage"] == "PREMISE_ONLY"
-            assert any(node["ref"] == refs["route_claim"] for node in pack["cognition_graph"]["nodes"])
-            return tools_reply("revise_hypothesis", {
-                "ref": refs["withdrawal"], "status": "REFUTED",
-                "basis_refs": [refs["route_claim"]],
-                "rationale": "An independently identified path contradicts total withdrawal.",
-            })
-        if general == 5:
-            return tools_reply("verify_open", {
-                "goal": {"mode": "full_mechanism", "hypothesis": refs["policy"]},
-                "targets": [{"device": "CE"}],
-            })
-        if general == 6:
-            report = payload["feedback"]
-            status = "SUPPORTED" if policy_applies else "REFUTED"
-            assert report["status"] == status
-            assert report["observation_refs"] == [refs["config_source"]]
-            refs["report"] = report["report_ref"]
-            return tools_reply("revise_hypothesis", {
-                "ref": refs["policy"], "status": status, "report_refs": [refs["report"]],
-                "rationale": report["rationale"],
-            })
-        if not policy_applies:
-            return tools_reply("abstain", {"reason": "The independent configuration refutes the mechanism."})
-        if general == 7:
-            return tools_reply("inspect_evidence", {
-                "request": inspect_stdout(refs["config_source"], needle)["request"],
-            })
-        span = next(row["evidence_ref"] for row in material_ranges(payload) if needle in row["text"])
-        return tools_reply("conclude", {
-            "selected_hypotheses": [refs["policy"]], "report_refs": [refs["report"]],
-            "anchors": [{
-                "hypothesis_ref": refs["policy"], "kind": "CONFIGURATION", "device": "CE",
-                "localization": "CE import policy entry", "evidence_ref": refs["config"],
-                "span_ref": span, "entry": needle, "object": "IMPORT",
-                "contribution": "IMPORT sequence 10 rejects the matching route.",
-            }],
-            "causal_adequacy": {"rationale": "The applied import policy suppresses the matching path.",
-                                "evidence_refs": [span]},
-            "explained_symptoms": ["symptom-1"],
-        })
-
-    def provider(request):
-        try:
-            return handle(request)
-        except Exception as exc:
-            errors.append(exc)
-            raise
-
-    result, store = await run_case(
-        tmp_path, monkeypatch, provider, config=config,
-        quotas={BudgetResource.LLM_CALL: 20},
-    )
-    if errors:
-        raise errors[0]
-    if policy_applies:
-        assert result.status is CaseStatus.COMPLETED, result.rendered_answer
-        assert result.diagnosis_result.proposal.anchors[0].kind == "CONFIGURATION"
-    else:
-        assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-        assert result.diagnostic_decision == "abstain"
-    candidate = next(row for row in result.context_pack.epistemic_state.hypotheses if row.ref == refs["policy"])
-    assert candidate.evidence_assessment == ("SUPPORTED" if policy_applies else "REFUTED")
-    with store.transaction(write=False) as tx:
-        assert len(tx.observations(result.case_id)) == 2
-    local, complete = events(result, "verification_report")
-    assert local["basis_refs"] == [refs["route_claim"]]
-    assert complete["target_ref"] == refs["policy"] and complete["coverage"] == "FULL_MECHANISM"
-    assert len(events(result, "verification_read")) == 1
-    reads = events(result, "evidence_window_delivered")
-    assert len({row["observation_id"] for row in reads}) == 2
-    assert len({(row["actor"], row["observation_id"], row["start_byte"], row["end_byte"]) for row in reads}) == len(reads)
-    reprojected = [row for row in events(result, "evidence_working_set_dispatched") if row["reprojected_bytes"]]
-    assert all(row["reprojected_bytes"] <= row["raw_bytes"] for row in reprojected)
+        records = [e["payload"] for e in before if e["kind"] == "cognition_committed"]
+        assert len(records) == 1
+        [record] = records[0]["claims"]
+        assert claim == [f"{record['ref']}@{record['version']}"]
+    assert snapshot["events"] == list(before)
+    ident = next(i for i, e in enumerate(before, 1) if e["kind"] == "cognition_committed")
+    with store.transaction() as tx:
+        tx.append_diagnosis_event(CASE, ident, before[ident - 1])
+        with pytest.raises(ContractViolation, match="conflicting diagnosis event"):
+            tx.append_diagnosis_event(CASE, ident, {"kind": "forged"})
+    assert recover_diagnosis_trace(persisted, CASE) == snapshot

@@ -16,6 +16,8 @@ r"""把 Scoping Agent 的补齐结果并入确定性解释。
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from pydantic import Field, model_validator
 
 from anthill.entrypoints.interpretation import TaskInterpretation, TaskInterpretationDraft
@@ -26,8 +28,10 @@ from anthill.case.records import (
     DiagnosisGoal, OutputSpec, ReportedContextItem, ReportedSymptom, SymptomType,
 )
 from anthill.case.errors import TaskInterpretationError
-from anthill.host.structured import StructuredModel
 from anthill.agents.scoping.gaps import InterpretationGap
+
+if TYPE_CHECKING:
+    from anthill.host.structured import StructuredModel
 
 
 class SymptomTypeAssignment(StrictModel):
@@ -97,8 +101,9 @@ async def propose_task_interpretation(
     draft: TaskInterpretationDraft,
     gaps: tuple[InterpretationGap, ...],
     readable_devices: frozenset[str],
-) -> TaskInterpretationProposal:
-    return await model.propose(
+    *, token_bound: int,
+) -> tuple[TaskInterpretationProposal | None, int | None]:
+    return await model.invoke_proposal(
         "diagnosis.scoping",
         _INTERPRET_TASK,
         {
@@ -108,6 +113,7 @@ async def propose_task_interpretation(
             "readable_devices": sorted(readable_devices),
         },
         TaskInterpretationProposal,
+        max_tokens=token_bound,
     )
 
 

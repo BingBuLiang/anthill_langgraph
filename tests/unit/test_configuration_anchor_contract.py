@@ -5,16 +5,18 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from pydantic import ValidationError
 
-from anthill.evidence.anchors import bind_missing_entry
-from anthill.evidence.references import ReferenceIssue
+from anthill.agents.registry import AgentRoleRegistry
+from anthill.evidence.epochs import ContextEpochs
 from anthill.reasoning.diagnosis import ResponseAnchor
 from anthill.evidence.status import ObservationStatus
+from anthill.evidence.excerpts import EvidenceSpan
 from anthill.evidence.observation_records import RawOutputRef
-from anthill.agents.general_diagnosis.native_tools import (
-    bind_diagnosis_action,
-    diagnosis_native_tools,
-)
+from anthill.evidence.anchors import bind_missing_entry
+from anthill.evidence.references import ReferenceIssue
+from anthill.host.executor import runtime_hooks
+from anthill.network.capabilities import containerlab_capabilities
 from anthill.network.config_scope import configuration_coverage
 
 MISSING = {
@@ -75,33 +77,36 @@ MISSING = {
 )
 def test_anchor_native_schema_and_binder_agree(change, accepted):
     schema_library = pytest.importorskip("jsonschema")
-    [tool] = [
-        row["function"]
-        for row in diagnosis_native_tools(
-            {
-                "context_pack": {"diagnosis_goal": {"symptoms": [{"symptom_id": "symptom-1"}]}},
-            }
-        )
-        if row["function"]["name"] == "respond"
-    ]
+    roles = AgentRoleRegistry.from_package()
+    tool = runtime_hooks(
+        roles=roles,
+        read_gateway=None,
+        capabilities=containerlab_capabilities(),
+        epochs=ContextEpochs(),
+    )["tools"]["propose_result"][0]["function"]
     use = {
-        "decision": "complete",
+        "kind": "CONCLUDE",
         "summary": "Controlled example.",
-        "selected": [{"hypothesis": "hyp:edge@1", "reports": [], "anchor": MISSING | change}],
+        "selected": [
+            {"hypothesis": "hyp:edge@1", "evaluations": ["v:fixture"], "anchor": MISSING | change}
+        ],
         "basis": ["E1"],
         "explained_symptoms": ["The control failed."],
     }
     assert schema_library.Draft202012Validator(tool["parameters"]).is_valid(use) is accepted
     if accepted:
-        assert bind_diagnosis_action("respond", use).selected[
+        from anthill.reasoning.decision import TERMINAL_PROPOSAL
+
+        assert TERMINAL_PROPOSAL.validate_python(use).selected[
             0
         ].anchor == ResponseAnchor.model_validate(
             MISSING | change,
         )
     else:
-        with pytest.raises(Exception) as error:
-            bind_diagnosis_action("respond", use)
-        assert error.value.code == "INVALID_TOOL_ARGUMENTS"
+        from anthill.reasoning.decision import TERMINAL_PROPOSAL
+
+        with pytest.raises(ValidationError):
+            TERMINAL_PROPOSAL.validate_python(use)
 
 
 @pytest.mark.parametrize(
@@ -133,7 +138,9 @@ def test_explicit_cli_view_boundaries(data, scope, status):
         assert b"exit-address-family" not in data[view.start : view.end]
     else:
         with pytest.raises(ValueError, match=status):
-            configuration_coverage(data, scope, ("vrp" if b"return" in data else "frr", None, False))
+            configuration_coverage(
+                data, scope, ("vrp" if b"return" in data else "frr", None, False)
+            )
 
 
 @pytest.mark.parametrize(
@@ -172,17 +179,28 @@ def test_missing_guard_never_fetches_ineligible_scope(control):
         error_code=None,
         raw_output_refs=(stdout,),
     )
-    binding = SimpleNamespace(
-        span=SimpleNamespace(
-            stream="stdout", end_byte=len(data) - (control == "partial-delivery"), start_byte=0
-        ),
-        citation_receipt_ids=() if control == "no-receipt" else ("receipt",),
+    span = EvidenceSpan(
+        span_id="span:one",
+        observation_id="obs",
+        stream="stdout",
+        blob_digest=digest,
+        slice_digest=digest,
+        start_byte=0,
+        end_byte=len(data) - (control == "partial-delivery"),
+        retained_by="i:agent",
+        receipt_id="receipt",
     )
+    binding = SimpleNamespace(span=span)
     read = Mock(side_effect=AssertionError("must not read even local unqualified bytes"))
     with pytest.raises(ReferenceIssue) as error:
         bind_missing_entry(
-            ResponseAnchor.model_validate(MISSING), binding, observation, "anchor",
-            config_epoch="now", access=None, read_capture=read,
+            ResponseAnchor.model_validate(MISSING),
+            binding,
+            observation,
+            "anchor",
+            config_epoch="now",
+            delivered_spans=() if control == "no-receipt" else (span,),
+            read_capture=read,
         )
     assert error.value.code == (
         "CONFIGURATION_ANCHOR_STALE"

@@ -48,15 +48,9 @@ class ReviseHypothesis(StrictModel):
     )
     status: EvidenceAssessment | None = None
     basis_refs: tuple[Ref, ...] = Field(default=(), max_length=8, description=NEUTRAL_BASIS)
-    report_refs: tuple[Ref, ...] = Field(
-        default=(), max_length=8,
-        description="Use delivered, applicable full-mechanism HVA REPORT: IDs for this hypothesis and an explicit status.",
-    )
 
     @model_validator(mode="after")
     def require_edit(self):
-        if self.report_refs and self.status is None:
-            raise ValueError("A report reference requires an explicit evaluation.")
         if self.model_fields_set == {"ref"}:
             raise ValueError("Supply an actual hypothesis edit.")
         if any(

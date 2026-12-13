@@ -11,26 +11,24 @@ from pydantic import JsonValue
 
 from anthill.host.budget import BudgetLedger
 from anthill.entrypoints.intent import derive_network_intents
-from anthill.communication.messages import ScopingRequestPayload
 from anthill.case.records import CaseRecord, TaskContract
 from anthill.network.object_ref import ObjectRef
-from anthill.evidence.epochs import ContextEpochs, EpochMatch
-from anthill.evidence.feedback import ReadFeedback
-from anthill.knowledge.skill_material import KnowledgeSlice, SkillCatalogEntry, SkillLoadFeedback
 from anthill.workbench.views import (
     CapabilitySummary,
     ContextPack,
     ContextPackFocus,
-    EpistemicStateSummary,
     EvidenceLineage,
     EvidenceSourceGroup,
     EvidenceSummary,
     ObservationSummary,
     PackCapabilityTransparency,
+    PackTopology,
     PackScope,
     PackTaskConstraints,
-    PackTopology,
 )
+from anthill.evidence.epochs import ContextEpochs, EpochMatch
+from anthill.knowledge.skill_material import KnowledgeSlice, SkillCatalogEntry, SkillLoadFeedback
+from anthill.evidence.feedback import ReadFeedback
 from anthill.evidence.status import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.records import EvidenceRecord
@@ -41,7 +39,6 @@ from anthill.topology.relations import (
     RELATION_SPECS, EndpointRef, OpenTopologyObject, RelationOrigin, RouteNextHopRef, object_fingerprint,
 )
 from anthill.host.scopes import InvestigationScope
-from anthill.host.scoping_records import ScopingGoal, ScopingResult
 from anthill.topology.details import RelationApplicability, TopologySupport
 from anthill.evidence.ledger import source_observation_ids
 from anthill.evidence.selection import (
@@ -708,53 +705,6 @@ def _evidence_lineage(records: Sequence[EvidenceRecord]) -> EvidenceLineage:
         known_shared_sources=groups,
         independence_unknown=source_count > 1,
         deduplication_note=note,
-    )
-
-
-def diagnosis_focus(
-    case: CaseRecord, scope: InvestigationScope, state: EpistemicStateSummary, *,
-    goal: ScopingGoal | ScopingRequestPayload | None, handoff: ScopingResult | None,
-    relation_refs: tuple[str, ...], evidence_refs: tuple[str, ...],
-    active_ids: set[str], ledger: ContextPackEvidence,
-) -> ContextPackFocus:
-    """Retain existing object and evidence hints without granting access to their sources."""
-    directed = isinstance(goal, ScopingRequestPayload)
-    devices = goal.focus_devices if directed else goal.boundary_devices if goal else ()
-    cues = goal.context_cues if directed else ()
-    scoping_evidence = (
-        (*(ref for ref in cues if ref.startswith("ev:")), *evidence_refs)
-        if goal
-        else (handoff.evidence_refs if handoff else ())
-    )
-    if goal is None and handoff is not None:
-        relation_refs = (*relation_refs, *handoff.topology_refs)
-    goal_hints = (
-        tuple(
-            dict.fromkeys(
-                (
-                    *(value for obj in (() if directed else goal.known_objects) for value in obj.identity.values()),
-                    *devices,
-                )
-            )
-        )
-        if goal
-        else tuple(sorted({
-            *scope.observation_targets,
-            *(hint for symptom in case.task.goal.symptoms for hint in symptom.object_hints),
-            *(device for hypothesis in state.hypotheses
-              if hypothesis.evidence_assessment != "REFUTED" for device in hypothesis.fault_targets),
-        }))
-    )
-    return ContextPackFocus(
-        object_hints=goal_hints,
-        evidence_max_items=24 if goal is None else None,
-        topology_refs=relation_refs,
-        observation_refs=tuple(ref for ref in cues if ref.startswith("obs:"))
-        if goal
-        else (handoff.observation_refs if handoff else ()),
-        evidence_detail_ids=tuple(dict.fromkeys(
-            ref for ref in scoping_evidence if ref in active_ids and ledger.get(ref) is not None
-        )),
     )
 
 

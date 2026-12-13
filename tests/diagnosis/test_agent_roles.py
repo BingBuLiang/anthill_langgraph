@@ -62,6 +62,21 @@ def test_packaged_role_uses_full_prompt(role_id: str) -> None:
     assert reloaded.configuration_fingerprint == definition.configuration_fingerprint
 
 
+def test_general_keeps_the_existing_independent_raw_reserve() -> None:
+    from anthill.host.budget import VERIFICATION_RAW_PROTECTION
+
+    general = AgentRoleRegistry.from_package().get("diagnosis.general")
+    assert general.initial_limits["reserve_model_raw_bytes"] == VERIFICATION_RAW_PROTECTION
+    assert general.delegated_limits["reserve_model_raw_bytes"] == VERIFICATION_RAW_PROTECTION
+
+
+def test_verifier_preserves_the_cases_final_settlement_call() -> None:
+    roles = AgentRoleRegistry.from_package()
+    verifier = roles.get("diagnosis.verifier")
+    assert verifier.delegated_limits["reserve_llm_calls"] == 1
+    assert "reserve_llm_calls" not in verifier.initial_limits
+
+
 def test_unknown_role_cannot_be_created_by_model_override() -> None:
     with pytest.raises(InvalidRoleConfiguration, match="Unknown agent role"):
         AgentRoleRegistry.from_package().blueprint("unknown.role", model="custom-model")
@@ -87,19 +102,20 @@ def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
 def test_diagnosis_prompt_allows_scoped_config_fallback_with_real_anchor() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.general").instructions
 
-    assert "`observe`" in instructions
-    assert "configuration anchors" in instructions
-    assert "independent, applicable full-mechanism support" in instructions
+    assert "current configuration" in instructions
+    assert "exact observed line and source" in instructions
+    assert "precise\nHypothesis or Claim version" in instructions
+    assert "does not establish a complete mechanism" in instructions
     assert "READ_DEVICE_CONFIG" not in instructions
 
 
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 
-    assert "structure_update" in instructions
-    assert "Leave incident-level causation to diagnosis" in instructions
-    assert "Configured membership, physical adjacency, and actual forwarding" in instructions
-    assert all(field in instructions for field in ("handoff_readiness", "unresolved_premises", "limitations"))
+    assert "evidence-grounded structural assertions" in instructions
+    assert "Keep uncertain incident causes unresolved" in instructions
+    assert "physical adjacency, and actual forwarding are distinct" in instructions
+    assert "Never widen the task scope" in instructions
     assert "record_lead" not in instructions and "record_unknown" not in instructions
     for leaked_detail in (
         "two peers",
@@ -115,31 +131,27 @@ def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -
 @pytest.mark.asyncio
 async def test_scoping_scope_interpretation_and_investigation_have_distinct_instructions() -> None:
     from anthill.entrypoints.interpretation import draft_interpretation
-    from anthill.agents.scoping.agent import ModelScopingAgent
     from anthill.agents.scoping.merge import TaskInterpretationProposal, propose_task_interpretation
 
     captured: list[str] = []
 
     class Model:
-        async def propose(self, role, instructions, payload, schema):
+        async def invoke_proposal(self, role, instructions, payload, schema, *, max_tokens):
             captured.append(instructions)
             assert set(payload) == {"question", "draft", "gaps", "readable_devices"}
-            return TaskInterpretationProposal()
-
-        async def propose_tools(self, role, instructions, messages, tools):
-            captured.append(instructions)
-            return {"role": "assistant", "tool_calls": []}
+            assert role == "diagnosis.scoping" and max_tokens == 256
+            return TaskInterpretationProposal(), 20
 
     roles = AgentRoleRegistry.from_package()
-    agent = ModelScopingAgent(Model(), roles=roles)
-    await propose_task_interpretation(
-        Model(), draft_interpretation("VRRP dual master on CORE_SW_01"), (), frozenset({"CORE_SW_01"}),
+    proposal, tokens = await propose_task_interpretation(
+        Model(), draft_interpretation("Path to EXAMPLE unavailable"), (), frozenset({"EXAMPLE"}),
+        token_bound=256,
     )
-    await agent.propose_tools([{"role": "user", "content": "What adjacent devices share VLAN 120?"}], [])
     packaged = roles.blueprint("diagnosis.scoping").instructions
+    assert isinstance(proposal, TaskInterpretationProposal) and tokens == 20
     assert "unresolved_constraint_quotes" in captured[0]
-    assert "submit_topology_update" not in captured[0]
-    assert captured[1] == packaged
+    assert "assert_structure" not in captured[0]
+    assert captured[0] != packaged
 
 
 def test_nested_roles_load_separately(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

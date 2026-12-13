@@ -2,12 +2,15 @@
 
 import json
 
-from anthill.agents.hypothesis_verification.actions import ReportVerification
 from anthill.infrastructure.agent_backends import model_debug
 from anthill.infrastructure.agent_backends.model_debug import LocalModelDebugArchive
 
-SCHEMA = json.dumps(ReportVerification.model_json_schema())
-RAW = '{"action":{"kind":"STOP"}}'
+SCHEMA = json.dumps({
+    "type": "object",
+    "properties": {"coverage": {"enum": ["PARTIAL", "FULL_MECHANISM"]},
+                   "content": {"type": "string"}},
+})
+RAW = '{"coverage":"PARTIAL","content":"This free text must be omitted."}'
 
 
 def test_debug_run_limits_case_isolation_and_unsafe_paths(tmp_path, monkeypatch):
@@ -20,6 +23,8 @@ def test_debug_run_limits_case_isolation_and_unsafe_paths(tmp_path, monkeypatch)
     info = write(first)
     assert info["status"] == "SAVED"
     first_file = root / str(info["ref"])
+    assert b"This free text must be omitted" not in first_file.read_bytes()
+    assert first_file.stat().st_mode & 0o777 == 0o600
     size = first_file.stat().st_size
     monkeypatch.setattr(model_debug, "MAX_RUN_BYTES", size + 1)
     assert write(first) == {"status": "RUN_LIMIT"}

@@ -6,16 +6,14 @@ from json import dumps, loads
 from re import fullmatch
 
 from anthill.agents.scoping.task_limits import scoping_task_limits
-from anthill.communication.scoping import RESULT_RELATION_LIMIT
-from anthill.evidence.epochs import EpochMatch
 from anthill.workbench.views import ContextPack
+from anthill.evidence.epochs import EpochMatch
 from anthill.network.reads import READ_CLI
 from anthill.host.scopes import InvestigationTarget
-from anthill.host.scoping_records import ScopingGoal, ScopingResult
+from anthill.topology.relations import TopologyObjectRef
 from anthill.topology.details import TopologyEdgeDetail
 from anthill.network.cli_topology import source_locator
 from anthill.topology.pool import TopologyPool
-from anthill.topology.query import TopologySelection
 from anthill.topology.versions import present_topology_versions
 from anthill.workbench import working_set
 from anthill.workbench.projection import (
@@ -206,7 +204,8 @@ def initial_handoff_refs(
     graph: TopologyPool,
     candidates: Collection[str],
     current: Collection[str],
-    goal: ScopingGoal,
+    known_objects: Collection[TopologyObjectRef],
+    seed_devices: Collection[str],
     footprint: Collection[str],
     committed: Collection[str],
     delivered: Collection[str],
@@ -219,8 +218,8 @@ def initial_handoff_refs(
         ref: edge for ref, edge in graph.edges.items()
         if ref in candidates and ref in current and all(node in nodes for node in edge.node_refs)
     }
-    anchors = {graph.node_id(obj) for obj in goal.known_objects} & nodes
-    seed_devices = set(goal.boundary_devices)
+    anchors = {graph.node_id(obj) for obj in known_objects} & nodes
+    seed_devices = set(seed_devices)
     focus = set(footprint)
     devices = {ref: graph.nodes[ref].object.identity.get("device") for ref in nodes}
 
@@ -246,7 +245,7 @@ def initial_handoff_refs(
 
     def take(bundle: tuple[str, ...]) -> None:
         missing = tuple(ref for ref in dict.fromkeys(bundle) if ref not in selected)
-        if research or len(selected) + len(missing) <= RESULT_RELATION_LIMIT:
+        if research or len(selected) + len(missing) <= 16:
             selected.update(dict.fromkeys(missing))
 
     # Use the same current, task-relative rows as the Workbench. A reported
@@ -291,55 +290,6 @@ def initial_handoff_refs(
                                        devices[ref] not in focus, graph.semantic_key(ref))):
         take((ref,))
     return tuple(selected)
-
-
-def projected_handoff(
-    handoff: ScopingResult, *, result: ContextPack, projection: TopologySelection,
-    topology: TopologyPool, has_capture: Callable[[str], bool],
-) -> ScopingResult:
-    """Keep only current, authorized handoff sources retained in the recipient view."""
-    handoff_refs = set(handoff.topology_refs) & projection.citation_basis().keys()
-    # Retain an Initial handoff bundle only while this receiver's current
-    # projection authorizes the relationship and both selected endpoints.
-    for ref in tuple(handoff_refs):
-        if (edge := topology.edges.get(ref)) is not None and (
-            any(node not in handoff_refs for node in edge.node_refs)
-        ):
-            handoff_refs.remove(ref)
-    return handoff.model_copy(
-        update={
-            "topology_refs": tuple(
-                ref for ref in handoff.topology_refs
-                if ref in handoff_refs
-            ),
-            "observation_refs": tuple(
-                row.observation_id
-                for row in result.observation_summary
-                if row.observation_id in handoff.observation_refs
-            ),
-            "scoping_raw_coverage": tuple(
-                coverage for coverage in handoff.scoping_raw_coverage
-                if any(
-                    row.observation_id == coverage.observation_id
-                    and row.epochs == result.target_epochs
-                    for row in result.observation_summary
-                )
-                and has_capture(coverage.observation_id)
-            ),
-            "evidence_refs": tuple(
-                row.evidence_id
-                for row in result.evidence_summary
-                if row.evidence_id in handoff.evidence_refs
-                and row.active
-                and row.epoch_match is EpochMatch.MATCH
-            ),
-            "span_refs": tuple(
-                ref
-                for ref in handoff.span_refs
-                if any(row.span_id == ref for row in result.retained_spans)
-            ),
-        }
-    )
 
 
 def project_scoping_windows(

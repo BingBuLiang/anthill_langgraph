@@ -1,85 +1,75 @@
-"""Q1 interaction regressions through the production Host, SDK and SQLite."""
+"""Q1 public exclusions are still enforced through the actual native result path."""
 
-import json
+from collections import Counter
 
-from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
+from test_interaction_c0_native_wire import ROOT, diagnose, response
 
-
-from anthill.case.records import CaseStatus
-
-CANDIDATE = {
-    "mechanism": "A local configuration rule may block the affected traffic.",
-    "rationale": "Selective loss is consistent with a rule matching only that traffic.",
-}
+from anthill.ctbench import CTBenchCase
+from anthill.ctbench.client import HTTPReply
+from anthill.ctbench.session import CTBenchEnvironment
+from anthill.reasoning.epistemic_state import EpistemicState
 
 
-def propose(**fields):
-    return tools_reply("propose_hypotheses", {"hypotheses": [CANDIDATE | fields]})
+async def test_q1_fault_target_exclusions_and_unassessed_candidate(tmp_path, monkeypatch):
+    class Network:
+        async def request(self, path, payload=None):
+            if path == "/ip/health":
+                return HTTPReply(200, b'{"status":"ok"}')
+            if path.endswith("get_devices_list"):
+                return HTTPReply(
+                    200, b'{"status":"success","question_id":1,'
+                    b'"devices":["CORE_SW_01","CORE_SW_02"],"device_count":2}',
+                )
+            raise AssertionError("a hypothesis-only test must not dispatch a network read")
 
+    source = CTBenchCase.load(ROOT / "CTBench_question/q1_full_question_information.json")
+    assert "CORE_SW_02" in {x.upper() for x in source.excluded_fault_devices}
+    environment = CTBenchEnvironment(Network(), 1, {"CORE_SW_01": (), "CORE_SW_02": ()})
+    turns = Counter()
+    scopes = []
 
-def capture_assertions(provider, errors):
-    def checked(request):
-        try:
-            return provider(json.loads(request.content))
-        except Exception as exc:
-            errors.append(exc)
-            raise
-
-    return checked
-
-
-async def test_q1_combination_fault_target_and_minimal_proposal(tmp_path, monkeypatch):
-    errors = []
-    stage = 0
-
-    def provider(wire):
-        nonlocal stage
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        stage += 1
-        payload = json.loads(wire["messages"][-1]["content"])
-        tools = {row["function"]["name"]: row["function"] for row in wire["tools"]}
-        if stage == 1:
-            proposal = tools["hypothesize"]["parameters"]["$defs"]["Candidate"]
-            assert "ref" not in proposal["properties"]
-            assert set(proposal["required"]) == {"mechanism", "rationale", "fault_targets"}
-            return tools_reply("hypothesize", {"hypotheses": [CANDIDATE]})
-        if stage == 2:
-            assert any(issue["field_path"] == "hypotheses[0].fault_targets"
-                       for issue in payload["admission_correction"]["detail"])
-            return propose(fault_targets=["CE eth1"])
-        if stage == 3:
-            issue = payload["admission_feedback"]
-            assert issue["code"] == "UNKNOWN_FAULT_TARGET"
-            assert issue["field_path"] == "hypotheses[0].fault_targets[0]"
-            assert issue["value"] == "CE eth1"
-            assert issue["allowed_fault_targets"] == ["CE"]
-            assert "permitted" in issue["next_step"]
-            return propose(fault_targets=["ISP"])
+    async def provider(body, ctx):
+        capability = ctx["capability"]
+        turns[capability] += 1
+        if capability == "diagnosis.scoping":
+            return response(("handoff", {
+                "receiver": "diagnosis.general", "content": "Review leads.",
+            }))
+        feedback = ctx["workbench"]["feedback"]
+        stage = turns[capability]
+        exposed = {row["function"]["name"]: row["function"] for row in body["tools"]}
+        assert "propose_hypotheses" in exposed and "verify" not in exposed
+        candidate = {"mechanism": "A local condition may explain the symptom.",
+                     "rationale": "A candidate to test, not a conclusion."}
+        if stage in (1, 2, 3):
+            if stage > 1:
+                [denied] = feedback
+                assert denied["outcome"] == "REJECTED"
+                assert "result" not in denied
+                scopes.append(denied["reason_code"])
+            target = ("CORE_SW_01 eth1", "CORE_SW_02", "CORE_SW_01")[stage - 1]
+            return response(("propose_hypotheses", {
+                "hypotheses": [{**candidate, "fault_targets": [target]}],
+            }))
         if stage == 4:
-            assert payload["admission_feedback"]["code"] == "EXCLUDED_FAULT_TARGET"
-            return propose(fault_targets=["CE"])
-        assert stage == 5
-        [hypothesis] = payload["context_pack"]["epistemic_state"]["hypotheses"]
-        assert (
-            hypothesis["ref"].startswith("hyp:") and hypothesis.get("evidence_assessment") is None
-        )
-        assert hypothesis["fault_targets"] == ["CE"]
-        return tools_reply("abstain", {"reason": "The candidate has yet to be verified."})
+            [committed] = feedback
+            assert committed["outcome"] == "EXECUTED"
+            assert committed["result"]["hypotheses"][0].startswith("hyp:")
+            return response(("propose_result", {
+                "kind": "ABSTAIN", "reason": "No observed support for a complete mechanism.",
+            }))
+        [proposal] = feedback
+        return response(("finish", {
+            "content": "The candidate remains unverified.", "references": [proposal["result"]],
+        }))
 
-    result, store = await run_case(
-        tmp_path,
-        monkeypatch,
-        capture_assertions(provider, errors),
-        first_action_batch=True,
-        devices=("CE", "ISP"),
-        excluded_fault_targets=("ISP",),
-    )
-    assert not errors, errors
-    assert result.status is CaseStatus.ABSTAINED and stage == 5
+    result, store, _ = await diagnose(tmp_path, monkeypatch, environment, source, provider)
+    assert len(scopes) == 2 and result.status == "ABSTAINED"
     with store.transaction(write=False) as tx:
-        assert (
-            sum(row["kind"] == "cognition_committed" for row in tx.diagnosis_events(result.case_id))
-            == 1
-        )
-
+        events = tx.diagnosis_events(result.case_id)
+        state = EpistemicState.from_events(result.case_id, events)
+        [commit] = [e for e in events if e["kind"] == "cognition_committed"]
+        [item] = commit["payload"]["hypotheses"]
+        candidate = state.hypothesis(item["ref"])
+        assert candidate.fault_targets == ("CORE_SW_01",)
+        assert candidate.evidence_assessment is None

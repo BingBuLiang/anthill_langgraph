@@ -1,148 +1,30 @@
-"""Read-admission boundary probes for states not concurrent in the production loop."""
-
-from types import SimpleNamespace
-from unittest.mock import Mock
+"""Native read binding keeps exact versions and never substitutes stale references."""
 
 import pytest
 
-from anthill.host.budget import BudgetLedger
-from anthill.host.diagnosis_read import admit_cli_read, admit_diagnosis_read
-from anthill.reasoning.epistemic_state import EpistemicState
-from anthill.host.diagnosis_session import DiagnosisSession
-from anthill.host.verification import _VerificationAssignmentSession
-from anthill.evidence.references import ReferenceIssue
-from anthill.reasoning.records import BoundRef, CognitionCommit, Hypothesis, Producer
-from anthill.agents.reads import CliReadProposal, DiagnosisReadProposal
-from anthill.host.resources import BudgetResource
-from anthill.host.exceptions import BudgetExceeded
-from anthill.communication.messages import VerificationTargetBinding
+from anthill.contracts.errors import ContractViolation
+from anthill.host.diagnosis_read import bind_read_hypotheses
 
 
-@pytest.mark.parametrize("variant", ("cli", "structured"))
 @pytest.mark.parametrize(
-    ("role", "mode"),
+    ("refs", "error"),
     [
-        ("gda", "T06"),
-        ("hva", "T06"),
-        ("hva", "T13-pinned"),
-        ("hva", "T13-new"),
-        ("hva", "T13-mechanism"),
-        ("gda", "T15"),
-        ("hva", "T15"),
-        ("gda", "T19"),
-        ("hva", "T19"),
+        (("hyp:known@0",), "HYPOTHESIS_WRONG_TYPE"),
+        (("hyp:known@abc",), "HYPOTHESIS_WRONG_TYPE"),
+        (("hyp:foreign@1",), "DIAGNOSIS_READ_UNKNOWN_HYPOTHESIS"),
+        (("hyp:known@1",), "READ_HYPOTHESIS_VERSION_UNAVAILABLE"),
     ],
 )
-def test_snapshot_read_authority(variant, role, mode):
-    hyp = Hypothesis(
-        ref="hyp:bound",
-        mechanism="A local condition.",
-        rationale="A fact needs to be tested.",
-        fault_targets=("CE",),
-    )
-    case = SimpleNamespace(case_id="case:test-read", revision=1)
-    state = EpistemicState(case_id=case.case_id)
-    for revision in range(1, 3 if mode in {"T13-pinned", "T13-new", "T13-mechanism"} else 2):
-        current = (
-            hyp
-            if revision == 1
-            else hyp.model_copy(
-                update={
-                    "rationale": "Updated notes.",
-                    **(
-                        {"mechanism": "A genuinely different mechanism."}
-                        if mode == "T13-mechanism"
-                        else {}
-                    ),
-                }
-            )
-        )
-        state.record_cognition(
-            CognitionCommit(
-                case_id=case.case_id,
-                revision=revision,
-                producer=Producer(role="diagnosis.general"),
-                invocation=f"turn-{revision}",
-                tool_call_id=f"call-{revision}",
-                request_digest=str(revision),
-                hypotheses=(current,),
-            )
-        )
-    delivered = {} if mode == "T06" else {hyp.ref: {1, 2} if mode == "T13-new" else {1}}
-    session = SimpleNamespace(
-        epistemic=state,
-        delivered_cognition_versions=delivered,
-        request_cognition_versions={},
-    )
-    if role == "gda":
-        session.bind_cognition_version = DiagnosisSession.bind_cognition_version.__get__(session)
-        bind = DiagnosisSession.bind_read_hypothesis_version.__get__(session)
-    else:
-        service = SimpleNamespace(
-            runner=SimpleNamespace(session=session),
-            request=SimpleNamespace(payload=SimpleNamespace(
-                target_bindings=(
-                    VerificationTargetBinding(
-                        hypothesis=BoundRef(ref=hyp.ref, version=1),
-                        mechanism_version=1,
-                        mechanism=hyp.mechanism,
-                        fault_targets=hyp.fault_targets,
-                    ),
-                ),
-            )),
-            delivered_cognition_versions=delivered,
-            request_cognition_versions={},
-        )
-        service.bind_cognition_version = (
-            _VerificationAssignmentSession.bind_cognition_version.__get__(service)
-        )
-        bind = _VerificationAssignmentSession.bind_read_hypothesis_version.__get__(service)
+def test_hypothesis_binding_rejects_unauthorized_invalid_or_stale_versions(refs, error):
+    def version(ref, field):
+        assert field == "hypothesis_refs[0]"
+        raise ContractViolation("READ_HYPOTHESIS_VERSION_UNAVAILABLE")
 
-    version = 2 if mode == "T13-new" else 1
-    base = {
-        "device": "CE",
-        "purpose": "Read material.",
-        "hypothesis_refs": [f"{hyp.ref}@{version}"],
-    }
-    gateway = Mock()
-    gateway.admit_cli_request.side_effect = lambda req: (req, None)
-    budget = BudgetLedger({BudgetResource.NETWORK_READ: 0 if mode == "T19" else 2})
-    if variant == "cli":
-        proposal = CliReadProposal(**base, command="show ip ospf neighbor json")
-        admission, extra = admit_cli_read, {}
-    else:
-        proposal = DiagnosisReadProposal(**base, operation="READ_DEVICE_CONFIG")
-        admission, extra = admit_diagnosis_read, {"visible_evidence_ids": ()}
+    with pytest.raises(ContractViolation, match=error):
+        bind_read_hypotheses(refs, {"hyp:known"}, version)
 
-    def admit():
-        return admission(
-            case=case,
-            proposal=proposal,
-            hypothesis_refs={hyp.ref},
-            budget=budget,
-            gateway=gateway,
-            observations=Mock(),
-            remaining_seconds=1,
-            bind_hypothesis_version=bind,
-            **extra,
-        )
 
-    expected = {
-        "T06": "HYPOTHESIS_NOT_DELIVERED",
-        "T13-new": "HYPOTHESIS_OUTSIDE_SCOPE",
-        "T13-mechanism": "HYPOTHESIS_STALE",
-    }.get(mode)
-    if expected:
-        with pytest.raises(ReferenceIssue, match=expected):
-            admit()
-        assert not gateway.method_calls
-    elif mode == "T19":
-        with pytest.raises(BudgetExceeded, match="NETWORK_READ_BUDGET_EXHAUSTED"):
-            admit()
-        assert gateway.method_calls  # Admission policy still precedes the budget gate.
-    else:
-        assert admit().hypothesis_refs == (hyp.ref,)
-        assert gateway.method_calls
-    assert not gateway.read.called
-    assert not budget.used
-    assert proposal.hypothesis_refs == (f"{hyp.ref}@{version}",)
+def test_hypothesis_binding_uses_existing_pin_and_deduplicates_exact_associations():
+    assert bind_read_hypotheses(
+        ("hyp:known@2", "hyp:known@2"), {"hyp:known"}, lambda ref, field: ref
+    ) == ("hyp:known@2",)

@@ -51,10 +51,18 @@ class EpistemicState:
         self.case_id = case_id
         self._hypotheses: dict[str, _HypothesisTrack] = {}
         self.claims: dict[str, Claim] = {}
-        self.claim_evaluations: dict[tuple[str, str, str | None], ClaimEvaluation] = {}
-        self.relations: dict[tuple[str, str, str, str, str | None], Relation] = {}
+        self.claim_evaluations: dict[tuple[str, str, str], ClaimEvaluation] = {}
+        self.relations: dict[tuple[str, str, str, str, str], Relation] = {}
         self.hypothesis_evaluation_basis: dict[str, tuple[int, tuple[BoundRef, ...]]] = {}
         self.has_cognition = False
+
+    @classmethod
+    def from_events(cls, case_id, events):
+        state = cls(case_id=case_id)
+        for event in events:
+            if event["kind"] == "cognition_committed":
+                state.record_cognition(CognitionCommit.model_validate(event["payload"]))
+        return state
 
     def hypothesis(self, ref: str) -> HypothesisSnapshot | None:
         track = self._hypotheses.get(ref)
@@ -82,7 +90,7 @@ class EpistemicState:
 
     def record_cognition(self, commit: CognitionCommit) -> None:
         if commit.case_id != self.case_id or (
-            commit.producer.assignment_ref and (commit.hypotheses or commit.hypothesis_evaluation_basis)
+            commit.producer.role != "diagnosis.general" and (commit.hypotheses or commit.hypothesis_evaluation_basis)
         ):
             raise ContractViolation("COGNITION_PRODUCER_MISMATCH")
         if any(row.producer != commit.producer for row in (*commit.evaluations, *commit.relations)):
@@ -106,11 +114,11 @@ class EpistemicState:
             self.claims.pop(claim.ref, None)
             self.claims[claim.ref] = claim
         for row in commit.evaluations:
-            self.claim_evaluations[row.subject.ref, row.producer.role, row.producer.assignment_ref] = row
+            self.claim_evaluations[row.subject.ref, row.producer.role, row.producer.instance_handle] = row
         for row in commit.relations:
             self.relations[
                 row.source.ref, row.target.ref, row.relation,
-                row.producer.role, row.producer.assignment_ref,
+                row.producer.role, row.producer.instance_handle,
             ] = row
         self.has_cognition = True
 

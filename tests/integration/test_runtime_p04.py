@@ -1,115 +1,108 @@
-"""P04 wire regressions through the production Case, SDK and SQLite."""
-
-import json
+"""Malformed SDK actions, constrained closure and a known unsupported source."""
 
 import pytest
-from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
+from test_p4_a_2_vertical_slices import RecordEnvironment
+from test_runtime_evaluation import CASE, diagnose
+from test_runtime_p2a import ABSTAIN, finish
 
-pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
-
-def raw_call(name, arguments):
-    return completion(calls=[{
-        "id": "p04-call", "type": "function",
-        "function": {"name": name, "arguments": arguments},
-    }])
+from anthill.host.resources import BudgetResource
+from anthill.case.records import CaseStatus
+from anthill.host.exceptions import ModelCallFailed
+from anthill.host.native_tools import tool_arguments
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
-
-@pytest.mark.parametrize(("value", "code"), [
-    ('{"k":1,"k":2}', "duplicate_json_key"),
-    ('{"k":{"x":1,"x":2,}}', "duplicate_json_key"),
-    ('{"k":NaN}', "json_invalid"),
-    ('{"k":1e999}', "json_invalid"),
-    ('{"k": [1,,]}', "json_invalid"),
-    ('{"k": [1,]', "json_invalid"),
-    ('{"required":,}', "json_invalid"),
-    ('[]', "ARGUMENT_OBJECT_REQUIRED"),
-])
+@pytest.mark.parametrize(
+    ("value", "code"),
+    [
+        ('{"k":1,"k":2}', "duplicate_json_key"),
+        ('{"k":{"x":1,"x":2,}}', "duplicate_json_key"),
+        ('{"k":NaN}', "json_invalid"),
+        ('{"k":1e999}', "json_invalid"),
+        ('{"k": [1,,]}', "json_invalid"),
+        ('{"k": [1,]', "json_invalid"),
+        ('{"required":,}', "json_invalid"),
+        ("[]", "ARGUMENT_OBJECT_REQUIRED"),
+    ],
+)
 def test_unrecoverable_native_arguments(value, code):
-    from native_tool_fixture import native_call
-
-    from anthill.host.exceptions import ModelCallFailed
-    from anthill.host.native_tools import tool_arguments
-
-    [call] = native_call("evaluate", value)["tool_calls"]
+    call = {"function": {"name": "evaluate", "arguments": value}}
     with pytest.raises(ModelCallFailed) as failure:
         tool_arguments(call, {"evaluate"})
     assert failure.value.code == code
 
 
 @pytest.mark.parametrize("plain_text", [True, False])
-async def test_terminal_choice_preserves_budget_and_missing_e_gate(tmp_path, monkeypatch, plain_text):
-    from anthill.case.records import CaseStatus
-    from anthill.host.resources import BudgetResource
+async def test_terminal_choice_preserves_budget_and_missing_e_gate(
+    tmp_path, monkeypatch, plain_text
+):
+    store = SQLiteDomainStore(tmp_path / "choice.db")
 
-    sent = []
-    reasons = "".join(
-        f"Candidate {n} still requires independent corroboration at the configured observation scope. "
-        for n in range(16)
-    ).strip()
+    def respond(ctx):
+        feedback = ctx["workbench"]["feedback"]
+        return [finish(feedback)] if feedback else [ABSTAIN]
 
-    def provider(request):
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        sent.append(wire)
-        if plain_text:
-            return completion(content="The investigation remains incomplete.")
-        return tools_reply("abstain", {"reason": reasons})
+    def rewrite(ctx, payload):
+        if plain_text and ctx["workbench"]["feedback"]:
+            payload["choices"][0].update(
+                finish_reason="stop",
+                message={
+                    "role": "assistant",
+                    "content": "I have finished.",
+                },
+            )
 
-    result, _ = await run_case(
-        tmp_path, monkeypatch, provider,
-        base_url="https://api.openai.com/v1", quotas={BudgetResource.LLM_CALL: 2},
+    result, wires = await diagnose(
+        store,
+        monkeypatch,
+        respond,
+        quotas={BudgetResource.LLM_CALL: 2},
+        wire_reply=rewrite,
     )
+    assert len(wires) == 2
     assert result.status == (CaseStatus.STOPPED if plain_text else CaseStatus.ABSTAINED)
-    [wire] = sent
-    assert wire["tool_choice"] == "required" and wire["parallel_tool_calls"] is False
-    assert [row["function"]["name"] for row in wire["tools"]] == ["respond"]
-    [stop] = events(result, "diagnosis_stopped")
-    if plain_text:
-        assert stop["interaction_error"] == "TOOL_CALL_REQUIRED"
-        assert stop["stop_code"] == "LLM_CALL_BUDGET_EXHAUSTED"
-    else:
-        assert stop["interaction_error"] is None
-        assert stop["reason"] == reasons
-    assert stop["verification_budget_used"]["LLM_CALL"] == 2
-    assert result.diagnostic_decision == (None if plain_text else "abstain")
+    with store.transaction(write=False) as tx:
+        assert tx.budget(CASE, "execution")[1].used[BudgetResource.LLM_CALL] == 2
+        assert not tx.evidence(CASE)
+        assert (tx.get(CASE).diagnosis_result is None) == plain_text
 
 
 async def test_known_bgp_view_limit_blocks_another_physical_read(tmp_path, monkeypatch):
-    general = 0
+    env = RecordEnvironment()
+    store = SQLiteDomainStore(tmp_path / "unsupported.db")
+    original = env.adapter.read
+    unavailable = "BGP_PRE_POLICY_VIEW_UNAVAILABLE"
+
+    async def unavailable_view(request):
+        observation = await original(request)
+        return observation.model_copy(update={"normalization_error": unavailable})
+
+    monkeypatch.setattr(env.adapter, "read", unavailable_view)
     read = {
-        "device": "CE", "operation": "READ_BGP_ROUTE",
+        "device": "EXAMPLE",
+        "operation": "READ_BGP_ROUTE",
         "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "adj_rib_in_pre_policy"},
-        "args": {"peer": "192.0.2.6", "prefix": "10.10.10.0/24"},
-        "purpose": "Determine whether the local router receives the prefix.",
+        "args": {"peer": "192.0.2.6", "prefix": "192.0.2.0/24"},
+        "purpose": "Determine whether the fixture exposes the pre-policy view.",
     }
+    turns = 0
 
-    def provider(request):
-        nonlocal general
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        general += 1
-        payload = json.loads(wire["messages"][-1]["content"])
-        if general == 1:
-            return tools_reply("read_network", read)
-        if general == 2:
-            [view] = payload["context_pack"]["authorized_investigation"]["network_view_capabilities"]
-            assert view["device"] == "CE" and view["peer"] == "192.0.2.6"
-            assert view["status"] == "UNSUPPORTED"
-            return tools_reply("read_network", {
-                **read, "refresh_reason": "Repeat the unavailable view once.",
-            })
-        assert "BGP_PRE_POLICY_VIEW_UNAVAILABLE" in payload["admission_feedback"]["reason"]
-        return tools_reply("abstain", {"reason": "The pre-policy view requires unavailable capability."})
+    def respond(ctx):
+        nonlocal turns
+        turns += 1
+        work = ctx["workbench"]
+        if turns == 1:
+            return [("read_network", read)]
+        if turns == 2:
+            assert "192.0.2.6" in str(work) and "UNSUPPORTED" in str(work), work.get("feedback")
+            return [("read_network", read | {"refresh_reason": "Repeat the unsupported view."})]
+        if turns == 3:
+            assert unavailable in str(work["feedback"]), work["feedback"]
+            return [ABSTAIN]
+        return [finish(work["feedback"])]
 
-    result, store = await run_case(
-        tmp_path, monkeypatch, provider,
-        bgp_peer={"warning": "Inbound soft reconfiguration not enabled"},
-    )
-    assert general == 3, result.rendered_answer
+    result, _ = await diagnose(store, monkeypatch, respond, environment=env)
+    assert result.status is CaseStatus.ABSTAINED and len(env.adapter.calls) == 1
     with store.transaction(write=False) as tx:
-        [observation] = tx.observations(result.case_id)
-    assert observation.normalization_error == "BGP_PRE_POLICY_VIEW_UNAVAILABLE"
-
+        [observation] = tx.observations(CASE)
+        assert observation.normalization_error == unavailable

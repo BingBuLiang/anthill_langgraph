@@ -13,7 +13,6 @@ from anthill.evidence.records import Coverage, VersionAnchor
 from anthill.evidence.status import EvidenceOrigin, ObservationStatus
 from anthill.host.resources import BudgetResource
 from anthill.host.scopes import ScopeReadiness
-from anthill.host.scoping_records import ScopingResult
 from anthill.knowledge.skill_material import KnowledgeSlice, SkillCatalogEntry, SkillLoadFeedback
 from anthill.network.intent import NetworkIntent
 from anthill.reasoning.records import Hypothesis
@@ -185,7 +184,6 @@ class ContextPack(StrictModel):
     authorized_investigation: dict[str, JsonValue] = {}
     observation_summary: tuple[ObservationSummary, ...] = ()
     omitted_observations: int = 0
-    scoping_result: ScopingResult | None = None
     retained_spans: tuple[EvidenceSpan, ...] = ()
     omitted_retained_spans: int = 0
     evidence_access_options: dict[str, JsonValue] = {}

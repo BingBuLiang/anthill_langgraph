@@ -1,197 +1,44 @@
-"""Assemble, start and finalize the diagnosis in the current Case."""
-
-from asyncio import CancelledError
-from functools import partial
+"""Assemble the existing Host execution interfaces for this Case."""
 
 from anthill.case import results
-from collections.abc import Callable
-from sqlite3 import Error as SQLiteError
-
-from anthill.agents.registry import AgentRoleRegistry
-from anthill.host.budget import BudgetLedger, release_collaboration
-from anthill.case.records import CaseRecord, CaseStatus
-from anthill.reasoning.epistemic_state import EpistemicState
-from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.network.inventory import AttestedInventory
-from anthill.host.diagnosis import execute_diagnosis
-from anthill.host.context_projector import DiagnosisContextProjector
-from anthill.host.scoping_budget import ScopingLimits
-from anthill.case.finalizer import (
-    finalize_diagnosis,
-)
-from anthill.host.read_coordinator import DiagnosisReadCoordinator
-from anthill.host.scoping import ScopingRunner
-from anthill.host.diagnosis_session import (
-    DiagnosisSession,
-)
-from anthill.host.executor import DiagnosisActionExecutor
-from anthill.host.verification_host import IssueVerification
-from anthill.infrastructure.storage.diagnosis import persist_running
-from anthill.infrastructure.storage.sqlite_store import DomainTransaction
-from anthill.case.commands import CaseRunResult
-from anthill.communication.messages import AgentEndpoint
-from anthill.evidence.epochs import (
-    ContextEpochs,
-)
-from anthill.case.diagnosis import (
-    DiagnosisResult,
-)
-from anthill.contracts.errors import (
-    ContractViolation,
-)
-from anthill.host.scopes import InvestigationScope
-from anthill.host.structured import StructuredModel
-from anthill.agents.general_diagnosis.supervisor import (
-    DiagnosisStop,
-)
-from anthill.agents.scoping.agent import ModelScopingAgent
-from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.evidence.observations import InMemoryObservationStore
-from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillRegistry, SkillSessionState
-from anthill.network.capabilities import (
-    CapabilityRegistry,
-)
-from anthill.topology.pool import TopologyPool
-from anthill.network.gateway import GatekeepingReadGateway
-
-
-def start_diagnosis(session: DiagnosisSession) -> None:
-    session.epistemic = EpistemicState(case_id=session.case.case_id)
-    running = session.case.advance(CaseStatus.RUNNING)
-    if session.store is not None:
-        persist_running(
-            session.store, running, expected_revision=session.case.revision,
-            budget=session.budget, budget_revision=session.budget_revision, inventory=session.inventory,
-        )
-    session.case = running
+from anthill.host.dispatch import start
+from anthill.host.executor import runtime_hooks, validate_runtime_input
+from anthill.host.loop import run_case
+from anthill.host.permissions import ReadPermissionPolicy
+from anthill.infrastructure.storage.diagnosis import persist_initial
 
 
 async def run_diagnosis(
-    *,
-    case: CaseRecord,
-    scope: InvestigationScope,
-    network_context: TopologyPool,
-    capabilities: CapabilityRegistry,
-    epochs: ContextEpochs,
-    ledger: InMemoryEvidenceLedger,
-    model: StructuredModel,
-    roles: AgentRoleRegistry,
-    trace: DiagnosisTrace,
-    budget: BudgetLedger,
-    read_deadline: float | None,
-    read_wall_time_seconds: int,
-    max_rounds: int | None,
-    inventory: AttestedInventory,
-    scoping_only: bool,
-    scoping_limits: ScopingLimits,
-    delegated_scoping_limits: ScopingLimits,
-    allow_model_raw_output: bool,
-    read_gateway: Callable[
-        [CaseRecord, InMemoryObservationStore, str], GatekeepingReadGateway
-    ],
-    issue_verification: IssueVerification,
-    skill_registry: SkillRegistry | None = None,
-    validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
-    first_action_batch: bool = True,
-) -> CaseRunResult:
-    probe_gw = read_gateway(case, InMemoryObservationStore(), "diagnosis.general")
-    device_platforms = frozenset(probe_gw.device_platforms.values())
-    skill_state = SkillSessionState(
-        registry=skill_registry or DEFAULT_SKILL_REGISTRY,
-        platforms=device_platforms,
-        protocol_domains=frozenset(scope.protocol_domains),
-        capabilities=capabilities,
-        allowed_operations=frozenset(case.task.allowed_operations - case.task.denied_operations),
-    )
-    session = DiagnosisSession(
-        case=case,
-        scope=scope,
-        network_context=network_context,
-        capabilities=capabilities,
-        epochs=epochs,
-        ledger=ledger,
-        trace=trace,
-        store=trace.store,
-        budget=budget,
-        inventory=inventory,
-        interpreter=ObservationInterpreter(capabilities),
-        skill_state=skill_state,
-        read_deadline=read_deadline,
-        single_read_timeout=read_wall_time_seconds,
-        model_seconds=getattr(model, "remaining_seconds", lambda: None),
+    store, case_id, *, network, capabilities, epochs, roles, model, root, limits, quotas,
+    trace, read_seconds, budget=None, recover=False, allow_model_raw_output=False, initial=None,
+):
+    hooks = runtime_hooks(
+        store=store, roles=roles, capabilities=capabilities, epochs=epochs,
+        read_seconds=read_seconds,
         allow_model_raw_output=allow_model_raw_output,
-        validate_read_request=probe_gw.validate_request,
-        wide_initial_topology=scoping_limits.wide_topology,
-        general_endpoint=(
-            None if scoping_only else AgentEndpoint(
-                role="diagnosis.general",
-            )
+        read_gateway=lambda active_case, observations, initiator: network.gateway(
+            case=active_case, capabilities=capabilities, observations=observations,
+            permissions=ReadPermissionPolicy.for_task(active_case.task), initiator=initiator,
         ),
     )
-    model_calls_remaining = getattr(model, "remaining_calls", lambda: None)
-
-    read_coordinator = DiagnosisReadCoordinator(
-        session, read_gateway,
+    model.validate_input = lambda wire: validate_runtime_input(
+        store, case_id, wire, hooks["resolve"], hooks["authorize"], project=hooks["project"],
     )
-
-    start_diagnosis(session)
-    projector = DiagnosisContextProjector(session, probe_gw)
-
-    scoping_runner = ScopingRunner(
-        session, projector, read_coordinator, model, probe_gw,
-        scoping_limits, delegated_scoping_limits, model_calls_remaining,
-        agent=ModelScopingAgent(model, roles=roles), scoping_only=scoping_only,
-    )
-
-    failure_already_persisted = False
-    actions = DiagnosisActionExecutor(
-        session, projector, read_coordinator, scoping_runner, model_calls_remaining,
-        partial(results.commit_response, projector, validate_conclusion=validate_conclusion),
-    )
-    try:
-        try:
-            stop = await execute_diagnosis(
-                actions, model=model, roles=roles, probe_gw=probe_gw,
-                issue_verification=issue_verification, max_rounds=max_rounds,
-                scoping_only=scoping_only, first_action_batch=first_action_batch,
-            )
-        finally:
-            release_collaboration(budget)
-    except CancelledError:
-        finalize_diagnosis(
-            session=session, projector=projector,
-            stop=DiagnosisStop("CANCELLED", "Diagnosis execution was cancelled."),
+    if initial is not None:
+        persist_initial(
+            store, *initial, initialize=lambda tx: start(
+                tx, case_id, root, roles, hooks["authorize"], limits, quotas, budget=budget,
+            ),
         )
-        raise
-    except Exception as exc:
-        if str(exc) == "DIAGNOSIS_COMMIT_UNCONFIRMED":
-            raise
-        if session.case.diagnosis_result is not None:
-            stop = DiagnosisStop(
-                "POST_COMMIT_EXECUTION_FAILED", str(exc), failure_stage="HOST_EXECUTION",
-            )
-        else:
-            # Keep the first engineering failure if SQLite also cannot record it.
-            try:
-                failed = session.case.advance(CaseStatus.FAILED)
-
-                def persist_failure(tx: DomainTransaction) -> None:
-                    tx.replace(failed, expected_revision=session.case.revision)
-                    session.persist_budget(tx)
-
-                session.trace.append(
-                    "diagnosis_failed", {"status": failed.status.value, **session.failure_details(exc)},
-                    commit=persist_failure,
-                )
-            except (SQLiteError, ContractViolation):
-                raise exc from None
-            failure_already_persisted = True
-            stop = DiagnosisStop(
-                "DIAGNOSIS_HOST_FAILED", str(exc), failure_stage="HOST_EXECUTION",
-            )
-
-    return finalize_diagnosis(
-        session=session, projector=projector, stop=stop,
-        failure_already_persisted=failure_already_persisted,
+        trace.store = store
+        trace.events.clear()
+    return await run_case(
+        store, case_id, root=root, roles=roles, invoke=model.invoke, limits=limits, quotas=quotas,
+        budget=budget, recover=recover, validate_report=results.validate_report,
+        admit_finish=results.admit_finish,
+        recover_context=(
+            (lambda tx, case: tx.record(case, kind="runtime_epochs", **epochs.model_dump()))
+            if recover else None
+        ),
+        **hooks,
     )

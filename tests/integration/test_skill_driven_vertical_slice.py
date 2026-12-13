@@ -1,17 +1,17 @@
-"""Integration tests for SDO-P2 Skill-driven Knowledge Acquisition & Epistemic Isolation."""
-
-from __future__ import annotations
+"""Model-side Skill guidance remains distinct from actually observed configuration and state."""
 
 import json
 from pathlib import Path
-from typing import TypeVar
 
-from pydantic import BaseModel
+from test_runtime_evaluation import CASE, diagnose
 
+from anthill.host.resources import BudgetResource
 from anthill.case.records import CaseStatus
+from anthill.network.reads import READ_CLI
+from anthill.host.policy import HostPolicy
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.knowledge.skills import SkillRegistry, SkillSessionState
-
-TModel = TypeVar("TModel", bound=BaseModel)
+from anthill.network.environment import LabEnvironment
 
 LAB = "sdo-p2-e2e"
 ENDPOINT = "unix:///var/run/docker.sock"
@@ -56,68 +56,72 @@ def _fake_frr_docker(tmp_path: Path) -> Path:
 
 
 async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path, monkeypatch):
-    from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
+    turn = 0
+    saved = {}
+    store = SQLiteDomainStore(tmp_path / "case.db")
+    environment = LabEnvironment(
+        lab_name=LAB, docker_endpoint=ENDPOINT, engine_id="eng-p2",
+        docker_cli=str(_fake_frr_docker(tmp_path)),
+    )
 
-    general = 0
-    errors = []
-
-    def handle(request):
-        nonlocal general
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        payload = json.loads(wire["messages"][-1]["content"])
-        general += 1
-        if general == 1:
-            return tools_reply("load_skill", {"query": "OSPF"})
-        if general == 2:
-            return tools_reply("load_skill", {"skill_id": "diagnostic.ospf"})
-        if general == 3:
-            [entry] = [row for row in payload["context_pack"]["skill_catalog"]
-                       if row["skill_id"] == "diagnostic.ospf"]
-            [section] = entry["loaded_sections"]
-            assert payload["context_pack"]["skill_feedback"]["status"] == "LOADED"
-            return tools_reply("load_skill", {"skill_id": entry["skill_id"], "section": section})
-        if general == 4:
-            assert payload["context_pack"]["skill_feedback"]["status"] == "REUSED"
-            return tools_reply("read_cli", {"request": {
+    def respond(ctx):
+        nonlocal turn
+        turn += 1
+        feedback = ctx["workbench"]["feedback"]
+        if turn == 1:
+            return [("load_skill", {"query": "OSPF"})]
+        if turn == 2:
+            [search] = feedback
+            assert search["result"]["status"] == "CATALOG_SEARCHED"
+            return [("load_skill", {"skill_id": "diagnostic.ospf"})]
+        if turn == 3:
+            [load] = feedback
+            assert load["result"]["status"] == "LOADED"
+            [loaded] = load["result"]["knowledge_slices"]
+            saved["skill"] = loaded["source_ref"]
+            return [("load_skill", {
+                "skill_id": loaded["skill_id"], "section": loaded["section_id"],
+            })]
+        if turn == 4:
+            assert feedback[0]["result"]["status"] == "REUSED"
+            return [("read_cli", {
                 "device": "CE", "command": "show ip ospf neighbor json",
-                "purpose": "Observe the neighbor state suggested by investigation guidance.",
-            }})
-        if general == 5:
-            return tools_reply("hypothesize", {"hypotheses": [{
+                "purpose": "Observe the neighbor state suggested by the guide.",
+            })]
+        if turn == 5:
+            assert feedback[0]["result"]["physical_reads"] == 1
+            assert saved["skill"] not in ctx["workbench"]["material_refs"]
+            return [("propose_hypotheses", {"hypotheses": [{
                 "mechanism": "An adjacency failure may explain the symptoms.",
-                "fault_targets": ["CE"], "rationale": "Try treating reference material as field evidence.",
-                "grounds": ["skill:protocol.ospf"],
-            }]})
-        assert payload["admission_feedback"]["code"] == "EVIDENCE_NOT_FOUND"
-        return tools_reply("abstain", {"reason": "A skill describes mechanisms but cannot establish current state."})
+                "fault_targets": ["CE"], "rationale": "Test the skill-vs-fact boundary.",
+                "basis_refs": [saved["skill"]],
+            }]})]
+        if turn == 6:
+            assert feedback[0]["outcome"] == "REJECTED"
+            return [("propose_result", {
+                "kind": "ABSTAIN", "reason": "Guidance alone does not establish a cause.",
+            })]
+        return [("finish", {"content": "No established cause.",
+                            "references": [feedback[0]["result"]]})]
 
-    def provider(request):
-        try:
-            return handle(request)
-        except Exception as exc:
-            errors.append(exc)
-            raise
-
-    result, store = await run_case(tmp_path, monkeypatch, provider)
-    if errors:
-        raise errors[0]
+    result, _ = await diagnose(
+        store, monkeypatch, respond, environment=environment,
+        question="An OSPF peer is unreachable from CE.",
+        host_policy=HostPolicy(readable_devices=frozenset({"CE", "ISP"}),
+                               allowed_operations=frozenset({READ_CLI})),
+    )
     assert result.status is CaseStatus.ABSTAINED
-    assert result.diagnostic_decision == "abstain"
-    assert events(result, "skill_discovered")
-    assert not events(result, "cognition_committed")
-    with store.transaction(write=False) as tx:
-        loads = [row["payload"] for row in tx.diagnosis_events(result.case_id)
-                 if row["kind"] == "skill_loaded"]
-        assert [(row["section_id"], row["status"]) for row in loads] == [
-            ("SKILL", "LOADED"), ("SKILL", "REUSED"),
-        ]
-        assert loads[0]["skill_load_calls"] == loads[1]["skill_load_calls"] == 1
-        [observation] = tx.observations(result.case_id)
-        assert observation.operation == "READ_CLI"
-        [evidence] = tx.evidence(result.case_id)
-        assert evidence.observation_id == observation.observation_id and evidence.fact["kind"] == "raw_cli"
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        logs = tx.diagnosis_events(CASE)
+        assert not any(e["kind"] == "cognition_committed" for e in logs)
+        loads = [e for e in logs if e["kind"] == "skill_loaded"]
+        assert [e["skill_id"] for e in loads] == ["diagnostic.ospf"]
+        [observation] = tx.observations(CASE)
+        [evidence] = tx.evidence(CASE)
+        assert observation.operation == READ_CLI
+        assert evidence.observation_id == observation.observation_id
+        assert evidence.fact["kind"] == "raw_cli"
+        assert tx.budget(CASE, "execution")[1].used[BudgetResource.NETWORK_READ] == 1
 
 
 def test_declarative_skill_extension_cost_without_core_code_changes(tmp_path: Path) -> None:

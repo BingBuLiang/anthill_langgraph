@@ -28,15 +28,10 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from uuid import uuid4
 
-from anthill.infrastructure.diagnosis_graph_export import export_graphs
-from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
-from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.infrastructure.topology_export import export_topology
+from anthill.case.application import VerificationCaseApplication
 from anthill.case.commands import StartDiagnosisCommand
-from anthill.evidence.epochs import ContextEpochs
 from anthill.case.records import CaseStatus
 from anthill.contracts.errors import DomainError
-from anthill.host.structured import CASE_MODEL_CALL_LIMIT
 from anthill.entrypoints.bootstrap import build_application
 from anthill.entrypoints.input import (
     ScenarioInput,
@@ -44,10 +39,13 @@ from anthill.entrypoints.input import (
     read_scenario,
     scenario_gaps,
 )
-from anthill.entrypoints.pipeline import (
-    load_pipeline_config,
-    diagnosis_enabled,
-)
+from anthill.entrypoints.pipeline import diagnosis_enabled, load_pipeline_config
+from anthill.host.structured import CASE_MODEL_CALL_LIMIT
+from anthill.infrastructure.agent_trajectory import export_agent_trajectory
+from anthill.infrastructure.diagnosis_graph_export import export_graphs
+from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.topology_export import export_topology
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -65,20 +63,12 @@ def build_parser() -> argparse.ArgumentParser:
     diagnose.add_argument("--input", type=Path, required=True, help="Scenario JSON path")
     diagnose.add_argument(
         "--live-agents", action="store_true",
-        help="Run the model-backed supervisor, scoping and verifier (requires --state-db)",
-    )
-    diagnose.add_argument(
-        "--scoping-only", action="store_true",
-        help="Stop after production Scoping and persist its handoff (requires --live-agents)",
+        help="Run the registered capabilities through Host (requires --state-db)",
     )
     diagnose.add_argument("--model", help="Override the configured role model for --live-agents")
     diagnose.add_argument(
         "--llm-call-limit", type=int, choices=(28, CASE_MODEL_CALL_LIMIT),
         help=f"Case-wide model call budget for live diagnosis (default: {CASE_MODEL_CALL_LIMIT})",
-    )
-    diagnose.add_argument(
-        "--strict-single-action", action="store_true",
-        help="Reject all multi-call GDA/HVA responses for single-action ablation",
     )
     diagnose.add_argument(
         "--request-device",
@@ -126,7 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     diagnose.add_argument(
         "--topology-show", action="store_true",
-        help="Export the committed Topology Pool as JSON and SVG (requires --execute and --state-db)",
+        help="Export committed topology as JSON/SVG (requires --execute and --state-db)",
     )
     diagnose.add_argument(
         "--graph-dir", type=Path,
@@ -141,16 +131,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--diagnosis", action="store_true", help="Export a diagnosis checkpoint and audit trace"
     )
     recovery.add_argument(
-        "--project-diagnosis", action="store_true",
-        help="Recompute current diagnosis locally from committed materials",
+        "--execute", action="store_true",
+        help="Resume Host execution from a persisted running Case",
     )
     recovery.add_argument(
         "--export-graphs", action="store_true",
-        help="Render both graphs from the historical terminal checkpoint, locally",
+        help="Render cognition and execution graphs from the persisted terminal checkpoint",
     )
     resume.add_argument("--graph-dir", type=Path, help="Output directory for --export-graphs")
-    resume.add_argument("--config-epoch", help="Current Host-attested configuration epoch")
-    resume.add_argument("--state-epoch", help="Current Host-attested state epoch")
     return parser
 
 
@@ -220,12 +208,11 @@ async def _diagnose(args: argparse.Namespace) -> int:
     command = _command_from_args(args, scenario)
     app = build_application(
         dotenv_path=args.dotenv, state_db=args.state_db,
-        live_agents=args.live_agents, model=args.model, scoping_only=args.scoping_only,
-        llm_call_limit=args.llm_call_limit, first_action_batch=not args.strict_single_action,
+        live_agents=args.live_agents, model=args.model, llm_call_limit=args.llm_call_limit,
     )
     outcome = await app.start(command)
     if args.state_db and (outcome.diagnosis_result is not None or any(
-        event.get("kind") in {"diagnosis_stopped", "diagnosis_failed"}
+        event.get("kind") in {"finished", "stopped"}
         for event in outcome.diagnosis_trace
     )):
         await asyncio.to_thread(_export_graphs, args, outcome.case_id)
@@ -242,6 +229,10 @@ def _export_graphs(args: argparse.Namespace, case_id: str) -> bool:
     directory = args.graph_dir or args.state_db.parent
     try:
         errors = export_graphs(args.state_db, case_id, directory)
+        store = SQLiteDomainStore(args.state_db, read_only=True)
+        with store.transaction(write=False) as tx:
+            events = tx.diagnosis_events(case_id)
+        export_agent_trajectory(directory, case_id, events)
     except OSError as exc:
         print(f"anthill: graph export: {exc}", file=sys.stderr)
         return False
@@ -256,19 +247,19 @@ async def _resume(args: argparse.Namespace) -> int:
     if args.export_graphs:
         success = await asyncio.to_thread(_export_graphs, args, args.case_id)
         return 0 if success else 2
-    if args.project_diagnosis:
-        app = build_application(
-            dotenv_path=args.dotenv, state_db=args.state_db, recovery_only=True,
-        )
-        snapshot = await app.recover_diagnosis(
-            args.case_id, current_epochs=ContextEpochs(
-                config_epoch=args.config_epoch, state_epoch=args.state_epoch,
-            ),
-        )
-        print(json.dumps(snapshot, ensure_ascii=False, indent=2))
-        return 0
-    store = SQLiteDomainStore(args.state_db, read_only=True)
-    snapshot = await asyncio.to_thread(recover_diagnosis_trace, store, args.case_id)
+    store = SQLiteDomainStore(args.state_db, read_only=not args.execute)
+    if args.execute:
+        with store.transaction(write=False) as tx:
+            running = tx.get(args.case_id).status is CaseStatus.RUNNING
+        if running:
+            app = build_application(
+                dotenv_path=args.dotenv, state_db=args.state_db, live_agents=True, recover=True,
+            )
+        else:
+            app = VerificationCaseApplication(environment=None, domain_store=store)
+        snapshot = await app.recover_diagnosis(args.case_id)
+    else:
+        snapshot = await asyncio.to_thread(recover_diagnosis_trace, store, args.case_id)
     print(json.dumps(snapshot, ensure_ascii=False, indent=2))
     return 0
 

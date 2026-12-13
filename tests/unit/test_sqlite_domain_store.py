@@ -16,11 +16,12 @@ from anthill.host.budget import BudgetLedger
 from anthill.host.scope import initialize_scope
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.case.records import CaseRecord, CaseStatus, DiagnosisGoal, TaskContract
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.network.object_ref import ObjectRef
-from anthill.evidence.status import ObservationStatus
 from anthill.host.resources import BudgetResource
+from anthill.case.records import CaseStatus
 from anthill.network.read_types import ObjectType
+from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.topology.relations import (
     RelationInput,
@@ -103,7 +104,7 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15, 17, 19])
+@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15, 17, 19, 20, 21])
 @pytest.mark.parametrize("journal_mode", ["DELETE", "WAL"])
 def test_refuses_legacy_schema_without_touching_database_or_archive(
     tmp_path, legacy_version, journal_mode,
@@ -150,13 +151,13 @@ def test_new_schema_only_creates_current_tables(store):
         "cases", "scopes", "observations", "evidence",
         "evidence_invalidations", "topology_nodes", "topology_edges",
         "budget_ledgers", "case_inventories", "diagnosis_events", "evidence_spans",
-        "communication_envelopes", "material_names",
+        "messages", "instances", "inbox", "model_turns", "open_requests", "material_names",
     }
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         assert tx.get(CASE_ID).status is CaseStatus.CREATED
 
 
-@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, 17, 19, SCHEMA_VERSION + 1])
+@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, 17, 19, 20, 21, SCHEMA_VERSION + 1])
 def test_refuses_legacy_schema_still_in_wal_without_opening_for_write(tmp_path, monkeypatch, version):
     path = tmp_path / "legacy.db"
 

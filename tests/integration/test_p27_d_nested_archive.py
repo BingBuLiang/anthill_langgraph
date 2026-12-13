@@ -1,216 +1,122 @@
-"""T16: actual nested Scoping archive bounds isolate child executions."""
+"""Archive restoration is metered, bounded per performer and never broadcasts raw text."""
 
 import json
-from collections import defaultdict
+from collections import Counter
+from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
+from test_p30_nested_resource_budget import DEVICE, SCOPE, delegate, reported
+from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
 
-import test_runtime_p01 as runtime_fixture
-from anthill.case.application import VerificationCaseApplication
-from anthill.host.scoping_budget import ScopingLimits
-from anthill.communication.messages import AgentEndpoint
-from anthill.host.resources import BudgetResource
-from anthill.network.reads import READ_CLI
-from anthill.infrastructure.agent_backends import model_debug
-from test_p3_s5_verification import working_windows
-from test_r1_multihop_integration import COMMAND, SEED, TRANSIT, _environment, _observe
-from test_realignment_p2_native_history import ABSTAIN, SEED_RAW, _user_field, native_units
-from test_runtime_p01 import completion, events, run_case, tools_reply
+from anthill.agents.registry import AgentRoleRegistry
+from anthill.host.resources import BudgetResource as Budget
+from anthill.evidence.status import EvidenceOrigin
+from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
+from anthill.network.reads import ReadRequest
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.network.frr import READ_LLDP_NEIGHBORS
+
+FIRST = "blue-ledger"
+SECOND = "amber-ledger"
+BYTES = {
+    FIRST: ("indigo private transcript: " + "first source line. " * 22).encode(),
+    SECOND: b"copper private transcript: short line.",
+}
 
 
-@pytest.mark.parametrize("first_child_capacity", [None, 64, 800],
-                         ids=["control", "before-read", "after-read"])
-async def test_nested_child_archive_limit_is_local_and_fails_closed(
-    tmp_path, monkeypatch, first_child_capacity,
-):
-    low_first_child_archive = first_child_capacity is not None
-    read_before_failure = first_child_capacity == 800
-    first_marker = "First synthetic child attachment; limits are unchanged."
-    second_marker = "Second child observed the synthetic transit attachment."
-    device = TRANSIT[0]
-    monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: _environment({
-        SEED: SEED_RAW, device: "Synthetic authorized transit interface is up.\n",
-    }))
+def publish_archives(store):
+    raw = store.raw_outputs(CASE)
+    with store.transaction() as tx:
+        for identity, content in BYTES.items():
+            request = ReadRequest(case_id=CASE, request_id=identity, device=DEVICE,
+                                  operation=READ_LLDP_NEIGHBORS)
+            now = datetime.now(UTC)
+            tx.append_observation(ObservationRecord(
+                case_id=CASE, observation_id=identity, request_id=identity, device=DEVICE,
+                operation=request.operation, status="SUCCEEDED", request=request,
+                collected_at=now, raw_archive_status="AVAILABLE",
+                raw_output_refs=(RawOutputRef(stream="stdout", digest=raw.put(content),
+                                              captured_bytes=len(content)),),
+            ))
+            tx.append_evidence(EvidenceRecord(
+                case_id=CASE, observation_id=identity, evidence_id=f"ev:{identity}:raw-cli",
+                subject_key=f"{DEVICE}/{identity}", fact={"kind": "archived-fixture"},
+                coverage=Coverage(domain="fixture", completeness="COMPLETE",
+                                  negative_proof="CLOSED_WORLD"),
+                version=VersionAnchor(observed_at=now), origin=EvidenceOrigin.OBSERVED_STATE,
+                parser_version="raw-cli-v1",
+            ))
 
-    class ResearchApp(VerificationCaseApplication):
-        def __init__(self, **kwargs):
-            super().__init__(verification_research=True, **kwargs)
 
-    monkeypatch.setattr(runtime_fixture, "VerificationCaseApplication", ResearchApp)
+@pytest.mark.parametrize("local_cap", [None, 64, 800])
+async def test_nested_archive_limit_is_local_and_fails_closed(tmp_path, monkeypatch, local_cap):
+    store = SQLiteDomainStore(tmp_path / "archives.db")
+    package = AgentRoleRegistry.from_package()
+    roles = AgentRoleRegistry([
+        replace(package.get(key), delegated_limits=(
+            {"model_raw_bytes": local_cap} if local_cap is not None else {}
+        )) if key == SCOPE else package.get(key)
+        for key in package.ids()
+    ])
+    turns = Counter()
+    scopes = {}
+    allow_first = local_cap != 64
 
-    # Adjust only the first child's private byte availability. The production
-    # archive append, framing, raw storage, rejection, and both model callbacks
-    # still run. The parent and sibling use their actual archive capacity.
-    children = []
-    archive_factory = runtime_fixture.OpenAIStructuredModel.grouped_interaction_archive
+    def respond(ctx):
+        capability, actor = ctx["capability"], ctx["instance_handle"]
+        turns[actor] += 1
+        n = turns[actor]
+        if capability == GDA and n == 1:
+            publish_archives(store)
+            return [delegate(HVA), WAIT]
+        if capability == HVA:
+            if n == 1:
+                return [delegate(SCOPE, FIRST), delegate(SCOPE, SECOND), WAIT]
+            if reported(ctx) and not ctx["outbound"]:
+                return [("report", {"content": "Both archival checks closed."})]
+        if capability == SCOPE:
+            if n == 1:
+                [message] = [e["message"] for e in ctx["events"] if "message" in e]
+                identity = scopes[actor] = message["content"]
+                workbench = json.dumps(ctx["workbench"])
+                assert all(raw.decode() not in workbench for raw in BYTES.values())
+                return [("restore_evidence", {"observation_ids": [identity]})]
+            identity = scopes[actor]
+            [item] = ctx["workbench"]["feedback"]
+            if identity == FIRST and not allow_first:
+                assert item.get("reason_code") == "BUDGET_EXHAUSTED"
+                assert "text" not in item.get("result", {})
+            else:
+                assert item["result"]["text"] == BYTES[identity].decode()
+                other = FIRST if identity == SECOND else SECOND
+                assert BYTES[other].decode() not in json.dumps(ctx["workbench"])
+            return [("report", {"content": "Archive check closed."})]
+        if n > 1:
+            assert all(raw.decode() not in json.dumps(ctx["workbench"]) for raw in BYTES.values())
+        return [WAIT]
 
-    def create_archive(self, role, actor):
-        archive = archive_factory(self, role, actor)
-        if role == "diagnosis.scoping":
-            assert archive is not None and actor not in [name for name, _ in children]
-            children.append((actor, archive))
-            if len(children) == 1 and low_first_child_archive:
-                append = archive.append
-                def bounded_append(*args, **kwargs):
-                    # This check is synchronous: no parent/sibling dispatch or
-                    # other append can run in this interval.
-                    with monkeypatch.context() as capacity:
-                        capacity.setattr(model_debug, "MAX_RUN_BYTES", first_child_capacity)
-                        return append(*args, **kwargs)
-                monkeypatch.setattr(archive, "append", bounded_append)
-        return archive
-
-    monkeypatch.setattr(runtime_fixture.OpenAIStructuredModel, "grouped_interaction_archive", create_archive)
-    wires = defaultdict(list)
-    child_wire = defaultdict(list)
-    failures = []
-
-    def provider(req):
-        try:
-            wire = json.loads(req.content)
-            if "tools" not in wire:
-                return completion(content={"goal": {"symptoms": [{"symptom_id": "s1",
-                    "description": "The endpoint cannot reach the service.", "object_hints": [SEED]}]},
-                    "seed_hints": [SEED]})
-            messages = wire["messages"]
-            payload = json.loads(messages[-1]["content"])
-            header = messages[0]["content"].splitlines()[0]
-            if header == "# Scoping Agent":
-                if _user_field(messages, payload, "mode") == "INITIAL_SCOPE":
-                    wires["initial"].append(wire)
-                    return tools_reply("handoff", {"handoff_readiness": "PARTIAL"})
-                question = payload["scoping_request"]["question"]
-                child_wire[question].append(wire)
-                index = len(child_wire[question])
-                first = question == "Check the first attachment."
-                marker = first_marker if first else second_marker
-                if index == 1:
-                    assert first_marker not in json.dumps(wire)
-                    assert second_marker not in json.dumps(wire)
-                    assert not list(native_units(messages))
-                    return tools_reply(*_observe(SEED if first else device))
-                own = [row for row in working_windows(payload, COMMAND)
-                       if row["device"] == (SEED if first else device)]
-                assert len(own) == 1
-                return tools_reply("report", {
-                    "answer_status": "PARTIAL", "limitations": [marker],
-                    "network_context": [{"statement": marker, "epistemic_status": "OBSERVED",
-                                         "source_refs": [own[0]["evidence_ref"]]}],
-                })
-            role = "hva" if header.startswith("# Hypothesis Verification Agent") else "gda"
-            wires[role].append(wire)
-            index = len(wires[role])
-            if role == "hva":
-                if index <= 2:
-                    return tools_reply("request_discovery", {
-                        "question": f"Check the {'first' if index == 1 else 'second'} attachment.",
-                        "purpose": "Identify the local attachment without inferring packet delivery.",
-                        "focus_devices": [SEED if index == 1 else device],
-                    })
-                return tools_reply("report", {"status": "UNDETERMINED",
-                    "rationale": "The observed attachment cannot establish the full mechanism."})
-            if index == 1:
-                return tools_reply("hypothesize", {"hypotheses": [{
-                    "mechanism": "The transit attachment may block the service.",
-                    "rationale": "Check the local attachments.", "fault_targets": [device],
-                }]})
-            if index == 2:
-                [hypothesis] = payload["context_pack"]["epistemic_state"]["hypotheses"]
-                return tools_reply("verify", {"question": "Does the local attachment block the service?",
-                    "rationale": "Independently check the local attachment.", "coverage": "full_mechanism",
-                    "purpose": "confirm", "target_hypotheses": [hypothesis["version_ref"]],
-                    "focus_devices": [device]})
-            return tools_reply("respond", ABSTAIN)
-        except Exception as exc:
-            failures.append(exc)
-            raise
-
-    result, store = await run_case(
-        tmp_path, monkeypatch, provider, devices=(SEED, device), operations={READ_CLI},
-        scoping_limits=ScopingLimits(max_reads=2, max_calls=4, case_reserve=()),
-        quotas={BudgetResource.LLM_CALL: 36, BudgetResource.EVIDENCE_ACCESS: 30,
-                BudgetResource.ARCHIVE_SCAN_BYTES: 8 * 1024 * 1024}, first_action_batch=True,
+    result, wires = await diagnose(
+        store, monkeypatch, respond, roles=roles, allow_model_raw_output=True,
     )
-    if failures:
-        raise failures[0]
-    assert result.diagnostic_decision == "abstain"
-    assert len(children) == 2
-    assert [len(rows) for rows in child_wire.values()] == [1 if low_first_child_archive else 2, 2]
-    assert len(wires["hva"]) == 3 and len(wires["gda"]) == 3
-    with store.transaction(write=False) as tx:
-        rows = tx.diagnosis_events(result.case_id)
-        first, second = [row for row in tx.scoping_results(result.case_id) if row.parent_assignment_ref]
-        (_, ledger) = tx.budget(result.case_id, "VERIFICATION")
-        assert first.request_ref != second.request_ref and first.delegation_id != second.delegation_id
-        assert first.parent_assignment_ref == second.parent_assignment_ref
-        [first_actor, second_actor] = [
-            AgentEndpoint(role="diagnosis.scoping") for actor, _ in children
-        ]
-        first_request = tx.communication(result.case_id, first.request_ref, receiver=first_actor)
-        second_request = tx.communication(result.case_id, second.request_ref, receiver=second_actor)
-        assert first_request and second_request and first_request.sender == second_request.sender
-        assert first_request.message_id != second_request.message_id
-        second_report = tx.communication(result.case_id, second.communication_ref, receiver=second_request.sender)
-        assert second_report and second_report.sender == second_actor
-        assert second_report.correlation_ref == second.request_ref
-        [second_checkpoint] = [row for row in rows if row["kind"] == "scoping_result"
-                               and row["payload"].get("communication_ref") == second.communication_ref]
-        assert second.request_ref in second_checkpoint["communication_sources"]["communications"]
-        assert second_marker in second_report.model_dump_json()
-        assert tx.communication(result.case_id, second.communication_ref, receiver=first_actor) is None
-        assert {row["payload"]["communication_ref"] for row in rows
-                if row["kind"] == "scoping_report_delivered"} == (
-                    {second.communication_ref} if low_first_child_archive
-                    else {first.communication_ref, second.communication_ref})
-        if low_first_child_archive:
-            assert first.stop_reason == "SCOPING_INTERACTION_RECORD_FAILED"
-            assert first.communication_ref is None and first.local_payload is None
-            assert bool(first.evidence_refs) is read_before_failure
-            assert bool(first.observation_refs) is read_before_failure
-            assert first.physical_reads == int(read_before_failure)
-            for observation_ref in first.observation_refs:
-                deliveries = [row for row in events(result, "evidence_window_delivered")
-                              if row["observation_id"] == observation_ref]
-                assert deliveries and all(row["actor"] != children[0][0] for row in deliveries)
-                assert any(row["actor"] == first.parent_assignment_ref for row in deliveries)
-        else:
-            first_report = tx.communication(result.case_id, first.communication_ref, receiver=first_request.sender)
-            assert first_report and first_report.sender == first_actor
-            assert first_report.correlation_ref == first.request_ref
-            assert first_marker in first_report.model_dump_json()
-            assert first.physical_reads == 1
-
-    actual_feedback = [tool for _, batch in native_units(wires["hva"][1]["messages"]) for tool in batch]
-    second_feedback = [tool for _, batch in native_units(wires["hva"][2]["messages"])
-                       for tool in batch if tool.get("communication_ref") == second.communication_ref]
-    [next_report] = [item["discovery_report"] for item in second_feedback if "discovery_report" in item]
-    assert next_report["message_id"] == second.communication_ref
-    assert next_report["correlation_ref"] == second.request_ref
-    if low_first_child_archive:
-        [feedback] = [row for row in actual_feedback if row.get("request_ref") == first.request_ref]
-        assert feedback["scoping_stop_reason"] == "SCOPING_INTERACTION_RECORD_FAILED"
-        assert feedback.get("communication_ref") is None and "discovery_report" not in feedback
-        failed_kind = "tool_outcome" if read_before_failure else "assistant_received"
-        [archive_denial] = [row for row in events(result, f"scoping_interaction_{failed_kind}")
-                           if row["delegation_id"] == first.delegation_id]
-        assert archive_denial["record"]["status"] == "RUN_LIMIT"
-        if read_before_failure:
-            [prior] = [row for row in events(result, "scoping_interaction_assistant_received")
-                       if row["delegation_id"] == first.delegation_id]
-            frame = model_debug.read_grouped_interaction_frame(
-                tmp_path / "p01.db.model_debug", result.case_id, children[0][0],
-                role="diagnosis.scoping", record_ref=prior["record"],
-            )
-            assert prior["record"]["record_bytes"] <= first_child_capacity
-            assert frame["payload"]["tool_calls"][0]["function"]["name"] == "observe"
-            with pytest.raises(ValueError):
-                model_debug.read_grouped_interaction_frame(
-                    tmp_path / "p01.db.model_debug", result.case_id, children[1][0],
-                    role="diagnosis.scoping", record_ref=prior["record"],
-                )
-    assert second.physical_reads == 1 and second.evidence_refs
-    assert ledger.used[BudgetResource.NETWORK_READ] == (2 if read_before_failure or not low_first_child_archive else 1)
-    assert all(first_marker not in json.dumps(wire) and second_marker not in json.dumps(wire)
-               for wire in wires["gda"])
-    assert len(events(result, "verification_report_delivered")) == 1
-    (tmp_path / "nested-archive-wires.json").write_text(json.dumps(dict(wires) | dict(child_wire), indent=2))
+    assert result.termination["reason_code"] == "GLOBAL_QUIESCENCE"
+    assert sorted(scopes.values()) == sorted(BYTES)
+    count = 2 if allow_first else 1
+    raw = sum(len(BYTES[name]) for name in BYTES if allow_first or name == SECOND)
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        ledger = tx.budget(CASE, "execution")[1]
+        assert ledger.used[Budget.ARCHIVE_SCAN_BYTES] == raw
+        assert ledger.used[Budget.MODEL_RAW_BYTES] == raw
+        assert ledger.used[Budget.EVIDENCE_ACCESS] == count
+        assert ledger.used.get(Budget.NETWORK_READ, 0) == 0
+        assert not ledger.reservations
+        spans = tx.spans(CASE)
+        assert {span.observation_id for span in spans} == (
+            set(BYTES) if allow_first else {SECOND}
+        )
+        assert all(scopes[span.retained_by] == span.observation_id for span in spans)
+        assert len({row["request_id"] for row in tx.diagnosis_events(CASE)
+                    if row["kind"] == "closed" and row["outcome"] == "REPORTED"}) == 3
+    assert all(BYTES[name].decode() not in json.dumps(wire) for name in BYTES for wire in wires
+               if scopes.get(wire["instance_handle"]) != name)

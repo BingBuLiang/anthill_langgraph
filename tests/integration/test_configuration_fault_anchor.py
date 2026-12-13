@@ -1,556 +1,444 @@
-"""R5b: actual native SDK, delivery, independent HVA report and SQLite response commit."""
+"""Configuration-anchor semantics through the actual Case, SQLite and SDK wire."""
 
 import json
+from collections import Counter
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
-from native_tool_fixture import stored_material
 import pytest
-from test_p3_s5_verification import events, recover, sdk_role, working_windows
-from test_p3_s5_verification import s5 as s5
+import test_runtime_evaluation as runtime
 
-from anthill.ctbench import CTBenchCase
-from anthill.ctbench.session import CONFIG_CAPTURE, SCOPED_CONFIG
+from anthill.case.records import CaseStatus
+from anthill.evidence.status import EvidenceOrigin
+from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
+from anthill.network.reads import ReadRequest
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.host.policy import HostPolicy
+from anthill.host.report_authority import evaluation_delivered
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
-DEVICE = "CORE_SW_01"
-PORT = "Vlanif120"
-SCOPE = f"interface {PORT}"
-STATE_CMD = "display vrrp verbose"
-INTENT = "The stated service design requires VRRP group 1 for VLAN 120."
-STATE = "VLAN 120 test: matching group 1 gateway advertisement missing; failover packets dropped.\n"
-MECHANISM = (
-    "VLAN 120 failover is interrupted at CORE_SW_01 because the required group 1 "
-    "is not configured on Vlanif120."
-)
-CONFIG = (
-    "#\ninterface Vlanif120\n ip address 192.0.2.2 255.255.255.0\n"
-    " vrrp vrid 10 virtual-ip 192.0.2.10\n"
-    "#\ninterface Vlanif121\n vrrp vrid 1 virtual-ip 198.51.100.1\n#\nreturn\n"
-)
-TARGET = {"match": "ENTRY_PREFIX", "tokens": ["vrrp", "vrid", "1"]}
-FAILED = {
-    "bad-locator-source": "CONFIGURATION_ANCHOR_WRONG_SOURCE",
-    "global-family-present": "CONFIGURATION_ANCHOR_TARGET_PRESENT",
-    "global-family-exact": "CONFIGURATION_ANCHOR_DESCRIPTOR_UNSUPPORTED",
-    "present": "CONFIGURATION_ANCHOR_TARGET_PRESENT",
-    "wrong-scope": "CONFIGURATION_ANCHOR_SCOPE_NOT_FOUND",
-    "no-ending": "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
-    "duplicate": "CONFIGURATION_ANCHOR_SCOPE_AMBIGUOUS",
-    "filtered": "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
-    "wrong-source": "CONFIGURATION_ANCHOR_WRONG_SOURCE",
-    "unknown-token": "CONFIGURATION_ANCHOR_DESCRIPTOR_UNSUPPORTED",
-    "other-port": "CONFIGURATION_ANCHOR_LOCATOR_MISMATCH",
-    "wrong-device": "CONFIGURATION_ANCHOR_DEVICE_MISMATCH",
-    "uncertain": "RCA_REPORT_NOT_SUPPORTED",
-    "refuted": "RCA_CONTESTED_MECHANISM",
-    "no-report": "RCA_REPORT_CITATION_REQUIRED",
-    "premise-report": "RCA_REPORT_PREMISE_ONLY",
-    "neighbor-scope": "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
-    "unsupported": "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
-    "proposed-row": "CONFIGURATION_ANCHOR_RANGE_MISMATCH",
-    "unrelated-row": "CONFIGURATION_ANCHOR_RANGE_MISMATCH",
-    "unknown-citation": "EVIDENCE_SPAN_NOT_FOUND",
-    "scope-truncated-origin": "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
-    "commit-invalidation": "REASONING_CONTEXT_CHANGED",
-}
+EPOCH = "fixture:config"
+OBS = "fixture-config"
+RAW = f"ev:{OBS}:raw-cli"
+CONFIG = b"vlan 10\ninterface EXAMPLE1\n description archive-label\n!\nend\n"
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    (
-        "missing", "global-family", "global-family-present", "global-family-exact",
-        "bad-locator-source",
-        "no-newline",
-        "unknown-syntax",
-        "delayed",
-        "present",
-        "wrong-scope",
-        "no-ending",
-        "duplicate",
-        "filtered",
-        "wrong-source",
-        "unknown-token",
-        "other-port",
-        "wrong-device",
-        "uncertain",
-        "refuted",
-        "no-report",
-        "scope-capture",
-        "neighbor-scope",
-        "unsupported",
-        "proposed-row",
-        "unrelated-row",
-        "incorrect",
-        "extraneous",
-        "global-ospf",
-        "global-vlan",
-        "global-equivalent",
-        "unknown-citation",
-        "correction",
-        "excerpt",
-        "scope-truncated-origin",
-        "folded",
-        "commit-invalidation",
-        "premise-report",
-        "vlan-list",
-    ),
-)
-async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
-    command = CONFIG_CAPTURE
-    config = CONFIG
-    if scenario == "no-newline":
-        config = "<core> display current-configuration\n" + CONFIG.rstrip()
-    if scenario == "unknown-syntax":
-        config = CONFIG.replace(" ip address", ' description "用户配置"\n ip address')
-    if scenario == "delayed":
-        from datetime import datetime, timedelta
-
-        from anthill.reasoning import epistemic_recovery
-        from anthill.host import verification
-        from anthill.host import read_coordinator
-        from anthill.host import report_authority
-
-        class Later(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return datetime.now(tz) + timedelta(days=2)
-
-        for module in (epistemic_recovery, read_coordinator, report_authority, verification):
-            monkeypatch.setattr(module, "datetime", Later)
-    if scenario == "present":
-        config = config.replace("vrid 10", "vrid 1")
-    if scenario == "duplicate":
-        config = config.replace("Vlanif121", PORT)
-    if scenario in {"no-ending", "scope-truncated-origin"}:
-        config = config.removesuffix("return\n")
-    if scenario == "unsupported":
-        config = config.replace("vrrp vrid 10", "description <redacted>\n vrrp vrid 10")
-    if scenario == "filtered":
-        command += " | include vrrp"
-    if scenario in {"scope-capture", "neighbor-scope", "scope-truncated-origin"}:
-        command = SCOPED_CONFIG
-    if scenario == "global-equivalent":
-        config = "vlan batch 100 to 140\n" + config
-    if scenario == "excerpt":
-        config = config.replace(
-            "return\n",
-            "interface GigabitEthernet1/0/0\n"
-            + " description synthetic appendix text\n" * 250
-            + "#\nreturn\n",
-        )
-    if scenario == "vlan-list":
-        config = config.replace(
-            " vrrp vrid 10 virtual-ip 192.0.2.10", " port trunk allow-pass vlan 100 110"
-        )
-    # Independent explicit probe or task design is part of this synthetic fixture,
-    # never retrieved from a real device or from a benchmark's answer.
-    if scenario.startswith("global-family"):
-        intent = "The service requires a configured static route."
-        state_text = "The static routing deployment check failed."
-        if scenario == "global-family-present":
-            config = "ip route-static 192.0.2.0 24 198.51.100.2\n" + config
-    elif scenario == "global-ospf":
-        intent = "VLAN 120 requires explicit local OSPF process 1."
-        state_text = "Fault injection: OSPF process 1 absent; required adjacency unavailable.\n"
-    elif scenario in {"global-vlan", "global-equivalent"}:
-        intent = "Deployment controls require a standalone explicit VLAN 120 entry."
-        state_text = "Deployment rejected absent standalone VLAN 120 declaration.\n"
-    elif scenario == "vlan-list":
-        intent = "The VLAN 120 trunk design requires a standalone explicit allowance for VLAN 120."
-        state_text = "Tagged VLAN 120 test frame dropped at trunk ingress admission.\n"
-    elif scenario in {"incorrect", "extraneous"}:
-        intent = "The VLAN 120 interface must not have IP address 192.0.2.2."
-        state_text = "VLAN 120 capture: 192.0.2.2 conflicts with primary; packets drop.\n"
-    else:
-        intent, state_text = INTENT, STATE
-    if scenario == "uncertain":
-        state_text = "No matched traffic or failover outcome was collected.\n"
-    if scenario == "refuted":
-        state_text = "Matched failover traffic succeeded via the independently configured peer.\n"
-
-    mechanism = (
-        MECHANISM
-        if intent == INTENT
-        else (f"The explicit VLAN 120 deployment requirement is violated at {DEVICE}; "
-              "service is blocked.")
+def captured_config(store, data, *, command="show running-config", complete=True):
+    case = runtime.CASE
+    now = datetime.now(UTC)
+    digest = store.raw_outputs(case).put(data)
+    source = RawOutputRef(
+        stream="stdout",
+        digest=digest,
+        captured_bytes=len(data),
+        capture_complete=complete,
+        truncated=complete is False,
     )
-    source_cmd = CONFIG_CAPTURE if command == SCOPED_CONFIG else command
-    fixture = s5.Fixture(
-        case=CTBenchCase(
-            1,
-            f"scenario:r5b:{scenario}",
-            f"The client cannot reach 192.0.2.1 through CORE_SW_01. {intent}\n"
-            "Route fault output format: fault node;destination IP;fault root cause. "
-            "Fault root causes include: (1) configuration anomaly. "
-            "If multiple faults exist, report each one.\n"
-            "Port fault output format: fault node;fault port;fault root cause. "
-            "Fault root causes include: (1) port anomaly. "
-            "If multiple faults exist, report each one.",
-        ),
-        actions=(
-            {"device": DEVICE, "command": command, "purpose": "Read original configuration."},
-        ),
-        replies={
-            (DEVICE, cmd): json.dumps(
-                {
-                    "device_name": DEVICE,
-                    "command_executed": cmd,
-                    "status": "success",
-                    "result": text,
-                }
-            ).encode()
-            for cmd, text in ((source_cmd, config), (STATE_CMD, state_text))
-        },
-        catalog={DEVICE: (command, STATE_CMD)},
-        candidate={
-            "hypotheses": [{"mechanism": mechanism, "rationale": intent, "fault_targets": [DEVICE]}]
-        },
-        goal={
-            "coverage": "premise" if scenario == "premise-report" else "full_mechanism",
-            "purpose": "challenge",
-            "focus_devices": [DEVICE],
-            "question": "Was the group 1 advertisement observed?"
-            if scenario == "premise-report"
-            else "Does the independently sampled behavior establish the mechanism?",
-            "rationale": "Check actual service behavior against the stated design.",
-        },
-        handoff={
-            "sufficiency": "PARTIAL",
-            "summary": "Original configuration collected.",
-            "unresolved": ["Independent service observations required."],
-        },
-        label=f"R5b {scenario}",
+    request = ReadRequest(
+        case_id=case,
+        request_id="gather",
+        device="EXAMPLE",
+        operation="READ_CLI",
+        args={"command": command},
     )
-    observed = {}
-    exceptions = []
-    if scenario == "folded":
-        from anthill.workbench import working_set
+    with store.transaction() as tx:
+        tx.append_observation(
+            ObservationRecord(
+                case_id=case,
+                observation_id=OBS,
+                request_id=request.request_id,
+                device="EXAMPLE",
+                operation=request.operation,
+                request=request,
+                status="SUCCEEDED",
+                collected_at=now,
+                raw_archive_status="AVAILABLE",
+                raw_output_refs=(source,),
+                payload={
+                    "source": "CTBENCH_STATIC_REPLAY",
+                    "executed_command": command,
+                    "config_epoch": EPOCH,
+                },
+                truncated=complete is False,
+            )
+        )
+        tx.append_evidence(
+            EvidenceRecord(
+                case_id=case,
+                observation_id=OBS,
+                evidence_id=RAW,
+                subject_key="config/capture",
+                origin=EvidenceOrigin.EXPLICIT_CONFIG,
+                fact={"kind": "raw_cli"},
+                coverage=Coverage(
+                    domain="fixture/archive", completeness="COMPLETE", negative_proof="OPEN_WORLD"
+                ),
+                version=VersionAnchor(config_epoch=EPOCH, observed_at=now),
+                parser_version="fixture",
+            )
+        )
 
-        select = working_set.select_working_set
 
-        def exclude_from_current_view(access, feedbacks, **kwargs):
-            if access.actor.startswith("diagnosis.general:") and "omit_from_wire" in observed:
-                # Simulate turn-capacity pressure at the existing selection gate. Real receipts,
-                # span resolver, request assembly and commit all remain on the production path.
-                prior = kwargs.get("fits", lambda _: True)
-                excluded = stored_material(access.store, access.case().case_id)[observed["omit_from_wire"]]
-                kwargs["fits"] = lambda windows: (
-                    all(row["observation_id"] != excluded for row in windows)
-                    and prior(windows)
-                )
-            return select(access, feedbacks, **kwargs)
+async def runtime_anchor(
+    store,
+    monkeypatch,
+    *,
+    data=CONFIG,
+    command="show running-config",
+    complete=True,
+    alter=None,
+    windows=None,
+    transition=None,
+    correct=None,
+):
+    app_class = runtime.VerificationCaseApplication
 
-        monkeypatch.setattr(working_set, "select_working_set", exclude_from_current_view)
-    if scenario == "commit-invalidation":
-        from anthill.case import results
+    def app(**kwargs):
+        kwargs["environment"].snapshot = SimpleNamespace(config_epoch=EPOCH, state_epoch=None)
+        kwargs["host_policy"] = HostPolicy(
+            readable_devices=frozenset({"EXAMPLE"}), allowed_operations=frozenset({"READ_CLI"})
+        )
+        return app_class(**kwargs, allow_model_raw_output=True)
 
-        admit = results.admit_response
+    monkeypatch.setattr(runtime, "VerificationCaseApplication", app)
+    counts = Counter()
+    refs = {}
+    spans = []
 
-        def invalidate_after_gate(projector, *args, **kwargs):
-            candidate, issue = admit(projector, *args, **kwargs)
-            if candidate and candidate.diagnostic_decision == "complete":
-                source = next(iter(candidate.anchor_bindings.values()))
-                with projector.session.store.transaction() as tx:
-                    tx.mark_evidence_invalid(
-                        projector.session.case.case_id,
-                        source.evidence_id,
-                        "synthetic concurrent config invalidation",
+    def request_window(bounds=None):
+        arguments = {"observation_ids": [OBS]}
+        if bounds is not None:
+            arguments["byte_range"] = bounds
+        return "restore_evidence", arguments
+
+    def respond(ctx):
+        capability = ctx["capability"]
+        counts[capability] += 1
+        n = counts[capability]
+        feedback = ctx["workbench"]["feedback"]
+        if capability == runtime.HVA:
+            if n == 1:
+                return [request_window()]
+            if n == 2:
+                assert feedback[0]["outcome"] == "EXECUTED", feedback
+                source = feedback[0]["result"]["material_ref"]
+                return [
+                    (
+                        "evaluate_independently",
+                        {
+                            "target_ref": refs["hypothesis"],
+                            "coverage": "FULL_MECHANISM",
+                            "verdict": "SUPPORTED",
+                            "references": [source],
+                            "content": "The archived configuration supports the stated mechanism.",
+                        },
                     )
-            return candidate, issue
+                ]
+            if n == 3:
+                assert feedback[0]["outcome"] == "EXECUTED", feedback
+                ref = refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
+                return [
+                    (
+                        "report",
+                        {"content": "Independent archival review complete.", "references": [ref]},
+                    )
+                ]
+            raise AssertionError(feedback)
 
-        monkeypatch.setattr(results, "admit_response", invalidate_after_gate)
-
-    def checked(fn):
-        def validate(*args):
-            try:
-                return fn(*args)
-            except Exception as exc:
-                exceptions.append(exc)
-                raise
-
-        return validate
-
-    def hva(turn, payload, menu):
-        if turn == 1:
+        assert capability == runtime.GDA
+        if n == 1:
+            captured_config(store, data, command=command, complete=complete)
             return [
                 (
-                    "observe",
+                    "propose_hypotheses",
                     {
-                        "device": DEVICE,
-                        "command": STATE_CMD,
-                        "purpose": "Check the corresponding sampled service behavior.",
+                        "hypotheses": [
+                            {
+                                "mechanism": "An explicit configuration problem explains the task.",
+                                "rationale": "An exact capture can test this mechanism.",
+                                "fault_targets": ["EXAMPLE"],
+                            }
+                        ]
+                    },
+                ),
+                *(request_window(bounds) for bounds in windows or [None]),
+            ]
+        if n == 2:
+            assert all(e["outcome"] == "EXECUTED" for e in feedback), feedback
+            refs["hypothesis"] = feedback[0]["result"]["hypotheses"][0]
+            spans.extend(row["result"]["material_ref"] for row in feedback[1:])
+            return [
+                (
+                    "request",
+                    {
+                        "receiver": runtime.HVA,
+                        "content": "Review the configuration.",
+                        "references": [refs["hypothesis"]],
+                    },
+                ),
+                runtime.WAIT,
+            ]
+        if n == 3 or n == 5 and correct is not None:
+            assert spans and refs["evaluation"]
+            anchor = {
+                "device": "EXAMPLE",
+                "kind": "CONFIGURATION",
+                "fault_kind": "MISSING",
+                "object": "global",
+                "entry": None,
+                "evidence": spans[0],
+                "expected_spec": {"match": "EXACT_ENTRY", "tokens": ["vlan", "120"]},
+            }
+            anchor.update((alter if n == 3 else correct) or {})
+            return [
+                (
+                    "propose_result",
+                    {
+                        "kind": "CONCLUDE",
+                        "summary": "Configuration caused the recorded problem.",
+                        "selected": [
+                            {
+                                "hypothesis": refs["hypothesis"],
+                                "evaluations": [refs["evaluation"]],
+                                "anchor": anchor,
+                            }
+                        ],
+                        "basis": [spans[0]],
+                        "explained_symptoms": ["The recorded operation was blocked."],
                     },
                 )
             ]
-        assert turn == 2 and "report" in menu
-        [window] = working_windows(payload, STATE_CMD)
-        assert window["text"] == state_text
-        observed["state"] = window["evidence_ref"]
-        status = {"uncertain": "PROVISIONAL", "refuted": "REFUTED"}.get(scenario, "SUPPORTED")
-        # Negative location controls purposely allow a supported report to coexist with
-        # unsuitable anchor material. The report alone cannot provide localization.
-        return [
-            (
-                "report",
-                {
-                    "status": status,
-                    "rationale": f"{intent} {state_text}".strip(),
-                    "basis_refs": [window["evidence_ref"]],
-                    "unresolved": ["Actual failure contribution has not been observed."]
-                    if status == "PROVISIONAL"
-                    else [],
-                },
-            )
-        ]
-
-    def gda(turn, payload, menu):
-        assert "respond" in menu
-        if turn == 3:
-            available = working_windows(payload, command)
-            assert available
-            window = available[0]
-            observed["span"] = window["evidence_ref"]
-            if scenario == "excerpt":
-                assert len(window["text"].encode()) < len(config.encode())
-            [hyp] = payload["context_pack"]["epistemic_state"]["hypotheses"]
-            observed["hyp"] = hyp["version_ref"]
-            report = payload["feedback"]
-            observed["report"] = report["report_ref"]
-            if scenario == "folded":
-                observed["omit_from_wire"] = window["ref"]
-                return [
-                    (
-                        "relate",
-                        {
-                            "relations": [
-                                {
-                                    "source_ref": observed["span"],
-                                    "target_ref": observed["hyp"],
-                                    "relation": "GROUNDS",
-                                    "reason": "The capture identifies the interface.",
-                                }
-                            ]
-                        },
-                    )
-                ]
-        elif turn == 4 and scenario == "folded":
-            assert not working_windows(payload, command)
-        elif turn == 4:
-            issue = payload["admission_feedback"]
-            codes = {issue["code"], *(entry["code"] for entry in issue.get("errors", []))}
-            assert (
-                FAILED[scenario]
-                if scenario != "correction"
-                else "CONFIGURATION_ANCHOR_WRONG_SOURCE"
-            ) in codes
-            if scenario == "wrong-scope":
-                assert "parent view" in issue["reason"]
-            if scenario == "no-report":
-                assert observed["report"] in issue["reason"]
-                assert issue["errors"][0]["responsibility"] == "AGENT"
-            if scenario == "bad-locator-source":
-                assert ("selected[0].anchor.destination", "CTBENCH_ANSWER_FIELDS") in {
-                    (row["field"], row["code"]) for row in issue["errors"]
-                }
-            observed["feedback"] = issue
-            if scenario != "correction":
-                return [
-                    (
-                        "respond",
-                        {
-                            "decision": "partial",
-                            "summary": "The primary configuration "
-                            "location or causal conclusion could not be established.",
-                            "basis": [
-                                working_windows(payload, STATE_CMD)[0]["evidence_ref"]
-                                if scenario == "commit-invalidation"
-                                else observed["span"]
-                            ],
-                            "unresolved": ["Configuration location or corroboration unverified."],
-                        },
-                    )
-                ]
-        else:
-            pytest.fail(f"Unexpected GDA turn {turn}")
-
-        anchor = {
-            "kind": "CONFIGURATION",
-            "fault_kind": "MISSING",
-            "device": DEVICE,
-            "object": SCOPE,
-            "entry": None,
-            "expected_spec": TARGET,
-            "evidence": observed["span"],
-            "fault_reason": "configuration anomaly",
-            "destination": "192.0.2.1",
-        }
-        if scenario in {"wrong-source", "bad-locator-source"} or (scenario == "correction" and turn == 3):
-            [state] = working_windows(payload, STATE_CMD)
-            anchor["evidence"] = state["evidence_ref"]
-            if scenario == "bad-locator-source":
-                anchor["destination"] = "192.0.2.0/24"
-        if scenario == "wrong-scope":
-            anchor["object"] = "interface Vlanif999"
-        if scenario == "neighbor-scope":
-            anchor["object"] = "interface Vlanif121"
-        if scenario.startswith("global-family"):
-            anchor.update(object="global", expected_spec={
-                "match": "EXACT_ENTRY" if scenario.endswith("exact") else "ENTRY_PREFIX",
-                "tokens": ["ip", "route-static"],
-            })
-        if scenario == "unknown-token":
-            anchor["expected_spec"] = {"match": "ENTRY_PREFIX", "tokens": ["vrrp", "vrid"]}
-        if scenario == "wrong-device":
-            anchor["device"] = "CORE_SW_99"
-        if scenario == "other-port":
-            anchor["fault_port"] = "Vlanif121"
-        if scenario == "unknown-citation":
-            anchor["evidence"] = "span:never-delivered"
-        if scenario in {"global-ospf", "global-vlan", "global-equivalent"}:
-            tokens = ["ospf", "1"] if scenario == "global-ospf" else ["vlan", "120"]
-            anchor.update(object="global", expected_spec={"match": "EXACT_ENTRY", "tokens": tokens})
-        if scenario == "vlan-list":
-            anchor["expected_spec"] = {
-                "match": "EXACT_ENTRY",
-                "tokens": ["port", "trunk", "allow-pass", "vlan", "120"],
-            }
-        if scenario in {"incorrect", "extraneous", "proposed-row", "unrelated-row"}:
-            entry = "ip address 192.0.2.2 255.255.255.0"
-            if scenario == "proposed-row":
-                entry = "No vrrp vrid 1"
-            if scenario == "unrelated-row":
-                entry = "vrrp vrid 1 virtual-ip 198.51.100.1"
-            anchor.update(
-                fault_kind="EXTRANEOUS" if scenario == "extraneous" else "INCORRECT",
-                entry=entry,
-                expected_spec=None,
-            )
-        return [
-            (
-                "respond",
-                {
-                    "decision": "complete",
-                    "summary": mechanism,
-                    "selected": [
-                        {
-                            "hypothesis": observed["hyp"],
-                            "reports": [] if scenario == "no-report" else [observed["report"]],
-                            "anchor": anchor,
-                        }
-                    ],
-                    "basis": [observed["span"]],
-                    "explained_symptoms": [mechanism],
-                },
-            )
-        ]
-
-    directory = tmp_path / scenario
-    result, store = await s5.run(
-        fixture,
-        directory,
-        calls=4,
-        live=False,
-        offline_hva=checked(hva),
-        offline_gda=checked(gda),
-    )
-    if exceptions:
-        raise exceptions[0]
-    [report] = events(result, "verification_report")
-    [delivery] = events(result, "verification_report_delivered")
-    assert report["report_ref"] == delivery["report_ref"] == observed["report"]
-    assert not report.get("claims")
-    assert (
-        len(
-            [
-                event
-                for event in events(result, "diagnosis_turn")
-                if event.get("diagnostic_decision")
+        if n == 4 or n == 6 and correct is not None:
+            assert feedback[0]["outcome"] == "EXECUTED", feedback
+            if transition and n == 4:
+                with store.transaction() as tx:
+                    transition(tx)
+            return [
+                (
+                    "finish",
+                    {
+                        "content": "End using the configuration source and evaluation.",
+                        "references": [feedback[0]["result"], refs["evaluation"]],
+                    },
+                ),
+                runtime.WAIT,
             ]
-        )
-        == 1
-    )
-    assert result.termination["verification_budget_used"]["NETWORK_READ"] == 2
-    with store.transaction(write=False) as tx:
-        assert len(tx.observations(result.case_id)) == 2
-        committed = tx.get(result.case_id).diagnosis_result
-        assert committed == result.diagnosis_result
-    if scenario in FAILED:
-        assert observed["feedback"]["committed"] is False
-        assert result.diagnostic_decision == "partial"
-        assert not committed.anchor_bindings
-        return
+        return [runtime.WAIT]
 
-    assert result.diagnostic_decision == "complete"
-    [anchor] = committed.proposal.anchors
-    [binding] = committed.anchor_bindings.values()
-    assert binding.span.span_id == stored_material(store, result.case_id)[observed["span"]]
-    assert binding.citation_receipt_ids
-    assert not binding.claims
-    if scenario in {"incorrect", "extraneous"}:
-        assert binding.anchor_entry == "ip address 192.0.2.2 255.255.255.0"
-        assert binding.fault_kind == scenario.upper()
-        assert not binding.scope_range
-    else:
-        assert anchor.fault_kind == binding.fault_kind == "MISSING"
-        assert anchor.expected_spec == binding.expected_spec
-        assert binding.anchor_entry is None
-        assert binding.scope_range is not None
-        start, end = binding.scope_range
-        if scenario == "excerpt":
-            assert len(binding.citation_receipt_ids) >= 2
-        else:
-            assert binding.span.start_byte <= start < end <= binding.span.end_byte
-        assert "Explicit " in anchor.localization
-        assert binding.anchor_object == ("global" if scenario.startswith("global") else SCOPE)
-        assert not committed.configuration_sources
-        with store.transaction(write=False) as tx:
-            archived = tx.get(result.case_id)
-        raw = store.read_raw_output(
-            archived, binding.observation_id, "stdout", byte_range=binding.scope_range
-        )
-        if scenario.startswith("global") or scenario == "unknown-syntax":
-            assert raw.data == config.encode()
-        else:
-            assert raw.data.startswith(SCOPE.encode())
-            assert b"Vlanif121" not in raw.data
-        assert "write" not in anchor.model_dump() and "repair" not in anchor.model_dump()
-        rebuilt = await recover(s5, fixture, result, store)
-        assert rebuilt["diagnosis_result"] == committed.model_dump(mode="json")
-        assert rebuilt["historical_rendered_answer"] == result.rendered_answer
-        if scenario == "delayed":
-            [audit] = rebuilt["current_epistemic"]["verification_reports"]
-            assert audit["eligible_for_rca"] and audit["delivered"]
-            from anthill.case.application import VerificationCaseApplication
-            from anthill.evidence.epochs import ContextEpochs
-            from anthill.ctbench.session import CTBenchEnvironment
-            from anthill.network.capabilities import CapabilityRegistry
-
-            app = VerificationCaseApplication(
-                environment=CTBenchEnvironment(s5.StaticReplay(fixture.replies)),
-                domain_store=store, capabilities=CapabilityRegistry(()), allow_model_raw_output=True,
-            )
-            other = await app.recover_diagnosis(
-                result.case_id, current_epochs=ContextEpochs(config_epoch="new", state_epoch="new"),
-            )
-            [stale] = other["current_epistemic"]["verification_reports"]
-            assert stale["delivered"] and not stale["eligible_for_rca"]
-    if scenario == "correction":
-        decisions = []
-        for path in sorted((directory / "sdk").glob("*-response.json")):
-            body = json.loads(path.read_bytes())["body"]
-            for call in body["choices"][0]["message"].get("tool_calls", []):
-                if call["function"]["name"] == "respond":
-                    decisions.append((call["id"], json.loads(call["function"]["arguments"])))
-        assert len(decisions) == 2 and decisions[0][0] != decisions[1][0]
-        before, after = [row["selected"][0]["anchor"] for _, row in decisions]
-        assert before["evidence"] != after["evidence"]
-        assert before | {"evidence": after["evidence"]} == after
+    result, wires = await runtime.diagnose(store, monkeypatch, respond)
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        log = tx.diagnosis_events(runtime.CASE)
+        root = tx.execution(runtime.CASE)[0]
         assert any(
-            "WRONG_SOURCE" in row.get("content", "")
-            for wire, _ in sdk_role(directory, "# General Diagnosis Agent")
-            for row in wire["messages"]
-            if row["role"] == "tool"
+            evaluation_delivered(tx, runtime.CASE, root, ref) for ref in [refs["evaluation"]]
         )
+        assert tx.get(runtime.CASE).diagnosis_result == result.diagnosis_result
+        outcomes = [e for e in log if e["kind"] == "action" and e["name"] == "finish"]
+    assert len(wires) >= 7
+    return result, outcomes, spans
+
+
+@pytest.mark.parametrize(
+    "data,alter,command,complete,windows,error",
+    [
+        (CONFIG, {}, "show running-config", True, None, None),
+        (CONFIG, {}, "show running-config", True, [[0, 10], [10, len(CONFIG)]], None),
+        (
+            CONFIG,
+            {},
+            "show running-config",
+            True,
+            [[0, 10]],
+            "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
+        ),
+        (
+            CONFIG,
+            {},
+            "show running-config",
+            True,
+            [[0, 10], [11, len(CONFIG)]],
+            "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
+        ),
+        (
+            CONFIG + b"vlan 120\nend\n",
+            {},
+            "show running-config",
+            True,
+            None,
+            "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
+        ),
+        (
+            b"vlan 120\nend\n",
+            {},
+            "show running-config",
+            True,
+            None,
+            "CONFIGURATION_ANCHOR_TARGET_PRESENT",
+        ),
+        (CONFIG.removesuffix(b"\n"), {}, "show running-config", True, None, None),
+        (
+            CONFIG.removesuffix(b"end\n"),
+            {},
+            "show running-config",
+            True,
+            None,
+            "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
+        ),
+        (CONFIG, {}, "show running-config", False, None, "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE"),
+        (
+            CONFIG,
+            {},
+            "show running-config | include vlan",
+            True,
+            None,
+            "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
+        ),
+        (
+            CONFIG,
+            {"object": "interface OTHER"},
+            "show running-config",
+            True,
+            None,
+            "CONFIGURATION_ANCHOR_SCOPE_NOT_FOUND",
+        ),
+        (
+            CONFIG,
+            {"object": "interface EXAMPLE1", "fault_port": "OTHER"},
+            "show running-config",
+            True,
+            None,
+            "CONFIGURATION_ANCHOR_LOCATOR_MISMATCH",
+        ),
+        (
+            CONFIG,
+            {
+                "fault_kind": "INCORRECT",
+                "entry": "description archive-label",
+                "expected_spec": None,
+                "object": "interface EXAMPLE1",
+            },
+            "show running-config",
+            True,
+            None,
+            None,
+        ),
+        (
+            CONFIG,
+            {
+                "fault_kind": "EXTRANEOUS",
+                "entry": "description archive-label",
+                "expected_spec": None,
+                "object": "interface EXAMPLE1",
+            },
+            "show running-config",
+            True,
+            None,
+            None,
+        ),
+        (
+            CONFIG,
+            {
+                "fault_kind": "INCORRECT",
+                "entry": "description invented",
+                "expected_spec": None,
+                "object": "interface EXAMPLE1",
+            },
+            "show running-config",
+            True,
+            None,
+            "CONFIGURATION_ANCHOR_RANGE_MISMATCH",
+        ),
+        (
+            CONFIG,
+            {"expected_spec": {"match": "EXACT_ENTRY", "tokens": ["ospf", "1"]}},
+            "show running-config",
+            True,
+            None,
+            None,
+        ),
+        (
+            CONFIG,
+            {"expected_spec": {"match": "EXACT_ENTRY", "tokens": ["vlan", "10"]}},
+            "show running-config",
+            True,
+            None,
+            "CONFIGURATION_ANCHOR_TARGET_PRESENT",
+        ),
+        (
+            CONFIG,
+            {"expected_spec": {"match": "EXACT_ENTRY", "tokens": ["vlan", "unknown"]}},
+            "show running-config",
+            True,
+            None,
+            "CONFIGURATION_ANCHOR_DESCRIPTOR_UNSUPPORTED",
+        ),
+        (
+            b"ip route 192.0.2.0/24 Null0\nend\n",
+            {"expected_spec": {"match": "ENTRY_PREFIX", "tokens": ["ip", "route"]}},
+            "show running-config",
+            True,
+            None,
+            "CONFIGURATION_ANCHOR_TARGET_PRESENT",
+        ),
+        (
+            CONFIG,
+            {"expected_spec": {"match": "ENTRY_PREFIX", "tokens": ["ip", "route"]}},
+            "show running-config",
+            True,
+            None,
+            None,
+        ),
+        (
+            b"<fixture>display current-configuration\n#\nsysname fixture\n#\nreturn\n<fixture>",
+            {},
+            "display current-configuration",
+            True,
+            None,
+            None,
+        ),
+        (
+            b"<fixture>display current-configuration\n#\nsysname fixture\n#\n<fixture>",
+            {},
+            "display current-configuration",
+            True,
+            None,
+            "CONFIGURATION_ANCHOR_SCOPE_INCOMPLETE",
+        ),
+        (
+            CONFIG,
+            {"evidence": "ev:another-case:raw-cli"},
+            "show running-config",
+            True,
+            None,
+            "DIAGNOSIS_BASIS_NOT_DELIVERED",
+        ),
+    ],
+)
+async def test_native_configuration_anchor(
+    tmp_path, monkeypatch, data, alter, command, complete, windows, error
+):
+    store = SQLiteDomainStore(tmp_path / "anchor.db")
+    result, [outcome], spans = await runtime_anchor(
+        store,
+        monkeypatch,
+        data=data,
+        alter=alter,
+        command=command,
+        complete=complete,
+        windows=windows,
+    )
+    if error:
+        assert outcome["reason_code"] == error
+        assert result.status == CaseStatus.STOPPED and result.diagnosis_result is None
+    else:
+        assert outcome["outcome"] == "ACCEPTED", outcome
+        assert result.status == CaseStatus.COMPLETED
+        [binding] = result.diagnosis_result.anchor_bindings.values()
+        assert binding.fault_kind == (alter.get("fault_kind") or "MISSING")
+        assert binding.span.span_id == spans[0]
+        assert binding.stdout_digest == sha256(data).hexdigest()
 
 
 def test_original_q37_anchor_calls_remain_immutable():

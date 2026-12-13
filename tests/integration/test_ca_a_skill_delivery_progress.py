@@ -1,158 +1,98 @@
-"""Isolate Skill load, delivery, and network progress in the Scoping SDK loop."""
+"""Legitimate Skill loads and malformed actions on actual native Runtime wires."""
 
-import json
+from types import SimpleNamespace
 
 import pytest
-import test_runtime_p01 as runtime
-from test_r1_multihop_integration import SEED, TRANSIT, _checked_wire, _environment, _observe
 
-from anthill.workbench.projection import material_ranges
-from anthill.host.scoping_budget import ScopingLimits
-from anthill.network.reads import READ_CLI
-from anthill.host.structured import model_delivery
-from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+from anthill.case.records import CaseStatus
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
+from test_runtime_evaluation import CASE, GDA, WAIT, OfflineEnvironment, diagnose
+
+SCOPING = "diagnosis.scoping"
 SKILL = "diagnostic.l3_reachability"
-OTHER = ("diagnostic.arp_nd", "diagnostic.interface_address")
-QUERY = ("explore", {"mode": "FIND_ADDRESS", "address": "192.0.2.1"})
-HANDOFF = ("handoff", {
-    "handoff_readiness": "PARTIAL",
-    "unresolved_premises": [{
-        "premise": "The gateway owner remains unknown.",
-        "impact_on_diagnosis": "A local interface address does not identify the gateway.",
-    }],
-})
 
 
-def load(skill=SKILL):
-    return "learn", {"skill_id": skill}
+class AdvisoryEnvironment(OfflineEnvironment):
+    def gateway(self, **kwargs):
+        # Skill catalog applicability needs deployed platform metadata, not a physical read.
+        return SimpleNamespace(device_platforms={"EXAMPLE": "frr"})
 
 
-@pytest.mark.parametrize(
-    "branch", ["structure", "repeat", "catalog-omitted", "distinct", "last-call"],
-)
-async def test_scoping_skill_delivery_and_progress(branch, tmp_path, monkeypatch):
-    peer = TRANSIT[0]
-    env = _environment({SEED: "Interface eth0 reports 198.51.100.2/24.\n", peer: "Unused.\n"})
-    monkeypatch.setattr(runtime, "LabEnvironment", lambda **_: env)
-    if branch == "catalog-omitted":
-        propose = OpenAIStructuredModel._propose_once
+@pytest.mark.parametrize("kind", ["catalog", "load", "repeated"])
+async def test_scoping_skill_information_is_available_without_forcing_an_action(kind, tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "skills.db")
+    turns = 0
+    query = ("load_skill", {"query": "reachability"})
+    load = ("load_skill", {"skill_id": SKILL})
 
-        async def force_capacity(self, *args, **kwargs):
-            delivery = model_delivery.get()
-            if delivery is None:
-                return await propose(self, *args, **kwargs)
-            prepare = delivery.prepare
+    def respond(context):
+        nonlocal turns
+        turns += 1
+        assert context["capability"] == SCOPING
+        if turns == 1:
+            return [query] if kind == "catalog" else [load]
+        if turns == 2:
+            [first] = context["workbench"]["feedback"]
+            result = first["result"]
+            assert first["outcome"] == "EXECUTED"
+            if kind == "catalog":
+                assert result["status"] == "CATALOG_SEARCHED"
+                assert any(item["skill_id"] == SKILL for item in result["matching_skills"])
+            else:
+                assert result["status"] == "LOADED"
+                assert any(item["skill_id"] == SKILL and item["content"]
+                           for item in result["knowledge_slices"])
+            if kind == "repeated":
+                return [load]
+        if kind == "repeated" and turns == 3:
+            [second] = context["workbench"]["feedback"]
+            assert second["result"]["status"] == "REUSED"
+        return [WAIT]
 
-            def compact(wire, fits):
-                def fits_without_body(candidate):
-                    pack = json.loads(candidate[-1]["content"])["context_pack"]
-                    return not pack.get("knowledge_slices") and fits(candidate)
-
-                return prepare(wire, fits_without_body)
-
-            delivery.prepare = compact
-            try:
-                return await propose(self, *args, **kwargs)
-            finally:
-                delivery.prepare = prepare
-
-        monkeypatch.setattr(OpenAIStructuredModel, "_propose_once", force_capacity)
-
-    scripts = {
-        "structure": [load(), None, HANDOFF],
-        "repeat": [load(), load(), load(), load(), load(), HANDOFF],
-        "catalog-omitted": [("learn", {"query": "reachability"}), load(), QUERY, HANDOFF],
-        "distinct": [load(), *(load(skill) for skill in OTHER), QUERY, QUERY, QUERY, QUERY, HANDOFF],
-        "last-call": [load(), HANDOFF],
-    }
-    sent = []
-
-    def provider(_, payload):
-        sent.append(payload)
-        turn = len(sent)
-        if turn == 1:
-            return runtime.tools_reply(*_observe(SEED))
-        response = scripts[branch][turn - 2]
-        if response is None:
-            [window] = material_ranges(payload)
-            assert payload["context_pack"]["knowledge_slices"][0]["skill_id"] == SKILL
-            assert "final_instruction" not in payload
-            return runtime.tools_reply("structure_update", {"assertions": [{
-                "subject": f"{SEED} interface eth0",
-                "basis_refs": [window["source_ref"]],
-            }]})
-        return runtime.tools_reply(*response)
-
-    mock, errors = _checked_wire(provider, tmp_path)
-    result, _ = await runtime.run_case(
-        tmp_path, monkeypatch, mock, operations={READ_CLI}, devices=(SEED, peer),
-        scoping_limits=ScopingLimits(max_calls=3 if branch == "last-call" else 10, case_reserve=()),
-        scoping_only=True,
+    result, _ = await diagnose(
+        store, monkeypatch, respond, environment=AdvisoryEnvironment(), root=SCOPING,
     )
-    if errors:
-        raise errors[0]
-    assert len(sent) == 1 + len(scripts[branch])
-    loads = runtime.events(result, "skill_loaded")
-    delivered = runtime.events(result, "scoping_knowledge_delivered")
-    [handoff] = runtime.events(result, "scoping_result")
-    assert handoff["physical_reads"] == 1
-    pack = sent[-1]["context_pack"]
-    if branch == "catalog-omitted":
-        [catalog] = runtime.events(result, "skill_discovered")
-        assert catalog["matches"] > 0
-        assert {row["status"] for row in loads} == {"LOADED"}
-        assert not any(item["context_pack"].get("knowledge_slices") for item in sent)
-        assert not delivered
-    elif branch == "structure":
-        assert len(delivered) == 1 and handoff["handoff_mode"] == "AUTONOMOUS_RETURN"
-    elif branch == "last-call":
-        assert len(delivered) == 1 and pack["knowledge_slices"][0]["skill_id"] == SKILL
-        assert handoff["return_trigger"] == "MODEL_BUDGET" and handoff["model_calls"] == 3
-    else:
-        assert not handoff.get("return_trigger")
-        if branch == "repeat":
-            assert len(delivered) == 1
-            assert [row["status"] for row in loads] == ["LOADED", "REUSED", "REUSED", "REUSED", "REUSED"]
-        else:
-            assert len(delivered) == 3
+    assert result.status is CaseStatus.STOPPED
+    with store.transaction(write=False) as tx:
+        assert not tx.observations(CASE)
+        loaded = [event for event in tx.diagnosis_events(CASE) if event["kind"] == "skill_loaded"]
+        assert len(loaded) == (0 if kind == "catalog" else 1)
 
 
-@pytest.mark.asyncio
-async def test_repeated_invalid_discovery_leaves_reads_and_handoff_available(tmp_path, monkeypatch):
-    from test_r1_multihop_integration import CAPTURES
+async def test_repeated_invalid_discovery_does_not_force_scoping_handoff_or_drop_valid_actions(
+    tmp_path, monkeypatch,
+):
+    store = SQLiteDomainStore(tmp_path / "malformed.db")
+    turns = 0
+    captures = []
 
-    peer = TRANSIT[0]
-    monkeypatch.setattr(runtime, "LabEnvironment", lambda **_: _environment({
-        SEED: CAPTURES[SEED], peer: CAPTURES[peer],
-    }))
-    steps = []
+    def respond(context):
+        nonlocal turns
+        if context["capability"] == GDA:
+            if not captures:
+                assert context["events"][0]["message"]["primitive"] == "HANDOFF"
+            captures.append(context)
+            return [WAIT]
+        turns += 1
+        if turns > 1:
+            [previous] = context["workbench"]["feedback"]
+            assert previous["outcome"] == "EXECUTED"
+            assert previous["result"]["assertions"][0]["outcome"] == "INVALID_ARGUMENTS"
+        if turns <= 3:
+            return [("assert_structure", {"assertions": [
+                {"subject": {"device": "EXAMPLE"}, "basis_refs": ["span:missing"]},
+            ]})]
+        return [("handoff", {"receiver": GDA, "content": "No structural assertion was made."})]
 
-    def provider(messages, payload):
-        steps.append(payload)
-        if len(steps) == 1:
-            return runtime.tools_reply(*_observe(SEED))
-        if len(steps) in (2, 3, 4):
-            return runtime.tools_reply("structure_update", {"assertions": [
-                {"subject": {"device": SEED}, "basis_refs": ["span:missing"], "reason": f"Attempt {len(steps)}"},
-            ]})
-        if len(steps) == 5:
-            return runtime.tools_reply(*_observe(peer))
-        return runtime.tools_reply(*HANDOFF)
-
-    mock, errors = _checked_wire(provider, tmp_path)
-    result, _ = await runtime.run_case(
-        tmp_path, monkeypatch, mock, operations={READ_CLI}, devices=(SEED, peer),
-        scoping_limits=ScopingLimits(max_calls=9, case_reserve=()), scoping_only=True,
+    menus = []
+    result, _ = await diagnose(
+        store, monkeypatch, respond, environment=AdvisoryEnvironment(), root=SCOPING, menus=menus,
     )
-    if errors:
-        raise errors[0]
-    def menu(turn):
-        wire = json.loads((tmp_path / f"sdk-{turn:02d}.json").read_text())
-        return {tool["function"]["name"] for tool in wire["tools"]}
-    assert "investigation_feedback" not in steps[4]
-    assert "structure_update" in menu(5)
-    assert {"observe", "handoff"} <= menu(5)
-    assert "structure_update" in menu(6)
-    [summary] = runtime.events(result, "scoping_result")
-    assert summary["handoff_mode"] == "AUTONOMOUS_RETURN"
+    assert result.status is CaseStatus.STOPPED
+    assert turns == 4 and captures
+    assert all({"assert_structure", "read_network", "handoff"} <= menu for menu in menus[:4])
+    with store.transaction(write=False) as tx:
+        assert tx.handoff_count(CASE) == 1
+        assert not tx.topology(CASE).nodes
+        assert not tx.observations(CASE)

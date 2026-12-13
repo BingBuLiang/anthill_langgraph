@@ -1,16 +1,17 @@
-"""Export the cognition graph from a terminal checkpoint in a Case SQLite archive."""
+"""Export existing E–C–H projection from a terminal Runtime checkpoint."""
 
 from fcntl import LOCK_EX, flock
 from os import O_RDONLY, close
 from os import open as open_fd
 from pathlib import Path
 
-from anthill.reasoning.epistemic_recovery import recover_epistemic_projection
-from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.errors import ContractViolation
+from anthill.evidence.references import evidence_pin
 from anthill.infrastructure import export_files
 from anthill.infrastructure.diagnosis_graph_svg import render_svg
-from anthill.network.capabilities import CapabilityRegistry
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.reasoning.epistemic_state import EpistemicState
+from anthill.reasoning.reports import evaluations
 from anthill.workbench.cognition import cognition_view
 from anthill.workbench.diagnosis_visualization import cognition_svg_view
 
@@ -21,68 +22,39 @@ MANIFEST = "diagnosis_graph_exports.json"
 def load_snapshot(db_path: Path, case_id: str) -> dict:
     store = SQLiteDomainStore(db_path, read_only=True)
     with store.transaction(write=False) as tx:
-        try:
-            case = tx.get(case_id)
-        except KeyError as exc:
-            raise ContractViolation(f"DIAGNOSIS_CASE_NOT_FOUND: {case_id}") from exc
+        case = tx.get(case_id)
         events = tx.diagnosis_events(case_id)
-        final = next(
-            ((sequence, event["payload"]) for sequence, event in reversed(list(enumerate(events, 1)))
-             if event["kind"] == "diagnosis_stopped"), None,
+        terminal = next((index for index, event in reversed(tuple(enumerate(events, 1)))
+                         if event["kind"] in {"finished", "stopped"}), None)
+        if terminal is None:
+            raise ContractViolation("DIAGNOSIS_TERMINAL_CHECKPOINT_NOT_FOUND")
+        state = EpistemicState.from_events(case_id, events[:terminal])
+        records = {row.evidence_id: row for row in tx.evidence(case_id)}
+        graph = cognition_view(
+            state, lambda ref, _: evidence_pin(records[ref]) if ref in records else None,
+            bounded=False,
         )
-        if final is None:
-            if not case.diagnosis_result:
-                raise ContractViolation("DIAGNOSIS_TERMINAL_CHECKPOINT_NOT_FOUND")
-            authority = next((
-                index for index, event in reversed(list(enumerate(events, 1)))
-                if event["kind"] == "diagnosis_turn"
-                and event["payload"].get("action_digest") == case.diagnosis_result.action_digest
-                and case.diagnosis_result.action_digest is not None
-            ), None)
-            if authority is None:
-                raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
-            projection = recover_epistemic_projection(
-                tx, store, case, events, epochs=None, host_policy=None, allow_raw=False,
-                render_graph=cognition_view,
-                capabilities=CapabilityRegistry(()), parser_versions=frozenset(),
-            )
-            final = authority, {
-                "status": case.status.value, "cognition_graph": projection["cognition_graph"],
-                "verification_reports": projection["verification_reports"],
-            }
-        sequence, terminal = final
-        if terminal.get("status") != case.status.value:
-            raise ContractViolation("DIAGNOSIS_TERMINAL_STATUS_MISMATCH")
-        if not isinstance(graph := terminal.get("cognition_graph"), dict):
-            raise ContractViolation("DIAGNOSIS_TERMINAL_GRAPH_NOT_FOUND")
         requested = {node["ref"] for node in graph["nodes"] if node["kind"] == "evidence"}
         locators = {
-            row.evidence_id: {
-                "observation_id": row.observation_id,
-                "config_path": row.source_span.model_dump(mode="json") if row.source_span else None,
+            ref: {
+                "observation_id": record.observation_id,
+                "config_path": (record.source_span.model_dump(mode="json")
+                                if record.source_span else None),
             }
-            for row in tx.evidence(case_id, include_invalid=True) if row.evidence_id in requested
+            for ref, record in records.items() if ref in requested
         }
         locators.update({
             row.span_id: row.model_dump(mode="json")
             for row in tx.spans(case_id, limit=-1) if row.span_id in requested
         })
-        locators.update({
-            ref: {key: window[key] for key in (
-                "observation_id", "stream", "start_byte", "end_byte", "blob_digest", "slice_digest",
-            )}
-            for event in events[:sequence]
-            if event["kind"] == "evidence_window_delivered"
-            and (window := event["payload"]).get("substantive") is True
-            and (ref := "receipt:" + window["receipt_id"]) in requested
-        })
+        independent_evaluations = evaluations(tx, case_id)
+    result = case.diagnosis_result
     return {
-        "case_id": case_id, "terminal_sequence": sequence, "status": case.status.value,
+        "case_id": case_id, "terminal_sequence": terminal, "status": case.status.value,
         "cognition_graph": graph, "material_locators": locators,
-        "diagnosis_result": case.diagnosis_result.model_dump(mode="json") if case.diagnosis_result else None,
-        "diagnostic_decision": case.diagnosis_result.diagnostic_decision if case.diagnosis_result else None,
-        "investigation_snapshot": terminal.get("investigation_snapshot"),
-        "verification_reports": terminal["verification_reports"],
+        "diagnosis_result": result.model_dump(mode="json") if result else None,
+        "diagnostic_decision": result.diagnostic_decision if result else None,
+        "independent_evaluations": list(independent_evaluations),
         "task_scope": {
             "readable_devices": sorted(case.task.readable_devices - case.task.denied_read_devices),
             "excluded_fault_targets": sorted(case.task.excluded_fault_targets),

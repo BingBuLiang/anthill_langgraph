@@ -1,13 +1,16 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 20
-"""Formal REPORT payloads exclude execution statistics. Older cases require their original version."""
+SCHEMA_VERSION = 22
+"""Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """
     CREATE TABLE cases (
         case_id TEXT PRIMARY KEY NOT NULL,
         revision INTEGER NOT NULL CHECK (revision >= 0),
-        payload TEXT NOT NULL
+        payload TEXT NOT NULL,
+        owner TEXT,
+        limits TEXT,
+        FOREIGN KEY(case_id, owner) REFERENCES instances(case_id, handle)
     );
     CREATE TABLE material_names (
         case_id TEXT NOT NULL REFERENCES cases(case_id),
@@ -15,25 +18,64 @@ SCHEMA = """
         material_ref TEXT NOT NULL,
         PRIMARY KEY (case_id, ordinal), UNIQUE (case_id, material_ref)
     );
-    CREATE TABLE communication_envelopes (
+    CREATE TABLE instances (
         case_id TEXT NOT NULL REFERENCES cases(case_id),
-        message_id TEXT NOT NULL,
-        primitive TEXT NOT NULL CHECK (primitive IN ('REQUEST', 'REPORT', 'HANDOFF')),
-        sender_role TEXT NOT NULL,
-        receiver_role TEXT NOT NULL,
-        invocation TEXT NOT NULL,
-        call_id TEXT NOT NULL,
-        correlation_ref TEXT,
-        payload TEXT NOT NULL,
-        PRIMARY KEY (case_id, message_id),
-        UNIQUE (case_id, sender_role, invocation, call_id, primitive)
+        handle TEXT NOT NULL,
+        capability TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('RUNNING','WAITING','DONE')),
+        deadline REAL NOT NULL,
+        limits TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        PRIMARY KEY(case_id, handle)
     );
-    CREATE INDEX communication_by_recipient
-        ON communication_envelopes(case_id, receiver_role, correlation_ref, primitive);
-    CREATE UNIQUE INDEX single_handoff_per_case
-        ON communication_envelopes(case_id, sender_role) WHERE primitive = 'HANDOFF';
-    CREATE UNIQUE INDEX single_report_per_request
-        ON communication_envelopes(case_id, correlation_ref) WHERE primitive = 'REPORT';
+    CREATE TABLE messages (
+        case_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        primitive TEXT NOT NULL CHECK(primitive IN ('REQUEST','REPORT','INFORM','HANDOFF')),
+        sender TEXT NOT NULL,
+        receiver TEXT NOT NULL,
+        content TEXT NOT NULL CHECK(length(trim(content)) > 0),
+        pins TEXT NOT NULL,
+        request_id TEXT,
+        PRIMARY KEY(case_id, message_id),
+        FOREIGN KEY(case_id,sender) REFERENCES instances(case_id,handle),
+        FOREIGN KEY(case_id,receiver) REFERENCES instances(case_id,handle),
+        FOREIGN KEY(case_id,request_id) REFERENCES messages(case_id,message_id),
+        CHECK((primitive = 'REPORT') = (request_id IS NOT NULL)),
+        UNIQUE(case_id, request_id)
+    );
+    CREATE TABLE open_requests (
+        case_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        caller TEXT NOT NULL,
+        callee TEXT NOT NULL,
+        PRIMARY KEY(case_id, request_id),
+        UNIQUE(case_id, callee),
+        FOREIGN KEY(case_id,request_id) REFERENCES messages(case_id,message_id),
+        FOREIGN KEY(case_id,caller) REFERENCES instances(case_id,handle),
+        FOREIGN KEY(case_id,callee) REFERENCES instances(case_id,handle),
+        CHECK(caller <> callee)
+    );
+    CREATE TABLE model_turns (
+        case_id TEXT NOT NULL,
+        turn TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        reply TEXT,
+        finished INTEGER NOT NULL DEFAULT 0 CHECK(finished IN (0,1)),
+        PRIMARY KEY(case_id, turn),
+        FOREIGN KEY(case_id,actor) REFERENCES instances(case_id,handle)
+    );
+    CREATE UNIQUE INDEX one_live_turn ON model_turns(case_id,actor) WHERE finished = 0;
+    CREATE TABLE inbox (
+        case_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        recipient TEXT NOT NULL,
+        confirmed TEXT,
+        PRIMARY KEY(case_id,sequence),
+        FOREIGN KEY(case_id,sequence) REFERENCES diagnosis_events(case_id,sequence),
+        FOREIGN KEY(case_id,recipient) REFERENCES instances(case_id,handle),
+        FOREIGN KEY(case_id,confirmed) REFERENCES model_turns(case_id,turn)
+    );
     CREATE TABLE scopes (
         case_id TEXT NOT NULL REFERENCES cases(case_id),
         revision INTEGER NOT NULL CHECK (revision >= 0),
@@ -80,6 +122,14 @@ SCHEMA = """
         payload TEXT NOT NULL,
         PRIMARY KEY (case_id, sequence)
     );
+    CREATE UNIQUE INDEX one_execution ON diagnosis_events(
+        case_id, json_extract(payload,'$.turn'), json_extract(payload,'$.ordinal')
+    ) WHERE json_extract(payload,'$.kind') = 'action';
+    CREATE UNIQUE INDEX one_request_outcome ON diagnosis_events(
+        case_id, json_extract(payload,'$.request_id')
+    ) WHERE json_extract(payload,'$.kind') = 'closed';
+    CREATE UNIQUE INDEX one_case_outcome ON diagnosis_events(case_id)
+        WHERE json_extract(payload,'$.kind') IN ('stopped','finished');
     CREATE TABLE evidence_spans (
         case_id TEXT NOT NULL,
         span_id TEXT NOT NULL,

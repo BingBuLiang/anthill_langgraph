@@ -99,6 +99,23 @@ class DiagnosisBasisBinding(StrictModel):
 
 
 class ResponseAnchor(StrictModel):
+    model_config = {"json_schema_extra": {"allOf": [
+        {
+            "if": {"required": ["kind"], "properties": {"kind": {"const": "NON_CONFIGURATION"}}},
+            "then": {"properties": {"fault_kind": {"type": "null"}}},
+            "else": {"required": ["fault_kind"], "properties": {"fault_kind": {"type": "string"}}},
+        },
+        {
+            "if": {"required": ["fault_kind"], "properties": {"fault_kind": {"const": "MISSING"}}},
+            "then": {"required": ["expected_spec"], "properties": {
+                "entry": {"type": "null"}, "expected_spec": {"type": "object"},
+            }},
+            "else": {"properties": {
+                "entry": {"type": "string"}, "expected_spec": {"type": "null"},
+            }},
+        },
+    ]}}
+
     device: Text
     object: Text = Field(
         description="Configuration scope (global or an exact existing view/header) or observed-state subject.",
@@ -198,7 +215,7 @@ class DiagnosisDecisionProposal(StrictModel):
     scope_revision: int = Field(ge=0)
     evidence_version: Text
     selected_hypotheses: tuple[Text, ...] = ()
-    report_refs: tuple[Text, ...] = ()
+    evaluation_refs: tuple[Text, ...] = ()
     anchors: tuple[FaultAnchor, ...] = ()
     explained_symptoms: tuple[Text, ...] = ()
     alternatives: tuple[AlternativeJudgment, ...] = ()
@@ -211,13 +228,4 @@ class DiagnosisDecisionProposal(StrictModel):
     symptom_explanations: tuple[SymptomExplanation, ...] = ()
     hypothesis_bindings: tuple[BoundRef, ...] = ()
     mechanism_versions: dict[str, int] = {}
-    reports_by_hypothesis: dict[str, tuple[str, ...]] = {}
-    report_fingerprints: dict[str, str] = {}
-
-    @model_validator(mode="before")
-    @classmethod
-    def read_historical_proposal(cls, value):
-        if isinstance(value, dict) and {"causal_adequacy", "investigation_value"} & value.keys():
-            return {key: item for key, item in value.items()
-                    if key not in {"causal_adequacy", "investigation_value"}}
-        return value
+    evaluations_by_hypothesis: dict[str, tuple[str, ...]] = {}

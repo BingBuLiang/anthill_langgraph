@@ -1,11 +1,12 @@
-"""Exercise discovery and recipient-specific sharing on the actual SDK wire."""
+"""Skill discovery, applicability and recipient isolation on the production SDK wire."""
 
-import test_p3_s5_verification as s5_support
-from test_p3_s5_verification import events, sdk_role, working_windows
+from collections import Counter
 
+from test_p30_nested_resource_budget import SCOPE, ReadEnvironment, delegate
+from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
+
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillSessionState
-
-s5 = s5_support.s5
 
 
 def test_q37_catalog_search_ranks_relevant_skill_and_reuses_zero_match():
@@ -30,47 +31,80 @@ def test_q37_catalog_search_ranks_relevant_skill_and_reuses_zero_match():
     assert "skill_id" in near.message
 
 
-async def test_applicable_slices_cross_roles_once_and_empty_search_is_not_progress(s5, tmp_path, monkeypatch):
-    applicable = "diagnostic.ospf"
-    inapplicable = "diagnostic.vrrp"
-    original = s5.S5Stage.controlled_actions
+async def test_per_actor_search_reuse_and_skill_loads_do_not_become_evidence(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "catalog.db")
+    environment = ReadEnvironment()
+    seen = Counter()
+    scoped = {}
+    canonical = "diagnostic.ospf"
+    other = "diagnostic.vrrp"
 
-    def actions(stage, role, payload, tools):
-        if role.startswith("# Scoping Agent") and stage.roles["scoping"] in (1, 2):
-            skill_id = applicable if stage.roles["scoping"] == 1 else inapplicable
-            stage.roles["scoping"] += 1
-            return [("learn", {"skill_id": skill_id})]
-        return original(stage, role, payload, tools)
+    def load(sid):
+        return "load_skill", {"skill_id": sid}
 
-    monkeypatch.setattr(s5.S5Stage, "controlled_actions", actions)
-    directory = tmp_path / "shared"
+    def search(query):
+        return "load_skill", {"query": query}
 
-    def hva(turn, payload, _):
-        if turn <= 2:
-            return [("learn", {"query": "purple jaguar cello"})]
-        [window] = working_windows(payload, s5.INITIAL_COMMAND)
-        return [("report", {"status": "SUPPORTED", "rationale": "Local peer state was shown.",
-                            "basis_refs": [window["evidence_ref"]]})]
+    def check_loaded(result):
+        [slice] = result["knowledge_slices"]
+        assert result["status"] == "LOADED"
+        assert slice["skill_id"] == canonical
+        assert slice["applicability_status"] == "PLATFORM_AGNOSTIC"
+        identity = (slice["skill_version"], slice["content_digest"], slice["source_ref"])
+        if scoped:
+            assert identity == scoped["slice"]
+        else:
+            scoped["slice"] = identity
 
-    result, _ = await s5.run(s5.synthetic_fixture("atomic"), directory, offline_hva=hva)
+    def respond(ctx):
+        capability = ctx["capability"]
+        seen[capability] += 1
+        turn = seen[capability]
+        pack = ctx["workbench"]
+        feedback = pack["feedback"]
+        if capability == SCOPE:
+            if turn == 1:
+                return [load(canonical)]
+            if turn == 2:
+                check_loaded(feedback[0]["result"])
+                return [load(other)]
+            if turn == 3:
+                assert feedback[0]["result"]["applicability_status"] == "PROTOCOL_UNSCOPED"
+                assert not pack["evidence_summary"] and not pack["material_refs"]
+                return [search("purple jaguar cello")]
+            assert feedback[0]["result"]["reused_result"] is False
+            return [("handoff", {"receiver": GDA, "content": "Local state still needs checking."})]
+        if capability == GDA:
+            if turn == 1:
+                assert not feedback and not pack["material_refs"]
+                return [load(canonical)]
+            if turn == 2:
+                check_loaded(feedback[0]["result"])
+                return [delegate(HVA, "Review guidance, not an evaluation."), WAIT]
+            return [WAIT]
+        if turn == 1:
+            assert not feedback and not pack["material_refs"]
+            return [load(canonical)]
+        if turn == 2:
+            check_loaded(feedback[0]["result"])
+            return [search("purple jaguar cello")]
+        if turn == 3:
+            assert not feedback[0]["result"]["matching_skills"]
+            assert feedback[0]["result"]["reused_result"] is False
+            return [search("  PURPLE JAGUAR CELLO  ")]
+        assert not feedback[0]["result"]["matching_skills"]
+        assert feedback[0]["result"]["reused_result"] is True
+        assert "_skill_search" not in feedback[0]["result"]
+        return [("report", {"content": "Guidance review found no matching catalog entry."})]
 
-    def bodies(title, key):
-        return [[(item["skill_id"], item["section_id"], item["skill_version"], item["content"])
-                 for item in payload.get(key, {}).get("knowledge_slices", [])]
-                for _, payload in sdk_role(directory, title)]
-
-    scoping = bodies("# Scoping Agent", "context_pack")
-    gda = bodies("# General Diagnosis Agent", "context_pack")
-    verifier = bodies("# Hypothesis Verification Agent", "context")
-    original_body = next(item for turn in scoping for item in turn if item[0] == applicable)
-    assert any(row["skill_id"] == inapplicable for row in events(result, "skill_loaded"))
-    assert all(item[0] != inapplicable for turn in scoping for item in turn)
-    assert gda[0] == verifier[0] == [original_body]
-    assert all(not later for later in (*gda[1:], *verifier[1:]))
-    assert events(result, "diagnosis_knowledge_delivered")[0]["knowledge_refs"][0].startswith(applicable)
-    searched = events(result, "skill_discovered")
-    assert [row["matches"] for row in searched] == [0, 0]
-    assert [row["reused_result"] for row in searched] == [False, True]
-    [report] = events(result, "verification_report")
-    assert "investigation" not in report
-    assert not events(result, "verification_read")
+    await diagnose(
+        store, monkeypatch, respond, root=SCOPE, environment=environment,
+        question="OSPF service is unreachable from EXAMPLE.",
+    )
+    assert not environment.backend.calls
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        logs = tx.diagnosis_events(CASE)
+        assert len({e["actor"] for e in logs if e["kind"] == "skill_loaded"
+                    and e["skill_id"] == canonical}) == 3
+        assert not tx.observations(CASE) and not tx.evidence(CASE)
+        assert not any(e["kind"] in {"cognition_committed", "independent_evaluation"} for e in logs)

@@ -19,9 +19,9 @@ from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLit
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.network.object_ref import ObjectRef
 from anthill.evidence.epochs import ContextEpochs
-from anthill.evidence.status import ObservationStatus
 from anthill.host.resources import BudgetResource
 from anthill.network.read_types import ObjectType
+from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.agents.inspection import EvidenceAction
@@ -144,7 +144,7 @@ def test_visible_search_reuses_only_confirmed_current_archive_windows(archive):
     assert reused["status"] == "REUSED_QUERY"
     assert session.budget.used[BudgetResource.EVIDENCE_ACCESS] == before[BudgetResource.EVIDENCE_ACCESS] + 1
     assert session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES] == before[BudgetResource.ARCHIVE_SCAN_BYTES]
-    assert session.trace.events[-1]["payload"]["backend_executed"] is False
+    assert session.access_events()[-1]["payload"]["backend_executed"] is False
 
     sibling = access(actor="assignment:second")
     sibling.epochs = session.epochs
@@ -215,7 +215,7 @@ def test_scoping_closing_retains_multiple_slices_and_never_grants_undelivered(ar
         return not via_wire or sum(len(w["text"].encode()) for w in rows) <= limit
     windows = working_set.select_working_set(session, [], current_stdout_only=True, fits=fits)
     session.dispatch_working_set("closing", windows)
-    event = session.trace.events[-1]["payload"]
+    event = session.access_events()[-1]["payload"]
     assert event["charged_bytes"] == 0
     assert {w["receipt_id"] for w in event["windows"]} == {w["receipt_id"] for w in windows}
     assert {w["observation_id"] for w in windows} == {oid}
@@ -269,7 +269,7 @@ def test_rejected_read_audits_target_without_raw_content(archive):
     session.permits_observation = lambda _: False
     feedback = read(session, "obs:restricted", 0, 5)
     assert feedback["code"] == "OBSERVATION_OUTSIDE_ASSIGNMENT"
-    event = session.trace.events[-1]["payload"]
+    event = session.access_events()[-1]["payload"]
     assert event["observation_id_sha256"] == [sha256(b"obs:restricted").hexdigest()]
     assert "obs:restricted" not in str(event)
     assert "private raw content" not in str(event)
@@ -313,7 +313,7 @@ def test_working_set_exact_duplicates_and_union_coverage(archive):
     sent = send(session, "joint", feedback, read(session, "obs:ranges", 3, 7))
     assert merge_ranges([(row["start_byte"], row["end_byte"]) for row in sent]) == [[0, 12]]
     assert sum(len(row["text"].encode()) for row in sent) == 12
-    deliveries = [row["payload"] for row in session.trace.events if row["kind"] == "evidence_window_delivered"]
+    deliveries = [row["payload"] for row in session.access_events() if row["kind"] == "evidence_window_delivered"]
     assert sum(row["new_coverage_bytes"] for row in deliveries) == 12
     assert all(data[row["start_byte"]:row["end_byte"]] == row["text"].encode() for row in sent)
 
@@ -367,7 +367,7 @@ def test_working_set_rechecks_permission_archive_and_budgets(archive, monkeypatc
     assert [row["observation_id"] for row in working_set.select_working_set(session, [])] == ["obs:valid"]
     assert not session.delivered_answer_receipts("obs:revoked")
     assert any(row["payload"].get("code") == "RAW_OUTPUT_CORRUPT"
-               for row in session.trace.events if row["kind"] == "evidence_carry_revalidated")
+               for row in session.access_events() if row["kind"] == "evidence_carry_revalidated")
 
 
 def test_detached_feedback_preserves_each_window_until_delivery(archive):
@@ -668,7 +668,7 @@ def test_historical_redelivery_and_cleanup_leave_existing_authority_intact(archi
     read(session, source.observation_id, 0, 5)
     session.discard_feedback()
     assert not session._pending and receipt in session.receipts and other_receipt in other.receipts
-    events = [event["payload"] for event in session.trace.events
+    events = [event["payload"] for event in session.access_events()
               if event["kind"] == "evidence_window_delivered"]
     assert [row["invocation"] for row in events] == ["llm:success", "llm:other"]
 
@@ -954,7 +954,7 @@ def test_wire_delivery_is_independent_by_capture_stream_actor_and_completeness(a
 
 def _dispatched(session, invocation):
     return next(
-        event["payload"] for event in reversed(session.trace.events)
+        event["payload"] for event in reversed(session.access_events())
         if event["kind"] == "evidence_working_set_dispatched" and event["payload"]["invocation"] == invocation
     )
 
@@ -1200,7 +1200,7 @@ def test_scp_grace_is_receiver_local_and_only_used_under_pressure(archive):
     selected = working_set.select_working_set(access, [pending], **options)
     assert {x["observation_id"] for x in selected} == {"obs:decision", "obs:recent", "obs:pending"}
     access.dispatch_working_set("pressure", selected)
-    omitted = access.trace.events[-1]["payload"]["omitted_windows"]
+    omitted = access.access_events()[-1]["payload"]["omitted_windows"]
     tiers = {x["observation_id"]: x["priority_keys"][0][0] for x in omitted}
     assert tiers == {"obs:associated": 3, "obs:background": 4}
     access.release_projection()
@@ -1306,7 +1306,7 @@ def test_retain_disjoint_and_adjacent_ranges_past_32k_until_actual_input_pressur
     assert [r["text"] for r in send(access, "unchanged")] == [r["text"] for r in rows]
     limited = working_set.select_working_set(access, [], fits=lambda parts: len(parts) <= 1)
     access.dispatch_working_set("limited", limited)
-    omitted = access.trace.events[-1]["payload"]["omitted_windows"]
+    omitted = access.access_events()[-1]["payload"]["omitted_windows"]
     assert omitted and all(row["code"] == "MODEL_INPUT_CAPACITY" for row in omitted)
     access.confirm_working_set("limited", limited)
     restored = send(access, "recover", read(access, route.observation_id, 0, 4096),

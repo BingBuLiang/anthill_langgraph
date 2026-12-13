@@ -6,7 +6,6 @@ import openai
 import pytest
 from openai import _base_client
 
-from anthill.agents.registry import AgentRoleRegistry
 from anthill.ctbench.sdk_audit import guard_case_model_cost
 from scripts import run_ctbench
 
@@ -14,6 +13,7 @@ from scripts import run_ctbench
 def test_open_case_limits_only_enter_end_to_end_ctbench(tmp_path, monkeypatch):
     config = tmp_path / "run.env"
     config.write_text("verification_research=True\n")
+    monkeypatch.setenv("ANTHILL_DIAGNOSE", "true")
     got = []
 
     def run(args, *_args, **_kwargs):
@@ -22,11 +22,11 @@ def test_open_case_limits_only_enter_end_to_end_ctbench(tmp_path, monkeypatch):
 
     monkeypatch.setattr(run_ctbench, "_run_in_directory", run)
     base = ["--question", "37", "--dotenv", str(config)]
-    assert run_ctbench.main([*base, "--no-case-call-limit", "--no-case-deadline"]) == 0
-    assert got[-1].no_case_call_limit and got[-1].no_case_deadline
+    assert run_ctbench.main([*base, "--no-case-call-limit"]) == 0
+    assert got[-1].no_case_call_limit
     assert run_ctbench.main(base) == 0
-    assert not got[-1].no_case_call_limit and not got[-1].no_case_deadline
-    assert run_ctbench.main([*base, "--probe", "CE", "show ip route", "--no-case-deadline"]) == 2
+    assert not got[-1].no_case_call_limit
+    assert run_ctbench.main([*base, "--probe", "CE", "show ip route", "--no-case-call-limit"]) == 2
 
 
 @pytest.mark.parametrize("mode", ["cap", "missing_usage", "uncertain", "wrong_model", "wrong_host"])
@@ -135,7 +135,7 @@ def test_case_env_overrides_and_guard(tmp_path, monkeypatch, capsys):
     config.write_text(
         "CTBENCH_CASE_CALL_LIMIT=45\nCTBENCH_CASE_TIMEOUT_SECONDS=120\n"
         "CTBENCH_TOPOLOGY_SHOW=true\nCTBENCH_ARCHIVE_SDK=true\n"
-        "CTBENCH_CASE_DEADLINE_ENABLED=false\nCTBENCH_CASE_CALL_LIMIT_ENABLED=false\n"
+        "CTBENCH_CASE_CALL_LIMIT_ENABLED=false\n"
         "verification_research=True\n"
     )
     monkeypatch.setenv("CTBENCH_CASE_CALL_LIMIT", "51")
@@ -145,7 +145,7 @@ def test_case_env_overrides_and_guard(tmp_path, monkeypatch, capsys):
     with monkeypatch.context() as patch:
         def check(args, *_args, **_kwargs):
             assert not args.topology_show and not args.archive_sdk
-            assert args.no_case_call_limit and args.no_case_deadline
+            assert args.no_case_call_limit
             assert args.case_call_limit == 51 and args.case_timeout_seconds == 120
             return 0
 
@@ -155,18 +155,11 @@ def test_case_env_overrides_and_guard(tmp_path, monkeypatch, capsys):
     assert "CTBENCH_MAX_MODEL_COST_USD" in capsys.readouterr().err
 
 
-def test_backend_respects_bound_case_deadline_beyond_standalone_default():
-    from time import monotonic
-
-    from anthill.host.budget import BudgetLedger
-    from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-    from anthill.host.resources import BudgetResource
-
-    model = run_ctbench.CTBenchModel(
-        DiagnosisTrace("case:custom-timeout", None), api_key="fixture", base_url="https://fixture.invalid/v1",
-        model="fixture", deepseek_thinking=False, replay_guidance="",
-        roles=AgentRoleRegistry.from_package(),
-    )
-    model.bind_case_budget(BudgetLedger({BudgetResource.LLM_CALL: 83}), monotonic() + 720)
-    assert 700 < model.remaining_seconds() <= 720
-    assert model.remaining_calls() == 83
+def test_disabling_runtime_deadline_fails_before_opening_a_case(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "case.env"
+    config.write_text("CTBENCH_CASE_DEADLINE_ENABLED=false\n")
+    directory = tmp_path / "run"
+    monkeypatch.delenv("CTBENCH_CASE_DEADLINE_ENABLED", raising=False)
+    assert run_ctbench.main(["--dotenv", str(config), "--run-dir", str(directory)]) == 2
+    assert "CTBENCH_CASE_DEADLINE_ENABLED" in capsys.readouterr().err
+    assert not directory.exists()

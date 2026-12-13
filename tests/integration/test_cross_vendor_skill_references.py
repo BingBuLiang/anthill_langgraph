@@ -1,20 +1,12 @@
-"""Cross-vendor reference Skills stay advisory on the production Scoping wire."""
+"""Cross-vendor references stay advisory on the production wire."""
 
-import json
-from argparse import Namespace
+from test_p2_material_visibility import READ_POLICY, Replay
+from test_runtime_evaluation import CASE, WAIT, diagnose
 
-import httpx
-import openai
-import test_runtime_p01 as runtime
-from ctbench_p2_inputs import StaticReplay, user_payload
-from test_scoping_capability_p2 import CORPUS
-
-from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.host.resources import BudgetResource
-from anthill.ctbench import CTBenchCase
-from anthill.ctbench.session import CTBenchEnvironment
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillSessionState
-from scripts.run_ctbench import _diagnose, _initial_scoping_limits
+from anthill.network.capabilities import CapabilityRegistry
 
 SKILL = "diagnostic.configuration_observation"
 
@@ -57,67 +49,37 @@ def test_all_migrated_vendor_examples_are_loadable():
     assert sources == {"infra_maintenance": 5, "l2_link": 7, "l3_route": 13, "adv_tunnel": 9}
 
 
-async def test_configuration_knowledge_reaches_wire_without_granting_cli(tmp_path, monkeypatch):
-    root = CORPUS / "37"
-    replay = StaticReplay({}, devices=tuple(d.name for d in root.iterdir() if d.is_dir()),
-                          question_number=37)
-    wire, errors = [], []
 
-    def respond(request):
-        try:
-            body = json.loads(request.content)
-            wire.append(body)
-            turn = len(wire)
-            context = user_payload(body)["context_pack"]
-            assert "learn" in {tool["function"]["name"] for tool in body["tools"]}
-            if turn == 1:
-                entry = next(row for row in context["skill_catalog"] if row["skill_id"] == SKILL)
-                assert "config-cli" in entry["references"]
-                assert not context.get("knowledge_slices")
-                return runtime.tools_reply("learn", {"skill_id": SKILL})
-            if turn == 2:
-                [main] = [row for row in context["knowledge_slices"] if row["skill_id"] == SKILL]
-                assert main["section_id"] == "SKILL"
-                assert "A saved/startup configuration is not automatically" in main["content"]
-                assert "not proof that a session was translated" in main["content"]
-                return runtime.tools_reply("learn", {"skill_id": SKILL, "section": "config-cli"})
-            if turn == 3:
-                [ref] = [row for row in context["knowledge_slices"]
-                         if row["section_id"] == "config-cli"]
-                assert "display current-configuration" in ref["content"]
-                assert "show running-config" in ref["content"]
-                return runtime.tools_reply("observe", {
-                    "device": "CORE_SW_01", "command": "show running-config",
-                    "purpose": "Check that an example cannot confer device command authority.",
-                })
-            assert turn == 4
-            assert any(
-                "COMMAND_FAMILY_DENIED" in (msg.get("content") or "")
-                for msg in body["messages"] if msg["role"] == "tool"
-            )
-            return runtime.tools_reply("handoff", {"handoff_readiness": "PARTIAL",
-                                                   "limitations": ["No observation was acquired."]})
-        except Exception as exc:
-            errors.append(exc)
-            raise
+async def test_configuration_reference_reaches_wire_without_authorizing_cli(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "cross-vendor.db")
+    replay = Replay()
+    turns = []
 
-    sdk = openai.AsyncOpenAI
-    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: sdk(
-        **kwargs,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False),
-    ))
-    store = SQLiteDomainStore(tmp_path / "state.sqlite3")
-    args = Namespace(model="deepseek-flash", scoping_research=False, scoping_wide_topology=True)
-    result = await _diagnose(
-        args, CTBenchCase.load(CORPUS / "q37_full_question_information.json"), store,
-        {"OPENAI_API_KEY": "fixture", "OPENAI_BASE_URL": "https://fixture.invalid/v1"},
-        CTBenchEnvironment.from_captures(replay, 37, root), "case:configuration-skill:",
-        scoping_only=True, scoping_limits=_initial_scoping_limits(args),
+    def respond(ctx):
+        turns.append(ctx)
+        match len(turns):
+            case 1:
+                return [("load_skill", {"skill_id": SKILL, "section": "config-cli"})]
+            case 2:
+                [loaded] = ctx["workbench"]["feedback"]
+                assert loaded["result"]["status"] == "LOADED"
+                assert "display current-configuration" in str(loaded["result"])
+                assert "show running-config" in str(loaded["result"])
+                return [("read_cli", {
+                    "device": "EXAMPLE", "command": "show running-config",
+                    "purpose": "Examples do not confer read authority.",
+                })]
+            case 3:
+                [denied] = ctx["workbench"]["feedback"]
+                assert denied["outcome"] == "REJECTED"
+        return [WAIT]
+
+    await diagnose(
+        store, monkeypatch, respond, environment=replay.environment(), host_policy=READ_POLICY,
+        capabilities=CapabilityRegistry(()),
     )
-    if errors:
-        raise errors[0]
-    assert len(wire) == 4 and not replay.reads
+    assert replay.reads == 0 and len(turns) >= 3
     with store.transaction(write=False) as tx:
-        _, ledger = tx.budget(result.case_id, "VERIFICATION")
+        ledger = tx.budget(CASE, "execution")[1]
         assert ledger.used.get(BudgetResource.NETWORK_READ, 0) == 0
-        assert not tx.observations(result.case_id)
+        assert not tx.observations(CASE)

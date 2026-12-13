@@ -1,312 +1,185 @@
-"""P2 resource and mixed-batch closure through production Host, SDK, and SQLite."""
+"""First receipt, read reuse and finite-resource checks at the real execution boundary."""
 
-import json
+from collections import Counter
 
-from test_p4_a_1_vertical_slices import inspect_stdout
-from test_runtime_p01 import (
-    CONFIG_READ, PREFIX, READ_ROUTE, SCOPING, completion, events, run_case, tools_reply,
-)
+import pytest
+from test_p2_material_visibility import MARKER, READ, Replay
+from test_realignment_p4b_execution import REFRESH, SIZE, recorded, restore
+from test_runtime_evaluation import CASE, GDA, HVA, WAIT
+from test_runtime_p2a import ABSTAIN, PROPOSE, finish
 
-from gda_fixtures import material_index, sdk_feedback
-
-from anthill.workbench.projection import material_ranges
-from anthill.host.budget import VERIFICATION_RAW_PROTECTION
+from anthill.host.resources import BudgetResource as Budget
 from anthill.case.records import CaseStatus
-from anthill.host.resources import BudgetResource
+from anthill.host.report_authority import evaluation_delivered, material_delivered
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
-def _gda_dispatches(result):
-    return [
-        row for row in events(result, "evidence_working_set_dispatched")
-        if str(row.get("actor", "")).startswith("diagnosis.general")
-    ]
+@pytest.mark.parametrize("transition", ["request", "handoff"])
+async def test_overlap_and_independent_principals_charge_once_each(
+    tmp_path, monkeypatch, transition
+):
+    store = SQLiteDomainStore(tmp_path / "receipts.db")
+    replay = Replay()
+    first = GDA if transition == "request" else "diagnosis.scoping"
+    second = HVA if transition == "request" else GDA
+    counts = Counter()
+    actors = {}
+    pins = []
+
+    def respond(ctx):
+        role = ctx["capability"]
+        counts[role] += 1
+        n = counts[role]
+        actor = actors[role] = ctx["instance_handle"]
+        items = ctx["workbench"]["feedback"]
+        if role == first:
+            if n == 1:
+                return [READ]
+            if n == 2:
+                return [restore(store)]
+            if n == 3:
+                pins.append(items[0]["result"]["material_ref"])
+                action = (
+                    transition,
+                    {"receiver": second, "content": "Check the same material.", "references": pins},
+                )
+                return [action, WAIT] if transition == "request" else [action]
+            if n == 4:
+                assert ctx["events"][0]["message"]["primitive"] == "REPORT"
+                return [ABSTAIN]
+            return [finish(items)]
+        if n == 1:
+            assert MARKER not in str(ctx)
+            with store.transaction(write=False) as tx:
+                assert pins[0] not in material_delivered(tx, CASE, actor)
+            return [restore(store)]
+        if n == 2:
+            assert MARKER in items[0]["result"]["text"]
+            assert items[0]["result"]["material_ref"] == pins[0]
+            return [restore(store)]
+        if n == 3:
+            assert items[0]["result"]["reused"]
+            if transition == "request":
+                return [("report", {"content": "The record was independently restored."})]
+            return [ABSTAIN]
+        return [finish(items)]
+
+    result, _ = await recorded(store, monkeypatch, replay, respond, root=first)
+    assert result.status == CaseStatus.ABSTAINED and replay.reads == 1
+    with store.transaction(write=False) as tx:
+        assert all(pins[0] in material_delivered(tx, CASE, actor) for actor in actors.values())
+        ledger = tx.budget(CASE, "execution")[1]
+        assert ledger.used[Budget.MODEL_RAW_BYTES] == 2 * SIZE
+        assert ledger.used[Budget.NETWORK_READ] == 1 and not ledger.reservations
 
 
-async def test_reproject_after_confirmed_handoff_does_not_recharge(tmp_path, monkeypatch):
-    general = 0
+@pytest.mark.parametrize("raw_quota", [0, 24 * 1024])
+async def test_finite_raw_authority_preserves_review_without_forging_support(
+    tmp_path,
+    monkeypatch,
+    raw_quota,
+):
+    store = SQLiteDomainStore(tmp_path / "review.db")
+    replay = Replay()
+    counts = Counter()
+    target = reference = None
 
-    def provider(request):
-        nonlocal general
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        payload = json.loads(wire["messages"][-1]["content"])
-        general += 1
-        if general == 1:
-            return tools_reply("read_network", READ_ROUTE)
-        windows = material_ranges(payload) or []
-        assert any(PREFIX in row["text"] for row in windows)
-        if general == 2:
-            return tools_reply("propose_hypotheses", {"hypotheses": [{
-                "mechanism": "The selected route is present.",
-                "rationale": "The pinned capture already shows the prefix.", "fault_targets": ["CE"],
-            }]})
-        return tools_reply("abstain", {"reason": "The selected route remains visible."})
+    def respond(ctx):
+        nonlocal target, reference
+        role = ctx["capability"]
+        counts[role] += 1
+        n = counts[role]
+        items = ctx["workbench"]["feedback"]
+        if role == GDA:
+            if n == 1:
+                return [READ, PROPOSE]
+            if n == 2:
+                [target] = items[1]["result"]["hypotheses"]
+                return [restore(store)]
+            if n == 3:
+                assert items[0]["reason_code"] == "BUDGET_EXHAUSTED", items
+                return [
+                    (
+                        "request",
+                        {
+                            "receiver": HVA,
+                            "content": "Independently check this state.",
+                            "references": [target],
+                        },
+                    ),
+                    WAIT,
+                ]
+            if n == 4:
+                if raw_quota:
+                    assert ctx["events"][0]["message"]["references"] == [reference]
+                else:
+                    assert "message" not in ctx["events"][0]
+                return [ABSTAIN]
+            return [finish(items)]
+        if n == 1:
+            return [restore(store)]
+        if not raw_quota:
+            assert items[0]["reason_code"] == "BUDGET_EXHAUSTED" and MARKER not in str(ctx)
+            return [WAIT]
+        if n == 2:
+            return [
+                (
+                    "evaluate_independently",
+                    {
+                        "target_ref": target,
+                        "verdict": "SUPPORTED",
+                        "coverage": "PARTIAL",
+                        "references": [items[0]["result"]["material_ref"]],
+                        "content": "The sample confirms the local record count only.",
+                    },
+                )
+            ]
+        reference = items[0]["result"]["evaluation_ref"]
+        return [("report", {"content": "Review complete.", "references": [reference]})]
 
-    result, _ = await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
-    billed = [row for row in _gda_dispatches(result) if row["raw_bytes"] > 0]
-    assert billed[0]["charged_bytes"] == billed[0]["raw_bytes"]
-    assert billed[0]["reprojected_bytes"] == 0
-    follow = billed[1]
-    assert follow["raw_bytes"] >= billed[0]["raw_bytes"]
-    assert follow["reprojected_bytes"] >= billed[0]["charged_bytes"]
-    assert follow["unconfirmed_at_dispatch_bytes"] == 0
-    assert follow["charged_bytes"] == 0
-    confirmed = [
-        row for row in events(result, "evidence_working_set_confirmed")
-        if str(row.get("actor", "")).startswith("diagnosis.general")
-    ]
-    assert confirmed[0]["committed_first_delivery_bytes"] == billed[0]["charged_bytes"]
-    assert confirmed[-1]["committed_first_delivery_bytes"] == 0
-    assert result.status is CaseStatus.ABSTAINED
-
-
-async def test_hva_keeps_protected_raw_and_can_report(tmp_path, monkeypatch):
-    gda, hva = [], []
-    refs = {}
-
-    def handle(request):
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        messages = wire["messages"]
-        payload = json.loads(messages[-1]["content"])
-        if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
-            hva.append(payload)
-            remaining = payload["progress"]["remaining_budget"]
-            assert remaining.get("MODEL_RAW_BYTES", 0) > 0
-            if len(hva) == 1:
-                return tools_reply("inspect_evidence", {"request": inspect_stdout(
-                    refs["observation"], PREFIX,
-                )["request"]})
-            receipt = next(row["source_ref"] for row in material_ranges(payload)
-                           if PREFIX in row["text"])
-            return tools_reply("report", {"status": "SUPPORTED", "basis_refs": [receipt],
-                                          "rationale": "The local route is present with a selected next hop."})
-        gda.append(payload)
-        pack = payload["context_pack"]
-        if len(gda) == 1:
-            return tools_reply("read_network", READ_ROUTE)
-        if len(gda) == 2:
-            [item] = material_index(pack)
-            refs.update(evidence=item["evidence_id"], observation=item["ref"])
-            return tools_reply("propose_hypotheses", {"hypotheses": [{
-                "mechanism": "The route is installed and selected for the destination.",
-                "rationale": "Check the next hop and selected route.", "fault_targets": ["CE"],
-            }]})
-        if len(gda) == 3:
-            [hypothesis] = pack["epistemic_state"]["hypotheses"]
-            refs["hypothesis"] = hypothesis["ref"]
-            return tools_reply("verify_open", {
-                "goal": {"mode": "full_mechanism", "hypothesis": hypothesis["version_ref"]},
-                "targets": [{"device": "CE"}],
-            })
-        feedback = payload["feedback"]
-        assert feedback["execution_outcome"] != "BLOCKED"
-        assert feedback.get("report_ref")
-        return tools_reply("abstain", {"reason": "Independent report consumed; stop without claiming RCA."})
-
-    result, _ = await run_case(tmp_path, monkeypatch, handle, first_action_batch=True)
-    protected = events(result, "collaboration_budget")[0]
-    assert protected["status"] == "PROTECTED"
-    assert protected["verification"]["MODEL_RAW_BYTES"] == VERIFICATION_RAW_PROTECTION
-    assert events(result, "verification_started")
-    [report] = [row for row in events(result, "verification_report") if row.get("report_ref")]
-    assert report["execution_outcome"] != "BLOCKED"
-    assert gda[-1]["feedback"]["report_ref"] == report["report_ref"]
-    assert result.status is CaseStatus.ABSTAINED
-
-
-async def test_missing_raw_quota_blocks_hva_without_forged_report(tmp_path, monkeypatch):
-    general = 0
-
-    def provider(request):
-        nonlocal general
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        messages = wire["messages"]
-        assert not messages[0]["content"].startswith("# Hypothesis Verification Agent")
-        payload = json.loads(messages[-1]["content"])
-        general += 1
-        if general == 1:
-            return tools_reply("propose_hypotheses", {"hypotheses": [{
-                "mechanism": "The selected route is absent.",
-                "rationale": "Check the local routing state.", "fault_targets": ["CE"],
-            }]})
-        if general == 2:
-            [hypothesis] = payload["context_pack"]["epistemic_state"]["hypotheses"]
-            return tools_reply("verify_open", {
-                "goal": {"mode": "premise", "question": "Check the selected route.",
-                         "related_hypotheses": [hypothesis["ref"]]},
-                "targets": [{"device": "CE", "prefix": "10.10.10.0/24",
-                             "vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"}],
-            })
-        assert payload["feedback"]["execution_outcome"] == "BLOCKED"
-        assert payload["feedback"].get("report_ref") is None
-        return tools_reply("abstain", {"reason": "Verification cannot obtain required material."})
-
-    result, _ = await run_case(
-        tmp_path, monkeypatch, provider, first_action_batch=True,
-        quotas={BudgetResource.MODEL_RAW_BYTES: 0, BudgetResource.NETWORK_READ: 6},
+    result, _ = await recorded(
+        store,
+        monkeypatch,
+        replay,
+        respond,
+        quotas={
+            Budget.NETWORK_READ: 1,
+            Budget.MODEL_RAW_BYTES: raw_quota,
+        },
     )
-    assert result.status is CaseStatus.ABSTAINED
-    assert not events(result, "verification_started")
-    assert not events(result, "verification_report")
-    [report] = events(result, "verification_status")
-    assert "assignment_ref" not in report and "report_ref" not in report
-    assert report["execution_outcome"] == "BLOCKED"
-    assert report["stop_reason"] == "BUDGET_EXCEEDED"
-    assert "MODEL_RAW_BYTES" in str(report.get("unresolved_conditions") or report)
-
-
-async def test_learn_and_two_observes_execute_in_one_batch(tmp_path, monkeypatch):
-    general = 0
-
-    def provider(request):
-        nonlocal general
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        payload = json.loads(wire["messages"][-1]["content"])
-        general += 1
-        if general == 1:
-            return tools_reply(
-                "load_skill", {"query": "OSPF"},
-                ("read_network", READ_ROUTE),
-                ("read_network", CONFIG_READ),
-            )
-        receipts = sdk_feedback(wire["messages"])
-        assert {row["tool"] for row in receipts.values()} == {"learn", "observe"}
-        assert all(row.get("code") != "FOLLOWUP_REQUIRED" for row in receipts.values())
-        executed = [row for row in receipts.values() if row.get("status") in {"OK", "ADMITTED"} or row.get("executed")]
-        assert len(executed) == 3
-        assert PREFIX in json.dumps(material_ranges(payload) or []) or general == 2
-        return tools_reply("abstain", {"reason": "Independent reads already executed."})
-
-    result, store = await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
-    [batch] = events(result, "native_tool_batch")
-    assert batch["response_calls"] == 3
-    assert batch["executed"] >= 2
-    assert not any(row.get("code") == "FOLLOWUP_REQUIRED" for row in batch.get("skipped") or [])
+    assert result.status == CaseStatus.ABSTAINED and replay.reads == 1
     with store.transaction(write=False) as tx:
-        assert len(tx.observations(result.case_id)) == 2
-    assert result.status is CaseStatus.ABSTAINED
+        owner = tx.execution(CASE)[0]
+        if raw_quota:
+            assert evaluation_delivered(tx, CASE, owner, reference)
+        else:
+            assert not any(e.get("name") == "report" for e in tx.diagnosis_events(CASE))
+        ledger = tx.budget(CASE, "execution")[1]
+        assert ledger.used.get(Budget.MODEL_RAW_BYTES, 0) == (SIZE if raw_quota else 0)
 
 
-async def test_illegal_mixed_item_does_not_block_other_independent_reads(tmp_path, monkeypatch):
-    general = 0
+@pytest.mark.parametrize("illegal", [True, False])
+async def test_learn_and_two_independent_observes_in_one_batch(tmp_path, monkeypatch, illegal):
+    store = SQLiteDomainStore(tmp_path / "mixed.db")
+    replay = Replay()
+    second = ("read_cli", READ[1] | {"device": "UNAUTHORIZED"}) if illegal else REFRESH
+    calls = 0
 
-    def provider(request):
-        nonlocal general
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        general += 1
-        if general == 1:
-            return tools_reply(
-                "load_skill", {"query": "OSPF"},
-                ("read_network", READ_ROUTE),
-                ("read_network", {
-                    "device": "NOT-A-DEVICE", "operation": "READ_BGP_ROUTE",
-                    "scope": READ_ROUTE["scope"], "args": READ_ROUTE["args"],
-                    "purpose": "This target is outside the authorized inventory.",
-                }),
-            )
-        receipts = sdk_feedback(wire["messages"])
-        learn = next(row for row in receipts.values() if row["tool"] == "learn")
-        observes = [row for row in receipts.values() if row["tool"] == "observe"]
-        assert learn.get("code") != "FOLLOWUP_REQUIRED"
-        assert any(row.get("status") in {"OK", "ADMITTED"} or row.get("executed") for row in observes)
-        assert any(row.get("status") == "REJECTED" for row in observes)
-        return tools_reply("abstain", {"reason": "Legal independent items already ran."})
+    def respond(ctx):
+        nonlocal calls
+        calls += 1
+        items = ctx["workbench"]["feedback"]
+        if calls == 1:
+            return [("load_skill", {"skill_id": "diagnostic.ospf"}), READ, second]
+        if calls == 2:
+            assert [row["ordinal"] for row in items] == [0, 1, 2]
+            assert items[0]["result"]["status"] == "LOADED"
+            assert items[2]["outcome"] == ("REJECTED" if illegal else "EXECUTED")
+            assert items[1]["outcome"] == "EXECUTED"
+            return [ABSTAIN]
+        return [finish(items)]
 
-    result, store = await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
-    [batch] = events(result, "native_tool_batch")
-    assert batch["response_calls"] == 3
-    assert not any(row.get("code") == "FOLLOWUP_REQUIRED" for row in batch.get("results") or [])
+    result, _ = await recorded(store, monkeypatch, replay, respond)
+    assert result.status == CaseStatus.ABSTAINED
     with store.transaction(write=False) as tx:
-        assert len(tx.observations(result.case_id)) == 1
-    assert result.status is CaseStatus.ABSTAINED
-
-
-async def test_overlap_and_independent_principals_charge_once_each(tmp_path, monkeypatch):
-    gda, hva = [], []
-    refs = {}
-
-    def handle(request):
-        nonlocal gda, hva
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        messages = wire["messages"]
-        payload = json.loads(messages[-1]["content"])
-        if messages[0]["content"].startswith("# Hypothesis Verification Agent"):
-            hva.append(payload)
-            if len(hva) == 1:
-                return tools_reply("inspect_evidence", {"request": inspect_stdout(
-                    refs["observation"], PREFIX,
-                )["request"]})
-            receipt = next(row["source_ref"] for row in material_ranges(payload)
-                           if PREFIX in row["text"])
-            return tools_reply("report", {"status": "SUPPORTED", "basis_refs": [receipt],
-                                          "rationale": "The local route is present with a selected next hop."})
-        gda.append(payload)
-        pack = payload["context_pack"]
-        if len(gda) == 1:
-            return tools_reply("read_network", READ_ROUTE)
-        if len(gda) == 2:
-            [item] = material_index(pack)
-            refs.update(evidence=item["evidence_id"], observation=item["ref"])
-            return tools_reply("propose_hypotheses", {"hypotheses": [{
-                "mechanism": "The route is installed and selected for the destination.",
-                "rationale": "Check the next hop and selected route.", "fault_targets": ["CE"],
-            }]})
-        if len(gda) == 3:
-            [hypothesis] = pack["epistemic_state"]["hypotheses"]
-            return tools_reply("verify_open", {
-                "goal": {"mode": "full_mechanism", "hypothesis": hypothesis["version_ref"]},
-                "targets": [{"device": "CE"}],
-            })
-        return tools_reply("abstain", {"reason": "Independent principals already charged separately."})
-
-    result, _ = await run_case(tmp_path, monkeypatch, handle, first_action_batch=True)
-    gda_rows = _gda_dispatches(result)
-    hva_rows = [
-        row for row in events(result, "evidence_working_set_dispatched")
-        if str(row.get("actor", "")).startswith("assignment:")
-    ]
-    first = next(row for row in gda_rows if row["charged_bytes"] > 0)
-    replay = next(row for row in gda_rows if row["invocation"] != first["invocation"] and row["raw_bytes"] > 0)
-    assert replay["charged_bytes"] == 0
-    assert hva_rows
-    assert all(row["charged_bytes"] > 0 for row in hva_rows if row["raw_bytes"] > 0)
-    assert "diagnosis.general" in str(gda_rows)
-    assert any(str(row.get("actor", "")).startswith("assignment:") for row in hva_rows)
-    assert result.status is CaseStatus.ABSTAINED
-
-
-async def test_existing_fold_and_complete_rca_protections_remain(tmp_path, monkeypatch):
-    general = 0
-
-    def provider(request):
-        nonlocal general
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        payload = json.loads(wire["messages"][-1]["content"])
-        general += 1
-        if general == 1:
-            return tools_reply("read_network", READ_ROUTE)
-        windows = material_ranges(payload) or []
-        assert any(PREFIX in row["text"] for row in windows)
-        if general == 2:
-            return tools_reply("propose_hypotheses", {"hypotheses": [{
-                "mechanism": "The selected route is present.",
-                "rationale": "The pinned capture already shows the prefix.", "fault_targets": ["CE"],
-            }]})
-        return tools_reply("abstain", {"reason": "Existing folding and RCA gates remain."})
-
-    result, _ = await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
-    assert events(result, "evidence_working_set_confirmed")
-    assert result.status is CaseStatus.ABSTAINED
+        assert replay.reads == len(tx.observations(CASE)) == (1 if illegal else 2)

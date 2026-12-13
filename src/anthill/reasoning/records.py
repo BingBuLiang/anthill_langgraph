@@ -11,14 +11,8 @@ Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max
 
 
 class Producer(StrictModel):
-    role: Literal["diagnosis.general", "diagnosis.verifier"]
-    assignment_ref: str | None = None
-
-    @model_validator(mode="after")
-    def require_assignment(self):
-        if bool(self.assignment_ref) != (self.role == "diagnosis.verifier"):
-            raise ValueError("Only the verifier has an assignment identity.")
-        return self
+    role: Ref
+    instance_handle: Ref
 
 
 class Claim(StrictModel):
@@ -74,3 +68,24 @@ class CognitionCommit(StrictModel):
     claims: tuple[Claim, ...] = ()
     evaluations: tuple[ClaimEvaluation, ...] = ()
     relations: tuple[Relation, ...] = ()
+
+
+class IndependentEvaluation(StrictModel):
+    """An independent judgment. Identity, provenance and delivery are not model inputs."""
+
+    target_ref: Ref = Field(description="Exact Hypothesis or Claim version_ref from the request.")
+    coverage: Literal["FULL_MECHANISM", "PARTIAL"]
+    verdict: EvidenceAssessment
+    references: list[Ref]
+    content: Text = Field(
+        description="State the actual judgment, basis, counterevidence and limits. "
+        "For PARTIAL, identify the specific proposition evaluated."
+    )
+
+    @model_validator(mode="after")
+    def require_directional_basis(self):
+        if self.verdict in {"SUPPORTED", "REFUTED"} and not self.references:
+            raise ValueError("A directional evaluation requires lawful evidence.")
+        if len(set(self.references)) != len(self.references):
+            raise ValueError("Cite each reference only once.")
+        return self

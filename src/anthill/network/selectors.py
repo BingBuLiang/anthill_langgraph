@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
 from ipaddress import ip_address, ip_network
 
 from pydantic import ValidationError
@@ -16,6 +17,11 @@ from anthill.network.capabilities import (
     READ_IP_ROUTE,
     READ_VRRP_STATUS,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from anthill.evidence.epochs import ContextEpochs
+    from anthill.evidence.observation_records import ObservationRecord
 
 
 _OPTION_SELECTORS = frozenset(
@@ -124,3 +130,46 @@ def bind_unique_afi(request: ReadRequest) -> ReadRequest:
     return request.model_copy(update={
         "scope": request.scope.model_copy(update={"afi_safi": family}),
     })
+
+
+def pre_policy_view_key(request: ReadRequest) -> tuple[str, str, str, str] | None:
+    """One device/session/family capability, independent of the requested prefix."""
+    peer = request.args.get("peer")
+    if (
+        request.operation == READ_BGP_ROUTE and request.scope.table == "adj_rib_in_pre_policy"
+        and isinstance(peer, str) and request.scope.afi_safi
+    ):
+        return request.device, request.scope.vrf or "default", request.scope.afi_safi, peer
+    return None
+
+
+def current_network_view_status(
+    observations: "Iterable[ObservationRecord]", epochs: "ContextEpochs",
+) -> dict[tuple[str, str, str, str], str]:
+    """Use actually committed, already authorized captures of the same deployment."""
+    state = {}
+    for row in observations:
+        if (
+            row.request is None or row.truncated
+            or (key := pre_policy_view_key(row.request)) is None
+            or any(value is not None and row.payload.get(name) != value
+                   for name, value in epochs.model_dump().items())
+        ):
+            continue
+        if row.normalization_error == "BGP_PRE_POLICY_VIEW_UNAVAILABLE":
+            state[key] = "UNSUPPORTED"
+        elif row.normalization_status == "READY":
+            state[key] = "SUPPORTED"
+    return state
+
+
+def network_view_hints(observations: "Iterable[ObservationRecord]", epochs: "ContextEpochs") -> list[dict]:
+    return [
+        {
+            "device": device, "operation": READ_BGP_ROUTE, "table": "adj_rib_in_pre_policy",
+            "vrf": vrf, "afi_safi": family, "peer": peer, "status": status,
+        }
+        for (device, vrf, family, peer), status in list(
+            current_network_view_status(observations, epochs).items()
+        )[-12:]
+    ]

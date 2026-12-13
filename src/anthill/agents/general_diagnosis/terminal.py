@@ -12,14 +12,15 @@ from anthill.reasoning.diagnosis import (
 )
 from anthill.reasoning.records import Text
 
-DirectBasisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^(E[1-9][0-9]*$|claim:)"})]
-ReportRef = Annotated[Text, Field(json_schema_extra={"pattern": "^REPORT:"})]
+DirectBasisRef = Annotated[Text, Field(pattern="^(E[1-9][0-9]*$|ev:|span:|claim:)")]
+EvaluationRef = Annotated[Text, Field(pattern="^v:")]
 
 
 class SelectedMechanism(StrictModel):
     hypothesis: HypothesisRef = Field(description="Current, delivered Hypothesis version_ref.")
-    reports: tuple[ReportRef, ...] = Field(
-        max_length=16, description="Adopt delivered independent full-mechanism REPORT IDs for this mechanism.",
+    evaluations: tuple[EvaluationRef, ...] = Field(
+        min_length=1, max_length=16,
+        description="Independent evaluation references already confirmed delivered through REPORT.",
     )
     anchor: ResponseAnchor
 
@@ -32,7 +33,7 @@ class ConcludeAction(StrictModel):
     selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=16)
     basis: tuple[DirectBasisRef, ...] = Field(
         min_length=1, max_length=32,
-        description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID. Adopt REPORT: IDs in selected[].reports.",
+        description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID. Cite independent evaluations in selected[].evaluations.",
     )
     explained_symptoms: tuple[Text | SymptomExplanation, ...] = Field(
         min_length=1, max_length=32,
@@ -58,8 +59,8 @@ class PartialAction(StrictModel):
         default=(), max_length=32, description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID.",
     )
     hypotheses: tuple[HypothesisRef, ...] = Field(default=(), max_length=16)
-    reports: tuple[ReportRef, ...] = Field(
-        default=(), max_length=16, description="Delivered independent reports explicitly adopted as partial findings.",
+    evaluations: tuple[EvaluationRef, ...] = Field(
+        default=(), max_length=16, description="Delivered independent evaluations explicitly adopted.",
     )
     unresolved: tuple[Text, ...] = Field(min_length=1, max_length=16)
     limitations: tuple[Text, ...] = Field(default=(), max_length=16)

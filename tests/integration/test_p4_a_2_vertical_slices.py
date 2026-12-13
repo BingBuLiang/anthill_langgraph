@@ -1,146 +1,123 @@
-"""Exercise direct Evidence decisions and diagnosis read policy end to end."""
+"""Offline read policy and resource authority through the production Case."""
 
-from typing import Any, cast
+from collections import Counter
 
 import pytest
-from test_p4_a_1_vertical_slices import DirectRouteModel, IndependentRouteModel, _app
+from test_runtime_evaluation import CASE, GDA, WAIT, OfflineEnvironment, diagnose
 
-from anthill.case.commands import CaseRunResult, StartDiagnosisCommand
-from anthill.case.records import CaseStatus
 from anthill.host.resources import BudgetResource
-
-OSPF_COMMAND = "show ip ospf interface json"
-CE_MTU = "The CE interface eth0 reports MTU 1500."
-
-
-def cli(device="CE", command=OSPF_COMMAND):
-    return {"device": device, "command": command, "purpose": "Measure the local OSPF interface MTU"}
-
-
-def event_rows(result: CaseRunResult, kind: str) -> list[dict[str, Any]]:
-    return [
-        cast(dict[str, Any], event["payload"])
-        for event in result.diagnosis_trace if event["kind"] == kind
-    ]
+from anthill.case.records import CaseStatus
+from anthill.host.policy import HostPolicy
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.network.adapters.fake import FakeReadGateway
+from anthill.network.cli_policy import CommandSafetyPolicy
+from anthill.network.frr import READ_LLDP_NEIGHBORS
+from anthill.network.gateway import GatekeepingReadGateway
 
 
-@pytest.mark.asyncio
-async def test_structured_route_evidence_closes_case_after_independent_review(tmp_path):
-    model = IndependentRouteModel()
-    app, store = _app(tmp_path, model)
-    result = await app.start(StartDiagnosisCommand(
-        case_id="case:p4a2", scenario_id="scenario:p4a2", question="Does CE have the route?",
-        requested_read_devices=("CE", "ISP"),
-    ))
-    assert result.status is CaseStatus.COMPLETED, result.diagnosis_trace[-8:]
-    assert result.diagnosis_result.evidence_ids == (model.evidence_id,)
-    assert "diagnosis.verifier" in model.roles
-    [read] = event_rows(result, "diagnosis_read")
-    assert model.evidence_id in read["evidence_refs"]
+class RecordEnvironment(OfflineEnvironment):
+    def __init__(self):
+        self.adapter = FakeReadGateway(
+            {
+                ("EXAMPLE", READ_LLDP_NEIGHBORS): {
+                    "device": "EXAMPLE",
+                    "completeness": "COMPLETE",
+                    "adjacencies": [
+                        {
+                            "local_device": "EXAMPLE",
+                            "local_interface": "first",
+                            "remote_device": "PAPER",
+                            "remote_interface": "second",
+                        }
+                    ],
+                },
+            }
+        )
+
+    def gateway(self, **settings):
+        return GatekeepingReadGateway(
+            self.adapter,
+            device_platforms={"EXAMPLE": "frr"},
+            cli_policy=CommandSafetyPolicy(),
+            **settings,
+        )
+
+
+def read(*, role="structured", device="EXAMPLE", hypothesis=None):
+    args = {"device": device, "purpose": "Review this fixture."}
+    if hypothesis is not None:
+        args["hypothesis_refs"] = [hypothesis]
+    if role == "cli":
+        return "read_cli", args | {"command": "show version"}
+    return "read_network", args | {"operation": READ_LLDP_NEIGHBORS}
+
+
+@pytest.mark.parametrize(
+    ("limit", "operation", "error"),
+    [
+        (0, "structured", "BUDGET_EXHAUSTED"),
+        (1, "cli", "POLICY_DENIED"),
+    ],
+)
+async def test_denied_or_exhausted_read_does_not_fabricate_evidence(
+    tmp_path, monkeypatch, limit, operation, error
+):
+    store = SQLiteDomainStore(tmp_path / "read.db")
+    env = RecordEnvironment()
+    counts = Counter()
+
+    def respond(ctx):
+        counts[GDA] += 1
+        if counts[GDA] == 1:
+            return [read(role=operation)]
+        if counts[GDA] == 2:
+            [item] = ctx["workbench"]["feedback"]
+            assert item["reason_code"] == error, item
+            return [("propose_result", {"kind": "ABSTAIN", "reason": "No source was acquired."})]
+        [item] = ctx["workbench"]["feedback"]
+        return [("finish", {"content": "No evidence.", "references": [item["result"]]})]
+
+    result, _ = await diagnose(
+        store,
+        monkeypatch,
+        respond,
+        environment=env,
+        host_policy=HostPolicy(
+            readable_devices=frozenset({"EXAMPLE"}),
+            allowed_operations=frozenset({READ_LLDP_NEIGHBORS}),
+            denied_operations=frozenset({"READ_CLI"}),
+        ),
+        quotas={BudgetResource.NETWORK_READ: limit},
+    )
+    assert result.status == CaseStatus.ABSTAINED and not env.adapter.calls
     with store.transaction(write=False) as tx:
-        assert tx.get(result.case_id).diagnosis_result == result.diagnosis_result
-        _, budget = tx.budget(result.case_id, "VERIFICATION")
-        assert budget.used[BudgetResource.NETWORK_READ] == 1
-        assert not budget.reservations
+        assert not tx.observations(CASE) and not tx.evidence(CASE)
+        assert not tx.budget(CASE, "execution")[1].used.get(BudgetResource.NETWORK_READ)
 
 
-@pytest.mark.asyncio
-async def test_invalid_evidence_cannot_close_case(tmp_path):
-    model = DirectRouteModel(invalid=True)
-    app, store = _app(tmp_path, model)
-    result = await app.start(StartDiagnosisCommand(
-        case_id="case:p4a2", scenario_id="scenario:p4a2", question="Does CE have the route?",
-        requested_read_devices=("CE", "ISP"),
-    ))
-    assert result.status is CaseStatus.ABSTAINED
-    assert result.diagnostic_decision == "abstain"
-    assert any(row.get("admission_issue", {}).get("code") == "EVIDENCE_NOT_FOUND"
-               for row in event_rows(result, "diagnosis_turn_rejected"))
-    assert "diagnosis.verifier" not in model.roles
+async def test_duplicate_current_structured_query_reuses_authorized_observation(
+    tmp_path, monkeypatch
+):
+    store = SQLiteDomainStore(tmp_path / "reuse.db")
+    env = RecordEnvironment()
+    turns = 0
+
+    def respond(ctx):
+        nonlocal turns
+        turns += 1
+        if turns <= 2:
+            return [read()]
+        return [WAIT]
+
+    await diagnose(store, monkeypatch, respond, environment=env)
+    assert len(env.adapter.calls) == 1
     with store.transaction(write=False) as tx:
-        assert tx.get(result.case_id).diagnosis_result == result.diagnosis_result
-
-
-@pytest.mark.asyncio
-async def test_duplicate_direct_cli_read_reuses_existing_observation(tmp_path):
-    class Model:
-        calls = 0
-
-        async def propose(self, role, instructions, payload, schema):
-            if role == "diagnosis.scoping":
-                return schema.model_validate({"goal": {"symptoms": [{
-                    "symptom_id": "sym-1", "description": CE_MTU, "object_hints": ["CE"],
-                }]}})
-            raise AssertionError(role)
-
-        async def propose_tools(self, role, instructions, messages, tools):
-            from native_tool_fixture import native_action, native_feedback
-            assert role == "diagnosis.general"
-            self.calls += 1
-            if self.calls == 1:
-                return native_action({"kind": "READ_CLI", "request": cli()})
-            if self.calls == 2:
-                return native_action({"kind": "READ_CLI", "request": cli()})
-            feedback = native_feedback(messages)
-            if self.calls == 3:
-                assert feedback["reused"] is True
-                return native_action({"kind": "READ_CLI", "request": cli()})
-            assert feedback["code"] == "DIAGNOSIS_READ_ALREADY_OBSERVED"
-            assert feedback["issue"]["existing_observation_id"]
-            return native_action({"kind": "ABSTAIN", "reason": "Already observed."})
-
-    model = Model()
-    app, store = _app(tmp_path, model, quota_overrides={BudgetResource.NETWORK_READ: 2})
-    result = await app.start(StartDiagnosisCommand(
-        case_id="case:p4a2", scenario_id="scenario:p4a2", question=CE_MTU,
-        requested_read_devices=("CE", "ISP"),
-    ))
-    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-    assert len(event_rows(result, "diagnosis_read")) == 1
-    assert event_rows(result, "diagnosis_read_reused")
-    with store.transaction(write=False) as tx:
-        assert len(tx.observations(result.case_id)) == 1
-        _, budget = tx.budget(result.case_id, "VERIFICATION")
-        assert budget.used[BudgetResource.NETWORK_READ] == 1
-        assert not budget.reservations
-
-
-@pytest.mark.asyncio
-async def test_case_denied_cli_cannot_be_read_by_diagnosis(tmp_path):
-    from anthill.host.policy import HostPolicy
-
-    class Model:
-        calls = 0
-        roles = []
-
-        async def propose(self, role, instructions, payload, schema):
-            self.roles.append(role)
-            if role == "diagnosis.scoping":
-                return schema.model_validate({"goal": {"symptoms": [{
-                    "symptom_id": "sym-1", "description": CE_MTU, "object_hints": ["CE"],
-                }]}})
-            raise AssertionError(role)
-
-        async def propose_tools(self, role, instructions, messages, tools):
-            from native_tool_fixture import native_action, native_feedback
-            self.roles.append(role)
-            assert role == "diagnosis.general"
-            self.calls += 1
-            if self.calls == 1:
-                return native_action({"kind": "READ_CLI", "request": cli()})
-            assert native_feedback(messages)["code"] == "READ_NOT_AUTHORIZED"
-            return native_action({"kind": "ABSTAIN", "reason": "CLI denied."})
-
-    model = Model()
-    app, store = _app(tmp_path, model, host_policy=HostPolicy(
-        readable_devices={"CE", "ISP"}, allowed_operations={"READ_BGP_ROUTE"},
-        denied_operations={"READ_CLI"},
-    ))
-    result = await app.start(StartDiagnosisCommand(
-        case_id="case:p4a2", scenario_id="scenario:p4a2", question=CE_MTU,
-        requested_read_devices=("CE", "ISP"),
-    ))
-    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-    assert "diagnosis.verifier" not in model.roles
-    with store.transaction(write=False) as tx:
-        assert not tx.observations(result.case_id)
+        reads = [
+            e
+            for e in tx.diagnosis_events(CASE)
+            if e.get("name") == "read_network" and e["kind"] == "action"
+        ]
+        assert len(reads) == 2 and all(e["outcome"] == "EXECUTED" for e in reads)
+        assert reads[0]["result"]["observation_id"] == reads[1]["result"]["observation_id"]
+        assert reads[1]["result"]["reused"] is True
+        assert tx.budget(CASE, "execution")[1].used[BudgetResource.NETWORK_READ] == 1

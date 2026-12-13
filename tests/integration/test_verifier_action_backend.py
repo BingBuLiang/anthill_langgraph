@@ -1,190 +1,97 @@
-"""Shared structured-model transport and JSON repair behavior."""
+"""Validate current SDK settings, transport failures, strict argument grammar and HVA wire schema."""
 
 import json
-from typing import Any, cast
 
+import httpx
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.host.resources import BudgetResource
-from anthill.infrastructure.agent_backends.structured_openai import (
-    OpenAIStructuredModel,
-    _parse_model_json,
-    _remove_json_trailing_commas,
-)
+from anthill.reasoning.records import IndependentEvaluation
+from anthill.evidence.epochs import ContextEpochs
+from anthill.host.exceptions import ModelCallFailed
+from anthill.host.executor import runtime_hooks
+from anthill.host.native_tools import native_action, native_actions
+from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
+from anthill.network.capabilities import CapabilityRegistry
+
+from test_runtime_provider import KEY, WAIT, Trace, completion, install_transport
 
 
-def model_rows(trace: DiagnosisTrace, kind: str) -> list[dict[str, Any]]:
-    return [cast("dict[str, Any]", event["payload"]) for event in trace.events
-            if event["kind"] == kind]
+def parse_native(raw):
+    return native_action({"function": {"name": "review", "arguments": raw}}, {"review": None})[1]
 
 
-@pytest.mark.parametrize(("role", "base_url", "config_value", "mode"), [
-    ("diagnosis.scoping", "https://api.deepseek.com", "true", "enabled"),
-    ("diagnosis.general", "https://api.deepseek.com/v1", None, "enabled"),
-    ("diagnosis.verifier", "https://api.deepseek.com", "true", "enabled"),
-    ("diagnosis.scoping", "https://api.deepseek.com", "false", "disabled"),
-    ("diagnosis.general", "https://provider.invalid/v1", "true", None),
+@pytest.mark.parametrize(("role", "base_url", "thinking", "on_wire"), [
+    ("diagnosis.scoping", "https://api.deepseek.com", True, "enabled"),
+    ("diagnosis.general", "https://api.deepseek.com/v1", True, "enabled"),
+    ("diagnosis.verifier", "https://api.deepseek.com", True, "enabled"),
+    ("diagnosis.scoping", "https://api.deepseek.com", False, "disabled"),
+    ("diagnosis.general", "https://offline.invalid/v1", True, None),
 ])
-async def test_structured_model_thinking_request(monkeypatch, role, base_url, config_value, mode):
-    import httpx
-    from native_tool_fixture import native_call
-    from pydantic import BaseModel
-
-    from anthill.entrypoints.pipeline import deepseek_thinking_enabled
-
-    openai = pytest.importorskip("openai")
-    sdk_client = openai.AsyncOpenAI
-    requests = []
-    native = role in {"diagnosis.general", "diagnosis.verifier"}
-
-    def respond(request):
-        requests.append(json.loads(request.content))
-        return httpx.Response(200, json={
-            "id": "completion", "object": "chat.completion", "created": 1,
-            "model": "fixture", "choices": [{
-                "index": 0, "finish_reason": "tool_calls" if native else "stop",
-                "message": native_call("finish", {"value": 1}) if native else {
-                    "role": "assistant", "content": '{"value":1}',
-                },
-            }],
-        })
-
-    def client(**kwargs):
-        return sdk_client(**kwargs, http_client=httpx.AsyncClient(
-            transport=httpx.MockTransport(respond),
-        ))
-
-    class Proposal(BaseModel):
-        value: int
-
-    monkeypatch.setattr(openai, "AsyncOpenAI", client)
-    trace = DiagnosisTrace("case:thinking", None)
+async def test_structured_model_thinking_request(monkeypatch, role, base_url, thinking, on_wire):
     roles = AgentRoleRegistry.from_package()
-    config = {} if config_value is None else {"ANTHILL_DEEPSEEK_THINKING": config_value}
-    thinking = deepseek_thinking_enabled(config)
-    backend = OpenAIStructuredModel(
-        trace, api_key="test", base_url=base_url, model="fixture", roles=roles,
-        deepseek_thinking=thinking,
+    trace = Trace()
+    requests = []
+    model = OpenAIStructuredModel(
+        trace, api_key=KEY, base_url=base_url, model="mock", roles=roles,
+        context_limit_tokens=32768, deepseek_thinking=thinking,
     )
-    if native:
-        response = await backend.propose_tools(
-            role, "Call finish.", [{"role": "user", "content": "{}"}],
-            [{"type": "function", "function": {"name": "finish", "parameters": Proposal.model_json_schema()}}],
-        )
-        assert json.loads(response["tool_calls"][0]["function"]["arguments"]) == {"value": 1}
-    else:
-        assert (await backend.propose(role, "Return JSON.", {}, Proposal)).value == 1
-    [request] = requests
-    [started] = model_rows(trace, "llm_started")
-    if native:
-        assert "response_format" not in request
-    else:
-        assert request["response_format"] == {"type": "json_object"}
-    assert started["thinking_disabled"] == (mode == "disabled")
-    assert started["thinking_mode"] == mode
-    assert request["max_tokens"] == started["max_output_tokens"] == (
-        16000 if mode == "enabled" else 6000
-    )
-    if mode is None:
-        assert "thinking" not in request
-    else:
-        assert request["thinking"] == {"type": mode}
-    if mode == "enabled":
-        assert "temperature" not in request
-    else:
-        assert request["temperature"] == 0
+
+    async def mock(request):
+        requests.append(json.loads(request.content))
+        return completion(request)
+
+    install_transport(monkeypatch, mock)
+    context = {"instance_handle": "i:fixture", "events": [], "workbench": {}}
+    body, finish, _, _, _ = await model.invoke(roles.get(role), context, WAIT, 32768)
+    [wire] = requests
+    assert body["tool_calls"][0]["function"]["name"] == "wait"
+    assert finish == "tool_calls" and "response_format" not in wire
+    assert wire["max_tokens"] == (16000 if on_wire == "enabled" else 6000)
+    assert wire["tool_choice"] == ("auto" if on_wire == "enabled" else "required")
+    assert wire.get("thinking") == ({"type": on_wire} if on_wire else None)
+    assert wire.get("temperature") == (None if on_wire == "enabled" else 0)
 
 
 async def test_transport_retry_is_metered_and_bounded(monkeypatch):
-    import httpx
-    from pydantic import BaseModel
-
-    from anthill.host.exceptions import ModelCallFailed
-    from anthill.infrastructure.agent_backends import structured_openai
-
-    openai = pytest.importorskip("openai")
+    roles = AgentRoleRegistry.from_package()
+    trace = Trace()
     attempts = []
-    delays = []
-    trace = DiagnosisTrace("case:transport", None)
+
+    async def timeout_response(request):
+        attempts.append(request)
+        raise httpx.ReadTimeout("Private transport content must never enter the trace.", request=request)
+
+    install_transport(monkeypatch, timeout_response)
     backend = OpenAIStructuredModel(
-        trace, roles=AgentRoleRegistry.from_package(), api_key="test", base_url=None, model="fixture",
+        trace, api_key=KEY, base_url="https://offline.invalid/v1", model="mock",
+        roles=roles, context_limit_tokens=1000,
     )
-
-    class Proposal(BaseModel):
-        value: int
-
-    real_client = openai.AsyncOpenAI
-
-    def provider(request):
-        attempts.append(1)
-        if len(attempts) <= 2:
-            raise httpx.ReadTimeout("fixture timeout", request=request)
-        return httpx.Response(200, json={
-            "id": "response", "object": "chat.completion", "created": 1, "model": "fixture",
-            "choices": [{
-                "index": 0, "finish_reason": "stop",
-                "message": {"role": "assistant", "content": '{"value":1}'},
-            }],
-        })
-
-    def client(*, timeout, max_retries, **kwargs):
-        assert timeout.connect == 20
-        assert max_retries == 0
-        return real_client(
-            timeout=timeout, max_retries=max_retries, **kwargs,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
-        )
-
-    async def fake_sleep(delay):
-        delays.append(delay)
-
-    monkeypatch.setattr(openai, "AsyncOpenAI", client)
-    monkeypatch.setattr(structured_openai, "sleep", fake_sleep)
-    result = await backend.propose("diagnosis.scoping", "", {}, Proposal)
-    assert result.value == 1
-    assert delays == [1, 2]
-    assert backend.remaining_calls() == 33
-    assert [row["outcome"] for row in model_rows(trace, "llm_finished")] == [
-        "APITimeoutError", "APITimeoutError", "VALIDATED",
-    ]
-
-    attempts.clear()
-    backend.budget.limits[BudgetResource.LLM_CALL] = 4
-    with pytest.raises(ModelCallFailed, match="APITimeoutError"):
-        await backend.propose("diagnosis.scoping", "", {}, Proposal)
+    with pytest.raises(RuntimeError, match="^PROVIDER_ERROR$"):
+        await backend.invoke(roles.get("diagnosis.scoping"), {"instance_handle": "i:scoping"}, WAIT, 1000)
     assert len(attempts) == 1
-    assert backend.remaining_calls() == 0
+    [(kind, payload)] = trace.events
+    assert kind == "provider_failure" and payload["actor"] == "i:scoping"
+    assert "Private transport content" not in str(payload)
 
 
-def test_trailing_comma_repair_preserves_strings():
-    raw = '{"text":"literal ,} and \\\" quote", "values":[1,],}'
-    assert json.loads(_remove_json_trailing_commas(raw)) == {
-        "text": 'literal ,} and " quote', "values": [1],
-    }
-    for invalid in ('{"values":[,]}', '{"values":[1,,]}'):
-        with pytest.raises(json.JSONDecodeError):
-            json.loads(_remove_json_trailing_commas(invalid))
+def test_strict_trailing_comma_rejects_mutation_and_preserves_legitimate_strings():
+    legal = '{"text":"literal ,} and \\\" quote", "values":[1]}'
+    assert parse_native(legal) == {"text": 'literal ,} and " quote', "values": [1]}
+    for invalid in ('{"values":[1,]}', '{"values":[,]}', '{"values":[1,,]}'):
+        with pytest.raises(ModelCallFailed, match="Invalid JSON"):
+            parse_native(invalid)
 
 
-def test_missing_object_comma_repair_preserves_values_and_validates_schema():
-    from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
-
-    repaired, kind = _parse_model_json(
-        '{"action":{"kind":"ABSTAIN" "reason":"Retain the literal ,} and the exact value."}}'
-    )
-    assert kind == "MISSING_MEMBER_COMMA"
-    parsed = DiagnosisTurn.model_validate_json(repaired)
-    assert parsed.action.reason == "Retain the literal ,} and the exact value."
+def test_missing_object_comma_is_rejected_without_a_semantic_correction():
+    with pytest.raises(ModelCallFailed, match="Invalid JSON"):
+        parse_native('{"action":{"kind":"ABSTAIN" "reason":"Retain the literal ,} and exact value."}}')
 
 
 @pytest.mark.parametrize("suffix", [' {"ignored":true}', ' trailing explanation', ' {broken'])
 def test_extra_data_rejects_additional_intent(suffix):
-    from anthill.host.exceptions import ModelCallFailed
-
-    with pytest.raises(ModelCallFailed, match="json_invalid"):
-        _parse_model_json(' \n\t{"action":{"kind":"ABSTAIN","reason":"done"}}' + suffix)
+    with pytest.raises(ModelCallFailed, match="Invalid JSON"):
+        parse_native(' \n\t{"action":{"kind":"ABSTAIN","reason":"done"}}' + suffix)
 
 
 @pytest.mark.parametrize("raw,code", [
@@ -194,89 +101,75 @@ def test_extra_data_rejects_additional_intent(suffix):
     ('\u00a0{"a":1} trailing', "json_invalid"),
 ])
 def test_extra_data_recovery_keeps_existing_json_validation(raw, code):
-    from anthill.host.exceptions import ModelCallFailed
-
-    with pytest.raises(ModelCallFailed, match=code):
-        _parse_model_json(raw)
-
-
-def test_json_repair_escapes_literal_control_characters_inside_values():
-    raw = '{"action":{"kind":"ABSTAIN","reason":"first\nsecond\tthird"}}'
-    repaired, kind = _parse_model_json(raw)
-    assert kind == "UNESCAPED_STRING_CONTROL"
-    assert json.loads(repaired)["action"]["reason"] == "first\nsecond\tthird"
+    with pytest.raises(ModelCallFailed) as rejected:
+        parse_native(raw)
+    assert rejected.value.code == code
 
 
-@pytest.mark.parametrize("raw,code", [
-    ('{"action":{"kind":"ABSTAIN"', "json_invalid"),
-    ('{"action":{"kind":"ABSTAIN" "kind":"CONCLUDE"}}', "duplicate_json_key"),
-    ('{"action":{"kind":"ABSTAIN","reason":"an unescaped "quote" here"}}', "json_invalid"),
+def test_literal_control_characters_require_valid_json_escape_sequences():
+    invalid = '{"action":{"kind":"ABSTAIN","reason":"first\nsecond\tthird"}}'
+    with pytest.raises(ModelCallFailed, match="Invalid JSON"):
+        parse_native(invalid)
+    assert parse_native(json.dumps({"reason": "first\nsecond\tthird"})) == {
+        "reason": "first\nsecond\tthird",
+    }
+
+
+@pytest.mark.parametrize("raw", [
+    '{"action":{"kind":"ABSTAIN"',
+    '{"action":{"kind":"ABSTAIN" "kind":"CONCLUDE"}}',
+    '{"action":{"kind":"ABSTAIN","reason":"an unescaped "quote" here"}}',
 ])
-def test_json_repair_rejects_incomplete_or_ambiguous_values(raw, code):
-    from anthill.host.exceptions import ModelCallFailed
+def test_json_repair_rejects_incomplete_or_ambiguous_values(raw):
+    with pytest.raises(ModelCallFailed) as rejected:
+        parse_native(raw)
+    assert rejected.value.code == "json_invalid"
 
-    with pytest.raises(ModelCallFailed, match=code):
-        _parse_model_json(raw)
 
-
-@pytest.mark.parametrize("status", [None, "SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"])
+@pytest.mark.parametrize("status", ["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"])
 async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(monkeypatch, status):
-    import httpx
-    from native_tool_fixture import native_call
-
-    from anthill.host.native_tools import tool_arguments, tool_calls
-    from anthill.agents.hypothesis_verification.native_tools import (
-        _ACTIONS,
-        _action_tool,
-        verification_native_action,
-    )
-
-    openai = pytest.importorskip("openai")
-    sdk_client = openai.AsyncOpenAI
+    roles = AgentRoleRegistry.from_package()
+    tools = runtime_hooks(
+        roles=roles, read_gateway=None, capabilities=CapabilityRegistry(()), epochs=ContextEpochs(),
+    )["tools"]
+    declaration = tools["evaluate_independently"][0]
+    definition = roles.get("diagnosis.verifier")
+    trace = Trace()
     requests = []
-    states = ["SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED"]
-    def respond(request):
+    proposal = {
+        "target_ref": "h1@1", "coverage": "PARTIAL", "verdict": status,
+        "references": ["E12"], "content": "The local proposition is independently examined.",
+    }
+
+    async def mock(request):
         requests.append(json.loads(request.content))
         return httpx.Response(200, json={
-            "id": "completion", "object": "chat.completion", "created": 1,
-            "model": "fixture", "choices": [{
-                "index": 0, "finish_reason": "tool_calls",
-                "message": native_call("report", {
-                    "status": status, "rationale": "Scoped proposition.",
-                }),
-            }],
+            "id": "completion", "object": "chat.completion", "created": 1, "model": "mock",
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "tool_calls": [{
+                    "id": "one-review", "type": "function",
+                    "function": {"name": "evaluate_independently", "arguments": json.dumps(proposal)},
+                }],
+            }}],
         })
 
-    def client(**kwargs):
-        return sdk_client(**kwargs, http_client=httpx.AsyncClient(
-            transport=httpx.MockTransport(respond),
-        ))
-
-    monkeypatch.setattr(openai, "AsyncOpenAI", client)
-    roles = AgentRoleRegistry.from_package()
-    role = roles.blueprint("diagnosis.verifier")
+    install_transport(monkeypatch, mock)
     model = OpenAIStructuredModel(
-        DiagnosisTrace("case:wire-schema", None), roles=roles,
-        api_key="test", base_url=None, model="fixture",
+        trace, roles=roles, api_key=KEY, base_url="https://offline.invalid/v1",
+        model="mock", context_limit_tokens=1000,
     )
-    tools = [
-        _action_tool(name, *_ACTIONS[name]) for name in ("claim", "report")
-    ]
-    response = await model.propose_tools(
-        "diagnosis.verifier", role.instructions,
-        [{"role": "user", "content": "A scoped proposition."}], tools,
+    response, finish, _, _, _ = await model.invoke(
+        definition, {"instance_handle": "i:verifier"}, [declaration], 1000,
     )
-    call, = tool_calls(response)
-    parsed = verification_native_action(*tool_arguments(call, {"claim", "report"}))
-    assert parsed.status == status
-    [request] = requests
-    assert "response_format" not in request
-    schemas = {item["function"]["name"]: item["function"]["parameters"] for item in request["tools"]}
-    properties = schemas["report"]["properties"]
-    assert properties["status"]["anyOf"] == [{"enum": states, "type": "string"}, {"type": "null"}]
-    assert schemas["report"]["required"] == ["status", "rationale"]
-    assert all(state in request["messages"][0]["content"] for state in states)
-    assert set(properties) == {
-        "status", "basis_refs", "rationale", "unresolved", "incomplete", "reviewed_report_refs",
-        "limitations",
+    [call] = native_actions(response, finish)
+    _, parsed = native_action(call, tools)
+    assert IndependentEvaluation.model_validate(parsed).verdict == status
+    [wire] = requests
+    [schema] = [item["function"]["parameters"] for item in wire["tools"]]
+    assert set(schema["properties"]) == {
+        "target_ref", "coverage", "verdict", "references", "content",
     }
+    assert set(schema["properties"]["verdict"]["enum"]) == {
+        "SUPPORTED", "REFUTED", "PROVISIONAL", "UNDETERMINED",
+    }
+    assert "response_format" not in wire

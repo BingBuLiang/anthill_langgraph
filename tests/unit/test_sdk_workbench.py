@@ -1,59 +1,26 @@
+"""Workbench material projection is distinct from SDK delivery authority."""
+
 import json
 
-from anthill.workbench.projection import project_request
+from anthill.workbench.projection import project_request, project_workbench
 
 
-def test_current_report_and_handoff_survive_history_selection_once():
-    report = {
-        "report_ref": "REPORT:1",
-        "target_version": 1,
-        "status": "SUPPORTED",
-        "rationale": "independent reason",
-    }
-    handoff = {
-        "primitive": "HANDOFF",
-        "message_id": "communication:1",
-        "payload": {"limitations": ["source unavailable"]},
-    }
-    current = {
-        "context_pack": {"verification_reports": [report], "initial_handoff": handoff},
-        "feedback": report,
-    }
-    assistant = {
-        "role": "assistant",
-        "tool_calls": [
-            {
-                "id": "v",
-                "function": {
-                    "name": "verify",
-                    "arguments": '{"purpose":"challenge"}',
-                },
-            }
+def test_current_workbench_keeps_fact_not_its_archive_payload():
+    projected = project_workbench({
+        "evidence_lineage": "private",
+        "observation_summary": [{"observation_id": "o:1", "epochs": {"state": "private"}}],
+        "evidence_summary": [
+            {"observation_id": "o:1", "evidence_id": "raw:1", "fact": {
+                "kind": "raw_cli", "archive_digest": "hidden",
+            }},
+            {"observation_id": "o:1", "evidence_id": "derived:1", "fact": {"state": "ready"}},
         ],
-    }
-    tool = {
-        "role": "tool",
-        "tool_call_id": "v",
-        "content": json.dumps(
-            {
-                "verification_feedback": report,
-                "handoff": handoff,
-                "executed": True,
-            }
-        ),
-    }
-    for prefix in ([], [assistant, tool]):
-        messages = project_request([*prefix, {"role": "user"}], current)
-        wire = json.dumps(messages)
-        assert wire.count("independent reason") == wire.count("source unavailable") == 1
-        if prefix:
-            assert messages[0] == assistant
-            result = json.loads(messages[1]["content"])
-            assert (
-                result["executed"] and result["verification_feedback"]["report_ref"] == "REPORT:1"
-            )
-            assert "rationale" not in result["verification_feedback"]
-    assert current["feedback"] == report
+    })
+    assert "evidence_lineage" not in projected and "private" not in str(projected)
+    [source] = projected["observation_summary"]
+    [fact] = projected["evidence_summary"]
+    assert source["evidence_id"] == "raw:1" and "hidden" not in str(source)
+    assert fact["evidence_id"] == "derived:1" and fact["fact"] == {"state": "ready"}
 
 
 def test_partial_and_folded_streams_and_route_context():
@@ -108,31 +75,3 @@ def test_partial_and_folded_streams_and_route_context():
     assert (edge["source"], edge["egress"], edge["routing_context"]) == ("R", "eth0", "blue")
     assert edge["destination_prefix"] == "::/0" and edge["next_hop"] == "fe80::1"
     assert edge["resolution"] == "UNRESOLVED" and edge["version_ref"] == "edge@1"
-
-
-def test_delivery_cannot_reuse_proof_for_modified_public_content():
-    import pytest
-
-    from anthill.contracts.errors import ContractViolation
-    from anthill.host.structured import ModelDelivery
-
-    delivery = ModelDelivery("diagnosis.general", "turn", lambda *_: None)
-    host = {
-        "context_pack": {},
-        "evidence_working_set": [
-            {
-                "observation_id": "obs:x",
-                "receipt_id": "private",
-                "stream": "stdout",
-                "start_byte": 0,
-                "end_byte": 3,
-                "text": "abc",
-            }
-        ],
-    }
-    messages = delivery.bind_projection([{"role": "user"}], host, ())
-    assert "private" not in messages[-1]["content"]
-    assert delivery.current_material(messages) == (host, ())
-    messages[-1]["content"] = messages[-1]["content"].replace("abc", "xyz")
-    with pytest.raises(ContractViolation, match="MODEL_WIRE_HISTORY_CHANGED"):
-        delivery.current_material(messages)

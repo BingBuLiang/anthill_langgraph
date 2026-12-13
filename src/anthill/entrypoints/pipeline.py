@@ -7,13 +7,8 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 
-
 def load_pipeline_config(dotenv_path: Path) -> dict[str, str | None]:
     return {**dotenv_values(dotenv_path), **environ}
-
-
-def trace_action_tags_enabled(config: Mapping[str, str | None]) -> bool:
-    return (config.get("TRACE_ACTION_TAGS") or "").strip().lower() in {"1", "true"}
 
 
 def config_enabled(config: Mapping[str, str | None], key: str, default: bool) -> bool:

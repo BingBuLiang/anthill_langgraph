@@ -1,8 +1,10 @@
-"""Validate a diagnosis against bound evidence, hypotheses and independent reports."""
+"""Validate a diagnosis against bound evidence, hypotheses and independent evaluations."""
 
 from collections.abc import Callable
+from secrets import token_urlsafe
 
-from anthill.communication.delivery import report_fingerprint
+from pydantic import TypeAdapter
+
 from anthill.reasoning.records import BoundRef
 from anthill.agents.general_diagnosis.terminal import (
     AbstainAction,
@@ -10,12 +12,9 @@ from anthill.agents.general_diagnosis.terminal import (
     PartialAction,
     TerminalAction,
 )
+from anthill.reasoning.diagnosis import DiagnosisDecisionProposal, SymptomExplanation
 from anthill.case.diagnosis import DiagnosisResult
-from anthill.reasoning.diagnosis import (
-    DiagnosisDecision,
-    DiagnosisDecisionProposal,
-    SymptomExplanation,
-)
+from anthill.reasoning.diagnosis import DiagnosisDecision
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.references import ReferenceIssue
 from anthill.network.raw_outputs import RawOutputError
@@ -23,17 +22,15 @@ from anthill.reasoning.fault_targets import (
     ensure_decision_fault_target,
     ensure_hypothesis_fault_targets,
 )
-from anthill.reasoning.reports import report_is_current
 from anthill.reasoning.versions import canonical_ref
-from anthill.topology.versions import topology_ref
 
 
 def evaluate_response(
     action: TerminalAction, *, case, state, scope_revision: int, evidence_version: str,
-    reports: dict, delivered: set[str], material: Callable, bind_version: Callable,
-    sources: Callable, require_reports: Callable, check_output: Callable, assemble: Callable,
+    bind_version: Callable,
+    sources: Callable, require_evaluations: Callable, bind_evaluation: Callable, check_output: Callable, assemble: Callable,
 ) -> tuple[DiagnosisResult | None, dict | None]:
-    """Check the argument and its exact version pins without taking a session or writing storage."""
+    """Check the structured proposal and its exact pins without mutating the Case."""
     assert isinstance(action, (ConcludeAction, PartialAction, AbstainAction))
     errors: list[dict] = []
     unchecked: list[dict] = []
@@ -70,13 +67,7 @@ def evaluate_response(
             code = str(exc).partition(":")[0]
             if isinstance(exc, RawOutputError) or code == "DECISION_ANCHOR_ARCHIVE_INTEGRITY":
                 raise
-            if code == "RCA_REPORT_AUTHORITY_UNAVAILABLE":
-                owner = "HOST"
-            elif code in {"RCA_CONTESTED_MECHANISM", "RCA_INDEPENDENT_HVA_REPORT_REQUIRED"} or (
-                code.startswith("RCA_REPORT_") and code not in {
-                    "RCA_REPORT_TARGET_MISMATCH", "RCA_REPORT_NOT_DELIVERED", "RCA_REPORT_CITATION_REQUIRED",
-                }
-            ):
+            if code in {"RCA_CONTESTED_MECHANISM", "RCA_INDEPENDENT_HVA_EVALUATION_REQUIRED"}:
                 owner = "INVESTIGATION"
             else:
                 owner = "AGENT"
@@ -116,8 +107,8 @@ def evaluate_response(
     bindings = {}
     comparisons = []
     symptoms = []
-    reports_by_hypothesis = {}
-    report_refs = ()
+    evaluations_by_hypothesis = {}
+    evaluation_refs = ()
     basis_bindings = []
     limitations = action.limitations
     unresolved = action.unresolved
@@ -142,14 +133,14 @@ def evaluate_response(
             if output is not None and output.fault_reasons_by_locator:
                 check(field, check_output, anchor[0] if anchor else item.anchor, output, field)
 
-            for report_index, ref in enumerate(item.reports):
+            for evaluation_index, ref in enumerate(item.evaluations):
                 if ref in adopted:
-                    error(f"{path}.reports[{report_index}]", "RCA_DUPLICATE_REPORT_REFERENCE",
-                          "Adopt an independent report only once.", reference=ref)
+                    error(f"{path}.evaluations[{evaluation_index}]", "RCA_DUPLICATE_EVALUATION_REFERENCE",
+                          "Adopt an independent evaluation only once.", reference=ref)
                 adopted.add(ref)
             if subject is None:
                 unchecked.extend((
-                    {"field": f"{path}.reports", "reason": "Hypothesis binding failed."},
+                    {"field": f"{path}.evaluations", "reason": "Hypothesis binding failed."},
                     {"field": f"{field}.device", "reason": "Anchor membership in fault_targets requires the hypothesis."},
                 ))
                 continue
@@ -162,9 +153,10 @@ def evaluate_response(
                       "Select an anchor within this hypothesis's allowed attribution targets.")
             if anchor:
                 anchors[subject.ref], bindings[subject.ref] = anchor
-            check(f"{path}.reports", require_reports, (subject.ref,), item.reports)
-            reports_by_hypothesis[subject.ref] = item.reports
-        report_refs = tuple(dict.fromkeys(ref for item in action.selected for ref in item.reports))
+            check(f"{path}.evaluations", require_evaluations,
+                  f"{subject.ref}@{subject.snapshot_version}", item.evaluations)
+            evaluations_by_hypothesis[subject.ref] = item.evaluations
+        evaluation_refs = tuple(dict.fromkeys(ref for item in action.selected for ref in item.evaluations))
 
         expected = {row.symptom_id for row in case.task.goal.symptoms}
         seen_symptoms, explained = set(), set()
@@ -233,34 +225,16 @@ def evaluate_response(
         for index, ref in enumerate(action.hypotheses):
             if subject := hypothesis(ref, f"hypotheses[{index}]"):
                 chosen[subject.ref] = subject
-        report_refs = action.reports
-        grounded_report = False
-        for index, ref in enumerate(report_refs):
-            report = reports.get(ref)
-            if (report is None or ref not in delivered or not report.agent_reported
-                or report.case_id != case.case_id or report.interaction_error is not None
-                or report.execution_outcome not in {"COMPLETED", "PARTIAL"}
-                or not report_is_current(report, state, scope_revision, case.task.revision,
-                                         material)
-            ):
-                error(f"reports[{index}]", "REPORT_NOT_CURRENT_OR_DELIVERED",
-                      "Adopt an applicable report actually delivered for this Case.", reference=ref)
-            elif report.conclusion in {"SUPPORTED", "PROVISIONAL", "REFUTED"} and any(
-                not topology_ref(pin.ref) for pin in report.material
-            ):
-                grounded_report = True
-        if not action.basis and not grounded_report:
-            error("basis", "PARTIAL_SUBSTANTIVE_BASIS_REQUIRED",
-                  "Cite substantive material or a grounded independent finding for the partial diagnosis.",
-                  blocked=True)
+        evaluation_refs = action.evaluations
 
     if not errors:
-        for index, ref in enumerate(report_refs):
-            report = reports[ref]
-            if any(not topology_ref(pin.ref) for pin in report.material):
-                field = f"reports[{index}]"
-                if bound := check(field, bind_basis, ref, field, report=report):
-                    basis_bindings.append(bound)
+        for index, ref in enumerate(evaluation_refs):
+            field = f"evaluations[{index}]"
+            if bound := check(field, bind_evaluation, ref, field):
+                basis_bindings.append(bound)
+        if partial and not basis_bindings:
+            error("basis", "PARTIAL_SUBSTANTIVE_BASIS_REQUIRED",
+                  "Cite substantive material or a grounded independent finding.", blocked=True)
 
     if errors:
         first = errors[0]
@@ -273,12 +247,11 @@ def evaluate_response(
     proposal = DiagnosisDecisionProposal(
         decision=DiagnosisDecision(action.kind), case_revision=case.revision, scope_revision=scope_revision,
         evidence_version=evidence_version, summary=summary,
-        selected_hypotheses=tuple(chosen), report_refs=report_refs,
+        selected_hypotheses=tuple(chosen), evaluation_refs=evaluation_refs,
         hypothesis_bindings=tuple(BoundRef(ref=row.ref, version=row.snapshot_version)
                                   for row in chosen.values()),
         mechanism_versions={ref: row.mechanism_version for ref, row in chosen.items()},
-        reports_by_hypothesis=reports_by_hypothesis,
-        report_fingerprints={ref: report_fingerprint(reports[ref]) for ref in report_refs},
+        evaluations_by_hypothesis=evaluations_by_hypothesis,
         anchors=tuple(anchors.values()), basis=action.basis if complete or partial else (),
         explained_symptoms=tuple(row.symptom for row in symptoms),
         symptom_explanations=tuple(symptoms), alternatives=tuple(comparisons),
@@ -287,3 +260,23 @@ def evaluate_response(
         follow_up=action.follow_up if not complete else None,
     )
     return assemble(proposal, chosen, anchors, bindings, basis_bindings), None
+
+
+
+TERMINAL_PROPOSAL = TypeAdapter(TerminalAction)
+
+
+def propose_result(tx, case_id, actor, action):
+    """Publish the Agent's structured anchors and reasoning without ending the task."""
+    if tx.execution(case_id)[0] != actor:
+        raise ContractViolation("FINISH_ROOT_REQUIRED")
+    action = TERMINAL_PROPOSAL.validate_python(action)
+    ref = f"result:{token_urlsafe(9)}"
+    tx.record(case_id, kind="result_proposed", actor=actor, ref=ref,
+              proposal=action.model_dump(mode="json"))
+    return ref
+
+
+def candidate_for(tx, case_id, ref):
+    return next((row for row in tx.diagnosis_events(case_id)
+                 if row["kind"] == "result_proposed" and row["ref"] == ref), None)

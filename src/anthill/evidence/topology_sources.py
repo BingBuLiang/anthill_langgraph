@@ -12,8 +12,8 @@ from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.case.records import CaseRecord
 from anthill.evidence.epochs import ContextEpochs
 from anthill.evidence.status import ObservationStatus
-from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.exceptions import BudgetExceeded
+from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.network.errors import UnsupportedCapability
 from anthill.evidence.records import EvidenceRecord
 from anthill.evidence.observation_records import ObservationRecord, OutputStream, RawOutputRef
@@ -35,11 +35,13 @@ def topology_source_lookup(
     captures: dict[tuple[str, int], bytes | None] = {}
     roots: dict[str, tuple[ObservationRecord, RawOutputRef] | None] = {}
     resolved: dict[str, str | None] = {}
+    with store.transaction(write=False) as tx:
+        journal = tx.diagnosis_events(case.case_id) if trace.case_id == case.case_id else ()
     events = {
         f"receipt:{item['payload'].get('receipt_id')}": item["payload"]
-        for item in trace.events if item.get("kind") == "evidence_window_delivered"
+        for item in journal if item.get("kind") == "evidence_window_delivered"
         and item["payload"].get("substantive")
-    } if trace.case_id == case.case_id else {}
+    }
     events.update({row["evidence_ref"]: row for row in tuple(events.values()) if row.get("evidence_ref")})
     evidence: dict[str, EvidenceRecord] | None = None
     raw_store = store.raw_outputs(case.case_id)
