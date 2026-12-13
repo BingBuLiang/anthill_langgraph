@@ -20,7 +20,7 @@ from anthill.evidence.selection import _epoch_match
 from anthill.host.budget import ACCESS_RESOURCES
 from anthill.network.inventory import DeviceCapabilityApplicability
 from anthill.host.context_projector import DiagnosisContextProjector
-from anthill.case.orchestration.dynamic_scoping import investigate_structure
+from anthill.host.scoping_execution import investigate_structure
 from anthill.communication.scoping import build_scoping_result, require_scoping_replay_identity, scoping_request
 from anthill.workbench.scoping import initial_handoff_refs, scoping_model_input
 from anthill.host.scoping_budget import ScopingLimits, scoping_availability, scoping_usage

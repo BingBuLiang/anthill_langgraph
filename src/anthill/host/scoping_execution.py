@@ -1,11 +1,14 @@
 """Host admission and bounded dispatch for the existing Scoping Agent."""
 
+from __future__ import annotations
+
 from asyncio import get_running_loop, timeout
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from json import dumps, loads
 from sqlite3 import Error as SQLiteError
+from typing import TYPE_CHECKING
 
 from pydantic import JsonValue, ValidationError
 
@@ -14,7 +17,6 @@ from anthill.workbench.history_projection import detached_sources, initial_tool_
 from anthill.host.loop import run_agent_turns, invoke_native
 from anthill.host.session import RoleSession
 from anthill.host.structural_batch import execute_structural_batch
-from anthill.case.evidence_access import EvidenceAccess
 from anthill.evidence.references import ReferenceIssue
 from anthill.communication.messages import SCOPING_ROLE, ScopingRequestPayload
 from anthill.contracts.context_pack import ContextPack
@@ -66,6 +68,9 @@ from anthill.knowledge.skills import SkillSessionState
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
 from anthill.evidence.disclosure import delivered_scoping_facts
 from anthill.topology.versions import delivered_topology_refs
+
+if TYPE_CHECKING:
+    from anthill.case.evidence_access import EvidenceAccess
 
 _EVIDENCE_BUDGET_ERRORS = {
     f"{resource.value}_EXHAUSTED": resource

@@ -10,7 +10,7 @@ from anthill.knowledge.skills import SkillRegistry, SkillSessionState
 from anthill.workbench.projection import material_ranges
 from anthill.host.budget import BudgetLedger
 from anthill.workbench.scoping import scoping_model_input
-from anthill.case.orchestration.dynamic_scoping import (
+from anthill.host.scoping_execution import (
     investigate_structure,
 )
 from anthill.contracts.case import DiagnosisGoal
