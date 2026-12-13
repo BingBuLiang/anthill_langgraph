@@ -26,7 +26,7 @@ from anthill.host.diagnosis_session import (
 )
 from anthill.host.executor import DiagnosisActionExecutor
 from anthill.host.verification_host import IssueVerification
-from anthill.infrastructure.storage.sqlite_store import DomainTransaction
+from anthill.infrastructure.storage.diagnosis import persist_running
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.commands import CaseRunResult
 from anthill.communication.messages import AgentEndpoint
@@ -60,15 +60,10 @@ def start_diagnosis(session: DiagnosisSession) -> None:
     session.epistemic = EpistemicState(case_id=session.case.case_id)
     running = session.case.advance(CaseStatus.RUNNING)
     if session.store is not None:
-        with session.store.transaction() as tx:
-            try:
-                revision, persisted_budget = tx.budget(session.case.case_id, "VERIFICATION")
-            except KeyError as exc:
-                raise ContractViolation("DIAGNOSIS_INITIAL_BUDGET_MISSING") from exc
-            if revision != session.budget_revision or persisted_budget != session.budget:
-                raise ContractViolation("DIAGNOSIS_INITIAL_BUDGET_MISMATCH")
-            tx.replace(running, session.case.revision)
-            tx.append_inventory(session.case.case_id, session.inventory)
+        persist_running(
+            session.store, running, expected_revision=session.case.revision,
+            budget=session.budget, budget_revision=session.budget_revision, inventory=session.inventory,
+        )
     session.case = running
 
 
@@ -96,9 +91,6 @@ async def run_diagnosis(
         [CaseRecord, InMemoryObservationStore, str], GatekeepingReadGateway
     ],
     issue_verification: IssueVerification,
-    persist_material: Callable[
-        [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
-    ],
     skill_registry: SkillRegistry | None = None,
     validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
     first_action_batch: bool = True,
@@ -140,7 +132,7 @@ async def run_diagnosis(
     model_calls_remaining = getattr(model, "remaining_calls", lambda: None)
 
     read_coordinator = DiagnosisReadCoordinator(
-        session, read_gateway, persist_material,
+        session, read_gateway,
     )
 
     start_diagnosis(session)
@@ -170,7 +162,6 @@ async def run_diagnosis(
             session=session, projector=projector,
             stop=DiagnosisStop("CANCELLED", "Diagnosis execution was cancelled."),
             consecutive_rejections=actions.consecutive_rejections,
-            persist_material=persist_material,
         )
         raise
     except Exception as exc:
@@ -199,6 +190,5 @@ async def run_diagnosis(
     return finalize_diagnosis(
         session=session, projector=projector, stop=stop,
         consecutive_rejections=actions.consecutive_rejections,
-        persist_material=persist_material,
         failure_already_persisted=failure_already_persisted,
     )

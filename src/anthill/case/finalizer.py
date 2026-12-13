@@ -1,6 +1,6 @@
 """Record how diagnosis execution stopped and present the committed response."""
 
-from collections.abc import Callable
+from functools import partial
 
 from pydantic import JsonValue
 
@@ -11,12 +11,10 @@ from anthill.reasoning.reports import report_is_current
 from anthill.communication.delivery import delivered_report_refs
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.entrypoints.presentation import render_diagnosis_result, render_diagnosis_stop
-from anthill.infrastructure.storage.sqlite_store import DomainTransaction
+from anthill.infrastructure.storage.diagnosis import persist_stop
 from anthill.contracts.commands import CaseRunResult
 from anthill.contracts.enums import CaseStatus
 from anthill.agents.general_diagnosis.supervisor import DiagnosisStop
-from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.evidence.observations import InMemoryObservationStore
 
 
 def finalize_diagnosis(
@@ -25,20 +23,12 @@ def finalize_diagnosis(
     projector: DiagnosisContextProjector,
     stop: DiagnosisStop,
     consecutive_rejections: JsonValue,
-    persist_material: Callable[
-        [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
-    ],
     failure_already_persisted: bool = False,
 ) -> CaseRunResult:
     result = session.case.diagnosis_result
     status = (
         session.case.status if result else CaseStatus.FAILED if stop.failure_stage else CaseStatus.STOPPED
     )
-
-    def persist_stop(tx: DomainTransaction) -> None:
-        persist_material(tx, session.case.case_id, InMemoryObservationStore(), session.ledger)
-        session.persist_budget(tx)
-        tx.replace(session.case.advance(status), expected_revision=session.case.revision)
 
     final_pack = projector.pack()
     cognition = projector.cognition_graph(bounded=False) or {"nodes": [], "relations": []}
@@ -114,7 +104,11 @@ def finalize_diagnosis(
             },
             commit=(
                 None if failure_already_persisted else
-                session.persist_budget if result else persist_stop
+                session.persist_budget if result else partial(
+                    persist_stop, successor=session.case.advance(status),
+                    expected_revision=session.case.revision, ledger=session.ledger,
+                    persist_budget=session.persist_budget,
+                )
             ),
         )
     except Exception as exc:

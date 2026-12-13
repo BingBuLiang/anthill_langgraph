@@ -83,6 +83,7 @@ from anthill.host.policy import (
 )
 from anthill.entrypoints.presentation import render_task_initialization
 from anthill.host.scope import initialize_scope
+from anthill.infrastructure.storage.diagnosis import persist_initial
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.case import CaseRecord, TaskContract
@@ -636,7 +637,7 @@ class VerificationCaseApplication:
         )
         if self._domain_store is not None:
             await to_thread(
-                self._persist_initial,
+                persist_initial,
                 self._domain_store,
                 case,
                 scope,
@@ -675,7 +676,6 @@ class VerificationCaseApplication:
                     capabilities=capabilities, quotas=self._quotas,
                     research=self._verification_research, wall_time_seconds=self._wall_time_seconds,
                 ),
-                persist_material=self._persist_material,
                 validate_conclusion=self._validate_conclusion,
             )
         return CaseRunResult(
@@ -703,36 +703,6 @@ class VerificationCaseApplication:
             ),
         )
 
-
-    @staticmethod
-    def _persist_initial(
-        store: SQLiteDomainStore,
-        case: CaseRecord,
-        scope: InvestigationScope,
-        view: TopologyPool,
-        budget: BudgetLedger,
-        stage: str,
-    ) -> None:
-        with store.transaction() as tx:
-            tx.create(case)
-            tx.create_scope(scope)
-            tx.replace_topology(TopologyPool(case_id=case.case_id), view)
-            tx.create_budget(case.case_id, stage, budget)
-
-
-    @staticmethod
-    def _persist_material(
-        tx: DomainTransaction,
-        case_id: str,
-        observations: InMemoryObservationStore,
-        ledger: InMemoryEvidenceLedger,
-    ) -> None:
-        for observation in observations.all_for_case(case_id):
-            tx.append_observation(observation)
-        for evidence in ledger.all_for_case(case_id):
-            tx.append_evidence(evidence)
-            for event in ledger.invalidations(evidence.evidence_id):
-                tx.append_invalidation(case_id, event)
 
     def _policy_for(self, session: DiagnosisSession, capabilities: CapabilityRegistry) -> HostPolicy:
         # The owner-operated FRR lab authorizes a daemon slice, never the full configuration.

@@ -34,7 +34,7 @@ from anthill.contracts.verification import (
     VerificationAssignment,
 )
 from anthill.evidence.capture import complete_stdout_digest
-from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
+from anthill.evidence.ledger import supersede_stale_evidence
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.evidence.read_reuse import (
     diagnosis_read_key,
@@ -51,6 +51,7 @@ from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.verification_host import (
     VerificationHost,
 )
+from anthill.infrastructure.storage.diagnosis import persist_material
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.network.cli_topology import extract_cli_topology
 from anthill.network.derivation import relations_from_observation_evidence
@@ -65,13 +66,9 @@ class DiagnosisReadCoordinator:
         self,
         session: DiagnosisSession,
         read_gateway: Callable[[CaseRecord, InMemoryObservationStore, str], GatekeepingReadGateway],
-        persist_material: Callable[
-            [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
-        ],
     ) -> None:
         self.session = session
         self.read_gateway = read_gateway
-        self.persist_material = persist_material
         self.raw_reads: dict[_DiagnosisReadKey, str] = {}
         self.read_results: dict[_DiagnosisReadKey, ReadFeedback] = {}
         for observation in session.committed_observations:
@@ -393,7 +390,7 @@ class DiagnosisReadCoordinator:
         def persist_read(tx: DomainTransaction) -> None:
             session.require_current_read_context(tx, ())
             tx.replace(successor, session.case.revision)
-            self.persist_material(tx, session.case.case_id, admitted.observations, staged)
+            persist_material(tx, session.case.case_id, staged, admitted.observations)
             tx.replace_topology(session.network_context, topology)
             if scope != session.scope:
                 tx.replace_scope(scope, session.scope.revision)
