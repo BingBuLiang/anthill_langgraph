@@ -1,13 +1,13 @@
 """Private interaction references for one role in a Case."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field
 from json import JSONDecodeError, loads
 from typing import TYPE_CHECKING
 
 from anthill.communication.messages import CommunicationEnvelope
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.errors import ContractViolation, DomainError
 
 if TYPE_CHECKING:
     from anthill.host.structured import NativeHistoryBatch
@@ -35,6 +35,38 @@ class RoleSession:
     def note_message(self, envelope: CommunicationEnvelope) -> None:
         if self.messages.setdefault(envelope.message_id, envelope) != envelope:
             raise ContractViolation("COMMUNICATION_ACTION_CONFLICT")
+
+    def authorized_history(
+        self, actor: str, *, invocation: str | None = None,
+    ) -> Iterator["NativeHistoryBatch"]:
+        for batch in self.native_history:
+            if invocation is not None and batch.invocation != invocation:
+                continue
+            try:
+                batch.require_authority(actor)
+            except DomainError:
+                continue
+            yield batch
+
+    def permits_history_source(self, actor: str, commit: dict) -> bool:
+        """Match both the actual invocation and its provider call, not just a reused tool id."""
+        invocation = commit.get("invocation")
+        if not invocation:
+            return False
+        candidates = [
+            batch for batch in self.native_history
+            if batch.actor == actor and batch.invocation == invocation
+        ]
+        if len(candidates) != 1:
+            return False
+        batch = candidates[0]
+        if not any(call["id"] == commit.get("tool_call_id") for call in batch.messages[0].get("tool_calls", ())):
+            return False
+        try:
+            batch.require_authority(actor)
+        except DomainError:
+            return False
+        return True
 
     def release_grant(self) -> None:
         self.native_history.clear()

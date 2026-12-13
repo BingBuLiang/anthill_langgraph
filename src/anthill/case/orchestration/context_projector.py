@@ -217,19 +217,7 @@ class DiagnosisContextProjector:
         access = self.session.access
         if access is None:
             return False
-        for batch in self.session.roles["diagnosis.general"].native_history:
-            if (batch.actor != access.actor or batch.invocation != commit.get("invocation")
-                    or batch.authorize is None):
-                continue
-            if not any(call["id"] == commit.get("tool_call_id")
-                       for call in batch.messages[0].get("tool_calls", ())):
-                return False
-            try:
-                batch.authorize()
-            except DomainError:
-                return False
-            return True
-        return False
+        return self.session.roles["diagnosis.general"].permits_history_source(access.actor, commit)
 
     def _recall_claim_permitted(
         self, claim: str, version: int, *, historical: bool = False,
@@ -288,15 +276,8 @@ class DiagnosisContextProjector:
         session = self.session
         if session.access is None:
             return
-        for batch in self.session.roles["diagnosis.general"].native_history:
-            if batch.actor != session.access.actor or batch.authorize is None:
-                continue
-            if invocation and batch.invocation != invocation:
-                continue
-            try:
-                batch.authorize()
-            except DomainError:
-                continue
+        role = session.roles["diagnosis.general"]
+        for batch in role.authorized_history(session.access.actor, invocation=invocation):
             row = recalled_interaction(
                 batch.project(), batch.invocation, explicit=invocation is not None, selectors=selectors,
                 history_arguments=session.trace.material_refs.history_arguments,

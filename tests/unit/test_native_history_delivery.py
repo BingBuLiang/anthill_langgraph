@@ -12,6 +12,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.errors import PermissionDenied
 from anthill.host.exceptions import ModelCallFailed
+from anthill.host.session import RoleSession
 from anthill.host.structured import (
     ModelDelivery,
     NativeHistoryBatch,
@@ -296,3 +297,27 @@ async def test_q37_g11_original_candidate_survives_four_newer_groups_on_wire(pro
     assert delivery.sent_history(messages) == tuple(groups)
     [started] = [event["payload"] for event in provider[0]._trace.events if event["kind"] == "llm_started"]
     assert started["historical_invocations"] == [group.invocation for group in groups]
+
+
+def test_history_source_requires_current_grant_invocation_and_call():
+    active = True
+
+    def authorize():
+        if not active:
+            raise PermissionDenied("REVOKED")
+
+    role = RoleSession()
+    role.native_history.append(NativeHistoryBatch("old", exchange("early"), authorize, ACTOR))
+    role.native_history.append(NativeHistoryBatch("new", exchange("late"), lambda: None, ACTOR))
+    commit = {"invocation": "old", "tool_call_id": "same-provider-id"}
+    assert role.permits_history_source(ACTOR, commit)
+    assert not role.permits_history_source(ACTOR, {"tool_call_id": "same-provider-id"})
+    assert not role.permits_history_source("other", commit)
+    assert not role.permits_history_source(ACTOR, {**commit, "tool_call_id": "wrong"})
+    active = False
+    assert not role.permits_history_source(ACTOR, commit)
+    assert [item.invocation for item in role.authorized_history(ACTOR)] == ["new"]
+    role.native_history.append(NativeHistoryBatch("old", exchange("duplicate"), lambda: None, ACTOR))
+    assert not role.permits_history_source(ACTOR, commit)
+    role.release_grant()
+    assert not list(role.authorized_history(ACTOR))

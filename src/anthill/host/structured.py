@@ -197,6 +197,11 @@ class NativeHistoryBatch:
         object.__setattr__(self, "messages", batch)
         object.__setattr__(self, "_projection", tuple(projection))
 
+    def require_authority(self, actor: str | None) -> None:
+        if actor is None or self.actor != actor or self.authorize is None:
+            raise ContractViolation("MODEL_WIRE_HISTORY_AUTHORITY_REQUIRED")
+        self.authorize()
+
     def project(self) -> tuple[dict, ...]:
         return deepcopy(self._projection)
 
@@ -279,10 +284,8 @@ class ModelDelivery:
         self._rendered_wire = ()
         eligible = []
         for batch in self.history:
-            if self.actor is None or batch.actor != self.actor or batch.authorize is None:
-                continue
             try:
-                batch.authorize()
+                batch.require_authority(self.actor)
             except DomainError:
                 continue
             eligible.append(batch)
@@ -471,9 +474,7 @@ class ModelDelivery:
                 self.authorize_wire()
             if self.history is not None:
                 for batch in self.sent_history(messages):
-                    if self.actor is None or batch.actor != self.actor or batch.authorize is None:
-                        raise ContractViolation("MODEL_WIRE_HISTORY_AUTHORITY_REQUIRED")
-                    batch.authorize()
+                    batch.require_authority(self.actor)
                 if self.current_tool_ids and not self._current_withheld:
                     if self.authorize_current is None:
                         raise ContractViolation("MODEL_WIRE_HISTORY_AUTHORITY_REQUIRED")
