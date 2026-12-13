@@ -95,6 +95,7 @@ from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
 from anthill.network.cli_topology import source_locator
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import RawOutputError
+from anthill.topology.disclosure import bind_initial_topology, initial_topology_matches
 from anthill.topology.query import (
     TopologySelection, original_report_proof,
 )
@@ -950,18 +951,6 @@ class _ScopingPass:
                 if row is not None and self.permits_observation(row)
             }, facts, basis, skill_keys)
 
-        def contains(new: object, old: object) -> bool:
-            # Additive, still-authorized graph members do not revoke old facts.
-            if isinstance(old, dict):
-                return isinstance(new, dict) and all(
-                    key in new and contains(new[key], value) for key, value in old.items()
-                )
-            if isinstance(old, (list, tuple)):
-                return isinstance(new, (list, tuple)) and all(
-                    any(contains(candidate, value) for candidate in new) for value in old
-                )
-            return new == old
-
         def bind_source(ref: str) -> bool:
             nonlocal inventory_bound
             if ref == inventory.source_ref:
@@ -983,65 +972,8 @@ class _ScopingPass:
 
         if not all(bind_source(ref) for ref in path_sources):
             raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-        _, _, basis, _ = current_material()
-        selected = {}
-        report_only = set()
-        for key, disclosed_rows in topology.items():
-            row = basis.get(key)
-            if row is None:
-                raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-            # Trust the actual Host version at the disclosure boundary. Do not
-            # look up today's version when replaying an older assistant turn.
-            for disclosed in disclosed_rows:
-                if (
-                    ("version_ref" in disclosed
-                     and disclosed["version_ref"] != f"{key}@{topology_version(row)}")
-                    or any(name in disclosed and name in row and not contains(row[name], disclosed[name])
-                           for name in (
-                               "object", "source_object", "target_object", "reported_target",
-                               "binding_refs", "resolves", "attributes", "attribute_sources",
-                           ))
-                ):
-                    raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-            # Independently bind each known historical source. Only cells
-            # supported by those proofs may differ from today's Workbench.
-            # If the provenance cannot be checked independently, retain the
-            # exact source/value proof in the live check, not merely the ID.
-            if row.get("resolution") == "UNRESOLVED":
-                report_only.add(key)
-                row = original_report_proof(row)
-            for binding in row.get("binding_refs", ()):
-                if binding not in basis:
-                    raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
-            attr_sources = row.get("attribute_sources", {})
-            fixed = {}
-            versioned = set()
-            def bind_support(support: list[dict]) -> bool:
-                refs = [
-                    ref for source in support
-                    for ref in (*source["refs"], *(source.get("validation") or {}).get("locators", ()))
-                ]
-                bound = [bind_source(ref) for ref in refs]
-                return bool(bound) and all(bound)
-
-            for name, support in attr_sources.items():
-                if bind_support(support):
-                    versioned.add(name)
-                else:
-                    fixed[name] = support
-
-            attributes = {}
-            for name, value in row.get("attributes", {}).items():
-                if name in versioned:
-                    continue
-                attributes[name] = value
-            selected[key] = {
-                **{name: value for name, value in row.items() if name not in (
-                    "attribute_sources", "attributes",
-                )},
-                **({"attribute_sources": fixed} if fixed else {}),
-                **({"attributes": attributes} if "attributes" in row else {}),
-            }
+        basis = self.relation_projection().citation_basis() if topology else {}
+        selected, report_only = bind_initial_topology(topology, basis, bind_source)
         previous_observations, previous_facts, _, _ = current_material()
 
         def validate() -> None:
@@ -1064,12 +996,7 @@ class _ScopingPass:
                 or any(live_facts[key] != row for key, row in previous_facts.items())
                 or any(live_observations[ref].status is not ObservationStatus.SUCCEEDED
                        for ref in topology_observations)
-                or any(
-                    key not in live_basis or not contains(
-                        original_report_proof(live_basis[key]) if key in report_only else live_basis[key],
-                        row,
-                    ) for key, row in selected.items()
-                )
+                or not initial_topology_matches(selected, report_only, live_basis)
                 or not skills <= live_skills
             ):
                 raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
