@@ -255,3 +255,120 @@ async def test_repeated_denied_batch_warns_without_forcing_handoff(tmp_path, mon
     assert replay.reads == 1 and len(wires) >= 7
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 0
+
+
+def test_recorded_q37_already_visible_read_batches():
+    trace = os.environ.get("ANTHILL_Q37_CACHE_TRACE")
+    if not trace:
+        pytest.skip("Set ANTHILL_Q37_CACHE_TRACE to replay the cached-read Q37 trace.")
+    archive = (Path(trace) / "state.sqlite3").resolve()
+    store = SQLiteDomainStore(archive, read_only=True)
+    with sqlite3.connect(archive.as_uri() + "?immutable=1", uri=True) as db:
+        case, = db.execute("SELECT case_id FROM cases").fetchone()
+        turns = [turn for turn, in db.execute("SELECT turn FROM model_turns WHERE reply IS NOT NULL ORDER BY rowid")]
+    role = "diagnosis.scoping"
+    with store.transaction(write=False) as tx:
+        history = []
+        for turn in turns[10:28]:
+            actor, reply, finished = tx.turn(case, turn)
+            events = tx.actions(case, turn)
+            assert actor == role and finished
+            assert len(events) == 4 and all(
+                row["name"] == "read_cli" and row["result"]["raw_delivery"] == "ALREADY_VISIBLE"
+                and row["result"]["physical_reads"] == 0 and row["result"]["reused"] is True
+                for row in events
+            )
+            history.append((reply, events))
+            hint = repetition_feedback(history, tx.turn_basis(case, turn), lambda t: tx.turn_basis(case, t),
+                                       role=role, is_owner=True, has_request=False)
+            n = len(history)
+            if n < 3:
+                assert hint is None
+                continue
+            assert hint["kind"] == "REPEATED_TOOL_BATCH" and hint["consecutive_count"] == min(n, 5)
+            assert "already-visible" in hint["reason"] and ("HANDOFF" in hint["guidance"]) == (n >= 5)
+        assert len(history) == 18  # The archived loop contains 72 reused CLI calls.
+
+
+@pytest.mark.parametrize("workbench", [False, True])
+async def test_no_progress_read_batches_in_native_model_input(tmp_path, monkeypatch, workbench):
+    from test_ca_a_structural_discovery import run_captures
+
+    devices = ("FW_01", "FW_02", "CORE_SW_01", "CORE_SW_02")
+    command = "display ip routing-table"
+    alternative = "display ip interface brief"
+    captures = {device: {command: f"{device} route recorded\n"} for device in devices}
+    captures[devices[0]][alternative] = "Distinct interface state recorded\n"
+    store = SQLiteDomainStore(tmp_path / "cached-batches.sqlite3")
+    wires = []
+
+    def ask(device, selected=command):
+        return "read_cli", {"device": device, "command": selected, "purpose": "Check the path to the destination."}
+
+    def respond(ctx):
+        n = len(wires)
+        hint = ctx.get("repetition_feedback")
+        if 5 <= n <= 7:
+            assert hint["kind"] == "REPEATED_TOOL_BATCH" and hint["consecutive_count"] == n - 2
+            assert "already-visible" in hint["reason"] and "Change your action" in hint["guidance"]
+            assert ("HANDOFF" in hint["guidance"]) == (n == 7)
+        else:
+            assert hint is None
+        if n == 2:
+            assert all(row["result"]["physical_reads"] == 1 for row in feedback_from_wire(ctx, wires[-1]))
+        if 3 <= n <= 7:
+            visible = feedback_from_wire(ctx, wires[-1])
+            assert len(visible) == 4 and all(
+                row["result"]["raw_delivery"] == "ALREADY_VISIBLE" and row["result"]["physical_reads"] == 0
+                for row in visible
+            )
+        if n <= 6:
+            # The same four cache hits in a different order are still the same batch.
+            return [ask(device) for device in (devices[::-1] if n == 2 else devices)]
+        if n == 7:
+            return [ask(devices[0], alternative)]
+        if n == 8:
+            assert feedback_from_wire(ctx, wires[-1])[0]["result"]["physical_reads"] == 1
+        return [WAIT]
+
+    _, _, physical = await run_captures(
+        store, monkeypatch, respond, captures, root="diagnosis.scoping",
+        submitted=wires, workbench_enabled=workbench, allow_model_raw_output=True,
+        question=f"Destination 192.0.2.10 is unreachable from {devices[0]}.",
+    )
+    assert physical == [(device, command) for device in devices] + [(devices[0], alternative)]
+    assert len(wires) >= 8
+    with store.transaction(write=False) as tx:
+        assert tx.handoff_count(CASE) == 0
+
+
+def test_cached_batch_streak_resets_on_new_material_or_delivery():
+    basis = {"case": 1, "topology": "v1", "repetition": "v1"}
+
+    def history_entry(turn):
+        calls, events = [], []
+        for device in ("A", "B"):
+            reply, [row] = exchange(turn, "read_cli", {"device": device, "command": "show ip route"}, result={
+                "status": "SUCCEEDED", "raw_delivery": "ALREADY_VISIBLE", "reused": True, "physical_reads": 0,
+                "observation_id": f"obs:{device}", "material_ref": f"span:{device}",
+            })
+            calls.extend(reply["tool_calls"])
+            events.append(row)
+        return {"tool_calls": calls}, events
+
+    def detect(history, previous=lambda _: basis):
+        return repetition_feedback(history, basis, previous, role="diagnosis.scoping", is_owner=False,
+                                   has_request=True)
+
+    history = [history_entry(str(i)) for i in range(5)]
+    assert "REPORT" in detect(history)["guidance"]
+    assert detect(history, lambda t: basis if t != "2" else basis | {"repetition": "new evidence"}) is None
+    for update in (
+        {"raw_delivery": "ATTACHED"},
+        {"physical_reads": 1, "reused": False},
+        {"material_ref": "span:different"},
+        {"observation_id": "obs:different"},
+    ):
+        changed = history_entry("2")
+        changed[1][0]["result"].update(update)
+        assert detect([*history[:2], changed, *history[3:]]) is None
