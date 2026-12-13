@@ -16,10 +16,6 @@ class ModelScopingAgent:
         self._role = roles.get("diagnosis.scoping")
 
     @property
-    def max_investigation_turns(self) -> int:
-        return self._role.max_turns
-
-    @property
     def handoff_timeout_seconds(self) -> int:
         assert self._role.handoff_timeout_seconds is not None
         return self._role.handoff_timeout_seconds
