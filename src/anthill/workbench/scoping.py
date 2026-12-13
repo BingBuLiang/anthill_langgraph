@@ -2,6 +2,7 @@
 
 from collections import defaultdict, deque
 from collections.abc import Callable, Collection, Sequence
+from json import dumps, loads
 from re import fullmatch
 
 from anthill.agents.scoping.task_limits import scoping_task_limits
@@ -12,7 +13,8 @@ from anthill.network.cli_topology import source_locator
 from anthill.topology.pool import TopologyPool
 from anthill.topology.query import TopologySelection
 from anthill.topology.versions import present_topology_versions
-from anthill.workbench.projection import compact_schema, project_workbench
+from anthill.workbench import working_set
+from anthill.workbench.projection import compact_schema, project_workbench, suppress_delivered_fact_duplicates
 
 _PARSER_UPDATE_EXAMPLES = 4
 
@@ -309,3 +311,147 @@ def projected_handoff(
             ),
         }
     )
+
+
+def project_scoping_windows(
+    projected: list[dict], current: dict, *, entries: list[tuple[dict, dict, dict]],
+    parser_disclosures: list[tuple[dict, dict]], access, initial: bool, terminal: bool,
+    research_topology: bool, task_message: dict | None, remaining_resources: Callable[[], dict],
+    project_payload: Callable[[dict], dict], fits: Callable[[object], bool],
+) -> list[dict]:
+    """Fit the existing projection to the actual wire; do not admit or dispatch tools."""
+    current["context_pack"] = suppress_delivered_fact_duplicates(
+        current["context_pack"], *(result for _, _, result in entries),
+    )
+
+    # A fresh catalog or window may be confirmed only after this send.
+    # Show the existing counter when this exchange actually repeats material.
+    include_connections = initial
+
+    def encode(windows: list[dict]) -> list[dict]:
+        view_topology = current["context_pack"].get("topology", {})
+        if include_connections and (groups := device_connections(view_topology)):
+            view_topology["device_connections"] = groups
+        else:
+            view_topology.pop("device_connections", None)
+        if terminal:
+            current["remaining_resources"] = remaining_resources()
+        if windows:
+            current["evidence_working_set"] = windows
+        else:
+            current.pop("evidence_working_set", None)
+        for message, content, _ in entries:
+            message["content"] = dumps(project_payload(content), ensure_ascii=False)
+        for message, content in parser_disclosures:
+            message["content"] = dumps(project_payload(content), ensure_ascii=False)
+        projected[-1]["content"] = dumps(project_payload(current), ensure_ascii=False)
+        return projected
+
+    if include_connections and not fits(encode([])):
+        include_connections = False
+    if not fits(encode([])):
+        # Discovery hints are optional; do not enlarge the model or raw-text budget.
+        for _, content in parser_disclosures:
+            content.pop("committed_parser_updates", None)
+        slices = current["context_pack"].get("knowledge_slices", [])
+        while slices and not fits(encode([])):
+            slices.pop(0)  # Skill sessions project in LRU order.
+    # The complete authorized rows are in relevance order. Only
+    # give up rows under measured wire pressure, not a byte guess.
+    # In particular, expanded background cannot starve an explicit
+    # restore or a fresh tool delivery from this same response.
+    graph = current["context_pack"].get("topology", {})
+    originals = {k: tuple(graph.get(k, ())) for k in ("edges", "nodes")}
+    omitted = {k: graph.get("omitted_" + k, 0) for k in originals}
+    associations = tuple(graph.get("reference_associations", ()))
+    omitted_associations = graph.get("omitted_reference_associations", 0)
+
+    def show_associations(count):
+        anchors = {edge["id"] for edge in graph.get("edges", ())}
+        rows = [row for row in associations[:count] if row["report_ref"] in anchors]
+        if rows:
+            graph["reference_associations"] = rows
+        else:
+            graph.pop("reference_associations", None)
+        count_omitted = omitted_associations + len(associations) - len(rows)
+        if count_omitted:
+            graph["omitted_reference_associations"] = count_omitted
+        else:
+            graph.pop("omitted_reference_associations", None)
+    immediate = {(w.get("observation_id"), w.get("stream"), w.get("start_byte"))
+                 for _, _, body in entries for w in body.get("windows", ())}
+
+    def choose_graph(windows: list[dict]) -> bool:
+        nonlocal include_connections
+        if fits(encode(windows)):
+            return True
+        if include_connections:
+            include_connections = False
+            if fits(encode(windows)):
+                return True
+        if not research_topology or (windows and not any(
+            (w.get("observation_id"), w.get("stream"), w.get("start_byte"))
+            in immediate for w in windows
+        )):
+            # The new optional association view may not displace
+            # otherwise fitting evidence in an ordinary bounded pass.
+            shown = len(graph.get("reference_associations", ()))
+            if shown:
+                show_associations(0)
+                if fits(encode(windows)):
+                    return True
+                show_associations(shown)
+            return False
+        before = {k: graph.get(k, []) for k in originals}
+        def show(key, count):
+            graph[key] = list(originals[key][:count])
+            graph["omitted_" + key] = omitted[key] + len(originals[key]) - count
+            if key == "edges":
+                show_associations(len(associations))
+        # Keep each edge as a whole (including typed endpoints).
+        for key in ("nodes", "edges"):
+            count = len(graph.get(key, ()))
+            if not count:
+                continue
+            show(key, 0)
+            if fits(encode(windows)):
+                low, high = 0, count
+                while low < high:
+                    mid = (low + high + 1) // 2
+                    show(key, mid)
+                    if fits(encode(windows)):
+                        low = mid
+                    else:
+                        high = mid - 1
+                show(key, low)
+                return True
+        # Matching groups are optional views; they cannot block an
+        # otherwise admissible request. Never send an orphan association.
+        show_associations(0)
+        if fits(encode(windows)):
+            return True
+        for key, rows in before.items():
+            show(key, len(rows))
+        show_associations(len(associations))
+        return False
+
+    if research_topology:
+        choose_graph([])
+    if access is None:
+        return encode([])
+    windows = working_set.select_working_set(
+        access, [result for _, _, result in entries],
+        fits=choose_graph, current_stdout_only=terminal,
+    )
+    if initial and not terminal and task_message is not None:
+        question = loads(task_message["content"]).get("original_user_task")
+        card = handoff_evidence_card(windows, question)
+        if card:
+            view = current["context_pack"]
+            view["current_delivery_for_assigned_question"] = card
+            rendered = encode(windows)
+            if fits(rendered):
+                return rendered
+            # The optional card may not displace already-selected evidence.
+            view.pop("current_delivery_for_assigned_question")
+    return encode(windows)

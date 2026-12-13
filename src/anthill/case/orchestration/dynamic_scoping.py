@@ -10,8 +10,7 @@ from sqlite3 import Error as SQLiteError
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.workbench import working_set
-from anthill.workbench.scoping import device_connections, handoff_evidence_card, present_parser_updates
+from anthill.workbench.scoping import present_parser_updates, project_scoping_windows
 from anthill.workbench.history_projection import detached_sources, initial_tool_history
 from anthill.host.loop import run_agent_turns, invoke_native
 from anthill.host.session import RoleSession
@@ -55,7 +54,6 @@ from anthill.host.native_tools import (
     tool_failure,
     tool_result,
 )
-from anthill.workbench.projection import suppress_delivered_fact_duplicates
 from anthill.host.structured import ModelDelivery, NativeHistoryBatch
 from anthill.agents.scoping.agent import ModelScopingAgent
 from anthill.agents.scoping.native_tools import (
@@ -644,141 +642,12 @@ async def investigate_structure(
                             current["context_pack"]["archive_integrity_feedback"] = {
                                 "status": "REJECTED", "code": issue,
                             }
-                    current["context_pack"] = suppress_delivered_fact_duplicates(
-                        current["context_pack"], *(result for _, _, result in entries),
+                    return project_scoping_windows(
+                        projected, current, entries=entries, parser_disclosures=parser_disclosures,
+                        access=access, initial=initial, terminal=terminal, research_topology=research_topology,
+                        task_message=task_message if validate_handoff is not None else None,
+                        remaining_resources=remaining_resources, project_payload=agent.project_payload, fits=fits,
                     )
-
-                    # A fresh catalog or window may be confirmed only after this send.
-                    # Show the existing counter when this exchange actually repeats material.
-                    include_connections = initial
-
-                    def encode(windows: list[dict]) -> list[dict]:
-                        view_topology = current["context_pack"].get("topology", {})
-                        if include_connections and (groups := device_connections(view_topology)):
-                            view_topology["device_connections"] = groups
-                        else:
-                            view_topology.pop("device_connections", None)
-                        if terminal:
-                            current["remaining_resources"] = remaining_resources()
-                        if windows:
-                            current["evidence_working_set"] = windows
-                        else:
-                            current.pop("evidence_working_set", None)
-                        for message, content, _ in entries:
-                            message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
-                        for message, content in parser_disclosures:
-                            message["content"] = dumps(agent.project_payload(content), ensure_ascii=False)
-                        projected[-1]["content"] = dumps(agent.project_payload(current), ensure_ascii=False)
-                        return projected
-
-                    if include_connections and not fits(encode([])):
-                        include_connections = False
-                    if not fits(encode([])):
-                        # Discovery hints are optional; do not enlarge the model or raw-text budget.
-                        for _, content in parser_disclosures:
-                            content.pop("committed_parser_updates", None)
-                        slices = current["context_pack"].get("knowledge_slices", [])
-                        while slices and not fits(encode([])):
-                            slices.pop(0)  # Skill sessions project in LRU order.
-                    # The complete authorized rows are in relevance order. Only
-                    # give up rows under measured wire pressure, not a byte guess.
-                    # In particular, expanded background cannot starve an explicit
-                    # restore or a fresh tool delivery from this same response.
-                    graph = current["context_pack"].get("topology", {})
-                    originals = {k: tuple(graph.get(k, ())) for k in ("edges", "nodes")}
-                    omitted = {k: graph.get("omitted_" + k, 0) for k in originals}
-                    associations = tuple(graph.get("reference_associations", ()))
-                    omitted_associations = graph.get("omitted_reference_associations", 0)
-
-                    def show_associations(count):
-                        anchors = {edge["id"] for edge in graph.get("edges", ())}
-                        rows = [row for row in associations[:count] if row["report_ref"] in anchors]
-                        if rows:
-                            graph["reference_associations"] = rows
-                        else:
-                            graph.pop("reference_associations", None)
-                        count_omitted = omitted_associations + len(associations) - len(rows)
-                        if count_omitted:
-                            graph["omitted_reference_associations"] = count_omitted
-                        else:
-                            graph.pop("omitted_reference_associations", None)
-                    immediate = {(w.get("observation_id"), w.get("stream"), w.get("start_byte"))
-                                 for _, _, body in entries for w in body.get("windows", ())}
-
-                    def choose_graph(windows: list[dict]) -> bool:
-                        nonlocal include_connections
-                        if fits(encode(windows)):
-                            return True
-                        if include_connections:
-                            include_connections = False
-                            if fits(encode(windows)):
-                                return True
-                        if not research_topology or (windows and not any(
-                            (w.get("observation_id"), w.get("stream"), w.get("start_byte"))
-                            in immediate for w in windows
-                        )):
-                            # The new optional association view may not displace
-                            # otherwise fitting evidence in an ordinary bounded pass.
-                            shown = len(graph.get("reference_associations", ()))
-                            if shown:
-                                show_associations(0)
-                                if fits(encode(windows)):
-                                    return True
-                                show_associations(shown)
-                            return False
-                        before = {k: graph.get(k, []) for k in originals}
-                        def show(key, count):
-                            graph[key] = list(originals[key][:count])
-                            graph["omitted_" + key] = omitted[key] + len(originals[key]) - count
-                            if key == "edges":
-                                show_associations(len(associations))
-                        # Keep each edge as a whole (including typed endpoints).
-                        for key in ("nodes", "edges"):
-                            count = len(graph.get(key, ()))
-                            if not count:
-                                continue
-                            show(key, 0)
-                            if fits(encode(windows)):
-                                low, high = 0, count
-                                while low < high:
-                                    mid = (low + high + 1) // 2
-                                    show(key, mid)
-                                    if fits(encode(windows)):
-                                        low = mid
-                                    else:
-                                        high = mid - 1
-                                show(key, low)
-                                return True
-                        # Matching groups are optional views; they cannot block an
-                        # otherwise admissible request. Never send an orphan association.
-                        show_associations(0)
-                        if fits(encode(windows)):
-                            return True
-                        for key, rows in before.items():
-                            show(key, len(rows))
-                        show_associations(len(associations))
-                        return False
-
-                    if research_topology:
-                        choose_graph([])
-                    if access is None:
-                        return encode([])
-                    windows = working_set.select_working_set(
-                        access, [result for _, _, result in entries],
-                        fits=choose_graph, current_stdout_only=terminal,
-                    )
-                    if initial and not terminal and validate_handoff is not None and task_message is not None:
-                        question = loads(task_message["content"]).get("original_user_task")
-                        card = handoff_evidence_card(windows, question)
-                        if card:
-                            view = current["context_pack"]
-                            view["current_delivery_for_assigned_question"] = card
-                            rendered = encode(windows)
-                            if fits(rendered):
-                                return rendered
-                            # The optional card may not displace already-selected evidence.
-                            view.pop("current_delivery_for_assigned_question")
-                    return encode(windows)
 
                 def dispatch(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
                     if trigger is not None:
