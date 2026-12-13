@@ -68,9 +68,15 @@ class FaultAnchor(StrictModel):
     expected_spec: ExpectedConfigEntry | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    destination: Text | None = None
-    fault_port: Text | None = None
-    fault_reason: Text | None = None
+    destination: Text | None = Field(
+        default=None, description="CTBench destination-IP locator: one IPv4 or IPv6 address. Use it instead of fault_port when the category requires a destination.",
+    )
+    fault_port: Text | None = Field(
+        default=None, description="CTBench fault-port locator: the exact interface identifier (for example Vlanif120), not a configuration command. Use it instead of destination for port categories.",
+    )
+    fault_reason: Text | None = Field(
+        default=None, description="One allowed CTBench category label (for example 'interface IP error'), never prose. Put the causal explanation in the result summary and symptom explanation.",
+    )
 
 
 class FaultAnchorBinding(StrictModel):
@@ -167,9 +173,15 @@ class ResponseAnchor(StrictModel):
         description="MISSING only. Match an exact explicit command or identifying token prefix at the scope's "
         "direct level. This does not assert intent, effective configuration or causality.",
     )
-    destination: Text | None = None
-    fault_port: Text | None = None
-    fault_reason: Text | None = None
+    destination: Text | None = Field(
+        default=None, description="CTBench destination-IP locator: one IPv4 or IPv6 address. Use it instead of fault_port when the category requires a destination.",
+    )
+    fault_port: Text | None = Field(
+        default=None, description="CTBench fault-port locator: the exact interface identifier (for example Vlanif120), not a configuration command. Use it instead of destination for port categories.",
+    )
+    fault_reason: Text | None = Field(
+        default=None, description="One allowed CTBench category label (for example 'interface IP error'), never prose. Put the causal explanation in the result summary and symptom explanation.",
+    )
 
     @model_validator(mode="after")
     def require_consistent_location(self) -> "ResponseAnchor":

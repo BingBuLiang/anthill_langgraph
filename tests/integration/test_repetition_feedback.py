@@ -9,6 +9,7 @@ import pytest
 from test_p2_material_visibility import READ, READ_POLICY, Replay
 from test_runtime_evaluation import CASE, WAIT, diagnose, feedback_from_wire
 
+from anthill.communication.messages import PARAMETERS
 from anthill.host.history import repetition_feedback
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import CapabilityRegistry
@@ -132,3 +133,59 @@ async def test_real_model_input_warns_after_three_without_blocking(tmp_path, mon
         actions = [row for row in tx.diagnosis_events(CASE)
                    if row.get("kind") == "action" and row.get("name") == "restore_evidence"]
         assert len(actions) == 4 and all(row["outcome"] == "EXECUTED" for row in actions)
+
+
+@pytest.mark.parametrize("tool", PARAMETERS)
+def test_only_equivalent_communication_failures_repeat(tool):
+    basis = {"case": 1, "repetition": "unchanged"}
+    args = {field: [] if field == "references" else "example" for field in PARAMETERS[tool]}
+
+    def detect(outcome, *, current=basis, changed_error=False):
+        trials = []
+        for turn in "abc":
+            reply, [action] = exchange(turn, tool, args)
+            action["outcome"] = outcome
+            if outcome != "ACCEPTED":
+                action["reason_code"] = "INVALID_ACTION" if changed_error and turn == "c" else "POLICY_DENIED"
+            trials.append((reply, [action]))
+        return repetition_feedback(trials, current, lambda _: basis, role="diagnosis.general",
+                                   is_owner=True, has_request=False)
+
+    assert detect("REJECTED")["tool"] == tool
+    assert detect("FAILED")["tool"] == tool
+    assert detect("ACCEPTED") is None
+    assert detect("REJECTED", changed_error=True) is None
+    assert detect("REJECTED", current={"case": 2}) is None
+
+
+@pytest.mark.parametrize("workbench", [True, False])
+async def test_repeated_finish_rejections_warn_without_blocking_correction(tmp_path, monkeypatch, workbench):
+    from test_runtime_p2a import ABSTAIN, finish
+
+    store = SQLiteDomainStore(tmp_path / "finish.sqlite3")
+    wires = []
+
+    def respond(ctx):
+        n = len(wires)
+        feedback = ctx.get("repetition_feedback")
+        if n <= 4 or n == 7:
+            assert feedback is None
+        else:
+            assert feedback["tool"] == "finish" and feedback["consecutive_count"] == 3
+        if 2 <= n <= 6:
+            [rejected] = feedback_from_wire(ctx, wires[-1])
+            [detail] = rejected["detail"]
+            assert detail["field_path"] == "references"
+            assert "propose_result" in detail["message"]
+        if n <= 5:
+            return [("finish", {"content": "First attempt." if n == 1 else "Missing proposal."})]
+        if n == 6:
+            return [ABSTAIN]
+        return [finish(feedback_from_wire(ctx, wires[-1]))]
+
+    await diagnose(store, monkeypatch, respond, submitted=wires, workbench_enabled=workbench)
+    with store.transaction(write=False) as tx:
+        attempts = [e for e in tx.diagnosis_events(CASE)
+                    if e["kind"] == "action" and e["name"] == "finish"]
+    assert [e["outcome"] for e in attempts] == ["REJECTED"] * 5 + ["ACCEPTED"]
+    assert all(e["reason_code"] == "FINISH_PROPOSAL_REQUIRED" for e in attempts[:-1])

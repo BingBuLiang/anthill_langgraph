@@ -11,6 +11,7 @@ from anthill.case.records import CaseStatus
 from anthill.host.exceptions import BudgetExceeded
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.host.budget import BudgetLedger
+from anthill.evidence.references import ReferenceIssue
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import native_action
 from anthill.host.validation import validation_detail
@@ -256,6 +257,16 @@ def dispatch(
             code if isinstance(code, str) and fullmatch("[A-Z][A-Z0-9_]{1,95}", code)
             else "CONTRACT_DENIED"
         )}
+        if isinstance(error, ReferenceIssue) and name in {"propose_result", "finish"}:
+            # Do not reflect raw model inputs or citation IDs into the error.
+            feedback["detail"] = [{
+                "code": feedback["reason_code"], "field_path": error.field[:160],
+                "message": str(error.details.get("message", error.guidance))[:1200],
+                "next_step": (
+                    "Correct this field and call propose_result again."
+                    if name == "propose_result" else error.guidance[:1200]
+                ),
+            }]
     except (DomainError, RuntimeError):
         if name in PARAMETERS:
             raise

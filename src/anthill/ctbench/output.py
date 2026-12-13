@@ -40,26 +40,44 @@ def scoring_line(anchor: FaultAnchor | ResponseAnchor, output: OutputSpec, field
 
     labels = scoring_locators(output, anchor.fault_reason)
     if not labels:
-        message = (
-            "fault_reason is required for a scoring row."
-            if not anchor.fault_reason else "Use a listed fault_reason supported by the diagnosis."
+        labels_note = "; ".join(
+            f"{locator}: {', '.join(categories)}"
+            for locator, categories in output.fault_reasons_by_locator.items()
         )
+        message = "Use a listed CTBench category, not a natural-language mechanism explanation."
+        if labels_note:
+            message += f" Allowed categories by locator: {labels_note}."
         raise issue("fault_reason", message)
     values = {"destination-IP": anchor.destination, "fault-port": anchor.fault_port}
-    if len(labels) > 1:
-        labels = {key: label for key, label in labels.items() if values[key]}
-        if len(labels) != 1:
-            raise issue("fault_reason", "For this fault_reason supply exactly one matching locator.")
-    locator, label = next(iter(labels.items()))
+    fields = {"destination-IP": "destination", "fault-port": "fault_port"}
+    supplied = {locator for locator, value in values.items() if value is not None}
+    if not supplied and len(labels) > 1:
+        raise issue("fault_reason", "For this category supply exactly one of destination and fault_port.")
+    for locator in values:
+        if locator in supplied and locator not in labels:
+            raise issue(fields[locator], f"Omit {fields[locator]}; it does not match this category.")
+    if len(supplied) > 1:
+        raise issue("fault_reason", "Supply exactly one matching locator: destination or fault_port.")
+    locator = next(iter(supplied or labels))
+    label = labels[locator]
     value = values[locator]
-    key = "destination" if locator == "destination-IP" else "fault_port"
+    key = fields[locator]
     if not value:
-        raise issue(key, f"{key} is required for the selected fault_reason.")
+        raise issue(key, f"Supply {key} for the selected CTBench category.")
     if locator == "destination-IP":
         try:
             ip_address(value)
         except ValueError as exc:
-            raise issue(key, "Supply a valid destination IP address.") from exc
+            raise issue(key, "Supply one IPv4 or IPv6 address without a prefix length.") from exc
+        if "%" in value:
+            raise issue(key, "Supply one destination IP without a zone identifier.")
+    else:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]*", value):
+            raise issue(key, "Supply a single interface identifier, for example Vlanif120, without spaces.")
+        if isinstance(anchor, ResponseAnchor) and anchor.kind == "CONFIGURATION":
+            interface = re.fullmatch(r"interface[ \t]+(\S+)", anchor.object, re.IGNORECASE)
+            if interface and value.casefold() != interface[1].casefold():
+                raise issue(key, "Use the same interface identifier as the configuration object.")
     for field_name, token in (("device", anchor.device), (key, value)):
         if not token.isascii() or any(
             c == ";" or c.isspace() or not c.isprintable() for c in token

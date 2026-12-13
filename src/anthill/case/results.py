@@ -11,7 +11,7 @@ from anthill.case.result_contract import DiagnosisBasisBinding
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.ctbench.output import scoring_line
 from anthill.evidence.decision_basis import bind_source, evidence_version
-from anthill.evidence.references import evidence_pin
+from anthill.evidence.references import ReferenceIssue, evidence_pin
 from anthill.evidence.epochs import current_epochs
 from anthill.host.decision_sources import evidence_source, response_sources
 from anthill.host.history import material_delivered
@@ -30,7 +30,10 @@ def admit_finish(tx, case_id, actor, content, pins, identity, *, topology_basis=
     [proposal_ref, *extra] = [pin for pin in pins if pin.startswith("result:")] or [None]
     candidate = candidate_for(tx, case_id, proposal_ref)
     if extra or candidate is None or candidate["actor"] != actor:
-        raise ContractViolation("FINISH_PROPOSAL_REQUIRED")
+        raise ReferenceIssue(
+            "FINISH", "PROPOSAL_REQUIRED", "references", "",
+            guidance="Call propose_result and cite exactly one Result you authored in FINISH references.",
+        )
     action = TERMINAL_PROPOSAL.validate_python(candidate["proposal"])
     case = tx.get(case_id)
     epochs = current_epochs(tx, case_id)
@@ -152,9 +155,25 @@ def admit_finish(tx, case_id, actor, content, pins, identity, *, topology_basis=
         assemble=assemble,
     )
     if error is not None:
-        code = error.get("code", "")
-        raise ContractViolation(
-            code if fullmatch("[A-Z][A-Z0-9_]*", code) else "FINISH_ADMISSION_DENIED"
+        issue = error["errors"][0]
+        code = issue["code"]
+        if not fullmatch(r"[A-Z][A-Z0-9]*_[A-Z0-9_]+", code):
+            code = "FINISH_ADMISSION_DENIED"
+        kind, _, problem = code.partition("_")
+        guidance = issue["message"]
+        if code == "CTBENCH_ANSWER_FIELDS":
+            guidance = (
+                "Correct the cited Result with propose_result and pass the new Result reference to FINISH. "
+                "Changing finish.content does not change its anchors."
+            )
+        elif issue["message"] == issue["code"]:
+            guidance = (
+                "Check the listed field against the current delivered evidence and independent evaluations. "
+                "Correct the Result proposal or the FINISH references as appropriate before retrying."
+            )
+        raise ReferenceIssue(
+            kind, problem, issue["field"], "", guidance=guidance,
+            details={"message": issue["message"]},
         )
     assert result is not None
     return result

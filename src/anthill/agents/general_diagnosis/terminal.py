@@ -28,7 +28,9 @@ class ConcludeAction(StrictModel):
     """Select the independently supported mechanisms and explain the task symptoms."""
 
     kind: Literal["CONCLUDE"] = "CONCLUDE"
-    summary: Text
+    summary: Text = Field(
+        description="Explain the fault mechanism and supporting reasoning in natural language. Anchor fault_reason is only the CTBench category label."
+    )
     selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=16)
     basis: tuple[DirectBasisRef, ...] = Field(
         min_length=1,

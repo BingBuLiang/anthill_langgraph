@@ -218,7 +218,10 @@ def response_sources(tx, case_id, actor, epochs, state, bind_version, *, topolog
                 locators.keys() == {"fault-port"} or "fault-port" in locators and fault_port
             ):
                 if fault_port and fault_port.casefold() != interface.casefold():
-                    raise ContractViolation("CTBENCH_ANSWER_FIELDS")
+                    raise ReferenceIssue(
+                        "CTBENCH", "ANSWER_FIELDS", f"{field}.fault_port", "",
+                        guidance="Use the interface identifier established by the cited configuration.",
+                    )
                 fault_port = interface
         return FaultAnchor(
             hypothesis_ref=hypothesis,

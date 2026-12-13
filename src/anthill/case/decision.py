@@ -12,6 +12,7 @@ from anthill.agents.general_diagnosis.terminal import (
     TerminalAction,
 )
 from anthill.case.diagnosis import DiagnosisResult
+from anthill.ctbench.output import scoring_line
 from anthill.case.result_contract import DiagnosisDecision, DiagnosisDecisionProposal
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.references import ReferenceIssue
@@ -251,6 +252,11 @@ def propose_result(tx, case_id, actor, action):
     if tx.execution(case_id)[0] != actor:
         raise ContractViolation("FINISH_ROOT_REQUIRED")
     action = TERMINAL_PROPOSAL.validate_python(action)
+    output = tx.get(case_id).task.output_spec
+    if isinstance(action, ConcludeAction) and output is not None and output.fault_reasons_by_locator:
+        for i, selected in enumerate(action.selected):
+            for j, anchor in enumerate(selected.anchors):
+                scoring_line(anchor, output, f"selected[{i}].anchors[{j}]")
     ref = f"result:{token_urlsafe(9)}"
     tx.record(
         case_id,

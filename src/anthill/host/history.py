@@ -73,7 +73,10 @@ def repetition_feedback(history, basis, previous_basis, *, role, is_owner, has_r
     def fingerprint(call, action):
         fn = call["function"]
         name = fn["name"]
-        if name in PARAMETERS or name != action["name"]:
+        if name != action["name"]:
+            return None
+        # Accepted messages are distinct deliveries, even with identical content.
+        if name in PARAMETERS and action["outcome"] not in {"REJECTED", "FAILED"}:
             return None
         try:
             args = loads(fn["arguments"])
@@ -120,7 +123,12 @@ def repetition_feedback(history, basis, previous_basis, *, role, is_owner, has_r
         "inspect_evidence": "Use the existing fact; if a different fact is needed, select its exact evidence reference.",
         "query_topology": "Change the query or gather a different authorized observation. An empty result is not proof of absence.",
     }.get(key[0], "Use the existing result, change the input or source, or pursue a different action.")
-    if event["outcome"] in {"REJECTED", "FAILED"}:
+    if key[0] == "finish" and event.get("reason_code") == "CTBENCH_ANSWER_FIELDS":
+        advice = ("Correct the indicated anchor field with propose_result and cite the new Result. "
+                  "Repeating FINISH or editing only its content does not change the anchor.")
+    elif key[0] in PARAMETERS:
+        advice = "Check the recorded failure and correct the call before retrying, or choose a different action."
+    elif event["outcome"] in {"REJECTED", "FAILED"}:
         advice = "Address the recorded rejection or error before retrying. " + advice
     if role == "diagnosis.scoping":
         if is_owner:
