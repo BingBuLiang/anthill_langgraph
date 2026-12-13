@@ -1,10 +1,9 @@
 """Structural admission of a Diagnosis Agent's version-bound conclusion."""
 
-from collections.abc import Callable, Iterable
-from hashlib import sha256
-from json import dumps
+from collections.abc import Callable
 
-from anthill.evidence.references import evidence_pin
+from anthill.host.decision_sources import response_sources
+from anthill.reasoning.decision_basis import index_cited_claims
 from anthill.topology.versions import topology_ref
 from anthill.reasoning.reports import report_is_current
 from anthill.host.report_authority import require_selected_reports
@@ -13,274 +12,23 @@ from anthill.reasoning.fault_targets import (
     ensure_decision_fault_target,
     ensure_hypothesis_fault_targets,
 )
-from anthill.ctbench.scoring import scoring_line, scoring_locators
+from anthill.ctbench.scoring import scoring_line
 from anthill.evidence.references import ReferenceIssue
 from anthill.reasoning.versions import canonical_ref
 from anthill.contracts.cognition import BoundRef
-from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.diagnosis import (
-    DiagnosisBasisBinding,
     DiagnosisDecisionProposal,
     DiagnosisResult,
-    FaultAnchor,
-    FaultAnchorBinding,
-    ResponseAnchor,
     SymptomExplanation,
 )
-from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.communication.messages import VerificationReport
-from anthill.contracts.observations import ObservationRecord
 from anthill.agents.general_diagnosis.supervisor import (
     AbstainAction,
     ConcludeAction,
     DiagnosisTurn,
     PartialAction,
 )
-from anthill.network.config_scope import is_configuration_source, match_config_entry
-from anthill.evidence.anchors import bind_missing_entry, cited_lines
 from anthill.network.raw_outputs import RawOutputError
-
-
-def evidence_version(
-    epochs: ContextEpochs,
-    evidence: Iterable[EvidenceRecord],
-) -> str:
-    snapshot = (
-        epochs.model_dump(mode="json"),
-        sorted((row.evidence_id, row.version.model_dump_json()) for row in evidence),
-    )
-    return "sha256:" + sha256(dumps(snapshot, sort_keys=True).encode()).hexdigest()
-
-
-def bind_source(
-    row: EvidenceRecord, source: ObservationRecord, span: EvidenceSpan | None = None,
-) -> FaultAnchorBinding:
-    return FaultAnchorBinding(
-        evidence_id=row.evidence_id,
-        observation_id=source.observation_id,
-        subject_key=row.subject_key,
-        origin=row.origin,
-        operation=source.operation,
-        version=row.version,
-        config_path=row.source_span,
-        source_config_digest=row.source_config_digest,
-        stdout_digest=next((ref.digest for ref in source.raw_output_refs
-                            if ref.stream == "stdout"), None),
-        span=span,
-    )
-
-
-def bind_decision_basis(
-    projector, reference: str, field: str, *, allow_claim: bool = True,
-    report: VerificationReport | None = None,
-) -> DiagnosisBasisBinding:
-    """Bind direct citations or the frozen material of an already admitted REPORT."""
-    session = projector.session
-    state = session.epistemic
-    claims = {pin.ref: pin for pin in report.claims} if report else {}
-    report_sources = {}
-    if report:
-        for claim, refs in report.claim_sources.items():
-            for ref in refs:
-                report_sources.setdefault(ref, []).append(claims[claim])
-        pending = [
-            (pin.ref, pin.version, tuple(report_sources.get(pin.ref, ())), report.material_receipts.get(pin.ref, ()))
-            for pin in report.material
-        ]
-    else:
-        pending = [(reference, None, (), ())]
-    sources: dict[str, FaultAnchorBinding] = {}
-    observations = {row.observation_id: row for row in session.committed_observations}
-    while pending:
-        ref, version, source_claims, cited_receipts = pending.pop()
-        direct = version is None
-        key = canonical_ref(ref)
-        if report is None and allow_claim and (claim := state.claims.get(key)) is not None:
-            if direct:
-                session.bind_cognition_version(ref, field, claim.version, "CLAIM")
-            elif version != claim.version:
-                raise ReferenceIssue("CLAIM", "STALE", field, reference)
-            if key in claims:
-                continue
-            pin = claims[key] = BoundRef(ref=key, version=claim.version)
-            pending.extend((row.source.ref, row.source.version, (pin,), row.citation_receipt_ids)
-                           for row in state.relations.values() if row.target == pin)
-            pending.extend((source.ref, source.version, (pin,), row.basis_receipts.get(source.ref, ()))
-                           for row in state.claim_evaluations.values() if row.subject == pin
-                           for source in row.basis)
-            continue
-        if not direct and topology_ref(ref):
-            if report is not None:
-                continue
-            if projector.cognition_material(ref, field) != version:
-                raise ReferenceIssue("STRUCTURE", "STALE", field, reference)
-            continue
-        retained_from = None
-        if not direct and ref.startswith("receipt:") and ref == version:
-            window = next((
-                event["payload"] for event in session.trace.events
-                if event["kind"] == "evidence_window_delivered"
-                and event["payload"].get("substantive") is True
-                and ref == f"receipt:{event['payload'].get('receipt_id')}"
-            ), {})
-            if not (span_ref := window.get("evidence_ref")):
-                raise ReferenceIssue("EVIDENCE_RECEIPT", "STALE", field, ref)
-            retained_from = window
-            ref = version = span_ref
-        if ref.startswith("span:") and session.access is not None:
-            span, source = session.access.resolve_span(ref, field, delivered=direct)
-            if not session.permits_relation_source(source):
-                raise ReferenceIssue("EVIDENCE_SPAN", "OUTSIDE_SCOPE", field, ref)
-            if not direct and version != span.span_id:
-                raise ReferenceIssue("EVIDENCE_SPAN", "STALE", field, ref)
-            row = session.resolve_general_evidence(
-                f"ev:{source.observation_id}:raw-cli", field, require_delivery=False,
-            )
-            if retained_from:
-                span = span.model_copy(update={
-                    "retained_by": retained_from["actor"], "receipt_id": retained_from["receipt_id"],
-                })
-            binding = bind_source(row, source, span)
-            if direct:
-                cited_receipts = session.access.span_citation_receipts(span, source)
-                if not cited_receipts:
-                    raise ReferenceIssue("EVIDENCE_SPAN", "NOT_DELIVERED", field, ref)
-            elif retained_from and not cited_receipts:
-                cited_receipts = (retained_from["receipt_id"],)
-            source_key = span.span_id
-        elif ref.startswith("ev:"):
-            row = session.resolve_general_evidence(ref, field, strict_epochs=True, require_delivery=direct)
-            if row.fact.get("kind") == "raw_cli":
-                projector.cognition_material(ref, field, delivered=direct)
-                raise ReferenceIssue("EVIDENCE", "QUOTE_REQUIRED", field, ref)
-            if not row.fact:
-                raise ReferenceIssue("EVIDENCE", "WRONG_TYPE", field, ref)
-            if not direct and evidence_pin(row) != version:
-                raise ReferenceIssue("EVIDENCE", "STALE", field, ref)
-            binding = bind_source(row, observations[row.observation_id])
-            source_key = ref
-        else:
-            guidance = (
-                "Put adopted REPORT: IDs in selected[].reports for complete or reports for partial. "
-                "Use span:, substantive ev:, or claim: in basis."
-                if ref.startswith("REPORT:") else None
-            )
-            raise ReferenceIssue("DIAGNOSIS_BASIS", "WRONG_TYPE", field, ref, guidance=guidance)
-        previous = sources.get(source_key)
-        sources[source_key] = binding.model_copy(update={
-            "citation_receipt_ids": tuple(dict.fromkeys(
-                (*(previous.citation_receipt_ids if previous else ()), *cited_receipts)
-            )),
-            "claims": tuple(dict.fromkeys((*(previous.claims if previous else ()), *source_claims))),
-        })
-    if not sources:
-        raise ReferenceIssue(
-            "CLAIM", "NO_EVIDENCE_BASIS", field, reference,
-            guidance="Cite a current Claim grounded in substantive evidence.",
-        )
-    return DiagnosisBasisBinding(
-        reference=reference, claims=tuple(claims.values()), sources=tuple(sources.values()),
-    )
-
-
-def _index_cited_claims(bindings: list[DiagnosisBasisBinding]) -> tuple[DiagnosisBasisBinding, ...]:
-    """Index the Claims actually adopted in this decision by exact source identity."""
-    by_source = {}
-    for binding in bindings:
-        for source in binding.sources:
-            key = source.span.span_id if source.span else source.evidence_id
-            by_source.setdefault(key, {}).update(dict.fromkeys(source.claims))
-    indexed = {}
-    for binding in bindings:
-        if binding.reference.startswith(("span:", "receipt:", "ev:")):
-            claims = tuple(dict.fromkeys(
-                pin for source in binding.sources
-                for pin in by_source[source.span.span_id if source.span else source.evidence_id]
-            ))
-            if claims:
-                binding = binding.model_copy(update={"claims": claims})
-        indexed.setdefault(binding.reference, binding)
-    return tuple(indexed.values())
-
-
-def bind_response_anchor(projector, anchor: ResponseAnchor, hypothesis: str, field: str):
-    """Resolve one selected source and verify that it actually covers the stated anchor."""
-    session = projector.session
-    citation = bind_decision_basis(projector, anchor.evidence, f"{field}.evidence", allow_claim=False)
-    [binding] = citation.sources
-    source = next(row for row in session.committed_observations
-                  if row.observation_id == binding.observation_id)
-    if source.device.casefold() != anchor.device.casefold():
-        raise ReferenceIssue(
-            "CONFIGURATION_ANCHOR", "DEVICE_MISMATCH", f"{field}.device", anchor.evidence,
-            guidance="Select evidence from the device named in this anchor.",
-        )
-    config = is_configuration_source(source, binding.origin is EvidenceOrigin.EXPLICIT_CONFIG)
-    if (anchor.kind == "CONFIGURATION") != config:
-        raise ReferenceIssue(
-            "CONFIGURATION_ANCHOR", "WRONG_SOURCE", f"{field}.evidence", anchor.evidence,
-            guidance="Select a configuration source for a configuration anchor, or a state source for a state anchor.",
-        )
-    interface = None
-    scope_range = None
-    scope_name = anchor.object
-    contribution = anchor.entry
-    if anchor.fault_kind == "MISSING":
-        scope, interface, receipts = bind_missing_entry(
-            anchor, binding, source, field, config_epoch=session.epochs.config_epoch,
-            access=session.access, read_capture=lambda digest, length: session.store.raw_outputs(
-                session.case.case_id,
-            ).read_capture(digest, length, account=lambda _: None),
-        )
-        binding = binding.model_copy(update={"citation_receipt_ids": receipts})
-        scope_name = scope.path
-        scope_range = (scope.start, scope.end)
-        spec = anchor.expected_spec
-        assert spec is not None
-        contribution = f"Explicit {spec.match} absent: {' '.join(spec.tokens)}"
-    else:
-        lines = None
-        if span := binding.span:
-            assert session.store is not None
-            lines = cited_lines(span, lambda start, end: session.store.read_raw_output(
-                session.case, span.observation_id, span.stream, byte_range=(start, end),
-            ))
-
-        def issue(code, attr, ref, *, guidance):
-            return ReferenceIssue("CONFIGURATION_ANCHOR", code, f"{field}.{attr}", ref, guidance=guidance)
-
-        interface = match_config_entry(
-            anchor, source, config=config, lines=lines,
-            blocks=binding.config_path.blocks if binding.config_path else (), issue=issue,
-        )
-    assert contribution is not None
-    normalized = FaultAnchor(
-        hypothesis_ref=hypothesis, kind=anchor.kind, device=source.device,
-        localization=f"{scope_name} / {contribution}"[:1600],
-        evidence_ref=binding.evidence_id, span_ref=binding.span.span_id if binding.span else None,
-        contribution=contribution[:1600], destination=anchor.destination,
-        fault_port=anchor.fault_port, fault_reason=anchor.fault_reason,
-        fault_kind=anchor.fault_kind, expected_spec=anchor.expected_spec,
-    )
-    output = session.case.task.output_spec
-    if output is not None and output.fault_reasons_by_locator:
-        locators = scoring_locators(output, anchor.fault_reason)
-        if interface and (locators.keys() == {"fault-port"} or "fault-port" in locators and anchor.fault_port):
-            if anchor.fault_port and anchor.fault_port.casefold() != interface.casefold():
-                raise ReferenceIssue(
-                    "CTBENCH", "ANSWER_FIELDS", f"{field}.fault_port", anchor.fault_port,
-                    guidance=f"Use the interface bound by the configuration anchor ({interface}).",
-                )
-            if not anchor.fault_port:
-                normalized = normalized.model_copy(update={"fault_port": interface})
-    return normalized, binding.model_copy(update={
-        "anchor_object": scope_name,
-        "anchor_entry": anchor.entry, "fault_kind": anchor.fault_kind,
-        "expected_spec": anchor.expected_spec, "scope_range": scope_range,
-    })
 
 
 def admit_response(
@@ -364,7 +112,7 @@ def admit_response(
     def citations(refs, field):
         results = []
         for index, ref in enumerate(refs):
-            bound = check(f"{field}[{index}]", bind_decision_basis, projector, ref, f"{field}[{index}]")
+            bound = check(f"{field}[{index}]", bind_basis, ref, f"{field}[{index}]")
             if bound is not None:
                 results.append(bound)
         return results
@@ -383,6 +131,7 @@ def admit_response(
     unresolved = action.unresolved
     summary = action.reason if isinstance(action, AbstainAction) else action.summary
     if complete or partial:
+        bind_basis, bind_anchor = response_sources(projector)
         basis_bindings.extend(citations(action.basis, "basis"))
 
     if complete:
@@ -396,7 +145,7 @@ def admit_response(
             field = f"{path}.anchor"
             check(f"{field}.device", ensure_decision_fault_target, case.task, item.anchor.device.upper())
             anchor = check(
-                field, bind_response_anchor, projector, item.anchor, canonical_ref(item.hypothesis), field,
+                field, bind_anchor, item.anchor, canonical_ref(item.hypothesis), field,
             )
             if output is not None and output.fault_reasons_by_locator:
                 check(field, scoring_line, anchor[0] if anchor else item.anchor, output, field)
@@ -480,8 +229,8 @@ def admit_response(
                 comparisons.append(row.model_copy(update={"hypothesis_ref": ref.ref}))
             basis_bindings.extend(citations(row.evidence_refs, f"{path}.evidence_refs"))
             if row.anchor_evidence_ref:
-                bound = check(f"{path}.anchor_evidence_ref", bind_decision_basis,
-                              projector, row.anchor_evidence_ref, f"{path}.anchor_evidence_ref")
+                bound = check(f"{path}.anchor_evidence_ref", bind_basis,
+                              row.anchor_evidence_ref, f"{path}.anchor_evidence_ref")
                 if bound:
                     basis_bindings.append(bound)
         for index, row in enumerate(action.contradictions):
@@ -524,7 +273,7 @@ def admit_response(
             report = reports[ref]
             if any(not topology_ref(pin.ref) for pin in report.material):
                 field = f"reports[{index}]"
-                if bound := check(field, bind_decision_basis, projector, ref, field, report=report):
+                if bound := check(field, bind_basis, ref, field, report=report):
                     basis_bindings.append(bound)
 
     if errors:
@@ -564,7 +313,7 @@ def admit_response(
         configuration_sources={ref: item.config_path for ref, item in bindings.items()
                                if item.config_path is not None and anchors[ref].kind == "CONFIGURATION"},
         fault_reasons={ref: anchor.fault_reason for ref, anchor in anchors.items() if anchor.fault_reason},
-        basis_bindings=_index_cited_claims(basis_bindings), evidence_ids=tuple(sorted(versions)),
+        basis_bindings=index_cited_claims(basis_bindings), evidence_ids=tuple(sorted(versions)),
         evidence_versions=versions, config_epoch=session.epochs.config_epoch,
     )
     if complete and validate_conclusion is not None:

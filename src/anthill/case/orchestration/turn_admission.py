@@ -22,10 +22,8 @@ from anthill.host.executor import DiagnosisActionExecutor
 from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,
 )
-from anthill.case.orchestration.decision_admission import (
-    admit_response,
-    evidence_version,
-)
+from anthill.case.orchestration.decision_admission import admit_response
+from anthill.evidence.decision_basis import evidence_version
 from anthill.host.diagnosis_read import (
     DiagnosisReadAlreadyObserved,
 )

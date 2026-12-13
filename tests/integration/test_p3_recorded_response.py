@@ -23,7 +23,8 @@ from anthill.contracts.errors import ContractViolation
 from anthill.communication.delivery import committed_report
 from anthill.evidence.references import evidence_pin
 from anthill.reasoning.versions import note_cognition_delivery
-from anthill.case.orchestration.decision_admission import admit_response, evidence_version
+from anthill.case.orchestration.decision_admission import admit_response
+from anthill.evidence.decision_basis import evidence_version
 from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.host.permissions import ReadPermissionPolicy
