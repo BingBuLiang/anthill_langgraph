@@ -20,10 +20,9 @@ from pydantic import ValidationError
 from anthill.case.interpretation import (
     draft_interpretation,
     infer_protocol_domains,
-    interpret_task,
     object_hints,
 )
-from anthill.case.policies.fault_targets import (
+from anthill.reasoning.fault_targets import (
     ensure_decision_fault_target,
     ensure_hypothesis_fault_targets,
 )
@@ -67,7 +66,7 @@ def build_task(
     text: str | None = None,
 ) -> TaskContract:
     r"""按真实顺序构造契约：解释 -> 核定 -> 冻结。"""
-    interpretation = interpret_task(text or question(name))
+    interpretation = draft_interpretation(text or question(name)).require_goal()
     deployed_devices = deployed or readable
     policy = resolve_policy(
         deployed_devices=deployed_devices,
@@ -98,7 +97,7 @@ def build_task(
 def test_ctbench_output_examples_are_not_symptoms() -> None:
     path = _EXAMPLES.parent / "CTBench_question/q1_full_question_information.json"
     text = json.loads(path.read_text(encoding="utf-8"))["question"]["text"]
-    interpretation = interpret_task(text)
+    interpretation = draft_interpretation(text).require_goal()
 
     assert [s.description for s in interpretation.goal.symptoms] == [
         "Core_SW_01 and Core_SW_02 corresponding Vlanif120 VRRP dual-master root cause."
@@ -109,7 +108,7 @@ def test_ctbench_output_examples_are_not_symptoms() -> None:
 def test_ctbench_q37_extracts_reported_access_failure() -> None:
     path = _EXAMPLES.parent / "CTBench_question/q37_full_question_information.json"
     text = json.loads(path.read_text(encoding="utf-8"))["question"]["text"]
-    interpretation = interpret_task(text)
+    interpretation = draft_interpretation(text).require_goal()
 
     [symptom] = interpretation.goal.symptoms
     assert symptom.description.startswith(
@@ -129,16 +128,16 @@ def test_output_examples_do_not_mask_following_real_symptom() -> None:
         "Port fault examples:\nR2;GE1/0/1;interface IP error\n"
         "Router CE is unreachable."
     )
-    interpretation = interpret_task(text)
+    interpretation = draft_interpretation(text).require_goal()
     assert [s.description for s in interpretation.goal.symptoms] == [
         "Router CE is unreachable."
     ]
 
 
 def test_policy_filters_exclusions_against_inventory_case_insensitively() -> None:
-    interpretation = interpret_task(
+    interpretation = draft_interpretation(
         "Router CE is unreachable. Do not look for faults on device Core_SW_02."
-    )
+    ).require_goal()
     policy = resolve_policy(
         deployed_devices={"ce", "core_sw_02"},
         host_policy=HostPolicy(
@@ -154,7 +153,7 @@ def test_policy_filters_exclusions_against_inventory_case_insensitively() -> Non
 
 
 def test_bgp_question_yields_one_symptom_and_a_structured_output_spec() -> None:
-    interpretation = interpret_task(question("ebgp_evidence_p0_f1"))
+    interpretation = draft_interpretation(question("ebgp_evidence_p0_f1")).require_goal()
 
     assert len(interpretation.goal.symptoms) == 1
     symptom = interpretation.goal.symptoms[0]
@@ -185,12 +184,12 @@ def test_bgp_question_yields_one_symptom_and_a_structured_output_spec() -> None:
 
 
 def test_ctbench_natural_language_field_sets_are_complete() -> None:
-    interpretation = interpret_task(
+    interpretation = draft_interpretation(
         "Output format requirements: each line represents one fault. "
         "Route fault output format: fault node;destination IP;fault root cause.\n"
         "Port fault output format: fault node;fault port;fault root cause.\n"
         "Core_SW_01 and Core_SW_02 Vlanif120 VRRP dual-master."
-    )
+    ).require_goal()
     spec = interpretation.output_spec
     assert spec is not None
     assert spec.fields == ("fault-node", "destination-IP", "fault-reason")
@@ -199,7 +198,7 @@ def test_ctbench_natural_language_field_sets_are_complete() -> None:
 
 
 def test_vrrp_question_separates_exclusion_from_output_variants() -> None:
-    interpretation = interpret_task(question("vrrp_dual_master"))
+    interpretation = draft_interpretation(question("vrrp_dual_master")).require_goal()
 
     symptom = interpretation.goal.symptoms[0]
     assert "dual-master" in symptom.description
@@ -234,7 +233,7 @@ def test_object_parser_does_not_extract_prepositions_as_objects() -> None:
 
 
 def test_unrelated_nat_intent_does_not_add_a_protocol_domain() -> None:
-    interpretation = interpret_task(question("vrrp_dual_master"))
+    interpretation = draft_interpretation(question("vrrp_dual_master")).require_goal()
 
     domains = infer_protocol_domains(
         goal=interpretation.goal,
@@ -247,7 +246,7 @@ def test_unrelated_nat_intent_does_not_add_a_protocol_domain() -> None:
 
 
 def test_output_spec_does_not_determine_protocol() -> None:
-    interpretation = interpret_task(question("ebgp_evidence_p0_f1"))
+    interpretation = draft_interpretation(question("ebgp_evidence_p0_f1")).require_goal()
 
     spec = interpretation.output_spec
     assert spec is not None
@@ -300,7 +299,7 @@ def test_missing_protocol_does_not_block_a_ready_scope() -> None:
 
 def test_question_without_a_symptom_is_not_a_diagnosis_task() -> None:
     with pytest.raises(TaskInterpretationError) as excinfo:
-        interpret_task("Output format: fault-node;fault-reason. Use English characters.")
+        draft_interpretation("Output format: fault-node;fault-reason. Use English characters.").require_goal()
 
     assert excinfo.value.code == "TASK_INTERPRETATION_INCOMPLETE"
     assert "no identifiable fault symptom" in str(excinfo.value)
@@ -310,7 +309,7 @@ def test_question_without_a_symptom_is_not_a_diagnosis_task() -> None:
 
 
 def test_policy_narrows_with_cli_and_user_limits_only() -> None:
-    interpretation = interpret_task(question("vrrp_dual_master"))
+    interpretation = draft_interpretation(question("vrrp_dual_master")).require_goal()
 
     policy = resolve_policy(
         deployed_devices={"CORE_SW_01", "CORE_SW_02", "AGG_SW_01"},
@@ -329,7 +328,7 @@ def test_policy_narrows_with_cli_and_user_limits_only() -> None:
 
 
 def test_policy_refuses_devices_outside_the_deployed_lab() -> None:
-    interpretation = interpret_task("Destination is unreachable.")
+    interpretation = draft_interpretation("Destination is unreachable.").require_goal()
     with pytest.raises(PermissionDenied, match="not deployed in this lab"):
         resolve_policy(
             deployed_devices={"CE"},
@@ -343,7 +342,7 @@ def test_policy_refuses_devices_outside_the_deployed_lab() -> None:
 
 
 def test_policy_refuses_a_question_that_restricts_to_unknown_devices() -> None:
-    interpretation = interpret_task("Destination unreachable; only investigate RR9.")
+    interpretation = draft_interpretation("Destination unreachable; only investigate RR9.").require_goal()
     with pytest.raises(PermissionDenied, match="outside this lab"):
         resolve_policy(
             deployed_devices={"CE"},
@@ -356,7 +355,7 @@ def test_policy_refuses_a_question_that_restricts_to_unknown_devices() -> None:
 
 
 def test_policy_refuses_when_no_operation_is_available() -> None:
-    interpretation = interpret_task("Destination is unreachable.")
+    interpretation = draft_interpretation("Destination is unreachable.").require_goal()
     with pytest.raises(PermissionDenied, match="no authorized read operation"):
         resolve_policy(
             deployed_devices={"CE"},

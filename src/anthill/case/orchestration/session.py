@@ -13,7 +13,7 @@ from anthill.host.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.epistemic_history import KnowledgeProjection
 from anthill.case.evidence_access import EvidenceAccess, ROLE_RAW_TURN_BYTES, coverage_principal
-from anthill.case.inventory import AttestedInventory
+from anthill.network.inventory import AttestedInventory
 from anthill.host.diagnosis_read import (
     AdmittedDiagnosisRead,
 )
@@ -23,10 +23,10 @@ from anthill.reasoning.epistemic_state import (
 from anthill.host.verification_host import (
     VerificationHost,
 )
-from anthill.case.policies.fault_targets import fault_search_targets
+from anthill.reasoning.fault_targets import fault_search_targets
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
-from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.communication.messages import AgentEndpoint, AgentRole, CommunicationSourceProof, RequestEnvelope
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (

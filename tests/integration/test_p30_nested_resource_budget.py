@@ -10,7 +10,7 @@ import test_runtime_p01 as runtime_fixture
 from anthill.host.budget import BudgetLedger
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.host.grants import issue_verification_assignment
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded

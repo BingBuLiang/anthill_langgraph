@@ -12,7 +12,7 @@ from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import EvidenceAccess, coverage_principal
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.case.references import ReferenceIssue
-from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import ContextEpochs

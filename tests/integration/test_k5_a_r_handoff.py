@@ -34,7 +34,7 @@ from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration import context_projector
 from anthill.case.orchestration.dynamic_scoping import RESULT_RELATION_LIMIT
 from anthill.case.orchestration.scoping_runner import _initial_handoff_refs
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.relations import OpenTopologyRelation, TopologySource
 from anthill.contracts.scoping import ScopingGoal

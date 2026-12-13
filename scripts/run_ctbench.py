@@ -26,7 +26,7 @@ from anthill.case.orchestration.dynamic_scoping import (
     INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits,
 )
 from anthill.host.policy import HostPolicy
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.infrastructure.topology_export import export_topology
 from anthill.contracts.case import OutputSpec
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand

@@ -16,7 +16,7 @@ from test_runtime_p01 import completion, events, run_case, tools_reply
 from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.orchestration.read_coordinator import DiagnosisReadCoordinator
-from anthill.case.sqlite_store import DomainTransaction
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI
 from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind

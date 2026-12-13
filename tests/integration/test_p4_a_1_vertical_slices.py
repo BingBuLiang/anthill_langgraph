@@ -14,7 +14,7 @@ from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.host.policy import HostPolicy
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.network import READ_CLI

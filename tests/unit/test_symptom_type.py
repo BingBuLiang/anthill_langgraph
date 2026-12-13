@@ -19,7 +19,6 @@ from anthill.case.interpretation import (
     accept_symptom_type,
     classify_symptom_type,
     draft_interpretation,
-    interpret_task,
 )
 from anthill.host.scope import initialize_scope
 from anthill.contracts.case import SymptomType, TaskContract
@@ -35,7 +34,7 @@ def question(name: str) -> str:
 
 
 def test_bgp_f1_is_a_reachability_failure_not_a_bgp_symptom() -> None:
-    interpretation = interpret_task(question("ebgp_evidence_p0_f1"))
+    interpretation = draft_interpretation(question("ebgp_evidence_p0_f1")).require_goal()
 
     symptom = interpretation.goal.symptoms[0]
     assert symptom.symptom_type is SymptomType.REACHABILITY_FAILURE
@@ -48,7 +47,7 @@ def test_bgp_f1_is_a_reachability_failure_not_a_bgp_symptom() -> None:
 
 
 def test_vrrp_example_is_classified_as_dual_master() -> None:
-    interpretation = interpret_task(question("vrrp_dual_master"))
+    interpretation = draft_interpretation(question("vrrp_dual_master")).require_goal()
 
     assert interpretation.goal.symptoms[0].symptom_type is SymptomType.VRRP_DUAL_MASTER
 

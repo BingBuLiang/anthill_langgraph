@@ -16,7 +16,7 @@ from anthill.case.evidence_access import topology_source_lookup
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.scoping_runner import _initial_handoff_refs
 from anthill.case.references import present_topology_versions
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus, ReadFeedback
 from anthill.contracts.scoping import ScopingGoal
 from anthill.evidence.ledger import InMemoryEvidenceLedger

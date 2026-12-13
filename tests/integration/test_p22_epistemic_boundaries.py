@@ -13,7 +13,7 @@ from gda_fixtures import sdk_feedback
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.workbench.projection import material_ranges
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment
 from scripts.run_ctbench import _diagnose

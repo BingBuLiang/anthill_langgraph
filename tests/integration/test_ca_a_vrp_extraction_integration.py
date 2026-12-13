@@ -13,7 +13,7 @@ from native_tool_fixture import scoping_handoff
 from test_runtime_p01 import events, tools_reply
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import capture_commands
 from anthill.network.cli_topology import source_locator

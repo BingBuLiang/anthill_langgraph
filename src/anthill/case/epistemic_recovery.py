@@ -32,7 +32,7 @@ from anthill.communication.delivery import (
 )
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.policy import HostPolicy
-from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.cognition import CognitionCommit
 from anthill.contracts.context_pack import ContextEpochs

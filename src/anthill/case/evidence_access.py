@@ -24,7 +24,7 @@ from anthill.case.references import (
     resolve_evidence,
     topology_version,
 )
-from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource, ObjectType, ObservationStatus

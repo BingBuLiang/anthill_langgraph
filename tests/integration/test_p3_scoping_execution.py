@@ -13,7 +13,7 @@ from gda_fixtures import sdk_feedback
 
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.evidence_access import EvidenceAccess
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.ctbench.session import CONFIG_CAPTURE, SCOPED_CONFIG, CTBenchEnvironment

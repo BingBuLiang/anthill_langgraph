@@ -8,7 +8,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.budget import BudgetLedger, protected_resources, set_protected_resources
 from anthill.contracts.enums import BudgetResource
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.inventory import AttestedInventory
+from anthill.network.inventory import AttestedInventory
 from anthill.host.executor import DiagnosisActionExecutor
 from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,
@@ -34,7 +34,7 @@ from anthill.host.verification_host import IssueVerification
 from anthill.case.orchestration.verification_runner import (
     VerificationRunner,
 )
-from anthill.case.sqlite_store import DomainTransaction
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.commands import CaseRunResult
 from anthill.communication.messages import AgentEndpoint

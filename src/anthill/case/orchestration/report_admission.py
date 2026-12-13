@@ -32,7 +32,7 @@ from anthill.contracts.observations import observation_fresh
 
 if TYPE_CHECKING:
     from anthill.case.epistemic_history import EpistemicCommit
-    from anthill.case.sqlite_store import DomainTransaction
+    from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 
 
 def report_audit(reports, events, result, *, delivered, current, eligible) -> list[dict]:

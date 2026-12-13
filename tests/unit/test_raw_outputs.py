@@ -93,7 +93,7 @@ def test_line_context_and_multibyte_offsets(tmp_path) -> None:
 def test_committed_case_authority_and_legacy_observations(tmp_path) -> None:
     from datetime import UTC, datetime
 
-    from anthill.case.sqlite_store import SQLiteDomainStore
+    from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
     from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
     from anthill.contracts.enums import ObservationStatus
     from anthill.contracts.network import ReadRequest

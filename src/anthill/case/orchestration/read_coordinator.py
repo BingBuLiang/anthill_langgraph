@@ -23,7 +23,7 @@ from anthill.case.orchestration.session import DiagnosisSession
 from anthill.host.verification_host import (
     VerificationHost,
 )
-from anthill.case.sqlite_store import DomainTransaction
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextPack,

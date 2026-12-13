@@ -9,7 +9,7 @@ from anthill.case.interpretation import (
     infer_protocol_domains,
     normalize_device_name,
 )
-from anthill.case.policies.fault_targets import fault_search_targets
+from anthill.reasoning.fault_targets import fault_search_targets
 from anthill.contracts.case import TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.contracts.scopes import (

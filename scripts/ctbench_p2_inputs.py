@@ -10,8 +10,8 @@ from types import SimpleNamespace
 
 from ctbench_p1 import HISTORICAL_RUN, frozen_observations
 
-from anthill.case.sqlite_schema import SCHEMA_VERSION
-from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CONFIG_CAPTURE, SCOPED_CONFIG
 from anthill.network.raw_outputs import RawOutputStore

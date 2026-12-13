@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.sqlite_schema import SCHEMA_VERSION
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType

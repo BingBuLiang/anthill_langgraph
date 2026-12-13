@@ -7,7 +7,7 @@ from json import dumps
 from anthill.case.orchestration.cognition import evidence_pin, topology_ref
 from anthill.case.orchestration.report_admission import report_is_current, require_independent_reports
 from anthill.communication.delivery import delivered_report_refs, report_fingerprint
-from anthill.case.policies.fault_targets import (
+from anthill.reasoning.fault_targets import (
     ensure_decision_fault_target,
     ensure_hypothesis_fault_targets,
 )

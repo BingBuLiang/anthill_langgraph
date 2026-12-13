@@ -12,7 +12,7 @@ from ctbench_p2_inputs import StaticReplay
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.host.policy import HostPolicy
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.network import READ_CLI

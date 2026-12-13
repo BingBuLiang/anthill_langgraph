@@ -13,7 +13,7 @@ from anthill.infrastructure.diagnosis_graph_export import load_snapshot
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.orchestration import finalizer
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
-from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
 
 def reply(request, decision):

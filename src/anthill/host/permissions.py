@@ -1,4 +1,6 @@
-from anthill.contracts.case import TaskContract
+from anthill.contracts.case import CaseRecord, TaskContract
+from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
+from anthill.network.raw_outputs import RawOutputError
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.network import READ_CLI, ReadRequest
 
@@ -207,3 +209,24 @@ class ReadPermissionPolicy:
             raise PermissionDenied(f"config section denied by policy: {section}")
         if section not in self._allowed_sections:
             raise PermissionDenied(f"config section not allowed by policy: {section}")
+
+
+def authorize_raw_stream(
+    case: CaseRecord, current: CaseRecord, observation: ObservationRecord | None,
+    stream: OutputStream,
+) -> tuple[ObservationRecord, RawOutputRef]:
+    """Bind the committed observation to the current task before disclosing a raw stream."""
+    if case.case_id != current.case_id or current.task != case.task:
+        raise RawOutputError("RAW_OUTPUT_CASE_CONTEXT_MISMATCH")
+    if observation is None:
+        raise RawOutputError("RAW_OUTPUT_OBSERVATION_NOT_COMMITTED")
+    if (
+        observation.raw_archive_status != "AVAILABLE" or observation.request is None
+        or not observation.matches_request(observation.request)
+    ):
+        raise RawOutputError("RAW_OUTPUT_UNAVAILABLE")
+    ReadPermissionPolicy.for_task(current.task).check(current.task, observation.request)
+    ref = next((item for item in observation.raw_output_refs if item.stream == stream), None)
+    if ref is None:
+        raise RawOutputError("RAW_OUTPUT_STREAM_UNAVAILABLE")
+    return observation, ref

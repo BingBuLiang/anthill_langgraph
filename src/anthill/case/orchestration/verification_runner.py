@@ -52,7 +52,7 @@ from anthill.case.references import (
     note_topology_delivery,
     ReferenceIssue, bind_delivered_version, canonical_ref, resolve_evidence,
 )
-from anthill.case.sqlite_store import DomainTransaction
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.context_pack import (
     ContextPack,
     ContextPackFocus,

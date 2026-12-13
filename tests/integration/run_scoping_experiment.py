@@ -17,7 +17,7 @@ import run_ctbench as runner
 
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource as Resource
 from anthill.ctbench import CTBenchCase
 from anthill.host.structured import model_delivery

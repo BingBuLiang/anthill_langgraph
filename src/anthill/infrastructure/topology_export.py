@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.errors import ContractViolation
 from anthill.infrastructure.diagnosis_graph_svg import render_topology_svg
 from anthill.infrastructure.export_files import serialize, write_atomic

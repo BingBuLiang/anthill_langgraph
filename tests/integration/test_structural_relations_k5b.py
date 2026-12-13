@@ -12,7 +12,7 @@ from test_structural_assertions_k4 import (
     observe, open_edges, open_relation, receipt,
 )
 
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.paths import PathResult
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment

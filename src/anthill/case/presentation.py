@@ -20,7 +20,7 @@ import re
 from collections.abc import Mapping, Sequence
 from ipaddress import ip_address
 
-from anthill.case.intent import derive_network_intents
+from anthill.entrypoints.intent import derive_network_intents
 from anthill.case.references import ReferenceIssue
 from anthill.contracts.case import OutputSpec, TaskContract
 from anthill.contracts.diagnosis import DiagnosisResult, FaultAnchor, ResponseAnchor

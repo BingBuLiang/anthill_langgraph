@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from hashlib import file_digest
 from pathlib import Path
 
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
 def _sha(path: Path) -> str:

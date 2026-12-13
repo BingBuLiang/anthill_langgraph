@@ -13,7 +13,7 @@ from test_r1_multihop_integration import COMMAND, SEED, TRANSIT, _environment, _
 from test_runtime_p01 import tools_reply
 
 from anthill.case.orchestration.dynamic_scoping import DELEGATED_SCOPING_LIMITS
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
 
 

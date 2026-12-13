@@ -6,7 +6,7 @@ from os import open as open_fd
 from pathlib import Path
 
 from anthill.case.epistemic_recovery import recover_epistemic_projection
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.errors import ContractViolation
 from anthill.infrastructure import export_files
 from anthill.infrastructure.diagnosis_graph_svg import render_svg

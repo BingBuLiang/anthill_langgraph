@@ -14,9 +14,7 @@ r"""L4 假设准入的归因闸门（P0-1）单元测试。
 from __future__ import annotations
 
 
-from anthill.case.orchestration.turn_admission import (
-    _cli_admission_issue,
-)
+from anthill.case.orchestration.read_coordinator import _cli_admission_issue
 from anthill.contracts.case import DiagnosisGoal, TaskContract
 from anthill.contracts.context_pack import (
     ContextEpochs,

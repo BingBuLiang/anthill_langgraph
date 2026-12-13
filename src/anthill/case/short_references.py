@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from pydantic_core import to_json
 
 if TYPE_CHECKING:
-    from anthill.case.sqlite_store import SQLiteDomainStore
+    from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 # Only typed reference slots cross the boundary. Never substitute within strings.
 _FIELDS = frozenset("""

@@ -21,7 +21,7 @@ from gda_fixtures import sdk_feedback
 
 from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.paths import PathResult

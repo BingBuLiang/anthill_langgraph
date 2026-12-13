@@ -129,7 +129,7 @@ def test_versioned_relation_detail_uses_current_and_actual_delivered_version(tmp
     from anthill.case.evidence_access import EvidenceAccess
     from anthill.host.budget import ACCESS_LIMITS
     from anthill.case.references import ReferenceIssue, topology_version
-    from anthill.case.sqlite_store import SQLiteDomainStore
+    from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
     from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
     from anthill.contracts.evidence_access import QueryTopologyAction
 

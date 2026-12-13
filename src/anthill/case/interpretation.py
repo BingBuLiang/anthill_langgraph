@@ -36,11 +36,8 @@ v1 只做确定性规则，而且**只保证处理规则覆盖得到的部分**�
 - 只给出输出格式、口语化描述、对象名与实验设备名不一致等情形，确定性规则
   无法可靠判断，留给 Scoping Agent 补齐。
 
-因此本模块同时提供两个入口：`interpret_task()` 要求解释完整，
-`draft_interpretation()` 允许 $\hat g$ 为空。后者配合
-`anthill.diagnosis.scoping.detect_gaps()` 判断“哪些没处理”，再由 Application
-决定是调用 Agent 还是直接拒绝。换成 LLM 时输出必须仍是 `TaskInterpretation`，
-并继续经过 `ResolvePolicy`；模型输出不得直接写入 `TaskContract.readable_devices`。
+任务草稿允许暂缺症状。需要完整目标时调用草稿的 require_goal()。
+解释结果必须经授权核定后才可写入冻结任务。
 
 **本模块也提供线索派生**
 
@@ -575,25 +572,6 @@ def draft_interpretation(question: str) -> TaskInterpretationDraft:
         reported_context=_reported_context(sentences, symptom_texts),
         notes=tuple(notes),
     )
-
-
-def interpret_task(question: str) -> TaskInterpretation:
-    r"""把用户 Question 解释为四类候选，并要求 $\hat g$ 非空。
-
-    这是 `draft_interpretation()` 的严格版本：确定性规则识别不到症状就直接拒绝，
-    不调用任何 Agent。需要给 Scoping Agent 兜底的调用方应使用
-    `draft_interpretation()` + `detect_gaps()`。
-
-    Args:
-        question: 用户原始故障叙述。
-
-    Returns:
-        解释结果；其中 `goal.symptoms` 至少一条。
-
-    Raises:
-        TaskInterpretationError: 全文没有任何可识别的异常陈述。
-    """
-    return draft_interpretation(question).require_goal()
 
 
 def _sentences(text: str) -> tuple[str, ...]:

@@ -12,7 +12,7 @@ import openai
 from run_ctbench import _diagnose, _replay_environment
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.case import CTBenchCase
 from anthill.entrypoints.pipeline import load_pipeline_config
 

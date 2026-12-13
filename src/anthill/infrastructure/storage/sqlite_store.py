@@ -22,9 +22,9 @@ from time import monotonic, sleep
 from pydantic import JsonValue, TypeAdapter
 
 from anthill.host.budget import BudgetLedger
-from anthill.case.inventory import AttestedInventory
-from anthill.host.permissions import ReadPermissionPolicy
-from anthill.case.sqlite_schema import SCHEMA, SCHEMA_VERSION
+from anthill.network.inventory import AttestedInventory
+from anthill.host.permissions import authorize_raw_stream
+from anthill.infrastructure.storage.sqlite_schema import SCHEMA, SCHEMA_VERSION
 from anthill.contracts.case import CaseRecord
 from anthill.communication.messages import (
     AgentEndpoint,
@@ -100,21 +100,8 @@ class SQLiteDomainStore:
                 current = tx.get(case.case_id)
             except KeyError as exc:
                 raise RawOutputError("RAW_OUTPUT_CASE_NOT_FOUND") from exc
-            if current.task != case.task:
-                raise RawOutputError("RAW_OUTPUT_CASE_CONTEXT_MISMATCH")
             observation = tx.observation(case.case_id, observation_id)
-        if observation is None:
-            raise RawOutputError("RAW_OUTPUT_OBSERVATION_NOT_COMMITTED")
-        if (
-            observation.raw_archive_status != "AVAILABLE" or observation.request is None
-            or not observation.matches_request(observation.request)
-        ):
-            raise RawOutputError("RAW_OUTPUT_UNAVAILABLE")
-        ReadPermissionPolicy.for_task(current.task).check(current.task, observation.request)
-        ref = next((item for item in observation.raw_output_refs if item.stream == stream), None)
-        if ref is None:
-            raise RawOutputError("RAW_OUTPUT_STREAM_UNAVAILABLE")
-        return observation, ref
+        return authorize_raw_stream(case, current, observation, stream)
 
     def read_raw_output(
         self,
@@ -380,35 +367,6 @@ class DomainTransaction:
             (case_id, observation_id),
         ).fetchone()
         return ObservationRecord.model_validate_json(row["payload"]) if row else None
-
-    def observation_page(
-        self, case_id: str, after: int, filters: dict[str, str],
-    ) -> tuple[tuple[int, ObservationRecord], ...]:
-        fields = {
-            "device": "$.device", "capability": "$.operation", "vrf": "$.request.scope.vrf",
-            "archive_status": "$.raw_archive_status", "afi_safi": "$.request.scope.afi_safi",
-            "table": "$.request.scope.table", "section": "$.request.args.section",
-        }
-        conditions = ["case_id = ?", "rowid > ?"]
-        values: list[str | int] = [case_id, after]
-        for key, value in filters.items():
-            if key == "stream":
-                conditions.append(
-                    "EXISTS (SELECT 1 FROM json_each(payload, '$.raw_output_refs') "
-                    "WHERE json_extract(value, '$.stream') = ?)"
-                )
-            else:
-                conditions.append("json_extract(payload, ?) = ?")
-                values.append(fields[key])
-            values.append(value)
-        where = " AND ".join(conditions)
-        rows = self._db.execute(
-            f"SELECT rowid, payload FROM observations WHERE {where} ORDER BY rowid LIMIT 13",
-            values,
-        )
-        return tuple(
-            (row["rowid"], ObservationRecord.model_validate_json(row["payload"])) for row in rows
-        )
 
     def span(
         self, case_id: str, span_id: str, *, include_delivered: bool = False,
@@ -682,8 +640,7 @@ class DomainTransaction:
         results = []
         for row in rows:
             result = loads(row["result"])
-            legacy_fields = (result.pop("candidates", ()), result.pop("suggested_next_steps", ()))
-            if any(legacy_fields):
+            if {"candidates", "suggested_next_steps"}.intersection(result):
                 raise ContractViolation(
                     "LEGACY_SCOPING_RESULT_UNSUPPORTED: use the original Git revision to inspect this Case"
                 )

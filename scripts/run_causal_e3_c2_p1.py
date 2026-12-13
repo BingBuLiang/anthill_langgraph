@@ -22,7 +22,7 @@ from run_causal_e3_c1_h import Block, Ledger as ResearchLedger, enc, need, priva
 from run_ctbench import CTBenchModel, _diagnose
 from anthill.workbench.projection import material_ranges
 from anthill.case.diagnosis_trace import runtime_source_identity
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.sdk_audit import archive_sdk_http
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.structured import model_delivery
@@ -387,7 +387,7 @@ async def offline_negative(root, manifest):
     class ExistingReadOnly:
         def transaction(self, *, write):
             need(not write, "TEST_WRITE")
-            from anthill.case.sqlite_store import DomainTransaction
+            from anthill.infrastructure.storage.sqlite_store import DomainTransaction
             from contextlib import contextmanager
             @contextmanager
             def query():

@@ -12,7 +12,7 @@ import pytest
 
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import topology_source_lookup
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.network import READ_CLI, ReadRequest

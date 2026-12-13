@@ -14,8 +14,8 @@ import pytest
 
 from anthill.host.budget import BudgetLedger
 from anthill.host.scope import initialize_scope
-from anthill.case.sqlite_schema import SCHEMA_VERSION
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import BudgetResource, CaseStatus, ObjectType, ObservationStatus
@@ -70,7 +70,7 @@ def test_schema_and_commits_are_visible_in_a_new_process(store: SQLiteDomainStor
             """
 import json
 import sys
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 
 with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:

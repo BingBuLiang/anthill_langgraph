@@ -5,8 +5,7 @@ r"""网络意图模型 $\widehat I_t$（P0-2）单元测试。
 1. `TaskContract` 冻结不变：意图只是 $K^{\mathrm{core}}$ 的**只读投影**，从不写回；
 2. 用户报告**不会自动升级**成 `EXPLICIT`：只有 `HOST_DECLARED` 来源能声明
    `EXPLICIT`，`derive_network_intents` 产出的永远是 `INFERRED / USER_REPORT`；
-3. Agent 可以提议 `INFERRED`，但不能通过 `promote_intent` 升级为 `EXPLICIT`
-   （双重拒绝：提议函数只生成 `INFERRED`，升级函数对非可信来源抛 `ContractViolation`）；
+3. 来自 Agent 的推断不能声明为权威意图。
 4. `UNKNOWN` 是合法状态；六个核心概念（Goal / Policy / ReportedContext /
    Intent / Observation/Evidence / Claim/Hypothesis）互不混同。
 """
@@ -16,11 +15,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from anthill.case.intent import (
-    derive_network_intents,
-    promote_intent,
-    propose_inferred_intent,
-)
+from anthill.entrypoints.intent import derive_network_intents
 from anthill.contracts.case import (
     DiagnosisGoal,
     ReportedContextItem,
@@ -34,7 +29,6 @@ from anthill.contracts.context_pack import (
     PackScope,
     PackTaskConstraints,
 )
-from anthill.contracts.errors import ContractViolation
 from anthill.contracts.intent import (
     IntentCategory,
     IntentLevel,
@@ -127,7 +121,9 @@ def test_host_declared_can_be_explicit() -> None:
 
 
 def test_agent_proposal_is_inferred_and_cannot_upgrade_to_explicit() -> None:
-    proposed = propose_inferred_intent(
+    proposed = NetworkIntent(
+        origin=IntentOrigin.AGENT_INFERENCE,
+        level=IntentLevel.INFERRED,
         intent_id="intent:agent-1",
         statement="BGP session should be Established",
         category=IntentCategory.POLICY,
@@ -136,13 +132,15 @@ def test_agent_proposal_is_inferred_and_cannot_upgrade_to_explicit() -> None:
     assert proposed.level is IntentLevel.INFERRED
     assert proposed.origin is IntentOrigin.AGENT_INFERENCE
     # 升级成 EXPLICIT 被显式拒绝（Agent 无权威性）。
-    with pytest.raises(ContractViolation, match="INTENT_UPGRADE_DENIED"):
-        promote_intent(proposed, level=IntentLevel.EXPLICIT)
+    with pytest.raises(ValidationError, match="EXPLICIT intent requires a trustable source"):
+        NetworkIntent.model_validate(proposed.model_dump() | {"level": IntentLevel.EXPLICIT})
 
 
-def test_promote_unknown_is_legal_and_keeps_identity() -> None:
-    proposed = propose_inferred_intent(intent_id="intent:u", statement="peering should work")
-    moved = promote_intent(proposed, level=IntentLevel.UNKNOWN)
+def test_agent_inference_can_be_unknown_and_keeps_identity() -> None:
+    moved = NetworkIntent(
+        intent_id="intent:u", statement="peering should work",
+        origin=IntentOrigin.AGENT_INFERENCE, level=IntentLevel.UNKNOWN,
+    )
     assert moved.level is IntentLevel.UNKNOWN
     assert moved.intent_id == "intent:u"
     assert moved.origin is IntentOrigin.AGENT_INFERENCE

@@ -18,7 +18,7 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 from anthill.workbench.projection import material_ranges
 from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI
 from anthill.network.containerlab import Capture, DockerExecTransport

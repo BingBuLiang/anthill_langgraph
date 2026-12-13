@@ -68,7 +68,7 @@ from anthill.case.interpretation import (
     draft_interpretation,
     extract_seeds,
 )
-from anthill.case.inventory import attested_inventory
+from anthill.network.inventory import attested_inventory
 from anthill.case.orchestration.diagnosis import run_diagnosis
 from anthill.case.orchestration.dynamic_scoping import (
     DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits,
@@ -83,7 +83,7 @@ from anthill.host.policy import (
 )
 from anthill.case.presentation import render_task_initialization
 from anthill.host.scope import initialize_scope
-from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
@@ -140,11 +140,6 @@ class DiagnosisTopology(Protocol):
     def device_capabilities(self) -> Mapping[str, Mapping[str, str]]: ...
 
 
-class DiagnosisAdapter(Protocol):
-    @property
-    def device_platforms(self) -> Mapping[str, str]: ...
-
-
 class DiagnosisSession(Protocol):
     @property
     def topology(self) -> DiagnosisTopology: ...
@@ -154,8 +149,6 @@ class DiagnosisSession(Protocol):
 
     @property
     def inventory_source_ref(self) -> str | None: ...
-
-    def adapter(self) -> DiagnosisAdapter: ...
 
     def with_raw_outputs(self, raw_outputs: RawOutputStore) -> DiagnosisSession: ...
 

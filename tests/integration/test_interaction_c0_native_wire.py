@@ -27,7 +27,7 @@ from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.scoping_runner import _ScopingPass
 from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.observations import ObservationRecord

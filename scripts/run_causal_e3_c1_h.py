@@ -21,7 +21,7 @@ from dotenv import dotenv_values
 from anthill.workbench.projection import material_ranges
 from anthill.case.diagnosis_trace import runtime_source_identity
 from anthill.communication.delivery import committed_report
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.sdk_audit import archive_sdk_http
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.structured import verification_model_call

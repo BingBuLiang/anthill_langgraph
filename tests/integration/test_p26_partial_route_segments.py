@@ -9,7 +9,7 @@ import pytest
 
 import test_runtime_p01 as runtime
 from anthill.case.orchestration.scoping_runner import _ScopingPass
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.errors import PermissionDenied
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment

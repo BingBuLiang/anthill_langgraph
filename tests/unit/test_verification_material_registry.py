@@ -8,7 +8,7 @@ from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.evidence.capture import capture_is_exact
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.evidence_access import EvidenceAction

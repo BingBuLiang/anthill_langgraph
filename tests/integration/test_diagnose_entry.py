@@ -24,7 +24,7 @@ from pydantic import BaseModel
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import ContractViolation
@@ -647,7 +647,7 @@ async def test_p0a_direct_read_guards_and_feedback(
 ) -> None:
     from anthill.case.application import DEFAULT_QUOTAS
     from anthill.host.policy import HostPolicy
-    from anthill.case.sqlite_store import DomainTransaction
+    from anthill.infrastructure.storage.sqlite_store import DomainTransaction
     from anthill.network.containerlab import DockerExecTransport
 
     case_id = "case:p0a-guards"

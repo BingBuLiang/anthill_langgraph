@@ -15,7 +15,7 @@ from anthill.contracts.errors import ContractViolation
 from anthill.contracts.verification import VerificationAssignment
 
 if TYPE_CHECKING:
-    from anthill.case.sqlite_store import DomainTransaction
+    from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 
 
 def report_ref(assignment_ref: str) -> str:

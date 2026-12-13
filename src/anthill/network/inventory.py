@@ -102,21 +102,6 @@ class AttestedInventory(StrictModel):
                 raise ValueError("endpoint aliases require a version and inventoried devices")
         return self
 
-    def mentions(self, device: str) -> bool:
-        r"""设备是否在清单内：$d\in\operatorname{dom}(I)$（大小写不敏感）。"""
-        key = device.strip().upper()
-        return any(key == candidate for candidate in self.devices)
-
-    def capability_applicability(
-        self, device: str, operation: str
-    ) -> DeviceCapabilityApplicability:
-        """Return attested capability applicability for a device/operation, or UNKNOWN."""
-        key = device.strip().upper()
-        ops = self.device_capabilities.get(key)
-        if not ops:
-            return DeviceCapabilityApplicability.UNKNOWN
-        return ops.get(operation, DeviceCapabilityApplicability.UNKNOWN)
-
 
 def attested_inventory(
     *,

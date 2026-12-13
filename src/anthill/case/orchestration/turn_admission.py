@@ -32,7 +32,7 @@ from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
 )
 from anthill.case.orchestration.read_coordinator import (
-    _cli_admission_issue as _cli_admission_issue,
+    _cli_admission_issue,
 )
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.host.budget import protected_resources, wire_balance
@@ -43,7 +43,7 @@ from anthill.communication.delivery import (
     report_matches_delivery,
 )
 from anthill.case.references import ReferenceIssue, canonical_ref, note_topology_delivery
-from anthill.case.sqlite_store import DomainTransaction
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.communication.messages import CommunicationAction
 from anthill.contracts.case import SymptomType
 from anthill.contracts.cognition import BoundRef, Producer

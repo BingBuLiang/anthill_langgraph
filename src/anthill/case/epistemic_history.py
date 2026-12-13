@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from anthill.case.sqlite_store import DomainTransaction
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.communication.messages import CommunicationSourceProof
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import TaskContract

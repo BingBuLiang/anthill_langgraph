@@ -13,7 +13,7 @@ from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
 
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import ContractViolation

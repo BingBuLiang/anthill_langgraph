@@ -19,8 +19,8 @@ from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.communication.delivery import delivered_report_refs
-from anthill.case.sqlite_schema import SCHEMA_VERSION
-from anthill.case.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import ContextEpochs

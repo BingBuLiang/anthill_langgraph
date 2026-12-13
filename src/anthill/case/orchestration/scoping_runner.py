@@ -16,7 +16,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from anthill.host.budget import wire_balance
 from anthill.case.context_pack import _epoch_match
 from anthill.host.budget import ACCESS_RESOURCES
-from anthill.case.inventory import DeviceCapabilityApplicability
+from anthill.network.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import (
     RESULT_RELATION_LIMIT,
@@ -38,7 +38,7 @@ from anthill.case.orchestration.topology_update import commit_topology_removals
 from anthill.network.selectors import observation_target
 from anthill.host.verification_host import VerificationHost
 from anthill.case.references import ReferenceIssue, canonical_ref, resolve_evidence, topology_version
-from anthill.case.sqlite_store import DomainTransaction
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.claims import ObjectRef
 from anthill.communication.messages import (
     CommunicationSourceProof,

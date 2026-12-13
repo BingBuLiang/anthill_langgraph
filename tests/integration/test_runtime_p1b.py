@@ -37,7 +37,7 @@ def request_turn(request):
 async def test_cognition_rejects_external_revision_then_uses_fresh_snapshot(
     tmp_path, monkeypatch, changed, error,
 ):
-    from anthill.case.sqlite_store import SQLiteDomainStore
+    from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
     from anthill.contracts.claims import ObjectRef
     from anthill.contracts.relations import RelationOrigin, TopologySource
 

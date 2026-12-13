@@ -767,7 +767,7 @@ def test_F4_invalidation_persists_in_sqlite_and_is_recoverable(
     tmp_path,
 ) -> None:
     """F4：失效事件随证据落库（SQLite-recoverable），恢复后不含失效记录，历史可审计。"""
-    from anthill.case.sqlite_store import SQLiteDomainStore
+    from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
     from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 
     store = SQLiteDomainStore(tmp_path / "state.sqlite3")

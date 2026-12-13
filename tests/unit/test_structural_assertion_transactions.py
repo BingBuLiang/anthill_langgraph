@@ -12,7 +12,7 @@ from anthill.case.evidence_access import EvidenceAccess
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.structural_assertions import commit_structural_assertion
-from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import CaseStatus
