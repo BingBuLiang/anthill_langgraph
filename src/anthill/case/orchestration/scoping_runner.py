@@ -67,7 +67,6 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import (
     BudgetExceeded,
-    CliCommandDenied,
     ContractViolation,
     DomainError,
     PermissionDenied,
@@ -980,26 +979,19 @@ class _ScopingPass:
             operation = read.operation if isinstance(read, DiagnosisReadProposal) else READ_CLI
             if operation not in self.read_operations().get(read.device.upper(), ()):
                 raise PermissionDenied("DISCOVER_OPERATION_NOT_AUTHORIZED")
+            if isinstance(read, DiagnosisReadProposal) and read.operation == READ_CLI:
+                raise ContractViolation("USE_READ_CLI_FOR_COMMAND")
+            coordinator = self.runner.read_coordinator
+            available = self.parent_budget(BudgetResource.NETWORK_READ) if self.parent else None
             if isinstance(read, DiagnosisReadProposal):
-                if read.operation == READ_CLI:
-                    raise ContractViolation("USE_READ_CLI_FOR_COMMAND")
-                admitted = self.runner.read_coordinator.prepare_read(
-                    read,
-                    context,
-                    set(),
-                    self.seconds(),
-                    role=SCOPING_ROLE,
-                    task_ref=self.delegation_id,
-                    available_reads=self.parent_budget(BudgetResource.NETWORK_READ) if self.parent else None,
+                admitted = coordinator.prepare_read(
+                    read, context, set(), self.seconds(), role=SCOPING_ROLE,
+                    task_ref=self.delegation_id, available_reads=available,
                 )
             else:
-                admitted = self.runner.read_coordinator.prepare_cli_read(
-                    read,
-                    set(),
-                    self.seconds(),
-                    role=SCOPING_ROLE,
-                    task_ref=self.delegation_id,
-                    available_reads=self.parent_budget(BudgetResource.NETWORK_READ) if self.parent else None,
+                admitted = coordinator.prepare_cli_read(
+                    read, set(), self.seconds(), role=SCOPING_ROLE,
+                    task_ref=self.delegation_id, available_reads=available,
                 )
             if not self.permits_scope_request(admitted.request):
                 raise PermissionDenied("DISCOVER_READ_OUTSIDE_ACTIVE_SCOPE")
@@ -1014,17 +1006,9 @@ class _ScopingPass:
             PermissionDenied,
             UnsupportedCapability,
         ) as exc:
-            issue = cli_admission_issue(exc)
-            if issue and isinstance(exc, CliCommandDenied) and exc.allowed_commands and isinstance(read, CliReadProposal):
-                # Only surface a wider capture when this exact device lists the base command.
-                base, pipe, _ = read.command.partition("|")
-                wider = next((cmd for cmd in exc.allowed_commands
-                              if pipe and cmd.casefold() == base.strip().casefold()), None)
-                issue["reason"] = (
-                    f"The filtered command is unavailable on {exc.device}. The catalog lists '{wider}' "
-                    "without the filter. You can search captured text with look."
-                    if wider else f"Choose an exact command listed for {exc.device}."
-                )
+            issue = cli_admission_issue(
+                exc, requested=read.command if isinstance(read, CliReadProposal) else None,
+            )
             if issue is None:
                 text = str(exc)
                 issue = {

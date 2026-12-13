@@ -368,14 +368,27 @@ class CommandSafetyPolicy:
 DEFAULT_CLI_SAFETY_POLICY = CommandSafetyPolicy()
 
 
-def cli_admission_issue(exc: Exception) -> dict[str, JsonValue] | None:
+def cli_admission_issue(
+    exc: Exception, *, requested: str | None = None,
+) -> dict[str, JsonValue] | None:
     """Return only the command choices already admitted by the read-only gateway."""
     if not isinstance(exc, CliCommandDenied):
         return None
+    reason = exc.reason
+    if requested is not None and exc.allowed_commands:
+        # Only surface a wider capture when this exact device lists the base command.
+        base, pipe, _ = requested.partition("|")
+        wider = next((cmd for cmd in exc.allowed_commands
+                      if pipe and cmd.casefold() == base.strip().casefold()), None)
+        reason = (
+            f"The filtered command is unavailable on {exc.device}. The catalog lists '{wider}' "
+            "without the filter. You can search captured text with look."
+            if wider else f"Choose an exact command listed for {exc.device}."
+        )
     return {
         "stage": "HOST_ADMISSION",
         "code": exc.code,
-        "reason": exc.reason,
+        "reason": reason,
         "device": exc.device,
         "allowed_commands": list(exc.allowed_commands),
     }
