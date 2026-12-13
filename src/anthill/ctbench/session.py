@@ -18,21 +18,20 @@ from anthill.ctbench.client import CTBenchClient
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
-from anthill.network.config_scope import configuration_coverage
 from anthill.network.containerlab import LabSnapshot
 from anthill.network.output_session import OutputSession
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT, PLATFORM, parse_vrp_topology
 
 CONFIG_CAPTURE = "display current-configuration"
-SCOPED_INTERFACE = "Vlanif120"
-SCOPED_CONFIG = f"{CONFIG_CAPTURE} interface {SCOPED_INTERFACE}"
-Q1_DEVICES = frozenset({"CORE_SW_01", "CORE_SW_02"})
-Q1_COMMANDS = (
-    "display vrrp verbose", "display ip interface brief", "display interface brief",
-    "display vlan", "display ospf peer", "display ospf lsdb", SCOPED_CONFIG,
-)
 LINUX_READS = ("ip addr", "ip route", "ip neigh show dev eth0")
+
+
+def _is_read_command(command: str) -> bool:
+    return command in LINUX_READS or re.fullmatch(
+        r"(?:display|show)(?: [a-zA-Z0-9-]+)+(?: \| include(?: [a-zA-Z0-9-]+)+)?",
+        command,
+    ) is not None
 
 
 def capture_commands(directory: Path) -> dict[str, tuple[str, ...]]:
@@ -44,10 +43,7 @@ def capture_commands(directory: Path) -> dict[str, tuple[str, ...]]:
         commands = []
         for capture in sorted(device.glob("*.txt")):
             command = capture.stem.replace("___", " | ").replace("_", " ")
-            if command in LINUX_READS or re.fullmatch(
-                r"(?:display|show)(?: [a-zA-Z0-9-]+)+(?: \| include(?: [a-zA-Z0-9-]+)+)?",
-                command,
-            ):
+            if _is_read_command(command):
                 commands.append(command)
         if commands:
             key = device.name.upper()
@@ -78,7 +74,9 @@ class CTBenchReadPolicy(CommandSafetyPolicy):
             (item for item in self.commands_for(device) if command.casefold() == item.casefold()), None,
         )
         if normalized is None or (
-            platform != PLATFORM and platform != f"ctbench-{normalized.split()[0]}"
+            platform != PLATFORM and platform not in {
+                f"ctbench-{item.split()[0]}" for item in self.commands_for(device)
+            }
         ):
             allowed_commands = self.commands_for(device)
             return CliAdmissionDecision(
@@ -96,24 +94,6 @@ class CTBenchReadPolicy(CommandSafetyPolicy):
 
     def commands_for(self, device: str | None) -> tuple[str, ...]:
         return self.command_catalog.get((device or "").upper(), ())
-
-
-def _interface_capture(text: str) -> tuple[str, int, int] | None:
-    """Select one original interface block from the trusted full HTTP capture."""
-    lines = text.splitlines(keepends=True)
-    starts = [
-        i for i, line in enumerate(lines)
-        if line.rstrip().casefold() == f"interface {SCOPED_INTERFACE}".casefold()
-    ]
-    if len(starts) != 1:
-        return None
-    [start] = starts
-    end = start + 1
-    while end < len(lines) and lines[end].startswith((" ", "\t")):
-        end += 1
-    if end == start + 1:
-        return None
-    return "".join(lines[start:end]), start + 1, end
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,7 +130,7 @@ class CTBenchSession:
     def device_platforms(self) -> dict[str, str]:
         return {
             device: self.replay_platforms.get(
-                device, PLATFORM if self.question_number == 1 else f"ctbench-{commands[0].split()[0]}",
+                device, f"ctbench-{commands[0].split()[0]}",
             )
             for device, commands in self.command_catalog.items()
         }
@@ -181,18 +161,15 @@ class CTBenchSession:
         ):
             raise PermissionDenied("CTBENCH_REPLAY_NOT_ALLOWED")
         api_device = self.api_devices[request.device]
-        source_command = CONFIG_CAPTURE if command == SCOPED_CONFIG else command
         reply = await self.client.request("/ip/api/agent/execute", {
             "question_number": self.question_number, "device_name": api_device,
-            "command": source_command,
+            "command": command,
         })
         payload: dict[str, JsonValue] = {
             **self.snapshot.stamp(), "source": "CTBENCH_STATIC_REPLAY",
             "platform": self.device_platforms[request.device], "executed_command": command,
             "http_status": reply.status,
         }
-        if command == SCOPED_CONFIG:
-            payload["source_command"] = source_command
         error = reply.error or ("OUTPUT_TRUNCATED" if reply.truncated else None)
         text: str | None = None
         if error is None:
@@ -201,7 +178,7 @@ class CTBenchSession:
             except (ValueError, RecursionError):
                 body = None
             if isinstance(body, dict) and body.get("device_name") == api_device and (
-                body.get("command_executed") == source_command
+                body.get("command_executed") == command
             ) and isinstance(body.get("result"), str):
                 if reply.status == 200 and body.get("status") == "success":
                     text = body["result"]
@@ -211,32 +188,6 @@ class CTBenchSession:
                     )
             if text is None and error is None:
                 error = "PERMISSION_DENIED" if reply.status == 403 else "CTBENCH_INVALID_RESPONSE"
-
-        if text is not None and command == SCOPED_CONFIG:
-            complete_view = False
-            projection = _interface_capture(text)
-            if projection is not None:
-                # A locally extracted excerpt does not by itself prove completeness.
-                # Certify its exact extent from the original capture while still in the
-                # adapter; never disclose the underlying full HTTP capture to the actor.
-                original = text.encode()
-                try:
-                    view = configuration_coverage(
-                        original, f"interface {SCOPED_INTERFACE}", ("vrp", None, False),
-                    )
-                except ValueError:
-                    pass
-                else:
-                    complete_view = view.entries is not None and original[view.start:view.end] == projection[0].encode()
-            if projection is None:
-                text = None
-                error = "CTBENCH_INTERFACE_CAPTURE_MISSING"
-            else:
-                text, start_line, end_line = projection
-                payload["capture_projection"] = {
-                    "interface": SCOPED_INTERFACE, "start_line": start_line, "end_line": end_line,
-                    **({"complete_view": True} if complete_view else {}),
-                }
 
         archive_status: ArchiveStatus = "UNAVAILABLE"
         archive_error = None
@@ -248,8 +199,7 @@ class CTBenchSession:
                     http_digest = self.raw_outputs.put(reply.body)
                     payload["http_body_sha256"] = http_digest
                     payload["http_body_bytes"] = len(reply.body)
-                    # This audit reference is deliberately not a model-readable
-                    # stream: scoped responses may contain the full configuration.
+                    # Keep the transport envelope separate from model-readable CLI output.
                     payload["http_body_capture"] = {
                         "digest": http_digest,
                         "captured_bytes": len(reply.body),
@@ -265,7 +215,7 @@ class CTBenchSession:
                     ),)
                     archive_status = "AVAILABLE" if self.raw_outputs.persistent else "EPHEMERAL"
                 elif (
-                    http_digest is not None and command != SCOPED_CONFIG
+                    http_digest is not None
                     and error != "CTBENCH_INVALID_RESPONSE"
                 ):
                     refs = (RawOutputRef(
@@ -283,9 +233,10 @@ class CTBenchSession:
             "PERMISSION_DENIED": ObservationStatus.PERMISSION_DENIED,
         }.get(error, ObservationStatus.FAILED)
         if status is ObservationStatus.SUCCEEDED and command in {
-            CONFIG_CAPTURE, SCOPED_CONFIG, "show running-config",
+            CONFIG_CAPTURE, "show running-config",
         }:
             payload["command_family"] = STATIC_REPLAY_CONFIGURATION
+        # Retain the existing normalization bridge until the shared read gateway owns it.
         if (
             status is ObservationStatus.SUCCEEDED and archive_status == "AVAILABLE"
             and text is not None and payload["platform"] == PLATFORM
@@ -306,11 +257,19 @@ class CTBenchSession:
 @dataclass(frozen=True, slots=True)
 class CTBenchEnvironment:
     client: CTBenchClient
-    question_number: int = 1
-    command_catalog: dict[str, tuple[str, ...]] = field(
-        default_factory=lambda: dict.fromkeys(Q1_DEVICES, Q1_COMMANDS),
-    )
+    question_number: int
+    command_catalog: dict[str, tuple[str, ...]]
     replay_platforms: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if type(self.question_number) is not int or self.question_number < 1:
+            raise ValueError("CTBench requires a positive question number")
+        if not self.command_catalog or any(
+            not re.fullmatch(r"[A-Z0-9_-]+", device) or not commands
+            or any(not _is_read_command(command) for command in commands)
+            for device, commands in self.command_catalog.items()
+        ):
+            raise ValueError("CTBench requires an explicit nonempty replay command catalog")
 
     @classmethod
     def from_captures(
@@ -340,6 +299,8 @@ class CTBenchEnvironment:
         ):
             raise ValueError(f"CTBench Q{number} replay endpoint is unavailable")
         inventory = json.loads(listing.body)
+        if not isinstance(inventory, dict):
+            raise ValueError(f"Invalid CTBench Q{number} inventory")
         devices = inventory.get("devices")
         if (
             json.loads(health.body) != {"status": "ok"}

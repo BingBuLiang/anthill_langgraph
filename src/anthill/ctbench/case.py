@@ -20,7 +20,7 @@ class CTBenchCase:
         question = raw["question"]["text"]
         if type(number) is not int or number < 1 or type(question) is not str or not question.strip():
             raise ValueError("Invalid CTBench public question")
-        # Recognizes the explicit wording in the supplied Q1. Other natural-language
+        # Recognizes explicit exclusion wording. Other natural-language
         # constraints remain in the question; this is not a general policy parser.
         excluded = tuple(dict.fromkeys(re.findall(
             r"do not look for faults on device ([A-Za-z0-9_-]+)\b", question, flags=re.IGNORECASE,
