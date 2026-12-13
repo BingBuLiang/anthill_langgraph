@@ -48,6 +48,7 @@ from anthill.network.raw_outputs import (
     MAX_CAPTURE_BYTES,
     MAX_WINDOW_BYTES,
     RawOutputError,
+    RawOutputWindow,
 )
 from anthill.network.route_projection import (
     LOC_RIB_PROJECTION_VERSION,
@@ -1070,3 +1071,179 @@ class AuthorizedEvidence:
                 raise ContractViolation("EVIDENCE_STREAM_REQUIRED")
             return permitted[0]
         return self.authorized_raw_ref(observation_id, "stdout")
+
+    def _window(
+        self, row: ObservationRecord, ref: RawOutputRef, window: RawOutputWindow,
+        remaining: int, stage: Callable[[Receipt], str],
+    ) -> tuple[dict[str, JsonValue], int]:
+        data = window.data[:remaining]
+        text = data.decode("utf-8", errors="replace")
+        if len(text.encode()) > remaining:
+            data = data[:remaining // 3]
+            text = data.decode("utf-8", errors="replace")
+        receipt = None
+        epoch, epochs = self.epoch_snapshot(row)
+        revision = self.case().task.revision
+        digest = sha256(data).hexdigest()
+        end = window.start_byte + len(data)
+        if data and text.encode() == data:
+            receipt = Receipt(
+                row.case_id, row.observation_id, ref.stream, window.start_byte, end,
+                ref.digest, digest, ref, epoch, epochs, revision,
+            )
+        return {
+            "observation_id": row.observation_id, "capture_ref": row.observation_id,
+            "stream": ref.stream, "text": text,
+            **({"evidence_ref": retained_span_id(receipt)}
+               if receipt and ref.stream == "stdout" and _substantive_text(text) else {}),
+            "device": row.device, "operation": row.operation,
+            **({"command": row.request.args["command"]}
+               if row.request is not None and "command" in row.request.args else {}),
+            "start_byte": window.start_byte, "end_byte": end,
+            "start_line": window.start_line, "receipt_id": stage(receipt) if receipt else None,
+            "blob_digest": ref.digest, "slice_digest": digest,
+            "task_revision": revision,
+            "truncated": ref.truncated, "capture_complete": ref.capture_complete,
+            "captured_bytes": ref.captured_bytes,
+            "epoch_match": epoch,
+            "next_byte": end if end < ref.captured_bytes else None,
+            "window_limited": len(data) < len(window.data) or len(data) == MAX_WINDOW_BYTES,
+            "text_lossy": text.encode() != data,
+        }, len(text.encode())
+
+    @staticmethod
+    def restore_near_match(obs: str, stream: OutputStream, line: int) -> dict:
+        return {"operation": "restore", "observation_ids": [obs], "stream": stream,
+                "line": line, "before": 1, "after": 1}
+
+    def read_archive(
+        self, action: EvidenceAction, sources: tuple[tuple[ObservationRecord, RawOutputRef], ...],
+        index: int, offset: int, capacity: int, account: Callable[[int], None], *,
+        split_capture: bool, bounds: tuple[int, int] | None, gaps: list, visible: dict | None,
+        locate: bool, stage: Callable[[Receipt], str], cursor_for: Callable[[int, int, tuple[str, ...]], str],
+    ) -> tuple[dict[str, JsonValue], tuple[int, ...] | None]:
+        """Return the granted page and its verified locator stamp, never delivery rights."""
+        row, ref = sources[index]
+        if not self.allow_text or self.authorized_raw_ref(row.observation_id, ref.stream) != (row, ref):
+            raise PermissionDenied("RAW_CAPTURE_OUTSIDE_ASSIGNMENT")
+        if split_capture:
+            capture = self.store.raw_outputs(row.case_id).read_capture(
+                ref.digest, ref.captured_bytes, account=account,
+            )
+            windows = []
+            remaining = capacity
+            for left, right in gaps if visible is not None else [bounds]:
+                while left < right and remaining:
+                    end = min(right, left + min(MAX_WINDOW_BYTES, remaining))
+                    if end < right:
+                        while end > left and capture[end] & 0xC0 == 0x80:
+                            end -= 1
+                    if end == left:
+                        break
+                    piece, used = self._window(
+                        row, ref,
+                        RawOutputWindow(left, capture[left:end], ref.captured_bytes),
+                        remaining, stage,
+                    )
+                    if used:
+                        windows.append(piece)
+                    remaining -= used
+                    left = end
+            return {"windows": windows, "verified_bytes": ref.captured_bytes}, None
+        if gaps and visible and visible["visible_ranges"]:
+            original = self.store.read_raw_output(
+                self.case(), row.observation_id, ref.stream,
+                byte_range=(gaps[0][0], gaps[-1][1]), account=account,
+            )
+            windows = []
+            remaining = capacity
+            for left, right in gaps:
+                data = original.data[left-original.start_byte:right-original.start_byte]
+                piece, used = self._window(
+                    row, ref, RawOutputWindow(left, data, ref.captured_bytes), remaining, stage,
+                )
+                if used:
+                    windows.append(piece)
+                remaining -= used
+                if not remaining:
+                    break
+            return {"windows": windows, "verified_bytes": ref.captured_bytes}, None
+
+        inner = action.root
+        def read(**kwargs):
+            return self.store.read_raw_output(
+                self.case(), row.observation_id, ref.stream, account=account, **kwargs,
+            )
+
+        if isinstance(inner, SearchEvidenceAction):
+            needle = inner.query.encode()
+            start, end = inner.byte_range or (0, ref.captured_bytes)
+            start = offset if inner.cursor and offset else start
+            archive = self.store.raw_outputs(row.case_id) if locate else None
+            before = archive.archive_stamp(ref.digest, ref.captured_bytes) if archive else None
+            page = self.store.search_raw_output(
+                self.case(), row.observation_id, ref.stream, needle, start, end, account=account,
+            )
+            text_bytes = 0
+            windows: list[JsonValue] = []
+            omitted = []
+            for match, window in page.windows:
+                result, used = self._window(row, ref, window, capacity - text_bytes, stage)
+                result.update(match_start=match, match_end=match + len(needle))
+                if used:
+                    windows.append(result)
+                if result["end_byte"] < window.start_byte + len(window.data):
+                    omitted.append([result["end_byte"], window.start_byte + len(window.data)])
+                text_bytes += used
+            cursor = None
+            locations = []
+            if archive is not None and before is not None and page.windows:
+                if archive.archive_stamp(ref.digest, ref.captured_bytes) != before:
+                    raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
+                locations = [{
+                    "match_range": [match, match + len(needle)],
+                    "restore": self.restore_near_match(row.observation_id, ref.stream, line),
+                } for (match, _), line in zip(page.windows, page.match_lines, strict=True)]
+            digests = tuple(item.digest for _, item in sources)
+            if page.next_offset is not None:
+                cursor = cursor_for(index, page.next_offset, digests)
+            elif index + 1 < len(sources):
+                cursor = cursor_for(index + 1, 0, digests)
+            return {
+                "query": inner.query, "matching": "literal",
+                "observation_id": row.observation_id, "stream": ref.stream,
+                "windows": windows, "next_cursor": cursor, "truncated": ref.truncated,
+                "scanned_range": [start, page.scanned_until], "verified_bytes": ref.captured_bytes,
+                "meaning": (
+                    "Literal matches in the reported archive range only." if page.windows else
+                    "No matching text was found in the reported range. This does not exclude "
+                    "semantically applicable rules, prefixes, defaults, or configuration."
+                ),
+                **({
+                    "match_locations": locations, "blob_digest": ref.digest,
+                    "locator_semantics": "Verified literal locations, not raw delivery or citation.",
+                } if locations else {}),
+                **({"matches": []} if not page.windows else {}),
+                **({"status": "PARTIAL", "code": "RAW_RANGE_INCOMPLETE",
+                    "undelivered_ranges": omitted} if omitted else {}),
+            }, before if locations else None
+
+        assert isinstance(inner, ReadEvidenceAction)
+        if inner.line is None:
+            bounds = inner.byte_range or (0, min(ref.captured_bytes, capacity))
+            if not ref.captured_bytes:
+                raise ContractViolation("EVIDENCE_ARCHIVE_STREAM_EMPTY")
+            window = read(byte_range=bounds)
+        elif inner.byte_range:
+            window = read(byte_range=inner.byte_range)
+        else:
+            window = read(line=inner.line, before=inner.before, after=inner.after)
+        result, _ = self._window(row, ref, window, capacity, stage)
+        details = {"windows": [result], "span_id": None, "verified_bytes": ref.captured_bytes}
+        end = window.start_byte + len(window.data)
+        if inner.byte_range:
+            end = inner.byte_range[1]
+        if result["end_byte"] < end:
+            details.update(status="PARTIAL", code="RAW_RANGE_INCOMPLETE",
+                           undelivered_ranges=[[result["end_byte"], end]])
+        return details, None
