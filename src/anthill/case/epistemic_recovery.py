@@ -45,7 +45,7 @@ from anthill.evidence.interpreter import RAW_CLI_PARSER_VERSION
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
 from anthill.network.capabilities import CapabilityRegistry
-from anthill.network.topology_query import select_topology
+from anthill.topology.query import select_topology
 from anthill.network.raw_outputs import RawOutputError
 from anthill.network.cli_topology import source_locator
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT, vrp_evidence_fact, vrp_facts

@@ -104,7 +104,7 @@ from anthill.network.capabilities import (
 )
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
-from anthill.network.topology_query import TopologySelection
+from anthill.topology.query import TopologySelection
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 
 def _request_reference_issue(

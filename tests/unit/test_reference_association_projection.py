@@ -8,8 +8,8 @@ from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import NetworkRelationType, RouteNextHopRef, TopologySource
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import containerlab_capabilities
-from anthill.network.context import TopologyPool
-from anthill.network.topology_query import select_topology
+from anthill.topology.pool import TopologyPool
+from anthill.topology.query import select_topology
 
 CASE = "case:weak-associations"
 EPOCHS = ContextEpochs(config_epoch="c", state_epoch="s")

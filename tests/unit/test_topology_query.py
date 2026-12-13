@@ -22,10 +22,10 @@ from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger, InvalidationKind
 from anthill.evidence.observations import ObservationRecord
 from anthill.network.capabilities import containerlab_capabilities
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 from anthill.network.derivation import relations_from_observation_evidence
 from anthill.network.frr import READ_LLDP_NEIGHBORS
-from anthill.network.topology_query import TopologySelection, select_topology
+from anthill.topology.query import TopologySelection, select_topology
 
 CASE = "case:projection"
 NOW = datetime(2026, 11, 26, tzinfo=UTC)

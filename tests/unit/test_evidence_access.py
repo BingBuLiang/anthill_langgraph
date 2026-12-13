@@ -111,7 +111,6 @@ def cite(session, receipt, bounds=None):
     try:
         with session.store.transaction() as tx:
             session.commit_staged_spans(tx, (ref,))
-        session.staged_spans_committed((ref,))
     finally:
         session.discard_staged_spans()
     with session.store.transaction(write=False) as tx:
@@ -483,7 +482,7 @@ def test_cross_agent_span_identity_and_overlap_preserve_receipt_scope(archive):
     assert not original.overlaps(original.model_copy(update={"start_byte": 16, "end_byte": 24}))
 
 
-def test_legacy_span_identity_reused_only_after_authorized_delivery(archive):
+def test_legacy_identity_never_substitutes_for_authorized_delivery(archive):
     from hashlib import sha256
     from json import dumps
 
@@ -512,16 +511,19 @@ def test_legacy_span_identity_reused_only_after_authorized_delivery(archive):
     feedback = read(session, obs.observation_id, start, end)
     session.delivered(feedback, "test")
     receipt = feedback["windows"][0]["receipt_id"]
-    assert cite(session, receipt).span_id == legacy_id
+    current = cite(session, receipt)
+    assert current.span_id == feedback["windows"][0]["evidence_ref"]
+    assert current.span_id != legacy_id
     with store.transaction(write=False) as tx:
-        assert len(tx.spans(case.case_id)) == 1
+        assert tx.span(case.case_id, legacy_id) == legacy
+        assert tx.span(case.case_id, current.span_id) == current
     denied = open_access(actor="denied")
     denied.permits_raw = lambda *_: False
     with pytest.raises(ContractViolation, match="EVIDENCE_WINDOW_NOT_DELIVERED"):
         cite(denied, receipt)
 
 
-def test_conflicting_legacy_span_source_is_rejected(archive):
+def test_conflicting_canonical_span_source_is_rejected(archive):
     from hashlib import sha256
     from json import dumps
 
@@ -531,19 +533,19 @@ def test_conflicting_legacy_span_source_is_rejected(archive):
     data = b"router bgp 65000\n"
     obs = record("obs:conflict", data)
     digest = sha256(data).hexdigest()
-    legacy_id = "span:" + sha256(dumps([
-        case.case_id, obs.observation_id, "stdout", 0, len(data), digest,
+    forged_id = "span:" + sha256(dumps([
+        case.case_id, obs.observation_id, "stdout", digest, 0, len(data),
     ]).encode()).hexdigest()
-    legacy = EvidenceSpan(span_id=legacy_id, observation_id=obs.observation_id,
+    forged = EvidenceSpan(span_id=forged_id, observation_id=obs.observation_id,
         stream="stdout", start_byte=0, end_byte=len(data), blob_digest="0" * 64,
         slice_digest=digest, retained_by="old", receipt_id="old")
     with store.transaction() as tx:
-        tx.retain_span(case.case_id, legacy)
+        tx.retain_span(case.case_id, forged)
     session = open_access()
     session.epochs = ContextEpochs(config_epoch="old")
     feedback = read(session, obs.observation_id, 0, len(data))
     session.delivered(feedback, "test")
-    with pytest.raises(ContractViolation, match="EVIDENCE_LEGACY_SPAN_CONFLICT"):
+    with pytest.raises(ContractViolation, match="conflicting span ID"):
         cite(session, feedback["windows"][0]["receipt_id"])
 
 
@@ -794,7 +796,7 @@ def test_topology_binding_uses_confirmed_ranges_and_current_raw_permission(archi
         assert sorted((item.start, item.end) for item in receipts) == [(0, 6), (13, 18)]
         assert all(item.blob_digest == row.raw_output_refs[0].digest for item in receipts)
         assert access.resolve_span(span.span_id, "basis_refs[0]", delivered=True) == (span, row)
-        assert access.permits_topology_span(span.span_id)
+        assert access.permits_topology_window(span.observation_id, span.blob_digest)
         assert access.budget.used == before
 
     other = open_access(actor="other")
@@ -817,7 +819,7 @@ def test_topology_binding_uses_confirmed_ranges_and_current_raw_permission(archi
         ))
         tx.mark_evidence_invalid(case.case_id, evidence_id, "Revoked")
     assert not access.permits_topology_window(row.observation_id, row.raw_output_refs[0].digest)
-    assert not access.permits_topology_span(span.span_id)
+    assert not access.permits_topology_window(span.observation_id, span.blob_digest)
     assert access.topology_raw_observation(span.span_id) is None
 
 

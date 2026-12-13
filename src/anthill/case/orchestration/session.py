@@ -65,9 +65,9 @@ from anthill.network.capabilities import (
     READ_BGP_ROUTE,
     CapabilityRegistry,
 )
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
-from anthill.network.topology_query import TopologySelection
+from anthill.topology.query import TopologySelection
 
 
 class _QueryPath(Protocol):

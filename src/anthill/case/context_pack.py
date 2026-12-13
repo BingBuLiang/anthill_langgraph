@@ -44,8 +44,8 @@ from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import PremiseStatus, RelationApplicability, TopologySupport
 from anthill.evidence.ledger import source_observation_ids
 from anthill.network.capabilities import CapabilityRegistry, ReadCapability, capability_parameters
-from anthill.network.context import TopologyPool
-from anthill.network.topology_query import (
+from anthill.topology.pool import TopologyPool
+from anthill.topology.query import (
     EdgeQuery,
     TopologySelection,
     select_topology,

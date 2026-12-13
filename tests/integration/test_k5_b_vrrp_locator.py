@@ -21,7 +21,7 @@ from anthill.contracts.enums import ObjectType
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.network import derivation
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 
 ARCHIVE = ROOT / ".anthill/ctbench/k5-a-retest-live-20261209/run-03"
 CLI = "display vrrp verbose"

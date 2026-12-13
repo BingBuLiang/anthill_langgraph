@@ -14,8 +14,8 @@ from anthill.contracts.relations import RelationOrigin, TopologyEdge, TopologyNo
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.topology_update import DirectedRemovals
 from anthill.evidence.ledger import source_observation_ids
-from anthill.network.context import compare_sources
-from anthill.network.topology_query import material_anchor, object_within_devices
+from anthill.topology.pool import compare_sources
+from anthill.topology.query import material_anchor, object_within_devices
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 if TYPE_CHECKING:

@@ -11,7 +11,8 @@ from pydantic import JsonValue
 from anthill.communication.messages import ScopingRequestPayload
 from anthill.host.budget import protected_resources
 from anthill.case.context_pack import build_context_pack
-from anthill.case.evidence_access import EvidenceAccess, topology_source_lookup
+from anthill.case.evidence_access import EvidenceAccess
+from anthill.topology.sources import topology_source_lookup
 from anthill.case.interpretation import scoping_task_limits
 from anthill.case.orchestration.decision_admission import (
     evidence_version,
@@ -68,7 +69,7 @@ from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_i
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
-from anthill.network.topology_query import TopologySelection, select_topology
+from anthill.topology.query import TopologySelection, select_topology
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 
 

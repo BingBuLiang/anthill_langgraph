@@ -294,9 +294,10 @@ def cite(session, receipt_id: str, *, byte_range=None):
         with session.store.transaction() as tx:
             session.commit_staged_spans(tx, (ref,))
             span = tx.span(case_id, ref)
-        session.staged_spans_committed((ref,))
     except ContractViolation as failure:
         return {"status": "REJECTED", "code": str(failure).partition(":")[0]}
+    finally:
+        session.discard_staged_spans()
     return {"status": "OK", "span": span.model_dump()}
 
 

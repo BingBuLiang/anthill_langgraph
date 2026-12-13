@@ -28,7 +28,7 @@ from anthill.contracts.enums import CaseStatus
 from anthill.contracts.relations import RELATION_SPECS, EndpointRef, OpenTopologyObject
 from anthill.contracts.scopes import InvestigationScope
 from anthill.network.capabilities import CapabilityRegistry
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 from anthill.network.derivation import DerivationGap
 
 _INIT_NOTE = (

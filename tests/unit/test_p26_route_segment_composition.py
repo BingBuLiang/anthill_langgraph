@@ -8,7 +8,7 @@ from anthill.contracts.paths import PathQuery
 from anthill.contracts.relations import RouteNextHopRef, object_fingerprint
 from anthill.contracts.scoping import TopologyEdgeDetail, TopologySupport
 from anthill.network.path_reconstruction import reconstruct_path
-from anthill.network.topology_query import EdgeQuery, EdgeUse, TopologySelection
+from anthill.topology.query import EdgeQuery, EdgeUse, TopologySelection
 
 
 def _endpoint(device, name="u1"):

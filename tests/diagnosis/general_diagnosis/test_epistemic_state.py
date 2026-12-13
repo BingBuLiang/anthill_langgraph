@@ -39,7 +39,7 @@ def test_context_pack_carries_empty_epistemic_state_by_default() -> None:
     from anthill.contracts.scopes import InvestigationScope
     from anthill.evidence.ledger import InMemoryEvidenceLedger
     from anthill.network.capabilities import CapabilityRegistry
-    from anthill.network.context import TopologyPool
+    from anthill.topology.pool import TopologyPool
 
     case = CaseRecord(
         case_id="case:p1-pack",

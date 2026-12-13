@@ -23,9 +23,9 @@ from anthill.evidence.ledger import source_observation_ids
 from anthill.network.cli_topology import (
     SCOPED_ROUTE_RULE, archived_cli_source, scoped_linux_cli_rows, source_locator,
 )
-from anthill.network.context import canonical_object, semantic_attributes, update_attributes
+from anthill.topology.pool import canonical_object, semantic_attributes, update_attributes
 from anthill.network.objects import IncompleteObjectIdentity
-from anthill.network.topology_query import material_anchor, object_within_devices
+from anthill.topology.query import material_anchor, object_within_devices
 from anthill.network.vrp_topology import interface_state, scoped_vrrp_runtime, vrp_evidence_fact, vrp_facts, vrp_stdout
 
 if TYPE_CHECKING:

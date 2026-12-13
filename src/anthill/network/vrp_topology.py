@@ -16,7 +16,7 @@ from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.observations import ObservationRecord, RawOutputRef
 from anthill.contracts.network import READ_CLI
 from anthill.network.capabilities import VrrpInstanceEntry
-from anthill.network.context import canonical_object
+from anthill.topology.pool import canonical_object
 
 PLATFORM = "huawei-vrp-ctbench"
 FACT = "vrp_cli_topology"

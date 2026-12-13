@@ -21,7 +21,7 @@ from anthill.contracts.relations import (
     TopologySource,
     UnresolvedRef,
 )
-from anthill.network.context import ObservedAttributes
+from anthill.topology.pool import ObservedAttributes
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 from anthill.network.vrp_topology import PLATFORM as VRP_REPLAY_PLATFORM
 

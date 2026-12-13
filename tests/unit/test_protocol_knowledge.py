@@ -160,7 +160,7 @@ def test_context_pack_does_not_inject_knowledge_for_established_domains() -> Non
     from anthill.contracts.context_pack import ContextEpochs
     from anthill.contracts.enums import BudgetResource
     from anthill.evidence.ledger import InMemoryEvidenceLedger
-    from anthill.network.context import TopologyPool
+    from anthill.topology.pool import TopologyPool
 
     case = CaseRecord(
         case_id="case:knowledge",

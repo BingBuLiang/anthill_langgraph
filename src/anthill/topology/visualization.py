@@ -6,7 +6,7 @@ from anthill.contracts.relations import (
     TopologyNode,
     UnresolvedEndpoint,
 )
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 
 
 def _object_label(node: TopologyNode) -> str:

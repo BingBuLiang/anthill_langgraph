@@ -199,7 +199,7 @@ async def test_model_verification_planner_receives_direct_report_prompt_and_sche
             })
 
     from anthill.case.context_pack import build_context_pack
-    from anthill.network.context import TopologyPool
+    from anthill.topology.pool import TopologyPool
 
     context = build_context_pack(
         case=case,

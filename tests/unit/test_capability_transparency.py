@@ -46,7 +46,7 @@ from anthill.network.capabilities import (
     BgpRouteCapability,
     CapabilityRegistry,
 )
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 
 _CASE = "case:transparency"
 _EPOCHS = ContextEpochs(config_epoch="config:2", state_epoch="state:2")

@@ -2,7 +2,7 @@ from anthill.case.context_pack import _select_relation_groups
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.relations import RouteNextHopRef, object_fingerprint
 from anthill.contracts.scoping import TopologySupport
-from anthill.network.topology_query import EdgeQuery, EdgeUse, TopologySelection, edge_detail
+from anthill.topology.query import EdgeQuery, EdgeUse, TopologySelection, edge_detail
 
 
 def report(index, device, vrf, prefix, via, *, valid="CURRENT"):

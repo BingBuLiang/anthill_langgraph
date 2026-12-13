@@ -13,7 +13,7 @@ from gda_fixtures import sdk_feedback
 
 from anthill.workbench.projection import material_ranges
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.evidence_access import topology_source_lookup
+from anthill.topology.sources import topology_source_lookup
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.contracts.context_pack import ContextEpochs, ContextPack

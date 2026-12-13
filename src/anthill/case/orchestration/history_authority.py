@@ -19,7 +19,7 @@ from anthill.evidence.ledger import InvalidationKind, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
 from anthill.network.cli_topology import source_locator
 from anthill.network.raw_outputs import RawOutputError
-from anthill.network.topology_query import TopologySelection, original_report_proof
+from anthill.topology.query import TopologySelection, original_report_proof
 
 
 def bind_disclosed_sources(

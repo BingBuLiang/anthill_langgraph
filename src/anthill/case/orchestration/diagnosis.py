@@ -62,7 +62,7 @@ from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillRegistry, Skil
 from anthill.network.capabilities import (
     CapabilityRegistry,
 )
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 from anthill.network.gateway import GatekeepingReadGateway
 
 

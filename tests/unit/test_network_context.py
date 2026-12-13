@@ -9,7 +9,7 @@ from anthill.contracts.enums import ObjectType
 from anthill.contracts.errors import ContractViolation
 from anthill.contracts.evidence import VersionAnchor
 from anthill.contracts.relations import NetworkRelationType, RelationInput, RelationOrigin, TopologySource
-from anthill.network.context import TopologyPool, canonical_object, update_attributes
+from anthill.topology.pool import TopologyPool, canonical_object, update_attributes
 
 CASE = "case:topology"
 NOW = datetime(2026, 11, 26, tzinfo=UTC)

@@ -37,7 +37,7 @@ from anthill.contracts.relations import (
 )
 from anthill.evidence.observations import ObservationRecord
 from anthill.network.capabilities import READ_BGP_PEER_STATUS
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 from anthill.network.derivation import (
     ADJACENCY_PAYLOAD_KEY,
     DerivationGapReason,
@@ -399,7 +399,7 @@ def test_incomplete_observation_epochs_keep_only_the_applicable_edge():
     from anthill.contracts.context_pack import ContextEpochs
     from anthill.evidence.ledger import InMemoryEvidenceLedger
     from anthill.network.capabilities import containerlab_capabilities
-    from anthill.network.topology_query import select_topology
+    from anthill.topology.query import select_topology
 
     partial = _observation(payload=_payload(_adjacency(), config="cfg-1", state=None))
     unknown = _observation(observation_id="obs:2", device="ISP", payload=_payload(

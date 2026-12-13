@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import ObjectType
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 from anthill.contracts.relations import (
     RelationInput,
     TopologySource,

@@ -311,8 +311,8 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
 def test_address_context_and_ambiguous_attribute_preserve_independent_sources():
     from anthill.contracts.claims import ObjectRef
     from anthill.contracts.relations import RelationOrigin, TopologySource
-    from anthill.network.context import TopologyPool
-    from anthill.network.topology_query import TopologySelection, object_within_devices
+    from anthill.topology.pool import TopologyPool
+    from anthill.topology.query import TopologySelection, object_within_devices
 
     topology = TopologyPool(case_id="case:ambiguity")
     parser = TopologySource(origin=RelationOrigin.OBSERVATION_DERIVED, refs=("obs:parser",))

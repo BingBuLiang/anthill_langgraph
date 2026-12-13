@@ -40,7 +40,7 @@ from anthill.contracts.relations import OpenTopologyRelation, TopologySource
 from anthill.contracts.scoping import ScopingGoal
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 
 CLIENT = "EMPLOYEE_WIFI_CLIENT02"
 SERVER = "GOOGLEWEBSERVER01"

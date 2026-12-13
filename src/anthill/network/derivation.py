@@ -75,7 +75,7 @@ BGP_PEER(CE/default/ipv4/192.0.2.2) —BGP_PEER_ON_DEVICE→ DEVICE(CE)
 - 没有证据时不派生关系：`relations_from_observation_evidence()` 返回
   `NO_EVIDENCE`，不拿 `observation:<id>` 冒充可信来源；
 - 载荷明确给出空邻接列表时派生结果为空——空结果不是负向证明，视图本身也
-  没有 `absent()`（见 `anthill.network.context` 的“不推断不存在”）。
+  没有 `absent()`（见 `anthill.topology.pool` 的“不推断不存在”）。
 
 **当前载荷格式**
 
@@ -131,7 +131,7 @@ from anthill.network.capabilities import (
 )
 from anthill.network.cli_topology import archived_cli_source
 from anthill.network.config_slicer import json_domain
-from anthill.network.context import ObservedAttributes
+from anthill.topology.pool import ObservedAttributes
 from anthill.network.vrp_topology import vrp_facts, vrp_stdout
 
 ADJACENCY_PAYLOAD_KEY = "adjacencies"

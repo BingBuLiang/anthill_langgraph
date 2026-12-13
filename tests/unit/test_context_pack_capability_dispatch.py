@@ -47,7 +47,7 @@ from anthill.network.capabilities import (
     CapabilityRegistry,
     FactSummary,
 )
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 
 _CASE = "case:t06"
 _EPOCHS = ContextEpochs(config_epoch="config:1", state_epoch="state:1")

@@ -175,7 +175,7 @@ def require_report_disclosure_sources(
                     if projector is None:
                         deny()
                     topology_basis = projector().citation_basis()
-                from anthill.network.topology_query import original_report_proof
+                from anthill.topology.query import original_report_proof
                 row = topology_basis.get(key)
                 if row is None or topology_version(original_report_proof(row)) != version:
                     deny()
@@ -336,10 +336,10 @@ def _producer_topology(
     permitted: Callable, evaluated_at: datetime,
 ) -> dict[str, dict]:
     from anthill.case.diagnosis_trace import DiagnosisTrace
-    from anthill.case.evidence_access import topology_source_lookup
+    from anthill.topology.sources import topology_source_lookup
     from anthill.contracts.scopes import InvestigationTarget
     from anthill.evidence.ledger import InMemoryEvidenceLedger
-    from anthill.network.topology_query import select_topology
+    from anthill.topology.query import select_topology
 
     case_id = session.case.case_id
     assignment = checkpoint.assignment

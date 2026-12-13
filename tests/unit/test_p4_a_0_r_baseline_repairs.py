@@ -9,7 +9,7 @@ from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.scopes import InvestigationScope
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import CapabilityRegistry
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 
 _CASE = "case:p4a0r"
 _NOW = datetime(2026, 11, 27, tzinfo=UTC)

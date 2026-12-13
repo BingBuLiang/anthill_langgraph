@@ -42,7 +42,7 @@ from anthill.contracts.relations import TopologyEdge, TopologyNode
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.scoping import ScopingResult
 from anthill.evidence.ledger import EvidenceInvalidation
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 from anthill.network.raw_outputs import (
     RawOutputError,
     RawOutputStore,

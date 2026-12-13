@@ -156,7 +156,7 @@ def test_unrelated_relation_cannot_answer_a_structural_goal():
 
 
 def test_topology_identity_preserves_vrrp_namespace_and_requires_family():
-    from anthill.network.context import canonical_object
+    from anthill.topology.pool import canonical_object
     from anthill.contracts.claims import ObjectRef
     from anthill.contracts.enums import ObjectType
     from anthill.contracts.errors import ContractViolation

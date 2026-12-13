@@ -19,7 +19,7 @@ from anthill.evidence.applicability import (
     JointEvidenceKind,
     assess_bundle_compatibility,
 )
-from anthill.network.topology_query import EdgeUse, TopologySelection
+from anthill.topology.query import EdgeUse, TopologySelection
 
 _ADJACENCY = frozenset({"NEIGHBOR_REPORTED", "PHYSICAL_LINK"})
 _REPORTED = "REPORTED_CONNECTIVITY"

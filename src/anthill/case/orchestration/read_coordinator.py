@@ -56,7 +56,7 @@ from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.cli_topology import extract_cli_topology, source_locator
 from anthill.network.derivation import relations_from_observation_evidence
 from anthill.network.gateway import GatekeepingReadGateway
-from anthill.network.topology_query import material_anchor
+from anthill.topology.query import material_anchor
 
 _DiagnosisReadKey = tuple[str, str | None, str | None]
 

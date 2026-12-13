@@ -16,7 +16,8 @@ import pytest
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
-from anthill.case.evidence_access import EvidenceAccess, Receipt
+from anthill.case.evidence_access import EvidenceAccess
+from anthill.evidence.receipts import Receipt
 from anthill.case.orchestration import report_admission
 from anthill.communication.delivery import committed_report
 from anthill.case.orchestration.cognition import evidence_pin, note_cognition_delivery
@@ -257,7 +258,18 @@ async def test_recorded_response_uses_confirmed_historical_scope(
             row["blob_digest"], row["slice_digest"], raw, row["epoch_match"],
             access._epoch_snapshot(source)[1], archived.task.revision,
         )
-        assert access._span_identity(receipt) == row["evidence_ref"]
+        with replay.transaction(write=False) as tx:
+            span = tx.span(case_id, row["evidence_ref"], include_delivered=True)
+        assert span is not None
+        assert (span.observation_id, span.stream, span.start_byte, span.end_byte,
+                span.blob_digest, span.slice_digest) == (
+            receipt.observation_id, receipt.stream, receipt.start, receipt.end,
+            receipt.blob_digest, receipt.slice_digest,
+        )
+        data = replay.read_raw_output(
+            cutoff_case, source.observation_id, receipt.stream, byte_range=(receipt.start, receipt.end),
+        ).data
+        assert sha256(data).hexdigest() == receipt.slice_digest
         access.receipts[row["receipt_id"]] = receipt
         access._substantive_receipts.add(row["receipt_id"])
 

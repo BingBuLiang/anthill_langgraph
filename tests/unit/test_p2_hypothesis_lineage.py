@@ -23,7 +23,7 @@ from anthill.network.capabilities import (
     BgpPeerStatusCapability,
     CapabilityRegistry,
 )
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 
 _CASE = "case:hyp-lineage"
 _EPOCHS = ContextEpochs(config_epoch="config:2", state_epoch="state:2")

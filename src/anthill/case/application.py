@@ -107,7 +107,7 @@ from anthill.network.capabilities import (
     containerlab_capabilities,
 )
 from anthill.network.containerlab import LabSnapshot
-from anthill.network.context import (
+from anthill.topology.pool import (
     TopologyPool,
 )
 from anthill.network.environment import ContainerlabSession

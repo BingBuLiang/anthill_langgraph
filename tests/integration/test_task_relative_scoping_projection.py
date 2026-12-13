@@ -12,7 +12,7 @@ import pytest
 from pydantic_core import to_json
 
 from anthill.case.context_pack import build_context_pack
-from anthill.case.evidence_access import topology_source_lookup
+from anthill.topology.sources import topology_source_lookup
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.scoping_runner import _initial_handoff_refs
 from anthill.case.references import present_topology_versions
@@ -22,7 +22,7 @@ from anthill.contracts.scoping import ScopingGoal
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.infrastructure.agent_backends.structured_openai import MAX_INPUT_BYTES
 from anthill.network.capabilities import CapabilityRegistry
-from anthill.network.topology_query import select_topology
+from anthill.topology.query import select_topology
 
 BASE = Path(__file__).resolve().parents[2] / ".anthill/topology-p2/live-two-01"
 

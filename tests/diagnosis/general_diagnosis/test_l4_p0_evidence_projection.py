@@ -64,7 +64,7 @@ from anthill.network.capabilities import (
     CapabilityRegistry,
     DeviceConfigCapability,
 )
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 
 # --------------------------------------------------------------------------- #
 # 中性占位 fixture：不绑定真实拓扑（负向约束：不硬编码设备/策略/IP）。

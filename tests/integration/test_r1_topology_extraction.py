@@ -11,7 +11,7 @@ from sqlite3 import connect
 import pytest
 
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.evidence_access import topology_source_lookup
+from anthill.topology.sources import topology_source_lookup
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import ContextEpochs
@@ -25,9 +25,9 @@ from anthill.network.cli_topology import (
     scoped_public_ipv4_route,
     source_locator,
 )
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 from anthill.network.raw_outputs import RawOutputStore
-from anthill.network.topology_query import TopologySelection, material_anchor, select_topology
+from anthill.topology.query import TopologySelection, material_anchor, select_topology
 
 ROOT = Path(__file__).resolve().parents[2]
 

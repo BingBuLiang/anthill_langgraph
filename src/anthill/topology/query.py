@@ -66,7 +66,7 @@ from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT, vrp_evidence
 
 if TYPE_CHECKING:
     from anthill.network.inventory import AttestedInventory
-    from anthill.network.context import TopologyPool
+    from anthill.topology.pool import TopologyPool
 
 CURRENT = RelationApplicability.CURRENT
 STALE = RelationApplicability.STALE

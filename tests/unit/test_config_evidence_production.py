@@ -211,7 +211,7 @@ def test_binding_relations_are_scoped_and_new_complete_config_supersedes_old_sou
 
     from anthill.contracts.relations import NetworkRelationType
     from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
-    from anthill.network.context import TopologyPool
+    from anthill.topology.pool import TopologyPool
     from anthill.network.derivation import relations_from_observation_evidence
 
     alternate_router = b"""router bgp 65010 vrf blue

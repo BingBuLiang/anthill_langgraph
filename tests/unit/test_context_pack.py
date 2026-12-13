@@ -35,7 +35,7 @@ from anthill.network.capabilities import (
     capability_parameters,
     containerlab_capabilities,
 )
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 
 _CASE = "case:pack"
 _EPOCHS = ContextEpochs(config_epoch="config:2", state_epoch="state:2")

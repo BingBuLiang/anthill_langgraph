@@ -24,7 +24,7 @@ from anthill.contracts.relations import (
     TopologyValidation,
     object_fingerprint,
 )
-from anthill.network.context import TopologyPool, semantic_attributes, topology_id
+from anthill.topology.pool import TopologyPool, semantic_attributes, topology_id
 
 CASE = "case:k3-graph-test"
 DECLARED = TopologySource(origin=RelationOrigin.USER_REPORTED, refs=("test:report",))

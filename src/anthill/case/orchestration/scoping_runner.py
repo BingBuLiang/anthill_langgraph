@@ -94,11 +94,11 @@ from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.evidence.ledger import InvalidationKind, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
 from anthill.network.cli_topology import source_locator
-from anthill.network.context import TopologyPool
+from anthill.topology.pool import TopologyPool
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.raw_outputs import RawOutputError
-from anthill.network.topology_query import (
+from anthill.topology.query import (
     TopologySelection, original_report_proof,
 )
 
