@@ -9,11 +9,39 @@ from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration import scoping_runner
 from anthill.case.orchestration.dynamic_scoping import (
     ScopingLimits,
+    _handoff_evidence_card,
     scoping_goal_key,
 )
 from anthill.contracts.enums import BudgetResource, NextAction
 from anthill.contracts.scoping import ScopingGoal, ScopingReturnResult
 from anthill.diagnosis.general_diagnosis.supervisor import DiagnosisTurn
+
+
+
+def test_handoff_card_is_only_a_bounded_index_of_applicable_resident_evidence():
+    base = {
+        "device": "CE",
+        "command": "show ip route",
+        "stream": "stdout",
+        "epoch_match": "MATCH",
+        "text": "test observation",
+        "source_ref": "receipt:private",
+    }
+    stale = base | {"evidence_ref": "E1", "epoch_match": "MISMATCH"}
+    invalid = [stale, base | {"evidence_ref": "E2", "text_lossy": True},
+               base | {"evidence_ref": "E3", "stream": "stderr"},
+               base | {"evidence_ref": "E4", "text": ""}]
+    assert _handoff_evidence_card(invalid, "Which route is reported?") is None
+
+    valid = [base | {"evidence_ref": f"E{i}"} for i in range(5, 14)]
+    card = _handoff_evidence_card([*invalid, valid[0], *valid], "Which route is reported?")
+    assert card["question"] == "Which route is reported?"
+    assert card["delivered"] == [{
+        "device": "CE", "command": "show ip route",
+        "source_refs": ["E5", "E6", "E7", "E8", "E9", "E10"],
+    }]
+    assert "receipt:" not in str(card) and "test observation" not in str(card)
+    assert _handoff_evidence_card(valid, "长" * 769)["question"] == "Use the original user task and its scope above."
 
 
 def test_scoping_availability_accounts_for_case_usage_and_parent_protection_once():

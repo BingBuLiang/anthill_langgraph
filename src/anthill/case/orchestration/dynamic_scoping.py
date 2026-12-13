@@ -342,6 +342,45 @@ def _return_only_input(trigger: ScopingReturnTrigger, *, directed: bool = False)
     }
 
 
+def _handoff_evidence_card(windows: Sequence[dict], question: str | None) -> dict | None:
+    """Offer the existing handoff using only sources present in this request."""
+    entries: dict[tuple[str, str], dict] = {}
+    seen: set[str] = set()
+    for row in windows:
+        ref = row.get("evidence_ref")
+        if (
+            not isinstance(ref, str) or not ref or ref in seen
+            or row.get("stream") != "stdout" or row.get("text_lossy")
+            or row.get("epoch_match") != EpochMatch.MATCH.value
+            or not row.get("text") or not row.get("device")
+        ):
+            continue
+        seen.add(ref)
+        device = row["device"]
+        command = row.get("command") or row.get("operation") or ""
+        entry = entries.setdefault((device, command), {"device": device, "source_refs": []})
+        if command:
+            entry["command"] = command
+        entry["source_refs"].append(ref)
+        if len(seen) == 6:
+            break
+    if not entries:
+        return None
+    return {
+        "question": (
+            question if question and len(question.encode("utf-8")) <= 768
+            else "Use the original user task and its scope above."
+        ),
+        "delivered": list(entries.values()),
+        "available_actions": (
+            "If these references already answer the assigned question, use handoff now "
+            "and distinguish configured declarations, captured state, and what the evidence "
+            "cannot establish. No topology update has to succeed first. If the question remains "
+            "materially unanswered and evidence is obtainable, use observe or look for that missing material."
+        ),
+    }
+
+
 def _device_connections(graph: dict) -> list[dict]:
     """Index a few visible connections by device, not a second set of graph facts."""
     relevant = {"ROUTE_NEXT_HOP", "PHYSICAL_LINK", "NEIGHBOR_REPORTED",
@@ -1004,6 +1043,17 @@ async def investigate_structure(
                         [result for _, _, result in entries],
                         fits=choose_graph, current_stdout_only=terminal,
                     )
+                    if initial and not terminal and validate_handoff is not None and task_message is not None:
+                        question = loads(task_message["content"]).get("original_user_task")
+                        card = _handoff_evidence_card(windows, question)
+                        if card:
+                            view = current["context_pack"]
+                            view["current_delivery_for_assigned_question"] = card
+                            rendered = encode(windows)
+                            if fits(rendered):
+                                return rendered
+                            # The optional card may not displace already-selected evidence.
+                            view.pop("current_delivery_for_assigned_question")
                     return encode(windows)
 
                 def dispatch(current: dict, tool_results: tuple[dict, ...], invocation: str) -> None:
@@ -1148,6 +1198,7 @@ async def investigate_structure(
                             turn_timeout.reschedule(loop.time() + time_left())
                         tools[:] = scoping_native_tools(terminal_availability, initial_handoff=initial and validate_handoff is not None, directed_report=directed_payload is not None)
                         user_message.pop("investigation_feedback", None)
+                        user_message.get("context_pack", {}).pop("current_delivery_for_assigned_question", None)
                         user_message.update(_return_only_input(trigger, directed=directed_payload is not None))
                     return [*wire[:-1], {**wire[-1], "content": dumps(user_message, ensure_ascii=False)}]
 

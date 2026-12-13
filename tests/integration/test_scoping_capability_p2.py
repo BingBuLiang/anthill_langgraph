@@ -89,6 +89,7 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
             assert body["thinking"] == {"type": "disabled"}
             if n == 4 + len(REPLAY_SEQUENCE) and consume:
                 assert body["messages"][0]["content"].startswith("# General Diagnosis Agent")
+                assert "current_delivery_for_assigned_question" not in payload["context_pack"]
                 context = payload["context_pack"]
                 assert context["scoping_result"]["outcome"] == "PARTIAL"
                 assert context["initial_handoff"]["payload"] == handoff_payload
@@ -148,6 +149,17 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
                 for variant in observe.get("oneOf", [observe]):
                     assert "purpose" in variant["required"]
                     assert "what you intend to learn or clarify" in variant["properties"]["purpose"]["description"]
+            source_card = payload["context_pack"].get("current_delivery_for_assigned_question")
+            resident_refs = {row["evidence_ref"] for row in material_ranges(payload) if row.get("evidence_ref")}
+            if n <= 2:
+                assert source_card is None
+            elif n == 3:
+                assert source_card and resident_refs
+            if source_card is not None:
+                cited = [ref for group in source_card["delivered"] for ref in group["source_refs"]]
+                assert 0 < len(cited) <= 6 and set(cited) <= resident_refs
+                assert all(not ({"text", "receipt_id", "complete"} & group.keys())
+                           for group in source_card["delivered"])
             assert set(item["function"]["name"] for item in body["tools"]) == {
                 "observe", "explore", "structure_update", "look", "learn", "handoff"
             }
