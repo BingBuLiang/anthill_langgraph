@@ -16,6 +16,7 @@ from anthill.evidence.anchors import bind_missing_entry
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.diagnosis import ResponseAnchor
+from anthill.workbench.cognition import cognition_view
 from anthill.network.capabilities import CapabilityRegistry
 
 
@@ -80,6 +81,7 @@ def test_archived_descriptor_and_receipts_without_upgrading_v16_report(tmp_path,
                 allow_raw=True,
                 capabilities=CapabilityRegistry(()),
                 parser_versions=frozenset(),
+                render_graph=cognition_view,
             )
             # A v16 assignment has no v19 REQUEST. Never upgrade it into an eligible report.
             assert not projection["verification_reports"]

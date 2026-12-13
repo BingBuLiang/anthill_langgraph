@@ -11,6 +11,7 @@ from anthill.contracts.errors import ContractViolation
 from anthill.infrastructure import export_files
 from anthill.infrastructure.diagnosis_graph_svg import render_svg
 from anthill.network.capabilities import CapabilityRegistry
+from anthill.workbench.cognition import cognition_view
 from anthill.workbench.diagnosis_visualization import cognition_svg_view
 
 VIEWS = ("cognition",)
@@ -42,6 +43,7 @@ def load_snapshot(db_path: Path, case_id: str) -> dict:
                 raise ContractViolation("DIAGNOSIS_RESPONSE_AUDIT_MISMATCH")
             projection = recover_epistemic_projection(
                 tx, store, case, events, epochs=None, host_policy=None, allow_raw=False,
+                render_graph=cognition_view,
                 capabilities=CapabilityRegistry(()), parser_versions=frozenset(),
             )
             final = authority, {

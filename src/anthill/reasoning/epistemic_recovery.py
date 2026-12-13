@@ -1,5 +1,6 @@
 """Read-only applicability and projection of a committed diagnosis."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from hashlib import sha256
 from time import perf_counter
@@ -12,7 +13,6 @@ from anthill.reasoning.epistemic_history import (
     EPISTEMIC_SCHEMA_VERSION,
     EpistemicCommit,
 )
-from anthill.workbench.cognition import cognition_view
 from anthill.evidence.references import evidence_pin
 from anthill.topology.versions import topology_ref, topology_version
 from anthill.reasoning.epistemic_state import (
@@ -61,6 +61,7 @@ def recover_epistemic_projection(
     allow_raw: bool,
     capabilities: CapabilityRegistry,
     parser_versions: frozenset[str],
+    render_graph: Callable[..., dict],
 ) -> dict[str, Any]:
     started = perf_counter()
     now = datetime.now(UTC)
@@ -312,7 +313,7 @@ def recover_epistemic_projection(
             directional=directional,
         )
 
-    graph = cognition_view(state, cognition_material, bounded=False, resolve_report=hypothesis_report)
+    graph = render_graph(state, cognition_material, bounded=False, resolve_report=hypothesis_report)
     current_status = {node["ref"]: node["status"] for node in graph["nodes"]
                       if node["kind"] == "hypothesis"}
     current_reports = {

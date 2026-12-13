@@ -109,6 +109,7 @@ from anthill.topology.ingestion import initial_topology
 from anthill.topology.pool import (
     TopologyPool,
 )
+from anthill.workbench.cognition import cognition_view
 from anthill.workbench.context_pack import build_context_pack, initial_context
 
 
@@ -312,6 +313,7 @@ class VerificationCaseApplication:
         ) -> dict[str, JsonValue]:
             return recover_epistemic_projection(
                 tx, store, case, events, epochs=current_epochs, host_policy=self._host_policy,
+                render_graph=cognition_view,
                 allow_raw=self._allow_model_raw_output,
                 capabilities=self._capabilities,
                 parser_versions=frozenset({PARSER_VERSION, CONFIG_PARSER_VERSION, VRRP_PARSER_VERSION}),
