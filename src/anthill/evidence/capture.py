@@ -78,3 +78,10 @@ def complete_stdout_digest(observation: ObservationRecord) -> str | None:
         ),
         None,
     )
+
+
+def capture_within_projection(observation: ObservationRecord) -> bool:
+    """A typed selector does not authorize any broader raw output collected by its adapter."""
+    return observation.operation not in {READ_BGP_ROUTE, READ_BGP_PEER, READ_DEVICE_CONFIG} or (
+        capture_is_exact(observation)
+    )

@@ -39,7 +39,7 @@ def role(key, tool_tags=()):
     return AgentBlueprint(
         definition_id=key, name=key, definition_version=1, instructions=f"Work as {key}.",
         description="Examine supplied documents.", model="offline",
-        capabilities=(key,), tool_tags=tool_tags, max_turns=1, max_seconds=10,
+        capabilities=(key,), tool_tags=tool_tags, max_turns=30, max_seconds=10,
     )
 
 
@@ -128,7 +128,7 @@ async def run(
             if confirmation is not None:
                 trusted = confirmation(matched, counts[matched["instance_handle"]], trusted)
             return (choice.message.model_dump(exclude_none=True), choice.finish_reason,
-                    reply.usage.total_tokens, trusted)
+                    reply.usage.total_tokens, trusted, [])
 
         try:
             result = await asyncio.wait_for(loop.run_case(
@@ -1049,3 +1049,232 @@ async def test_t07_t14_only_unconfirmed_results_transfer_without_reference_permi
             assert not message["references"] and message["references_withheld"]
             assert tx.message(CASE, message["message_id"])["references"] == ["record@1"]
     assert "private receipt" not in str(wires)
+
+
+def finish(ref):
+    return "finish", {"content": "The remaining uncertainty is explicit.", "references": [ref]}
+
+
+def terminal_setup(store):
+    from anthill.case.results import admit_finish
+    from anthill.reasoning.decision import candidate_for, propose_result
+
+    with store.transaction() as tx:
+        tx.create_scope(initialize_scope(
+            task=tx.get(CASE).task, case_id=CASE, known_topology=("EXAMPLE",),
+        ))
+
+    def resolve(tx, case, actor, ref):
+        candidate = candidate_for(tx, case, ref)
+        return ref if candidate and candidate["actor"] == actor else None
+
+    schema = {"type": "function", "function": {"name": "propose_result", "parameters": {}}}
+    return {
+        "roles": AgentRoleRegistry([role("origin", ("propose_result",)), role("worker")]),
+        "tools": {"propose_result": (schema, propose_result)},
+        "resolve": resolve, "admit_finish": admit_finish,
+    }
+
+
+PROPOSE = ("propose_result", {"kind": "ABSTAIN", "reason": "Missing independent confirmation."})
+
+
+async def test_t21_finish_commit_survives_crash_before_cleanup(store, monkeypatch):
+    options = terminal_setup(store)
+    cleanup = loop.drain_cleanup
+
+    def crash(tx, case):
+        if tx.get(case).diagnosis_result is not None:
+            raise RuntimeError("cleanup interrupted")
+        cleanup(tx, case)
+
+    async def respond(ctx, n, wire):
+        if ctx["inbound"]:
+            return [WAIT]
+        if n == 1:
+            return [ask(), PROPOSE]
+        await until(store, lambda tx: any(r["status"] == "WAITING"
+                                          for r in tx.instances(CASE).values()))
+        return [finish(ctx["workbench"]["feedback"][-1]["result"]), ask()]
+
+    monkeypatch.setattr(loop, "drain_cleanup", crash)
+    with pytest.raises(RuntimeError, match="cleanup interrupted"):
+        await run(store, respond, **options)
+    rows, opened, log, ledger = snapshot(store)
+    assert len(opened) == 1 and len(actions(log, "request")) == 1
+    assert len([e for e in log if e["kind"] == "finished"]) == 1
+    assert len(actions(log, "finish")) == 1
+    assert {r["status"] for r in rows.values()} == {"DONE", "WAITING"}
+    monkeypatch.setattr(loop, "drain_cleanup", cleanup)
+    for _ in range(2):
+        end, wires = await run(SQLiteDomainStore(store.path), respond, recover=True, **options)
+        assert not wires and end["outcome"] == "ABSTAINED"
+    rows, opened, log, after = snapshot(store)
+    assert not opened and all(r["status"] == "DONE" for r in rows.values())
+    assert len([e for e in log if e["kind"] == "finished"]) == 1 and after == ledger
+    assert [e["outcome"] for e in log if e["kind"] == "closed"] == ["CANCELLED"]
+    with store.transaction(write=False) as tx:
+        assert tx.get(CASE).diagnosis_result.action_digest == end["action_digest"]
+
+
+async def test_t30_changed_admission_never_stops_or_cancels_live_investigation(store):
+    options = terminal_setup(store)
+    real = options["admit_finish"]
+    attempted = False
+
+    def change(tx, case, actor, content, pins, identity):
+        nonlocal attempted
+        result = real(tx, case, actor, content, pins, identity)
+        if not attempted:
+            attempted = True
+            tx.record(case, kind="mutated_during_admission")
+        return result
+
+    async def respond(ctx, n, wire):
+        if ctx["inbound"]:
+            if n == 1:
+                return [("finish", {"content": "Not the owner."}), WAIT]
+            if n == 2:
+                attempts = actions(ctx["workbench"]["feedback"], "finish")
+                assert attempts[0]["reason_code"] == "POLICY_DENIED"
+                return [WAIT]
+            return [report("still live")]
+        if n == 1:
+            return [PROPOSE, ask()]
+        feedback = ctx["workbench"]["feedback"]
+        proposal = feedback[0]["result"]
+        if n == 2:
+            await until(store, lambda tx: any(r["status"] == "WAITING"
+                                              for r in tx.instances(CASE).values()))
+            return [WAIT, finish(proposal)]
+        if n == 3:
+            assert feedback[-1]["reason_code"] == "ADMISSION_CHANGED"
+            assert len(ctx["outbound"]) == 1
+            return [inform(ctx["outbound"][0]), WAIT]
+        assert ctx["events"][0]["message"]["content"] == "still live"
+        return [finish(proposal)]
+
+    options["admit_finish"] = change
+    end, wires = await run(store, respond, **options)
+    assert end["outcome"] == "ABSTAINED" and len(messages(wires, "REPORT")) == 1
+    log = snapshot(store)[2]
+    assert not any(e["kind"] == "mutated_during_admission" for e in log)
+    assert [e["outcome"] for e in actions(log, "finish")] == ["REJECTED", "REJECTED", "ACCEPTED"]
+
+
+@pytest.mark.parametrize("boundary", ["request", "report"])
+async def test_t25_replay_committed_prefix_without_new_charge_or_duplicate_delivery(
+    store, monkeypatch, boundary,
+):
+    from anthill.infrastructure.storage.sqlite_store import DomainTransaction
+
+    async def respond(ctx, n, wire):
+        if ctx["inbound"]:
+            return [report("once")]
+        return [WAIT] if ctx["workbench"]["calls"] else [ask(), WAIT]
+
+    end_turn = DomainTransaction.end_turn
+
+    def crash(tx, case, turn):
+        if actions(tx.actions(case, turn), boundary):
+            raise RuntimeError("committed prefix")
+        end_turn(tx, case, turn)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DomainTransaction, "end_turn", crash)
+        with pytest.raises(RuntimeError, match="committed prefix"):
+            await run(store, respond)
+    before = snapshot(store)
+    with pytest.raises(ContractViolation, match="RECOVERY_REQUIRED"):
+        await run(store, respond)
+    assert before == snapshot(store)
+    _, wires = await run(SQLiteDomainStore(store.path), respond, recover=True)
+    rows, opened, log, ledger = snapshot(store)
+    assert not opened and len(rows) == 2 and len(messages(wires, "REPORT")) == 1
+    assert len(actions(log, "request")) == len(actions(log, "report")) == 1
+    assert [e["outcome"] for e in log if e["kind"] == "closed"] == ["REPORTED"]
+    assert len(messages(wires, "REQUEST")) == int(boundary == "request")
+    assert ledger.used[CALL] == before[3].used[CALL] + len(wires)
+
+
+@pytest.mark.parametrize("boundary", ["provider", "tool"])
+async def test_t25_uncertain_external_io_is_never_repeated(store, monkeypatch, boundary):
+    invocations = []
+
+    async def respond(ctx, n, wire):
+        return [("inspect", {})]
+
+    def prepare(tx, case, actor, args):
+        async def inspect():
+            invocations.append(actor)
+            return "immutable read"
+
+        return inspect, lambda tx, value, error: value
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("process interrupted")
+
+    schema = {"type": "function", "function": {"name": "inspect", "parameters": {}}}
+    options = dict(roles=AgentRoleRegistry([role("origin", ("inspect",))]),
+                   tools={"inspect": (schema, prepare, "external")})
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "settle" if boundary == "provider" else "complete_external", crash)
+        with pytest.raises(RuntimeError, match="process interrupted"):
+            await run(store, respond, **options)
+    end, wires = await run(SQLiteDomainStore(store.path), respond, recover=True, **options)
+    assert not wires and end["reason_code"] == f"{boundary.upper()}_INTERRUPTED"
+    assert len(invocations) == int(boundary == "tool")
+    ledger = snapshot(store)[3]
+    assert ledger.used.get(CALL, 0) + len(ledger.reservations) == 1
+
+
+@pytest.mark.parametrize("reason", [
+    "CANCELLED", "PROVIDER_ERROR", "TIMEOUT", "GLOBAL_QUIESCENCE", "BUDGET_EXHAUSTED",
+])
+async def test_t33_root_stop_seals_children_and_has_no_synthetic_result(store, reason):
+    started = asyncio.Event()
+
+    async def respond(ctx, n, wire):
+        if ctx["inbound"]:
+            return [WAIT]
+        if n == 1:
+            return [ask()]
+        if reason == "CANCELLED":
+            started.set()
+            await asyncio.Event().wait()
+        if reason == "PROVIDER_ERROR":
+            return None
+        if reason == "TIMEOUT":
+            raise TimeoutError
+        return [WAIT]
+
+    job = asyncio.create_task(run(store, respond, calls=1 if reason == "BUDGET_EXHAUSTED" else 10))
+    if reason == "CANCELLED":
+        await asyncio.wait_for(started.wait(), 3)
+        with pytest.raises(ContractViolation, match="EXECUTION_ALREADY_RUNNING"):
+            await run(SQLiteDomainStore(store.path), respond, recover=True)
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+    else:
+        await job
+    rows, opened, log, _ = snapshot(store)
+    assert not opened and len(rows) == 2
+    assert all(row["status"] == "DONE" for row in rows.values())
+    assert [e["reason_code"] for e in log if e["kind"] == "stopped"] == [reason]
+    assert not actions(log, "report")
+    with store.transaction(write=False) as tx:
+        assert tx.get(CASE).diagnosis_result is None
+    end, wires = await run(SQLiteDomainStore(store.path), respond, recover=True)
+    assert not wires and end["reason_code"] == reason
+
+
+async def test_t33_role_turn_ceiling_counts_real_attempts(store):
+    from dataclasses import replace
+
+    async def respond(ctx, n, wire):
+        return [report("not a valid root action")]
+
+    roles = AgentRoleRegistry([replace(role("origin"), max_turns=1)])
+    end, wires = await run(store, respond, roles=roles)
+    assert end["reason_code"] == "TURN_LIMIT_REACHED" and len(wires) == 1

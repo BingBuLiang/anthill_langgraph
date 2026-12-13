@@ -29,6 +29,7 @@ from anthill.contracts.evidence_access import (
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
 from anthill.contracts.relations import RouteObservation
 from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
+from anthill.evidence.capture import capture_within_projection
 from anthill.evidence.citations import merge_ranges
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.ledger import InvalidationKind
@@ -58,6 +59,157 @@ from anthill.network.route_projection import (
     route_projection_version,
 )
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
+
+
+
+def prepare_archive_search(tx, case_id, actor, selection, *, store, allow_text, epochs, reserve):
+    """Prepare a verified literal locator page; it is not delivery of raw evidence."""
+    if store is None or not allow_text or selection.stream not in (None, "stdout"):
+        raise PermissionDenied("ARCHIVE_TEXT_DISABLED")
+
+    def source(current, oid):
+        case = current.get(case_id)
+        row = current.observation(case_id, oid)
+        if (row is None or row.request is None or not row.matches_request(row.request)
+                or not capture_within_projection(row)):
+            raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
+        ReadPermissionPolicy.for_task(case.task).check(case.task, row.request)
+        if current.invalidations(case_id, f"ev:{oid}:raw-cli") or any(
+            value is not None and row.payload.get(name) != value
+            for name, value in epochs.model_dump().items()
+        ):
+            raise PermissionDenied("ARCHIVE_SOURCE_STALE")
+        ref = next((ref for ref in row.raw_output_refs if ref.stream == "stdout"), None)
+        if ref is None or not 0 < ref.captured_bytes <= MAX_CAPTURE_BYTES:
+            raise PermissionDenied("ARCHIVE_SOURCE_UNAVAILABLE")
+        return ref
+
+    captures = tuple(source(tx, oid) for oid in selection.observation_ids)
+    needle = selection.query.encode()
+    key = (case_id, actor, selection.model_dump(mode="json", exclude={"cursor"}),
+           tuple(ref.digest for ref in captures))
+
+    def cursor(index, position):
+        signature = sha256(dumps((key, index, position), sort_keys=True).encode()).hexdigest()[:32]
+        return f"{index}.{position}.{signature}"
+
+    index = offset = 0
+    if selection.cursor:
+        parts = selection.cursor.split(".")
+        if len(parts) != 3 or not parts[0].isdecimal() or not parts[1].isdecimal():
+            raise PermissionDenied("ARCHIVE_CURSOR_INVALID")
+        index, offset = map(int, parts[:2])
+        if not (index < len(captures) and selection.cursor == cursor(index, offset)
+                and any(event.get("result", {}).get("next_cursor") == selection.cursor
+                        for _, events in tx.history(case_id, actor)
+                        for event in events if event.get("name") == "search_evidence"
+                        and isinstance(event.get("result"), dict))):
+            raise PermissionDenied("ARCHIVE_CURSOR_INVALID")
+    ref, oid = captures[index], selection.observation_ids[index]
+    start, end = selection.byte_range or (0, ref.captured_bytes)
+    start = offset or start
+    if not 0 <= start < end <= ref.captured_bytes:
+        raise ContractViolation("ARCHIVE_RANGE_INVALID")
+    case = tx.get(case_id)
+    lease = f"archive:{actor}:{uuid4().hex}"
+    acknowledged = next((
+        e["payload"].get("acknowledged_feedback", ())
+        for e in reversed(tx.diagnosis_events(case_id))
+        if e["kind"] == "provider_response" and e["payload"].get("actor") == actor
+    ), ())
+    cached = None
+    history = tx.history(case_id, actor)
+    for reply, actions in history[-1:]:
+        for item in actions:
+            result = item.get("result")
+            ordinal = item["ordinal"]
+            if (item["name"] != "search_evidence" or not isinstance(result, dict)
+                    or [item["turn"], ordinal] not in acknowledged
+                    or "archive_revision" not in result):
+                continue
+            submitted = reply["tool_calls"][ordinal]["function"]["arguments"]
+            if (SearchEvidenceAction.model_validate_json(submitted) == selection
+                    and search_locator_current(tx, case_id, result)):
+                cached = result
+                break
+    quotas = {BudgetResource.EVIDENCE_ACCESS: 1}
+    if cached is None:
+        quotas[BudgetResource.ARCHIVE_SCAN_BYTES] = ref.captured_bytes
+    reserve(tx, case_id, actor, quotas, lease)
+    scanned = 0
+
+    def account(count):
+        nonlocal scanned
+        if scanned + count > ref.captured_bytes:
+            raise PermissionDenied("ARCHIVE_SCAN_BUDGET")
+        scanned += count
+
+    async def perform():
+        if cached is not None:
+            return cached
+        archive = store.raw_outputs(case_id)
+        before = archive.archive_stamp(ref.digest, ref.captured_bytes)
+        page = store.search_raw_output(case, oid, "stdout", needle, start, end, account=account)
+        if archive.archive_stamp(ref.digest, ref.captured_bytes) != before:
+            raise ContractViolation("EVIDENCE_FEEDBACK_ARCHIVE_CHANGED")
+        return page, sha256(dumps(before).encode()).hexdigest()
+
+    def commit(fresh, value, error):
+        revision, ledger = fresh.budget(case_id, "execution")
+        used = {BudgetResource.EVIDENCE_ACCESS: 1}
+        if cached is None:
+            used[BudgetResource.ARCHIVE_SCAN_BYTES] = scanned
+        ledger.commit(lease, used)
+        fresh.replace_budget(case_id, "execution", ledger, expected_revision=revision)
+        try:
+            current = source(fresh, oid) == ref
+        except PermissionDenied:
+            current = False
+        if value is None or not current:
+            return {"status": error or "ARCHIVE_SOURCE_STALE"}
+        if cached is not None:
+            if not search_locator_current(fresh, case_id, cached):
+                return {"status": "ARCHIVE_SOURCE_STALE"}
+            return {**cached, "status": "REUSED_QUERY"}
+        page, stamp = value
+        next_cursor = (
+            cursor(index, page.next_offset) if page.next_offset is not None
+            else cursor(index + 1, 0) if index + 1 < len(captures) else None
+        )
+        return {
+            "status": "OK", "observation_id": oid, "stream": "stdout",
+            "blob_digest": ref.digest, "archive_revision": stamp,
+            "matching": "literal", "scanned_range": [start, page.scanned_until],
+            "truncated": ref.truncated, "next_cursor": next_cursor,
+            "match_locations": [{
+                "match_range": [match, match + len(needle)],
+                "restore": AuthorizedEvidence.restore_near_match(oid, "stdout", line),
+            } for (match, _), line in zip(page.windows, page.match_lines, strict=True)],
+            "meaning": "Literal locations in the verified capture only, not a citation or absence.",
+        }
+
+    return perform, commit
+
+
+def search_locator_current(tx, case_id, result):
+    """Recheck that locator-only feedback still identifies the original capture."""
+    oid = result["observation_id"]
+    row = tx.observation(case_id, oid)
+    if (row is None or row.request is None or not row.matches_request(row.request)
+            or not capture_within_projection(row)):
+        return False
+    if tx.invalidations(case_id, f"ev:{oid}:raw-cli"):
+        return False
+    try:
+        case = tx.get(case_id)
+        ReadPermissionPolicy.for_task(case.task).check(case.task, row.request)
+        ref = next((item for item in row.raw_output_refs if item.stream == result["stream"]), None)
+        if ref is None or ref.digest != result["blob_digest"]:
+            return False
+        stamp = tx.raw_outputs(case_id).archive_stamp(ref.digest, ref.captured_bytes)
+    except (PermissionDenied, RawOutputError):
+        return False
+    return sha256(dumps(stamp).encode()).hexdigest() == result["archive_revision"]
 
 
 class AuthorizedEvidence:
@@ -94,6 +246,19 @@ class AuthorizedEvidence:
         self._unavailable_windows: set[tuple[object, ...]] = set()
         self.receipts: dict[str, Receipt] = {}
         self._staged_spans: dict[str, EvidenceSpan] = {}
+
+    def access_events(self) -> tuple[dict, ...]:
+        """Read the committed Evidence audit and receipts without a shadow trace."""
+        case_id = self.case().case_id
+        with self.store.transaction(write=False) as tx:
+            return tx.diagnosis_events(case_id)
+
+    def record_access(self, kind, payload, *, commit=None):
+        """Append actual Evidence work together with its local budget/source changes."""
+        with self.store.transaction() as tx:
+            if commit:
+                commit(tx)
+            tx.record(self.case().case_id, kind=kind, payload=payload)
 
     def record_delivery(self, identity: str, receipt: Receipt, *, substantive: bool) -> None:
         """Register a confirmed, byte-checked transmission, never an outstanding dispatch."""
@@ -293,7 +458,7 @@ class AuthorizedEvidence:
             tx.append_evidence(projection)
             self.persist_budget(tx)
 
-        self.trace.append("evidence_access", event, commit=commit)
+        self.record_access("evidence_access", event, commit=commit)
         self.publish_evidence(projection)
         self.budget.commit(call, spent)
         return True
@@ -472,7 +637,7 @@ class AuthorizedEvidence:
                     try:
                         self.scan_receipt(receipt, spent)
                     finally:
-                        self.trace.append("evidence_reference_revalidated", {
+                        self.record_access("evidence_reference_revalidated", {
                             "actor": self.actor, **receipt.audit(identity),
                             "archive_scan_bytes": spent.get(BudgetResource.ARCHIVE_SCAN_BYTES, 0),
                         }, commit=self.persist_budget)
@@ -580,7 +745,7 @@ class AuthorizedEvidence:
                 finally:
                     self.budget.commit(key, spent)
                     if spent:
-                        self.trace.append("scoping_assertion_archive_scanned", {
+                        self.record_access("scoping_assertion_archive_scanned", {
                             "actor": self.actor, "observation_id": row.observation_id,
                             "archive_scan_bytes": spent[resource],
                         }, commit=self.persist_budget)
@@ -794,7 +959,7 @@ class AuthorizedEvidence:
             return span
         finally:
             self.budget.commit(call, spent)
-            self.trace.append("evidence_reference_revalidated", {
+            self.record_access("evidence_reference_revalidated", {
                 "actor": self.actor, "observation_id": source,
                 "archive_scan_bytes": spent.get(resource, 0),
             }, commit=self.persist_budget)
@@ -908,7 +1073,7 @@ class AuthorizedEvidence:
             reason = _access_code(exc)
             raise
         finally:
-            self.trace.append("evidence_carry_revalidated", {
+            self.record_access("evidence_carry_revalidated", {
                 "actor": self.actor, **receipt.audit(identity), "code": reason,
                 "archive_scan_bytes": spent.get(BudgetResource.ARCHIVE_SCAN_BYTES, 0),
             }, commit=self.persist_budget)

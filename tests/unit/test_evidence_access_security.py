@@ -515,9 +515,6 @@ def test_restored_material_is_reauthorized_and_reverified(tmp_path, archive) -> 
 
     def reopened_session(case_record: CaseRecord):
         trace = DiagnosisTrace(case.case_id, reopened)
-        with reopened.transaction(write=False) as tx:
-            # 恢复既有审计事件，保证序列号接续（不是新建一条平行时间线）。
-            trace.events.extend(tx.diagnosis_events(case.case_id))
         return EvidenceAccess(
             store=reopened, case=lambda: case_record, actor="diagnosis", allow_text=True,
             trace=trace, budget=BudgetLedger(dict(ACCESS_LIMITS)),

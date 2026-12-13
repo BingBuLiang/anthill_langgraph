@@ -7,6 +7,7 @@ PARAMETERS = {
     "handoff": ("receiver", "content", "references"),
     "wait": (),
     "cancel": ("request_id",),
+    "finish": ("content", "references"),
 }
 
 

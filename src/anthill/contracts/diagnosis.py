@@ -13,8 +13,8 @@ from anthill.contracts.evidence_access import EvidenceQuote, EvidenceSpan
 from anthill.contracts.network import ReadScope
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1600)]
-DirectBasisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^(E[1-9][0-9]*$|claim:)"})]
-ReportRef = Annotated[Text, Field(json_schema_extra={"pattern": "^REPORT:"})]
+DirectBasisRef = Annotated[Text, Field(pattern="^(E[1-9][0-9]*$|ev:|span:|claim:)")]
+EvaluationRef = Annotated[Text, Field(pattern="^v:")]
 HypothesisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^hyp:"})]
 
 
@@ -92,6 +92,23 @@ class DiagnosisBasisBinding(StrictModel):
 
 
 class ResponseAnchor(StrictModel):
+    model_config = {"json_schema_extra": {"allOf": [
+        {
+            "if": {"required": ["kind"], "properties": {"kind": {"const": "NON_CONFIGURATION"}}},
+            "then": {"properties": {"fault_kind": {"type": "null"}}},
+            "else": {"required": ["fault_kind"], "properties": {"fault_kind": {"type": "string"}}},
+        },
+        {
+            "if": {"required": ["fault_kind"], "properties": {"fault_kind": {"const": "MISSING"}}},
+            "then": {"required": ["expected_spec"], "properties": {
+                "entry": {"type": "null"}, "expected_spec": {"type": "object"},
+            }},
+            "else": {"properties": {
+                "entry": {"type": "string"}, "expected_spec": {"type": "null"},
+            }},
+        },
+    ]}}
+
     device: Text
     object: Text = Field(
         description="Configuration scope (global or an exact existing view/header) or observed-state subject.",
@@ -136,8 +153,9 @@ class ResponseAnchor(StrictModel):
 
 class SelectedMechanism(StrictModel):
     hypothesis: HypothesisRef = Field(description="Current, delivered Hypothesis version_ref.")
-    reports: tuple[ReportRef, ...] = Field(
-        max_length=16, description="Adopt delivered independent full-mechanism REPORT IDs for this mechanism.",
+    evaluations: tuple[EvaluationRef, ...] = Field(
+        min_length=1, max_length=16,
+        description="Independent evaluation references already confirmed delivered through REPORT.",
     )
     anchor: ResponseAnchor
 
@@ -239,7 +257,7 @@ class ConcludeAction(StrictModel):
     selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=16)
     basis: tuple[DirectBasisRef, ...] = Field(
         min_length=1, max_length=32,
-        description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID. Adopt REPORT: IDs in selected[].reports.",
+        description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID. Cite independent evaluations in selected[].evaluations.",
     )
     explained_symptoms: tuple[Text | SymptomExplanation, ...] = Field(
         min_length=1, max_length=32,
@@ -265,8 +283,8 @@ class PartialAction(StrictModel):
         default=(), max_length=32, description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID.",
     )
     hypotheses: tuple[HypothesisRef, ...] = Field(default=(), max_length=16)
-    reports: tuple[ReportRef, ...] = Field(
-        default=(), max_length=16, description="Delivered independent reports explicitly adopted as partial findings.",
+    evaluations: tuple[EvaluationRef, ...] = Field(
+        default=(), max_length=16, description="Delivered independent evaluations explicitly adopted.",
     )
     unresolved: tuple[Text, ...] = Field(min_length=1, max_length=16)
     limitations: tuple[Text, ...] = Field(default=(), max_length=16)
@@ -294,7 +312,7 @@ class DiagnosisDecisionProposal(StrictModel):
     scope_revision: int = Field(ge=0)
     evidence_version: Text
     selected_hypotheses: tuple[Text, ...] = ()
-    report_refs: tuple[Text, ...] = ()
+    evaluation_refs: tuple[Text, ...] = ()
     anchors: tuple[FaultAnchor, ...] = ()
     explained_symptoms: tuple[Text, ...] = ()
     alternatives: tuple[AlternativeJudgment, ...] = ()
@@ -307,17 +325,7 @@ class DiagnosisDecisionProposal(StrictModel):
     symptom_explanations: tuple[SymptomExplanation, ...] = ()
     hypothesis_bindings: tuple[BoundRef, ...] = ()
     mechanism_versions: dict[str, int] = {}
-    reports_by_hypothesis: dict[str, tuple[str, ...]] = {}
-    report_fingerprints: dict[str, str] = {}
-
-    @model_validator(mode="before")
-    @classmethod
-    def read_historical_proposal(cls, value):
-        if isinstance(value, dict) and {"causal_adequacy", "investigation_value"} & value.keys():
-            return {key: item for key, item in value.items()
-                    if key not in {"causal_adequacy", "investigation_value"}}
-        return value
-
+    evaluations_by_hypothesis: dict[str, tuple[str, ...]] = {}
 
 class DiagnosisResult(StrictModel):
     """Historical result recorded in the Case by the successful Host commit."""

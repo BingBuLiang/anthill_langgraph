@@ -79,11 +79,10 @@ class AgentRoleRegistry:
 def _load_definition(directory: Traversable, path: Traversable) -> AgentBlueprint:
     try:
         config = tomllib.loads(path.read_text(encoding="utf-8"))
-        required = _REQUIRED_KEYS
-        if config.get("id") == "diagnosis.scoping":
-            required = required | {"handoff_timeout_seconds"}
-        missing = required - config.keys()
-        unknown = config.keys() - required
+        missing = _REQUIRED_KEYS - config.keys()
+        unknown = config.keys() - _REQUIRED_KEYS - {
+            "handoff_timeout_seconds", "initial_limits", "delegated_limits",
+        }
         if missing or unknown:
             raise InvalidRoleConfiguration(
                 f"Missing fields {sorted(missing)}, unknown fields {sorted(unknown)}"
@@ -110,6 +109,8 @@ def _load_definition(directory: Traversable, path: Traversable) -> AgentBlueprin
             max_turns=config["max_turns"],
             max_seconds=config["max_seconds"],
             handoff_timeout_seconds=config.get("handoff_timeout_seconds"),
+            initial_limits=config.get("initial_limits", {}),
+            delegated_limits=config.get("delegated_limits", {}),
         )
     except (OSError, ValueError) as exc:
         raise InvalidRoleConfiguration(f"Invalid role definition {path.name}: {exc}") from exc

@@ -22,7 +22,7 @@ from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ArchiveStatus, NormalizationStatus, RawOutputRef
 from anthill.contracts.relations import ReferenceAssociations, TopologyNode
 from anthill.contracts.scopes import ScopeReadiness
-from anthill.contracts.scoping import ScopingResult, TopologyEdgeDetail
+from anthill.contracts.scoping import TopologyEdgeDetail
 
 FocusRef = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -398,7 +398,6 @@ class ContextPack(StrictModel):
     authorized_investigation: dict[str, JsonValue] = {}
     observation_summary: tuple[ObservationSummary, ...] = ()
     omitted_observations: int = 0
-    scoping_result: ScopingResult | None = None
     retained_spans: tuple[EvidenceSpan, ...] = ()
     omitted_retained_spans: int = 0
     evidence_access_options: dict[str, JsonValue] = {}

@@ -6,6 +6,8 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
+from fcntl import LOCK_EX, LOCK_NB, flock
+from hashlib import sha256
 from json import dumps, loads
 from pathlib import Path
 from sqlite3 import (
@@ -21,10 +23,6 @@ from time import monotonic, sleep
 
 from pydantic import JsonValue, TypeAdapter
 
-from anthill.host.budget import BudgetLedger
-from anthill.network.inventory import AttestedInventory
-from anthill.host.permissions import authorize_raw_stream
-from anthill.infrastructure.storage.sqlite_schema import SCHEMA, SCHEMA_VERSION
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.enums import BudgetResource, CaseStatus, DiagnosisDecision
 from anthill.contracts.errors import ContractViolation
@@ -34,13 +32,17 @@ from anthill.contracts.observations import ObservationRecord, OutputStream, RawO
 from anthill.contracts.relations import TopologyEdge, TopologyNode
 from anthill.contracts.scopes import InvestigationScope
 from anthill.evidence.ledger import EvidenceInvalidation
-from anthill.topology.pool import TopologyPool
+from anthill.host.budget import BudgetLedger
+from anthill.host.permissions import authorize_raw_stream
+from anthill.infrastructure.storage.sqlite_schema import SCHEMA, SCHEMA_VERSION
+from anthill.network.inventory import AttestedInventory
 from anthill.network.raw_outputs import (
     RawOutputError,
     RawOutputStore,
     RawOutputWindow,
     RawSearchPage,
 )
+from anthill.topology.pool import TopologyPool
 
 _BUDGET = TypeAdapter(BudgetLedger)
 _BUSY_TIMEOUT_SECONDS = 5
@@ -140,6 +142,18 @@ class SQLiteDomainStore:
             }
         return candidates - referenced
 
+    @contextmanager
+    def exclusive_execution(self, case_id: str) -> Iterator[None]:
+        """Exclude concurrent schedulers. The kernel releases this lock even after a crash."""
+        key = sha256(case_id.encode()).hexdigest()
+        path = self.path.with_name(f".{self.path.name}.{key}.lock")
+        with path.open("ab") as lock:
+            try:
+                flock(lock, LOCK_EX | LOCK_NB)
+            except BlockingIOError as exc:
+                raise ContractViolation("EXECUTION_ALREADY_RUNNING") from exc
+            yield
+
     def _connect(self) -> Connection:
         location = self.path.as_uri() + "?mode=ro" if self.read_only else self.path
         db = connect(location, uri=self.read_only, isolation_level=None,
@@ -177,6 +191,16 @@ class DomainTransaction:
     ) -> None:
         self._db = db
         self._raw_for = raw_for
+
+    def raw_outputs(self, case_id: str) -> RawOutputStore:
+        if self._raw_for is None:
+            raise ContractViolation("ARCHIVE_UNAVAILABLE")
+        return self._raw_for(case_id)
+
+    @property
+    def changes(self) -> int:
+        """Connection-local mutation fence, including writes inside nested savepoints."""
+        return self._db.total_changes
 
     def _one(self, sql: str, *args: object) -> Row:
         row = self._db.execute(sql, args).fetchone()
@@ -222,44 +246,29 @@ class DomainTransaction:
             raise ContractViolation("FORMAL_CONCLUSION_REQUIRES_ATOMIC_COMMIT")
         self._replace_case(case, expected_revision, current)
 
-    def complete(
-        self,
-        case: CaseRecord,
-        expected_revision: int,
-        *,
-        sequence: int,
-        audit: dict[str, JsonValue],
-    ) -> None:
-        _next_revision(case.revision, expected_revision)
-        current = self.get(case.case_id)
-        _check_cas(int(current.revision == expected_revision), "CASE", case.case_id)
-        result = case.diagnosis_result
+    def complete(self, case_id: str, actor: str, result, identity: tuple[str, str]) -> None:
+        """Commit the single domain result with its execution audit, never an independent copy."""
+        current = self.get(case_id)
         expected_status = {
             DiagnosisDecision.CONCLUDE: CaseStatus.COMPLETED,
             DiagnosisDecision.PARTIAL: CaseStatus.COMPLETED,
             DiagnosisDecision.ABSTAIN: CaseStatus.ABSTAINED,
-        }.get(result.proposal.decision) if result else None
-        if (current.status is not CaseStatus.RUNNING or case.status is not expected_status
-            or result is None or result.case_id != case.case_id
-            or result.case_revision != case.revision
-            or result.proposal.case_revision != expected_revision
-            or result.proposal.scope_revision != self.scope(case.case_id).revision
-        ):
+        }[result.proposal.decision]
+        if (current.status is not CaseStatus.RUNNING or self.execution(case_id)[0] != actor
+                or result.case_id != case_id or result.case_revision != current.revision + 1
+                or result.proposal.case_revision != current.revision
+                or result.proposal.scope_revision != self.scope(case_id).revision):
             raise ContractViolation("INVALID_FORMAL_CONCLUSION_COMMIT")
-        payload = audit.get("payload")
-        if (
-            audit.get("kind") != "diagnosis_turn" or not isinstance(payload, dict)
-            or payload.get("proposal") != result.proposal.model_dump(mode="json")
-            or payload.get("host_admission") != result.host_admission
-            or result.action_identity != (payload.get("invocation"), payload.get("tool_call_id"))
-            or not result.action_digest or payload.get("action_digest") != result.action_digest
-        ):
+        if (result.action_identity != identity or not result.action_digest
+                or self.instances(case_id)[actor]["turn"] != identity[0]):
             raise ContractViolation("DECISION_AUDIT_MISMATCH")
-        versions = {item.evidence_id: item.version for item in self.evidence(case.case_id)}
+        versions = {item.evidence_id: item.version for item in self.evidence(case_id)}
         if any(versions.get(ref) != version for ref, version in result.evidence_versions.items()):
             raise ContractViolation("DECISION_EVIDENCE_CHANGED")
-        self._replace_case(case, expected_revision, current)
-        self.append_diagnosis_event(case.case_id, sequence, audit)
+        completed = current.advance(expected_status, result=result)
+        self._replace_case(completed, current.revision, current)
+        self.record(case_id, kind="finished", outcome=expected_status.value, actor=actor,
+                    turn=identity[0], tool_call_id=identity[1], action_digest=result.action_digest)
 
     def _replace_case(
         self, case: CaseRecord, expected_revision: int, current: CaseRecord
@@ -586,16 +595,18 @@ class DomainTransaction:
         )
         _check_cas(result.rowcount, "ROOT_OWNER", case_id)
 
-    def add_instance(self, case_id: str, handle: str, capability: str, deadline: float) -> None:
+    def add_instance(
+        self, case_id: str, handle: str, capability: str, deadline: float, *,
+        limits: Mapping[str, int] | None = None, fingerprint: str = "",
+    ) -> None:
         self._db.execute(
-            "INSERT INTO instances VALUES (?,?,?,'RUNNING',?)",
-            (case_id, handle, capability, deadline),
+            "INSERT INTO instances VALUES (?,?,?,'RUNNING',?,?,?)",
+            (case_id, handle, capability, deadline, dumps(dict(limits or {})), fingerprint),
         )
 
     def instances(self, case_id: str) -> dict[str, dict]:
-        return {r["handle"]: dict(r) for r in self._db.execute(
-            """SELECT i.handle, i.capability, i.status, i.deadline, m.turn
-               FROM instances i LEFT JOIN model_turns m
+        return {r["handle"]: {**dict(r), "limits": loads(r["limits"])} for r in self._db.execute(
+            """SELECT i.*, m.turn FROM instances i LEFT JOIN model_turns m
                ON m.case_id=i.case_id AND m.actor=i.handle AND m.finished=0
                WHERE i.case_id=? ORDER BY i.rowid""", (case_id,),
         )}
@@ -680,19 +691,29 @@ class DomainTransaction:
         )
         self.change_status(case_id, actor, "WAITING", "RUNNING")
 
-    def visible_handles(self, case_id: str, turn: str) -> list[str]:
+    def invocation(self, case_id: str, turn: str) -> dict:
         row = self._one(
             """SELECT payload FROM diagnosis_events WHERE case_id=?
                AND json_extract(payload,'$.kind')='invoked'
                AND json_extract(payload,'$.turn')=?""", case_id, turn,
         )
-        return loads(row["payload"])["visible"]
+        return loads(row["payload"])
+
+    def turn_basis(self, case_id: str, turn: str) -> dict | None:
+        return self.invocation(case_id, turn)["basis"]
 
     def pending(self, case_id: str, actor: str) -> list[tuple[int, dict]]:
         return [(r["sequence"], loads(r["payload"])) for r in self._db.execute(
             """SELECT i.sequence,e.payload FROM inbox i JOIN diagnosis_events e
                USING(case_id,sequence) WHERE i.case_id=? AND i.recipient=?
                AND i.confirmed IS NULL ORDER BY i.sequence""", (case_id, actor),
+        )]
+
+    def confirmed(self, case_id: str, actor: str) -> list[tuple[int, dict]]:
+        return [(r["sequence"], loads(r["payload"])) for r in self._db.execute(
+            """SELECT i.sequence,e.payload FROM inbox i JOIN diagnosis_events e
+               USING(case_id,sequence) WHERE i.case_id=? AND i.recipient=?
+               AND i.confirmed IS NOT NULL ORDER BY i.sequence""", (case_id, actor),
         )]
 
     def confirm(self, case_id: str, actor: str, turn: str, sequences) -> None:
@@ -703,6 +724,11 @@ class DomainTransaction:
                 (turn, case_id, actor, sequence),
             )
             _check_cas(result.rowcount, "DELIVERY", str(sequence))
+
+    def model_turn_count(self, case_id: str, actor: str) -> int:
+        return self._one(
+            "SELECT COUNT(*) AS n FROM model_turns WHERE case_id=? AND actor=?", case_id, actor,
+        )["n"]
 
     def claim_turn(self, case_id: str, actor: str, turn: str) -> None:
         result = self._db.execute(
@@ -735,6 +761,14 @@ class DomainTransaction:
             """SELECT turn, reply FROM model_turns WHERE case_id=? AND actor=?
                AND reply IS NOT NULL AND finished=1 ORDER BY rowid""", (case_id, actor),
         )]
+
+    def external_started(self, case_id: str, turn: str, ordinal: int) -> bool:
+        return self._db.execute(
+            """SELECT 1 FROM diagnosis_events WHERE case_id=?
+               AND json_extract(payload,'$.kind')='external_started'
+               AND json_extract(payload,'$.turn')=? AND json_extract(payload,'$.ordinal')=?""",
+            (case_id, turn, ordinal),
+        ).fetchone() is not None
 
     def actions(self, case_id: str, turn: str) -> list[dict]:
         return [loads(r["payload"]) for r in self._db.execute(

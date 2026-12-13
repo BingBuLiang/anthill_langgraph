@@ -14,15 +14,6 @@ from anthill.infrastructure.agent_backends.model_debug import (
     SECRET_TOKEN,
 )
 
-_ROLES = {
-    "# Scoping Agent": "scoping",
-    "# General Diagnosis Agent": "gda",
-    "# Hypothesis Verification Agent": "hva",
-}
-_STATIC_USER_KEYS = {"mode", "scoping_goal", "goal", "reported_symptoms", "exact_targets"}
-_STATIC_WORKBENCH_KEYS = {"question", "diagnosis_goal", "task_constraints", "scoping_result"}
-
-
 def _json_bytes(value) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 
@@ -38,39 +29,23 @@ def _raw_bytes(value) -> int:
 
 
 def _request_sizes(payload: dict) -> dict:
+    """Measure the serialized current Runtime input, without exposing its contents."""
     messages = payload.get("messages", ())
     system = next((row["content"] for row in messages if row["role"] == "system"), "")
-    role = next(
-        (role for prefix, role in _ROLES.items() if system.startswith(prefix)), "initialization",
-    )
     users = [row["content"] for row in messages if row["role"] == "user"]
     user = json.loads(users[-1] if users else "{}")
-    workbench = user.get("context_pack", user.get("context", {}))
-    raw_bytes = _raw_bytes(user)
-    static = {key: user.pop(key) for key in _STATIC_USER_KEYS if key in user}
-    static.update({key: workbench.pop(key) for key in _STATIC_WORKBENCH_KEYS if key in workbench})
-    task_bytes = sum(len(content.encode()) for content in users[:-1])
-    history = [row for row in messages if row["role"] in {"assistant", "tool"}]
-    native = {}
-    if history or task_bytes:
-        tool_results = [json.loads(row["content"]) for row in history if row["role"] == "tool"]
-        history_raw_bytes = _raw_bytes(tool_results)
-        native = {
-            "task_bytes": task_bytes,
-            "native_history_bytes": len(_json_bytes(history)) if history else 0,
-            "native_tool_results": len(tool_results),
-            "tool_result_raw_window_bytes": history_raw_bytes,
-            "wire_raw_window_bytes": _raw_bytes([json.loads(content) for content in users[:-1]])
-            + raw_bytes + history_raw_bytes,
-        }
+    workbench = user.get("workbench", {})
+    controls = {key: item for key, item in user.items() if key not in {"workbench", "events"}}
+    raw_bytes = sum(_raw_bytes(json.loads(content)) for content in users)
     return {
-        "role": role,
+        "role": user.get("capability", "initialization"),
         "system_bytes": len(system.encode()),
-        "tool_bytes": len(_json_bytes(payload.get("tools", []))) if "tools" in payload else 0,
-        "static_bytes": task_bytes + (len(_json_bytes(static)) if static else 0),
-        "workbench_bytes": len(_json_bytes(user)),
+        "tool_bytes": len(_json_bytes(payload["tools"])) if "tools" in payload else 0,
+        "static_bytes": len(_json_bytes(controls)) if controls else 0,
+        "workbench_bytes": len(_json_bytes(workbench)) if workbench else 0,
+        "inbox_bytes": len(_json_bytes(user["events"])) if "events" in user else 0,
         "raw_window_bytes": raw_bytes,
-        **native,
+        "wire_raw_window_bytes": raw_bytes,
     }
 
 

@@ -1,11 +1,16 @@
 """Meter gap resolution and admit only the current deployment's effective policy."""
 
+from asyncio import timeout
+from time import time
+
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.agents.scoping.merge import propose_task_interpretation
 from anthill.contracts.commands import StartDiagnosisCommand
+from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded
 from anthill.entrypoints.input import checked_interpretation
 from anthill.entrypoints.interpretation import TaskInterpretation, TaskInterpretationDraft
+from anthill.host.budget import BudgetLedger
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.policy import EffectivePolicy, HostPolicy, default_lab_host_policy, resolve_policy
 from anthill.host.structured import StructuredModel
@@ -25,6 +30,8 @@ async def interpret_request(
     host_policy: HostPolicy | None = None,
     model: StructuredModel | None = None,
     trace: DiagnosisTrace | None = None,
+    budget: BudgetLedger | None = None,
+    deadline: float | None = None,
 ) -> tuple[EffectivePolicy, TaskInterpretation, list[str], tuple[str, ...]]:
     r"""在确定性 draft 之上核定授权，必要时用 Scoping Agent 补齐调查线索。
 
@@ -74,12 +81,40 @@ async def interpret_request(
     gaps = tuple(gap for gap in gaps if gap is not InterpretationGap.NO_PROTOCOL_DOMAIN)
     proposal = None
     if model is not None and gaps:
+        call = "task-interpretation"
         try:
-            proposal = await propose_task_interpretation(
-                model, draft, gaps, policy.readable_devices,
-            )
-        except (ModelCallFailed, BudgetExceeded) as exc:
+            bound = model.token_bound
+            if budget is None or type(bound) is not int or bound <= 0:
+                raise BudgetExceeded("COST_BOUND_UNAVAILABLE")
+            remaining = None if deadline is None else deadline - time()
+            if remaining is not None and remaining <= 0:
+                raise ModelCallFailed("LLM_CASE_DEADLINE")
+            budget.reserve(call, {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: bound})
+            async with timeout(remaining):
+                proposal, tokens = await propose_task_interpretation(
+                    model, draft, gaps, policy.readable_devices, token_bound=bound,
+                )
+            if type(tokens) is int and 0 <= tokens <= bound:
+                budget.commit(call, {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: tokens})
+                if proposal is None:
+                    model_error = "INVALID_MODEL_OUTPUT"
+            else:
+                proposal = None
+                if tokens is not None:
+                    raise BudgetExceeded("COST_BOUND_EXCEEDED")
+                raise BudgetExceeded("USAGE_UNCERTAIN")
+        except ModelCallFailed as exc:
+            if exc.stage == "BEFORE_DISPATCH" and budget is not None and call in budget.reservations:
+                budget.release(call)
             model_error = str(exc)
+        except BudgetExceeded as exc:
+            model_error = str(exc)
+        except TimeoutError:
+            model_error = "LLM_CASE_DEADLINE"
+        except RuntimeError as exc:
+            if str(exc) != "PROVIDER_ERROR":
+                raise
+            model_error = "PROVIDER_ERROR"
         if proposal is not None and trace is not None:
             trace.record("scoping_proposal", proposal)
 

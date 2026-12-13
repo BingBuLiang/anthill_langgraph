@@ -101,8 +101,9 @@ async def propose_task_interpretation(
     draft: TaskInterpretationDraft,
     gaps: tuple[InterpretationGap, ...],
     readable_devices: frozenset[str],
-) -> TaskInterpretationProposal:
-    return await model.propose(
+    *, token_bound: int,
+) -> tuple[TaskInterpretationProposal | None, int | None]:
+    return await model.invoke_proposal(
         "diagnosis.scoping",
         _INTERPRET_TASK,
         {
@@ -112,6 +113,7 @@ async def propose_task_interpretation(
             "readable_devices": sorted(readable_devices),
         },
         TaskInterpretationProposal,
+        max_tokens=token_bound,
     )
 
 

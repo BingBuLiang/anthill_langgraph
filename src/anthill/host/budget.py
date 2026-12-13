@@ -1,18 +1,18 @@
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from uuid import uuid4
 from math import inf
-
-
-def wire_balance(value: int | float | None) -> int | None:
-    """Represent uncapped availability without emitting non-JSON Infinity."""
-    return None if value is None or value == inf else int(value)
+from uuid import uuid4
 
 from pydantic import JsonValue
 
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
+
+
+def wire_balance(value: int | float | None) -> int | None:
+    """Represent uncapped availability without emitting non-JSON Infinity."""
+    return None if value is None or value == inf else int(value)
 
 
 def reservation_key(case_id: str, request_id: str) -> str:
@@ -541,20 +541,28 @@ def release_collaboration(budget: BudgetLedger) -> None:
         set_protected_resources(budget, purpose, {})
 
 
-def reserve(tx, case_id: str, turn: str, token_bound: int | None) -> None:
+def reserve(
+    tx, case_id: str, turn: str, token_bound: int | None, reserve_calls: int = 0,
+) -> None:
     """Claim the entire authorized per-call ceiling before leaving the write transaction."""
     if type(token_bound) is not int or token_bound <= 0:
         raise BudgetExceeded("COST_BOUND_UNAVAILABLE")
     revision, ledger = tx.budget(case_id, "execution")
+    if ledger.available(BudgetResource.LLM_CALL) <= reserve_calls:
+        raise BudgetExceeded("BUDGET_EXHAUSTED")
     ledger.reserve(turn, {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: token_bound})
     tx.replace_budget(case_id, "execution", ledger, expected_revision=revision)
 
 
-def settle(tx, case_id: str, turn: str, tokens: int | None) -> None:
-    """Unknown usage remains reserved, never converted into a zero charge."""
+def settle(tx, case_id: str, turn: str, tokens: int | None, *, dispatched: bool = True) -> None:
+    """Release only proven pre-dispatch rejections; uncertain charges stay reserved."""
     revision, ledger = tx.budget(case_id, "execution")
-    if tokens is None:
+    if not dispatched:
+        ledger.release(turn)
+        tx.record(case_id, kind="not_dispatched", turn=turn)
+    elif tokens is None:
         tx.record(case_id, kind="usage_uncertain", turn=turn)
         return
-    ledger.commit(turn, {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: tokens})
+    else:
+        ledger.commit(turn, {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: tokens})
     tx.replace_budget(case_id, "execution", ledger, expected_revision=revision)

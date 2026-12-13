@@ -1,110 +1,115 @@
-"""P1B through the production SDK, Case admission, and SQLite journal."""
-
-import json
+"""Snapshot checks at model return and at read commit, including charged stale reads."""
 
 import pytest
-from test_runtime_p01 import (
-    READ_ROUTE,
-    SCOPING,
-    completion,
-    run_case,
-    tools_reply,
+from test_p2_material_visibility import READ, READ_POLICY, Replay
+from test_runtime_evaluation import CASE, diagnose
+from test_runtime_p2a import ABSTAIN, PROPOSE, finish
+
+from anthill.contracts.claims import ObjectRef
+from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.contracts.relations import RelationOrigin, TopologySource
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.network.capabilities import CapabilityRegistry
+from anthill.reasoning.epistemic_state import EpistemicState
+
+
+def advance_scope(store):
+    with store.transaction() as tx:
+        scope = tx.scope(CASE)
+        tx.replace_scope(scope.model_copy(update={"revision": scope.revision + 1}), scope.revision)
+
+
+@pytest.mark.parametrize(
+    ("changed", "error"),
+    [
+        ("case", "MODEL_CASE_CONTEXT_CHANGED"),
+        ("topology", "TOPOLOGY_CONTEXT_CHANGED"),
+        ("scope", "DIAGNOSIS_READ_SCOPE_CHANGED"),
+    ],
 )
-
-from gda_fixtures import sdk_feedback
-
-from anthill.contracts.enums import CaseStatus
-
-HYPOTHESIS = {
-    "ref": "local:h",
-    "mechanism": "Possible import filtering",
-    "rationale": "A bounded candidate",
-}
-
-def request_turn(request):
-    request = json.loads(request.content)
-    if "tools" not in request:
-        return None, {}
-    messages = request["messages"]
-    return json.loads(messages[-1]["content"]), sdk_feedback(messages)
-
-
-
-@pytest.mark.parametrize(("changed", "error"), [
-    ("case", "MODEL_CASE_CONTEXT_CHANGED"),
-    ("topology", "TOPOLOGY_CONTEXT_CHANGED"),
-])
 async def test_cognition_rejects_external_revision_then_uses_fresh_snapshot(
-    tmp_path, monkeypatch, changed, error,
+    tmp_path,
+    monkeypatch,
+    changed,
+    error,
 ):
-    from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-    from anthill.contracts.claims import ObjectRef
-    from anthill.contracts.relations import RelationOrigin, TopologySource
-
+    store = SQLiteDomainStore(tmp_path / "basis.db")
     rounds = 0
 
-    def provider(request):
+    def respond(ctx):
         nonlocal rounds
-        payload, receipts = request_turn(request)
-        if payload is None:
-            return completion(content=SCOPING)
         rounds += 1
+        items = ctx["workbench"]["feedback"]
         if rounds == 1:
-            with SQLiteDomainStore(tmp_path / "p01.db").transaction() as tx:
-                if changed == "case":
-                    before = tx.get("case:p01")
-                    tx.replace(before.advance(CaseStatus.RUNNING), before.revision)
-                else:
-                    before = tx.topology("case:p01")
-                    graph = before.model_copy(deep=True)
-                    graph.put_node(
-                        ObjectRef(object_type="DEVICE", identity={"device": "CE"}),
-                        TopologySource(origin=RelationOrigin.USER_REPORTED, refs=("report:fixture",)),
-                    )
-                    tx.replace_topology(before, graph)
-        if rounds <= 2:
-            if rounds == 2:
-                assert receipts["call-0"]["code"] == error
-                assert not payload["committed_hypothesis_refs"]
-            return tools_reply("propose_hypotheses", {"hypotheses": [HYPOTHESIS]})
-        assert rounds == 3 and receipts["call-0"]["committed"]
-        return tools_reply("abstain", {"reason": "No evidence for an independent conclusion."})
+            if changed == "scope":
+                advance_scope(store)
+            else:
+                with store.transaction() as tx:
+                    if changed == "case":
+                        before = tx.get(CASE)
+                        tx.replace(before.advance(CaseStatus.RUNNING), before.revision)
+                    else:
+                        before = tx.topology(CASE)
+                        graph = before.model_copy(deep=True)
+                        graph.put_node(
+                            ObjectRef(object_type="DEVICE", identity={"device": "EXAMPLE"}),
+                            TopologySource(
+                                origin=RelationOrigin.USER_REPORTED, refs=("report:fixture",)
+                            ),
+                        )
+                        tx.replace_topology(before, graph)
+            return [PROPOSE]
+        if rounds == 2:
+            assert items[0]["reason_code"] == error, items
+            with store.transaction(write=False) as tx:
+                assert not EpistemicState.from_events(
+                    CASE, tx.diagnosis_events(CASE)
+                ).hypothesis_refs
+            return [PROPOSE]
+        if rounds == 3:
+            assert items[0]["result"]["hypotheses"][0].endswith("@1")
+            return [ABSTAIN]
+        return [finish(items)]
 
-    result, _ = await run_case(tmp_path, monkeypatch, provider, first_action_batch=True)
-    assert result.status is CaseStatus.ABSTAINED, result.rendered_answer
-    [hypothesis] = result.context_pack.epistemic_state.hypotheses
-    assert len(hypothesis.revisions) == 1
-
+    result, _ = await diagnose(store, monkeypatch, respond)
+    assert result.status is CaseStatus.ABSTAINED and rounds == 4
+    with store.transaction(write=False) as tx:
+        log = tx.diagnosis_events(CASE)
+        assert len([e for e in log if e["kind"] == "cognition_committed"]) == 1
 
 
 async def test_read_commit_rechecks_scope_after_dispatch(tmp_path, monkeypatch):
-    from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
+    store = SQLiteDomainStore(tmp_path / "read.db")
 
-    append = DiagnosisTrace.append
-    dispatches = []
+    class ScopeRace(Replay):
+        async def request(self, path, payload=None):
+            response = await super().request(path, payload)
+            if self.reads:
+                advance_scope(store)
+            return response
 
-    def change_before_commit(self, kind, payload, **kwargs):
-        if kind == "diagnosis_read":
-            assert payload["adapter_calls"] == payload["physical_reads"] == 1
-            with self.store.transaction() as tx:
-                scope = tx.scope(self.case_id)
-                tx.replace_scope(scope.model_copy(update={"revision": scope.revision + 1}), scope.revision)
-            dispatches.append(payload["observation_id"])
-        return append(self, kind, payload, **kwargs)
+    replay = ScopeRace()
 
-    monkeypatch.setattr(DiagnosisTrace, "append", change_before_commit)
+    def respond(ctx):
+        items = ctx["workbench"]["feedback"]
+        if not items:
+            return [READ]
+        if items[0]["name"] == "read_cli":
+            assert "DIAGNOSIS_READ_SCOPE_CHANGED" in str(items)
+            return [ABSTAIN]
+        return [finish(items)]
 
-    def provider(request):
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        return tools_reply("read_network", READ_ROUTE)
-
-    result, store = await run_case(tmp_path, monkeypatch, provider)
-    assert len(dispatches) == 1
-    assert "DIAGNOSIS_READ_SCOPE_CHANGED" in json.dumps(result.diagnosis_trace)
+    result, _ = await diagnose(
+        store,
+        monkeypatch,
+        respond,
+        environment=replay.environment(),
+        host_policy=READ_POLICY,
+        capabilities=CapabilityRegistry(()),
+        allow_model_raw_output=True,
+    )
+    assert replay.reads == 1 and result.status is CaseStatus.ABSTAINED
     with store.transaction(write=False) as tx:
-        assert tx.scope(result.case_id).revision == 1
-        assert tx.observations(result.case_id) == ()
-        assert not tx.evidence(result.case_id)
-        assert not tx.topology(result.case_id).nodes
+        assert tx.scope(CASE).revision == 1
+        assert not tx.observations(CASE) and not tx.evidence(CASE) and not tx.topology(CASE).nodes
+        assert tx.budget(CASE, "execution")[1].used[BudgetResource.NETWORK_READ] == 1

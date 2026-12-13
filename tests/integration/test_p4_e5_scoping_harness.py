@@ -1,121 +1,81 @@
-"""E5 wire contracts through the production Scoping SDK, Host and SQLite."""
-import json
+"""Native Scoping boundary without retired structural write or transport contracts."""
+
+from collections import Counter
 
 import pytest
+from test_p30_nested_resource_budget import READ, SCOPE, ReadEnvironment, delegate
+from test_runtime_evaluation import CASE, GDA, WAIT, diagnose
 
-from anthill.host.scoping_budget import ScopingLimits
-from anthill.contracts.network import READ_CLI
-from test_p4_e4_knowledge_handoff import DEVICES, exercise, replay, view
-from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
-
-def _interpret():
-    return completion(content={
-        "goal": {"symptoms": [{"symptom_id": "s1", "description": "VRRP dual-master on Vlanif120.",
-                               "object_hints": list(DEVICES)}]},
-        "seed_hints": list(DEVICES),
-    })
-
-
-def _unknown(question):
-    return {"kind": "PHYSICAL_ADJACENCY", "question": question}
-
-
-async def exercise_delegated(tmp_path, monkeypatch, provider, *, max_calls=7):
-    requested = False
-    failures = []
-
-    def guarded(request):
-        nonlocal requested
-        wire = json.loads(request.content)
-        if "tools" in wire and not wire["messages"][0]["content"].startswith("# Scoping Agent"):
-            if requested:
-                return tools_reply("abstain", {"reason": "The requested structure remains open."})
-            requested = True
-            return tools_reply("delegate_scoping", {
-                "question": "Which interface is attached?",
-                "purpose": "Report the observed neighborhood and any open issues.",
-                "focus_devices": [DEVICES[0]],
-            })
-        try:
-            return provider(request)
-        except Exception as exc:
-            failures.append(exc)
-            raise
-
-    result = await run_case(
-        tmp_path, monkeypatch, guarded, devices=DEVICES, operations={READ_CLI},
-        delegated_scoping_limits=ScopingLimits(max_calls=max_calls, case_reserve=(), parent_reserve=()),
-    )
-    if failures:
-        raise failures[0]
-    return result
+RETIRED_TOOLS = (("record_lead", {"statement": "Check the other side."}),
+                 ("record_unknown", {"question": "Which interface is connected?"}))
 
 
 @pytest.mark.parametrize("delegated", [False, True])
 async def test_sdk_and_host_exclude_both_legacy_writes(tmp_path, monkeypatch, delegated):
-    physical = replay(monkeypatch)
-    attempted = [("record_lead", {"statement": "Check the other side.", "basis_refs": ["ev:fixture"]}),
-                 ("record_unknown", _unknown("Which interface is connected?"))]
-    rounds = 0
+    store = SQLiteDomainStore(tmp_path / "tools.db")
+    menus = []
+    env = ReadEnvironment()
+    turns = Counter()
 
-    def provider(request):
-        nonlocal rounds
-        payload = view(request)
-        if payload is None:
-            return _interpret()
-        rounds += 1
-        wire = json.loads(request.content)
-        assert not any(name in wire["messages"][0]["content"] for name, _ in attempted)
-        tools = {row["function"]["name"] for row in wire["tools"]}
-        if rounds == 1:
-            assert tools == {"observe", "look", "explore", "learn", "structure_update", "report" if delegated else "handoff"}
-        if rounds <= len(attempted):
-            return tools_reply(*attempted[rounds - 1])
-        return (tools_reply("report", {"answer_status": "UNANSWERED"}) if delegated
-                else tools_reply("handoff", {"handoff_readiness": "PARTIAL"}))
+    def respond(ctx):
+        capability = ctx["capability"]
+        turns[capability] += 1
+        if capability == SCOPE:
+            if turns[capability] == 1:
+                return RETIRED_TOOLS
+            if delegated:
+                return [("report", {"content": "The attachment remains unverified."})]
+            return [("handoff", {"receiver": GDA, "content": "No structure was written."})]
+        if delegated and turns[capability] == 1:
+            return [delegate(SCOPE), WAIT]
+        return [WAIT]
 
-    run = exercise_delegated if delegated else exercise
-    result, store = await run(tmp_path, monkeypatch, provider)
-    assert rounds >= 2 and not physical
-    rejected = [row for row in events(result, "scoping_tool_result") if row["status"] == "REJECTED"]
-    assert [row["code"] for row in rejected] == ["TOOL_NOT_EXPOSED", "TOOL_NOT_EXPOSED"]
-    assert not events(result, "scoping_topology_committed")
-    with store.transaction(write=False) as tx:
-        assert not tx.topology(result.case_id).nodes
-
-
-async def test_confirmed_structured_material_alone_supports_partial(tmp_path, monkeypatch):
-    rounds = []
-
-    def provider(request):
-        payload = view(request)
-        if payload is None:
-            return completion(content=SCOPING)
-        rounds.append(payload)
-        if len(rounds) == 1:
-            return tools_reply("read_network", {
-                "device": "CE", "operation": "READ_BGP_PEER_STATUS", "purpose": "Inspect local peers.",
-                "scope": {"vrf": "default", "afi_safi": "ipv4"},
-            })
-        fact = next(row for row in payload["context_pack"]["evidence_summary"]
-                    if row.get("fact", {}).get("peer_count") == 0)
-        return tools_reply("handoff", {"handoff_readiness": "SUFFICIENT", "network_context": [{
-            "statement": "The local peer enumeration reports zero peers.",
-            "epistemic_status": "OBSERVED", "source_refs": [fact["evidence_id"]],
-        }]})
-
-    result, store = await run_case(
-        tmp_path, monkeypatch, provider, operations={"READ_BGP_PEER_STATUS"}, scoping_only=True,
-        bgp_summary={"vrfName": "default", "totalPeers": 0, "displayedPeers": 0, "as": 65000,
-                     "routerId": "192.0.2.5", "peers": {}},
-        scoping_limits=ScopingLimits(max_calls=3, max_raw_bytes=0, case_reserve=()),
+    await diagnose(
+        store, monkeypatch, respond, menus=menus, root=GDA if delegated else SCOPE,
+        environment=env,
     )
-    assert len(rounds) == 2
-    assert any(row.get("fact", {}).get("peer_count") == 0 and row.get("active")
-               for row in rounds[-1]["context_pack"]["evidence_summary"])
-    assert not events(result, "evidence_window_delivered") and not events(result, "scoping_topology_committed")
+    assert menus and all({"request", "report", "inform", "handoff", "cancel", "wait"} <= menu
+                         for menu in menus)
+    assert all(not {name for name, _ in RETIRED_TOOLS} & menu for menu in menus)
+    assert not env.backend.calls and turns[SCOPE] == 2
     with store.transaction(write=False) as tx:
-        [handoff] = tx.scoping_results(result.case_id)
-        assert handoff.outcome == "PARTIAL" and handoff.local_payload.handoff_readiness == "SUFFICIENT"
-        assert handoff.evidence_refs and not handoff.topology_refs
+        actions = [e for e in tx.diagnosis_events(CASE)
+                   if e["kind"] == "action" and e["name"] in dict(RETIRED_TOOLS)]
+        assert len(actions) == 2
+        assert all(e["outcome"] == "REJECTED" and e["reason_code"] == "INVALID_ACTION"
+                   for e in actions)
+        assert not tx.topology(CASE).edges
+
+
+async def test_confirmed_structured_material_supports_handoff_without_raw(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "state.db")
+    env = ReadEnvironment()
+    calls = Counter()
+    pin = None
+
+    def respond(ctx):
+        nonlocal pin
+        capability = ctx["capability"]
+        calls[capability] += 1
+        if capability == SCOPE:
+            if calls[capability] == 1:
+                return [READ]
+            pin = next(item["version_ref"] for item in ctx["workbench"]["evidence_summary"]
+                       if "version_ref" in item)
+            return [("handoff", {
+                "receiver": GDA, "content": "One local adjacency was observed.",
+                "references": [pin],
+            })]
+        if calls[capability] == 1:
+            assert ctx["events"][0]["message"]["references"] == [pin]
+        return [WAIT]
+
+    await diagnose(store, monkeypatch, respond, root=SCOPE, environment=env)
+    assert len(env.backend.calls) == 1 and pin is not None
+    with store.transaction(write=False) as tx:
+        assert not tx.spans(CASE)
+        assert tx.handoff_count(CASE) == 1
+        assert any(pin in e.get("refs", ()) for e in tx.diagnosis_events(CASE)
+                   if e["kind"] == "material_delivered")

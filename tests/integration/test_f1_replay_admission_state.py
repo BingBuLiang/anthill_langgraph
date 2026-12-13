@@ -1,60 +1,61 @@
-"""Check that a forged span leaves the new cognition journal and material untouched."""
+"""Rejected citations leave all domain truth unchanged, not just the Case status."""
 
-import json
-import sqlite3
+from collections import Counter
 
-from test_runtime_p01 import READ_ROUTE, SCOPING, completion, events, run_case, tools_reply
+from test_runtime_evaluation import CASE, GDA, WAIT, diagnose
 
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
 async def test_rejected_span_does_not_commit_domain_delta(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "atomic.db")
+    counts = Counter()
     snapshots = []
-    payloads = []
-    tables = ("cases", "scopes", "topology_nodes", "topology_edges", "observations",
-              "evidence", "topology_nodes", "topology_edges", "evidence_spans")
 
     def snapshot():
-        with sqlite3.connect(tmp_path / "p01.db") as connection:
-            return {table: sorted(connection.execute(f"SELECT * FROM {table}"))
-                    for table in tables}
+        with store.transaction(write=False) as tx:
+            return (
+                tx.get(CASE),
+                tx.scope(CASE),
+                tx.topology(CASE),
+                tx.observations(CASE),
+                tx.evidence(CASE),
+                tx.spans(CASE),
+                tx.budget(CASE, "execution")[1].reservations,
+                tuple(e for e in tx.diagnosis_events(CASE) if e["kind"] == "cognition_committed"),
+            )
 
-    def provider(request):
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content=SCOPING)
-        payloads.append(json.loads(wire["messages"][-1]["content"]))
-        if len(payloads) == 1:
+    def respond(ctx):
+        assert ctx["capability"] == GDA
+        counts[GDA] += 1
+        if counts[GDA] == 1:
             snapshots.append(snapshot())
-            return tools_reply("hypothesize", {"hypotheses": [
-                {"mechanism": "A local interface setting might suppress the route.",
-                 "rationale": "Inspect the local route.", "fault_targets": ["CE"]},
-                {"mechanism": "A different setting might suppress the route.",
-                 "rationale": "Test an uncommitted reference.", "fault_targets": ["CE"],
-                 "grounds": ["span:synthetic-not-committed"]},
-            ]})
-        if len(payloads) == 2:
+            ordinary = {
+                "mechanism": "The fixture has an unknown state.",
+                "rationale": "Check the state.",
+                "fault_targets": ["EXAMPLE"],
+            }
+            return [
+                (
+                    "propose_hypotheses",
+                    {
+                        "hypotheses": [
+                            ordinary,
+                            ordinary | {"basis_refs": ["span:synthetic-not-committed"]},
+                        ]
+                    },
+                )
+            ]
+        if counts[GDA] == 2:
             snapshots.append(snapshot())
-            return tools_reply("read_network", READ_ROUTE)
-        return tools_reply("abstain", {"reason": "The new read confirms only the local route."})
+            [feedback] = ctx["workbench"]["feedback"]
+            assert feedback["outcome"] == "REJECTED", feedback
+            assert not ctx["workbench"]["cognition"].get("hypotheses")
+        return [WAIT]
 
-    result, store = await run_case(tmp_path, monkeypatch, provider)
-    assert result.status is CaseStatus.ABSTAINED
-    assert len(snapshots) == 2 and snapshots[0] == snapshots[1]
-    assert not events(result, "cognition_committed") and not result.context_pack.cognition_graph["nodes"]
-    [rejected] = events(result, "diagnosis_turn_rejected")
-    issue = rejected["admission_issue"]
-    assert issue["code"] == "EVIDENCE_SPAN_NOT_FOUND" and not issue["committed"]
-    assert issue["field_path"] == "hypotheses[1].basis_refs[0]"
-    assert issue["invalid_refs"] == ["span:synthetic-not-committed"]
-    feedback = payloads[1]["admission_feedback"]
-    assert {key: feedback[key] for key in issue} == issue
-    assert not feedback["committed_hypothesis_refs"]
-    with store.transaction(write=False) as tx:
-        [observation] = tx.observations(result.case_id)
-        assert observation.operation == "READ_BGP_ROUTE"
-        _, budget = tx.budget(result.case_id, "VERIFICATION")
-        assert budget.used[BudgetResource.NETWORK_READ] == 1
-        assert not budget.reservations
-        assert [row["payload"] for row in tx.diagnosis_events(result.case_id)
-                if row["kind"] == "diagnosis_turn_rejected"] == [rejected]
+    result, _ = await diagnose(store, monkeypatch, respond)
+    # The current call reservation is a separate real execution fact.
+    assert [snap[:6] + snap[7:] for snap in snapshots][0] == [
+        snap[:6] + snap[7:] for snap in snapshots
+    ][1]
+    assert result.diagnosis_result is None

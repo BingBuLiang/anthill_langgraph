@@ -1,65 +1,66 @@
-"""Verify literal no-match feedback, archive reuse and metering on the SDK."""
+"""Literal archive search cannot prove absence or charge the same verified no-match scan twice."""
 
-import json
+from datetime import UTC, datetime
 
-import test_runtime_p01 as runtime_fixture
-from test_r1_multihop_integration import COMMAND, SEED, _environment, _observe
-from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
+from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.contracts.network import ReadRequest
+from anthill.contracts.observations import ObservationRecord, RawOutputRef
+from anthill.host.policy import HostPolicy
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.network.frr import READ_LLDP_NEIGHBORS
 
-from anthill.workbench.projection import material_ranges
-from anthill.host.scoping_budget import ScopingLimits
-from anthill.contracts.network import READ_CLI
+from test_runtime_evaluation import CASE, WAIT, diagnose
 
 
-async def test_gda_reuses_zero_text_matches_without_advancing_progress(tmp_path, monkeypatch):
-    raw = "S* 0.0.0.0/0 [1/0] via 192.0.2.1\nS 114.0.0.0/8 [1/0] via 192.0.2.2\n"
-    monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: _environment({SEED: raw}))
-    gda_turn = 0
-    observation_id = None
-    sdk_requests = []
+async def test_gda_reuses_confirmed_zero_text_matches_without_creating_a_citation(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "literal.db")
+    raw = b"One directory entry contains a blue folder.\n"
+    observation = "obs:fixture"
+    query = ("search_evidence", {"observation_ids": [observation], "query": "purple"})
+    feedbacks = []
+    turn = 0
 
-    def provider(request):
-        nonlocal gda_turn, observation_id
-        wire = json.loads(request.content)
-        if "tools" not in wire:
-            return completion(content={**SCOPING, "seed_hints": [SEED]})
-        payload = json.loads(wire["messages"][-1]["content"])
-        sdk_requests.append(wire)
-        if wire["messages"][0]["content"].startswith("# Scoping Agent"):
-            if not material_ranges(payload):
-                return tools_reply(*_observe(SEED))
-            return tools_reply("handoff", {"sufficiency": "PARTIAL", "summary": "Local route table captured."})
-        gda_turn += 1
-        if gda_turn == 1:
-            [look] = [tool["function"] for tool in wire["tools"] if tool["function"]["name"] == "look"]
-            assert "literal text" in look["description"] and "defaults" in look["description"]
-            [window] = material_ranges(payload)
-            assert window["command"] == COMMAND and window["text"] == raw
-            observation_id = window["ref"]
-        else:
-            feedback = payload["context_pack"]["evidence_access_feedback"]
-            assert feedback["status"] == ("OK" if gda_turn == 2 else "REUSED_QUERY")
-            assert feedback["matching"] == "literal" and feedback["matches"] == []
-            assert feedback["scanned_range"] == [0, len(raw)]
-            assert "does not exclude semantically applicable" in feedback["meaning"]
-            assert not feedback["new_knowledge"]
-        if gda_turn <= 4:
-            return tools_reply("look", {"request": {"operation": "search", "query": "114.114",
-                                                    "observation_ids": [observation_id]}})
-        assert not payload["required_stop"]
-        return tools_reply("respond", {"decision": "abstain", "summary": "Forwarding remains unverified."})
+    def respond(context):
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            req = ReadRequest(
+                request_id="fixture-source", case_id=CASE, device="EXAMPLE",
+                operation=READ_LLDP_NEIGHBORS,
+            )
+            record = ObservationRecord(
+                observation_id=observation, request_id=req.request_id, case_id=CASE,
+                device=req.device, operation=req.operation, request=req,
+                status="SUCCEEDED", raw_archive_status="AVAILABLE", collected_at=datetime.now(UTC),
+                raw_output_refs=(RawOutputRef(
+                    stream="stdout", digest=store.raw_outputs(CASE).put(raw), captured_bytes=len(raw),
+                    capture_complete=True,
+                ),),
+            )
+            with store.transaction() as tx:
+                tx.append_observation(record)
+        elif turn < 5:
+            [event] = context["workbench"]["feedback"]
+            assert event["outcome"] == "EXECUTED", event
+            page = event["result"]
+            assert page["matching"] == "literal" and not page["match_locations"]
+            assert page["scanned_range"] == [0, len(raw)]
+            assert not page.get("material_ref") and not page.get("next_cursor")
+            feedbacks.append(page)
+        return [query] if turn <= 3 else [WAIT]
 
-    result, _ = await run_case(
-        tmp_path, monkeypatch, provider, operations={READ_CLI}, devices=(SEED,),
-        question=f"Can {SEED} reach 114.114.114.114?",
-        scoping_limits=ScopingLimits(max_calls=4, case_reserve=()), first_action_batch=True,
+    result, _ = await diagnose(
+        store, monkeypatch, respond, allow_model_raw_output=True,
+        host_policy=HostPolicy(readable_devices=frozenset({"EXAMPLE"}),
+                               allowed_operations=frozenset({READ_LLDP_NEIGHBORS})),
     )
-    (tmp_path / "sdk.json").write_text(json.dumps(sdk_requests))
-    assert gda_turn == 5 and result.diagnostic_decision == "abstain"
-    searches = [row for row in events(result, "evidence_access") if row["operation"] == "search"]
-    assert [row["backend_executed"] for row in searches] == [True, False, False, False]
-    assert [row["usage"].get("ARCHIVE_SCAN_BYTES", 0) for row in searches] == [len(raw), 0, 0, 0]
-    assert all(row["usage"]["EVIDENCE_ACCESS"] == 1 and not row["windows"] for row in searches)
-    assert not any(row["operation"] == "search" for row in events(result, "evidence_feedback_revalidated"))
-    assert len([row for row in events(result, "evidence_window_delivered")
-                if row["actor"].startswith("diagnosis.general:")]) == 1
+    assert result.status is CaseStatus.STOPPED and result.diagnosis_result is None
+    assert len(feedbacks) == 3
+    with store.transaction(write=False) as tx:
+        _, ledger = tx.budget(CASE, "execution")
+        assert ledger.used[BudgetResource.EVIDENCE_ACCESS] == 3
+        assert ledger.used[BudgetResource.ARCHIVE_SCAN_BYTES] == len(raw)
+        assert ledger.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
+        assert not tx.spans(CASE)
+        assert not any(e["kind"] == "material_delivered" and e["refs"]
+                       for e in tx.diagnosis_events(CASE))

@@ -16,17 +16,21 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from anthill.entrypoints.interpretation import draft_interpretation
-from anthill.host.task_constraints import UserTaskConstraints
-from anthill.host.policy import default_lab_host_policy, resolve_policy
-from anthill.host.scope import initialize_scope
-from anthill.contracts.case import DiagnosisGoal, SymptomType, TaskContract
-from anthill.contracts.errors import TaskInterpretationError
-from anthill.contracts.scopes import ScopeReadiness
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.agents.scoping.merge import (
-    TaskInterpretationProposal, SymptomTypeAssignment, merge_interpretation,
+    SymptomTypeAssignment,
+    TaskInterpretationProposal,
+    merge_interpretation,
 )
+from anthill.contracts.case import DiagnosisGoal, SymptomType, TaskContract
+from anthill.contracts.enums import BudgetResource
+from anthill.contracts.errors import TaskInterpretationError
+from anthill.contracts.scopes import ScopeReadiness
+from anthill.entrypoints.interpretation import draft_interpretation
+from anthill.host.budget import BudgetLedger
+from anthill.host.policy import default_lab_host_policy, resolve_policy
+from anthill.host.scope import initialize_scope
+from anthill.host.task_constraints import UserTaskConstraints
 
 _EXAMPLES = Path(__file__).resolve().parents[3] / "examples"
 _BGP_NODES = ("CLIENT", "CE", "ISP", "ORIGIN", "SERVER")
@@ -261,9 +265,9 @@ def test_agent_constraint_conflicting_with_requested_device_fails_closed():
 async def test_application_applies_model_constraint_and_rejects_unverified_source():
     from types import SimpleNamespace
 
-    from anthill.host.task_admission import interpret_request
     from anthill.contracts.commands import StartDiagnosisCommand
     from anthill.contracts.errors import ContractViolation
+    from anthill.host.task_admission import interpret_request
     from anthill.network.capabilities import containerlab_capabilities
 
     text = "Destination unreachable from CE; keep ISP untouched."
@@ -273,19 +277,24 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
         adapter=lambda: SimpleNamespace(device_platforms={}),
     )
     class Agent:
-        async def propose(self, role, instructions, payload, schema):
-            return self.proposal
+        token_bound = 1000
+
+        async def invoke_proposal(self, role, instructions, payload, schema, *, max_tokens):
+            assert max_tokens == self.token_bound
+            return self.proposal, 10
     agent = Agent()
     agent.proposal = TaskInterpretationProposal(requested_constraints=UserTaskConstraints())
     with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
-        await interpret_request(command, draft_interpretation(text), session=session, model=agent,
-                             capabilities=containerlab_capabilities())
+        await interpret_request(
+            command, draft_interpretation(text), session=session, model=agent, budget=_meter(),
+            capabilities=containerlab_capabilities(),
+        )
     agent.proposal = TaskInterpretationProposal(
         requested_constraints=_requested(denied_read=("ISP",)),
         constraint_source_quotes=("keep ISP untouched",),
     )
     policy, interpretation, notes, _ = await interpret_request(
-        command, draft_interpretation(text), session=session, model=agent,
+        command, draft_interpretation(text), session=session, model=agent, budget=_meter(),
         capabilities=containerlab_capabilities(),
     )
     assert policy.readable_devices == frozenset({"CE"})
@@ -296,7 +305,7 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
     )
     with pytest.raises(ContractViolation, match="CONSTRAINT_SOURCE_UNVERIFIED"):
         await interpret_request(
-            command, draft_interpretation(text), session=session, model=agent,
+            command, draft_interpretation(text), session=session, model=agent, budget=_meter(),
             capabilities=containerlab_capabilities(),
         )
     agent.proposal = TaskInterpretationProposal(
@@ -304,13 +313,13 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
     )
     with pytest.raises(ContractViolation, match="CONSTRAINT_SOURCE_UNVERIFIED"):
         await interpret_request(
-            command, draft_interpretation(text), session=session, model=agent,
+            command, draft_interpretation(text), session=session, model=agent, budget=_meter(),
             capabilities=containerlab_capabilities(),
         )
     text = "Destination unreachable."
     explicit = command.model_copy(update={"question": text, "requested_read_devices": {"ISP"}})
     policy, interpretation, _, _ = await interpret_request(
-        explicit, draft_interpretation(text), session=session, model=agent,
+        explicit, draft_interpretation(text), session=session, model=agent, budget=_meter(),
         capabilities=containerlab_capabilities(),
     )
     assert policy.readable_devices == frozenset({"ISP"})
@@ -318,7 +327,7 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
     agent.proposal = TaskInterpretationProposal(requested_constraints=_requested(requested=("CE",)))
     with pytest.raises(ContractViolation, match="CONSTRAINT_SOURCE_UNVERIFIED"):
         await interpret_request(
-            explicit, draft_interpretation(text), session=session, model=agent,
+            explicit, draft_interpretation(text), session=session, model=agent, budget=_meter(),
             capabilities=containerlab_capabilities(),
         )
     text = "Destination is unreachable; do not look for faults on any box."
@@ -329,7 +338,7 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
         agent.proposal = proposal
         with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
             await interpret_request(
-                command, draft_interpretation(text), session=session, model=agent,
+                command, draft_interpretation(text), session=session, model=agent, budget=_meter(),
                 capabilities=containerlab_capabilities(),
             )
 
@@ -366,9 +375,9 @@ def test_each_restriction_in_multiple_constraint_example_is_unresolved():
 async def test_unresolved_constraints_cannot_be_cleared_by_candidates(text, quotes):
     from types import SimpleNamespace
 
-    from anthill.host.task_admission import interpret_request
     from anthill.contracts.commands import StartDiagnosisCommand
     from anthill.contracts.errors import ContractViolation
+    from anthill.host.task_admission import interpret_request
     from anthill.network.capabilities import containerlab_capabilities
 
     draft = draft_interpretation(text)
@@ -379,8 +388,11 @@ async def test_unresolved_constraints_cannot_be_cleared_by_candidates(text, quot
     )
 
     class Agent:
-        async def propose(self, role, instructions, payload, schema):
-            return proposal
+        token_bound = 1000
+
+        async def invoke_proposal(self, role, instructions, payload, schema, *, max_tokens):
+            assert max_tokens == self.token_bound
+            return proposal, 10
 
     command = StartDiagnosisCommand(case_id="case:1", scenario_id="s", question=text)
     session = SimpleNamespace(
@@ -389,7 +401,8 @@ async def test_unresolved_constraints_cannot_be_cleared_by_candidates(text, quot
     )
     with pytest.raises(ContractViolation, match="CONSTRAINT_UNRESOLVED"):
         await interpret_request(
-            command, draft, session=session, capabilities=containerlab_capabilities(), model=Agent(),
+            command, draft, session=session, capabilities=containerlab_capabilities(),
+            model=Agent(), budget=_meter(),
         )
 
 
@@ -406,10 +419,10 @@ async def test_initial_constraints_remain_separate_from_observation_authority(
 ):
     from types import SimpleNamespace
 
-    from anthill.host.task_admission import interpret_request
-    from anthill.host.policy import HostPolicy
     from anthill.contracts.commands import StartDiagnosisCommand
     from anthill.contracts.errors import ContractViolation
+    from anthill.host.policy import HostPolicy
+    from anthill.host.task_admission import interpret_request
     from anthill.network.capabilities import containerlab_capabilities
 
     clause = {
@@ -431,25 +444,30 @@ async def test_initial_constraints_remain_separate_from_observation_authority(
         )
 
     class Agent:
-        async def propose(self, role, instructions, payload, schema):
+        token_bound = 1000
+
+        async def invoke_proposal(self, role, instructions, payload, schema, *, max_tokens):
+            assert max_tokens == self.token_bound
             if mode == "ambiguous":
-                return TaskInterpretationProposal(unresolved_constraint_quotes=(clause,))
+                return TaskInterpretationProposal(unresolved_constraint_quotes=(clause,)), 10
             return TaskInterpretationProposal(
                 requested_constraints=UserTaskConstraints(
                     denied_read_devices={"ISP"} if mode == "no_read" else frozenset(),
                     excluded_fault_targets=frozenset() if mode == "no_read" else {"ISP"},
                 ),
                 constraint_source_quotes=(clause,),
-            )
+            ), 10
 
     session = SimpleNamespace(
         topology=SimpleNamespace(devices=("CE", "ISP"), device_capabilities={}),
         adapter=lambda: SimpleNamespace(device_platforms={}),
     )
     kwargs = {
-        "session": session, "capabilities": containerlab_capabilities(), "model": Agent(),
+        "session": session, "capabilities": containerlab_capabilities(),
+        "model": Agent(), "budget": _meter(),
         "host_policy": HostPolicy(
-            readable_devices={"CE"} if mode == "one_side" else {"CE", "ISP"}, allowed_operations={"READ_CLI"},
+            readable_devices={"CE"} if mode == "one_side" else {"CE", "ISP"},
+            allowed_operations={"READ_CLI"},
         ),
     }
     draft = draft_interpretation(command.question)
@@ -467,12 +485,18 @@ def test_merge_still_refuses_a_task_without_a_goal() -> None:
     draft = draft_interpretation("Output format: fault-node;fault-reason.")
 
     with pytest.raises(TaskInterpretationError, match="NO_SYMPTOM"):
-        merge_interpretation(draft, TaskInterpretationProposal(), gaps=(InterpretationGap.NO_SYMPTOM,))
+        merge_interpretation(
+            draft, TaskInterpretationProposal(), gaps=(InterpretationGap.NO_SYMPTOM,),
+        )
 
 
 def test_proposal_has_no_authorization_fields() -> None:
     with pytest.raises(ValidationError, match="readable_devices"):
         TaskInterpretationProposal.model_validate({"readable_devices": ["RR1"]})
+
+
+def _meter():
+    return BudgetLedger({BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: 1000})
 
 
 def _requested(

@@ -335,7 +335,14 @@ class InvestigationScope(StrictModel):
         return frozenset(target.device for target in self.targets)
 
 
-class ScopeExpansionRequest(StrictModel):
+class ScopeExpansionProposal(StrictModel):
+    """Investigative suggestions only; trusted task/revision binding is a Host concern."""
+    proposed_targets: tuple[InvestigationTarget, ...] = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    supporting_evidence_refs: tuple[str, ...] = ()
+
+
+class ScopeExpansionRequest(ScopeExpansionProposal):
     r"""Agent 请求修订调查范围 $\rho_t\to\rho_{t+1}$；Host 决定是否接受。
 
     **显式基线版本**
@@ -365,6 +372,3 @@ class ScopeExpansionRequest(StrictModel):
     case_id: str = Field(min_length=1)
     current_scope_ref: str = Field(min_length=1)
     base_revision: int = Field(strict=True, ge=0)
-    proposed_targets: tuple[InvestigationTarget, ...] = Field(min_length=1)
-    rationale: str = Field(min_length=1)
-    supporting_evidence_refs: tuple[str, ...] = ()

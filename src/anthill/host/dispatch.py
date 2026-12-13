@@ -1,32 +1,45 @@
 """Atomic execution and task ownership. No model or external I/O in these transactions."""
 
+from re import fullmatch
 from secrets import token_urlsafe
 from time import time
 
+from pydantic import ValidationError
+
 from anthill.communication.messages import PARAMETERS, resolve_receiver
 from anthill.contracts.enums import CaseStatus
-from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.contracts.errors import (
+    BudgetExceeded,
+    ContractViolation,
+    DomainError,
+    PermissionDenied,
+)
 from anthill.host.budget import BudgetLedger
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import native_action
+from anthill.host.validation import validation_detail
 
 
-def _create(tx, case_id, capability, limits):
+def _create(tx, case_id, definition, limits, *, initial=False):
     handle = "i:" + token_urlsafe(9)
-    deadline = limits["deadline"]
+    bounds = definition.initial_limits if initial else definition.delegated_limits
+    seconds = min(definition.max_seconds, bounds.get("seconds", definition.max_seconds))
     if limits.get("instance_seconds") is not None:
-        deadline = min(deadline, time() + limits["instance_seconds"])
-    tx.add_instance(case_id, handle, capability, deadline)
+        seconds = min(seconds, limits["instance_seconds"])
+    tx.add_instance(
+        case_id, handle, definition.definition_id, min(time() + seconds, limits["deadline"]),
+        limits=bounds, fingerprint=definition.configuration_fingerprint,
+    )
     return handle
 
 
-def start(tx, case_id, root, roles, authorize, limits, quotas):
+def start(tx, case_id, root, roles, authorize, limits, quotas, *, budget=None):
     """Bind the existing Case and its authorized execution ledger once."""
     case = tx.get(case_id)
     owner, _ = tx.execution(case_id)
     if owner:
         return owner
-    roles.get(root)
+    definition = roles.get(root)
     if case.status != CaseStatus.CREATED or not authorize(tx, case_id, None, "start", root):
         raise ContractViolation("INVALID_ROOT")
     if type(limits.get("max_handoffs")) is not int or limits["max_handoffs"] < 0:
@@ -35,10 +48,10 @@ def start(tx, case_id, root, roles, authorize, limits, quotas):
         "inbox_capacity" in limits and limits["inbox_capacity"] < 1
     ):
         raise ContractViolation("INVALID_LIMITS")
-    actor = _create(tx, case_id, root, limits)
+    actor = _create(tx, case_id, definition, limits, initial=True)
     tx.replace(case.advance(CaseStatus.RUNNING), case.revision)
     tx.initialize_execution(case_id, actor, limits)
-    tx.create_budget(case_id, "execution", BudgetLedger(quotas))
+    tx.create_budget(case_id, "execution", budget if budget is not None else BudgetLedger(quotas))
     tx.record(case_id, kind="started", actor=actor)
     return actor
 
@@ -130,7 +143,37 @@ def _cancel(tx, case_id, actor, ref, authorize):
     return {"request_id": ref}
 
 
-def _send(tx, case_id, actor, name, args, roles, authorize, resolve, turn):
+def _pins(tx, case_id, actor, args, resolve):
+    pins = []
+    for ref in args.get("references", ()):
+        pin = resolve(tx, case_id, actor, ref)
+        if not isinstance(pin, str) or not pin:
+            raise ValueError("REFERENCE_DENIED")
+        pins.append(pin)
+    return pins
+
+
+def _finish(tx, case_id, actor, args, identity, admit_finish, authorize, resolve):
+    """A single BEGIN IMMEDIATE snapshot covers admission and finalization."""
+    owner, limits = tx.execution(case_id)
+    if owner != actor or admit_finish is None or not authorize(tx, case_id, actor, "finish", actor):
+        raise ValueError("POLICY_DENIED")
+    pins = _pins(tx, case_id, actor, args, resolve)
+    basis = tx.changes
+    result = admit_finish(tx, case_id, actor, args["content"], pins, identity)
+    if tx.changes != basis or tx.execution(case_id)[0] != actor:
+        raise ContractViolation("ADMISSION_CHANGED")
+    if result is None:
+        raise ContractViolation("ADMISSION_REJECTED")
+    if time() >= min(limits["deadline"], tx.instances(case_id)[actor]["deadline"]):
+        raise ContractViolation("DEADLINE_REACHED")
+    tx.complete(case_id, actor, result, identity)
+    if not tx.change_status(case_id, actor, "RUNNING", "DONE"):
+        raise ContractViolation("INACTIVE_TURN")
+    return {}
+
+
+def _send(tx, case_id, actor, name, args, roles, authorize, resolve, turn, validate_report):
     owner, limits = tx.execution(case_id)
     instances, relations = tx.instances(case_id), tx.relations(case_id)
     path = lineage(owner, instances, relations, actor)
@@ -139,31 +182,28 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, turn):
     inbound = path[0] if path else None
     target = resolve_receiver(
         name, args.get("receiver"), capabilities=roles.ids(), actor=actor,
-        inbound=inbound, relations=relations, visible=tx.visible_handles(case_id, turn),
+        inbound=inbound, relations=relations, visible=tx.invocation(case_id, turn)["visible"],
     )
     if name == "inform" and lineage(owner, instances, relations, target) is None:
         raise ValueError("INVALID_TARGET")
     if not authorize(tx, case_id, actor, name, target):
         raise ValueError("POLICY_DENIED")
-    pins = []
-    for ref in args.get("references", ()):
-        pin = resolve(tx, case_id, actor, ref)
-        if not isinstance(pin, str) or not pin or not authorize(
-            tx, case_id, actor, "disclose", (target, pin)
-        ):
-            raise ValueError("REFERENCE_DENIED")
-        pins.append(pin)
+    pins = _pins(tx, case_id, actor, args, resolve)
+    if not all(authorize(tx, case_id, actor, "disclose", (target, pin)) for pin in pins):
+        raise ValueError("REFERENCE_DENIED")
+    if name == "report" and validate_report is not None:
+        validate_report(tx, case_id, actor, inbound, pins)
 
     if name == "request":
         if len(path) >= limits["depth"]:
             raise ValueError("DEPTH_LIMIT_REACHED")
         if sum(row["status"] != "DONE" for row in instances.values()) >= limits["capacity"]:
             raise ValueError("CAPACITY_LIMIT")
-        target = _create(tx, case_id, target, limits)
+        target = _create(tx, case_id, roles.get(target), limits)
     elif name == "handoff":
         if tx.handoff_count(case_id) >= limits["max_handoffs"]:
             raise ValueError("HANDOFF_LIMIT_REACHED")
-        target = _create(tx, case_id, target, limits)
+        target = _create(tx, case_id, roles.get(target), limits)
         _transfer(tx, case_id, actor, target, inbound, relations, authorize)
 
     if not authorize(tx, case_id, target, "receive", actor):
@@ -186,7 +226,10 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, turn):
     return {"message_id": identity, "request_id": inbound}
 
 
-def dispatch(tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=None):
+def dispatch(
+    tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=None,
+    validate_report=None, admit_finish=None,
+):
     """Only the persisted response supplies the actor and original action arguments."""
     actor, reply, finished = tx.turn(case_id, turn)
     prior = tx.actions(case_id, turn)
@@ -207,6 +250,8 @@ def dispatch(tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=Non
         terminate(tx, case_id, actor, "TIMEOUT")
         return None
 
+    if tx.external_started(case_id, turn, ordinal):
+        raise ContractViolation("EXTERNAL_ALREADY_STARTED")
     call = reply["tool_calls"][ordinal]
     name = call["function"]["name"]
     tools = tools or {}
@@ -214,29 +259,53 @@ def dispatch(tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=Non
         if not authorize(tx, case_id, actor, "dispatch", name):
             raise ValueError("POLICY_DENIED")
         name, args = native_action(call, tools)
-        if name in PARAMETERS:
-            with tx.savepoint():
+        with tx.savepoint():
+            if name in PARAMETERS:
                 if name == "wait":
                     result = {}
                 elif name == "cancel":
                     result = _cancel(tx, case_id, actor, args["request_id"], authorize)
+                elif name == "finish":
+                    result = _finish(
+                        tx, case_id, actor, args, (turn, call["id"]),
+                        admit_finish, authorize, resolve,
+                    )
                 else:
                     result = _send(
-                        tx, case_id, actor, name, args, roles, authorize, resolve, turn,
+                        tx, case_id, actor, name, args, roles, authorize, resolve,
+                        turn, validate_report,
                     )
-            feedback = {"outcome": "ACCEPTED", **result}
-        else:
-            # The supplied local capability runs in this transaction, never external I/O.
-            try:
-                with tx.savepoint():
-                    value = tools[name][1](tx, case_id, actor, args)
+                feedback = {"outcome": "ACCEPTED", **result}
+            else:
+                tool = tools[name]
+                value = tool[1](tx, case_id, actor, args)
+                if tool[2:] == ("external",):
+                    tx.record(case_id, kind="external_started", actor=actor, turn=turn,
+                              ordinal=ordinal, name=name)
+                    return value
                 feedback = {"outcome": "EXECUTED", "result": value}
-            except (ContractViolation, ValueError, RuntimeError):
-                feedback = {"outcome": "FAILED", "reason_code": "TOOL_ERROR"}
+    except ValidationError as error:
+        schema = tools[name][0]["function"]["parameters"] if name in tools else None
+        feedback = {
+            "outcome": "REJECTED", "reason_code": "INVALID_ACTION",
+            "detail": validation_detail(error, schema, redact_unknown=True),
+        }
     except ModelCallFailed:
         feedback = {"outcome": "REJECTED", "reason_code": "INVALID_ACTION"}
     except PermissionDenied:
         feedback = {"outcome": "REJECTED", "reason_code": "POLICY_DENIED"}
+    except BudgetExceeded:
+        feedback = {"outcome": "REJECTED", "reason_code": "BUDGET_EXHAUSTED"}
+    except ContractViolation as error:
+        code = getattr(error, "code", str(error).partition(":")[0])
+        feedback = {"outcome": "REJECTED", "reason_code": (
+            code if isinstance(code, str) and fullmatch("[A-Z][A-Z0-9_]{1,95}", code)
+            else "CONTRACT_DENIED"
+        )}
+    except (DomainError, RuntimeError):
+        if name in PARAMETERS:
+            raise
+        feedback = {"outcome": "FAILED", "reason_code": "TOOL_ERROR"}
     except ValueError as error:
         code = str(error)
         if code not in {
@@ -246,5 +315,35 @@ def dispatch(tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=Non
             code = "INVALID_ACTION"
         feedback = {"outcome": "REJECTED", "reason_code": code}
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal, name=name, **feedback)
+    tx.record(case_id, **event)
+    return event
+
+
+def complete_external(tx, case_id, turn, ordinal, commit, value, error):
+    """Settle an authorized external read without reviving an ended instance."""
+    actor, reply, ended = tx.turn(case_id, turn)
+    if ended or not tx.external_started(case_id, turn, ordinal):
+        raise ContractViolation("INACTIVE_TURN")
+    owner, limits = tx.execution(case_id)
+    rows = tx.instances(case_id)
+    if time() >= limits["deadline"]:
+        terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
+    elif time() >= rows[actor]["deadline"]:
+        terminate(tx, case_id, actor, "TIMEOUT")
+    late = lineage(owner, tx.instances(case_id), tx.relations(case_id), actor) is None
+    if late:
+        error = "LATE_RETURN"
+    try:
+        with tx.savepoint():
+            result = commit(tx, value, error)
+    except (ValueError, RuntimeError, DomainError):
+        error = "TOOL_ERROR"
+    if late:
+        tx.record(case_id, kind="late_return", actor=actor, turn=turn, ordinal=ordinal)
+        return None
+    feedback = ({"outcome": "FAILED", "reason_code": error}
+                if error else {"outcome": "EXECUTED", "result": result})
+    event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal,
+                 name=reply["tool_calls"][ordinal]["function"]["name"], **feedback)
     tx.record(case_id, **event)
     return event

@@ -1,203 +1,162 @@
-"""Production SDK records for repeated reads, mixed batches and settlement limits."""
+"""A repeated archive restore is not another physical read or a new principal."""
 
-import json
+from dataclasses import replace
 
 import pytest
-import test_runtime_p01 as runtime_fixture
-from test_r1_multihop_integration import COMMAND, SEED, _checked_wire, _environment, _observe
-from test_runtime_p01 import events, run_case, tools_reply
+from test_p2_material_visibility import MARKER, READ, READ_POLICY, Replay
+from test_runtime_evaluation import CASE, GDA, diagnose
+from test_runtime_p2a import ABSTAIN, finish
 
-from anthill.workbench.projection import material_ranges
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.network import READ_CLI
-from anthill.ctbench.client import HTTPReply
+from anthill.agents.registry import AgentRoleRegistry
+from anthill.contracts.enums import BudgetResource as Budget
+from anthill.contracts.enums import CaseStatus
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.network.capabilities import CapabilityRegistry
 
-RAW = "S* 0.0.0.0/0 [1/0] via 192.0.2.1\n"
-FRESH = "FRESH"
-FAILURES = ("FAILED_A", "FAILED_B")
-
-
-def _restore(observation, start, end):
-    return "look", {"request": {
-        "operation": "restore", "observation_ids": [observation],
-        "stream": "stdout", "byte_range": [start, end],
-    }}
+SIZE = len((MARKER + "\n").encode())
+REFRESH = ("read_cli", READ[1] | {"refresh_reason": "Compare a fresh sample."})
 
 
-async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(tmp_path, monkeypatch):
-    monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: _environment({SEED: RAW}))
-    calls = 0
-
-    def provider(messages, payload):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return tools_reply(*_observe(SEED))
-        [window] = material_ranges(payload)
-        assert window["command"] == COMMAND
-        if calls == 6:
-            assert not payload["required_stop"] and "look" in payload["available_tools"]
-            return tools_reply("respond", {"decision": "abstain", "summary": "No additional finding."})
-        if calls >= 3:
-            [tool] = [msg for msg in messages[:-1] if msg["role"] == "tool"][-1:]
-            data = json.loads(tool["content"])
-            item = data.get("evidence_access_feedback") or payload["context_pack"]["evidence_access_feedback"]
-            assert item["status"] == "ALREADY_IN_CONTEXT"
-            assert item["restored"] is False and not item["new_knowledge"]
-            assert not item.get("windows") and "receipt_refs" not in item
-        start = len(RAW) - 8 if calls <= 3 else 0
-        return tools_reply(*_restore(window["ref"], start, len(RAW)))
-
-    dispatch, errors = _checked_wire(provider, tmp_path)
-    result, store = await run_case(
-        tmp_path, monkeypatch, dispatch, operations={READ_CLI}, devices=(SEED,),
-        question=f"Can {SEED} reach the service?", first_action_batch=True,
-        quotas={BudgetResource.LLM_CALL: 24},
-    )
-    if errors:
-        raise errors[0]
-    assert result.diagnostic_decision == "abstain"
-    restores = [row for row in events(result, "evidence_access") if row["operation"] == "restore"]
-    assert 3 <= len(restores) <= 4 and len({row["parameters_sha256"] for row in restores}) == 2
-    assert all(row["status"] == "ALREADY_IN_CONTEXT" and not row["backend_executed"]
-               and not row["windows"] and row["usage"] == {"EVIDENCE_ACCESS": 1} for row in restores)
-    checks = events(result, "evidence_visible_range_revalidated")
-    assert sum(row["archive_scan_bytes"] for row in checks) <= len(RAW)
-    assert len(events(result, "diagnosis_read")) == 1
+def restore(store, bounds=None):
     with store.transaction(write=False) as tx:
-        receipts = [row["payload"] for row in tx.diagnosis_events(result.case_id)
-                    if row["kind"] == "evidence_window_delivered"]
-    assert sum(row["new_coverage_bytes"] for row in receipts) == len(RAW)
+        observation = tx.observations(CASE)[0]
+    args = {"observation_ids": [observation.observation_id]}
+    if bounds is not None:
+        args["byte_range"] = list(bounds)
+    return "restore_evidence", args
 
 
-@pytest.mark.parametrize("order", [
-    ("FAILED_A", "FRESH", "FAILED_B"),
-    ("FRESH", "FAILED_B", "FAILED_A"),
-    ("FAILED_B", "FAILED_A", "FRESH"),
-    FAILURES,
-    ("FAILED_A", "REPEATED"),
-    ("REPEATED",),
-])
+async def recorded(store, monkeypatch, replay, respond, **kwargs):
+    return await diagnose(
+        store,
+        monkeypatch,
+        respond,
+        environment=replay.environment(),
+        host_policy=READ_POLICY,
+        capabilities=CapabilityRegistry(()),
+        allow_model_raw_output=True,
+        **kwargs,
+    )
+
+
+async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(
+    tmp_path, monkeypatch
+):
+    store = SQLiteDomainStore(tmp_path / "repeat.db")
+    replay = Replay()
+    charges = []
+
+    def respond(ctx):
+        items = ctx["workbench"]["feedback"]
+        if not items:
+            return [READ]
+        if items[0]["name"] == "read_cli":
+            return [restore(store, (0, 20))]
+        if items[0]["name"] == "restore_evidence":
+            with store.transaction(write=False) as tx:
+                used = tx.budget(CASE, "execution")[1].used
+                charges.append((used[Budget.MODEL_RAW_BYTES], used[Budget.ARCHIVE_SCAN_BYTES]))
+            n = len(charges)
+            result = items[0]["result"]
+            if n in (2, 4):
+                assert result["reused"] and charges[-1] == charges[-2]
+            if n == 1:
+                return [restore(store, (0, 20))]
+            if n == 2:
+                return [restore(store)]
+            if n == 3:
+                return [restore(store, (0, SIZE))]
+            assert MARKER in result["text"] and n == 4
+            return [ABSTAIN]
+        return [finish(items)]
+
+    result, _ = await recorded(store, monkeypatch, replay, respond)
+    assert result.status == CaseStatus.ABSTAINED and replay.reads == 1
+    assert [v for v, _ in charges] == [20, 20, SIZE, SIZE]
+    with store.transaction(write=False) as tx:
+        used = tx.budget(CASE, "execution")[1].used
+        assert used[Budget.EVIDENCE_ACCESS] == 4 and used[Budget.NETWORK_READ] == 1
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        ("repeat", "fresh", "denied"),
+        ("denied", "repeat", "fresh"),
+        ("fresh", "repeat", "denied"),
+        ("denied", "fresh", "repeat"),
+    ],
+)
 async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkeypatch, order):
-    env = _environment({SEED: RAW, FRESH: "Fresh device local state.\n", **dict.fromkeys(FAILURES, "")})
-    original_request = env.client.request
+    store = SQLiteDomainStore(tmp_path / "mixed.db")
+    replay = Replay()
+    menus = []
 
-    async def request(path, payload=None):
-        reply = await original_request(path, payload)
-        if payload and payload.get("device_name") in FAILURES:
-            return HTTPReply(422, reply.body)
-        return reply
+    def respond(ctx):
+        items = ctx["workbench"]["feedback"]
+        assert {"restore_evidence", "read_cli", "propose_hypotheses"} <= menus[-1]
+        n = len(menus)
+        if n == 1:
+            return [READ]
+        if n == 2:
+            return [restore(store)]
+        if n == 3:
+            proposals = {
+                "repeat": restore(store),
+                "fresh": REFRESH,
+                "denied": ("read_cli", READ[1] | {"device": "OUTSIDE"}),
+            }
+            return [proposals[key] for key in order]
+        if n == 4:
+            by_kind = dict(zip(order, items, strict=True))
+            assert by_kind["repeat"]["result"]["reused"]
+            assert by_kind["fresh"]["outcome"] == "EXECUTED"
+            assert by_kind["denied"]["outcome"] == "REJECTED"
+            return [ABSTAIN]
+        return [finish(items)]
 
-    monkeypatch.setattr(env.client, "request", request)
-    monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: env)
-    calls = 0
-
-    def provider(_, payload):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return tools_reply(*_observe(SEED))
-        if calls <= 4:
-            [seed] = [row for row in material_ranges(payload) if row["text"] == RAW]
-            repeat = _restore(seed["ref"], 0, len(RAW))
-            if calls < 4:
-                return tools_reply(*repeat)
-            assert not payload["required_stop"] and "look" in payload["available_tools"]
-            proposals = [repeat if device == "REPEATED" else _observe(device) for device in order]
-            return tools_reply(*proposals[0], *proposals[1:])
-        assert calls == 5
-        assert not payload["required_stop"] and "look" in payload["available_tools"]
-        assert not payload["context_pack"].get("epistemic_state", {}).get("hypotheses")
-        return tools_reply("respond", {"decision": "abstain", "summary": "No causal conclusion."})
-
-    dispatch, errors = _checked_wire(provider, tmp_path)
-    result, store = await run_case(
-        tmp_path, monkeypatch, dispatch, devices=(SEED, FRESH, *FAILURES), operations={READ_CLI},
-        question=f"Can {SEED} reach the service?", first_action_batch=True,
-        quotas={BudgetResource.LLM_CALL: 24},
-    )
-    if errors:
-        raise errors[0]
-    assert result.diagnostic_decision == "abstain"
-    statuses = {row["observation_id"]: row for row in events(result, "diagnosis_read")}
+    result, _ = await recorded(store, monkeypatch, replay, respond, menus=menus)
+    assert result.status == CaseStatus.ABSTAINED and replay.reads == 2
     with store.transaction(write=False) as tx:
-        captures = [row for row in tx.observations(result.case_id) if row.observation_id in statuses]
-    assert {row.device for row in captures} == {SEED, *(device for device in order if device != "REPEATED")}
-    assert all(row.status.value == "FAILED" for row in captures if row.device in FAILURES)
-
+        assert len(tx.observations(CASE)) == 2
+        assert not any(e["kind"] == "cognition_committed" for e in tx.diagnosis_events(CASE))
 
 
 @pytest.mark.parametrize("opportunities", [0, 1, 2, 3, 5])
 async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypatch, opportunities):
-    from anthill.workbench import working_set
-    from anthill.host.diagnosis_session import DiagnosisSession
-    from anthill.host.structured import MeteredStructuredModel
-
-    monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: _environment({SEED: RAW}))
-    calls = 0
-    initial = 2 + opportunities if opportunities else 0
-    original = working_set.select_working_set
-    folded = False
-
-    def select(access, feedbacks, **kwargs):
-        nonlocal folded
-        if kwargs.get("confirmed_only") and not folded:
-            # Identify the already acknowledged capture outside the wire filter.
-            assert access.delivered_windows()
-            folded = True
-            cap = access.raw_turn_bytes
-            access.raw_turn_bytes = 0
-            try:
-                return original(access, feedbacks, **kwargs)
-            finally:
-                access.raw_turn_bytes = cap
-        return original(access, feedbacks, **kwargs)
-
-    monkeypatch.setattr(working_set, "select_working_set", select)
-    monkeypatch.setattr(
-        MeteredStructuredModel, "role_call_limit",
-        lambda _, role: max(0, initial - calls) if role == "diagnosis.general" else None,
+    store = SQLiteDomainStore(tmp_path / "envelope.db")
+    replay = Replay()
+    base = AgentRoleRegistry.from_package()
+    roles = AgentRoleRegistry(
+        replace(base.get(key), initial_limits={"llm_calls": opportunities})
+        if key == GDA
+        else base.get(key)
+        for key in base.ids()
     )
-    monkeypatch.setattr(DiagnosisSession, "hard_stop", lambda _: "INVESTIGATION_BUDGET_EXHAUSTED" if calls >= 2 else None)
 
-    def provider(_, payload):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return tools_reply(*_observe(SEED))
-        if calls == 2:
-            [window] = material_ranges(payload)
-            return tools_reply("look", {"request": {
-                "operation": "search", "observation_ids": [window["ref"]],
-                "query": "unmatched-prefix",
-            }})
-        assert calls == 3
-        assert payload["required_stop"] == "INVESTIGATION_BUDGET_EXHAUSTED"
-        assert payload["remaining_llm_calls"] == opportunities
-        assert payload["remaining_supervisor_turns"] > opportunities
-        flags = payload["settlement"]
-        assert flags["response_correction_available"] == (opportunities >= 2)
-        assert flags["may_restore_missing_range"] == (opportunities >= 3)
-        assert ("look" in payload["available_tools"]) == (opportunities >= 3)
-        assert "respond" in payload["available_tools"]
-        assert set(payload["available_tools"]) <= {"respond", "look"}
-        return tools_reply("respond", {"decision": "abstain", "summary": "No mechanism established."})
+    def respond(ctx):
+        items = ctx["workbench"]["feedback"]
+        if not items:
+            return [READ]
+        if items[0]["name"] == "read_cli":
+            return [ABSTAIN]
+        return [finish(items)]
 
-    dispatch, errors = _checked_wire(provider, tmp_path)
-    result, store = await run_case(
-        tmp_path, monkeypatch, dispatch, devices=(SEED,), operations={READ_CLI},
-        question=f"Can {SEED} reach the service?",
-        quotas={BudgetResource.LLM_CALL: 24},
+    result, wires = await recorded(
+        store,
+        monkeypatch,
+        replay,
+        respond,
+        roles=roles,
+        quotas={Budget.LLM_CALL: 24, Budget.NETWORK_READ: 1},
     )
-    if errors:
-        raise errors[0]
-    assert not events(result, "verification_started")
-    if opportunities:
-        assert calls == 3 and result.diagnostic_decision == "abstain"
-        assert len(events(result, "diagnosis_read")) == 1
-    else:
-        assert calls == 0 and result.status.value == "STOPPED"
-        assert result.termination["stop_code"] == "GDA_ROLE_CALL_LIMIT"
-        assert not events(result, "diagnosis_read")
+    assert replay.reads == int(opportunities > 0) and len(wires) == min(3, opportunities)
+    assert result.status == (CaseStatus.ABSTAINED if opportunities >= 3 else CaseStatus.STOPPED)
     with store.transaction(write=False) as tx:
-        assert tx.get(result.case_id).status == result.status
+        assert tx.get(CASE).status == result.status
+        ledger = tx.budget(CASE, "execution")[1]
+        assert ledger.used.get(Budget.LLM_CALL, 0) == len(wires) and not ledger.reservations
+        if opportunities < 3:
+            assert any(
+                e.get("reason_code") == "TURN_LIMIT_REACHED" for e in tx.diagnosis_events(CASE)
+            )

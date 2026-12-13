@@ -30,7 +30,6 @@ from anthill.topology.versions import topology_ref
 
 type CognitionUpdate = ProposeHypotheses | ReviseHypothesis | SubmitClaims
 type Material = Callable[[str, str], str]
-type HypothesisReport = Callable[[str, BoundRef, bool], str]
 
 DIRECTIONAL = frozenset({"SUPPORTED", "REFUTED", "PROVISIONAL"})
 
@@ -92,7 +91,7 @@ def valid_relations(state: EpistemicState, material: Material) -> tuple[Relation
 
 def current_hypothesis_assessment(
     state: EpistemicState, hyp: HypothesisSnapshot, material: Material,
-    grounded: Collection[str], resolve_report: HypothesisReport | None,
+    grounded: Collection[str],
 ) -> str | None:
     """Check the version-bound assessment against the viewer's current evidence and report rights."""
     ref = hyp.ref
@@ -100,18 +99,8 @@ def current_hypothesis_assessment(
     binding = state.hypothesis_evaluation_basis.get(ref)
     if binding and binding[0] == hyp.mechanism_version:
         directional = evaluation in DIRECTIONAL
-        subject = BoundRef(ref=ref, version=hyp.mechanism_version)
-
         for basis in binding[1]:
-            if basis.ref.startswith("REPORT:"):
-                try:
-                    report_version = resolve_report(basis.ref, subject, directional) if resolve_report else None
-                except DomainError:
-                    report_version = None
-                if report_version != basis.version:
-                    evaluation = None
-                    break
-            elif not current_basis(state, basis, material):
+            if not current_basis(state, basis, material):
                 evaluation = None
                 break
         if directional and not any(
@@ -136,10 +125,9 @@ def stage_cognition(
     current_material: Material,
     bind_version: Callable[[str, str, int, str], str],
     assigned_hypotheses: Mapping[str, int] | None = None,
-    resolve_report: HypothesisReport | None = None,
     citation_receipts: Callable[[str, str], tuple[str, ...]] | None = None,
 ) -> tuple[CognitionCommit, EpistemicState]:
-    if producer.assignment_ref and not isinstance(action, SubmitClaims):
+    if producer.role != "diagnosis.general" and not isinstance(action, SubmitClaims):
         raise ContractViolation("HYPOTHESIS_WRITE_FORBIDDEN")
     aliases: dict[str, str] = {}
     claims: list[Claim] = []
@@ -189,11 +177,11 @@ def stage_cognition(
     def target(ref: str, field: str) -> BoundRef:
         actual = aliases.get(ref, canonical_ref(ref))
         if hyp := staged.hypothesis(actual):
-            if producer.assignment_ref:
+            if producer.role == "diagnosis.verifier":
                 bound = (assigned_hypotheses or {}).get(actual)
                 if bound is None:
                     raise ReferenceIssue("HYPOTHESIS", "OUTSIDE_SCOPE", field, ref)
-                if bound != hyp.mechanism_version:
+                if bound != hyp.snapshot_version:
                     raise ReferenceIssue("HYPOTHESIS", "STALE", field, ref)
             if (original := state.hypothesis(actual)) is not None:
                 bind_version(ref, field, original.snapshot_version, "HYPOTHESIS")
@@ -277,13 +265,7 @@ def stage_cognition(
         basis = tuple(source(ref, f"basis_refs[{i}]") for i, ref in enumerate(action.basis_refs))
         subject = target(action.ref, "ref")
         if "status" in action.model_fields_set:
-            if action.report_refs and resolve_report is None:
-                raise ContractViolation("HYPOTHESIS_REPORT_UNAVAILABLE")
-            reports = () if resolve_report is None else tuple(
-                BoundRef(ref=ref, version=resolve_report(ref, subject, action.status in DIRECTIONAL))
-                for ref in action.report_refs
-            )
-            hypothesis_basis[canonical_ref(action.ref)] = basis + reports
+            hypothesis_basis[canonical_ref(action.ref)] = basis
         grounds(basis, subject)
     else:
         for i, item in enumerate(action.claims):
@@ -327,7 +309,7 @@ def stage_cognition(
                     subject=subject, producer=producer, status=item.status,
                     rationale=item.rationale, basis=basis,
                 )
-                prior = state.claim_evaluations.get((subject.ref, producer.role, producer.assignment_ref))
+                prior = state.claim_evaluations.get((subject.ref, producer.role, producer.instance_handle))
                 if prior is not None and prior.model_copy(update={"basis_receipts": {}}) == evaluation:
                     evaluation = prior
                 elif citation_receipts is not None:
@@ -361,7 +343,7 @@ def stage_cognition(
     for index, relation in enumerate(relations):
         prior = state.relations.get((
             relation.source.ref, relation.target.ref, relation.relation,
-            relation.producer.role, relation.producer.assignment_ref,
+            relation.producer.role, relation.producer.instance_handle,
         ))
         if prior is not None and prior.model_copy(update={"citation_receipt_ids": ()}) == (
             relation.model_copy(update={"citation_receipt_ids": ()})

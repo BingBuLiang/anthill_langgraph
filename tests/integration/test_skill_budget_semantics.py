@@ -1,66 +1,45 @@
-"""Skill requests in real diagnosis orchestration preserve network read capacity."""
+"""Native skill access is optional and does not debit real network reads."""
 
 import pytest
-from gda_fixtures import material_index, validate_scripted_turn
-from test_p4_a_1_vertical_slices import _app
+from test_p2_material_visibility import READ, READ_POLICY, Replay
+from test_runtime_evaluation import CASE, WAIT, diagnose
 
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.enums import CaseStatus
+from anthill.contracts.enums import BudgetResource
+from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.network.capabilities import CapabilityRegistry
+
+SKILL = ("load_skill", {"skill_id": "diagnostic.ospf", "purpose": "Review a general mechanism."})
 
 
-@pytest.mark.parametrize("load_stage", ["before_read", "after_read", "never"])
-async def test_t17_t18_t20_gda_skill_optional_at_different_stages(tmp_path, load_stage):
-    class Model:
-        def __init__(self):
-            self.general = []
+@pytest.mark.parametrize("stage", ("before", "after", "never"))
+async def test_optional_skill_and_physical_reads_have_separate_budget(tmp_path, monkeypatch, stage):
+    replay = Replay()
+    store = SQLiteDomainStore(tmp_path / "skill.db")
+    tasks = {"before": (SKILL, READ), "after": (READ, SKILL), "never": (READ,)}[stage]
+    budgets = []
 
-        async def propose(self, role, instructions, payload, schema):
-            if role == "diagnosis.scoping":
-                return validate_scripted_turn(schema, payload, {"goal": {"symptoms": [{
-                    "symptom_id": "s1", "description": "CE route is missing", "object_hints": ["CE"],
-                }]}})
-        async def propose_tools(self, role, instructions, messages, tools):
-            from native_tool_fixture import native_call, native_payload
-            payload = native_payload(messages)
-            assert role == "diagnosis.general"
-            self.general.append(payload)
-            step = len(self.general)
-            if (load_stage == "before_read" and step == 1) or (
-                load_stage == "after_read" and step == 2
-            ):
-                action = {"kind": "LOAD_SKILL", "request": {
-                    "skill_id": "diagnostic.ospf", "purpose": "Consult relevant guidance",
-                }}
-            elif step == (2 if load_stage == "before_read" else 1):
-                action = {"kind": "READ_NETWORK", "request": {
-                    "device": "CE", "operation": "READ_BGP_ROUTE",
-                    "scope": {"vrf": "default", "afi_safi": "ipv4", "table": "loc_rib"},
-                    "args": {"prefix": "10.10.10.0/24"}, "purpose": "Inspect route",
-                }}
-            else:
-                action = {"kind": "ABSTAIN", "reason": "Further evidence needed"}
-            return native_call(action.pop("kind").lower(), action.get("request", action))
+    def respond(ctx):
+        with store.transaction(write=False) as tx:
+            ledger = tx.budget(CASE, "execution")[1]
+            budgets.append((ledger.used.get(BudgetResource.NETWORK_READ, 0),
+                            ledger.used.get(BudgetResource.LLM_CALL, 0)))
+        index = len(budgets) - 1
+        if index and index <= len(tasks) and tasks[index - 1] is SKILL:
+            [loaded] = ctx["workbench"]["feedback"]
+            assert loaded["result"]["status"] == "LOADED"
+            assert loaded["result"]["skill_id"] == "diagnostic.ospf"
+        return [tasks[index]] if index < len(tasks) else [WAIT]
 
-    model = Model()
-    app, _ = _app(tmp_path, model)
-    result = await app.start(StartDiagnosisCommand(
-        case_id="case:skill-budget", scenario_id="scenario:skill-budget",
-        question="Does CE have the route?", requested_read_devices=("CE",),
-    ))
-    assert result.status is CaseStatus.ABSTAINED
-    calls = model.general
-    assert len(calls) == (2 if load_stage == "never" else 3)
-    packs = [call["context_pack"] for call in calls]
-    reads = [call["remaining_after_planned_dispatch"]["NETWORK_READ"] for call in calls]
-    assert reads == ({"before_read": [6, 6, 5], "after_read": [6, 5, 5],
-                      "never": [6, 5]}[load_stage])
-    llm = [call["remaining_llm_calls"] for call in calls]
-    assert all(a > b for a, b in zip(llm, llm[1:]))
-    assert material_index(packs[-1])
-    assert not packs[0].get("knowledge_slices")
-    if load_stage == "never":
-        assert not any(row["kind"] == "skill_loaded" for row in result.diagnosis_trace)
-    else:
-        loaded = packs[1 if load_stage == "before_read" else 2]
-        assert loaded["skill_feedback"]["status"] == "LOADED"
-        assert any(row["skill_id"] == "diagnostic.ospf" for row in loaded["knowledge_slices"])
+    await diagnose(
+        store, monkeypatch, respond, environment=replay.environment(),
+        host_policy=READ_POLICY, capabilities=CapabilityRegistry(()),
+        quotas={BudgetResource.NETWORK_READ: 6},
+    )
+    assert replay.reads == 1
+    assert [r for r, _ in budgets[:len(tasks) + 1]] == {
+        "before": [0, 0, 1], "after": [0, 1, 1], "never": [0, 1],
+    }[stage]
+    assert all(a[1] < b[1] for a, b in zip(budgets, budgets[1:], strict=False))
+    with store.transaction(write=False) as tx:
+        timeline = tx.diagnosis_events(CASE)
+        assert sum(e["kind"] == "skill_loaded" for e in timeline) == int(stage != "never")

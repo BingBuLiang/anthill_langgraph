@@ -1,4 +1,4 @@
-"""Render the recorded diagnosis execution order as SVG and JSON."""
+"""Render committed Runtime execution order as SVG and JSON."""
 
 from collections.abc import Iterable
 from pathlib import Path
@@ -6,71 +6,33 @@ from xml.sax.saxutils import escape
 
 from pydantic import JsonValue
 
-from anthill.infrastructure.diagnosis_trace import derive_trace_action_tag
 from anthill.infrastructure.export_files import serialize, write_atomic
 
 TRACE_STEM = "multi_agent_trace"
-
-# Internal context projections can outnumber the tool and decision events.
 EVENT_KINDS = frozenset({
-    "diagnosis_started", "scoping_started", "scoping_turn", "scoping_result",
-    "llm_started", "llm_finished", "llm_retry", "verification_report",
-    "scoping_read_admitted", "scoping_read", "diagnosis_read", "verification_read",
-    "diagnosis_correction", "diagnosis_turn", "diagnosis_turn_rejected",
-    "diagnosis_stopped", "diagnosis_failed",
+    "initialized", "started", "invoked", "delivery", "action", "sent", "closed",
+    "quiescence", "late_return", "retry", "independent_evaluation", "finished", "stopped",
 })
 
 
 def _text(value: JsonValue) -> str:
     if not isinstance(value, str):
         return ""
-    printable = "".join(char if char.isprintable() else " " for char in value)
-    return " ".join(printable.split())
+    return " ".join("".join(char if char.isprintable() else " " for char in value).split())
 
 
-def _steps(
-    stage: str, events: Iterable[dict[str, JsonValue]], *, show_action_tags: bool,
-) -> Iterable[dict[str, JsonValue]]:
-    calls: dict[str, str] = {}
-    for source_sequence, event in enumerate(events, 1):
-        kind = _text(event.get("kind"))
+def _steps(events: Iterable[dict[str, JsonValue]]) -> Iterable[dict[str, JsonValue]]:
+    for index, event in enumerate(events, 1):
+        kind = event["kind"]
         if kind not in EVENT_KINDS:
             continue
-        payload = event.get("payload")
-        payload = payload if isinstance(payload, dict) else {}
-        role = _text(payload.get("role")) or _text(payload.get("actor"))
-        call = _text(payload.get("call_id"))
-        if kind == "llm_started" and call and role:
-            calls[call] = role
-        if not role and call:
-            role = calls.get(call, "")
-        action = payload.get("action")
-        request = payload.get("request")
-        command = ""
-        if isinstance(request, dict):
-            args = request.get("args")
-            command = (
-                _text(request.get("command"))
-                or (_text(args.get("command")) if isinstance(args, dict) else "")
-                or _text(request.get("operation"))
-            )
-            command = " ".join(filter(None, (_text(request.get("device")), command)))
-        detail = " · ".join(dict.fromkeys(filter(None, (
-            call, _text(action.get("kind") if isinstance(action, dict) else action),
-            command, _text(payload.get("assessment") or payload.get("decision")),
-            _text(payload.get("status") or payload.get("outcome")),
-            _text(payload.get("code") or payload.get("stop_code") or payload.get("error_code")),
-            _text(payload.get("reason") or payload.get("feedback") or payload.get("summary")),
+        detail = " · ".join(filter(None, (_text(event.get(key)) for key in (
+            "turn", "name", "outcome", "reason_code", "message_id", "request_id",
         ))))
-        action_tag = ""
-        if show_action_tags:
-            action_tag = _text(event.get("action_tag"))
-            if not action_tag:
-                action_tag = derive_trace_action_tag(kind, payload) or ""
         yield {
-            **({"action_tag": action_tag} if action_tag else {}),
-            "stage": stage, "source_sequence": source_sequence, "kind": kind, "role": role or "host",
-            "recorded_at": _text(event.get("recorded_at")), "detail": detail[:800],
+            "stage": "execution", "source_sequence": index, "kind": kind,
+            "role": event.get("actor", "host"), "detail": detail,
+            "recorded_at": _text(event.get("recorded_at")),
         }
 
 
@@ -97,8 +59,6 @@ def _svg(steps: list[dict[str, JsonValue]], case_id: str) -> str:
         y = 109 + row_height * (sequence - 1)
         color = "#215990"
         heading = f'{step["stage"]} / {step["role"]} / {step["kind"]}'
-        if tag := step.get("action_tag"):
-            heading += f" · {tag}"
         detail = str(step["detail"])
         fitted = detail if len(detail) <= 130 else detail[:127] + "..."
         tooltip = f'{heading}\n{step["recorded_at"]}\n{detail}'
@@ -117,9 +77,8 @@ def _svg(steps: list[dict[str, JsonValue]], case_id: str) -> str:
 
 def export_agent_trajectory(
     directory: Path, case_id: str, diagnosis_events: Iterable[dict[str, JsonValue]],
-    *, show_action_tags: bool = False,
 ) -> Path:
-    steps = list(_steps("diagnosis", diagnosis_events, show_action_tags=show_action_tags))
+    steps = list(_steps(diagnosis_events))
     for sequence, step in enumerate(steps, 1):
         step["sequence"] = sequence
     graph_path = directory / f"{TRACE_STEM}.svg"

@@ -1,7 +1,7 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 21
-"""Isolated execution slice. Older stores require their original Anthill version."""
+SCHEMA_VERSION = 22
+"""Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """
     CREATE TABLE cases (
@@ -24,6 +24,8 @@ SCHEMA = """
         capability TEXT NOT NULL,
         status TEXT NOT NULL CHECK(status IN ('RUNNING','WAITING','DONE')),
         deadline REAL NOT NULL,
+        limits TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
         PRIMARY KEY(case_id, handle)
     );
     CREATE TABLE messages (
@@ -127,7 +129,7 @@ SCHEMA = """
         case_id, json_extract(payload,'$.request_id')
     ) WHERE json_extract(payload,'$.kind') = 'closed';
     CREATE UNIQUE INDEX one_case_outcome ON diagnosis_events(case_id)
-        WHERE json_extract(payload,'$.kind') = 'stopped';
+        WHERE json_extract(payload,'$.kind') IN ('stopped','finished');
     CREATE TABLE evidence_spans (
         case_id TEXT NOT NULL,
         span_id TEXT NOT NULL,

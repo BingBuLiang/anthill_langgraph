@@ -168,7 +168,7 @@ def test_repair_one_route_preserves_siblings_and_progress_while_sources_version(
     assert not missing.nodes[node.id].attributes
 
 
-def test_new_topology_graph_reopens_from_v15_sqlite_and_v14_files_are_untouched(
+def test_new_topology_graph_reopens_from_current_sqlite_and_v14_files_are_untouched(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "case.sqlite3"
@@ -196,7 +196,7 @@ def test_new_topology_graph_reopens_from_v15_sqlite_and_v14_files_are_untouched(
         assert tx.topology(CASE) == graph
         assert tx.topology(CASE).fingerprints() == graph.fingerprints()
     with sqlite3.connect(path) as db:
-        assert db.execute("pragma user_version").fetchone() == (SCHEMA_VERSION,) == (19,)
+        assert db.execute("pragma user_version").fetchone() == (SCHEMA_VERSION,) == (22,)
 
     legacy = tmp_path / "legacy.sqlite3"
     with sqlite3.connect(legacy) as db:
@@ -205,7 +205,7 @@ def test_new_topology_graph_reopens_from_v15_sqlite_and_v14_files_are_untouched(
         db.execute("pragma user_version=14")
     before = legacy.read_bytes()
     for read_only in (True, False):
-        with pytest.raises(ContractViolation, match="version 14; expected 19"):
+        with pytest.raises(ContractViolation, match=f"version 14; expected {SCHEMA_VERSION}"):
             SQLiteDomainStore(legacy, read_only=read_only)
         assert legacy.read_bytes() == before
 
