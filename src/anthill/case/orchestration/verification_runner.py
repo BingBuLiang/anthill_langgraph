@@ -44,10 +44,10 @@ from anthill.evidence.receipts import (
 from anthill.reasoning.versions import note_cognition_delivery
 from anthill.topology.versions import topology_ref
 from anthill.host.report_authority import applicable_reports, require_report_disclosure_sources
-from anthill.communication.delivery import combine_source_proofs, replay_verification, report_ref, report_wire
+from anthill.communication.delivery import bind_verification_report, require_verification_status, combine_source_proofs, replay_verification, report_ref, report_wire
 from anthill.communication.messages import (
-    AgentEndpoint, CommunicationAction, CommunicationSourceProof, ReportEnvelope, RequestEnvelope,
-    VerificationReportPayload, VerificationRequestPayload, communication_message_id,
+    AgentEndpoint, CommunicationAction, CommunicationSourceProof, RequestEnvelope,
+    VerificationRequestPayload,
 )
 from anthill.contracts.cognition import BoundRef, ClaimEvaluation, Producer, Relation, SubmitClaims
 from anthill.evidence.references import ReferenceIssue, resolve_evidence
@@ -1671,13 +1671,9 @@ class _VerificationAssignmentSession:
         session = self.runner.session
         status = interruption if isinstance(interruption, dict) else None
         if status is not None:
-            if (
-                report is not None or status.get("primitive") != "STATUS" or "report_ref" in status
-                or status.get("request_ref") != self.assignment.request_ref
-                or status.get("assignment_ref") != self.assignment.assignment_ref
-                or status.get("case_id") != session.case.case_id
-            ):
+            if report is not None:
                 raise ContractViolation("VERIFICATION_STATUS_MISMATCH")
+            require_verification_status(status, self.assignment, case_id=session.case.case_id)
             interruption = status["stop_reason"]
         checkpoint = self.capture_checkpoint(
             "REPORTED" if report else "INTERRUPTED",
@@ -1686,16 +1682,9 @@ class _VerificationAssignmentSession:
         envelope = None
         action = None
         if report is not None:
-            if not self.request or not report.native_invocation or not report.native_call_id:
-                raise ContractViolation("VERIFICATION_REPORT_AUTHORITY_UNAVAILABLE")
-            action = CommunicationAction(invocation=report.native_invocation, call_id=report.native_call_id)
-            envelope = ReportEnvelope(
-                message_id=communication_message_id("REPORT", session.case.case_id, self.request.receiver, action),
-                sender=self.request.receiver, receiver=self.request.sender,
-                case_ref=self.request.case_ref, task_ref=self.request.task_ref,
+            envelope, action = bind_verification_report(
+                report, request=self.request, assignment=self.assignment, case_id=session.case.case_id,
                 case_revision=session.case.revision, scope_revision=session.scope.revision,
-                correlation_ref=self.request.message_id,
-                payload=VerificationReportPayload(**report.model_dump()),
             )
 
         def persist_checkpoint(tx: DomainTransaction) -> None:

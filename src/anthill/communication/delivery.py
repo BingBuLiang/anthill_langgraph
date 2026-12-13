@@ -258,6 +258,40 @@ def confirmed_report_deliveries(
             yield record, ref
 
 
+def bind_verification_report(
+    report: VerificationReport, *, request: RequestEnvelope, assignment: VerificationAssignment,
+    case_id: str, case_revision: int, scope_revision: int,
+) -> tuple[ReportEnvelope, CommunicationAction]:
+    """Only the worker's real submission for this accepted request can emit a REPORT."""
+    if (
+        not report.native_invocation or not report.native_call_id
+        or not isinstance(request.payload, VerificationRequestPayload)
+        or request.message_id != assignment.request_ref or request.case_ref != case_id
+        or not matches_assignment(report, assignment, request.payload)
+    ):
+        raise ContractViolation("VERIFICATION_REPORT_AUTHORITY_UNAVAILABLE")
+    action = CommunicationAction(invocation=report.native_invocation, call_id=report.native_call_id)
+    envelope = ReportEnvelope(
+        message_id=communication_message_id("REPORT", case_id, request.receiver, action),
+        sender=request.receiver, receiver=request.sender,
+        case_ref=case_id, task_ref=request.task_ref,
+        case_revision=case_revision, scope_revision=scope_revision,
+        correlation_ref=request.message_id, payload=VerificationReportPayload(**report.model_dump()),
+    )
+    return envelope, action
+
+
+def require_verification_status(status: dict, assignment: VerificationAssignment, *, case_id: str) -> None:
+    if (
+        status.get("primitive") != "STATUS" or not status.get("stop_reason")
+        or {"report_ref", "status", "conclusion", "agent_reported"} & status.keys()
+        or status.get("request_ref") != assignment.request_ref
+        or status.get("assignment_ref") != assignment.assignment_ref
+        or status.get("case_id") != case_id
+    ):
+        raise ContractViolation("VERIFICATION_STATUS_MISMATCH")
+
+
 def confirmed_status_delivery(feedback: object, events: Iterable[dict]) -> dict | None:
     """A compact STATUS can acknowledge only a recorded failure or interruption."""
     if not isinstance(feedback, dict) or feedback.get("primitive") != "STATUS":
