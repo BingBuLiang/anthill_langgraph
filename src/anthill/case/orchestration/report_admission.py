@@ -3,14 +3,13 @@
 from collections.abc import Callable, Collection, Iterable
 from contextlib import nullcontext
 from datetime import UTC, datetime
-from hashlib import sha256
 from sqlite3 import Error as SQLiteError
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import ValidationError
 
 from anthill.evidence.disclosure import verify_disclosed_material
-from anthill.evidence.report_material import validate_report_material
+from anthill.evidence.report_material import producer_material_status
 from anthill.communication.delivery import (
     committed_report,
     reviewed_reports_available,
@@ -315,12 +314,8 @@ def _report_authority(
     *, pending_delivery: bool = False,
 ) -> _Authority:
     from anthill.reasoning.epistemic_history import EpistemicCommit
-    from anthill.evidence.citations import merge_ranges
-    from anthill.evidence.references import evidence_pin
     from anthill.topology.versions import topology_ref
     from anthill.host.permissions import ReadPermissionPolicy
-    from anthill.network.raw_outputs import MAX_WINDOW_BYTES
-    from anthill.network.route_projection import ROUTE_PROJECTION_KINDS, route_projection_version
 
     case_id = session.case.case_id
     scope = tx.scope(case_id)
@@ -389,105 +384,13 @@ def _report_authority(
             return "CURRENT"
         return "UNKNOWN" if row.collected_at > now else "OBSERVATION_EXPIRED"
 
-    receipts = {
-        f"receipt:{row['payload']['receipt_id']}": row["payload"]
-        for row in journal if row["kind"] == "evidence_window_delivered"
-        and row["payload"].get("actor") == report.assignment_ref
-        and row["payload"].get("substantive") is True
-    }
-    by_evidence = {row.evidence_id: row for row in tx.evidence(case_id, include_invalid=True)}
-    unresolved = False
-    for pin in report.material:
-        ref = pin.ref
-        if topology_ref(ref):
-            continue
-        if ref.startswith(("receipt:", "span:")):
-            if ref.startswith("receipt:"):
-                window = receipts.get(ref)
-            else:
-                window = next(
-                    (row for row in receipts.values() if row.get("evidence_ref") == ref), None,
-                )
-                if window is None and (span := tx.span(case_id, ref)) is not None:
-                    coverage = [
-                        (receipt["start_byte"], receipt["end_byte"])
-                        for receipt_id in report.material_receipts.get(ref, ())
-                        if (receipt := receipts.get(f"receipt:{receipt_id}")) is not None
-                        and receipt["observation_id"] == span.observation_id
-                        and receipt["stream"] == span.stream
-                        and receipt["blob_digest"] == span.blob_digest
-                    ]
-                    if any(
-                        start <= span.start_byte < span.end_byte <= end
-                        for start, end in merge_ranges(coverage)
-                    ):
-                        window = span.model_dump(mode="json")
-            if window is None or ref != pin.version or window["stream"] != "stdout":
-                unresolved = True
-                continue
-            origin = window["observation_id"]
-            if tx.invalidations(case_id, f"ev:{origin}:raw-cli"):
-                return "MATERIAL_INVALIDATED"
-            observation = tx.observation(case_id, origin)
-            status = producer_observation(observation)
-            if status == "OBSERVATION_EXPIRED":
-                return status
-            if status == "UNKNOWN":
-                unresolved = True
-                continue
-            blob = next((row for row in observation.raw_output_refs
-                         if row.stream == "stdout" and row.digest == window["blob_digest"]), None)
-            start, end = window["start_byte"], window["end_byte"]
-            if (
-                blob is None or type(start) is not int or type(end) is not int
-                or not 0 <= start < end <= blob.captured_bytes
-                or end - start > MAX_WINDOW_BYTES
-            ):
-                unresolved = True
-                continue
-            try:
-                data = session.store.raw_outputs(case_id).read_range(
-                    blob.digest, blob.captured_bytes, start, end,
-                ).data
-            except DomainError:
-                unresolved = True
-            else:
-                unresolved |= sha256(data).hexdigest() != window["slice_digest"]
-        else:
-            if tx.invalidations(case_id, ref):
-                return "MATERIAL_INVALIDATED"
-            row = by_evidence.get(ref)
-            if row is None or pin.version != evidence_pin(row):
-                unresolved = True
-                continue
-            observation = tx.observation(case_id, row.observation_id)
-            status = producer_observation(observation)
-            if status == "OBSERVATION_EXPIRED":
-                return status
-            if status == "UNKNOWN":
-                unresolved = True
-                continue
-            if row.fact.get("kind") in ROUTE_PROJECTION_KINDS:
-                if tx.invalidations(case_id, f"ev:{row.observation_id}:raw-cli"):
-                    return "MATERIAL_INVALIDATED"
-                blob = next((
-                    raw for raw in observation.raw_output_refs
-                    if raw.stream == "stdout" and raw.digest == row.fact.get("archive_digest")
-                ), None)
-                version = route_projection_version(observation)
-                if (
-                    blob is None or version is None
-                    or ref != f"ev:{observation.observation_id}:{version}:{blob.digest}"
-                ):
-                    unresolved = True
-                    continue
-                try:
-                    session.store.raw_outputs(case_id).read_range(
-                        blob.digest, blob.captured_bytes, 0, 0,
-                    )
-                except DomainError:
-                    unresolved = True
-    validate_report_material(tx, report, journal)
+    material = producer_material_status(
+        tx, report, journal, producer_observation=producer_observation,
+        read_range=lambda *args: session.store.raw_outputs(case_id).read_range(*args),
+    )
+    if material not in {"CURRENT", "UNKNOWN"}:
+        return material
+    unresolved = material == "UNKNOWN"
     if any(topology_ref(pin.ref) for pin in report.material):
         basis = _producer_topology(session, tx, checkpoint, journal,
                                    lambda row: producer_observation(row) == "CURRENT", now)
