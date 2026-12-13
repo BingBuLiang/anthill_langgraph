@@ -12,6 +12,7 @@ from sqlite3 import Error as SQLiteError
 from pydantic import JsonValue, ValidationError
 
 from anthill.workbench import working_set
+from anthill.workbench.history_projection import initial_tool_history
 from anthill.host.loop import run_agent_turns, invoke_native
 from anthill.host.session import RoleSession
 from anthill.case.evidence_access import EvidenceAccess
@@ -1120,30 +1121,7 @@ async def investigate_structure(
                     if messages:
                         prior_assistant, *_ = messages
                         role_session.initial_history.append(prior_assistant)
-                        for sent in sent_batch:
-                            previous = loads(sent["content"])
-                            feedback = previous.get("evidence_access_feedback")
-                            if isinstance(feedback, dict) and (
-                                "ranges_in_this_request" in feedback or feedback.get("operation") == "query_topology"
-                            ):
-                                # Actual initial send is retained in the private audit.
-                                # Keep its factual outcome, but label delivery details as past.
-                                feedback["delivery_context"] = "HISTORICAL_REQUEST"
-                                if associations := feedback.pop("reference_associations", ()):
-                                    # A derived candidate view is not a replayable current proof.
-                                    # Retain the historical negative outcome against its original
-                                    # referenced report, but never replay old candidate endpoints
-                                    # as current authority. The complete sent result is archived.
-                                    reports = {row["id"] for row in feedback.get("references", ())}
-                                    negatives = [
-                                        row["report_ref"] for row in associations
-                                        if row["match_status"] == "NO_VISIBLE_MATCH" and row["report_ref"] in reports
-                                    ]
-                                    if negatives:
-                                        feedback["historical_no_visible_match_for"] = negatives
-                                    feedback["association_details"] = "USE_CURRENT_TOPOLOGY"
-                                sent = {**sent, "content": dumps(previous, ensure_ascii=False)}
-                            role_session.initial_history.append(sent)
+                        role_session.initial_history.extend(initial_tool_history(sent_batch))
                     if sent_authority is not None:
                         role_session.initial_proofs.append(sent_authority)
                 elif previous and previous_invocation:

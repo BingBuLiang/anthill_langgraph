@@ -13,7 +13,7 @@ from pydantic import JsonValue
 from pydantic_core import to_json
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.communication.messages import ReportEnvelope, VerificationReportPayload
+from anthill.workbench.history_projection import prior_verification_scopes
 from anthill.host.loop import invoke_native
 from anthill.host.session import RoleSession
 from anthill.evidence.references import ReferenceIssue
@@ -353,19 +353,10 @@ class ModelVerificationPlanner:
                         )
                     self._context = refreshed
                 payload = {**self.role_session.project(), **self._payload(goal, progress)}
-                # Advertise only the scope of our own prior reports for the currently
-                # authorized candidate. Re-evaluate each new request independently.
-                targets = {row.hypothesis.ref for row in goal.target_bindings}
-                prior_scopes = [
-                    {"ref": item.target_ref, "mechanism_version": item.target_version,
-                     "coverage": item.coverage}
-                    for envelope in self.role_session.messages.values()
-                    if isinstance(envelope, ReportEnvelope)
-                    and isinstance(item := envelope.payload, VerificationReportPayload)
-                    and item.target_ref in targets
-                ]
-                if prior_scopes:
-                    payload["previous_verification_scopes"] = prior_scopes[-8:]
+                if prior_scopes := prior_verification_scopes(
+                    self.role_session.messages.values(), goal.target_bindings,
+                ):
+                    payload["previous_verification_scopes"] = prior_scopes
                 payload["available_tools"] = sorted(exposed)
                 if "observe" not in exposed:
                     for capability in payload["context"].get("available_capabilities", ()):

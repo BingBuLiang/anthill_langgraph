@@ -16,6 +16,7 @@ from typing import Any, Protocol
 from pydantic import BaseModel
 from pydantic_core import to_json
 
+from anthill.workbench.history_projection import historical_tool_data, suppress_current_cognition_duplicates
 from anthill.workbench.projection import project_request
 from anthill.host.budget import BudgetLedger
 from anthill.contracts.enums import BudgetResource
@@ -158,41 +159,6 @@ def _index_reference_identities(current: dict, results: tuple[dict, ...], identi
                 record("topology", row["id"], row)
 
 
-def _suppress_current_cognition_duplicates(current: dict, results: Sequence[dict]) -> None:
-    """An exact version's current tool result need not repeat in the current Workbench."""
-    workbench = current.get("context_pack", current.get("context", {}))
-    feedbacks = [
-        result.get("evidence_access_feedback") for result in (current, workbench, *results)
-    ]
-    explicit = {
-        (node["ref"], node.get("version_ref")): node
-        for feedback in feedbacks if isinstance(feedback, dict)
-        for node in (feedback.get("cognition_graph") or {}).get("nodes", ())
-        if node.get("version_ref")
-    }
-    for node in (
-        *(workbench.get("cognition_graph") or {}).get("nodes", ()),
-        *(workbench.get("epistemic_state") or {}).get("hypotheses", ()),
-    ):
-        if dedicated := explicit.get((node["ref"], node.get("version_ref"))):
-            for field in ("mechanism", "rationale", "statement"):
-                if field in dedicated and node.get(field) == dedicated[field]:
-                    node.pop(field, None)
-
-
-def _historical_tool_data(value: object) -> object:
-    if isinstance(value, list):
-        return [_historical_tool_data(item) for item in value]
-    if not isinstance(value, dict):
-        return value
-    if {"observation_id", "stream", "start_byte", "end_byte", "text"} <= value.keys():
-        return {
-            **{key: _historical_tool_data(item) for key, item in value.items() if key != "text"},
-            "text_omitted": "HISTORICAL_RAW_PAYLOAD",
-        }
-    return {key: _historical_tool_data(item) for key, item in value.items()}
-
-
 @dataclass(frozen=True)
 class NativeHistoryBatch:
     """One role's original interaction and the live proof required to disclose it."""
@@ -224,7 +190,7 @@ class NativeHistoryBatch:
             result = _wire_object(message)
             if result is None:
                 raise ContractViolation("MODEL_WIRE_HISTORY_BATCH_INVALID")
-            projected = _historical_tool_data(result)
+            projected = historical_tool_data(result)
             assert isinstance(projected, dict)
             projected["delivery_context"] = "HISTORICAL_REQUEST"
             projection.append({**message, "content": to_json(projected).decode()})
@@ -471,7 +437,7 @@ class ModelDelivery:
             reason = str(exc).partition(":")[0]
             raise ModelCallFailed(reason, code=reason, stage="HOST_DISPATCH") from exc
         if self.history is not None:
-            _suppress_current_cognition_duplicates(current, results)
+            suppress_current_cognition_duplicates(current, results)
         if self.annotate is not None:
             self.annotate(current, results)
         if self.current_tool_ids:

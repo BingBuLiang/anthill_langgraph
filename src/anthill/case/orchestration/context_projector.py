@@ -3,7 +3,6 @@
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from json import JSONDecodeError, loads
 from time import monotonic
 
 from pydantic import JsonValue
@@ -26,6 +25,7 @@ from anthill.evidence.references import ReferenceIssue
 from anthill.topology.versions import present_topology_versions, topology_version
 from anthill.reasoning.versions import canonical_ref
 from anthill.workbench.cognition import cognition_view
+from anthill.workbench.history_projection import recalled_interaction
 from anthill.evidence.references import evidence_pin
 from anthill.topology.versions import topology_ref
 from anthill.contracts.context_pack import (
@@ -351,29 +351,6 @@ class DiagnosisContextProjector:
                else {}),
         }
 
-    @staticmethod
-    def _interaction_selectors(value: object) -> set[str]:
-        if isinstance(value, dict):
-            found = set()
-            comparable = {
-                "ref", "device", "capture_ref", "observation_id", "observation_refs",
-                "observation_ids", "relation_ref", "node_ref", "device_id", "version_ref",
-                "evidence_ref", "target_hypotheses", "report_ref", "reviewed_report_refs",
-            }
-            for key, item in value.items():
-                if key in comparable:
-                    if isinstance(item, str):
-                        found.update((item, canonical_ref(item)))
-                    elif isinstance(item, list):
-                        found.update(ref for ref in item if isinstance(ref, str))
-                        found.update(canonical_ref(ref) for ref in item if isinstance(ref, str))
-                if isinstance(item, (dict, list)):
-                    found.update(DiagnosisContextProjector._interaction_selectors(item))
-            return found
-        if isinstance(value, list):
-            return {ref for item in value for ref in DiagnosisContextProjector._interaction_selectors(item)}
-        return set()
-
     def _recall_interactions(self, *, invocation: str | None = None, selectors: set[str] | None = None):
         session = self.session
         if session.access is None:
@@ -383,44 +360,16 @@ class DiagnosisContextProjector:
                 continue
             if invocation and batch.invocation != invocation:
                 continue
-            messages = list(batch.project())
-            assistant, *tools = messages
-            outcomes = []
-            found = set()
-            has_recall = False
-            for call in assistant.get("tool_calls", ()):
-                try:
-                    args = loads(call["function"]["arguments"])
-                    request = args.get("request", {}) if isinstance(args, dict) else {}
-                    has_recall |= isinstance(request, dict) and request.get("operation") == "recall"
-                    if isinstance(args, dict):
-                        args = session.trace.material_refs.history_arguments(args)
-                    found.update(self._interaction_selectors(args))
-                except JSONDecodeError:
-                    pass
-            if has_recall and invocation is None:
-                continue
-            for tool in tools:
-                payload = loads(tool["content"])
-                feedback = payload.get("evidence_access_feedback")
-                if isinstance(feedback, dict) and feedback.get("operation") == "recall":
-                    # Preserve the actual recall request/outcome, not a recursive replay of it.
-                    payload = {**payload, "evidence_access_feedback": {
-                        key: value for key, value in feedback.items()
-                        if key in {"operation", "status", "code", "target"}
-                    }, "nested_recall_omitted": True}
-                outcomes.append({"tool_call_id": tool["tool_call_id"], "result": payload})
-                found.update(self._interaction_selectors(payload))
-            if selectors is not None and not selectors.intersection(found):
-                continue
             try:
                 batch.authorize()
             except DomainError:
                 continue
-            yield {
-                "invocation": batch.invocation, "historical": True,
-                "assistant": assistant, "outcomes": outcomes,
-            }
+            row = recalled_interaction(
+                batch.project(), batch.invocation, explicit=invocation is not None, selectors=selectors,
+                history_arguments=session.trace.material_refs.history_arguments,
+            )
+            if row is not None:
+                yield row
 
     def recall_rows(self, target: RecallTarget) -> tuple[object, list[dict]]:
         """Page authorized existing rows; no acquisition, Case writes or delivery grants."""
