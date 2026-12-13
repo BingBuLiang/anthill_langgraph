@@ -627,3 +627,23 @@ def test_delivered_fact_and_answer_qualifications_do_not_replace_receiver_receip
     assert delivered_lookup_ref(feedback) == "ev:normalized"
     for change in ({"active": False}, {"epoch_match": "MISMATCH"}, {"epoch_match": "HISTORICAL"}):
         assert delivered_lookup_ref({**feedback, **change}) is None
+
+
+def test_foreign_receipt_projection_uses_live_authority_without_reissuing_receipts():
+    from functools import partial
+
+    from anthill.evidence.receipts import project_foreign_receipts
+
+    events, allowed = [], {}
+    project = partial(project_foreign_receipts, events=events, actor="receiver",
+                      sources=lambda: dict(allowed).get)
+    source = {"claim": ["receipt:other", "receipt:self"]}
+    for ref, actor in (("other", "producer"), ("self", "receiver")):
+        events.append({"kind": "evidence_window_delivered", "payload": {
+            "actor": actor, "receipt_id": ref, "evidence_ref": "span:exact",
+        }})
+    allowed["receipt:other"] = "obs:original"
+    assert project(source)["claim"] == ["span:exact", "receipt:self"]
+    allowed.clear()
+    assert project(source)["claim"] == ["source not available to this assignment", "receipt:self"]
+    assert len(events) == 2 and source["claim"][0] == "receipt:other"

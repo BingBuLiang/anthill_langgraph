@@ -3,10 +3,10 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from ipaddress import ip_address
-from re import Match, sub
 from sqlite3 import Error as SQLiteError
-from typing import Literal, cast
+from typing import Literal
 
 
 from anthill.communication.protocol import accepted_request
@@ -38,7 +38,9 @@ from anthill.network.selectors import observation_grant_target, observation_targ
 from anthill.workbench.cognition import cognition_view
 from anthill.host.cognition import commit_cognition
 from anthill.evidence.references import evidence_pin
-from anthill.evidence.receipts import delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref
+from anthill.evidence.receipts import (
+    delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref, project_foreign_receipts,
+)
 from anthill.reasoning.versions import note_cognition_delivery
 from anthill.topology.versions import topology_ref
 from anthill.host.report_authority import applicable_reports, require_report_disclosure_sources
@@ -425,6 +427,10 @@ class _VerificationAssignmentSession:
             observation_is_fresh=self.observation_is_fresh,
             project_route_captures=True,
         )
+        self.project_foreign_receipts = partial(
+            project_foreign_receipts, events=session.trace.events, actor=self.verifier_actor,
+            sources=self.verifier_access.topology_sources if self.verifier_access else None,
+        )
         # The registry and immutable documents are shared. Delivery history and active
         # context belong to the current actor.
         platform_by_device = self.runner.probe_gw.device_platforms
@@ -803,37 +809,6 @@ class _VerificationAssignmentSession:
             and report.mechanism == target.mechanism
             and set(report.fault_targets) == set(target.fault_targets)
         )
-
-    def project_foreign_receipts[T](self, value: T) -> T:
-        """Project already authorized provenance without another actor's Receipt."""
-        receipts = {
-            f"receipt:{row['receipt_id']}": row
-            for event in self.runner.session.trace.events
-            if event["kind"] == "evidence_window_delivered"
-            and (row := event["payload"]).get("actor") != self.verifier_actor
-        }
-        if not receipts:
-            return value
-        locate = self.verifier_access.topology_sources() if self.verifier_access else None
-
-        def replace_receipt(match: Match[str]) -> str:
-            ref = match.group()
-            if (source := receipts.get(ref)) is None:
-                return ref
-            if locate is not None and (observation := locate(ref)) is not None:
-                return source.get("evidence_ref") or observation
-            return "source not available to this assignment"
-
-        def project(item):
-            if isinstance(item, str) and "receipt:" in item:
-                return sub(r"\breceipt:[A-Za-z0-9_-]+", replace_receipt, item)
-            if isinstance(item, dict):
-                return {key: project(child) for key, child in item.items()}
-            if isinstance(item, list):
-                return [project(child) for child in item]
-            return item
-
-        return cast(T, project(value))
 
     def prepare_report(self, action: ReportVerification, rounds: int) -> VerificationReport:
         self.check_verifier_context()

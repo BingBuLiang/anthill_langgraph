@@ -1,9 +1,11 @@
 """Material receipts and stable archive range identities."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from json import dumps
+from re import Match, sub
+from typing import cast
 
 from pydantic import JsonValue
 
@@ -82,3 +84,38 @@ def delivered_lookup_ref(feedback: object) -> str | None:
     ):
         return ref
     return None
+
+
+def project_foreign_receipts[T](
+    value: T, *, events: Sequence[dict], actor: str,
+    sources: Callable[[], Callable[[str], str | None]] | None,
+) -> T:
+    """Project already authorized provenance without another actor's Receipt."""
+    receipts = {
+        f"receipt:{row['receipt_id']}": row
+        for event in events
+        if event["kind"] == "evidence_window_delivered"
+        and (row := event["payload"]).get("actor") != actor
+    }
+    if not receipts:
+        return value
+    locate = sources() if sources is not None else None
+
+    def replace_receipt(match: Match[str]) -> str:
+        ref = match.group()
+        if (source := receipts.get(ref)) is None:
+            return ref
+        if locate is not None and (observation := locate(ref)) is not None:
+            return source.get("evidence_ref") or observation
+        return "source not available to this assignment"
+
+    def project(item):
+        if isinstance(item, str) and "receipt:" in item:
+            return sub(r"\breceipt:[A-Za-z0-9_-]+", replace_receipt, item)
+        if isinstance(item, dict):
+            return {key: project(child) for key, child in item.items()}
+        if isinstance(item, list):
+            return [project(child) for child in item]
+        return item
+
+    return cast(T, project(value))
