@@ -47,7 +47,7 @@ from anthill.reasoning.versions import note_claim_delivery
 from anthill.reasoning.reports import bind_report_basis
 from anthill.topology.versions import topology_ref
 from anthill.host.report_authority import applicable_reports, require_report_disclosure_sources
-from anthill.communication.delivery import bind_verification_report, require_verification_status, combine_source_proofs, replay_verification, report_ref, report_wire
+from anthill.communication.delivery import submitted_verification_report, bind_verification_report, require_verification_status, combine_source_proofs, replay_verification, report_wire
 from anthill.communication.messages import (
     AgentEndpoint, CommunicationAction, CommunicationSourceProof, RequestEnvelope,
     VerificationRequestPayload,
@@ -743,49 +743,16 @@ class _VerificationAssignmentSession:
             citation_receipts=access.citation_receipts if access is not None else None,
             counter_reports=self.relevant_counter_reports, delivered_reports=self.delivered_verification_reports,
         )
-        refs = tuple(pin.ref for pin in material)
-        observations = report_observations(
-            refs, evidence=session.ledger.get, receipts=receipts,
-            visible_span=access.visible_span if access is not None else None,
-        )
-        closing_reason = self.planner.closing_reason
-        # A constrained exit without an assessment records unfinished work.
-        incomplete = action.incomplete or (action.status is None and closing_reason is not None)
-        return VerificationReport(
-            report_ref=report_ref(self.assignment.assignment_ref),
-            native_invocation=self.planner.last_invocation,
-            native_call_id=self.planner.active_call_id,
-            case_id=session.case.case_id,
-            request_ref=goal.request_ref,
-            assignment_ref=self.assignment.assignment_ref,
-            coverage=goal.verification_scope,
-            target_ref=goal.subject_ref,
-            target_version=goal.mechanism_version,
-            scope_revision=session.scope.revision,
-            task_revision=session.case.task.revision,
-            mechanism=goal.mechanism_statement,
-            fault_targets=goal.mechanism_fault_targets,
-            goal_question=goal.proposition,
-            conclusion=action.status,
-            rationale=action.rationale,
-            basis_refs=action.basis_refs,
-            material=material,
-            claims=claims,
-            claim_sources=claim_sources,
-            material_receipts=material_receipts,
-            evidence_refs=tuple(ref for ref in refs if ref.startswith("ev:")),
-            observation_refs=observations,
-            span_refs=tuple(ref for ref in refs if ref.startswith("span:")),
-            reviewed_report_refs=action.reviewed_report_refs,
-            unresolved_conditions=action.unresolved,
-            limitations=action.limitations,
-            answer=action.rationale,
-            execution_outcome="PARTIAL" if incomplete else "COMPLETED",
-            closing_reason=closing_reason,
-            agent_reported=True,
-            decision_impact=goal.expected_decision_impact,
-            stop_reason="AGENT_STOPPED",
-            rounds=rounds,
+        return submitted_verification_report(
+            action, goal=goal, assignment_ref=self.assignment.assignment_ref,
+            invocation=self.planner.last_invocation, call_id=self.planner.active_call_id,
+            scope_revision=session.scope.revision, task_revision=session.case.task.revision,
+            rounds=rounds, closing_reason=self.planner.closing_reason, claims=claims, material=material,
+            claim_sources=claim_sources, material_receipts=material_receipts,
+            observations=report_observations(
+                tuple(pin.ref for pin in material), evidence=session.ledger.get, receipts=receipts,
+                visible_span=access.visible_span if access is not None else None,
+            ),
         )
 
     def cognition_material(self, ref: str, field: str, *, delivered: bool = False) -> str:

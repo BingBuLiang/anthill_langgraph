@@ -14,7 +14,7 @@ from anthill.communication.messages import (
 )
 from anthill.contracts.cognition import BoundRef
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.contracts.verification import VerificationAssignment
+from anthill.contracts.verification import ReportVerification, VerificationAssignment
 
 if TYPE_CHECKING:
     from anthill.infrastructure.storage.sqlite_store import DomainTransaction
@@ -256,6 +256,54 @@ def confirmed_report_deliveries(
                     ),
                 )
             yield record, ref
+
+
+def submitted_verification_report(
+    action: ReportVerification, *, goal: VerificationRequestPayload, assignment_ref: str,
+    invocation: str, call_id: str, scope_revision: int, task_revision: int, rounds: int,
+    closing_reason: str | None, claims: tuple[BoundRef, ...], material: tuple[BoundRef, ...],
+    claim_sources: dict[str, tuple[str, ...]], material_receipts: dict[str, tuple[str, ...]],
+    observations: tuple[str, ...],
+) -> VerificationReport:
+    refs = tuple(pin.ref for pin in material)
+    # A constrained exit without an assessment records unfinished work.
+    incomplete = action.incomplete or (action.status is None and closing_reason is not None)
+    return VerificationReport(
+        report_ref=report_ref(assignment_ref),
+        native_invocation=invocation,
+        native_call_id=call_id,
+        case_id=goal.case_id,
+        request_ref=goal.request_ref,
+        assignment_ref=assignment_ref,
+        coverage=goal.verification_scope,
+        target_ref=goal.subject_ref,
+        target_version=goal.mechanism_version,
+        scope_revision=scope_revision,
+        task_revision=task_revision,
+        mechanism=goal.mechanism_statement,
+        fault_targets=goal.mechanism_fault_targets,
+        goal_question=goal.proposition,
+        conclusion=action.status,
+        rationale=action.rationale,
+        basis_refs=action.basis_refs,
+        material=material,
+        claims=claims,
+        claim_sources=claim_sources,
+        material_receipts=material_receipts,
+        evidence_refs=tuple(ref for ref in refs if ref.startswith("ev:")),
+        observation_refs=observations,
+        span_refs=tuple(ref for ref in refs if ref.startswith("span:")),
+        reviewed_report_refs=action.reviewed_report_refs,
+        unresolved_conditions=action.unresolved,
+        limitations=action.limitations,
+        answer=action.rationale,
+        execution_outcome="PARTIAL" if incomplete else "COMPLETED",
+        closing_reason=closing_reason,
+        agent_reported=True,
+        decision_impact=goal.expected_decision_impact,
+        stop_reason="AGENT_STOPPED",
+        rounds=rounds,
+    )
 
 
 def bind_verification_report(
