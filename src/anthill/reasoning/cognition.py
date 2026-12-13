@@ -23,7 +23,7 @@ from anthill.contracts.cognition import (
 )
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.evidence.references import ReferenceIssue
-from anthill.reasoning.epistemic_state import EpistemicState
+from anthill.reasoning.epistemic_state import EpistemicState, HypothesisSnapshot
 from anthill.reasoning.fault_targets import ensure_hypothesis_fault_targets
 from anthill.reasoning.versions import canonical_ref
 from anthill.topology.versions import topology_ref
@@ -88,6 +88,39 @@ def valid_relations(state: EpistemicState, material: Material) -> tuple[Relation
         for row in state.relations.values()
         if current_basis(state, row.source, material) and current_basis(state, row.target, material)
     )
+
+
+def current_hypothesis_assessment(
+    state: EpistemicState, hyp: HypothesisSnapshot, material: Material,
+    grounded: Collection[str], resolve_report: HypothesisReport | None,
+) -> str | None:
+    """Check the version-bound assessment against the viewer's current evidence and report rights."""
+    ref = hyp.ref
+    evaluation = hyp.evidence_assessment
+    binding = state.hypothesis_evaluation_basis.get(ref)
+    if binding and binding[0] == hyp.mechanism_version:
+        directional = evaluation in DIRECTIONAL
+        subject = BoundRef(ref=ref, version=hyp.mechanism_version)
+
+        for basis in binding[1]:
+            if basis.ref.startswith("REPORT:"):
+                try:
+                    report_version = resolve_report(basis.ref, subject, directional) if resolve_report else None
+                except DomainError:
+                    report_version = None
+                if report_version != basis.version:
+                    evaluation = None
+                    break
+            elif not current_basis(state, basis, material):
+                evaluation = None
+                break
+        if directional and not any(
+            basis.ref in grounded
+            or (basis.ref not in state.claims and not topology_ref(basis.ref))
+            for basis in binding[1]
+        ):
+            evaluation = None
+    return evaluation
 
 
 def stage_cognition(

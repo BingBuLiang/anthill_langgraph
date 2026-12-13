@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Collection
 
-from anthill.contracts.cognition import BoundRef, ClaimEvaluation, Relation
-from anthill.contracts.errors import DomainError
+from anthill.contracts.cognition import ClaimEvaluation, Relation
 from anthill.reasoning.cognition import (
-    DIRECTIONAL, HypothesisReport, Material, current_basis, grounded_claims, valid_relations,
+    DIRECTIONAL, HypothesisReport, Material, current_basis, current_hypothesis_assessment,
+    grounded_claims, valid_relations,
 )
 from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.topology.versions import topology_ref
@@ -167,30 +167,7 @@ def cognition_view(
     for ref in hypotheses:
         hyp = state.hypothesis(ref)
         assert hyp is not None
-        evaluation = hyp.evidence_assessment
-        binding = state.hypothesis_evaluation_basis.get(ref)
-        if binding and binding[0] == hyp.mechanism_version:
-            directional = evaluation in DIRECTIONAL
-            subject = BoundRef(ref=ref, version=hyp.mechanism_version)
-
-            for basis in binding[1]:
-                if basis.ref.startswith("REPORT:"):
-                    try:
-                        report_version = resolve_report(basis.ref, subject, directional) if resolve_report else None
-                    except DomainError:
-                        report_version = None
-                    if report_version != basis.version:
-                        evaluation = None
-                        break
-                elif not current_basis(state, basis, material):
-                    evaluation = None
-                    break
-            if directional and not any(
-                basis.ref in grounded
-                or (basis.ref not in state.claims and not topology_ref(basis.ref))
-                for basis in binding[1]
-            ):
-                evaluation = None
+        evaluation = current_hypothesis_assessment(state, hyp, material, grounded, resolve_report)
         nodes.append(
             {
                 "kind": "hypothesis",
