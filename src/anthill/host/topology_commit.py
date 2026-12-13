@@ -11,7 +11,6 @@ from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.observation_records import ObservationRecord
 from anthill.topology.relations import RouteObservation, TopologyProducer
-from anthill.host.scopes import InvestigationScope
 from anthill.topology.updates import DirectedRemovals, StructuralAssertion
 from anthill.evidence.topology_sources import (
     assertion_basis, recheck_assertion_basis, recheck_removal_basis, removal_basis, require_removal_sources,
@@ -31,7 +30,6 @@ def commit_structural_assertion(
     visible_refs: Collection[str], devices: frozenset[str],
     permits: Callable[[ObservationRecord], bool], delegation_id: str,
     invocation: str, tool_call_id: str, item_index: int, material_cache: dict,
-    advance_footprint: Callable[[tuple[ObservationRecord, ...]], InvestigationScope] | None = None,
     bind_visible_version: Callable[[str], str] | None = None,
     component: str | None = None,
     interface_owner: str | None = None,
@@ -42,7 +40,7 @@ def commit_structural_assertion(
     session.require_current_model_context()
     original = session.network_context
     graph = original.model_copy(deep=True)
-    before_case, before_scope, before_epochs = session.case, session.scope, session.epochs
+    before_case, before_epochs = session.case, session.epochs
     before_raw = session.allow_model_raw_output
     roots = {row.observation_id: row for row in session.committed_observations}
     active = {row.evidence_id: row for row in session.ledger.active_for_case(graph.case_id)}
@@ -96,11 +94,11 @@ def commit_structural_assertion(
 
     def check(tx: "DomainTransaction") -> None:
         if (
-            session.case != before_case or session.scope != before_scope or session.epochs != before_epochs
+            session.case != before_case or session.network_context != original or session.epochs != before_epochs
             or session.allow_model_raw_output != before_raw
         ):
             raise ContractViolation("STRUCTURAL_CONTEXT_CHANGED")
-        if tx.get(graph.case_id) != before_case:
+        if tx.get(graph.case_id) != before_case or tx.topology(graph.case_id) != original:
             raise ContractViolation("STRUCTURAL_CONTEXT_CHANGED")
         cited_evidence = {ref: active[ref] for ref in snapshots if ref in active}
         session.require_current_read_context(tx, tuple(cited_evidence))
@@ -120,17 +118,12 @@ def commit_structural_assertion(
             check(tx)
         return receipt
     graph = type(graph).model_validate(graph.model_dump())
-    scope = advance_footprint(tuple(
-        roots[ref] for ref in sorted({root for ids in snapshots.values() for root in ids})
-    )) if advance_footprint is not None else before_scope
     successor = before_case.advance(CaseStatus.RUNNING)
 
     def persist(tx: "DomainTransaction") -> None:
         check(tx)
         tx.replace(successor, before_case.revision)
         tx.replace_topology(original, graph)
-        if scope != before_scope:
-            tx.replace_scope(scope, before_scope.revision)
 
     session.trace.append("scoping_structural_assertion_committed", {
         "invocation": invocation, "tool_call_id": tool_call_id, "delegation_id": delegation_id,
@@ -139,7 +132,7 @@ def commit_structural_assertion(
         "topology_refs": receipt["changed_refs"], "changes": receipt["changes"],
         "assurance": receipt["assurance"],
     }, commit=persist)
-    session.case, session.network_context, session.scope = successor, graph, scope
+    session.case, session.network_context = successor, graph
     return receipt
 
 

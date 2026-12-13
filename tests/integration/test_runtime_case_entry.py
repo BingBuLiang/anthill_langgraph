@@ -2,14 +2,11 @@
 
 import json
 from collections import Counter
-from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from anthill.agents.models import InvalidRoleConfiguration
-from anthill.agents.registry import AgentRoleRegistry
 from anthill.entrypoints import cli
 from anthill.host import loop
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
@@ -51,9 +48,6 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
         "OPENAI_API_KEY": "unused-offline-key",
         "OPENAI_BASE_URL": "https://offline.invalid/v1",
         "ANTHILL_MODEL_CONTEXT_TOKENS": "8192",
-        "ANTHILL_RUNTIME_CAPACITY": "3",
-        "ANTHILL_RUNTIME_DEPTH": "1",
-        "ANTHILL_RUNTIME_MAX_HANDOFFS": "2",
         "ANTHILL_LOCAL_MODEL_DEBUG": "0",
     }.items():
         monkeypatch.setenv(key, value)
@@ -171,7 +165,10 @@ def test_cli_initializes_without_provider_and_replays_locally(monkeypatch, tmp_p
     assert result["status"] == "CREATED" and not wires
     with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
         assert tx.execution(CASE) == (None, None)
-        assert tx.scope(CASE).case_id == CASE
+        case = tx.get(CASE)
+        assert case.case_id == CASE
+        assert case.task.readable_devices == {"EXAMPLE"}
+        assert case.task.question == "Destination 192.0.2.10 is unreachable from EXAMPLE."
         assert tx.inventories(CASE)[0].source_ref == "inventory:offline"
     assert cli.main(["resume", "--diagnosis", "--case-id", CASE, "--state-db", str(path)]) == 0
     restored = json.loads(capsys.readouterr().out)
@@ -250,23 +247,3 @@ def test_cli_recovers_terminal_cleanup_without_lab_or_provider(monkeypatch, tmp_
                    for row in tx.instances(CASE).values())
         assert sum(event["kind"] == "finished" for event in tx.diagnosis_events(CASE)) == 1
         assert set(tx.instances(CASE)) == {SCOPING, GENERAL}
-
-
-def test_registered_scoping_retains_initial_and_delegated_resource_bounds():
-    definition = AgentRoleRegistry.from_package().get(SCOPING)
-    assert dict(definition.initial_limits) == {
-        "seconds": 180, "llm_calls": 8, "model_raw_bytes": 24 * 1024,
-        "reserve_llm_calls": 3, "reserve_network_reads": 2, "reserve_evidence_accesses": 16,
-        "reserve_archive_scan_bytes": 16 * 1024 * 1024, "reserve_model_raw_bytes": 32 * 1024,
-    }
-    assert dict(definition.delegated_limits) == {
-        "seconds": 60, "llm_calls": 12, "model_raw_bytes": 64 * 1024, "reserve_llm_calls": 1,
-    }
-    with pytest.raises(TypeError):
-        definition.initial_limits["llm_calls"] = 9
-    normalized = replace(definition, initial_limits={"llm_calls": 0})
-    assert normalized.configuration_fingerprint != definition.configuration_fingerprint
-    with pytest.raises(InvalidRoleConfiguration, match="Invalid initial_limits"):
-        replace(definition, initial_limits={"llm_calls": True})
-    with pytest.raises(InvalidRoleConfiguration, match="Invalid delegated_limits"):
-        replace(definition, delegated_limits={"seconds": 0})

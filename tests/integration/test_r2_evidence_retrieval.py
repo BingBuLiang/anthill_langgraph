@@ -58,7 +58,7 @@ async def test_gda_reuses_confirmed_zero_text_matches_without_creating_a_citatio
     assert result.status is CaseStatus.STOPPED and result.diagnosis_result is None
     assert len(feedbacks) == 3
     with store.transaction(write=False) as tx:
-        _, ledger = tx.budget(CASE, "execution")
+        _, ledger = tx.budget(CASE)
         assert ledger.used[BudgetResource.EVIDENCE_ACCESS] == 3
         assert ledger.used[BudgetResource.ARCHIVE_SCAN_BYTES] == len(raw)
         assert ledger.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0

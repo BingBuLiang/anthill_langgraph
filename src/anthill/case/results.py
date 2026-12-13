@@ -39,7 +39,6 @@ def admit_finish(tx, case_id, actor, content, pins, identity):
         raise ContractViolation("FINISH_PROPOSAL_REQUIRED")
     action = TERMINAL_PROPOSAL.validate_python(candidate["proposal"])
     case = tx.get(case_id)
-    scope = tx.scope(case_id)
     epochs = current_epochs(tx, case_id)
     state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
     received = material_delivered(tx, case_id, actor)
@@ -140,7 +139,6 @@ def admit_finish(tx, case_id, actor, content, pins, identity):
         action,
         case=case,
         state=state,
-        scope_revision=scope.revision,
         evidence_version=stamped_evidence,
         bind_version=bind_version,
         sources=partial(response_sources, tx, case_id, actor, epochs, state, bind_version),

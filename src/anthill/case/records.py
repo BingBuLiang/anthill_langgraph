@@ -161,7 +161,7 @@ class ReportedContextItem(StrictModel):
 
 
 class TaskContract(StrictModel):
-    """初始化时核定的任务、授权上界与排除项。运行期调查范围只能在此边界内调整。"""
+    """初始化时冻结任务、授权上界与排除项。任务线索不授予或收窄设备权限。"""
 
     question: str = Field(min_length=1)
     goal: DiagnosisGoal
@@ -178,6 +178,7 @@ class TaskContract(StrictModel):
     reported_context: tuple[ReportedContextItem, ...] = ()
 
     scope_seeds: tuple[str, ...] = ()
+    protocol_domains: frozenset[str] = frozenset()
     revision: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")

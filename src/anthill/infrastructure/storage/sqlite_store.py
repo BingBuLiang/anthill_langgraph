@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -32,7 +32,6 @@ from anthill.evidence.records import EvidenceRecord
 from anthill.evidence.excerpts import EvidenceSpan
 from anthill.evidence.observation_records import ObservationRecord, OutputStream, RawOutputRef
 from anthill.topology.relations import TopologyEdge, TopologyNode
-from anthill.host.scopes import InvestigationScope
 from anthill.evidence.ledger import EvidenceInvalidation
 from anthill.host.budget import BudgetLedger
 from anthill.host.permissions import authorize_raw_stream
@@ -258,8 +257,7 @@ class DomainTransaction:
         }[result.proposal.decision]
         if (current.status is not CaseStatus.RUNNING or self.execution(case_id)[0] != actor
                 or result.case_id != case_id or result.case_revision != current.revision + 1
-                or result.proposal.case_revision != current.revision
-                or result.proposal.scope_revision != self.scope(case_id).revision):
+                or result.proposal.case_revision != current.revision):
             raise ContractViolation("INVALID_FORMAL_CONCLUSION_COMMIT")
         if (result.action_identity != identity or not result.action_digest
                 or self.instances(case_id)[actor]["turn"] != identity[0]):
@@ -282,53 +280,6 @@ class DomainTransaction:
             (case.revision, case.model_dump_json(), case.case_id, expected_revision),
         )
         _check_cas(result.rowcount, "CASE", case.case_id)
-
-    def scope(self, case_id: str, revision: int | None = None) -> InvestigationScope:
-        if revision is not None:
-            row = self._one(
-                "SELECT payload FROM scopes WHERE case_id = ? AND revision = ?", case_id, revision
-            )
-        else:
-            row = self._one(
-                "SELECT payload FROM scopes WHERE case_id = ? ORDER BY revision DESC LIMIT 1",
-                case_id,
-            )
-        return InvestigationScope.model_validate_json(row["payload"])
-
-    def create_scope(self, scope: InvestigationScope) -> None:
-        if (
-            scope.revision != 0
-            or scope.task_contract_revision != self.get(scope.case_id).task.revision
-        ):
-            raise ContractViolation("initial Scope must match the task revision and start at 0")
-        result = self._db.execute(
-            "INSERT INTO scopes VALUES (?, 0, ?) ON CONFLICT(case_id, revision) DO NOTHING",
-            (scope.case_id, scope.model_dump_json()),
-        )
-        if result.rowcount != 1:
-            raise ContractViolation(f"SCOPE_ALREADY_EXISTS: {scope.case_id}")
-
-    def replace_scope(self, scope: InvestigationScope, expected_revision: int) -> None:
-        _next_revision(scope.revision, expected_revision)
-        current = self.scope(scope.case_id)
-        if (scope.scope_id, scope.task_contract_revision) != (
-            current.scope_id,
-            current.task_contract_revision,
-        ):
-            raise ContractViolation("Scope identity and task revision are frozen")
-        result = self._db.execute(
-            """INSERT INTO scopes (case_id, revision, payload)
-               SELECT ?, ?, ? WHERE
-                   (SELECT MAX(revision) FROM scopes WHERE case_id = ?) = ?""",
-            (
-                scope.case_id,
-                scope.revision,
-                scope.model_dump_json(),
-                scope.case_id,
-                expected_revision,
-            ),
-        )
-        _check_cas(result.rowcount, "SCOPE", scope.case_id)
 
     def material_index(self, case_id: str) -> dict[str, str]:
         return {f'E{row["ordinal"]}': row["material_ref"] for row in self._db.execute(
@@ -823,61 +774,31 @@ class DomainTransaction:
              for ref, edge in after.edges.items() if edge != before.edges.get(ref)),
         )
 
-    def budget(self, case_id: str, stage: str) -> tuple[int, BudgetLedger]:
-        row = self._one(
-            "SELECT revision, payload FROM budget_ledgers WHERE case_id = ? AND stage = ?",
-            case_id,
-            stage,
-        )
+    def budget(self, case_id: str) -> tuple[int, BudgetLedger]:
+        row = self._one("SELECT revision, payload FROM budget_ledgers WHERE case_id = ?", case_id)
         return row["revision"], _BUDGET.validate_json(row["payload"])
 
-    def create_budget(self, case_id: str, stage: str, budget: BudgetLedger) -> None:
-        self._db.execute(
-            "INSERT INTO budget_ledgers VALUES (?, ?, 0, ?)",
-            (case_id, stage, _budget_payload(budget)),
+    def create_budget(self, case_id: str, budget: BudgetLedger) -> None:
+        created = self._db.execute(
+            "INSERT INTO budget_ledgers VALUES (?, 0, ?) ON CONFLICT(case_id) DO NOTHING",
+            (case_id, _budget_payload(budget)),
         )
+        if created.rowcount != 1:
+            raise ContractViolation("BUDGET_ALREADY_EXISTS")
 
-    def replace_budget(
-        self, case_id: str, stage: str, budget: BudgetLedger, *, expected_revision: int
-    ) -> None:
-        revision, current = self.budget(case_id, stage)
-        identity = f"{case_id}/{stage}"
-        _check_cas(int(revision == expected_revision), "BUDGET", identity)
+    def replace_budget(self, case_id: str, budget: BudgetLedger, *, expected_revision: int) -> None:
+        revision, current = self.budget(case_id)
+        _check_cas(int(revision == expected_revision), "BUDGET", case_id)
         payload = _budget_payload(budget)
         if current == budget:
             return
         _check_budget_successor(current, budget)
         result = self._db.execute(
             """UPDATE budget_ledgers SET revision = revision + 1, payload = ?
-               WHERE case_id = ? AND stage = ? AND revision = ?""",
-            (payload, case_id, stage, expected_revision),
+               WHERE case_id = ? AND revision = ?""",
+            (payload, case_id, expected_revision),
         )
-        _check_cas(result.rowcount, "BUDGET", identity)
-
-    def extend_verification_budget(
-        self, case_id: str, limits: Mapping[BudgetResource, int], *, expected_revision: int,
-    ) -> None:
-        """Apply a trusted operator's cumulative limit increase to a settled Case."""
-        revision, current = self.budget(case_id, "VERIFICATION")
-        _check_cas(int(revision == expected_revision), "BUDGET", f"{case_id}/VERIFICATION")
-        if self.get(case_id).status is not CaseStatus.STOPPED or current.reservations:
-            raise ContractViolation("BUDGET_EXTENSION_REQUIRES_SETTLED_CASE")
-        if not limits or any(value <= current.limits.get(key, 0) for key, value in limits.items()):
-            raise ContractViolation("BUDGET_EXTENSION_REQUIRES_INCREASE")
-        updated = replace(current, limits=current.limits | dict(limits))
-        self._db.execute(
-            """UPDATE budget_ledgers SET revision = revision + 1, payload = ?
-               WHERE case_id = ? AND stage = 'VERIFICATION' AND revision = ?""",
-            (_budget_payload(updated), case_id, expected_revision),
-        )
-        self.append_diagnosis_event(case_id, len(self.diagnosis_events(case_id)) + 1, {
-            "kind": "verification_budget_extended",
-            "recorded_at": datetime.now(UTC).isoformat(),
-            "payload": {
-                "previous_revision": revision,
-                "limits": {resource.value: amount for resource, amount in limits.items()},
-            },
-        })
+        _check_cas(result.rowcount, "BUDGET", case_id)
 
     def inventory(self, case_id: str, source_ref: str) -> AttestedInventory | None:
         row = self._db.execute(

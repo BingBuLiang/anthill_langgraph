@@ -1,7 +1,6 @@
 """A single production Case/SDK path for scope, evidence and versioned handoff regressions."""
 
 from collections import Counter
-from dataclasses import replace
 from time import time
 
 import pytest
@@ -15,10 +14,8 @@ from test_runtime_evaluation import (
     append_observation,
     diagnose,
 )
-from test_runtime_p1b import advance_scope
 from test_runtime_p2a import ABSTAIN, PROPOSE, finish
 
-from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.resources import BudgetResource
 from anthill.case.records import CaseStatus
 from anthill.host.report_authority import material_delivered
@@ -30,28 +27,29 @@ HANDOFF = ("handoff", {"receiver": GDA, "content": "Continue the investigation."
 
 
 @pytest.mark.parametrize("seconds", [1, 17])
-async def test_handoff_uses_current_instance_deadline_without_a_forced_extra_turn(
+async def test_handoff_shares_case_deadline_without_a_forced_extra_turn(
     tmp_path,
     monkeypatch,
     seconds,
 ):
     store = SQLiteDomainStore(tmp_path / "bounded.db")
-    base = AgentRoleRegistry.from_package()
-    roles = AgentRoleRegistry(
-        replace(base.get(role), max_seconds=seconds) if role == SCOPING else base.get(role)
-        for role in base.ids()
-    )
+    deadlines = set()
 
     def respond(ctx):
+        with store.transaction(write=False) as tx:
+            _, limits = tx.execution(CASE)
+            deadline = limits["deadline"]
+            assert 0 < deadline - time() <= seconds
+            deadlines.add(deadline)
         if ctx["capability"] == SCOPING:
-            with store.transaction(write=False) as tx:
-                row = tx.instances(CASE)[ctx["instance_handle"]]
-                assert 0 < row["deadline"] - time() <= seconds
             return [HANDOFF, WAIT]
         items = ctx["workbench"]["feedback"]
         return [finish(items)] if items else [ABSTAIN]
 
-    result, wires = await diagnose(store, monkeypatch, respond, root=SCOPING, roles=roles)
+    result, wires = await diagnose(
+        store, monkeypatch, respond, root=SCOPING, case_timeout_seconds=seconds,
+    )
+    assert len(deadlines) == 1
     assert [w["capability"] for w in wires] == [SCOPING, GDA, GDA]
     assert result.status == CaseStatus.ABSTAINED
 
@@ -79,7 +77,7 @@ async def test_incomplete_tool_response_is_never_executed(tmp_path, monkeypatch,
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 0 and len(tx.instances(CASE)) == 1
         assert not [e for e in tx.diagnosis_events(CASE) if e["kind"] == "action"]
-        assert tx.budget(CASE, "execution")[1].used[BudgetResource.LLM_CALL] == expected_calls
+        assert tx.budget(CASE)[1].used[BudgetResource.LLM_CALL] == expected_calls
 
 
 async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp_path, monkeypatch):
@@ -189,36 +187,6 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
         subject = state.hypothesis(target.partition("@")[0])
         assert subject.snapshot_version == 2 and subject.evidence_assessment == verdict
         assert verdict in subject.rationale
-
-
-async def test_scope_revision_uses_dispatched_scope_and_rejects_concurrent_change(
-    tmp_path, monkeypatch
-):
-    store = SQLiteDomainStore(tmp_path / "scope.db")
-
-    def respond(ctx):
-        items = ctx["workbench"]["feedback"]
-        if not items:
-            advance_scope(store)
-            return [
-                (
-                    "revise_scope",
-                    {
-                        "proposed_targets": [{"device": "EXAMPLE", "vrf": "new-scope"}],
-                        "rationale": "Review an additional routing instance.",
-                    },
-                )
-            ]
-        if items[0]["name"] == "revise_scope":
-            assert items[0]["reason_code"] == "DIAGNOSIS_READ_SCOPE_CHANGED", items
-            return [ABSTAIN]
-        return [finish(items)]
-
-    result, _ = await diagnose(store, monkeypatch, respond)
-    assert result.status == CaseStatus.ABSTAINED
-    with store.transaction(write=False) as tx:
-        scope = tx.scope(CASE)
-        assert scope.revision == 1 and all(target.vrf != "new-scope" for target in scope.targets)
 
 
 async def test_dispatched_mechanism_revision_must_still_be_current(tmp_path, monkeypatch):

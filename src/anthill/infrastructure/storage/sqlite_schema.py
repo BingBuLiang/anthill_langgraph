@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 """Pre-cutover stores require their original Anthill version."""
 
 SCHEMA = """
@@ -74,12 +74,6 @@ SCHEMA = """
         FOREIGN KEY(case_id,recipient) REFERENCES instances(case_id,capability),
         FOREIGN KEY(case_id,confirmed) REFERENCES model_turns(case_id,turn)
     );
-    CREATE TABLE scopes (
-        case_id TEXT NOT NULL REFERENCES cases(case_id),
-        revision INTEGER NOT NULL CHECK (revision >= 0),
-        payload TEXT NOT NULL,
-        PRIMARY KEY (case_id, revision)
-    );
     CREATE TABLE observations (
         case_id TEXT NOT NULL REFERENCES cases(case_id),
         observation_id TEXT NOT NULL,
@@ -102,11 +96,9 @@ SCHEMA = """
     );
     CREATE INDEX invalidations_by_evidence ON evidence_invalidations(case_id, evidence_id);
     CREATE TABLE budget_ledgers (
-        case_id TEXT NOT NULL REFERENCES cases(case_id),
-        stage TEXT NOT NULL CHECK (stage <> ''),
+        case_id TEXT PRIMARY KEY NOT NULL REFERENCES cases(case_id),
         revision INTEGER NOT NULL CHECK (revision >= 0),
-        payload TEXT NOT NULL,
-        PRIMARY KEY (case_id, stage)
+        payload TEXT NOT NULL
     );
     CREATE TABLE case_inventories (
         case_id TEXT NOT NULL REFERENCES cases(case_id),

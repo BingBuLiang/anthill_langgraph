@@ -62,7 +62,7 @@ async def test_terminal_choice_preserves_budget_and_missing_e_gate(
     assert len(wires) == 2
     assert result.status == (CaseStatus.STOPPED if plain_text else CaseStatus.ABSTAINED)
     with store.transaction(write=False) as tx:
-        assert tx.budget(CASE, "execution")[1].used[BudgetResource.LLM_CALL] == 2
+        assert tx.budget(CASE)[1].used[BudgetResource.LLM_CALL] == 2
         assert not tx.evidence(CASE)
         assert (tx.get(CASE).diagnosis_result is None) == plain_text
 

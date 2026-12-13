@@ -80,6 +80,6 @@ async def test_configuration_reference_reaches_wire_without_authorizing_cli(tmp_
     )
     assert replay.reads == 0 and len(turns) >= 3
     with store.transaction(write=False) as tx:
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used.get(BudgetResource.NETWORK_READ, 0) == 0
         assert not tx.observations(CASE)

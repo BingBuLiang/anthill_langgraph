@@ -179,9 +179,6 @@ async def diagnose(
         environment=environment or OfflineEnvironment(),
         domain_store=store,
         root=root,
-        runtime_limits=options.pop(
-            "runtime_limits", {"capacity": 4, "depth": 2, "max_handoffs": 2}
-        ),
         **options,
         model_factory=lambda trace, roles: OpenAIStructuredModel(
             trace,

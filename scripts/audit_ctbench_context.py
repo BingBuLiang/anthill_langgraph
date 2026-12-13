@@ -21,11 +21,10 @@ def summarize(directory: Path) -> dict:
     with SQLiteDomainStore(db, read_only=True).transaction(write=False) as tx:
         [case_id] = tx.case_ids()
         case = tx.get(case_id)
-        scope = tx.scope(case_id)
         events = tx.diagnosis_events(case_id)
         observations = tx.observations(case_id)
         phase = "execution" if tx.execution(case_id)[0] else "INITIALIZATION"
-        _, budget = tx.budget(case_id, phase)
+        _, budget = tx.budget(case_id)
 
     journal = [(index, row) for index, row in enumerate(events, 1)]
     initialized = next((row for _, row in journal if row["kind"] == "initialized"), {})
@@ -67,7 +66,7 @@ def summarize(directory: Path) -> dict:
         sequences[event["kind"]].append(seq)
     return {
         "case_id": case_id, "status": case.status.value, "runtime": initialized.get("runtime"),
-        "scenario_id": initialized.get("scenario_id"), "scope_devices": sorted(scope.observation_targets),
+        "scenario_id": initialized.get("scenario_id"),
         "usage": dict(used), "attempts": usage_records,
         "stop": {key: terminal.get(key) for key in ("kind", "outcome", "reason_code")},
         "budget_stage": phase, "budget_used": budget.used, "budget_limits": budget.limits,

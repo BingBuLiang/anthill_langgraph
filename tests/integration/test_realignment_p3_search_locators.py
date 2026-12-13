@@ -60,7 +60,7 @@ async def test_verified_search_locations_do_not_disclose_text_or_repeat_read(
     with store.transaction(write=False) as tx:
         actor = turns[0]["instance_handle"]
         assert not any(ref.startswith("span:") for ref in material_delivered(tx, CASE, actor))
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.ARCHIVE_SCAN_BYTES] == (
             saved[0].raw_output_refs[0].captured_bytes
         )

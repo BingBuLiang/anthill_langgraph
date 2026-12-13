@@ -17,7 +17,7 @@ def fixture_result():
     return DiagnosisResult(
         case_id="case:test", case_revision=1,
         proposal=DiagnosisDecisionProposal(
-            decision=DiagnosisDecision.CONCLUDE, case_revision=0, scope_revision=0,
+            decision=DiagnosisDecision.CONCLUDE, case_revision=0,
             evidence_version="v1", anchors=(anchor,),
         ),
         localization={"H": "policy-7"}, mechanisms={"H": "filtering"},

@@ -30,7 +30,7 @@ def _quiescence(tx, case_id, owner, limits):
         if tx.pending(case_id, actor):
             tx.change_status(case_id, actor, "SUSPENDED", "RUNNING")
             return
-    _, budget = tx.budget(case_id, "execution")
+    _, budget = tx.budget(case_id)
     if time() >= limits["deadline"]:
         terminate(tx, case_id, owner, "CASE_DEADLINE_REACHED")
         return

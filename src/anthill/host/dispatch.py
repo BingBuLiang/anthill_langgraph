@@ -33,7 +33,7 @@ def start(tx, case_id, root, roles, authorize, limits, quotas, *, budget=None):
     tx.add_instance(case_id, actor, fingerprint=definition.configuration_fingerprint)
     tx.replace(case.advance(CaseStatus.RUNNING), case.revision)
     tx.initialize_execution(case_id, actor, limits)
-    tx.create_budget(case_id, "execution", budget if budget is not None else BudgetLedger(quotas))
+    tx.create_budget(case_id, budget if budget is not None else BudgetLedger(quotas))
     tx.record(case_id, kind="started", actor=actor)
     return actor
 

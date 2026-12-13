@@ -183,7 +183,7 @@ def freeze_task(
 ) -> TaskContract:
     r"""把解释结果与核定后的策略冻结成 `TaskContract`（$g,\pi,\omega,\eta$ 一次写全）。
 
-    `scope_seeds` 在这里从 Goal 与已报告上下文中抽取，作为建范围的唯一输入；
+    `scope_seeds` 在这里从 Goal 与已报告上下文中抽取，只作为任务线索；
     它不读取任何预设 Claim Plan，否则初始范围会被“要验证什么”反向决定。
     """
     return TaskContract(
@@ -197,6 +197,7 @@ def freeze_task(
         allowed_config_sections=policy.allowed_config_sections,
         output_spec=command.output_spec or interpretation.output_spec,
         reported_context=interpretation.reported_context,
+        protocol_domains=command.protocol_domains,
         scope_seeds=tuple(dict.fromkeys((
             *extract_seeds(goal=interpretation.goal, reported_context=interpretation.reported_context),
             *seed_hints,

@@ -74,7 +74,6 @@ async def diagnose(tmp_path, monkeypatch, environment, scenario, mock):
             excluded_fault_targets=frozenset(x.upper() for x in scenario.excluded_fault_devices),
         ),
         domain_store=store, model_factory=factory, allow_model_raw_output=True,
-        runtime_limits={"capacity": 4, "depth": 2, "max_handoffs": 2},
     )
     result = await app.start(StartDiagnosisCommand(
         case_id="case:offline-capture", scenario_id=scenario.scenario_id,
@@ -131,7 +130,7 @@ async def test_recorded_observation_runs_once_and_remains_authoritative_after_pr
     with store.transaction(write=False) as tx:
         [observed] = tx.observations(result.case_id)
         assert observed.device == "PE3"
-        ledger = tx.budget(result.case_id, "execution")[1]
+        ledger = tx.budget(result.case_id)[1]
         assert ledger.used[BudgetResource.NETWORK_READ] == 1
         assert "PRIVATE_REASONING" not in str(tx.history(
             result.case_id, wires[-1][1]["instance_handle"],

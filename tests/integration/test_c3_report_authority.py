@@ -170,7 +170,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         log = tx.diagnosis_events(CASE)
         assert len([e for e in log if e["kind"] == "closed"]) == 1
         assert [r["ref"] for r in log if r["kind"] == "independent_evaluation"] == [reference]
-        assert tx.budget(CASE, "execution")[1].used[BudgetResource.LLM_CALL] == len(wires)
+        assert tx.budget(CASE)[1].used[BudgetResource.LLM_CALL] == len(wires)
 
 
 async def test_accepted_open_goal_with_no_read_budget_is_blocked_without_handoff(
@@ -217,7 +217,7 @@ async def test_accepted_open_goal_with_no_read_budget_is_blocked_without_handoff
     with store.transaction(write=False) as tx:
         assert not tx.handoff_count(CASE)
         assert not any(e["kind"] == "independent_evaluation" for e in tx.diagnosis_events(CASE))
-        assert tx.budget(CASE, "execution")[1].used.get(BudgetResource.EVIDENCE_ACCESS, 0) == 0
+        assert tx.budget(CASE)[1].used.get(BudgetResource.EVIDENCE_ACCESS, 0) == 0
 
 
 @pytest.mark.parametrize(

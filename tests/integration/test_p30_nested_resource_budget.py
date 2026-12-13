@@ -3,7 +3,7 @@
 from collections import Counter
 
 import pytest
-from test_runtime_evaluation import CASE, HVA, WAIT, OfflineEnvironment, diagnose
+from test_runtime_evaluation import CASE, GDA, HVA, WAIT, OfflineEnvironment, diagnose
 
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.host.resources import BudgetResource as Budget
@@ -83,7 +83,7 @@ async def test_nested_resources_conserve_case_reads_and_accesses(
     assert result.termination["reason_code"] == "GLOBAL_QUIESCENCE"
     assert len(env.backend.calls) == expected
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        _, ledger = tx.budget(CASE, "execution")
+        _, ledger = tx.budget(CASE)
         assert ledger.limits[Budget.NETWORK_READ] == read_cap
         assert ledger.limits[Budget.EVIDENCE_ACCESS] == evidence_cap
         assert ledger.used.get(Budget.NETWORK_READ, 0) == expected
@@ -104,6 +104,50 @@ async def test_nested_resources_conserve_case_reads_and_accesses(
         assert [e["outcome"] for e in events if e["kind"] == "closed"] == ["REPORTED"] * 2
 
 
+async def test_two_callers_reuse_scoping_and_all_three_spend_only_case_costs(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "collaboration.db")
+    env = ReadEnvironment()
+    turns = Counter()
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if n == 1 or (role == SCOPE and n == 3):
+            return [READ]
+        if role == SCOPE:
+            [ref] = ctx["inbound"]
+            return [("report", {"request_id": ref, "content": "Checked the fixture."}), WAIT]
+        if n == 2:
+            return [delegate(SCOPE), WAIT]
+        if role == GDA and n == 5:
+            assert [e["system"]["kind"] for e in ctx["events"]] == ["quiescence"]
+            return [WAIT]
+        assert reported(ctx)
+        if role == GDA:
+            return [delegate(HVA), WAIT] if n == 3 else [WAIT]
+        [ref] = ctx["inbound"]
+        return [("report", {"request_id": ref, "content": "No causal conclusion."}), WAIT]
+
+    result, wires = await diagnose(
+        store, monkeypatch, respond, environment=env, quotas={Budget.NETWORK_READ: 4},
+    )
+    assert result.termination["reason_code"] == "GLOBAL_QUIESCENCE"
+    assert turns == {GDA: 5, HVA: 3, SCOPE: 4}
+    assert len(env.backend.calls) == 4
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        roles = tx.instances(CASE)
+        assert len(roles) == 3 and not tx.relations(CASE)
+        spend = Counter(roles[row.initiator]["capability"] for row in tx.observations(CASE))
+        assert spend == {GDA: 1, HVA: 1, SCOPE: 2}
+        _, budget = tx.budget(CASE)
+        assert budget.used[Budget.NETWORK_READ] == 4 and not budget.reservations
+        assert budget.used[Budget.LLM_CALL] == len(wires)
+        assert budget.used[Budget.LLM_TOKEN] == 25 * len(wires)
+        closed = [e["outcome"] for e in tx.diagnosis_events(CASE) if e["kind"] == "closed"]
+        assert closed == ["REPORTED"] * 3
+
+
 @pytest.mark.parametrize("case_limit,upper", [
     (None, 10), (None, 20), (20, 10), (20, 20), (0, 10),
 ])
@@ -115,38 +159,38 @@ def test_case_budget_hold_and_idempotent_settlement_survive_reopen(tmp_path, cas
         readable_devices=frozenset({DEVICE}), allowed_operations=frozenset({READ_LLDP_NEIGHBORS}),
     ))
     read, missing = Budget.NETWORK_READ, Budget.EVIDENCE_ACCESS
-    lease = "real-operation"
+    operation = "real-operation"
     with store.transaction() as tx:
         tx.create(frozen)
-        tx.create_budget(CASE, "execution", BudgetLedger({read: case_limit}))
+        tx.create_budget(CASE, BudgetLedger({read: case_limit}))
     with SQLiteDomainStore(path).transaction() as tx:
-        revision, meter = tx.budget(CASE, "execution")
+        revision, meter = tx.budget(CASE)
         assert meter.limits == {read: case_limit}
         assert missing not in meter.limits and meter.remaining(missing) == 0
         with pytest.raises(BudgetExceeded):
             meter.reserve("missing-resource", {missing: 1})
         if case_limit == 0:
             with pytest.raises(BudgetExceeded):
-                meter.reserve(lease, {read: upper})
+                meter.reserve(operation, {read: upper})
             assert not meter.reservations and not meter.used
             return
         if case_limit is not None:
             with pytest.raises(BudgetExceeded):
                 meter.reserve("beyond-cap", {read: case_limit + 1})
-        meter.reserve(lease, {read: upper})
-        meter.reserve(lease, {read: upper})
-        tx.replace_budget(CASE, "execution", meter, expected_revision=revision)
+        meter.reserve(operation, {read: upper})
+        meter.reserve(operation, {read: upper})
+        tx.replace_budget(CASE, meter, expected_revision=revision)
     with SQLiteDomainStore(path).transaction() as tx:
-        revision, meter = tx.budget(CASE, "execution")
-        assert meter.reservations == meter.planned == {lease: {read: upper}}
+        revision, meter = tx.budget(CASE)
+        assert meter.reservations == meter.planned == {operation: {read: upper}}
         assert meter.remaining(read) == (None if case_limit is None else case_limit - upper)
         with pytest.raises(ContractViolation):
-            meter.commit(lease, {read: upper + 1})
-        meter.commit(lease, {read: 1})
-        meter.commit(lease, {read: 1})
-        tx.replace_budget(CASE, "execution", meter, expected_revision=revision)
+            meter.commit(operation, {read: upper + 1})
+        meter.commit(operation, {read: 1})
+        meter.commit(operation, {read: 1})
+        tx.replace_budget(CASE, meter, expected_revision=revision)
     with SQLiteDomainStore(path, read_only=True).transaction(write=False) as tx:
-        _, meter = tx.budget(CASE, "execution")
-        assert meter.completed == {lease: {read: 1}}
+        _, meter = tx.budget(CASE)
+        assert meter.completed == {operation: {read: 1}}
         assert meter.used == {read: 1} and not meter.reservations
         assert meter.remaining(read) == (None if case_limit is None else case_limit - 1)

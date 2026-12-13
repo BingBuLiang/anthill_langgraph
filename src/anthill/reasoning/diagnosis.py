@@ -212,7 +212,6 @@ class DiagnosisDecisionProposal(StrictModel):
 
     decision: DiagnosisDecision
     case_revision: int = Field(ge=0)
-    scope_revision: int = Field(ge=0)
     evidence_version: Text
     selected_hypotheses: tuple[Text, ...] = ()
     evaluation_refs: tuple[Text, ...] = ()

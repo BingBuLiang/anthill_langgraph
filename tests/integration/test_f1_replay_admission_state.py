@@ -16,12 +16,11 @@ async def test_rejected_span_does_not_commit_domain_delta(tmp_path, monkeypatch)
         with store.transaction(write=False) as tx:
             return (
                 tx.get(CASE),
-                tx.scope(CASE),
                 tx.topology(CASE),
                 tx.observations(CASE),
                 tx.evidence(CASE),
                 tx.spans(CASE),
-                tx.budget(CASE, "execution")[1].reservations,
+                tx.budget(CASE)[1].reservations,
                 tuple(e for e in tx.diagnosis_events(CASE) if e["kind"] == "cognition_committed"),
             )
 
@@ -55,7 +54,7 @@ async def test_rejected_span_does_not_commit_domain_delta(tmp_path, monkeypatch)
 
     result, _ = await diagnose(store, monkeypatch, respond)
     # The current call reservation is a separate real execution fact.
-    assert [snap[:6] + snap[7:] for snap in snapshots][0] == [
-        snap[:6] + snap[7:] for snap in snapshots
+    assert [snap[:5] + snap[6:] for snap in snapshots][0] == [
+        snap[:5] + snap[6:] for snap in snapshots
     ][1]
     assert result.diagnosis_result is None

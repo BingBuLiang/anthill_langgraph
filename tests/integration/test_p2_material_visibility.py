@@ -88,6 +88,6 @@ async def test_archive_locator_differs_from_authorized_restored_material(
     actor = wires[0]["instance_handle"]
     with store.transaction(write=False) as tx:
         assert refs == list(set(refs) & material_delivered(tx, CASE, actor))
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.NETWORK_READ] == 1
         assert bool(ledger.used.get(BudgetResource.MODEL_RAW_BYTES)) == allow_raw

@@ -4,25 +4,5 @@ name = "Diagnosis Scoping Agent"
 description = "Discover and refine network context, structural relationships, and dependencies relevant to diagnosis"
 model = "deepseek-flash"
 capabilities = ["scenario_analysis", "task_planning"]
-tool_tags = ["inspect_evidence", "restore_evidence", "search_evidence", "recall", "query_topology", "read_network", "read_cli", "assert_structure", "revise_scope", "load_skill"]
-max_turns = 12
-max_seconds = 240
-# 独立 HANDOFF 的超时秒数，仍受 Case 总截止时间约束。
-handoff_timeout_seconds = 120
+tool_tags = ["inspect_evidence", "restore_evidence", "search_evidence", "recall", "query_topology", "read_network", "read_cli", "assert_structure", "load_skill"]
 prompt_file = "scoping.md"
-
-[initial_limits]
-seconds = 180
-llm_calls = 8
-model_raw_bytes = 24576
-reserve_llm_calls = 3
-reserve_network_reads = 2
-reserve_evidence_accesses = 16
-reserve_archive_scan_bytes = 16777216
-reserve_model_raw_bytes = 32768
-
-[delegated_limits]
-seconds = 60
-llm_calls = 12
-model_raw_bytes = 65536
-reserve_llm_calls = 1

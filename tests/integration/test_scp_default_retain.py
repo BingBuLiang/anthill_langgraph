@@ -53,6 +53,6 @@ async def test_scp_keeps_authorized_capture_without_recharging_and_drops_revocat
     )
     assert len(turns) >= 5 and replay.reads == 1
     with store.transaction(write=False) as tx:
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.MODEL_RAW_BYTES] == len((MARKER + "\n").encode())
         assert ledger.used[BudgetResource.NETWORK_READ] == 1

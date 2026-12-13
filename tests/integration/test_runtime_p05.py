@@ -64,37 +64,31 @@ async def test_repeated_hypothesis_revisions_leave_investigation_open(tmp_path, 
 
 
 @pytest.mark.parametrize("child_calls", [0, 2])
-async def test_child_budget_preserves_parent_terminal_call(tmp_path, monkeypatch, child_calls):
+async def test_shared_case_budget_does_not_reserve_parent_terminal_call(tmp_path, monkeypatch, child_calls):
     store = SQLiteDomainStore(tmp_path / "balance.db")
     counts = Counter()
-    closing = None
 
     def respond(ctx):
-        nonlocal closing
         role = ctx["capability"]
         counts[role] += 1
-        items = ctx["workbench"]["feedback"]
         if role == HVA:
             return [("inspect_evidence", {"ref": "ev:unknown"})]
-        if counts[GDA] == 1:
-            return [ABSTAIN, REQUEST, WAIT]
-        [event] = ctx["events"]
-        assert event["system"]["reason_code"] == "BUDGET_EXHAUSTED", event
-        assert not ctx["outbound"]
-        closing = items[0]["result"]
-        return [finish(items)]
+        assert counts[GDA] == 1
+        return [ABSTAIN, REQUEST, WAIT]
 
-    result, _ = await diagnose(
+    result, wires = await diagnose(
         store,
         monkeypatch,
         respond,
-        quotas={BudgetResource.LLM_CALL: 2 + child_calls},
+        quotas={BudgetResource.LLM_CALL: 1 + child_calls},
     )
-    assert closing and result.status is CaseStatus.ABSTAINED
-    assert counts[GDA] == 2 and counts[HVA] == child_calls
+    assert result.status == CaseStatus.STOPPED
+    assert result.termination["reason_code"] == "BUDGET_EXHAUSTED"
+    assert len(wires) == 1 + child_calls
+    assert counts[GDA] == 1 and counts[HVA] == child_calls
     with store.transaction(write=False) as tx:
-        ledger = tx.budget(CASE, "execution")[1]
-        assert ledger.used[BudgetResource.LLM_CALL] == 2 + child_calls
+        ledger = tx.budget(CASE)[1]
+        assert ledger.used[BudgetResource.LLM_CALL] == 1 + child_calls
         assert not ledger.reservations and not tx.relations(CASE)
         assert not any(e.get("name") == "report" for e in tx.diagnosis_events(CASE))
 
@@ -128,7 +122,7 @@ async def test_sdk_hva_input_rejection_is_not_charged(tmp_path, monkeypatch):
     )
     assert len(rejected) == 1 and result.status == CaseStatus.ABSTAINED
     with store.transaction(write=False) as tx:
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.LLM_CALL] == len(wires) == 3
         assert ledger.used[BudgetResource.LLM_TOKEN] == len(wires) * 25
         assert not ledger.reservations

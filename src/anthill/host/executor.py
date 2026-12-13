@@ -13,6 +13,7 @@ from anthill.agents.cognition import ProposeHypotheses, ReviseHypothesis, Submit
 from anthill.knowledge.skill_material import KnowledgeSlice
 from anthill.agents.reads import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.agents.general_diagnosis.terminal import TerminalAction
+from anthill.host.budget import reservation_key
 from anthill.host.resources import BudgetResource
 from anthill.evidence.status import ObservationStatus
 from anthill.topology.relations import TopologyProducer
@@ -23,7 +24,6 @@ from anthill.host.exceptions import BudgetExceeded
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.host.history import delivered_requests
 from anthill.host.evidence_execution import EvidenceAccess
-from anthill.host.scopes import ScopeExpansionProposal, ScopeExpansionRequest
 from anthill.evidence.capture import capture_within_projection
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.ledger import InMemoryEvidenceLedger
@@ -43,9 +43,9 @@ from anthill.host.diagnosis_read import (
     AdmittedDiagnosisRead, bind_read_hypotheses, diagnosis_read_request,
 )
 from anthill.host.permissions import ReadPermissionPolicy
+from anthill.host.scope import initialize_scope, task_protocol_domains
 from anthill.host.read_coordinator import commit_observation
 from anthill.host.report_authority import evaluation_delivered, record_evaluation
-from anthill.host.scope import revise_scope
 from anthill.host.structural_batch import apply_assertion_parts
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
@@ -91,16 +91,16 @@ def _authorize_observation(task, observation):
     return True
 
 
-def _reserve(tx, case_id, actor, quotas, identity, *, settle=False):
-    revision, ledger = tx.budget(case_id, "execution")
+def _reserve(tx, case_id, quotas, identity, *, settle=False):
+    revision, ledger = tx.budget(case_id)
     ledger.reserve(identity, quotas)
     if settle:
         ledger.commit(identity, quotas)
-    tx.replace_budget(case_id, "execution", ledger, expected_revision=revision)
+    tx.replace_budget(case_id, ledger, expected_revision=revision)
 
 
-def _charge(tx, case_id, actor, resource):
-    _reserve(tx, case_id, actor, {resource: 1}, uuid4().hex, settle=True)
+def _charge(tx, case_id, resource):
+    _reserve(tx, case_id, {resource: 1}, uuid4().hex, settle=True)
 
 
 def runtime_hooks(
@@ -181,7 +181,7 @@ def runtime_hooks(
         topology = tx.topology(case_id)
         raw_lookup = None
         if store:
-            _, budget = tx.budget(case_id, "execution")
+            _, budget = tx.budget(case_id)
             raw_lookup = topology_source_lookup(
                 store, case, DiagnosisTrace(case_id, store), epochs,
                 allow_text=allow_model_raw_output,
@@ -260,9 +260,12 @@ def runtime_hooks(
 
     def project(tx, case_id, actor, history):
         case, ledger, topology, selection, observations = snapshot(tx, case_id)
-        _, budget = tx.budget(case_id, "execution")
+        _, budget = tx.budget(case_id)
         pack = build_context_pack(
-            case=case, scope=tx.scope(case_id), network_view=topology, ledger=ledger,
+            case=case, network_view=topology, ledger=ledger,
+            scope=initialize_scope(
+                task=case.task, case_id=case_id, known_topology=case.task.readable_devices,
+            ),
             capabilities=capabilities, budget=budget, budget_stage="VERIFICATION",
             epochs=epochs, observations=observations, relation_projection=selection,
         )
@@ -396,7 +399,7 @@ def runtime_hooks(
         row, _, span = evidence_source(tx, case_id, pin, epochs=epochs)
         if span:
             raise PermissionDenied("EXCERPT_REQUIRES_AUTHORIZED_ARCHIVE")
-        _charge(tx, case_id, actor, BudgetResource.EVIDENCE_ACCESS)
+        _charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
         return {"material_ref": pin, "evidence": row.model_dump(mode="json")}
 
     def query_structure(tx, case_id, actor, query):
@@ -405,7 +408,7 @@ def runtime_hooks(
         device = query.device.upper() if query.device else None
         if device and device not in devices:
             raise PermissionDenied("TOPOLOGY_DEVICE_OUTSIDE_SCOPE")
-        _charge(tx, case_id, actor, BudgetResource.EVIDENCE_ACCESS)
+        _charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
         if query.mode == "LIST_COMMANDS":
             gateway = read_gateway(case, InMemoryObservationStore(), actor)
             commands = gateway.replay_commands(
@@ -437,23 +440,6 @@ def runtime_hooks(
             delivered=delivered, cursor=lambda position: f"{stamp}:{position}",
         )
 
-    def change_scope(tx, case_id, actor, proposal):
-        _require_current_basis(tx, case_id, actor)
-        before = tx.scope(case_id)
-        case = tx.get(case_id)
-        request = ScopeExpansionRequest(
-            **proposal.model_dump(), request_id=uuid4().hex, goal_id=case_id,
-            case_id=case_id, current_scope_ref=before.scope_id, base_revision=before.revision,
-        )
-        if any(not resolve(tx, case_id, actor, ref) for ref in request.supporting_evidence_refs):
-            raise PermissionDenied("SCOPE_EVIDENCE_UNAVAILABLE")
-        after = revise_scope(before, request, task=case.task)
-        if after == before:
-            return {"scope_revision": before.revision}
-        _charge(tx, case_id, actor, BudgetResource.SCOPE_PIVOT)
-        tx.replace_scope(after, expected_revision=before.revision)
-        return {"scope_revision": after.revision}
-
     def prepare_read(tx, case_id, actor, proposal):
         _require_current_basis(tx, case_id, actor, topology=False)
         case = tx.get(case_id)
@@ -477,9 +463,8 @@ def runtime_hooks(
                        if _authorize_observation(case.task, row)]
             if current_network_view_status(visible, epochs).get(key) == "UNSUPPORTED":
                 raise ContractViolation("BGP_PRE_POLICY_VIEW_UNAVAILABLE")
-        permitted = tx.scope(case_id)
-        if request.device not in permitted.observation_targets | permitted.frontier_targets:
-            raise PermissionDenied("OUTSIDE_CURRENT_SCOPE")
+        # A REQUEST can identify the work, but never grants device or operation access.
+        ReadPermissionPolicy.for_task(case.task).check(case.task, request)
         if any(not resolve(tx, case_id, actor, ref) for ref in getattr(proposal, "evidence_refs", ())):
             raise PermissionDenied("EVIDENCE_UNAVAILABLE")
         state = EpistemicState.from_events(case_id, tx.diagnosis_events(case_id))
@@ -529,7 +514,8 @@ def runtime_hooks(
 
                 return load, commit_reuse
         admitted = AdmittedDiagnosisRead(request=request, gateway=gateway, observations=observations)
-        _reserve(tx, case_id, actor, {BudgetResource.NETWORK_READ: 1}, admitted.lease)
+        reservation = reservation_key(case_id, request_id)
+        _reserve(tx, case_id, {BudgetResource.NETWORK_READ: 1}, reservation)
         async def run():
             result = await admitted.execute(ObservationInterpreter(capabilities), remaining_seconds=seconds)
             (observation,) = observations.all_for_case(case_id)
@@ -546,14 +532,15 @@ def runtime_hooks(
                 if count is None:
                     count = feedback.adapter_calls
                 (observation,) = observations.all_for_case(case_id)
-            revision, ledger = fresh.budget(case_id, "execution")
-            ledger.commit(admitted.lease, {BudgetResource.NETWORK_READ: count})
-            fresh.replace_budget(case_id, "execution", ledger, expected_revision=revision)
-            if fresh.scope(case_id) != permitted:
-                fresh.record(case_id, kind="read_scope_rejected", actor=actor,
+            revision, ledger = fresh.budget(case_id)
+            ledger.commit(reservation, {BudgetResource.NETWORK_READ: count})
+            fresh.replace_budget(case_id, ledger, expected_revision=revision)
+            current_case = fresh.get(case_id)
+            if current_case.revision != case.revision or current_case.task != case.task:
+                fresh.record(case_id, kind="read_context_changed", actor=actor,
                              observation_id=observation.observation_id if value is not None else None,
-                             reason_code="DIAGNOSIS_READ_SCOPE_CHANGED")
-                return {"status": "DIAGNOSIS_READ_SCOPE_CHANGED"}
+                             reason_code="MODEL_CASE_CONTEXT_CHANGED")
+                return {"status": "MODEL_CASE_CONTEXT_CHANGED"}
             if value is not None:
                 commit_observation(
                     fresh, observation, result, devices=case.task.readable_devices,
@@ -586,7 +573,7 @@ def runtime_hooks(
         state = SkillSessionState(
             registry=skill_registry or DEFAULT_SKILL_REGISTRY,
             platforms=frozenset(gateway.device_platforms.values()),
-            protocol_domains=frozenset(tx.scope(case_id).protocol_domains),
+            protocol_domains=task_protocol_domains(case.task),
             capabilities=capabilities,
             allowed_operations=case.task.allowed_operations - case.task.denied_operations,
         )
@@ -679,7 +666,7 @@ def runtime_hooks(
             if (span is None or span.blob_digest != ref.digest
                     or sha256(hit["text"].encode()).hexdigest() != span.slice_digest):
                 raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
-            _charge(tx, case_id, actor, BudgetResource.EVIDENCE_ACCESS)
+            _charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
 
             async def reuse(result=hit):
                 return result
@@ -693,12 +680,12 @@ def runtime_hooks(
                 return {**value, "reused": True}
 
             return reuse, commit_reuse
-        lease = f"archive:{actor}:{uuid4().hex}"
+        reservation = f"archive:{actor}:{uuid4().hex}"
         quotas = {
             BudgetResource.EVIDENCE_ACCESS: 1, BudgetResource.ARCHIVE_SCAN_BYTES: ref.captured_bytes,
             BudgetResource.MODEL_RAW_BYTES: min(MAX_WINDOW_BYTES, ref.captured_bytes),
         }
-        _reserve(tx, case_id, actor, quotas, lease)
+        _reserve(tx, case_id, quotas, reservation)
         scanned = 0
 
         def account(count):
@@ -717,17 +704,17 @@ def runtime_hooks(
             allowed = value is not None and error is None and not fresh.invalidations(
                 case_id, f"ev:{observation_id}:raw-cli",
             )
-            revision, ledger = fresh.budget(case_id, "execution")
+            revision, ledger = fresh.budget(case_id)
             presented = 0
             if allowed:
                 prior_windows = _delivered_archive_ranges(fresh, case_id, actor, observation_id, stream, ref.digest)
                 bounds = value.start_byte, value.start_byte + len(value.data)
                 presented = sum(right - left for left, right in range_gaps(bounds, prior_windows))
-            ledger.commit(lease, {
+            ledger.commit(reservation, {
                 BudgetResource.EVIDENCE_ACCESS: 1, BudgetResource.ARCHIVE_SCAN_BYTES: scanned,
                 BudgetResource.MODEL_RAW_BYTES: presented,
             })
-            fresh.replace_budget(case_id, "execution", ledger, expected_revision=revision)
+            fresh.replace_budget(case_id, ledger, expected_revision=revision)
             if not allowed:
                 return {"status": error or "ARCHIVE_SOURCE_STALE"}
             text = value.data.decode("utf-8", errors="replace")
@@ -745,7 +732,7 @@ def runtime_hooks(
                     span_id=retained_span_id(receipt), observation_id=observation_id,
                     stream=stream, start_byte=receipt.start, end_byte=receipt.end,
                     blob_digest=ref.digest, slice_digest=raw_digest, retained_by=actor,
-                    receipt_id=lease,
+                    receipt_id=reservation,
                 )
                 try:
                     fresh.retain_span(case_id, span)
@@ -830,8 +817,8 @@ def runtime_hooks(
                     if raw.captured_bytes > MAX_CAPTURE_BYTES - sum(map(len, captures.values())):
                         raise BudgetExceeded("ARCHIVE_SCAN_BYTES_EXHAUSTED")
                     scan = BudgetResource.ARCHIVE_SCAN_BYTES
-                    lease = f"structural:{uuid4().hex}"
-                    _reserve(tx, case_id, actor, {scan: raw.captured_bytes}, lease, settle=True)
+                    reservation = f"structural:{uuid4().hex}"
+                    _reserve(tx, case_id, {scan: raw.captured_bytes}, reservation, settle=True)
                     captures[capture_key] = tx.raw_outputs(case_id).read_capture(
                         raw.digest, raw.captured_bytes, account=lambda _: None,
                     )
@@ -893,7 +880,7 @@ def runtime_hooks(
 
     def recall(tx, case_id, actor, selection):
         from anthill.workbench.recall import actor_recall
-        _charge(tx, case_id, actor, BudgetResource.EVIDENCE_ACCESS)
+        _charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
         return actor_recall(
             tx, case_id, actor, selection, resolve=resolve, epochs=epochs,
             structure=lambda ref: recalled_structure(snapshot(tx, case_id)[3], ref),
@@ -918,7 +905,6 @@ def runtime_hooks(
             menu_model=StructuralAssertionArguments,
         )),
         ("load_skill", _tool("load_skill", SkillLoadProposal, load_skill)),
-        ("revise_scope", _tool("revise_scope", ScopeExpansionProposal, change_scope)),
         ("read_network", _tool("read_network", DiagnosisReadProposal, prepare_read, external=True)),
         ("recall", _tool("recall", RecallEvidenceAction, recall)),
         ("search_evidence", _tool("search_evidence", SearchEvidenceAction, search_archive, external=True)),
@@ -1022,7 +1008,6 @@ def _delivered_archive_ranges(tx, case_id, actor, observation_id, stream, blob_d
 def _source_revision(tx, case_id):
     return {
         "case": tx.get(case_id).revision,
-        "scope": tx.scope(case_id).revision,
         "topology": topology_version(tx.topology(case_id).model_dump(mode="json")),
     }
 
@@ -1033,8 +1018,6 @@ def _require_current_basis(tx, case_id, actor, *, topology=True):
     current = _source_revision(tx, case_id)
     if not basis or basis.get("case") != current["case"]:
         raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
-    if basis.get("scope") != current["scope"]:
-        raise ContractViolation("DIAGNOSIS_READ_SCOPE_CHANGED")
     if topology and basis.get("topology") != current["topology"]:
         raise ContractViolation("TOPOLOGY_CONTEXT_CHANGED")
 

@@ -133,7 +133,7 @@ async def test_vrp_real_capture_derives_topology_before_handoff(tmp_path, monkey
                    for row in graph.edges.values())
         [observation] = tx.observations(CASE)
         assert sum(row.fact["kind"] == "raw_cli" for row in tx.evidence(CASE)) == 1
-        assert tx.budget(CASE, "execution")[1].used[BudgetResource.NETWORK_READ] == 1
+        assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
         assert tx.handoff_count(CASE) == 1
         saved = tx.get(CASE)
     window = store.read_raw_output(

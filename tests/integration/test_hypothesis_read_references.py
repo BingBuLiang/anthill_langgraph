@@ -5,11 +5,14 @@ from collections import Counter
 import pytest
 from test_p4_a_2_vertical_slices import RecordEnvironment, read
 from test_runtime_evaluation import CASE, GDA, HVA, WAIT, diagnose
+from test_runtime_p2a import PROPOSE
+from tests.fixtures.config_evidence import sample_config_payload
 
 from anthill.host.resources import BudgetResource
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.network.frr import READ_LLDP_NEIGHBORS
+from anthill.network.adapters.fake import FakeReadGateway
+from anthill.network.frr import READ_DEVICE_CONFIG, READ_LLDP_NEIGHBORS
 
 
 @pytest.mark.parametrize("role", ["gda", "hva"])
@@ -105,6 +108,60 @@ async def test_read_binding_is_authorized_against_the_actual_actor_and_wire(
             assert attribution["hypothesis_refs"] == [refs[int(mode == "wrong_target")]]
         else:
             assert event["outcome"] == "REJECTED", event
-        assert tx.budget(CASE, "execution")[1].used.get(BudgetResource.NETWORK_READ, 0) == int(
+        assert tx.budget(CASE)[1].used.get(BudgetResource.NETWORK_READ, 0) == int(
             allowed
         )
+
+
+async def test_gda_can_read_only_authorized_config_after_proposal_without_handoff(
+    tmp_path, monkeypatch,
+):
+    store = SQLiteDomainStore(tmp_path / "proposal.db")
+    env = RecordEnvironment()
+    env.adapter = FakeReadGateway({
+        ("EXAMPLE", READ_DEVICE_CONFIG): sample_config_payload(device="EXAMPLE"),
+    })
+    target = None
+    turns = 0
+
+    def respond(ctx):
+        nonlocal target, turns
+        turns += 1
+        assert ctx["capability"] == GDA
+        if turns == 1:
+            return [PROPOSE]
+        if turns == 2:
+            [item] = ctx["workbench"]["feedback"]
+            [target] = item["result"]["hypotheses"]
+            return [
+                ("read_network", {
+                    "device": "EXAMPLE", "operation": READ_DEVICE_CONFIG,
+                    "args": {"section": section}, "hypothesis_refs": [target],
+                    "purpose": "Check the proposed cause against the offline fixture.",
+                })
+                for section in ("all", "bgp")
+            ]
+        return [WAIT]
+
+    await diagnose(
+        store, monkeypatch, respond, environment=env,
+        host_policy=HostPolicy(
+            readable_devices=frozenset({"EXAMPLE"}),
+            allowed_operations=frozenset({READ_DEVICE_CONFIG}),
+            allowed_config_sections=frozenset({"bgp"}),
+        ),
+    )
+    [call] = env.adapter.calls
+    assert call.args == {"section": "bgp"} and call.task_ref is None
+    with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
+        [agent] = tx.instances(CASE)
+        [observation] = tx.observations(CASE)
+        assert observation.initiator == agent and observation.operation == READ_DEVICE_CONFIG
+        events = tx.diagnosis_events(CASE)
+        denied, accepted = [e for e in events if e.get("name") == "read_network" and e["kind"] == "action"]
+        assert denied["outcome"] == "REJECTED" and denied["reason_code"] == "POLICY_DENIED"
+        assert accepted["outcome"] == "EXECUTED"
+        [attribution] = [e for e in events if e["kind"] == "read_attribution"]
+        assert attribution["observation_id"] == observation.observation_id
+        assert attribution["hypothesis_refs"] == [target] and tx.evidence(CASE)
+        assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1

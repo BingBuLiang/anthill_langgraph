@@ -11,10 +11,8 @@ from anthill.network.read_types import PrefixQuerySemantics
 from anthill.network.reads import READ_CLI, ReadRequest, ReadScope
 from anthill.host.scopes import InvestigationTarget
 from anthill.network.capabilities import (
-    READ_BGP_PEER,
     READ_BGP_ROUTE,
     READ_DEVICE_CONFIG,
-    READ_IP_ROUTE,
     READ_VRRP_STATUS,
 )
 
@@ -59,31 +57,6 @@ def _read_target(
         )
     except ValidationError:
         return None
-
-
-# Selectors defined by the read capabilities. Semantic subjects such as a
-# policy name may coexist on a Goal target without being a query selector.
-_NETWORK_READ_SELECTORS = {
-    READ_BGP_PEER: ("vrf", "afi_safi", "peer"),
-    READ_BGP_ROUTE: ("vrf", "afi_safi", "table", "peer", "prefix"),
-    READ_IP_ROUTE: ("vrf", "afi_safi", "table", "prefix"),
-}
-
-
-def observation_grant_target(operation: str, target: InvestigationTarget) -> InvestigationTarget:
-    fields = _NETWORK_READ_SELECTORS.get(operation)
-    if fields is None:
-        return target
-    selectors = {name: getattr(target, name) for name in fields}
-    if operation == READ_BGP_ROUTE and target.stage is not None:
-        stage_tables = {
-            "bgp_import": {"adj_rib_in_pre_policy", "adj_rib_in_post_policy"},
-            "bgp_export": {"adj_rib_out"},
-        }
-        if target.table not in stage_tables.get(target.stage, ()):
-            # A stage without a matching read view does not authorize one implicitly.
-            selectors["stage"] = target.stage
-    return InvestigationTarget(device=target.device, **selectors)
 
 
 def observation_target(request: ReadRequest) -> InvestigationTarget | None:

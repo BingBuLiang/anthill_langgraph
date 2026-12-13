@@ -18,7 +18,6 @@ from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 from anthill.host.executor import runtime_hooks, validate_runtime_input
 from anthill.host.loop import run_case
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.host.scope import initialize_scope
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
@@ -47,9 +46,6 @@ async def test_production_read_commits_authorized_evidence_and_actual_delivery(m
     )
     with store.transaction() as tx:
         tx.create(case)
-        tx.create_scope(initialize_scope(
-            task=case.task, case_id=CASE, known_topology=("EXAMPLE",),
-        ))
         tx.record(CASE, kind="initialized", **epochs.model_dump())
 
     fake = FakeReadGateway({
@@ -104,8 +100,7 @@ async def test_production_read_commits_authorized_evidence_and_actual_delivery(m
     model = _production_mock(monkeypatch, mock, store, roles, hooks)
     result = await run_case(
         store, CASE, root=ROOT, roles=roles, invoke=model.invoke,
-        limits={"deadline": time() + 10, "capacity": 3, "depth": 1, "max_handoffs": 1,
-                "token_bound": 1000},
+        limits={"deadline": time() + 10, "token_bound": 1000},
         quotas={BudgetResource.NETWORK_READ: 1, BudgetResource.LLM_CALL: 5,
                 BudgetResource.LLM_TOKEN: 5000}, **hooks,
     )
@@ -117,7 +112,7 @@ async def test_production_read_commits_authorized_evidence_and_actual_delivery(m
         owner, _ = tx.execution(CASE)
         assert observation.initiator == owner
         assert evidence.observation_id == observation.observation_id
-        assert tx.budget(CASE, "execution")[1].used[BudgetResource.NETWORK_READ] == 1
+        assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
         events = tx.diagnosis_events(CASE)
         reads = [event for event in events if event["kind"] == "action"
                  and event["name"] == "read_network"]
@@ -182,7 +177,6 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
     )
     with store.transaction() as tx:
         tx.create(case)
-        tx.create_scope(initialize_scope(task=case.task, case_id=CASE, known_topology=("EXAMPLE",)))
         tx.append_observation(observation)
         tx.append_evidence(EvidenceRecord(
             evidence_id=f"ev:{observation.observation_id}:raw-cli", case_id=CASE,
@@ -219,8 +213,7 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
     model = _production_mock(monkeypatch, mock, store, roles, hooks)
     outcome = await run_case(
         store, CASE, root=ROOT, roles=roles, invoke=model.invoke,
-        limits={"deadline": time() + 10, "capacity": 3, "depth": 1, "max_handoffs": 1,
-                "token_bound": 1000},
+        limits={"deadline": time() + 10, "token_bound": 1000},
         quotas={BudgetResource.LLM_CALL: 5, BudgetResource.LLM_TOKEN: 5000,
                 BudgetResource.EVIDENCE_ACCESS: 1, BudgetResource.ARCHIVE_SCAN_BYTES: len(data),
                 BudgetResource.MODEL_RAW_BYTES: len(data)},
@@ -239,7 +232,7 @@ async def test_archive_restore_gate_and_confirmed_exact_span(monkeypatch, tmp_pa
             assert tx.span(CASE, pin).retained_by == restore["actor"]
             assert pin in wires[1]["workbench"]["material_refs"]
             assert any(row["kind"] == "material_delivered" and pin in row["refs"] for row in rows)
-            _, ledger = tx.budget(CASE, "execution")
+            _, ledger = tx.budget(CASE)
             assert ledger.used[BudgetResource.MODEL_RAW_BYTES] == len(data)
             assert ledger.used[BudgetResource.ARCHIVE_SCAN_BYTES] == len(data)
         else:

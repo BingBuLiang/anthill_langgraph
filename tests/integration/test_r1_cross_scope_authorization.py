@@ -1,4 +1,4 @@
-"""A delegated REQUEST cannot widen the actual Case's physical-read authority."""
+"""HVA can follow a new lead without inheriting broader device or operation authority."""
 
 from collections import Counter
 from types import SimpleNamespace
@@ -12,23 +12,23 @@ from anthill.host.resources import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.adapters.fake import FakeReadGateway
 from anthill.network.capabilities import containerlab_capabilities
-from anthill.network.frr import READ_LLDP_NEIGHBORS
+from anthill.network.frr import READ_BGP_PEER_STATUS, READ_LLDP_NEIGHBORS
 from anthill.network.gateway import GatekeepingReadGateway
 
-PUBLIC, OTHER = "EXAMPLE", "OTHER"
+PUBLIC, OTHER, UNKNOWN = "EXAMPLE", "OTHER", "UNKNOWN"
 
 
-@pytest.mark.parametrize("mode", ["authorized", "outside_scope", "denied"])
+@pytest.mark.parametrize("mode", ["authorized", "denied_device", "unknown_device", "denied_operation"])
 async def test_delegation_uses_persisted_actual_read_authority(mode, tmp_path, monkeypatch):
     store = SQLiteDomainStore(tmp_path / "state.db")
     capabilities = containerlab_capabilities()
     reads = FakeReadGateway({
-        (PUBLIC, READ_LLDP_NEIGHBORS): {
-            "device": PUBLIC, "completeness": "COMPLETE",
+        (OTHER, READ_LLDP_NEIGHBORS): {
+            "device": OTHER, "completeness": "COMPLETE",
             "config_epoch": "fixture:config", "state_epoch": "fixture:state",
             "adjacencies": [{
-                "local_device": PUBLIC, "local_interface": "first",
-                "remote_device": OTHER, "remote_interface": "second",
+                "local_device": OTHER, "local_interface": "second",
+                "remote_device": PUBLIC, "remote_interface": "first",
             }],
         },
     })
@@ -43,7 +43,8 @@ async def test_delegation_uses_persisted_actual_read_authority(mode, tmp_path, m
 
     turns = Counter()
     identities = {}
-    target = PUBLIC if mode == "authorized" else OTHER
+    target = UNKNOWN if mode == "unknown_device" else OTHER
+    operation = READ_BGP_PEER_STATUS if mode == "denied_operation" else READ_LLDP_NEIGHBORS
 
     def respond(context):
         role = context["capability"]
@@ -52,7 +53,7 @@ async def test_delegation_uses_persisted_actual_read_authority(mode, tmp_path, m
         if role == GDA:
             if n == 1:
                 return [("request", {
-                    "receiver": HVA, "content": "Read the named record if actually authorized.",
+                    "receiver": HVA, "content": "Check the record for EXAMPLE.",
                 }), WAIT]
             if n == 2:
                 [report] = [event["message"] for event in context["events"] if "message" in event]
@@ -64,7 +65,7 @@ async def test_delegation_uses_persisted_actual_read_authority(mode, tmp_path, m
             [request] = context["inbound"]
             identities.update(worker=context["instance_handle"], request=request)
             return [("read_network", {
-                "device": target, "operation": READ_LLDP_NEIGHBORS,
+                "device": target, "operation": operation,
                 "purpose": "Review the inert live-role fixture.",
             })]
         [read] = context["workbench"]["feedback"]
@@ -75,20 +76,30 @@ async def test_delegation_uses_persisted_actual_read_authority(mode, tmp_path, m
                             "content": "Investigation outcome, not a formal causal evaluation."}),
                 WAIT]
 
-    readable = {PUBLIC} if mode == "denied" else {PUBLIC, OTHER}
+    readable = {PUBLIC} if mode == "denied_device" else {PUBLIC, OTHER}
     result, _ = await diagnose(
         store, monkeypatch, respond, environment=Network(), capabilities=capabilities,
         host_policy=HostPolicy(readable_devices=frozenset(readable),
-                               allowed_operations=frozenset({READ_LLDP_NEIGHBORS})),
+                               allowed_operations=frozenset({READ_LLDP_NEIGHBORS}),
+                               denied_operations=frozenset({READ_BGP_PEER_STATUS})),
     )
     assert result.status is CaseStatus.STOPPED
-    assert [request.device for request in reads.calls] == ([PUBLIC] if mode == "authorized" else [])
+    dispatched = [(request.device, request.operation) for request in reads.calls]
+    assert dispatched == ([(OTHER, READ_LLDP_NEIGHBORS)] if mode == "authorized" else [])
     with store.transaction(write=False) as tx:
         assert not tx.relations(CASE)
-        _, ledger = tx.budget(CASE, "execution")
+        task = tx.get(CASE).task
+        assert PUBLIC in task.scope_seeds
+        assert OTHER not in task.scope_seeds and UNKNOWN not in task.scope_seeds
+        assert task.can_read(OTHER) is (mode != "denied_device")
+        assert not task.can_read(UNKNOWN)
+        assert READ_BGP_PEER_STATUS not in task.allowed_operations
+        assert READ_BGP_PEER_STATUS in task.denied_operations
+        _, ledger = tx.budget(CASE)
         assert ledger.used.get(BudgetResource.NETWORK_READ, 0) == int(mode == "authorized")
         if mode == "authorized":
             [observation] = tx.observations(CASE)
+            assert observation.device == OTHER
             assert observation.initiator == identities["worker"]
             assert observation.task_ref == identities["request"]
         else:

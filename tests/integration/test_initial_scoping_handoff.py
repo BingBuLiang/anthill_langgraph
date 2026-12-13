@@ -1,14 +1,11 @@
 """Production startup uses no forced probes or synthetic handoffs under constraints."""
 
 from collections import Counter
-from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 from test_p30_nested_resource_budget import READ, SCOPE, ReadEnvironment
 from test_runtime_evaluation import CASE, GDA, WAIT, diagnose
 
-from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.resources import BudgetResource as Budget
 from anthill.network.reads import READ_CLI
 from anthill.host.policy import HostPolicy
@@ -34,6 +31,8 @@ async def test_initial_scope_resource_constraints_preserve_real_read_feedback(
         if turns[capability] == 1:
             assert not env.backend.calls and not ctx["workbench"]["evidence_summary"]
             return [READ]
+        if turns[capability] > 2:
+            return [WAIT]
         [feedback] = ctx["workbench"]["feedback"]
         if limit == 0:
             assert feedback["reason_code"] == "BUDGET_EXHAUSTED"
@@ -51,34 +50,30 @@ async def test_initial_scope_resource_constraints_preserve_real_read_feedback(
     assert list(turns) == [SCOPE, GDA]
     assert len(env.backend.calls) == expected
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used.get(Budget.NETWORK_READ, 0) == expected
         assert len(tx.observations(CASE)) == expected
         assert not ledger.reservations
-        assert tx.scope(CASE).observation_targets == {"EXAMPLE"}
+        task = tx.get(CASE).task
+        assert task.readable_devices == {"EXAMPLE"}
+        assert all(task.can_read(row.request.device) for row in tx.observations(CASE))
         assert tx.handoff_count(CASE) == 1
 
 
-async def test_no_fabricated_handoff_when_initial_scope_hits_turn_bound(tmp_path, monkeypatch):
+async def test_no_fabricated_handoff_when_case_call_budget_expires(tmp_path, monkeypatch):
     env = ReadEnvironment()
     store = SQLiteDomainStore(tmp_path / "state.db")
-    defaults = AgentRoleRegistry.from_package()
-    roles = AgentRoleRegistry([
-        replace(defaults.get(key), initial_limits={"llm_calls": 1})
-        if key == SCOPE else defaults.get(key)
-        for key in defaults.ids()
-    ])
-
     def respond(ctx):
         assert ctx["capability"] == SCOPE
         return [READ]
 
     result, wires = await diagnose(
-        store, monkeypatch, respond, root=SCOPE, environment=env, roles=roles,
+        store, monkeypatch, respond, root=SCOPE, environment=env,
+        quotas={Budget.LLM_CALL: 1, Budget.NETWORK_READ: 1},
     )
     assert len(wires) == len(env.backend.calls) == 1
     assert not result.diagnosis_result
-    assert result.termination["reason_code"] == "TURN_LIMIT_REACHED"
+    assert result.termination["reason_code"] == "BUDGET_EXHAUSTED"
     with store.transaction(write=False) as tx:
         assert not tx.handoff_count(CASE)
         assert len(tx.observations(CASE)) == 1
@@ -121,45 +116,8 @@ async def test_permission_and_command_denials_do_not_acquire_initial_evidence(
     assert not env.backend.calls and result.termination["reason_code"] == "GLOBAL_QUIESCENCE"
     with store.transaction(write=False) as tx:
         assert not tx.observations(CASE) and not tx.evidence(CASE)
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used.get(Budget.NETWORK_READ, 0) == 0
-
-
-@pytest.mark.parametrize("target", ["OTHER", "PRIVATE"])
-async def test_scope_pivot_respects_live_revision_and_authority(tmp_path, monkeypatch, target):
-    env = ReadEnvironment()
-    env.topology = SimpleNamespace(
-        lab_name="records", devices=frozenset({"EXAMPLE", "OTHER"}), device_capabilities={},
-    )
-    store = SQLiteDomainStore(tmp_path / "scope.db")
-    calls = 0
-
-    def respond(ctx):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            with store.transaction(write=False) as tx:
-                scope = tx.scope(CASE)
-            assert scope.observation_targets == {"EXAMPLE"}
-            proposal = {
-                "proposed_targets": [{"device": target}], "rationale": "Compare local records.",
-            }
-            return [("revise_scope", proposal), ("revise_scope", proposal)]
-        return [WAIT]
-
-    await diagnose(store, monkeypatch, respond, root=SCOPE, environment=env)
-    assert not env.backend.calls
-    with store.transaction(write=False) as tx:
-        scope = tx.scope(CASE)
-        executed = target == "OTHER"
-        assert scope.revision == int(executed)
-        assert scope.observation_targets == ({"EXAMPLE", "OTHER"} if executed else {"EXAMPLE"})
-        [first, second] = [e for e in tx.diagnosis_events(CASE)
-                           if e["kind"] == "action" and e["name"] == "revise_scope"]
-        assert first["outcome"] == ("EXECUTED" if executed else "REJECTED")
-        assert second["outcome"] == "REJECTED"
-        meter = tx.budget(CASE, "execution")[1]
-        assert meter.used.get(Budget.SCOPE_PIVOT, 0) == int(executed)
 
 
 async def test_read_material_rolls_back_on_journal_failure_retaining_charge(tmp_path, monkeypatch):
@@ -184,7 +142,7 @@ async def test_read_material_rolls_back_on_journal_failure_retaining_charge(tmp_
     assert len(env.backend.calls) == 1
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         assert not tx.observations(CASE) and not tx.evidence(CASE) and not tx.topology(CASE).edges
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert sum(row.get(Budget.NETWORK_READ, 0) for row in ledger.reservations.values()) == 1
         assert not any(row["kind"] == "action" and row["name"] == "read_network"
                        for row in tx.diagnosis_events(CASE))

@@ -26,7 +26,7 @@ from anthill.reasoning.versions import canonical_ref
 
 
 def evaluate_response(
-    action: TerminalAction, *, case, state, scope_revision: int, evidence_version: str,
+    action: TerminalAction, *, case, state, evidence_version: str,
     bind_version: Callable,
     sources: Callable, require_evaluations: Callable, bind_evaluation: Callable, check_output: Callable, assemble: Callable,
 ) -> tuple[DiagnosisResult | None, dict | None]:
@@ -245,7 +245,7 @@ def evaluate_response(
             "errors": errors, "unchecked": unchecked,
         }
     proposal = DiagnosisDecisionProposal(
-        decision=DiagnosisDecision(action.kind), case_revision=case.revision, scope_revision=scope_revision,
+        decision=DiagnosisDecision(action.kind), case_revision=case.revision,
         evidence_version=evidence_version, summary=summary,
         selected_hypotheses=tuple(chosen), evaluation_refs=evaluation_refs,
         hypothesis_bindings=tuple(BoundRef(ref=row.ref, version=row.snapshot_version)

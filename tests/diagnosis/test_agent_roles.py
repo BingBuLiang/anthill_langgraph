@@ -62,21 +62,6 @@ def test_packaged_role_uses_full_prompt(role_id: str) -> None:
     assert reloaded.configuration_fingerprint == definition.configuration_fingerprint
 
 
-def test_general_keeps_the_existing_independent_raw_reserve() -> None:
-    from anthill.host.budget import VERIFICATION_RAW_PROTECTION
-
-    general = AgentRoleRegistry.from_package().get("diagnosis.general")
-    assert general.initial_limits["reserve_model_raw_bytes"] == VERIFICATION_RAW_PROTECTION
-    assert general.delegated_limits["reserve_model_raw_bytes"] == VERIFICATION_RAW_PROTECTION
-
-
-def test_verifier_preserves_the_cases_final_settlement_call() -> None:
-    roles = AgentRoleRegistry.from_package()
-    verifier = roles.get("diagnosis.verifier")
-    assert verifier.delegated_limits["reserve_llm_calls"] == 1
-    assert "reserve_llm_calls" not in verifier.initial_limits
-
-
 def test_unknown_role_cannot_be_created_by_model_override() -> None:
     with pytest.raises(InvalidRoleConfiguration, match="Unknown agent role"):
         AgentRoleRegistry.from_package().blueprint("unknown.role", model="custom-model")
@@ -167,8 +152,6 @@ description = "Propose a repair"
 model = "test-model"
 capabilities = []
 tool_tags = []
-max_turns = 1
-max_seconds = 10
 prompt_file = "prompt.md"
 """
     (repair / "repair.toml").write_text(config, encoding="utf-8")
@@ -198,8 +181,6 @@ description = "Explain symptoms"
 model = "test-model"
 capabilities = []
 tool_tags = []
-max_turns = 1
-max_seconds = 10
 prompt_file = "prompt.md"
 
 [[knowledge_routes]]
@@ -212,15 +193,20 @@ next_agent = "diagnosis.ospf"
         AgentRoleRegistry.from_directory(definitions)
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "true", "0.5", '"90"'])
-def test_scoping_handoff_timeout_requires_positive_seconds(tmp_path, value):
+@pytest.mark.parametrize(
+    ("key", "declaration"),
+    [
+        ("max_turns", "max_turns = 12"),
+        ("max_seconds", "max_seconds = 240"),
+        ("handoff_timeout_seconds", "handoff_timeout_seconds = 120"),
+        ("initial_limits", "[initial_limits]\nllm_calls = 8"),
+        ("delegated_limits", "[delegated_limits]\nllm_calls = 12"),
+    ],
+)
+def test_obsolete_role_resource_fields_are_rejected(tmp_path, key, declaration):
     source = Path(__file__).resolve().parents[2] / "src/anthill/agents/definitions"
-    config = (source / "scoping.toml").read_text()
-    (tmp_path / "scoping.md").write_text("Scoping test")
-    path = tmp_path / "scoping.toml"
-    path.write_text("\n".join(
-        f"handoff_timeout_seconds = {value}" if line.startswith("handoff_timeout_seconds") else line
-        for line in config.splitlines()
-    ))
-    with pytest.raises(InvalidRoleConfiguration, match="handoff_timeout_seconds"):
+    config = (source / "scoping.toml").read_text(encoding="utf-8")
+    (tmp_path / "scoping.md").write_text("Scoping test", encoding="utf-8")
+    (tmp_path / "scoping.toml").write_text(f"{config}\n{declaration}\n", encoding="utf-8")
+    with pytest.raises(InvalidRoleConfiguration, match=rf"unknown fields.*{key}"):
         AgentRoleRegistry.from_directory(tmp_path)

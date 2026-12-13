@@ -121,7 +121,7 @@ async def test_skill_driven_ospf_vertical_slice_and_epistemic_isolation(tmp_path
         assert observation.operation == READ_CLI
         assert evidence.observation_id == observation.observation_id
         assert evidence.fact["kind"] == "raw_cli"
-        assert tx.budget(CASE, "execution")[1].used[BudgetResource.NETWORK_READ] == 1
+        assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
 
 
 def test_declarative_skill_extension_cost_without_core_code_changes(tmp_path: Path) -> None:

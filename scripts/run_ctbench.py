@@ -33,7 +33,6 @@ from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
 from anthill.ctbench.sdk_audit import archive_sdk_http, guard_case_model_cost
 from anthill.ctbench.session import CTBenchEnvironment
-from anthill.entrypoints.bootstrap import runtime_limits
 from anthill.entrypoints.pipeline import (
     config_enabled,
     deepseek_thinking_enabled,
@@ -160,7 +159,6 @@ async def _diagnose(
         for name in registered.ids()
     )
     context_limit = _positive_int(config, "ANTHILL_MODEL_CONTEXT_TOKENS", 0)
-    limits = runtime_limits(config)
     if context_limit < 1:
         raise ValueError("ANTHILL_MODEL_CONTEXT_TOKENS is required for model execution.")
     app_input_limit = config.get("ANTHILL_MAX_INPUT_BYTES")
@@ -180,7 +178,7 @@ async def _diagnose(
         ),
         domain_store=store,
         allow_model_raw_output=True, model_factory=backend, roles=roles,
-        quotas=quotas, runtime_limits=limits,
+        quotas=quotas,
         case_timeout_seconds=case_timeout_seconds,
     )
     return await app.start(StartDiagnosisCommand(

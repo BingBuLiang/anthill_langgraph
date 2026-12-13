@@ -60,17 +60,12 @@ async def test_new_address_candidate_does_not_block_historical_query_or_handoff(
             return [WAIT]
         turn = counts[role]
         if turn == 1:
-            return [("revise_scope", {
-                "rationale": "Compare two authorized fixture devices.",
-                "proposed_targets": [{"device": core.upper()}, {"device": other}],
-            })]
-        if turn == 2:
             return [read(core, rib), read(core, interfaces)]
-        if turn == 3:
+        if turn == 2:
             return [query]
-        if turn == 4:
+        if turn == 3:
             return [read(other, interfaces)]
-        if turn == 5:
+        if turn == 4:
             return [query]
         return [("handoff", {"receiver": GDA, "content": note}), WAIT]
 
@@ -96,4 +91,4 @@ async def test_new_address_candidate_does_not_block_historical_query_or_handoff(
         assert not any(edge.relation_type.value in {"PHYSICAL_LINK", "REFERENCE_BINDING"}
                        for edge in topology.edges.values())
         assert tx.handoff_count(CASE) == 1
-        assert tx.budget(CASE, "execution")[1].used[BudgetResource.NETWORK_READ] == 3
+        assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 3

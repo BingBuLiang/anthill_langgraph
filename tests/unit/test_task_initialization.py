@@ -1,13 +1,4 @@
-r"""L1 任务初始化：InterpretTask -> ResolvePolicy -> TaskContract -> InitializeScope。
-
-这些测试固定四件事：
-
-1. $g$ 不等于 Question：输出格式、用户限制、报告上下文各自落到 $\omega,\pi,\eta$；
-2. $\pi$ 只能被用户限制收窄，不能被 Question 扩大；
-3. $\rho_0$ 由 $g+\eta+\pi$ 初始化，而不是从 Claim Plan 反推；
-4. 绑定不上可读设备时，$\rho_0$ 保持空足迹（`DISCOVERY_REQUIRED`），
-   而不是退化成“全部可读设备”；空足迹也不能成为读取授权。
-"""
+"""Interpretation, Task safety and static Workbench initialization."""
 
 from __future__ import annotations
 
@@ -31,16 +22,11 @@ from anthill.host.policy import (
     default_lab_host_policy,
     resolve_policy,
 )
-from anthill.host.scope import grant_exact_targets, initialize_scope, revise_scope
+from anthill.host.scope import initialize_scope
 from anthill.case.records import DiagnosisGoal, TaskContract
 from anthill.case.errors import TaskInterpretationError
-from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.host.scopes import (
-    InvestigationScope,
-    InvestigationTarget,
-    ScopeExpansionRequest,
-    ScopeReadiness,
-)
+from anthill.contracts.errors import PermissionDenied
+from anthill.host.scopes import ScopeReadiness
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 
 _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
@@ -401,10 +387,6 @@ def test_initial_scope_is_symptom_driven_not_plan_driven() -> None:
     # 这份 Question 从未说 BGP（`route-advertisement` 等只是 ω 的故障类别）：
     # 协议域为空是正确结果，不能靠答案空间反推网络事实。
     assert scope.protocol_domains == frozenset()
-    # 设备级足迹：初始化阶段不枚举精确目标。
-    assert scope.targets == ()
-    assert scope.revision == 0
-    assert scope.task_contract_revision == task.revision
     assert "symptom-driven" in scope.rationale
     assert scope.readiness is ScopeReadiness.READY
     assert scope.readiness_detail == ""
@@ -442,90 +424,6 @@ def test_empty_scope_has_discovery_required_status() -> None:
     assert scope.readiness is ScopeReadiness.DISCOVERY_REQUIRED
     # 非就绪状态必须说明下一步缺什么，否则只是给空范围换个名字。
     assert "discovery" in scope.readiness_detail
-    assert scope.revision == 0
-
-
-def test_empty_scope_cannot_admit_device_read() -> None:
-    task = build_task("ebgp_evidence_p0_f1", readable={"CE", "ISP"}, deployed=set(_BGP_NODES))
-    scope = initialize_scope(task=task, case_id="case:bgp", known_topology=_BGP_NODES)
-    assert scope.ready is True
-
-    empty = initialize_scope(
-        task=build_task(
-            "ebgp_evidence_p0_f1",
-            readable={"CE", "ISP"},
-            deployed=set(_BGP_NODES),
-            text="Destination 10.9.9.9 is unreachable.",
-        ),
-        case_id="case:bgp",
-        known_topology=_BGP_NODES,
-    )
-
-    target = InvestigationTarget(device="CE", vrf="default", prefix="10.9.9.0/24")
-    assert empty.observes("CE") is False
-    assert empty.admits(target) is False
-    # 空范围不是许可证：签发精确目标必须先扩域，而不是顺手放行。
-    with pytest.raises(ContractViolation, match="SCOPE_NOT_READY"):
-        grant_exact_targets(
-            empty, (target,), scope_id="scope:case:bgp:0:grant", rationale="guessing"
-        )
-
-
-def test_non_ready_scope_cannot_grant_even_with_a_footprint() -> None:
-    # 对象已知、但没有合法的下一步：足迹非空，状态仍是 BLOCKED。
-    blocked = InvestigationScope(
-        scope_id="scope",
-        case_id="case",
-        revision=0,
-        observation_targets=frozenset({"CE"}),
-        readiness=ScopeReadiness.BLOCKED,
-        readiness_detail="NO_AUTHORIZED_DISCOVERY_PATH",
-    )
-    target = InvestigationTarget(device="CE", vrf="default", prefix="10.9.9.0/24")
-    # admits() 只回答“是否在观察范围内”，不回答“还能不能查”。
-    assert blocked.admits(target) is True
-    with pytest.raises(ContractViolation, match="SCOPE_NOT_READY"):
-        grant_exact_targets(
-            blocked, (target,), scope_id="scope:blocked:grant", rationale="no next step"
-        )
-
-
-def test_scope_readiness_is_a_one_way_constraint() -> None:
-    # READY 必须有对象：否则“可调查”就是一句空话。
-    with pytest.raises(ValidationError, match="READY scope must observe"):
-        InvestigationScope(
-            scope_id="scope", case_id="case", revision=0, readiness=ScopeReadiness.READY
-        )
-    # 非 READY 必须说明原因，否则只是给范围换了个名字。
-    with pytest.raises(ValidationError, match="needs a readiness_detail"):
-        InvestigationScope(
-            scope_id="scope", case_id="case", revision=0, readiness=ScopeReadiness.BLOCKED
-        )
-    # READY 是默认状态，因此空足迹必须显式声明非就绪。
-    with pytest.raises(ValidationError, match="READY scope must observe"):
-        InvestigationScope(scope_id="scope", case_id="case", revision=0)
-
-    declared = InvestigationScope(
-        scope_id="scope",
-        case_id="case",
-        revision=0,
-        readiness=ScopeReadiness.DISCOVERY_REQUIRED,
-        readiness_detail="object discovery has not run yet",
-    )
-    assert declared.ready is False
-    assert declared.targets == ()
-
-    # 但反向不成立：足迹非空也可以是 BLOCKED——对象已知，却没有合法可用的下一步。
-    blocked = InvestigationScope(
-        scope_id="scope",
-        case_id="case",
-        revision=0,
-        observation_targets=frozenset({"CE"}),
-        readiness=ScopeReadiness.BLOCKED,
-        readiness_detail="no capability supports this device and the budget is exhausted",
-    )
-    assert blocked.ready is False
-    assert blocked.observation_targets == frozenset({"CE"})
 
 
 def test_excluded_fault_target_keeps_read_access_but_loses_attribution() -> None:
@@ -550,81 +448,3 @@ def test_excluded_fault_target_keeps_read_access_but_loses_attribution() -> None
         ensure_decision_fault_target(task, "CORE_SW_02")
     # 允许把没被排除的设备作为归因目标。
     ensure_hypothesis_fault_targets(task, {"CORE_SW_01"}, hypothesis_id="h-vlan")
-
-
-def test_grant_exact_targets_can_only_narrow_the_footprint() -> None:
-    task = build_task("ebgp_evidence_p0_f1", readable={"CE", "ISP"}, deployed=set(_BGP_NODES))
-    scope = initialize_scope(task=task, case_id="case:bgp", known_topology=_BGP_NODES)
-    target = InvestigationTarget(
-        device="CE", vrf="default", afi_safi="ipv4", table="loc_rib", prefix="10.10.10.0/24"
-    )
-
-    granted = grant_exact_targets(
-        scope, (target,), scope_id="scope:case:bgp:0:grant", rationale="development plan"
-    )
-
-    assert granted.targets == (target,)
-    assert granted.observation_targets == frozenset({"CE"})
-    assert granted.admits(target) is True
-
-    with pytest.raises(PermissionDenied, match="OUTSIDE_AUTHORIZED_SCOPE"):
-        grant_exact_targets(
-            scope,
-            (InvestigationTarget(device="ORIGIN"),),
-            scope_id="scope:case:bgp:0:grant2",
-            rationale="out of footprint",
-        )
-
-
-def test_revise_scope_requires_authorization_and_a_reason() -> None:
-    task = build_task("ebgp_evidence_p0_f1", readable={"CE", "ISP"}, deployed=set(_BGP_NODES))
-    # 从一个只含 CE 的范围出发：ISP 虽然可读，但尚未进入足迹，扩域才有实际内容。
-    scope = InvestigationScope(
-        scope_id="scope:case:bgp:0",
-        case_id="case:bgp",
-        revision=0,
-        observation_targets=frozenset({"CE"}),
-        rationale="initial symptom-driven scope",
-    )
-
-    unauthorized = ScopeExpansionRequest(
-        request_id="req-1",
-        goal_id="goal-1",
-        case_id=scope.case_id,
-        current_scope_ref=scope.scope_id,
-        base_revision=scope.revision,
-        proposed_targets=(InvestigationTarget(device="ORIGIN"),),
-        rationale="VRRP dependency suspected",
-    )
-    with pytest.raises(PermissionDenied, match="OUTSIDE_AUTHORIZED_SCOPE"):
-        revise_scope(scope, unauthorized, task=task)
-
-    no_reason = ScopeExpansionRequest(
-        request_id="req-2",
-        goal_id="goal-1",
-        case_id=scope.case_id,
-        current_scope_ref=scope.scope_id,
-        base_revision=scope.revision,
-        proposed_targets=(InvestigationTarget(device="ISP"),),
-        rationale=" ",
-    )
-    with pytest.raises(ContractViolation, match="UNJUSTIFIED_SCOPE_EXPANSION"):
-        revise_scope(scope, no_reason, task=task)
-
-    allowed = ScopeExpansionRequest(
-        request_id="req-3",
-        goal_id="goal-1",
-        case_id=scope.case_id,
-        current_scope_ref=scope.scope_id,
-        base_revision=scope.revision,
-        proposed_targets=(InvestigationTarget(device="ISP"),),
-        rationale="the CE route depends on the ISP advertisement",
-    )
-    revised = revise_scope(scope, allowed, task=task)
-
-    assert revised.revision == scope.revision + 1
-    assert revised.observation_targets == frozenset({"CE", "ISP"})
-    assert revised.scope_id == scope.scope_id
-    # 扩域只扩大足迹，不凭空枚举精确目标。
-    assert revised.targets == ()
-    assert "ISP" not in revised.frontier_targets

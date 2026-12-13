@@ -110,7 +110,7 @@ async def test_only_authorized_real_capture_can_refine_a_prior_empty_topology_qu
     )
     assert result.status is CaseStatus.STOPPED and reads == [(DEVICE, "ip addr")]
     with store.transaction(write=False) as tx:
-        assert tx.budget(CASE, "execution")[1].used[BudgetResource.NETWORK_READ] == 1
+        assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
         [observation] = tx.observations(CASE)
         assert observation.device == DEVICE
         topology = tx.topology(CASE)

@@ -73,7 +73,7 @@ async def test_recipient_cannot_inherit_sender_raw_coverage_or_bypass_budget(
     )
     assert result.status is CaseStatus.STOPPED
     with store.transaction(write=False) as tx:
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.MODEL_RAW_BYTES] == raw_cap
         received = [row for row in tx.diagnosis_events(CASE) if row["kind"] == "material_delivered"
                     and row["actor"] == refs["recipient"] and refs["span"] in row["refs"]]

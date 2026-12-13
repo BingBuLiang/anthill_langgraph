@@ -18,7 +18,6 @@ from anthill.ctbench.scoring import scoring_line
 from anthill.entrypoints.presentation import render_diagnosis_result
 from anthill.evidence.references import evidence_pin
 from anthill.host.decision_sources import response_sources
-from anthill.host.scope import initialize_scope
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.capabilities import BgpRouteScope
 from anthill.reasoning.decision import TERMINAL_PROPOSAL, evaluate_response
@@ -143,7 +142,6 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     request = ReadRequest(
         request_id="request:fixture", case_id=case.case_id, device=DEVICE, operation="READ_CLI"
     )
-    scope = initialize_scope(task=case.task, case_id=case.case_id, known_topology=(DEVICE,))
     state = EpistemicState(case_id=case.case_id)
     state.record_hypothesis(
         Hypothesis(
@@ -158,7 +156,6 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
     actor = "i:gda"
     with store.transaction() as tx:
         tx.create(case)
-        tx.create_scope(scope)
         tx.record(case.case_id, kind="initialized", **EPOCHS.model_dump())
         for row in records.values():
             tx.append_observation(
@@ -243,7 +240,6 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
                 TERMINAL_PROPOSAL.validate_python(action),
                 case=case,
                 state=state,
-                scope_revision=scope.revision,
                 evidence_version="policy",
                 bind_version=lambda ref, *_: ref.rsplit("@", 1)[0],
                 sources=lambda: response_sources(

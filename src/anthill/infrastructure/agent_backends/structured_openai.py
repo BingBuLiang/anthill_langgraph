@@ -1,6 +1,5 @@
 """One Chat Completions boundary for authorized Runtime input and native tool output."""
 
-from asyncio import timeout
 from collections.abc import Callable
 from hashlib import sha256
 from json import dumps, loads
@@ -189,17 +188,15 @@ class OpenAIStructuredModel:
         if not self._thinking:
             settings["temperature"] = 0
         try:
-            async with (
-                AsyncOpenAI(
-                    api_key=self._api_key, base_url=self._base_url, max_retries=0,
-                    http_client=AsyncClient(
-                        event_hooks={"request": [check_wire]},
-                        timeout=Timeout(definition.max_seconds, connect=CONNECT_TIMEOUT_SECONDS),
-                        trust_env=False,
-                    ),
-                ) as client,
-                timeout(definition.max_seconds),
-            ):
+            # The enclosing Case bounds the full call; the transport also bounds connect.
+            async with AsyncOpenAI(
+                api_key=self._api_key, base_url=self._base_url, max_retries=0,
+                http_client=AsyncClient(
+                    event_hooks={"request": [check_wire]},
+                    timeout=Timeout(None, connect=CONNECT_TIMEOUT_SECONDS),
+                    trust_env=False,
+                ),
+            ) as client:
                 response = await client.chat.completions.create(
                     model=model, messages=messages, tools=tools, max_tokens=max_tokens,
                     tool_choice=tool_choice, **settings,

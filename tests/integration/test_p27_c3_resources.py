@@ -29,7 +29,7 @@ async def test_runtime_call_count_uses_only_physical_sdk_invocations(tmp_path, m
         store, monkeypatch, respond, quotas={Budget.NETWORK_READ: 0, Budget.LLM_CALL: limit},
     )
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.limits[Budget.LLM_CALL] == limit
         assert ledger.used.get(Budget.LLM_CALL, 0) == len(wires)
         assert not ledger.reservations

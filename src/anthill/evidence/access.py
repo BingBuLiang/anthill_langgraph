@@ -105,7 +105,7 @@ def prepare_archive_search(tx, case_id, actor, selection, *, store, allow_text, 
     if not 0 <= start < end <= ref.captured_bytes:
         raise ContractViolation("ARCHIVE_RANGE_INVALID")
     case = tx.get(case_id)
-    lease = f"archive:{actor}:{uuid4().hex}"
+    reservation = f"archive:{actor}:{uuid4().hex}"
     acknowledged = next((
         e["payload"].get("acknowledged_feedback", ())
         for e in reversed(tx.diagnosis_events(case_id))
@@ -129,7 +129,7 @@ def prepare_archive_search(tx, case_id, actor, selection, *, store, allow_text, 
     quotas = {BudgetResource.EVIDENCE_ACCESS: 1}
     if cached is None:
         quotas[BudgetResource.ARCHIVE_SCAN_BYTES] = ref.captured_bytes
-    reserve(tx, case_id, actor, quotas, lease)
+    reserve(tx, case_id, quotas, reservation)
     scanned = 0
 
     def account(count):
@@ -149,12 +149,12 @@ def prepare_archive_search(tx, case_id, actor, selection, *, store, allow_text, 
         return page, sha256(dumps(before).encode()).hexdigest()
 
     def commit(fresh, value, error):
-        revision, ledger = fresh.budget(case_id, "execution")
+        revision, ledger = fresh.budget(case_id)
         used = {BudgetResource.EVIDENCE_ACCESS: 1}
         if cached is None:
             used[BudgetResource.ARCHIVE_SCAN_BYTES] = scanned
-        ledger.commit(lease, used)
-        fresh.replace_budget(case_id, "execution", ledger, expected_revision=revision)
+        ledger.commit(reservation, used)
+        fresh.replace_budget(case_id, ledger, expected_revision=revision)
         try:
             current = source(fresh, oid) == ref
         except PermissionDenied:

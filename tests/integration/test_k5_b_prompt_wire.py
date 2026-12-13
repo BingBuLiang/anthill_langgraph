@@ -48,5 +48,5 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
     assert replay.reads == 1 and len(turns) >= 2
     assert all("handoff_readiness" not in json.dumps(body) for body, _ in wires)
     with store.transaction(write=False) as tx:
-        budget = tx.budget(result.case_id, "execution")[1]
+        budget = tx.budget(result.case_id)[1]
         assert budget.used[BudgetResource.NETWORK_READ] == 1

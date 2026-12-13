@@ -36,7 +36,7 @@ def role(key, tool_tags=()):
     return AgentBlueprint(
         definition_id=key, name=key, definition_version=1, instructions=f"Work as {key}.",
         description="Examine supplied documents.", model="offline",
-        capabilities=(key,), tool_tags=tool_tags, max_turns=30, max_seconds=10,
+        capabilities=(key,), tool_tags=tool_tags,
     )
 
 
@@ -146,7 +146,7 @@ async def run(
 
 def snapshot(store, case_id=CASE):
     with store.transaction(write=False) as tx:
-        ledger = tx.budget(case_id, "execution")[1]
+        ledger = tx.budget(case_id)[1]
         return tx.instances(case_id), tx.relations(case_id), tx.diagnosis_events(case_id), ledger
 
 
@@ -357,7 +357,7 @@ async def test_t22_t36_plain_text_is_preserved_without_idle_calls(store):
     with store.transaction(write=False) as tx:
         [(reply, _)] = tx.history(CASE, "worker")
         assert reply["content"] == "I have no new observation."
-        assert tx.budget(CASE, "execution")[1].used[CALL] == len(wires)
+        assert tx.budget(CASE)[1].used[CALL] == len(wires)
 
 
 async def test_t37_worker_failure_closes_both_callers_without_killing_sibling(store):
@@ -403,7 +403,7 @@ async def test_t34_later_case_does_not_reuse_private_history(store):
     with store.transaction(write=False) as tx:
         for case in (CASE, "case:second"):
             assert set(tx.instances(case)) == {"origin"}
-            assert tx.budget(case, "execution")[1].used[CALL] == 2
+            assert tx.budget(case)[1].used[CALL] == 2
 
 
 async def test_t15_truncation_never_dispatches_native_actions(store):
@@ -414,7 +414,7 @@ async def test_t15_truncation_never_dispatches_native_actions(store):
     assert result["reason_code"] == "INVALID_MODEL_OUTPUT"
     with store.transaction(write=False) as tx:
         assert not journal_messages(tx, "REQUEST")
-        assert tx.budget(CASE, "execution")[1].used[CALL] == 1
+        assert tx.budget(CASE)[1].used[CALL] == 1
 
 
 async def test_t04_inbox_capacity_keeps_unconfirmed_backlog_in_commit_order(store):
@@ -496,7 +496,7 @@ async def test_t16_rollback_leaves_no_request_and_original_action_can_replay(sto
     with SQLiteDomainStore(store.path).transaction() as tx:
         assert dispatch(tx, CASE, turn, 0, roles=capability, authorize=allow, resolve=pin) == event
         assert len(tx.relations(CASE)) == 1
-        assert tx.budget(CASE, "execution")[1].used[CALL] == 1
+        assert tx.budget(CASE)[1].used[CALL] == 1
 
 
 async def test_t18_missing_cost_bound_never_invokes_sdk(store):
@@ -507,7 +507,7 @@ async def test_t18_missing_cost_bound_never_invokes_sdk(store):
     assert not wires
     assert result["reason_code"] == "COST_BOUND_UNAVAILABLE"
     with store.transaction(write=False) as tx:
-        assert not tx.budget(CASE, "execution")[1].used
+        assert not tx.budget(CASE)[1].used
 
 
 async def test_t15_sdk_confirmation_cannot_name_unselected_event(store):

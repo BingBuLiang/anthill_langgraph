@@ -12,7 +12,6 @@ from anthill.evidence.records import ConfigPath, Coverage, EvidenceRecord, Versi
 from anthill.evidence.references import evidence_pin
 from anthill.evidence.status import EvidenceOrigin
 from anthill.host.report_authority import record_evaluation
-from anthill.host.scope import initialize_scope
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.reads import ReadRequest
 from anthill.reasoning.decision import propose_result
@@ -92,7 +91,6 @@ def authority(tmp_path):
         tx.create(new)
         tx.record(CASE, kind="initialized", config_epoch=EPOCH)
         tx.replace(new.advance(CaseStatus.RUNNING), 0)
-        tx.create_scope(initialize_scope(task=task, case_id=CASE, known_topology=("EXAMPLE",)))
         tx.add_instance(CASE, ROOT)
         tx.add_instance(CASE, HVA)
         tx.initialize_execution(CASE, ROOT, {})

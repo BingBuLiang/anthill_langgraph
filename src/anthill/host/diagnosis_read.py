@@ -3,7 +3,7 @@
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 
-from anthill.host.budget import BudgetLedger, reservation_key
+from anthill.host.budget import BudgetLedger
 from anthill.network.selectors import bind_unique_afi
 from anthill.evidence.references import ReferenceIssue
 from anthill.reasoning.versions import canonical_ref
@@ -28,10 +28,6 @@ class AdmittedDiagnosisRead:
     observations: InMemoryObservationStore
     reused_from: ReadFeedback | None = None
     hypothesis_refs: tuple[str, ...] = ()
-
-    @property
-    def lease(self) -> str:
-        return reservation_key(self.request.case_id, self.request.request_id)
 
     async def execute(
         self, interpreter: ObservationInterpreter, *, remaining_seconds: float | None,

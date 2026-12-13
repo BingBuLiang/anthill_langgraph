@@ -249,7 +249,7 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
         assert record["evaluation"]["target_ref"] == target
         assert set(refs) <= material_delivered(tx, case_id, record["actor"])
         assert evaluation_delivered(tx, case_id, tx.execution(case_id)[0], evaluation)
-        assert tx.budget(case_id, "execution")[1].used[BudgetResource.NETWORK_READ] == 2
+        assert tx.budget(case_id)[1].used[BudgetResource.NETWORK_READ] == 2
         assert tx.get(case_id).diagnosis_result == result.diagnosis_result
         finishes = [e for e in log if e.get("name") == "finish"]
         expected = record["evaluation"]["verdict"] == "SUPPORTED"

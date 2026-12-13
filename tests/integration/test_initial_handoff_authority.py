@@ -56,7 +56,7 @@ async def test_initial_handoff_source_admission_is_atomic(tmp_path, monkeypatch,
     with store.transaction(write=False) as tx:
         events = tx.diagnosis_events(CASE)
         assert tx.handoff_count(CASE) == int(mode == "valid")
-        assert tx.budget(CASE, "execution")[1].used[BudgetResource.NETWORK_READ] == 1
+        assert tx.budget(CASE)[1].used[BudgetResource.NETWORK_READ] == 1
         [attempt] = [e for e in events if e["kind"] == "action" and e["name"] == "handoff"]
         if mode == "valid":
             [sent] = [e for e in events if e["kind"] == "sent"]

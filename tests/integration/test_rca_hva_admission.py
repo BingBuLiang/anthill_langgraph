@@ -183,7 +183,7 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
         owner = tx.execution(CASE)[0]
         assert result.diagnosis_result == case.diagnosis_result
         log = tx.diagnosis_events(CASE)
-        ledger = tx.budget(CASE, "execution")[1]
+        ledger = tx.budget(CASE)[1]
         assert ledger.used[BudgetResource.LLM_CALL] == len(wires)
         assert not ledger.reservations
         reviews = [e for e in log if e["kind"] == "independent_evaluation"]

@@ -64,7 +64,7 @@ async def test_actual_sdk_reuse_of_provider_ids_keeps_private_history_and_unique
     assert len(children) == 2
     with store.transaction(write=False) as tx:
         assert not tx.relations(result.case_id)
-        ledger = tx.budget(result.case_id, "execution")[1]
+        ledger = tx.budget(result.case_id)[1]
         assert ledger.used[BudgetResource.LLM_CALL] == len(wires)
         assert not ledger.reservations
         events = tx.diagnosis_events(result.case_id)

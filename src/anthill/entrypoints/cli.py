@@ -253,7 +253,7 @@ async def _resume(args: argparse.Namespace) -> int:
             running = tx.get(args.case_id).status is CaseStatus.RUNNING
         if running:
             app = build_application(
-                dotenv_path=args.dotenv, state_db=args.state_db, live_agents=True, recover=True,
+                dotenv_path=args.dotenv, state_db=args.state_db, live_agents=True,
             )
         else:
             app = VerificationCaseApplication(environment=None, domain_store=store)

@@ -10,7 +10,6 @@ def primitive_call(name, arguments):
     """Encode older scripted domain actions as provider-facing P1 calls."""
     renamed = {
         "load_skill": "learn", "inspect_evidence": "look", "query_topology": "explore",
-        "revise_scope": "request_scope",
         "delegate_scoping": "request_discovery", "revise_hypothesis": "revise",
         "read_network": "observe", "read_cli": "observe", "submit_claims": "claim",
         "propose_hypotheses": "hypothesize", "verify_open": "verify",

@@ -102,9 +102,6 @@ def test_ctbench_production_runtime_exports_sqlite_events(tmp_path, monkeypatch,
         "OPENAI_API_KEY": "offline-only-key",
         "OPENAI_BASE_URL": "https://offline.invalid/v1",
         "ANTHILL_MODEL_CONTEXT_TOKENS": "4096",
-        "ANTHILL_RUNTIME_CAPACITY": "3",
-        "ANTHILL_RUNTIME_DEPTH": "1",
-        "ANTHILL_RUNTIME_MAX_HANDOFFS": "1",
         "ANTHILL_DIAGNOSE": "true",
     }.items():
         monkeypatch.setenv(key, value)
