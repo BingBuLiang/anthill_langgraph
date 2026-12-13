@@ -17,6 +17,7 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel, JsonValue
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.agent_trajectory import export_agent_trajectory
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.diagnosis_graph_export import export_graphs
@@ -35,7 +36,6 @@ from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
 from anthill.ctbench.sdk_audit import CTBenchSDKArchive, archive_sdk_http, guard_case_model_cost
 from anthill.ctbench.session import CTBenchEnvironment
-from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import model_delivery, verification_model_call
 from anthill.entrypoints.pipeline import (
     config_enabled,
@@ -125,7 +125,9 @@ def _initial_scoping_limits(args: argparse.Namespace) -> ScopingLimits:
     return replace(RESEARCH_SCOPING_LIMITS, max_calls=args.scoping_request_limit, wide_topology=wide)
 
 
-def _scoping_sdk_guard(args: argparse.Namespace, config: dict[str, str | None], directory: Path):
+def _scoping_sdk_guard(
+    args: argparse.Namespace, config: dict[str, str | None], directory: Path, roles: AgentRoleRegistry,
+):
     """Archive and bound provider sends after the production Host admits each request."""
     from openai import _base_client
 
@@ -137,7 +139,7 @@ def _scoping_sdk_guard(args: argparse.Namespace, config: dict[str, str | None], 
         raise ValueError("Scoping-only requires an explicit HTTPS provider endpoint.")
     role = "diagnosis.scoping"
     request_limit = args.scoping_request_limit
-    model = AgentRoleRegistry.from_package().blueprint(role, model=args.model).model
+    model = roles.blueprint(role, model=args.model).model
     archive = CTBenchSDKArchive(directory, config.get("OPENAI_API_KEY"))
     send = http.AsyncHTTPTransport.handle_async_request
 
@@ -178,12 +180,12 @@ class CTBenchModel(OpenAIStructuredModel):
 
     def __init__(
         self, trace: DiagnosisTrace, *, api_key: str, base_url: str | None,
-        model: str | None, deepseek_thinking: bool, replay_guidance: str,
+        model: str | None, roles: AgentRoleRegistry, deepseek_thinking: bool, replay_guidance: str,
         context_limit_tokens: int | None = None, max_input_bytes: int | None = None, stage_transport=None,
         gda_instructions: str | None = None,
     ) -> None:
         super().__init__(
-            trace, api_key=api_key, base_url=base_url, model=model,
+            trace, api_key=api_key, base_url=base_url, model=model, roles=roles,
             deepseek_thinking=deepseek_thinking, context_limit_tokens=context_limit_tokens,
             max_input_bytes=max_input_bytes,
         )
@@ -294,6 +296,7 @@ async def _diagnose(
     case_deadline_enabled: bool = True, case_timeout_seconds: int | None = None,
     gda_instructions: str | None = None,
     verification_research: bool | None = None,
+    roles: AgentRoleRegistry | None = None,
 ) -> CaseRunResult:
     api_key = config.get("OPENAI_API_KEY")
     if not api_key:
@@ -305,12 +308,12 @@ async def _diagnose(
     context_limit = config.get("ANTHILL_MODEL_CONTEXT_TOKENS")
     app_input_limit = config.get("ANTHILL_MAX_INPUT_BYTES")
 
-    def backend(trace: DiagnosisTrace) -> OpenAIStructuredModel:
+    def backend(trace: DiagnosisTrace, roles: AgentRoleRegistry) -> OpenAIStructuredModel:
         if bind_trace := getattr(stage_transport, "bind_trace", None):
             bind_trace(trace)
         return CTBenchModel(
             trace, api_key=api_key, base_url=base_url, model=args.model, deepseek_thinking=thinking,
-            replay_guidance=guidance,
+            replay_guidance=guidance, roles=roles,
             context_limit_tokens=int(context_limit) if context_limit else None,
             max_input_bytes=int(app_input_limit) if app_input_limit is not None else None,
             stage_transport=stage_transport,
@@ -324,7 +327,7 @@ async def _diagnose(
             excluded_fault_targets=frozenset(item.upper() for item in case.excluded_fault_devices),
         ),
         domain_store=store,
-        allow_model_raw_output=True, model_factory=backend,
+        allow_model_raw_output=True, model_factory=backend, roles=roles,
         scoping_only=scoping_only, scoping_research=scoping_research, scoping_limits=scoping_limits,
         quotas=quotas, wall_time_seconds=wall_time_seconds,
         case_deadline_enabled=case_deadline_enabled, case_timeout_seconds=case_timeout_seconds,
@@ -365,6 +368,7 @@ def _export_trajectory(
 
 async def run(
     args: argparse.Namespace, case: CTBenchCase, directory: Path, config: dict[str, str | None],
+    *, roles: AgentRoleRegistry | None,
 ) -> int:
     case_prefix = f"case:ctbench-q{case.question_number}:"
     environment = _replay_environment(args, case)
@@ -384,7 +388,7 @@ async def run(
         )
     result = await _diagnose(
         args, case, SQLiteDomainStore(db_path), config, environment, case_prefix,
-        scoping_only=getattr(args, "scoping_only", False),
+        roles=roles, scoping_only=getattr(args, "scoping_only", False),
         # Only explicit --scoping-only may use the uncapped research Case.
         scoping_research=getattr(args, "scoping_research", False) and args.scoping_only,
         scoping_limits=_initial_scoping_limits(args),
@@ -487,13 +491,15 @@ def _run_in_directory(
         ))
     print(f"ctbench_run_dir={directory.resolve()}", flush=True)
     with ExitStack() as stack:
+        roles = None
         if args.scoping_only:
-            stack.enter_context(_scoping_sdk_guard(args, config, directory))
+            roles = AgentRoleRegistry.from_package()
+            stack.enter_context(_scoping_sdk_guard(args, config, directory, roles))
         elif args.archive_sdk and not args.probe:
             stack.enter_context(archive_sdk_http(directory, config.get("OPENAI_API_KEY")))
         if getattr(args, "no_case_call_limit", False) or getattr(args, "no_case_deadline", False):
             stack.enter_context(guard_case_model_cost(directory, config))
-        return asyncio.run(run(args, case, directory, config))
+        return asyncio.run(run(args, case, directory, config, roles=roles))
 
 if __name__ == "__main__":
     raise SystemExit(main())

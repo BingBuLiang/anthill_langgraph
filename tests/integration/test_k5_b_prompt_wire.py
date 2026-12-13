@@ -24,7 +24,7 @@ from test_structural_assertions_k4 import (
 
 
 RETEST = ROOT / ".anthill/ctbench/k5-a-retest-live-20261209"
-PROMPT = ROOT / "src/anthill/diagnosis/agents/definitions/scoping.md"
+PROMPT = ROOT / "src/anthill/agents/definitions/scoping.md"
 ORIGINAL_PROMPT_SHA = "48013dc95b5c40bfec793839f839f41db0a3357416b9f4d0dd8a0b56a1091509"
 ORIGINAL_WIRE_SHA = "a2d751a8ab855e57802d2c07e41a724f7302bcdaf26c2ff9ead32bfabaa4013c"
 CLIENT = "EMPLOYEE_WIFI_CLIENT02"

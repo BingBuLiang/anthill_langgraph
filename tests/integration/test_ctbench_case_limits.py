@@ -6,6 +6,7 @@ import openai
 import pytest
 from openai import _base_client
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.ctbench.sdk_audit import guard_case_model_cost
 from scripts import run_ctbench
 
@@ -164,6 +165,7 @@ def test_backend_respects_bound_case_deadline_beyond_standalone_default():
     model = run_ctbench.CTBenchModel(
         DiagnosisTrace("case:custom-timeout", None), api_key="fixture", base_url="https://fixture.invalid/v1",
         model="fixture", deepseek_thinking=False, replay_guidance="",
+        roles=AgentRoleRegistry.from_package(),
     )
     model.bind_case_budget(BudgetLedger({BudgetResource.LLM_CALL: 83}), monotonic() + 720)
     assert 700 < model.remaining_seconds() <= 720

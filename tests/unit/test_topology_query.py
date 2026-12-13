@@ -685,7 +685,6 @@ def test_open_association_is_citable_in_authorized_queries_without_path_or_addre
 
 
 def test_inline_routes_prune_only_affected_support_and_project_no_private_locators():
-    from copy import deepcopy
 
     from anthill.case.evidence_access import EvidenceAccess
     from anthill.contracts.evidence_access import QueryTopologyAction

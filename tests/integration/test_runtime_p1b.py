@@ -4,20 +4,15 @@ import json
 
 import pytest
 from test_runtime_p01 import (
-    PREFIX,
     READ_ROUTE,
     SCOPING,
     completion,
-    events,
-    inspect_stdout,
     run_case,
     tools_reply,
 )
 
-from gda_fixtures import material_index, sdk_feedback
+from gda_fixtures import sdk_feedback
 
-from anthill.case.orchestration.turn_admission import TurnAdmissionService
-from anthill.case.sqlite_store import DomainTransaction
 from anthill.contracts.enums import CaseStatus
 
 HYPOTHESIS = {

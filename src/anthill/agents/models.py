@@ -5,7 +5,11 @@ import json
 import re
 from dataclasses import asdict, dataclass
 
-from anthill.diagnosis.agents.exceptions import InvalidRoleConfiguration
+from anthill.contracts.errors import DomainError
+
+
+class InvalidRoleConfiguration(DomainError, ValueError):
+    """An agent role is missing, duplicated, or invalid."""
 
 
 @dataclass(frozen=True, slots=True)

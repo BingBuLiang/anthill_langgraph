@@ -106,5 +106,5 @@ experiments/
 .f1probe
 *.code-workspace
 *.md
-!/src/anthill/diagnosis/agents/definitions/**/*.md
+!/src/anthill/agents/definitions/**/*.md
 !/src/anthill/knowledge/skills/**/*.md

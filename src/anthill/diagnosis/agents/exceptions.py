@@ -1,12 +1,8 @@
-"""Errors raised while loading agent roles or building their backend."""
+"""Errors raised while building or invoking a model backend."""
 
 from pydantic import JsonValue
 
 from anthill.contracts.errors import DomainError
-
-
-class InvalidRoleConfiguration(DomainError, ValueError):
-    """An agent role is missing, duplicated, or invalid."""
 
 
 class AgentBackendUnavailable(DomainError):

@@ -1,16 +1,16 @@
 """Native model interface for environmental investigation."""
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
-from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import StructuredModel
 
 
 class ModelScopingAgent:
     """Ask the Scoping role to select investigation tools."""
 
-    def __init__(self, model: StructuredModel) -> None:
+    def __init__(self, model: StructuredModel, *, roles: AgentRoleRegistry) -> None:
         self._model = model
-        self._role = AgentRoleRegistry.from_package().get("diagnosis.scoping")
+        self._role = roles.get("diagnosis.scoping")
 
     @property
     def max_investigation_turns(self) -> int:

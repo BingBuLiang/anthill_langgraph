@@ -60,9 +60,9 @@ async def test_verify_stage_uses_effective_remaining_provider_calls(tmp_path, mo
         **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(mock_upstream)),
     ))
     result, store = await run_case(
-        tmp_path, monkeypatch, model_factory=lambda trace: runner.CTBenchModel(
+        tmp_path, monkeypatch, model_factory=lambda trace, roles: runner.CTBenchModel(
             trace, api_key="fixture", base_url="https://fixture.invalid/v1", model="fixture",
-            deepseek_thinking=False, replay_guidance="", stage_transport=stage,
+            roles=roles, deepseek_thinking=False, replay_guidance="", stage_transport=stage,
         ),
     )
     assert remaining == [(4, False), (3, False), (2, False), (1, True)]
@@ -81,7 +81,7 @@ def test_q37_default_directory_and_replay_use_the_same_question(tmp_path, monkey
         assert args.input == source
         return run_in_directory(args, tmp_path, config, **options)
 
-    async def capture(args, case, directory, config, **stages):
+    async def capture(args, case, directory, config, *, roles, **stages):
         assert case.question_number == 37
         assert directory.parent == tmp_path / ".anthill/ctbench"
         assert directory.name.endswith("-Q37")
@@ -285,7 +285,12 @@ def test_ctbench_topology_show_exports_committed_scoping_pool(tmp_path, monkeypa
         args.extend(["--question", "1", "--archive-sdk"])
     if show_topology and not custom:
         args.append("--topology-show")
-    code = runner.main(args)
+    from unittest.mock import patch
+
+    registry = runner.AgentRoleRegistry
+    with patch.object(registry, "from_package", wraps=registry.from_package) as load:
+        code = runner.main(args)
+        load.assert_called_once_with()
     output = capsys.readouterr()
     assert code == 0, output
     assert reads == [CONFIG_CAPTURE]

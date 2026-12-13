@@ -32,6 +32,10 @@ READ_ROUTE = {
     "device": "CE", "operation": "READ_BGP_ROUTE", "scope": ROUTE_SCOPE,
     "args": {"prefix": PREFIX}, "purpose": "Check local routing state",
 }
+CONFIG_READ = {
+    "device": "CE", "operation": "READ_DEVICE_CONFIG", "args": {"section": "bgp"},
+    "purpose": "Identify the applicable BGP configuration.",
+}
 SCOPING = {
     "goal": {"symptoms": [{"symptom_id": "s1", "description": "Check the local route",
                            "object_hints": ["CE"]}]},
@@ -105,9 +109,10 @@ async def run_case(
         monkeypatch.setattr(openai, "AsyncOpenAI", client)
         monkeypatch.setattr(structured_openai, "sleep", no_delay)
 
-        def model_factory(trace):
+        def model_factory(trace, roles):
             return OpenAIStructuredModel(
-                trace, api_key="offline-credential-regression-6dba9f40", base_url=base_url, model="fixture",
+                trace, roles=roles, api_key="offline-credential-regression-6dba9f40",
+                base_url=base_url, model="fixture",
             )
     store = SQLiteDomainStore(tmp_path / "p01.db")
     app = VerificationCaseApplication(
@@ -148,14 +153,14 @@ async def test_handoff_only_uses_scoping_toml_timeout(tmp_path, monkeypatch, sec
     from pathlib import Path
     from shutil import copytree
 
-    source = Path(__file__).resolve().parents[2] / "src/anthill/diagnosis/agents/definitions"
+    source = Path(__file__).resolve().parents[2] / "src/anthill/agents/definitions"
     definitions = copytree(source, tmp_path / "definitions")
     path = definitions / "scoping.toml"
     path.write_text("\n".join(
         f"handoff_timeout_seconds = {seconds}" if line.startswith("handoff_timeout_seconds") else line
         for line in path.read_text().splitlines()
     ))
-    monkeypatch.setattr("anthill.diagnosis.agents.registry.files", lambda _: tmp_path)
+    monkeypatch.setattr("anthill.agents.registry.files", lambda _: tmp_path)
     sent = []
 
     async def provider(request):
@@ -332,8 +337,14 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
             else "Investigate upstream route advertisement."
         )})
 
+    from unittest.mock import patch
+
+    from anthill.agents.registry import AgentRoleRegistry
+
     config = CONFIG.replace("route-map FROM-ISP deny 5", needle)
-    result, _ = await run_case(tmp_path, monkeypatch, provider, config=config)
+    with patch.object(AgentRoleRegistry, "from_package", wraps=AgentRoleRegistry.from_package) as load:
+        result, _ = await run_case(tmp_path, monkeypatch, provider, config=config)
+        load.assert_called_once_with()
     assert result.status == CaseStatus.ABSTAINED, result.diagnosis_trace[-8:]
     assert (general, verifier) == (5, 3), result.diagnosis_trace[-8:]
     [row] = result.context_pack.epistemic_state.hypotheses

@@ -1,17 +1,11 @@
 """Assignment granularity regressions through native SDK, Host, and SQLite."""
 
 import json
-from asyncio import CancelledError
-from hashlib import sha256
 
-import httpx
-import pytest
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
-from gda_fixtures import material_index, sdk_feedback
 
 from anthill.diagnosis.agents.workbench import material_ranges
-from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
 CLI = {"device": "CE", "command": "show interface brief", "purpose": "Inspect local interfaces"}

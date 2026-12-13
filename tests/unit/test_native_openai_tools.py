@@ -5,6 +5,7 @@ import httpx
 import openai
 import pytest
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import ModelCallFailed
 
 from anthill.case.budget import BudgetLedger
@@ -45,7 +46,7 @@ async def test_native_tool_roundtrip_and_budget(monkeypatch):
         **kw, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
     trace = Trace()
     backend = OpenAIStructuredModel(trace, api_key="key", base_url="https://api.deepseek.com",
-                                    model="model")
+                                    model="model", roles=AgentRoleRegistry.from_package())
     budget = BudgetLedger({BudgetResource.LLM_CALL: 3})
     model = MeteredStructuredModel(backend, budget, monotonic() + 60, None)
     messages = [{"role": "user", "content": "inspect"}]
@@ -88,7 +89,10 @@ async def test_parallel_tool_calls_only_on_supported_single_action_path(monkeypa
     real_client = openai.AsyncOpenAI
     monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kw: real_client(
         **kw, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
-    backend = OpenAIStructuredModel(Trace(), api_key="key", base_url=base_url, model="model")
+    backend = OpenAIStructuredModel(
+        Trace(), api_key="key", base_url=base_url, model="model",
+        roles=AgentRoleRegistry.from_package(),
+    )
     await backend.propose_tools(role, "instructions", [{"role": "user", "content": "go"}], [])
     if expected is None:
         assert "parallel_tool_calls" not in requests[0]
@@ -107,7 +111,10 @@ async def test_scoping_transport_failure_never_replays_sensitive_tool_result(mon
     monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kw: real_client(
         **kw, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
     trace = Trace()
-    backend = OpenAIStructuredModel(trace, api_key="key", base_url="https://example.com", model="model")
+    backend = OpenAIStructuredModel(
+        trace, api_key="key", base_url="https://example.com", model="model",
+        roles=AgentRoleRegistry.from_package(),
+    )
     from native_tool_fixture import native_call
 
     messages = [
@@ -145,7 +152,7 @@ async def test_native_input_fit_accounts_for_tool_history_and_output_tokens(monk
     ))
     backend = OpenAIStructuredModel(
         Trace(), api_key="fixture", base_url="https://api.deepseek.com", model="fixture",
-        context_limit_tokens=17000,
+        roles=AgentRoleRegistry.from_package(), context_limit_tokens=17000,
         provider_input_token_count=lambda messages, tools: 1001 if "界" in messages[-1]["content"] else 1000,
 
     )
@@ -198,7 +205,7 @@ async def test_application_bytes_independent_of_unavailable_provider_count(
     ))
     backend = OpenAIStructuredModel(
         trace, api_key="fixture", base_url="https://mock.invalid", model="fixture",
-        max_input_bytes=limit, context_limit_tokens=1,
+        roles=AgentRoleRegistry.from_package(), max_input_bytes=limit, context_limit_tokens=1,
     )
     message = [{"role": "user", "content": "x" * body_len}]
     if limit is not None or body_len > 2_000_000:

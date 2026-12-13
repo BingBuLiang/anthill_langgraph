@@ -207,15 +207,10 @@ class ScopingRunner:
     initial_limits: ScopingLimits
     delegated_limits: ScopingLimits
     model_calls_remaining: Callable[[], int | None]
+    agent: ModelScopingAgent
     scoping_only: bool = False
     delivered_scoping_id: str | None = None
     report_authority: dict[str, Callable[..., None]] = field(default_factory=dict)
-
-    agent: ModelScopingAgent = field(init=False)
-
-    def __post_init__(self) -> None:
-        # Case-owned role. Each activation receives fresh authority and delivery proofs.
-        self.agent = ModelScopingAgent(self.model)
 
     def directed_report(
         self, ref: str | None, receiver: AgentEndpoint, recipient_permits=None,

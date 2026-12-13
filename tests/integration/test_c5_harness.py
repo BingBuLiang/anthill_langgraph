@@ -1,15 +1,12 @@
 """C5 regressions on actual SDK requests, Host delivery and SQLite commits."""
 
-import json
 
-from test_runtime_p01 import SCOPING, events, run_case, completion, tools_reply
 
 from anthill.case.orchestration.cognition import cognition_view
 from anthill.case.orchestration.epistemic_state import EpistemicState
 from anthill.contracts.cognition import (
     BoundRef, Claim, ClaimEvaluation, CognitionCommit, Hypothesis, Producer, Relation,
 )
-from anthill.contracts.enums import BudgetResource, CaseStatus
 
 
 def test_projection_retains_older_counterevidence_and_independent_disagreement():

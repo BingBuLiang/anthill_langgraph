@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, JsonValue, ValidationError
 from pydantic_core import to_json
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.budget import BudgetLedger, wire_balance
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.contracts.enums import BudgetResource
@@ -23,7 +24,6 @@ from anthill.diagnosis.agents.native_tools import (
     _remove_json_trailing_commas,
     validate_tool_history,
 )
-from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import (
     CASE_MODEL_CALL_LIMIT,
     CASE_MODEL_SECONDS,
@@ -198,9 +198,9 @@ class OpenAIStructuredModel:
         api_key: str | None,
         base_url: str | None,
         model: str | None,
+        roles: AgentRoleRegistry,
         deepseek_thinking: bool = True,
         local_debug_dir: Path | None = None,
-        roles: AgentRoleRegistry | None = None,
         context_limit_tokens: int | None = None,
         max_input_bytes: int | None = None,
         provider_input_token_count: Callable[[list[dict], list[dict]], int] | None = None,
@@ -222,7 +222,7 @@ class OpenAIStructuredModel:
             if local_debug_dir is not None else None
         )
         self._scoping_archive: LocalModelDebugArchive | None = None
-        self._roles = roles if roles is not None else AgentRoleRegistry.from_package()
+        self._roles = roles
         self.budget = BudgetLedger({BudgetResource.LLM_CALL: CASE_MODEL_CALL_LIMIT})
         self._deadline: float | None = monotonic() + MAX_CASE_SECONDS
         self._case_budget_bound = False

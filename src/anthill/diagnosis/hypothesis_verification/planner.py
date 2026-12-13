@@ -12,6 +12,7 @@ from uuid import uuid4
 from pydantic import JsonValue
 from pydantic_core import to_json
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.contracts.communication import ReportEnvelope, VerificationReportPayload
 from anthill.diagnosis.agents.turns import RoleSession, invoke_native
 from anthill.case.references import ReferenceIssue
@@ -47,7 +48,6 @@ from anthill.diagnosis.agents.native_tools import (
     tool_result,
     validate_native_actions,
 )
-from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import (
     ModelDelivery,
     NativeHistoryBatch,
@@ -95,6 +95,7 @@ class ModelVerificationPlanner:
         assignment: VerificationAssignment,
         context: ContextPack,
         *,
+        roles: AgentRoleRegistry,
         record: Callable[[str, dict[str, JsonValue]], None],
         role_session: RoleSession | None = None,
         capabilities: CapabilityRegistry | None = None,
@@ -132,7 +133,7 @@ class ModelVerificationPlanner:
         self.role_session = role_session or RoleSession()
         self._assignment = assignment
         self._read_capabilities = capabilities
-        role = AgentRoleRegistry.from_package().get("diagnosis.verifier")
+        role = roles.get("diagnosis.verifier")
         self._instructions = role.instructions.rstrip()
         self._context = context
         self._refresh_context = refresh_context

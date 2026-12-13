@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.knowledge.skills import (
     DEFAULT_SKILL_REGISTRY,
     MAX_SKILL_FILE_BYTES,
@@ -408,7 +409,9 @@ async def test_reused_feedback_reaches_actual_diagnosis_model_input() -> None:
     async def revise(action):
         return "Scope revised"
 
-    result = await GeneralDiagnosisAgent(Model(), max_turns=6).run(
+    result = await GeneralDiagnosisAgent(
+        Model(), roles=AgentRoleRegistry.from_package(), max_turns=6,
+    ).run(
         context_pack=ProjectedPack,
         revise_scope=revise,
         review_turn=lambda *_: None,

@@ -52,6 +52,7 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.assembly import Assembly
 from anthill.case.budget import BudgetLedger, protected_resources, set_protected_resources
 from anthill.case.context_pack import build_context_pack
@@ -207,7 +208,8 @@ class VerificationCaseApplication:
         capabilities: CapabilityRegistry | None = None,
         domain_store: SQLiteDomainStore | None = None,
         allow_model_raw_output: bool = False,
-        model_factory: Callable[[DiagnosisTrace], StructuredModel] | None = None,
+        model_factory: Callable[[DiagnosisTrace, AgentRoleRegistry], StructuredModel] | None = None,
+        roles: AgentRoleRegistry | None = None,
         scoping_only: bool = False,
         scoping_research: bool = False,
         scoping_limits: ScopingLimits = INITIAL_SCOPING_LIMITS,
@@ -240,6 +242,9 @@ class VerificationCaseApplication:
             raise ContractViolation("Scoping-only requires a model and a SQLite store")
         self._domain_store = domain_store
         self._model_factory = model_factory
+        if model_factory is not None and roles is None:
+            roles = AgentRoleRegistry.from_package()
+        self._roles = roles
         self._allow_model_raw_output = allow_model_raw_output
         if scoping_research and not scoping_only:
             raise ContractViolation('Uncapped research is Initial Scoping-only')
@@ -305,7 +310,10 @@ class VerificationCaseApplication:
         trace = DiagnosisTrace(
             command.case_id, self._domain_store, trace_action_tags=self._trace_action_tags,
         )
-        model = self._model_factory(trace) if self._model_factory is not None else None
+        model = None
+        if self._model_factory is not None:
+            assert self._roles is not None
+            model = self._model_factory(trace, self._roles)
         if model is not None:
             case_budget = BudgetLedger({
                 **(ACCESS_LIMITS if self._domain_store is not None else {}),
@@ -660,8 +668,9 @@ class VerificationCaseApplication:
                     "settlement": {key.value: amount for key, amount in self._settlement_protection.items()},
                 })
             trace.record("scoping_approved", scope)
+            assert self._roles is not None
             return await run_diagnosis(
-                case=case, scope=scope,
+                case=case, scope=scope, roles=self._roles,
                 network_context=network_context, capabilities=capabilities,
                 epochs=epochs, ledger=ledger, model=model, trace=trace,
                 budget=budget, read_deadline=deadline,

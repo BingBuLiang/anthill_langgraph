@@ -11,6 +11,7 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, JsonValue, model_validator
 from pydantic_core import PydanticCustomError, to_json
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.contracts.communication import CommunicationAction
 from anthill.diagnosis.agents.turns import RoleSession, run_agent_turns, invoke_native
 from anthill.case.orchestration.report_admission import report_matches_delivery, report_wire
@@ -46,7 +47,6 @@ from anthill.contracts.scopes import (
 )
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
 from anthill.diagnosis.agents.native_tools import error_result, project_workbench, tool_result
-from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.structured import (
     ModelDelivery, NativeHistoryBatch, StructuredModel,
 )
@@ -394,12 +394,12 @@ class DiagnosisStop:
 
 class GeneralDiagnosisAgent:
     def __init__(
-        self, model: StructuredModel, *, max_turns: int | None = None,
+        self, model: StructuredModel, *, roles: AgentRoleRegistry, max_turns: int | None = None,
         first_action_batch: bool = True,
         capabilities: CapabilityRegistry | None = None,
     ) -> None:
         self._model = model
-        definition = AgentRoleRegistry.from_package().get("diagnosis.general")
+        definition = roles.get("diagnosis.general")
         self._instructions = definition.instructions
         self._max_turns = definition.max_turns if max_turns is None else max_turns
         self._first_action_batch = first_action_batch

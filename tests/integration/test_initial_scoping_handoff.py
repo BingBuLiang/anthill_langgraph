@@ -171,7 +171,7 @@ async def run(
     app = VerificationCaseApplication(
         environment=env,
         domain_store=store,
-        model_factory=lambda _: model,
+        model_factory=lambda _trace, _roles: model,
         host_policy=HostPolicy(
             readable_devices=frozenset({"CE", "ISP"}),
             denied_read_devices=frozenset({"ORIGIN"}),

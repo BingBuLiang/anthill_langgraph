@@ -8,6 +8,7 @@ from typing import TypeVar
 import pytest
 from pydantic import BaseModel
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.verification_admission import (
     issue_verification_assignment,
@@ -215,6 +216,7 @@ async def test_model_verification_planner_receives_direct_report_prompt_and_sche
         _CapturingModel(),
         assignment,
         context,
+        roles=AgentRoleRegistry.from_package(),
         record=lambda kind, prop: recorded.append((kind, prop)),
     )
     from anthill.diagnosis.hypothesis_verification.planner import VerificationProgress

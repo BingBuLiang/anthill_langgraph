@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.enums import BudgetResource
-from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from test_p3_s5_verification import working_windows
 
 

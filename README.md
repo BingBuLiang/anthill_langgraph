@@ -39,8 +39,9 @@ JSON 保留结构、属性和来源引用，不包含原始命令回显。SVG �
     │   ├── sqlite_store.py               # SQLite 领域状态和事务
     │   └── diagnosis_trace.py            # 诊断轮次、验证报告和停止原因的记录与导出
     ├── contracts/                        # Case、Scope、Claim、Evidence、REPORT 等共享契约
+    ├── agents/                           # Agent 角色定义、配置校验、提示词与注册表
     ├── diagnosis/
-    │   ├── agents/                       # Agent 角色定义、提示词、注册表及模型接口
+    │   ├── agents/                       # 诊断共用的运行与模型接口
     │   ├── scoping/                      # 解释症状并提出范围与上下文需求
     │   ├── general_diagnosis/            # Supervisor 提出、修订假设并直接委派验证
     │   └── hypothesis_verification/      # 独立调查目标并返回验证报告
@@ -117,8 +118,8 @@ GDA 结合报告与配置锚点决定完整 RCA 或部分诊断。
 
 使用 `uv sync --extra agents` 安装 OpenAI SDK。在 `.env` 中设置
 `OPENAI_API_KEY` 和 `OPENAI_BASE_URL` 后，通过 `diagnose --live-agents` 启动。
-角色定义由 `AgentRoleRegistry` 从 `src/anthill/diagnosis/agents/definitions/`
-加载。调查阶段通过 SDK 发送原生工具定义，Scoping 的任务解释使用单次结构化输出。
+角色定义由 `AgentRoleRegistry` 从 `src/anthill/agents/definitions/`
+加载，三个角色和模型后端共享同一个注册表。调查阶段通过 SDK 发送原生工具定义，Scoping 的任务解释使用单次结构化输出。
 
 ## 接入已部署的 Containerlab 实验
 

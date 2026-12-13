@@ -149,6 +149,60 @@ def diagnose_args(
     return args
 
 
+def test_cli_shares_roles_with_provider_and_resumes_offline(
+    tmp_path, capsys, fake_docker, monkeypatch,
+):
+    from unittest.mock import patch
+
+    import httpx
+    import openai
+    from native_tool_fixture import scoping_handoff
+    from test_runtime_p01 import SCOPING, completion, tools_reply
+
+    from anthill.agents.registry import AgentRoleRegistry
+
+    fake_docker.configure(scenario(present=False))
+    dotenv = write_dotenv(tmp_path, monkeypatch, fake_docker.binary)
+    monkeypatch.setenv("ANTHILL_DIAGNOSE", "true")
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-fixture")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://fixture.invalid/v1")
+    database = tmp_path / "state.sqlite3"
+    prompts = []
+
+    def respond(request):
+        wire = json.loads(request.content)
+        assert wire["model"] == "fixture"
+        if "tools" not in wire:
+            return completion(content=SCOPING)
+        prompts.append(wire["messages"][0]["content"])
+        if len(prompts) == 1:
+            return tools_reply("handoff", scoping_handoff((
+                "Is the route present?", "No routing observation is available.",
+            )))
+        return tools_reply("abstain", {"reason": "There is no independent evidence."})
+
+    sdk = openai.AsyncOpenAI
+    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: sdk(
+        **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    ))
+    roles = AgentRoleRegistry.from_package()
+    args = diagnose_args(tmp_path, dotenv)[1:]  # Direct pipeline options used by the CLI.
+    with patch.object(AgentRoleRegistry, "from_package", return_value=roles) as load:
+        assert main([*args, "--live-agents", "--model", "fixture", "--state-db", str(database)]) == 0
+        outcome = json.loads(capsys.readouterr().out)
+        assert outcome["diagnostic_decision"] == "abstain"
+        assert len(prompts) == 2
+        for prompt, role in zip(prompts, ("diagnosis.scoping", "diagnosis.general"), strict=True):
+            assert roles.get(role).instructions.strip() in prompt
+        resume = ["resume", "--state-db", str(database), "--case-id", outcome["case_id"]]
+        assert main([*resume, "--diagnosis"]) == 0
+        recovered = json.loads(capsys.readouterr().out)
+        assert recovered["checkpoint_status"] == "COMPLETE"
+        assert recovered["diagnosis_result"] == outcome["diagnosis_result"]
+        assert main([*resume, "--export-graphs"]) == 0
+        load.assert_called_once_with()
+
+
 def test_preview_needs_no_lab_or_plan(tmp_path, capsys, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
 
@@ -554,7 +608,7 @@ async def test_diagnosis_can_pivot_to_a_device_outside_initial_scope(
             })
 
     result = await VerificationCaseApplication(
-        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
+        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _trace, _roles: Model(),
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="scope-pivot",
         question=f"Destination {PREFIX} is unreachable from CE.",
@@ -733,7 +787,7 @@ async def test_p0a_direct_read_guards_and_feedback(
     if mode == "no-network-budget":
         quotas[BudgetResource.NETWORK_READ] = 0
     app = VerificationCaseApplication(
-        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
+        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _trace, _roles: Model(),
         quotas=quotas, host_policy=policy,
 
     )
@@ -883,7 +937,7 @@ async def test_p0b_raw_config_observation_without_normalized_evidence(
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store if mode != "ephemeral" else None,
-        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _trace, _roles: Model(),
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p0b",
         question=f"Destination {PREFIX} is unreachable from CE.",
@@ -1059,7 +1113,7 @@ async def test_p1a_refresh_and_redelegation_respect_request_disclosure(
 
     result = await VerificationCaseApplication(
         environment=environment, domain_store=store, allow_model_raw_output=True,
-        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
+        scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _trace, _roles: Model(),
         quotas=dict(DEFAULT_QUOTAS) | {BudgetResource.NETWORK_READ: 6},
     ).start(StartDiagnosisCommand(
         case_id=case_id, scenario_id="p1a-refresh", requested_read_devices=("CE", "ISP"),

@@ -4,6 +4,7 @@ from asyncio import CancelledError
 from collections.abc import Callable
 from sqlite3 import Error as SQLiteError
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.assembly import AssembleDelegation
 from anthill.case.budget import BudgetLedger, protected_resources, set_protected_resources
 from anthill.contracts.enums import BudgetResource
@@ -58,6 +59,7 @@ from anthill.diagnosis.general_diagnosis.supervisor import (
     DiagnosisStop,
     GeneralDiagnosisAgent,
 )
+from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
@@ -78,6 +80,7 @@ async def run_diagnosis(
     epochs: ContextEpochs,
     ledger: InMemoryEvidenceLedger,
     model: StructuredModel,
+    roles: AgentRoleRegistry,
     trace: DiagnosisTrace,
     budget: BudgetLedger,
     read_deadline: float | None,
@@ -155,7 +158,8 @@ async def run_diagnosis(
 
     scoping_runner = ScopingRunner(
         session, projector, progress, read_coordinator, model, probe_gw,
-        scoping_limits, delegated_scoping_limits, model_calls_remaining, scoping_only,
+        scoping_limits, delegated_scoping_limits, model_calls_remaining,
+        agent=ModelScopingAgent(model, roles=roles), scoping_only=scoping_only,
     )
 
     failure_already_persisted = False
@@ -220,7 +224,7 @@ async def run_diagnosis(
             )
             verification = VerificationRunner(
                 session, progress, read_coordinator, model, assemble, probe_gw, max_rounds,
-                projector, scoping_runner,
+                projector, roles=roles, scoping_runner=scoping_runner,
             )
 
             def prepare_diagnosis_input() -> ContextPack:
@@ -228,7 +232,7 @@ async def run_diagnosis(
                 return projector.supervisor_pack()
 
             stop = await GeneralDiagnosisAgent(
-                model, first_action_batch=first_action_batch, capabilities=capabilities,
+                model, roles=roles, first_action_batch=first_action_batch, capabilities=capabilities,
             ).run(
                 role_session=session.roles["diagnosis.general"],
                 context_pack=prepare_diagnosis_input,

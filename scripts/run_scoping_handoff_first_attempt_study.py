@@ -26,7 +26,7 @@ TOOL = scoping_native_tools(
     ScopingToolAvailability({}, network_reads_available=False, topology_update_available=False),
     initial_handoff=True,
 )[0]
-SYSTEM = (ROOT / "src/anthill/diagnosis/agents/definitions/scoping.md").read_text()
+SYSTEM = (ROOT / "src/anthill/agents/definitions/scoping.md").read_text()
 FIXTURES = {
     1: {
         "question": "Prepare diagnosis for client-to-service reachability through the edge network.",

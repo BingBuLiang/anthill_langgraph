@@ -11,6 +11,7 @@ import test_runtime_p01 as runtime
 from ctbench_p2_inputs import StaticReplay, user_payload
 from gda_fixtures import sdk_feedback
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
@@ -140,6 +141,7 @@ async def test_scoping_sdk_capacity_fails_before_http_or_debit(monkeypatch, cont
     backend = OpenAIStructuredModel(
         SimpleNamespace(case_id="case:p22-input-limit", append=lambda *_: None),
         api_key="fixture", base_url="https://fixture.invalid/v1", model="deepseek-flash",
+        roles=AgentRoleRegistry.from_package(),
         deepseek_thinking=False, context_limit_tokens=context_limit, provider_input_token_count=meter,
     )
     with pytest.raises(ModelCallFailed, match="LLM_INPUT_LIMIT"):

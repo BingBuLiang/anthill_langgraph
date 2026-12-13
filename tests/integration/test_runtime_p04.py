@@ -4,7 +4,6 @@ import json
 
 import pytest
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
-from gda_fixtures import material_index, sdk_feedback
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 

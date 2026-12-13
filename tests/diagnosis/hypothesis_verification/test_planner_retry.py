@@ -7,6 +7,7 @@ import pytest
 from native_tool_fixture import native_call, native_feedback, native_payload
 from pydantic import JsonValue
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.budget import BudgetLedger
 from anthill.case.context_pack import ContextPack
 from anthill.case.orchestration.verification_admission import issue_verification_assignment
@@ -102,6 +103,7 @@ def build_planner(
     recorded: list[tuple[str, dict[str, JsonValue]]] = []
     planner = RecordingPlanner(
         model, assignment, context,
+        roles=AgentRoleRegistry.from_package(),
         record=lambda event, value: recorded.append((event, value)),
         structured_retries=structured_retries, **kwargs,
     )

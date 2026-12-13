@@ -13,10 +13,9 @@ from test_p4_a_1_vertical_slices import (
     inspect_stdout,
 )
 
-from gda_fixtures import material_index, sdk_feedback
+from gda_fixtures import material_index
 
 from anthill.diagnosis.agents.workbench import material_ranges
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand

@@ -8,6 +8,7 @@ import httpx
 from openai import _base_client
 import pytest
 
+from anthill.agents.registry import AgentRoleRegistry
 from scripts import run_ctbench as runner
 
 
@@ -101,7 +102,7 @@ async def test_research_outbound_guard_admits_ninth_send_but_blocks_tenth(tmp_pa
     def request():
         return http.Request("POST", endpoint, json={"model": "deepseek-flash", "tools": [{}]})
 
-    with runner._scoping_sdk_guard(args, config, tmp_path):
+    with runner._scoping_sdk_guard(args, config, tmp_path, AgentRoleRegistry.from_package()):
         async with http.AsyncHTTPTransport() as transport:
             token = runner.model_delivery.set(SimpleNamespace(role="diagnosis.general_diagnosis"))
             try:

@@ -88,17 +88,18 @@ async def test_frozen_pipeline(
         assert audit["ca3_budget"] == {"total": 14, "gda": 8, "hva": 6, "feedback": 2}
         assert audit["gda_calls_before_report"] == 2
         runner = importlib.import_module("run_ctbench")
-        revision = {
-            "baseline": "8e71eeb447d91feb682aa938450cbd8fb22f2398",
-            "revised": acceptance.REVISED_GDA_COMMIT,
+        # The baseline blob is diagnosis.md at 8e71eeb447d91feb682aa938450cbd8fb22f2398.
+        blob = {
+            "baseline": "2e2338c9fc8c3c61223eee35471ccbeb3f4bb001",
+            "revised": acceptance.REVISED_GDA_BLOB,
         }[prompt]
         instructions = check_output(
-            ["git", "show", f"{revision}:{acceptance.GDA_PROMPT}"],
-            cwd=acceptance.ROOT, encoding="utf-8",
+            ["git", "cat-file", "blob", blob], cwd=acceptance.ROOT, encoding="utf-8",
         )
+        definitions = acceptance.ROOT / "src/anthill/agents/definitions"
         if prompt == "baseline":
             assert "Use `claim`" in instructions
-            instructions = (acceptance.ROOT / acceptance.GDA_PROMPT).read_text()
+            instructions = (definitions / "diagnosis.md").read_text()
             assert "Use `claim`" not in instructions
         else:
             assert "`hypothesize` and `claim` require separate responses" in instructions
@@ -111,9 +112,9 @@ async def test_frozen_pipeline(
                 assert wire["messages"][0]["content"] == expected
                 assert "claim" not in {tool["function"]["name"] for tool in wire["tools"]}
             if row["role"] == "hva":
-                verifier = acceptance.GDA_PROMPT.with_name("verifier.md")
+                verifier = definitions / "verifier.md"
                 assert wire["messages"][0]["content"] == (
-                    (acceptance.ROOT / verifier).read_text().rstrip() + runner._replay_guidance()
+                    verifier.read_text().rstrip() + runner._replay_guidance()
                 )
                 assert "observe" not in {tool["function"]["name"] for tool in wire["tools"]}
     if phase == "ca2" and branch == "recorded":

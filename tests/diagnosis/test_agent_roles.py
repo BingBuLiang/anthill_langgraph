@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from anthill.diagnosis.agents.exceptions import InvalidRoleConfiguration
-from anthill.diagnosis.agents.registry import AgentRoleRegistry
+from anthill.agents.models import InvalidRoleConfiguration
+from anthill.agents.registry import AgentRoleRegistry
 
 PROMPT_FILES = {
     "diagnosis.scoping": "scoping.md",
@@ -47,26 +47,39 @@ ROLE_DUTIES = {
 }
 
 
-def _registry(role_id: str) -> AgentRoleRegistry:
-    return AgentRoleRegistry.from_package()
-
-
 @pytest.mark.parametrize("role_id", PROMPT_FILES)
 def test_packaged_role_uses_full_prompt(role_id: str) -> None:
-    registry = _registry(role_id)
+    registry = AgentRoleRegistry.from_package()
     definition = registry.blueprint(role_id)
-    prompts = Path(__file__).resolve().parents[2] / "src/anthill/diagnosis/agents/definitions"
+    prompts = Path(__file__).resolve().parents[2] / "src/anthill/agents/definitions"
     assert definition.description == ROLE_DUTIES[role_id]
     assert definition.instructions == (prompts / PROMPT_FILES[role_id]).read_text("utf-8")
     override = registry.blueprint(role_id, model="custom-model")
     assert override.model == "custom-model"
     assert override.configuration_fingerprint != definition.configuration_fingerprint
     assert registry.blueprint(role_id) is definition
+    reloaded = AgentRoleRegistry.from_package().get(role_id)
+    assert reloaded.configuration_fingerprint == definition.configuration_fingerprint
+
+
+def test_unknown_role_cannot_be_created_by_model_override() -> None:
+    with pytest.raises(InvalidRoleConfiguration, match="Unknown agent role"):
+        AgentRoleRegistry.from_package().blueprint("unknown.role", model="custom-model")
+
+
+def test_role_resources_must_stay_in_their_directory(tmp_path: Path) -> None:
+    with pytest.raises(InvalidRoleConfiguration, match="single directory name"):
+        AgentRoleRegistry.from_package(subdirectory="../outside")
+    prompts = Path(__file__).resolve().parents[2] / "src/anthill/agents/definitions"
+    config = (prompts / "diagnosis.toml").read_text("utf-8")
+    (tmp_path / "diagnosis.toml").write_text(config.replace("diagnosis.md", "../outside.md"))
+    with pytest.raises(InvalidRoleConfiguration, match="sibling Markdown file"):
+        AgentRoleRegistry.from_directory(tmp_path)
 
 
 @pytest.mark.parametrize("role_id", PROMPT_FILES)
 def test_role_prompt_is_methodology_not_host_contract(role_id: str) -> None:
-    instructions = _registry(role_id).blueprint(role_id).instructions
+    instructions = AgentRoleRegistry.from_package().blueprint(role_id).instructions
     for leaked_detail in HOST_LEAKS:
         assert leaked_detail not in instructions
 
@@ -117,12 +130,13 @@ async def test_scoping_scope_interpretation_and_investigation_have_distinct_inst
             captured.append(instructions)
             return {"role": "assistant", "tool_calls": []}
 
-    agent = ModelScopingAgent(Model())
+    roles = AgentRoleRegistry.from_package()
+    agent = ModelScopingAgent(Model(), roles=roles)
     await propose_task_interpretation(
         Model(), draft_interpretation("VRRP dual master on CORE_SW_01"), (), frozenset({"CORE_SW_01"}),
     )
     await agent.propose_tools([{"role": "user", "content": "What adjacent devices share VLAN 120?"}], [])
-    packaged = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
+    packaged = roles.blueprint("diagnosis.scoping").instructions
     assert "unresolved_constraint_quotes" in captured[0]
     assert "submit_topology_update" not in captured[0]
     assert captured[1] == packaged
@@ -146,7 +160,7 @@ max_seconds = 10
 prompt_file = "prompt.md"
 """
     (repair / "repair.toml").write_text(config, encoding="utf-8")
-    monkeypatch.setattr("anthill.diagnosis.agents.registry.files", lambda _: tmp_path)
+    monkeypatch.setattr("anthill.agents.registry.files", lambda _: tmp_path)
 
     with pytest.raises(InvalidRoleConfiguration, match="No agent roles configured"):
         AgentRoleRegistry.from_package()
@@ -188,7 +202,7 @@ next_agent = "diagnosis.ospf"
 
 @pytest.mark.parametrize("value", ["0", "-1", "true", "0.5", '"90"'])
 def test_scoping_handoff_timeout_requires_positive_seconds(tmp_path, value):
-    source = Path(__file__).resolve().parents[2] / "src/anthill/diagnosis/agents/definitions"
+    source = Path(__file__).resolve().parents[2] / "src/anthill/agents/definitions"
     config = (source / "scoping.toml").read_text()
     (tmp_path / "scoping.md").write_text("Scoping test")
     path = tmp_path / "scoping.toml"

@@ -9,8 +9,7 @@ from importlib.resources.abc import Traversable
 from types import MappingProxyType
 from typing import Self
 
-from anthill.diagnosis.agents.exceptions import InvalidRoleConfiguration
-from anthill.diagnosis.agents.models import AgentBlueprint
+from anthill.agents.models import AgentBlueprint, InvalidRoleConfiguration
 
 _REQUIRED_KEYS = {
     "id",
@@ -41,7 +40,7 @@ class AgentRoleRegistry:
     @classmethod
     def from_package(cls, *, subdirectory: str | None = None) -> Self:
         """Load the top-level definitions or one explicitly selected subdirectory."""
-        directory = files("anthill.diagnosis.agents").joinpath("definitions")
+        directory = files("anthill.agents").joinpath("definitions")
         if subdirectory is not None:
             if not re.fullmatch(r"[\w-]+", subdirectory):
                 raise InvalidRoleConfiguration("subdirectory must be a single directory name")

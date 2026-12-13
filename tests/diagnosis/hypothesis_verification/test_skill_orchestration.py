@@ -145,7 +145,7 @@ async def test_verifier_discovers_loads_and_recovers_skill_feedback(
     model = Model()
     store = SQLiteDomainStore(tmp_path / "case.db")
     app = VerificationCaseApplication(
-        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: model
+        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _trace, _roles: model
     )
     result = await app.start(
         StartDiagnosisCommand(
@@ -261,7 +261,7 @@ async def test_scoping_reused_skill_is_not_rejected_and_restoration_is_progress(
     app = VerificationCaseApplication(
         environment=LabEnvironment.from_env(dotenv_path=dotenv),
         domain_store=SQLiteDomainStore(tmp_path / "case.db"),
-        model_factory=lambda _: model,
+        model_factory=lambda _trace, _roles: model,
         scoping_limits=ScopingLimits(case_reserve=()),
     )
     result = await app.start(StartDiagnosisCommand(

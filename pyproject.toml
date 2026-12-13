@@ -30,6 +30,7 @@ packages = ["src/anthill"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src", "scripts"]
 asyncio_mode = "auto"
 
 [tool.ruff]

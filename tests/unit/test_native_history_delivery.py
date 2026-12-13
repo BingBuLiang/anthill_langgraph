@@ -8,6 +8,7 @@ import httpx
 import openai
 import pytest
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.errors import PermissionDenied
 from anthill.diagnosis.agents.exceptions import ModelCallFailed
@@ -55,6 +56,7 @@ def provider(monkeypatch):
     model = structured_openai.OpenAIStructuredModel(
         DiagnosisTrace("offline-p2", None), api_key="test-private-key",
         base_url="https://test.invalid/v1", model="offline",
+        roles=AgentRoleRegistry.from_package(),
     )
     return model, sent
 

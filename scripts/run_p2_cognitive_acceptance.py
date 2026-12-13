@@ -47,8 +47,8 @@ MAX_PAID_REQUESTS = {"ca1": 6, "ca2": 4}
 COST_LIMIT = {"ca1": Decimal("0.30"), "ca2": Decimal("0.20")}
 FROZEN_PACKAGE = "cbb9a46821c9cebdba5fcd364b58c9807b88963899e78aa66973eeabab233d94"
 FROZEN_INPUTS = "e045fa56a504b2d50ee5587d65f2ecc24a30c6a1a5712c26f0bdb4374612f4a0"
-REVISED_GDA_COMMIT = "ceec0e4ed7afc1f7727a171d08802f7fd2e600a1"
-GDA_PROMPT = Path("src/anthill/diagnosis/agents/definitions/diagnosis.md")
+# Frozen diagnosis.md at ceec0e4ed7afc1f7727a171d08802f7fd2e600a1, independent of package layout.
+REVISED_GDA_BLOB = "6ec1ded892ade85dbf4973775cf53ca2f63f8f83"
 ROLES = {
     "# Scoping Agent": "scoping",
     "# General Diagnosis Agent": "gda",
@@ -364,8 +364,7 @@ async def run(
     if live and input_digest != FROZEN_INPUTS:
         raise ValueError("The replay inputs differ from the recorded acceptance freeze")
     prompt_override = (
-        check_output(["git", "show", f"{REVISED_GDA_COMMIT}:{GDA_PROMPT.as_posix()}"],
-                     cwd=ROOT, encoding="utf-8")
+        check_output(["git", "cat-file", "blob", REVISED_GDA_BLOB], cwd=ROOT, encoding="utf-8")
         if gda_prompt == "revised" else None
     )
     case = CTBenchCase.load(QUESTION)

@@ -9,6 +9,7 @@ import openai
 import pytest
 from pydantic import ValidationError
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.contracts.topology_update import (
     MAX_STRUCTURAL_ITEM_BYTES,
     StructuralAssertionOutcome,
@@ -16,7 +17,6 @@ from anthill.contracts.topology_update import (
     validate_structural_assertion,
 )
 from anthill.diagnosis.agents.native_tools import tool_arguments, tool_result
-from anthill.diagnosis.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.scoping.agent import ModelScopingAgent
 from anthill.diagnosis.scoping.native_tools import (
     ScopingToolAvailability,
@@ -174,15 +174,16 @@ async def test_initial_and_directed_prompt_contracts_on_real_sdk_wire(monkeypatc
         )
 
     monkeypatch.setattr(openai, "AsyncOpenAI", mock_client)
+    roles = AgentRoleRegistry.from_package()
     backend = OpenAIStructuredModel(
         SimpleNamespace(case_id="case:k3-offline", append=lambda *_: None),
-        api_key="offline-assertions-test",
+        roles=roles, api_key="offline-assertions-test",
         base_url="https://offline-assertions.invalid",
         model="deepseek-flash",
         deepseek_thinking=False,
     )
     for target in (False, False, True):
-        agent = ModelScopingAgent(backend)
+        agent = ModelScopingAgent(backend, roles=roles)
         tools = scoping_native_tools(AVAILABLE, directed_report=not target)
         reply = await agent.propose_tools([{"role": "user", "content": "{}"}], tools)
         assert reply["tool_calls"][0]["function"]["arguments"] == (
@@ -190,7 +191,7 @@ async def test_initial_and_directed_prompt_contracts_on_real_sdk_wire(monkeypatc
         )
         assert seen[-1]["tools"] == tools
         assert seen[-1]["messages"][0]["role"] == "system"
-    shared = AgentRoleRegistry.from_package().get("diagnosis.scoping").instructions
+    shared = roles.get("diagnosis.scoping").instructions
     assert {wire["messages"][0]["content"] for wire in seen} == {shared}
     assert "node_ref" not in shared and "answer_status" not in shared
     assert "assertions" in _write_tool(seen[0]["tools"])["function"]["parameters"]["oneOf"][0]["properties"]

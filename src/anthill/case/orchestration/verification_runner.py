@@ -12,6 +12,7 @@ from time import monotonic
 from typing import Literal, cast
 
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.assembly import AssembleDelegation, Assembly
 from anthill.case.context_pack import build_context_pack
 from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
@@ -177,6 +178,7 @@ class VerificationRunner:
     probe_gw: GatekeepingReadGateway
     max_rounds: int | None
     projector: DiagnosisContextProjector
+    roles: AgentRoleRegistry
     scoping_runner: ScopingRunner | None = None
     def approved_focus(self, call: VerificationRequestPayload) -> tuple[InvestigationTarget, ...]:
         session = self.session
@@ -497,6 +499,7 @@ class _VerificationAssignmentSession:
             self.runner.model,
             self.assignment,
             self.context,
+            roles=self.runner.roles,
             capabilities=session.capabilities,
             role_session=session.roles["diagnosis.verifier"],
             record=session.trace.append,

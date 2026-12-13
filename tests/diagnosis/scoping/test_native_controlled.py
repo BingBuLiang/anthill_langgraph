@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.diagnosis.agents.workbench import material_ranges
 from anthill.case.budget import BudgetLedger
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
@@ -131,7 +132,9 @@ async def exercise(pack, model, read, *, read_budget=8,
         return await read(proposal)
 
     result = await investigate_structure(
-        validate_handoff=lambda *_: None, agent=ModelScopingAgent(model), delegation_id="scope:test", goal=None, directed_payload=request, pack=lambda: pack,
+        validate_handoff=lambda *_: None,
+        agent=ModelScopingAgent(model, roles=AgentRoleRegistry.from_package()),
+        delegation_id="scope:test", goal=None, directed_payload=request, pack=lambda: pack,
         read=dispatch, load_skill=lambda _: (False, "UNAVAILABLE"), access=None,
         available=lambda r: (
             max_turns - model.calls if r is BudgetResource.LLM_CALL and isinstance(getattr(model, "calls", None), int)
@@ -318,7 +321,10 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
         nonlocal read_count
         read_count += 1
         return True, None, f"obs:{read_count}"
-    result = await investigate_structure(validate_handoff=lambda *_: None, agent=ModelScopingAgent(Model()), delegation_id="scope:test",
+    result = await investigate_structure(
+        validate_handoff=lambda *_: None,
+        agent=ModelScopingAgent(Model(), roles=AgentRoleRegistry.from_package()),
+        delegation_id="scope:test",
         goal=None, directed_payload=request, pack=context, read=read, load_skill=lambda _: (False, None), access=access,
         available=lambda r: 4 if r is BudgetResource.LLM_CALL else 8 if r is BudgetResource.NETWORK_READ else access.available(r), seconds=lambda: 30, audit=lambda *_: None,
         project=DiagnosisContextProjector.scoping_model_input)
@@ -476,7 +482,9 @@ async def test_native_messages_keep_one_projected_snapshot():
     model = MeteredStructuredModel(scripted, budget, monotonic() + 60, "secret")
     request = ScopingRequestPayload(question="Which peer?", purpose="Identify the local peer.")
     returned, stop, calls, trigger = await investigate_structure(
-        validate_handoff=lambda *_: None, agent=ModelScopingAgent(model), delegation_id="scope:test", goal=None, directed_payload=request, pack=lambda: pack,
+        validate_handoff=lambda *_: None,
+        agent=ModelScopingAgent(model, roles=AgentRoleRegistry.from_package()),
+        delegation_id="scope:test", goal=None, directed_payload=request, pack=lambda: pack,
         read=lambda *_: None, load_skill=lambda _: (True, None), access=None,
         available=lambda r: max(0, turns - budget.used.get(r, 0)) if r is BudgetResource.LLM_CALL else budget.available(r), seconds=lambda: 30,
         audit=lambda *_: None, project=DiagnosisContextProjector.scoping_model_input,
@@ -577,7 +585,9 @@ async def test_delegated_archive_failure_stops_without_repeating_a_real_read(
     monkeypatch.setattr(archive, "append", save)
     request = ScopingRequestPayload(question="Which peer?", purpose="Identify the local peer.")
     result = await investigate_structure(
-        validate_handoff=lambda *_: None, agent=ModelScopingAgent(model), goal=None, directed_payload=request, delegation_id=delegation,
+        validate_handoff=lambda *_: None,
+        agent=ModelScopingAgent(model, roles=AgentRoleRegistry.from_package()),
+        goal=None, directed_payload=request, delegation_id=delegation,
         pack=context, project=DiagnosisContextProjector.scoping_model_input, read=observe,
         load_skill=lambda _: (False, None), access=None,
         available=lambda _: 4, seconds=lambda: 30,

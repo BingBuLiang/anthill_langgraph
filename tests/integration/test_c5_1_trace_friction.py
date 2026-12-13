@@ -2,16 +2,10 @@
 
 import json
 
-import test_runtime_p01 as fixture
-from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
+from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
 
-from gda_fixtures import sdk_feedback
 
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
-from anthill.contracts.enums import BudgetResource, CaseStatus
-from anthill.contracts.network import READ_CLI
-from anthill.ctbench.client import CTBenchClient, HTTPReply
-from anthill.ctbench.session import CTBenchEnvironment
+from anthill.contracts.enums import CaseStatus
 
 CANDIDATE = {
     "mechanism": "A local configuration rule may block the affected traffic.",

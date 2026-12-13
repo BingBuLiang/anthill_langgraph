@@ -13,6 +13,7 @@ import httpx
 import openai
 import pytest
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
 from anthill.case.evidence_access import EvidenceAccess, Receipt
@@ -382,6 +383,7 @@ async def test_recorded_response_uses_confirmed_historical_scope(
     monkeypatch.setattr(openai, "AsyncOpenAI", offline_client)
     model = OpenAIStructuredModel(
         trace, api_key="fixture", base_url="https://fixture.invalid/v1", model="fixture",
+        roles=AgentRoleRegistry.from_package(),
     )
     returned = await model.propose_tools(
         "diagnosis.general", request["messages"][0]["content"], request["messages"][1:], tools,

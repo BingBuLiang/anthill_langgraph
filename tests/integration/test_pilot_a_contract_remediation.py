@@ -210,7 +210,7 @@ async def test_vertical_ordinary_revision_uses_direct_observation(
             return native_call("abstain", {"reason": "Upstream cause requires further evidence."})
 
     result = await VerificationCaseApplication(
-        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _: Model(),
+        environment=environment, domain_store=store, scoping_limits=ScopingLimits(max_calls=0, case_reserve=()), model_factory=lambda _trace, _roles: Model(),
         allow_model_raw_output=True,
     ).start(
         StartDiagnosisCommand(

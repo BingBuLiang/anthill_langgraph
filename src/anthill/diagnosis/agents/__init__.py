@@ -1,1 +1,1 @@
-"""Packaged role definitions for diagnosis agents."""
+"""Shared diagnosis execution and model interfaces."""

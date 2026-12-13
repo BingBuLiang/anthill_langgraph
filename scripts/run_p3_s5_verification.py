@@ -35,8 +35,9 @@ from anthill.entrypoints.pipeline import load_pipeline_config
 
 ROOT = Path(__file__).resolve().parents[1]
 Q1 = ROOT / ".anthill/ctbench/20261208-210334-Q1"
-BASELINE = "6bc2d37d4a78785026ef972288c8eeef600e93d9"
-VERIFIER = Path("src/anthill/diagnosis/agents/definitions/verifier.md")
+# Frozen verifier.md at 6bc2d37d4a78785026ef972288c8eeef600e93d9.
+BASELINE_VERIFIER_BLOB = "01c1a5bd20d6c1d0a5773f5117b3602609d6f5ae"
+VERIFIER = Path("src/anthill/agents/definitions/verifier.md")
 MODEL = "deepseek-flash"
 PROVIDER = "https://api.deepseek.com"
 DEVICE = "TEST_EDGE"
@@ -210,7 +211,7 @@ class S5Stage(StageTransport):
 
 def prompt(arm):
     if arm == "baseline":
-        return check_output(["git", "show", f"{BASELINE}:{VERIFIER}"], cwd=ROOT).decode()
+        return check_output(["git", "cat-file", "blob", BASELINE_VERIFIER_BLOB], cwd=ROOT).decode()
     return (ROOT / VERIFIER).read_text()
 
 

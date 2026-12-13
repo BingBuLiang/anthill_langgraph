@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import pytest
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.enums import BudgetResource
 from anthill.infrastructure.agent_backends.structured_openai import (
@@ -60,7 +61,7 @@ async def test_structured_model_thinking_request(monkeypatch, role, base_url, co
 
     monkeypatch.setattr(openai, "AsyncOpenAI", client)
     trace = DiagnosisTrace("case:thinking", None)
-    roles = None
+    roles = AgentRoleRegistry.from_package()
     config = {} if config_value is None else {"ANTHILL_DEEPSEEK_THINKING": config_value}
     thinking = deepseek_thinking_enabled(config)
     backend = OpenAIStructuredModel(
@@ -107,7 +108,9 @@ async def test_transport_retry_is_metered_and_bounded(monkeypatch):
     attempts = []
     delays = []
     trace = DiagnosisTrace("case:transport", None)
-    backend = OpenAIStructuredModel(trace, api_key="test", base_url=None, model="fixture")
+    backend = OpenAIStructuredModel(
+        trace, roles=AgentRoleRegistry.from_package(), api_key="test", base_url=None, model="fixture",
+    )
 
     class Proposal(BaseModel):
         value: int
@@ -222,7 +225,6 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     from native_tool_fixture import native_call
 
     from anthill.diagnosis.agents.native_tools import tool_arguments, tool_calls
-    from anthill.diagnosis.agents.registry import AgentRoleRegistry
     from anthill.diagnosis.hypothesis_verification.native_tools import (
         _ACTIONS,
         _action_tool,
@@ -254,7 +256,8 @@ async def test_verifier_wire_schema_and_json_parser_use_the_same_four_states(mon
     roles = AgentRoleRegistry.from_package()
     role = roles.blueprint("diagnosis.verifier")
     model = OpenAIStructuredModel(
-        DiagnosisTrace("case:wire-schema", None), api_key="test", base_url=None, model="fixture",
+        DiagnosisTrace("case:wire-schema", None), roles=roles,
+        api_key="test", base_url=None, model="fixture",
     )
     tools = [
         _action_tool(name, *_ACTIONS[name]) for name in ("claim", "report")

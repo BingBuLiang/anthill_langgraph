@@ -4,7 +4,7 @@ import json
 
 from native_tool_fixture import stored_material
 import pytest
-from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
+from test_runtime_p01 import CONFIG_READ, SCOPING, completion, events, run_case, tools_reply
 
 from gda_fixtures import sdk_feedback
 
@@ -118,7 +118,6 @@ async def test_precise_correction_reaches_provider_as_paired_result(tmp_path, mo
 async def test_report_preserves_explicit_relation_without_inferred_edges(tmp_path, monkeypatch, explicit_link):
     from test_p4_a_1_vertical_slices import ENDPOINT, LAB, inspect_stdout
     from test_runtime_p05 import _hypothesis
-    from test_runtime_p05_1 import CONFIG_READ
 
     from anthill.case.application import VerificationCaseApplication
     from anthill.network.environment import LabEnvironment
