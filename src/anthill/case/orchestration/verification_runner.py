@@ -1,6 +1,6 @@
 """Authorize verification work and bind each assignment’s host callbacks."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -9,7 +9,7 @@ from sqlite3 import Error as SQLiteError
 from typing import Literal
 
 
-from anthill.communication.protocol import accepted_request
+from anthill.communication.protocol import accepted_request, verification_reference_issue
 from anthill.workbench.history_projection import detached_sources
 from anthill.workbench.verification import (
     project_verification_windows, verification_focus, verification_handoffs, verification_options,
@@ -40,7 +40,7 @@ from anthill.evidence.references import evidence_pin
 from anthill.evidence.receipts import (
     delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref, project_foreign_receipts, report_observations, report_receipts,
 )
-from anthill.reasoning.versions import note_cognition_delivery
+from anthill.reasoning.versions import note_claim_delivery
 from anthill.reasoning.reports import bind_report_basis
 from anthill.topology.versions import topology_ref
 from anthill.host.report_authority import applicable_reports, require_report_disclosure_sources
@@ -49,14 +49,13 @@ from anthill.communication.messages import (
     AgentEndpoint, CommunicationAction, CommunicationSourceProof, RequestEnvelope,
     VerificationRequestPayload,
 )
-from anthill.contracts.cognition import BoundRef, ClaimEvaluation, Producer, Relation, SubmitClaims
+from anthill.contracts.cognition import BoundRef, Producer, SubmitClaims
 from anthill.evidence.references import ReferenceIssue, resolve_evidence
 from anthill.topology.versions import topology_version, present_topology_versions, note_topology_delivery
 from anthill.reasoning.versions import bind_delivered_version, canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.context_pack import (
     ContextPack,
-    EpochMatch,
     KnowledgeSlice,
     ReadFeedback,
 )
@@ -103,54 +102,6 @@ from anthill.network.capabilities import (
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.topology.query import TopologySelection
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
-
-def _request_reference_issue(
-    goal: VerificationRequestPayload,
-    context: ContextPack,
-    delivered_evidence: Mapping[str, EvidenceRecord],
-) -> VerificationReferenceIssue | None:
-    active_evidence = {
-        item.evidence_id: item.subject_key
-        for item in context.evidence_summary
-        if item.active and item.epoch_match is EpochMatch.MATCH
-    }
-    active_evidence.update({ref: row.subject_key for ref, row in delivered_evidence.items()})
-    for field, requested, allowed, source in (
-        ("case_id", (goal.case_id,), {context.case_id}, "context_pack.case_id"),
-        (
-            "requested_scope_ref",
-            (goal.requested_scope_ref,),
-            {context.investigation_scope.scope_id},
-            "context_pack.investigation_scope.scope_id",
-        ),
-        (
-            "hypothesis_refs",
-            goal.hypothesis_refs,
-            {item.ref for item in context.epistemic_state.hypotheses},
-            "new or committed hypotheses",
-        ),
-        (
-            "evidence_refs",
-            goal.evidence_refs,
-            delivered_evidence.keys(),
-            "applicable Evidence delivered to GDA",
-        ),
-        (
-            "object_refs",
-            goal.object_refs,
-            set(active_evidence.values()),
-            "subject_key of applicable Evidence in the assignment context or delivered to GDA",
-        ),
-    ):
-        if invalid := tuple(sorted(set(requested) - allowed)):
-            return VerificationReferenceIssue(
-                field=f"goal.{field}",
-                code="INVALID_GOAL_REFERENCE",
-                invalid_refs=invalid,
-                reference_source=source,
-            )
-    return None
-
 
 @dataclass
 class VerificationRunner:
@@ -301,9 +252,9 @@ class VerificationRunner:
                     "Assign one current hypothesis for full mechanism verification.",
                 )
 
-        issue = _request_reference_issue(
+        issue = verification_reference_issue(
             goal, context,
-            session.current_general_evidence(strict_epochs=True),
+            session.current_general_evidence(strict_epochs=True) if goal.evidence_refs or goal.object_refs else {},
         )
         if issue is not None:
             return blocked("INVALID_REFERENCE", f"Invalid reference in {issue.field}", issue)
@@ -987,24 +938,6 @@ class _VerificationAssignmentSession:
         )
 
 
-    def note_graph_delivery(self, graph: dict) -> None:
-        note_cognition_delivery(self.request_cognition_versions, graph)
-        for node in graph.get("nodes", ()):
-            if node.get("kind") != "claim":
-                continue
-            basis = self.report_claim_basis.setdefault((node["ref"], node["version"]), [])
-            for row in node.get("evaluations", ()):
-                evidence = ClaimEvaluation.model_validate(row).basis
-                if evidence not in basis:
-                    basis.append(evidence)
-        for row in graph.get("relations", ()):
-            relation = Relation.model_validate(row)
-            key = (relation.target.ref, relation.target.version)
-            if relation.target.version in self.request_cognition_versions.get(relation.target.ref, ()):
-                basis = self.report_claim_basis.setdefault(key, [])
-                if (relation.source,) not in basis:
-                    basis.append((relation.source,))
-
     def note_verifier_delivery(self, payload: dict, results: tuple[dict, ...], invocation: str) -> None:
         context = payload.get("context", {})
         self.request_cognition_versions.clear()
@@ -1015,10 +948,14 @@ class _VerificationAssignmentSession:
             if discovery := result.get("discovery_report"):
                 if message := roles["diagnosis.scoping"].messages.get(discovery["message_id"]):
                     verifier.note_message(message)
-        self.note_graph_delivery(context.get("cognition_graph") or {})
+        note_claim_delivery(
+            context.get("cognition_graph") or {}, self.request_cognition_versions, self.report_claim_basis,
+        )
         for result in (payload, *results):
             if isinstance(feedback := result.get("evidence_access_feedback"), dict):
-                self.note_graph_delivery(feedback.get("cognition_graph") or {})
+                note_claim_delivery(
+                    feedback.get("cognition_graph") or {}, self.request_cognition_versions, self.report_claim_basis,
+                )
         if prior := context.get("prior_verification_reports"):
             saved = self.project_foreign_receipts({
                 report.report_ref: report_wire(report)

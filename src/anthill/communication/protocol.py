@@ -1,8 +1,11 @@
 """Validate the committed parent, task version and assignment in one transaction."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 
 from anthill.contracts.case import CaseRecord
+from anthill.contracts.context_pack import ContextPack, EpochMatch
+from anthill.contracts.evidence import EvidenceRecord
+from anthill.contracts.verification import VerificationReferenceIssue
 from anthill.communication.messages import (
     AgentEndpoint, AgentRole, CommunicationAction, communication_message_id,
     CommunicationEnvelope, ReportEnvelope, RequestEnvelope, VerificationReportPayload,
@@ -121,3 +124,53 @@ def verification_request(
         case_revision=case.revision + 1, scope_revision=scope.revision,
         payload=request,
     )
+
+
+def verification_reference_issue(
+    goal: VerificationRequestPayload,
+    context: ContextPack,
+    delivered_evidence: Mapping[str, EvidenceRecord],
+) -> VerificationReferenceIssue | None:
+    subjects = set()
+    if goal.object_refs:
+        active = {
+            item.evidence_id: item.subject_key for item in context.evidence_summary
+            if item.active and item.epoch_match is EpochMatch.MATCH
+        }
+        active.update({ref: row.subject_key for ref, row in delivered_evidence.items()})
+        subjects = set(active.values())
+    for field, requested, allowed, source in (
+        ("case_id", (goal.case_id,), {context.case_id}, "context_pack.case_id"),
+        (
+            "requested_scope_ref",
+            (goal.requested_scope_ref,),
+            {context.investigation_scope.scope_id},
+            "context_pack.investigation_scope.scope_id",
+        ),
+        (
+            "hypothesis_refs",
+            goal.hypothesis_refs,
+            {item.ref for item in context.epistemic_state.hypotheses},
+            "new or committed hypotheses",
+        ),
+        (
+            "evidence_refs",
+            goal.evidence_refs,
+            delivered_evidence.keys(),
+            "applicable Evidence delivered to GDA",
+        ),
+        (
+            "object_refs",
+            goal.object_refs,
+            subjects,
+            "subject_key of applicable Evidence in the assignment context or delivered to GDA",
+        ),
+    ):
+        if invalid := tuple(sorted(set(requested) - allowed)):
+            return VerificationReferenceIssue(
+                field=f"goal.{field}",
+                code="INVALID_GOAL_REFERENCE",
+                invalid_refs=invalid,
+                reference_source=source,
+            )
+    return None

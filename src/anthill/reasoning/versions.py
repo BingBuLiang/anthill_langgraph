@@ -3,6 +3,7 @@
 from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING
 
+from anthill.contracts.cognition import BoundRef, ClaimEvaluation, Relation
 from anthill.evidence.references import ReferenceIssue
 
 if TYPE_CHECKING:
@@ -68,3 +69,25 @@ def bind_hypothesis(
         )
     bind_version(ref, field, row.snapshot_version, "HYPOTHESIS")
     return row
+
+
+def note_claim_delivery(
+    graph: dict, versions: dict[str, set[int | str]],
+    bases: dict[tuple[str, int], list[tuple[BoundRef, ...]]],
+) -> None:
+    note_cognition_delivery(versions, graph)
+    for node in graph.get("nodes", ()):
+        if node.get("kind") != "claim":
+            continue
+        basis = bases.setdefault((node["ref"], node["version"]), [])
+        for row in node.get("evaluations", ()):
+            evidence = ClaimEvaluation.model_validate(row).basis
+            if evidence not in basis:
+                basis.append(evidence)
+    for row in graph.get("relations", ()):
+        relation = Relation.model_validate(row)
+        key = (relation.target.ref, relation.target.version)
+        if relation.target.version in versions.get(relation.target.ref, ()):
+            basis = bases.setdefault(key, [])
+            if (relation.source,) not in basis:
+                basis.append((relation.source,))
