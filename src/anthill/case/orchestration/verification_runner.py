@@ -11,7 +11,7 @@ from typing import Literal, cast
 
 from anthill.communication.protocol import accepted_request
 from anthill.workbench.history_projection import detached_sources
-from anthill.workbench import working_set
+from anthill.workbench.verification import project_verification_windows, verification_handoffs
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.workbench.context_pack import build_context_pack
 from anthill.reasoning.epistemic_history import EpistemicCommit, KnowledgeProjection
@@ -582,21 +582,10 @@ class _VerificationAssignmentSession:
         self, references: Sequence[str], span_refs: Sequence[str] = (),
         *, projection_source: str = "HANDOFF",
     ) -> None:
-        access = self.verifier_access
-        if access is None:
-            return
-        locators = dict.fromkeys((observation_id, 0, None) for observation_id in references)
-        for ref in span_refs:
-            if (span := access.visible_span(ref)) is not None and span.stream == "stdout":
-                locators[span.observation_id, span.start_byte, span.end_byte] = None
-        for observation_id, start, end in locators:
-            if access.archived_stdout_hint(observation_id, include_incomplete=True) is None:
-                continue
-            state = access.prepare_handoff(observation_id, end, start=start)
-            if state is not None and state[0].get("windows"):
-                self.handoff_states.append((
-                    {**state[0], "_projection_source": projection_source}, *state[1:],
-                ))
+        if self.verifier_access is not None:
+            self.handoff_states.extend(verification_handoffs(
+                self.verifier_access, references, span_refs, projection_source=projection_source,
+            ))
 
     def start_verification(self) -> None:
         session = self.runner.session
@@ -606,7 +595,7 @@ class _VerificationAssignmentSession:
         })
         access = self.verifier_access
         if access is not None and access.raw_turn_capacity():
-            self.stage_verifier_handoff(self.reference_cues())
+            self.stage_verifier_handoff(self.cues)
 
     def reference_cues(self) -> tuple[str, ...]:
         access = self.verifier_access
@@ -660,29 +649,10 @@ class _VerificationAssignmentSession:
             prepared = access.revalidate_detached(state, f"{invocation}:handoff:{index}")[0]
             feedbacks.append(prepared)
 
-        def fits_windows(windows: list[dict]) -> bool:
-            if windows:
-                payload["evidence_working_set"] = windows
-            else:
-                payload.pop("evidence_working_set", None)
-            return fits(payload)
-
-        from anthill.workbench.working_set import projection_basis
-
-        context = payload.get("context", {})
-        decisions, associated = projection_basis(
-            context,
+        windows = project_verification_windows(
+            access, payload, feedbacks, fits,
             explicit=(*self.goal.evidence_refs, *self.goal.span_refs, *self.cues),
-            confirmed_counter_reports=context.get("prior_verification_reports", ()),
         )
-        windows = working_set.select_working_set(
-            access, feedbacks, fits=fits_windows, terminal=payload.get("execution_phase") == "CLOSING",
-            decision_refs=decisions, associated_refs=associated,
-        )
-        if windows:
-            payload["evidence_working_set"] = windows
-        else:
-            payload.pop("evidence_working_set", None)
         remaining = access.remaining()
         assignment_budget = payload["progress"]["remaining_budget"]
         case_budget = payload.get("remaining_case_resources", {})
@@ -1359,7 +1329,8 @@ class _VerificationAssignmentSession:
         records = self.visible_evidence()
         focus = {item.device for item in self.focus}
         focus.update(device for target in self.goal.target_bindings for device in target.fault_targets)
-        cues = set(self.reference_cues())
+        reference_cues = self.reference_cues()
+        cues = set(reference_cues)
         cues.update(row.observation_id for row in records if row.evidence_id in
                     (*self.goal.evidence_refs, *self.delivered_verifier_evidence))
         if self.verifier_feedback:
@@ -1389,7 +1360,6 @@ class _VerificationAssignmentSession:
                     ),
                 }
             )
-        reference_cues = self.reference_cues()
         topology_sources = self.verifier_access.topology_sources() if self.verifier_access is not None else None
 
         def permitted_context_material(ref: str) -> bool:
