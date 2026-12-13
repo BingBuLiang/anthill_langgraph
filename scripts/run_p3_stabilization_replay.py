@@ -17,7 +17,7 @@ from run_ctbench import _diagnose
 from anthill.workbench.projection import material_ranges
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.case.evidence_access import EvidenceAccess
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.communication.delivery import delivered_report_refs
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

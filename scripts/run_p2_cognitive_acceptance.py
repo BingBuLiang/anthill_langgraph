@@ -30,7 +30,7 @@ from run_ctbench import _diagnose
 
 from anthill.workbench.projection import material_ranges
 from anthill.infrastructure.diagnosis_trace import runtime_source_identity
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.communication.delivery import project_report_audit_events, report_wire
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource

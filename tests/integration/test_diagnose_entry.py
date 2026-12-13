@@ -21,7 +21,7 @@ from native_tool_fixture import primitive_call
 from gda_fixtures import validate_scripted_turn
 from pydantic import BaseModel
 
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

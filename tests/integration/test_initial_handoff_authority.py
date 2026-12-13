@@ -10,7 +10,7 @@ import test_runtime_p01 as runtime
 from ctbench_p2_inputs import user_payload
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 

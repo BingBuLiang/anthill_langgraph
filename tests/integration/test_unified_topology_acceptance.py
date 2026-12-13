@@ -13,7 +13,7 @@ from native_tool_fixture import primitive_call, scoping_handoff
 from anthill.workbench.projection import material_ranges
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.host import read_coordinator
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import BudgetResource, CaseStatus

@@ -8,9 +8,7 @@ from dotenv import dotenv_values
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.case.orchestration.dynamic_scoping import (
-    DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, ScopingLimits,
-)
+from anthill.host.scoping_budget import DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, ScopingLimits
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 from anthill.entrypoints.pipeline import deepseek_thinking_enabled, trace_action_tags_enabled

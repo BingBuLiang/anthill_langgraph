@@ -12,7 +12,7 @@ from test_p3_s5_verification import events, working_windows
 from test_r1_multihop_integration import COMMAND, SEED, TRANSIT, _environment, _observe, _task_interpretation
 from test_runtime_p01 import tools_reply
 
-from anthill.case.orchestration.dynamic_scoping import DELEGATED_SCOPING_LIMITS
+from anthill.host.scoping_budget import DELEGATED_SCOPING_LIMITS
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
 

@@ -8,7 +8,7 @@ import pytest
 
 import test_runtime_p01 as runtime_fixture
 from anthill.host.budget import BudgetLedger
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.host.grants import issue_verification_assignment
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract

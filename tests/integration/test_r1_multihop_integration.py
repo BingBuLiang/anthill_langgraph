@@ -14,7 +14,7 @@ from test_runtime_p01 import completion, events, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.communication.delivery import committed_report, report_delivery_record_matches
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs

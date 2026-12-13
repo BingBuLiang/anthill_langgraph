@@ -3,9 +3,8 @@
 from asyncio import get_running_loop, timeout
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from json import dumps, loads
-from math import isfinite
 from re import fullmatch
 from sqlite3 import Error as SQLiteError
 
@@ -20,6 +19,7 @@ from anthill.evidence.references import ReferenceIssue
 from anthill.communication.messages import SCOPING_ROLE, ScopingRequestPayload
 from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
+from anthill.host import scoping_budget
 from anthill.host.budget import wire_balance
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
@@ -72,10 +72,6 @@ from anthill.network.cli_topology import source_locator
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
-_SCOPING_BATCH_UPDATES = 1
-_SCOPING_BATCH_HANDOFFS = 1
-_SCOPING_BATCH_INDEPENDENT_ACTIONS = 4
-_SCOPING_MAX_RETRIES = 1
 RESULT_RELATION_LIMIT = 16
 _EVIDENCE_BUDGET_ERRORS = {
     f"{resource.value}_EXHAUSTED": resource
@@ -207,73 +203,6 @@ def _issue_code(feedback: JsonValue | None) -> str | None:
     if isinstance(feedback, str) and feedback:
         return feedback.partition(":")[0]
     return None
-
-
-@dataclass(frozen=True, slots=True)
-class ScopingLimits:
-    max_reads: int | None = None
-    max_calls: int | None = 18
-    max_accesses: int | None = None
-    max_raw_bytes: int | None = 64 * 1024
-    seconds: float | None = 180
-    case_reserve: tuple[tuple[BudgetResource, int], ...] = (
-        (BudgetResource.LLM_CALL, 3),
-        (BudgetResource.NETWORK_READ, 2),
-        (BudgetResource.EVIDENCE_ACCESS, 16),
-        (BudgetResource.ARCHIVE_SCAN_BYTES, 16 * 1024 * 1024),
-        (BudgetResource.MODEL_RAW_BYTES, 32 * 1024),
-    )
-    parent_reserve: tuple[tuple[BudgetResource, int], ...] = (
-        (BudgetResource.LLM_CALL, 1),
-        (BudgetResource.EVIDENCE_ACCESS, 1),
-        (BudgetResource.ARCHIVE_SCAN_BYTES, 2 * 1024 * 1024),
-        (BudgetResource.MODEL_RAW_BYTES, 4 * 1024),
-    )
-    working_set_bytes: int | None = None
-    wide_topology: bool = False
-
-    def __post_init__(self) -> None:
-        if any(value is not None and (type(value) is not int or value < 0) for value in (
-            self.max_reads, self.max_calls, self.max_accesses, self.max_raw_bytes,
-        )):
-            raise ValueError("Scoping limits must be nonnegative")
-        if self.working_set_bytes is not None and (
-            type(self.working_set_bytes) is not int or self.working_set_bytes <= 0
-        ):
-            raise ValueError("Scoping working_set_bytes must be a positive integer")
-        if self.seconds is not None and (not isfinite(self.seconds) or self.seconds <= 0):
-            raise ValueError("Scoping needs a positive time limit")
-        for reserve in (self.case_reserve, self.parent_reserve):
-            if len(dict(reserve)) != len(reserve) or any(amount < 0 for _, amount in reserve):
-                raise ValueError("Scoping reserves must be unique and nonnegative")
-
-
-INITIAL_SCOPING_LIMITS = ScopingLimits(max_calls=8, max_raw_bytes=24 * 1024)
-
-RESEARCH_SCOPING_LIMITS = ScopingLimits(
-    max_reads=None, max_calls=None, max_accesses=None, max_raw_bytes=None, seconds=None, wide_topology=True,
-)
-
-DELEGATED_SCOPING_LIMITS = ScopingLimits(
-    max_calls=12, seconds=60,
-    case_reserve=((BudgetResource.LLM_CALL, 1),),
-)
-
-
-def scoping_archive_record_limit(attempts: int) -> int:
-    """Bound private records from the Initial pass's fixed call allowance.
-
-    Each charged attempt can yield one trusted assistant. An admitted batch
-    contributes up to six native outcomes (including one aggregate), plus four
-    private assertion outcomes with no synthetic native tool messages.
-    Feedback wire is recorded once per later attempt, including retries; there
-    is no prior feedback on the first attempt. Reserve its unused slot for a
-    final eligible wire captured before a debit that fails. Terminal handoff
-    uses a batch slot; the Case termination event resides in ordinary Trace.
-    """
-    outcomes = _SCOPING_BATCH_UPDATES + _SCOPING_BATCH_HANDOFFS + _SCOPING_BATCH_INDEPENDENT_ACTIONS
-    return attempts * (1 + outcomes + MAX_STRUCTURAL_ASSERTIONS + 1)
-
 
 
 _FINAL_INTERACTION = (
@@ -431,7 +360,7 @@ async def investigate_structure(
     initial = goal is not None
     terminal_tool = "report" if directed_payload is not None else "handoff"
     attempts = wire_balance(available(BudgetResource.LLM_CALL))
-    max_archive_records = scoping_archive_record_limit(attempts) if initial and attempts is not None else None
+    max_archive_records = scoping_budget.scoping_archive_record_limit(attempts) if initial and attempts is not None else None
     messages: list[dict] = []
     # 'messages' is the current exchange's disposable projection. Confirmed
     # historical tool content comes from the actual wire, not its pending plan.
@@ -1095,7 +1024,7 @@ async def investigate_structure(
                         access.authorize_wire(current, results)
 
                 delivery = ModelDelivery(
-                    SCOPING_ROLE, invocation, confirm, retry=retry, max_retries=_SCOPING_MAX_RETRIES,
+                    SCOPING_ROLE, invocation, confirm, retry=retry, max_retries=scoping_budget.SCOPING_MAX_RETRIES,
                     charge=charge_model_call, prepare=prepare, on_dispatch=dispatch,
                     on_release=(getattr(access, "release_projection", None) if access else None),
                     authorize_wire=check_retry, annotate=getattr(access, "annotate_wire", None),
@@ -1155,8 +1084,8 @@ async def investigate_structure(
                             "SCOPING_RETURN_ONLY", "tool_calls",
                             f"Call {terminal_tool} once with committed knowledge and remaining gaps.",
                         )
-                    if (updates > _SCOPING_BATCH_UPDATES or endings > _SCOPING_BATCH_HANDOFFS
-                            or actions > _SCOPING_BATCH_INDEPENDENT_ACTIONS):
+                    if (updates > scoping_budget.SCOPING_BATCH_UPDATES or endings > scoping_budget.SCOPING_BATCH_HANDOFFS
+                            or actions > scoping_budget.SCOPING_BATCH_INDEPENDENT_ACTIONS):
                         raise tool_failure(
                             "SCOPING_BATCH_CONFLICT", "tool_calls",
                             "Use one knowledge write and up to four independent actions, "

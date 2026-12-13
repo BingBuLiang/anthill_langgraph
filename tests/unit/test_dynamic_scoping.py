@@ -7,10 +7,8 @@ from pydantic import ValidationError
 
 from anthill.host.budget import BudgetLedger
 from anthill.case.orchestration import scoping_runner
-from anthill.case.orchestration.dynamic_scoping import (
-    ScopingLimits,
-    _handoff_evidence_card,
-)
+from anthill.host.scoping_budget import ScopingLimits
+from anthill.case.orchestration.dynamic_scoping import _handoff_evidence_card
 from anthill.contracts.enums import BudgetResource, NextAction
 from anthill.contracts.scoping import ScopingGoal, InitialScopingHandoff
 from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn

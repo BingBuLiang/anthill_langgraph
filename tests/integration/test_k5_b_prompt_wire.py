@@ -10,7 +10,7 @@ import openai
 import pytest
 from native_tool_fixture import scoping_handoff
 
-from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS
+from anthill.host.scoping_budget import INITIAL_SCOPING_LIMITS
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 from anthill.ctbench import CTBenchCase

@@ -15,7 +15,7 @@ from gda_fixtures import sdk_feedback
 from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
-from anthill.case.orchestration.dynamic_scoping import DELEGATED_SCOPING_LIMITS, ScopingLimits
+from anthill.host.scoping_budget import DELEGATED_SCOPING_LIMITS, ScopingLimits
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.commands import StartDiagnosisCommand

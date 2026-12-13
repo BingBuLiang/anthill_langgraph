@@ -9,7 +9,7 @@ from test_runtime_p01 import events, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
 from anthill.workbench import working_set
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI
 

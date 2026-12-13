@@ -22,9 +22,7 @@ from anthill.infrastructure.agent_trajectory import export_agent_trajectory
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.infrastructure.diagnosis_graph_export import export_graphs
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.case.orchestration.dynamic_scoping import (
-    INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits,
-)
+from anthill.host.scoping_budget import INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.infrastructure.topology_export import export_topology

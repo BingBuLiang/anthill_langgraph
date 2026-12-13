@@ -19,7 +19,7 @@ from test_structural_assertions_k4 import (
     synthetic_body,
 )
 
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.session import CTBenchEnvironment
 

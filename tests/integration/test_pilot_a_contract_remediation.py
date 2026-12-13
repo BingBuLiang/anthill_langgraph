@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from test_p4_a_1_vertical_slices import inspect_stdout
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseStatus, DiagnosisGoal, TaskContract

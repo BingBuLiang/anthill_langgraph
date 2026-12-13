@@ -15,9 +15,7 @@ from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,
     ScopingContext,
 )
-from anthill.case.orchestration.dynamic_scoping import (
-    ScopingLimits,
-)
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.case.finalizer import (
     finalize_diagnosis,
 )

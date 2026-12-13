@@ -150,6 +150,6 @@ async def test_failed_final_wire_archive_neither_sends_nor_debits(case):
 
 @pytest.mark.parametrize(("available_calls", "bound"), [(0, 0), (1, 12), (8, 96), (18, 216)])
 def test_initial_record_limit_is_derived_from_effective_starting_calls(available_calls, bound):
-    from anthill.case.orchestration.dynamic_scoping import scoping_archive_record_limit
+    from anthill.host.scoping_budget import scoping_archive_record_limit
 
     assert scoping_archive_record_limit(available_calls) == bound

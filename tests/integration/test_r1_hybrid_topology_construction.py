@@ -13,7 +13,7 @@ from test_p3_s5_verification import claim
 from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.host import read_coordinator
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource

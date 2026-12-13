@@ -14,7 +14,7 @@ from test_r1_multihop_integration import (
 from test_runtime_p01 import completion, events, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.enums import BudgetResource

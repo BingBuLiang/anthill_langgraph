@@ -21,11 +21,9 @@ from anthill.host.budget import ACCESS_RESOURCES
 from anthill.network.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import (
-    RESULT_RELATION_LIMIT,
-    ScopingLimits,
-    build_scoping_result,
-    investigate_structure,
+    RESULT_RELATION_LIMIT, build_scoping_result, investigate_structure,
 )
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.communication.delivery import combine_source_proofs
 from anthill.evidence.disclosure import material_digest
 from anthill.host.history_authority import bind_disclosed_sources

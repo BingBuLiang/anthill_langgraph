@@ -70,7 +70,7 @@ from anthill.entrypoints.interpretation import (
 from anthill.host.task_constraints import UserTaskConstraints
 from anthill.network.inventory import attested_inventory
 from anthill.case.lifecycle import run_diagnosis
-from anthill.case.orchestration.dynamic_scoping import (
+from anthill.host.scoping_budget import (
     DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits,
 )
 from anthill.host.verification_host import open_verification

@@ -10,7 +10,7 @@ from statistics import median
 from pydantic_core import to_json
 from run_p3_stabilization_replay import replay
 
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.contracts.enums import BudgetResource
 from anthill.ctbench.sdk_audit import _request_sizes
 from anthill.workbench.projection import project_request

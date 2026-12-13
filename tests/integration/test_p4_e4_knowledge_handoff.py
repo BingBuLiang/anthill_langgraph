@@ -7,7 +7,7 @@ import pytest
 import test_runtime_p01 as runtime
 from test_runtime_p01 import completion, events, run_case, tools_reply
 from anthill.workbench.projection import material_ranges
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.contracts.network import READ_CLI
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import SCOPED_CONFIG, CTBenchEnvironment

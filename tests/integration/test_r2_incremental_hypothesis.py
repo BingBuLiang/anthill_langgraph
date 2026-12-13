@@ -10,7 +10,7 @@ from test_r1_multihop_integration import CAPTURES, COMMAND, SEED, TRANSIT, _chec
 from test_runtime_p01 import events, run_case, tools_reply
 
 from anthill.case.application import VerificationCaseApplication
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI

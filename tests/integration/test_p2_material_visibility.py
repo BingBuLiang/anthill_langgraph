@@ -12,7 +12,7 @@ from gda_fixtures import sdk_feedback
 
 from anthill.workbench.projection import material_ranges
 from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.communication.delivery import project_report_audit_events
 from anthill.communication.messages import VerificationReport

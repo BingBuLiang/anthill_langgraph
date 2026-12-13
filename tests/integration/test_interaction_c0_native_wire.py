@@ -26,7 +26,7 @@ from anthill.workbench.projection import material_ranges
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.scoping_runner import _ScopingPass
-from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS
+from anthill.host.scoping_budget import INITIAL_SCOPING_LIMITS
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.errors import ContractViolation
@@ -832,11 +832,11 @@ async def test_cross_batch_reused_provider_id_preserves_original_identity(
 async def test_private_record_count_overflow_stops_after_committed_read(
     tmp_path, monkeypatch, fixture_case,
 ):
-    from anthill.case.orchestration import dynamic_scoping
+    from anthill.host import scoping_budget
 
     # Keep the real writer and persistence, but make its test-only bound
     # small enough for the first actual post-commit tool outcome to overflow.
-    monkeypatch.setattr(dynamic_scoping, "scoping_archive_record_limit", lambda _: 1)
+    monkeypatch.setattr(scoping_budget, "scoping_archive_record_limit", lambda _: 1)
     first_reply = sdk("response", 1)
 
     def choose(round_no, _):

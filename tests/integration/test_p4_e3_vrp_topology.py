@@ -14,7 +14,7 @@ from gda_fixtures import sdk_feedback
 from anthill.workbench.projection import material_ranges
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.evidence.topology_sources import topology_source_lookup
-from anthill.case.orchestration.dynamic_scoping import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.contracts.context_pack import ContextEpochs, ContextPack
 from anthill.contracts.network import READ_CLI
