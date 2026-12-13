@@ -6,11 +6,11 @@ from anthill.contracts.case import CaseRecord
 from anthill.communication.messages import (
     AgentEndpoint, AgentRole, CommunicationAction, communication_message_id,
     CommunicationEnvelope, ReportEnvelope, RequestEnvelope, VerificationReportPayload,
-    VerificationRequestPayload, root_task_ref,
+    VerificationPurpose, VerificationRequestPayload, VerificationTargetBinding, root_task_ref,
 )
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.scopes import InvestigationScope
+from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
 
 
 def validate_communication(
@@ -82,3 +82,42 @@ def accepted_request(
             or message.case_revision != case.revision or message.scope_revision != scope.revision):
         raise ContractViolation("REQUEST_NOT_COMMITTED")
     return message
+
+
+def verification_request(
+    *, case: CaseRecord, scope: InvestigationScope, sender: AgentEndpoint,
+    origin: CommunicationAction, revision: int, target_bindings: tuple[VerificationTargetBinding, ...],
+    full: bool, question: str, purpose: str, rationale: str,
+    reference_cues: tuple[str, ...], focus_devices: tuple[str | InvestigationTarget, ...],
+) -> RequestEnvelope:
+    """The native call identifies a request, never its text or the current evidence snapshot."""
+    bindings = tuple(target.hypothesis for target in target_bindings)
+    identity = communication_message_id("REQUEST", case.case_id, sender, origin)
+    target = target_bindings[0] if full else None
+    request = VerificationRequestPayload(
+        request_ref=identity, case_id=case.case_id, diagnosis_revision=revision,
+        requested_scope_ref=scope.scope_id,
+        question=question,
+        purpose={"confirm": VerificationPurpose.CONFIRM_MECHANISM,
+                 "challenge": VerificationPurpose.FALSIFY_MECHANISM,
+                 "distinguish": VerificationPurpose.DISTINGUISH_HYPOTHESES}[purpose],
+        expected_decision_impact=rationale,
+        hypothesis_refs=tuple(pin.ref for pin in bindings),
+        hypothesis_bindings=bindings, target_bindings=target_bindings,
+        mechanism_version=target.mechanism_version if target else None,
+        mechanism_subject=target.hypothesis.ref if target else None,
+        mechanism_statement=target.mechanism if target else None,
+        mechanism_fault_targets=target.fault_targets if target else (),
+        causal_scope="ACTUAL_FAULT_CONTRIBUTION" if full else None,
+        verification_scope="FULL_MECHANISM" if full else "PREMISE_ONLY",
+        reference_cues=reference_cues,
+        targets=tuple(InvestigationTarget(device=t) if isinstance(t, str) else t
+                      for t in focus_devices),
+    )
+    return RequestEnvelope(
+        message_id=identity, sender=sender,
+        receiver=AgentEndpoint(role="diagnosis.verifier"), case_ref=case.case_id,
+        task_ref=root_task_ref(case.case_id, case.task.revision),
+        case_revision=case.revision + 1, scope_revision=scope.revision,
+        payload=request,
+    )

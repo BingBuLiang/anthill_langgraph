@@ -13,9 +13,7 @@ from pydantic import JsonValue, ValidationError
 from anthill.evidence.receipts import delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref
 from anthill.evidence.coverage import unread_handoffs
 from anthill.evidence.disclosure import require_scoping_cues
-from anthill.communication.messages import AgentEndpoint, RequestEnvelope, communication_message_id, root_task_ref
-from anthill.contracts.scopes import InvestigationTarget
-from anthill.communication.messages import VerificationPurpose
+from anthill.communication.protocol import verification_request
 from anthill.reasoning.cognition import CognitionUpdate
 from anthill.host.cognition import commit_cognition
 from anthill.reasoning.versions import note_cognition_delivery
@@ -65,7 +63,6 @@ from anthill.contracts.errors import (
     UnsupportedCapability,
 )
 from anthill.communication.messages import (
-    VerificationRequestPayload,
     VerificationTargetBinding,
 )
 from anthill.workbench.general import general_handoffs, project_general_windows
@@ -405,45 +402,17 @@ class TurnAdmissionService:
                         mechanism_version=hypothesis.mechanism_version,
                         fault_targets=tuple(hypothesis.fault_targets),
                     ))
-                if full:
-                    selected = session.epistemic.hypothesis(bindings[0].ref)
-                    assert selected is not None
-                    if any(
-                        not session.case.task.allows_fault_target(device)
-                        for device in selected.fault_targets
-                    ):
-                        raise ContractViolation("VERIFICATION_FAULT_TARGET_EXCLUDED")
-                origin = CommunicationAction(invocation=tool_call[0], call_id=tool_call[1])
-                case = session.case
-                identity = communication_message_id("REQUEST", case.case_id, session.general_endpoint, origin)
-                target = target_bindings[0] if full else None
-                request = VerificationRequestPayload(
-                    request_ref=identity, case_id=case.case_id, diagnosis_revision=revision,
-                    requested_scope_ref=session.scope.scope_id,
-                    question=action.question,
-                    purpose={"confirm": VerificationPurpose.CONFIRM_MECHANISM,
-                             "challenge": VerificationPurpose.FALSIFY_MECHANISM,
-                             "distinguish": VerificationPurpose.DISTINGUISH_HYPOTHESES}[action.purpose],
-                    expected_decision_impact=action.rationale,
-                    hypothesis_refs=tuple(pin.ref for pin in bindings),
-                    hypothesis_bindings=bindings, target_bindings=tuple(target_bindings),
-                    mechanism_version=target.mechanism_version if target else None,
-                    mechanism_subject=target.hypothesis.ref if target else None,
-                    mechanism_statement=target.mechanism if target else None,
-                    mechanism_fault_targets=target.fault_targets if target else (),
-                    causal_scope="ACTUAL_FAULT_CONTRIBUTION" if full else None,
-                    verification_scope="FULL_MECHANISM" if full else "PREMISE_ONLY",
-                    reference_cues=action.reference_cues,
-                    targets=tuple(InvestigationTarget(device=t) if isinstance(t, str) else t
-                                  for t in action.focus_devices),
-                )
-                origin_action = origin
-                outgoing = RequestEnvelope(
-                    message_id=identity, sender=session.general_endpoint,
-                    receiver=AgentEndpoint(role="diagnosis.verifier"), case_ref=case.case_id,
-                    task_ref=root_task_ref(case.case_id, case.task.revision),
-                    case_revision=case.revision + 1, scope_revision=session.scope.revision,
-                    payload=request,
+                if full and any(
+                    not session.case.task.allows_fault_target(device)
+                    for device in target_bindings[0].fault_targets
+                ):
+                    raise ContractViolation("VERIFICATION_FAULT_TARGET_EXCLUDED")
+                origin_action = CommunicationAction(invocation=tool_call[0], call_id=tool_call[1])
+                outgoing = verification_request(
+                    case=session.case, scope=session.scope, sender=session.general_endpoint,
+                    origin=origin_action, revision=revision, target_bindings=tuple(target_bindings),
+                    full=full, question=action.question, purpose=action.purpose, rationale=action.rationale,
+                    reference_cues=action.reference_cues, focus_devices=action.focus_devices,
                 )
         except (ContractViolation, ValidationError) as exc:
             reason = (
