@@ -41,7 +41,7 @@ from anthill.evidence.selection import (
 from anthill.evidence.receipts import (
     delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref, project_foreign_receipts, report_observations, report_receipts,
 )
-from anthill.reasoning.versions import note_claim_delivery
+from anthill.reasoning.versions import bind_assignment_hypothesis, note_claim_delivery
 from anthill.reasoning.reports import bind_report_basis
 from anthill.host.report_authority import applicable_reports, require_report_disclosure_sources
 from anthill.communication.delivery import submitted_verification_report, bind_verification_report, require_verification_status, combine_source_proofs, replay_verification, report_wire
@@ -50,9 +50,9 @@ from anthill.communication.messages import (
     VerificationRequestPayload,
 )
 from anthill.contracts.cognition import BoundRef, Producer, SubmitClaims
-from anthill.evidence.references import ReferenceIssue, resolve_evidence
+from anthill.evidence.references import resolve_evidence
 from anthill.topology.versions import present_topology_versions, note_topology_delivery
-from anthill.reasoning.versions import bind_delivered_version, canonical_ref
+from anthill.reasoning.versions import bind_delivered_version
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.context_pack import (
     ContextPack,
@@ -373,9 +373,6 @@ class _VerificationAssignmentSession:
         self.request_cognition_versions: dict[str, set[int | str]] = {}
         self.report_claim_basis: dict[tuple[str, int], list[tuple[BoundRef, ...]]] = {}
         self.delivered_verification_reports: set[str] = set()
-        self.cognition_hypothesis_versions = {
-            target.hypothesis.ref: target.mechanism_version for target in self.request.payload.target_bindings
-        }
         self.verifier_material_in_context: set[str] = set()
         self.handoff_states: list[tuple] = []
         self.verifier_pool_feedback: dict[str, tuple] = {}
@@ -781,33 +778,19 @@ class _VerificationAssignmentSession:
                 resolve_material=lambda ref, field: self.cognition_material(ref, field, delivered=True),
                 current_material=self.cognition_material,
                 bind_version=self.bind_cognition_version,
-                assigned_hypotheses=self.cognition_hypothesis_versions,
+                assigned_hypotheses={
+                    target.hypothesis.ref: target.mechanism_version for target in self.request.payload.target_bindings
+                },
                 validate_transaction=validate_transaction, evidence_access=self.verifier_access,
             )
         except (OSError, SQLiteError) as exc:
             raise RuntimeError("VERIFICATION_PERSISTENCE_ERROR") from exc
 
     def bind_read_hypothesis_version(self, ref: str, field: str) -> str:
-        identity = canonical_ref(ref)
-        binding = next(
-            (target for target in self.request.payload.target_bindings if target.hypothesis.ref == identity), None,
+        return bind_assignment_hypothesis(
+            ref, field, state=self.runner.session.epistemic, targets=self.request.payload.target_bindings,
+            bind_version=self.bind_cognition_version,
         )
-        row = self.runner.session.epistemic.hypothesis(identity)
-        guidance = (
-            "Use the exact version_ref delivered to this assignment, or omit the association."
-        )
-        if binding is None or ref != f"{identity}@{binding.hypothesis.version}":
-            raise ReferenceIssue("HYPOTHESIS", "OUTSIDE_SCOPE", field, "", guidance=guidance)
-        if row is None or (
-            row.mechanism_version != binding.mechanism_version
-            or row.mechanism != binding.mechanism
-            or set(row.fault_targets) != set(binding.fault_targets)
-        ):
-            raise ReferenceIssue(
-                "HYPOTHESIS", "STALE", field, "",
-                guidance="This assignment's bound mechanism is no longer applicable.",
-            )
-        return self.bind_cognition_version(ref, field, binding.hypothesis.version, "HYPOTHESIS")
 
     def preflight_reads(self, action, observes: bool) -> None:
         """Prevent same-response dependencies before any verifier action is executed."""
