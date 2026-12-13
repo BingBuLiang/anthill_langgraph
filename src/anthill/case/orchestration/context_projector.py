@@ -5,14 +5,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from time import monotonic
 
-from pydantic import JsonValue
 
 from anthill.communication.messages import ScopingRequestPayload
-from anthill.host.budget import protected_resources
 from anthill.workbench.context_pack import build_context_pack
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.evidence.topology_sources import topology_source_lookup
 from anthill.evidence.decision_basis import evidence_version
+from anthill.host.availability import action_availability
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.history_authority import require_shareable_report_wire
 from anthill.host.report_authority import (
@@ -42,13 +41,12 @@ from anthill.contracts.errors import (
     ContractViolation,
     DomainError,
     PermissionDenied,
-    UnsupportedCapability,
 )
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import RecallTarget
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.communication.messages import VerificationReport
-from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.paths import PathQuery, PathResult
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
@@ -518,36 +516,6 @@ class DiagnosisContextProjector:
             if report.target_ref == canonical and report.report_ref:
                 self._recall_cognition(report.report_ref, put)
 
-    def exact_replay_commands(
-        self, device: str, permits: Callable[[ReadRequest], bool] | None = None,
-    ) -> tuple[str, ...] | None:
-        """Existing replay metadata, checked against the current actual read policy."""
-        adapter = getattr(self.probe_gw, "_adapter", None)
-        catalog = getattr(adapter, "command_catalog", None)
-        if catalog is None:
-            return None
-        session = self.session
-        if (
-            device not in session.readable_devices()
-            or READ_CLI not in (
-                session.case.task.allowed_operations - session.case.task.denied_operations
-            )
-            or READ_CLI not in getattr(adapter, "supported_operations", ())
-        ):
-            return ()
-        allowed = []
-        for command in catalog.get(device, ()):
-            try:
-                admitted, _ = self.probe_gw.admit_cli_request(ReadRequest(
-                    case_id=session.case.case_id, request_id="command-catalog-check",
-                    device=device, operation=READ_CLI, args={"command": command},
-                ))
-            except (PermissionDenied, ContractViolation, UnsupportedCapability):
-                continue
-            if permits is None or permits(admitted):
-                allowed.append(admitted.args["command"])
-        return tuple(dict.fromkeys(allowed))
-
     def pack(
         self,
         goal: ScopingGoal | ScopingRequestPayload | None = None,
@@ -734,10 +702,9 @@ class DiagnosisContextProjector:
                 session.readable_devices(), key=lambda name: (name not in focused_devices, name),
             )[:focus.max_items]
         )
-        per_device_platform = getattr(self.probe_gw, "_device_platforms", {})
-        supported = getattr(getattr(self.probe_gw, "_adapter", None), "supported_operations", None)
+        per_device_platform = self.probe_gw.device_platforms
+        supported = self.probe_gw.supported_operations
         if goal is None and supported is not None:
-            supported = frozenset(supported)
             allowed = supported & (session.case.task.allowed_operations - session.case.task.denied_operations)
             summaries = tuple(row for row in result.available_capabilities if row.operation in allowed)
             if READ_CLI in allowed:
@@ -1056,52 +1023,5 @@ class DiagnosisContextProjector:
             for report in reports
             if report.report_ref in recent_refs and self.can_disclose_report(report)
         ]
-        view["action_availability"] = self.action_availability(context)
+        view["action_availability"] = action_availability(session, self.probe_gw, context)
         return project_workbench(view)
-
-    def action_availability(self, context: ContextPack) -> dict[str, JsonValue]:
-        session = self.session
-        state = context.epistemic_state
-        allowed_reads = (
-            session.case.task.allowed_operations
-            & (session.capabilities.operations | {READ_CLI}) - session.case.task.denied_operations
-        )
-        adapter = getattr(self.probe_gw, "_adapter", None)
-        if (supported := getattr(adapter, "supported_operations", None)) is not None:
-            allowed_reads &= supported
-        verification_devices = sorted(
-            session.delegation_authority().observation_targets & session.readable_devices()
-        )
-        read_unavailable = (
-            "RAW_OUTPUT_ARCHIVE_FAILED"
-            if session.archive_failed
-            else "NETWORK_READ_BUDGET_EXHAUSTED"
-            if session.budget.remaining(BudgetResource.NETWORK_READ) == 0
-            else "NO_AUTHORIZED_READ_OPERATION"
-            if not allowed_reads or not verification_devices
-            else None
-        )
-        availability: dict[str, JsonValue] = {
-            "verify": {
-                "available": bool(
-                    verification_devices
-                    and not session.archive_failed
-                    and self.verification_calls() > 2
-                    and bool(state.hypotheses)
-                ),
-                "authorized_focus_devices": list[JsonValue](verification_devices),
-                "potential_observation_operations": list[JsonValue](sorted(allowed_reads))
-                if read_unavailable is None else [],
-            },
-            "authorized_network_operations": list[JsonValue](sorted(allowed_reads))
-            if read_unavailable is None else [],
-            "network_read_unavailable_reason": read_unavailable,
-        }
-        return availability
-
-    def verification_calls(self) -> int:
-        budget = self.session.budget
-        return budget.available(BudgetResource.LLM_CALL) + sum(
-            protected_resources(budget, purpose).get(BudgetResource.LLM_CALL, 0)
-            for purpose in ("verification", "settlement")
-        )

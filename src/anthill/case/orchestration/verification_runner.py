@@ -27,6 +27,7 @@ from anthill.host.diagnosis_read import (
 from anthill.host.history_authority import bind_disclosed_sources, require_shareable_report_wire
 from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.case.orchestration.scoping_runner import ScopingRunner
+from anthill.host.availability import exact_replay_commands
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.verification_host import IssueVerification, VerificationHost
 from anthill.evidence.read_reuse import diagnosis_read_key
@@ -427,7 +428,7 @@ class _VerificationAssignmentSession:
         )
         # The registry and immutable documents are shared. Delivery history and active
         # context belong to the current actor.
-        platform_by_device = getattr(self.runner.probe_gw, "_device_platforms", {})
+        platform_by_device = self.runner.probe_gw.device_platforms
         self.verifier_skills = SkillSessionState(
             registry=session.skill_state.registry,
             platforms=frozenset(
@@ -466,8 +467,9 @@ class _VerificationAssignmentSession:
             self.verifier_access.topology_devices = lambda: self.assignment.granted_scope.devices
             self.verifier_access.path_query = lambda goal: self.verifier_path(goal)
             self.verifier_access.replay_commands = lambda device: (
-                self.runner.projector.exact_replay_commands(
-                    device, lambda request: self.host.permits_observation(self.assignment, request),
+                exact_replay_commands(
+                    session, self.runner.probe_gw, device,
+                    lambda request: self.host.permits_observation(self.assignment, request),
                 )
             )
             self.verifier_access.relations = self.verifier_relations

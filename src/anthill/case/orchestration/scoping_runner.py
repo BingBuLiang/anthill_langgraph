@@ -29,6 +29,7 @@ from anthill.host.history_authority import bind_disclosed_sources
 from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.network.cli_policy import cli_admission_issue
 from anthill.evidence.capture import complete_stdout_digest
+from anthill.host.availability import exact_replay_commands
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.topology_commit import commit_topology_removals
 from anthill.network.selectors import observation_target
@@ -370,7 +371,7 @@ class _ScopingPass:
             self.child_access.permits_observation = self.permits_observation
             self.child_access.topology_devices = lambda: frozenset(self.boundary_devices)
             self.child_access.replay_commands = lambda device: (
-                self.runner.projector.exact_replay_commands(device, self.permits_catalog_request)
+                exact_replay_commands(session, self.runner.probe_gw, device, self.permits_catalog_request)
             )
             self.child_access.path_query = self.query_path
             self.child_access.topology_query_stamp = lambda: self.runner.projector.topology_query_stamp(
@@ -393,7 +394,7 @@ class _ScopingPass:
             registry=session.skill_state.registry,
             platforms=frozenset(
                 platform
-                for name, platform in getattr(self.runner.probe_gw, "_device_platforms", {}).items()
+                for name, platform in self.runner.probe_gw.device_platforms.items()
                 if name in self.boundary_devices
             ),
             protocol_domains=frozenset(session.scope.protocol_domains),
@@ -1692,7 +1693,7 @@ class _ScopingPass:
     def read_operations(self) -> dict[str, list[str]]:
         session = self.runner.session
         allowed = session.case.task.allowed_operations - session.case.task.denied_operations
-        supported = getattr(getattr(self.runner.projector.probe_gw, "_adapter", None), "supported_operations", None)
+        supported = self.runner.probe_gw.supported_operations
         if supported is not None:
             allowed &= supported
         parent_targets = None

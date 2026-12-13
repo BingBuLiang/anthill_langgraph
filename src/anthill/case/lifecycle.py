@@ -106,7 +106,7 @@ async def run_diagnosis(
     first_action_batch: bool = True,
 ) -> CaseRunResult:
     probe_gw = read_gateway(case, InMemoryObservationStore(), "diagnosis.general")
-    device_platforms = frozenset(getattr(probe_gw, "_device_platforms", {}).values())
+    device_platforms = frozenset(probe_gw.device_platforms.values())
     skill_state = SkillSessionState(
         registry=skill_registry or DEFAULT_SKILL_REGISTRY,
         platforms=device_platforms,

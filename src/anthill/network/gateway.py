@@ -1,5 +1,5 @@
 from asyncio import timeout
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from uuid import uuid4
@@ -217,6 +217,38 @@ class GatekeepingReadGateway:
             deep=True, update={"args": {"command": decision.normalized_command}}
         )
         return normalized, decision
+
+    @property
+    def device_platforms(self) -> Mapping[str, str]:
+        return self._device_platforms.copy()
+
+    @property
+    def supported_operations(self) -> frozenset[str] | None:
+        operations = getattr(self._adapter, "supported_operations", None)
+        return None if operations is None else frozenset(operations)
+
+    def replay_commands(
+        self, device: str, *, case_id: str, authorized: bool,
+        permits: Callable[[ReadRequest], bool] | None,
+    ) -> tuple[str, ...] | None:
+        """Project only catalog entries admitted by the current CLI policy and role grant."""
+        catalog = getattr(self._adapter, "command_catalog", None)
+        if catalog is None:
+            return None
+        if not authorized or READ_CLI not in (self.supported_operations or ()):
+            return ()
+        allowed = []
+        for command in catalog.get(device, ()):
+            try:
+                admitted, _ = self.admit_cli_request(ReadRequest(
+                    case_id=case_id, request_id="command-catalog-check",
+                    device=device, operation=READ_CLI, args={"command": command},
+                ))
+            except (PermissionDenied, ContractViolation, UnsupportedCapability):
+                continue
+            if permits is None or permits(admitted):
+                allowed.append(admitted.args["command"])
+        return tuple(dict.fromkeys(allowed))
 
     def cli_command_examples(self, device: str) -> tuple[str, ...]:
         """Finite candidates for checking whether an authorized device CLI path exists."""
