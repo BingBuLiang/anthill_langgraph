@@ -19,7 +19,7 @@ from anthill.communication.messages import CommunicationSourceProof
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.host.native_tools import _remove_json_trailing_commas
-from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
+from anthill.knowledge.skills import SkillSessionState
 from anthill.network.cli_topology import source_locator
 from anthill.network.raw_outputs import RawOutputError
 from anthill.topology.query import TopologySelection, original_report_proof
@@ -268,27 +268,8 @@ def bind_disclosed_sources(
             receipts=receipts - sent_windows, topology_sources=topology_sources,
             archive_stamps=archive_stamps, recipient=recipient, on_archive_error=on_archive_error,
         )
-        for skill, section, version, digest in skill_slices:
-            doc = skills.registry.get(skill)
-            if doc is None or doc.metadata.version != version:
-                denied()
-            current = (
-                doc.metadata.content_digest
-                if section == "SKILL"
-                else doc.reference_bodies.get(section, ("", "", ""))[1]
-            )
-            applicability, _ = evaluate_applicability(
-                doc.metadata,
-                platforms=skills.platforms,
-                platform_versions=skills.platform_versions,
-                protocol_domains=skills.protocol_domains,
-            )
-            if current != digest or applicability in {
-                "PLATFORM_MISMATCH",
-                "PLATFORM_MATCH_VERSION_MISMATCH",
-                "PROTOCOL_UNSCOPED",
-            }:
-                denied()
+        if not all(skills.disclosure_is_current(*pin) for pin in skill_slices):
+            denied()
         if unknown_proposals & {item.report_ref for item in session.completed_reports.values()}:
             denied()
         if reports:

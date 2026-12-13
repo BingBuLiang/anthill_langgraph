@@ -395,6 +395,27 @@ class SkillSessionState:
     def historical_slices(self) -> tuple[KnowledgeSlice, ...]:
         return tuple(self._historical_slices.values())
 
+    def disclosure_is_current(
+        self, skill: str, section: str, version: str, digest: str, *,
+        protocol_domains: Collection[str] | None = None,
+    ) -> bool:
+        """History can outlive active residency, but never the original source or its applicability."""
+        doc = self.registry.get(skill)
+        if doc is None or doc.metadata.version != version:
+            return False
+        current = (
+            doc.metadata.content_digest
+            if section == "SKILL"
+            else doc.reference_bodies.get(section, ("", "", ""))[1]
+        )
+        applicability, _ = evaluate_applicability(
+            doc.metadata, platforms=self.platforms, platform_versions=self.platform_versions,
+            protocol_domains=self.protocol_domains if protocol_domains is None else protocol_domains,
+        )
+        return current == digest and applicability not in {
+            "PLATFORM_MISMATCH", "PLATFORM_MATCH_VERSION_MISMATCH", "PROTOCOL_UNSCOPED",
+        }
+
     def confirm_delivery(self, refs: Collection[str]) -> None:
         self._confirmed_slices.update(self.knowledge_refs().intersection(refs))
 

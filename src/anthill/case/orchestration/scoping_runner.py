@@ -91,7 +91,7 @@ from anthill.agents.general_diagnosis.supervisor import (
 )
 from anthill.agents.scoping.agent import ModelScopingAgent
 from anthill.evidence.ledger import InvalidationKind, source_observation_ids
-from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
+from anthill.knowledge.skills import SkillSessionState
 from anthill.network.cli_topology import source_locator
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import RawOutputError
@@ -898,7 +898,7 @@ class _ScopingPass:
         inventory_bound = False
         verified_raw: dict[tuple[str, str, str], tuple[int, ...]] = {}
 
-        def current_material() -> tuple[dict, dict, dict, set]:
+        def current_material() -> tuple[dict, dict]:
             if session.store is not None:
                 with session.store.transaction(write=False) as tx:
                     observation_rows = {ref: tx.observation(session.case.case_id, ref) for ref in observations}
@@ -928,28 +928,10 @@ class _ScopingPass:
                     and (origin := observation_rows.get(row.observation_id)) is not None
                     and self.permits_observation(origin)
                 }
-            basis = self.relation_projection().citation_basis() if topology else {}
-            skill_keys = set()
-            for item in self.child_skills.historical_slices() if skills else ():
-                key = (item.skill_id, item.section_id, item.content_digest)
-                doc = self.child_skills.registry.get(item.skill_id)
-                if key not in skills or doc is None or doc.metadata.version != item.skill_version:
-                    continue
-                digest = (doc.metadata.content_digest if item.section_id == "SKILL"
-                          else doc.reference_bodies.get(item.section_id, ("", "", ""))[1])
-                status, _ = evaluate_applicability(
-                    doc.metadata, platforms=self.child_skills.platforms,
-                    platform_versions=self.child_skills.platform_versions,
-                    protocol_domains=session.scope.protocol_domains,
-                )
-                if digest == item.content_digest and status not in {
-                    "PLATFORM_MISMATCH", "PLATFORM_MATCH_VERSION_MISMATCH", "PROTOCOL_UNSCOPED",
-                }:
-                    skill_keys.add(key)
             return ({
                 ref: row for ref, row in observation_rows.items()
                 if row is not None and self.permits_observation(row)
-            }, facts, basis, skill_keys)
+            }, facts)
 
         def bind_source(ref: str) -> bool:
             nonlocal inventory_bound
@@ -974,7 +956,7 @@ class _ScopingPass:
             raise PermissionDenied("SCOPING_HISTORY_SOURCE_UNAUTHORIZED")
         basis = self.relation_projection().citation_basis() if topology else {}
         selected, report_only = bind_initial_topology(topology, basis, bind_source)
-        previous_observations, previous_facts, _, _ = current_material()
+        previous_observations, previous_facts = current_material()
 
         def validate() -> None:
             self.check_action_context()
@@ -988,7 +970,16 @@ class _ScopingPass:
                 raise PermissionDenied("SCOPING_HISTORY_AUTHORITY_CHANGED")
             if access is not None:
                 access.require_command_disclosures(disclosed_messages)
-            live_observations, live_facts, live_basis, live_skills = current_material()
+            live_observations, live_facts = current_material()
+            live_basis = self.relation_projection().citation_basis() if topology else {}
+            live_skills = {
+                key for item in (self.child_skills.historical_slices() if skills else ())
+                if (key := (item.skill_id, item.section_id, item.content_digest)) in skills
+                and self.child_skills.disclosure_is_current(
+                    item.skill_id, item.section_id, item.skill_version, item.content_digest,
+                    protocol_domains=session.scope.protocol_domains,
+                )
+            }
             if (
                 not observations <= live_observations.keys()
                 or any(live_observations[key] != row for key, row in previous_observations.items())
