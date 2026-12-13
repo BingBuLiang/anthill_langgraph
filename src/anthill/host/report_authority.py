@@ -1,95 +1,43 @@
-"""Deterministic binding and applicability of independent verification reports."""
+"""Bind producer authority and viewer permissions to the same transaction snapshot."""
 
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from sqlite3 import Error as SQLiteError
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
-from anthill.evidence.disclosure import verify_disclosed_material
-from anthill.evidence.report_material import producer_material_status
 from anthill.communication.delivery import (
     committed_report,
-    reviewed_reports_available,
-    verify_source_closure,
     delivered_report_refs,
     matches_assignment,
     native_report_action,
     report_assignment_started,
-    report_delivery_record_matches,
-    report_fingerprint,
-    report_ref,
-    report_wire,
+    reviewed_reports_available,
+    verification_candidates,
     verification_request,
+    verify_source_closure,
 )
-from anthill.evidence.references import require_reference
-from anthill.topology.versions import topology_version
-from anthill.contracts.cognition import BoundRef
-from anthill.communication.messages import CommunicationSourceProof
+from anthill.communication.messages import CommunicationSourceProof, VerificationReport
 from anthill.contracts.enums import BudgetResource, CaseStatus, ObservationStatus
-from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
-from anthill.contracts.verification import VerificationAssignment
-from anthill.communication.messages import VerificationReport
+from anthill.contracts.errors import DomainError, PermissionDenied
 from anthill.contracts.observations import observation_fresh
+from anthill.evidence.disclosure import verify_disclosed_material
+from anthill.evidence.report_material import producer_material_status
+from anthill.reasoning.reports import (
+    ReportAuthority,
+    current_report_subject,
+    independent_report_gate,
+    is_independent,
+    report_is_current,
+    require_independent_reports,
+)
+from anthill.topology.versions import topology_version
 
 if TYPE_CHECKING:
-    from anthill.reasoning.epistemic_history import EpistemicCommit
     from anthill.infrastructure.storage.sqlite_store import DomainTransaction
-
-
-def report_audit(reports, events, result, *, delivered, current, eligible) -> list[dict]:
-    """Project saved reports using confirmed delivery and committed GDA adoption."""
-
-    revised = {
-        (pin["ref"], pin["version"])
-        for event in events
-        if event["kind"] == "cognition_committed"
-        and event["payload"]["producer"]["role"] == "diagnosis.general"
-        for pins in event["payload"].get("hypothesis_evaluation_basis", {}).values()
-        for pin in pins if pin["ref"].startswith("REPORT:")
-    }
-    response_refs = set(result.proposal.report_refs) if result else set()
-    return [
-        {
-            **report_wire(report),
-            "producer": {"role": "diagnosis.verifier", "assignment_ref": report.assignment_ref},
-            "delivered": report.report_ref in delivered,
-            "applicable": report.report_ref in current,
-            "eligible_for_rca": report.report_ref in eligible,
-            "adopted_in_revise": (report.report_ref, report_fingerprint(report)) in revised,
-            "adopted_in_response": report.report_ref in response_refs,
-        }
-        for report in reports
-    ]
-
-
-def _current_subject(report, state, scope_revision, task_revision) -> bool:
-    if report.scope_revision != scope_revision or report.task_revision != task_revision:
-        return False
-    if report.coverage != "FULL_MECHANISM":
-        return True
-    hypothesis = state.hypothesis(report.target_ref)
-    return (
-        hypothesis is not None
-        and report.target_version == hypothesis.mechanism_version
-        and report.mechanism == hypothesis.mechanism
-        and set(report.fault_targets) == set(hypothesis.fault_targets)
-    )
-
-
-def report_is_current(report, state, scope_revision, task_revision, material: Callable) -> bool:
-    from anthill.reasoning.cognition import material_binding
-
-    return (
-        _current_subject(report, state, scope_revision, task_revision)
-        and all(material_binding(material, pin.ref) == pin.version for pin in report.material)
-        and all(
-            (claim := state.claims.get(pin.ref)) is not None and claim.version == pin.version
-            for pin in report.claims
-        )
-    )
+    from anthill.reasoning.epistemic_history import EpistemicCommit
 
 
 def require_report_disclosure_sources(
@@ -177,30 +125,6 @@ def report_disclosable(
         return False
 
 
-def hypothesis_report_pin(
-    report: VerificationReport | None, ref: str, subject: BoundRef, *, case_id: str,
-    state, scope_revision: int, task_revision: int, material: Callable, delivered: bool,
-    directional: bool,
-) -> str:
-    from anthill.topology.versions import topology_ref
-
-    applicable = (
-        report is not None and report.agent_reported and report.interaction_error is None
-        and report.case_id == case_id
-        and report.target_ref == subject.ref and report.target_version == subject.version
-        and report.coverage == "FULL_MECHANISM"
-        and report.execution_outcome in {"COMPLETED", "PARTIAL"}
-        and (
-            not directional or any(not topology_ref(pin.ref) for pin in report.material)
-        )
-        and report_is_current(report, state, scope_revision, task_revision, material)
-    )
-    require_reference("REPORT", "report_refs", ref, exists=report is not None,
-                      applicable=applicable, delivered=delivered)
-    assert report is not None
-    return report_fingerprint(report)
-
-
 def applicable_reports(
     session, hypothesis_ref: str, material: Callable, *, delivered: bool = True, state=None, tx=None,
 ) -> tuple[VerificationReport, ...]:
@@ -209,7 +133,7 @@ def applicable_reports(
     return tuple(
         report
         for report in session.completed_reports.values()
-        if _is_independent(report, session.case.case_id, hypothesis_ref)
+        if is_independent(report, session.case.case_id, hypothesis_ref)
         and (seen is None or report.report_ref in seen)
         and report_is_current(report, state, session.scope.revision,
                               session.case.task.revision, material)
@@ -217,64 +141,14 @@ def applicable_reports(
     )
 
 
-def _is_independent(report: VerificationReport, case_id: str, hypothesis_ref: str) -> bool:
-    from anthill.topology.versions import topology_ref
-
-    return (
-        bool(report.report_ref) and report.agent_reported and report.rounds > 0
-        and report.interaction_error is None and report.case_id == case_id
-        and report.target_ref == hypothesis_ref and report.coverage == "FULL_MECHANISM"
-        and report.execution_outcome == "COMPLETED"
-        and any(not topology_ref(pin.ref) for pin in report.material)
-    )
-
-
-def proven_support(
-    reports: tuple[VerificationReport, ...], delivered: Collection[str],
-) -> tuple[set[str], set[str]]:
-    refutations = {report.report_ref for report in reports if report.conclusion == "REFUTED"}
-    supported = {
-        report.report_ref
-        for report in reports
-        if report.conclusion == "SUPPORTED"
-        and report.report_ref in delivered
-        and refutations <= delivered
-        and refutations <= set(report.reviewed_report_refs)
-    }
-    return supported, refutations
-
-
-_Authority = Literal["CURRENT", "UNKNOWN", "SCOPE_CHANGED", "MECHANISM_CHANGED",
-                     "EPOCH_CHANGED", "CLAIM_CHANGED", "MATERIAL_INVALIDATED", "OBSERVATION_EXPIRED"]
-
-
-_REPORT_FAILURES = {
-    "SCOPE_CHANGED": "The report belongs to a different task or scope revision.",
-    "MECHANISM_CHANGED": "The report covers an earlier mechanism or attribution target.",
-    "EPOCH_CHANGED": "The report was verified against a different network epoch.",
-    "CLAIM_CHANGED": "A claim cited in the report has been revised.",
-    "MATERIAL_INVALIDATED": "A source of the report is no longer applicable.",
-    "OBSERVATION_EXPIRED": "A live observation used by the verifier has expired.",
-    "AUTHORITY_UNAVAILABLE": "Host cannot verify the report provenance. Editing arguments cannot restore it.",
-    "NOT_DELIVERED": "No confirmed delivery matches this report reference.",
-    "TARGET_MISMATCH": "This report covers another hypothesis.",
-    "PREMISE_ONLY": "This report evaluates a premise, not the complete mechanism.",
-    "NOT_INDEPENDENT": "The report lacks a completed independent full-mechanism evaluation.",
-    "NOT_SUPPORTED": "The independent evaluation did not support the mechanism.",
-    "NOT_ACCESSIBLE": "The report or its source closure is no longer available under current access.",
-    "REVIEW_REQUIRED": "Current counterevidence requires independent review before complete diagnosis.",
-}
-
-
-
 def _producer_topology(
     session, tx: "DomainTransaction", checkpoint: "EpistemicCommit", events: tuple[dict, ...],
     permitted: Callable, evaluated_at: datetime,
 ) -> dict[str, dict]:
-    from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-    from anthill.evidence.topology_sources import topology_source_lookup
     from anthill.contracts.scopes import InvestigationTarget
     from anthill.evidence.ledger import InMemoryEvidenceLedger
+    from anthill.evidence.topology_sources import topology_source_lookup
+    from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
     from anthill.topology.query import select_topology
 
     case_id = session.case.case_id
@@ -312,10 +186,10 @@ def _producer_topology(
 def _report_authority(
     session, tx: "DomainTransaction", report: VerificationReport, state, events: tuple[dict, ...],
     *, pending_delivery: bool = False,
-) -> _Authority:
+) -> ReportAuthority:
+    from anthill.host.permissions import ReadPermissionPolicy
     from anthill.reasoning.epistemic_history import EpistemicCommit
     from anthill.topology.versions import topology_ref
-    from anthill.host.permissions import ReadPermissionPolicy
 
     case_id = session.case.case_id
     scope = tx.scope(case_id)
@@ -343,7 +217,7 @@ def _report_authority(
         return "UNKNOWN"
     if (report.scope_revision, report.task_revision) != (scope.revision, session.case.task.revision):
         return "SCOPE_CHANGED"
-    if not _current_subject(report, state, scope.revision, session.case.task.revision):
+    if not current_report_subject(report, state, scope.revision, session.case.task.revision):
         return "MECHANISM_CHANGED"
     if pending_delivery and any(
         (hypothesis := state.hypothesis(pin.hypothesis.ref)) is None
@@ -371,7 +245,7 @@ def _report_authority(
     permissions = ReadPermissionPolicy.for_task(checkpoint.task)
     now = datetime.now(UTC)
 
-    def producer_observation(row) -> _Authority:
+    def producer_observation(row) -> ReportAuthority:
         if (row is None or row.case_id != case_id or row.observation_id not in visible
                 or row.request is None or not row.matches_request(row.request)
                 or row.status is not ObservationStatus.SUCCEEDED):
@@ -418,7 +292,7 @@ def pending_report_disclosable(session, report: VerificationReport, material: Ca
         return False
 
 
-def independent_report_gate(
+def assess_reports(
     session, hypothesis_ref: str, material: Callable, *, state=None,
     tx: "DomainTransaction | None" = None, failures: dict[str, str] | None = None,
 ) -> tuple[set[str], set[str], bool]:
@@ -426,117 +300,35 @@ def independent_report_gate(
     store = getattr(session, "store", None)
     if tx is None and store is not None:
         with store.transaction(write=False) as read:
-            return independent_report_gate(session, hypothesis_ref, material, state=state, tx=read, failures=failures)
+            return assess_reports(session, hypothesis_ref, material, state=state, tx=read, failures=failures)
     state = session.epistemic if state is None else state
     case_id = session.case.case_id
     events = tuple(session.trace.events) if tx is None else tx.diagnosis_events(case_id)
     recipient_reports = applicable_reports(
         session, hypothesis_ref, material, delivered=False, state=state, tx=tx,
     )
-    recipient_by_ref = {row.report_ref: row for row in recipient_reports}
-    current = []
-    blocked = False
-    candidates = {}
-    for event in events:
-        if event["kind"] != "verification_report":
-            continue
-        payload = event["payload"]
-        if payload.get("target_ref") != hypothesis_ref or not payload.get("report_ref"):
-            continue
+    candidates, delivered, blocked = verification_candidates(
+        tx, case_id, events, hypothesis_ref, session.completed_reports.values(),
+    )
+
+    def authority(report: VerificationReport) -> ReportAuthority:
         try:
-            if tx is None:
-                raise ContractViolation("VERIFICATION_REPORT_AUTHORITY_UNAVAILABLE")
-            candidate = committed_report(tx, case_id, payload)
-        except (ContractViolation, ValidationError):
-            blocked |= payload.get("conclusion") == "REFUTED"
-            continue
-        candidates[candidate.report_ref] = candidate
-    for candidate in session.completed_reports.values():
-        if candidate.report_ref:
-            candidates.setdefault(candidate.report_ref, candidate)
-    delivered = {
-        report.report_ref for event in events if event["kind"] == "verification_report_delivered"
-        and (report := candidates.get(event["payload"].get("report_ref"))) is not None
-        and report_delivery_record_matches(report, event["payload"])
-    }
-    for report in candidates.values():
-        ref = report.report_ref
-        if not ref:
-            continue
-        if ref not in delivered and report.conclusion != "REFUTED":
-            continue
-        if not _is_independent(report, case_id, hypothesis_ref):
-            if failures is not None and ref in delivered:
-                if report.coverage != "FULL_MECHANISM":
-                    failures[ref] = "PREMISE_ONLY"
-                elif report.target_ref != hypothesis_ref:
-                    failures[ref] = "TARGET_MISMATCH"
-                else:
-                    failures[ref] = "NOT_INDEPENDENT"
-            continue
-        recipient_can_use = recipient_by_ref.get(ref) == report
-        try:
-            validity = _report_authority(session, tx, report, state, events) if tx else "UNKNOWN"
-        except (
-            DomainError, ValidationError, SQLiteError, OSError, KeyError, TypeError, ValueError,
-        ):
-            validity = "UNKNOWN"
-        if validity not in {"CURRENT", "UNKNOWN"}:
-            if failures is not None and ref in delivered:
-                failures[ref] = validity
-            continue
-        if recipient_can_use and validity == "CURRENT":
-            current.append(report)
-            if failures is not None and ref in delivered and report.conclusion != "SUPPORTED":
-                failures[ref] = "NOT_SUPPORTED"
-        else:
-            if failures is not None and ref in delivered:
-                failures[ref] = "AUTHORITY_UNAVAILABLE" if validity == "UNKNOWN" else "NOT_ACCESSIBLE"
-            if report.conclusion == "REFUTED":
-                blocked = True
-    support, counters = proven_support(tuple(current), delivered)
-    if failures is not None:
-        for row in current:
-            if row.report_ref in delivered and row.conclusion == "SUPPORTED" and row.report_ref not in support:
-                failures[row.report_ref] = "REVIEW_REQUIRED"
-    return set() if blocked else support, counters, blocked
+            return _report_authority(session, tx, report, state, events) if tx else "UNKNOWN"
+        except (DomainError, ValidationError, SQLiteError, OSError, KeyError, TypeError, ValueError):
+            return "UNKNOWN"
+
+    return independent_report_gate(
+        case_id, hypothesis_ref, candidates=candidates.values(), recipient_reports=recipient_reports,
+        delivered=delivered, authority=authority, blocked=blocked, failures=failures,
+    )
 
 
-def require_independent_reports(session, selected, refs, material, *, state=None, tx=None) -> None:
-    expected = set(refs)
-    if len(expected) != len(refs):
-        raise ContractViolation("RCA_DUPLICATE_REPORT_REFERENCE: report_refs")
-    accepted = set()
-    failures: dict[str, str] = {}
-    for hypothesis_ref in selected:
-        failures.clear()
-        support, refutations, blocked = independent_report_gate(
-            session, hypothesis_ref, material, state=state, tx=tx, failures=failures,
+def require_selected_reports(session, selected, refs, material, *, state=None, tx=None) -> None:
+    """Evaluate all selections in the caller's transaction, or one new read snapshot."""
+    store = getattr(session, "store", None)
+    with (store.transaction(write=False) if tx is None and store is not None else nullcontext(tx)) as read:
+        require_independent_reports(
+            selected, refs, evaluate=lambda ref, failures: assess_reports(
+                session, ref, material, state=state, tx=read, failures=failures,
+            ),
         )
-        if not expected & support:
-            if blocked:
-                raise ContractViolation("RCA_REPORT_AUTHORITY_UNAVAILABLE: " + _REPORT_FAILURES["AUTHORITY_UNAVAILABLE"])
-            if refutations and not support:
-                raise ContractViolation("RCA_CONTESTED_MECHANISM: " + _REPORT_FAILURES["REVIEW_REQUIRED"])
-            for ref in refs:
-                reason = failures.get(ref, "NOT_DELIVERED")
-                if len(selected) > 1 and reason == "TARGET_MISMATCH":
-                    continue
-                raise ContractViolation(f"RCA_REPORT_{reason}: {ref}. {_REPORT_FAILURES[reason]}")
-            if support:
-                raise ContractViolation(
-                    f"RCA_REPORT_CITATION_REQUIRED: Cite an eligible delivered report for {hypothesis_ref} "
-                    f"in reports. Eligible references: {', '.join(sorted(support))}."
-                )
-            raise ContractViolation(
-                f"RCA_INDEPENDENT_HVA_REPORT_REQUIRED: No independent full-mechanism support "
-                f"has been delivered for {hypothesis_ref}."
-            )
-        accepted |= expected & support
-    if accepted != expected:
-        if len(selected) == 1:
-            ref = next(ref for ref in refs if ref not in accepted)
-            reason = failures.get(ref, "NOT_DELIVERED")
-            if reason != "TARGET_MISMATCH":
-                raise ContractViolation(f"RCA_REPORT_{reason}: {ref}. {_REPORT_FAILURES[reason]}")
-        raise ContractViolation("RCA_INVALID_REPORT_REFERENCE: report_refs")

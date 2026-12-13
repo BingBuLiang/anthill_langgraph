@@ -18,7 +18,7 @@ from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration import turn_admission
-from anthill.case.orchestration.report_admission import require_independent_reports
+from anthill.host.report_authority import require_selected_reports
 from anthill.communication.delivery import committed_report, report_delivery_record_matches
 from anthill.communication.messages import AgentEndpoint, ReportEnvelope
 from anthill.contracts.errors import ContractViolation
@@ -93,7 +93,7 @@ async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
             assert len(set(sources)) == len(set(owners)) == 2
 
             def require(selected, reports):
-                return require_independent_reports(
+                return require_selected_reports(
                     session, selected, reports, projector.cognition_material, tx=tx,
                 )
 

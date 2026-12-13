@@ -39,7 +39,7 @@ from anthill.host.cognition import commit_cognition
 from anthill.evidence.references import evidence_pin
 from anthill.reasoning.versions import note_cognition_delivery
 from anthill.topology.versions import topology_ref
-from anthill.case.orchestration.report_admission import applicable_reports, require_report_disclosure_sources
+from anthill.host.report_authority import applicable_reports, require_report_disclosure_sources
 from anthill.communication.delivery import combine_source_proofs, committed_report, report_ref, report_wire
 from anthill.communication.messages import (
     AgentEndpoint, CommunicationAction, CommunicationSourceProof, ReportEnvelope, RequestEnvelope,

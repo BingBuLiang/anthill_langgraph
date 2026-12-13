@@ -106,14 +106,15 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
         from datetime import datetime, timedelta
 
         from anthill.reasoning import epistemic_recovery
-        from anthill.case.orchestration import read_coordinator, report_admission, verification_runner
+        from anthill.case.orchestration import read_coordinator, verification_runner
+        from anthill.host import report_authority
 
         class Later(datetime):
             @classmethod
             def now(cls, tz=None):
                 return datetime.now(tz) + timedelta(days=2)
 
-        for module in (epistemic_recovery, read_coordinator, report_admission, verification_runner):
+        for module in (epistemic_recovery, read_coordinator, report_authority, verification_runner):
             monkeypatch.setattr(module, "datetime", Later)
     if scenario == "present":
         config = config.replace("vrid 10", "vrid 1")

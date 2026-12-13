@@ -11,7 +11,7 @@ import pytest
 
 from anthill.reasoning.epistemic_history import EPISTEMIC_SCHEMA_VERSION
 from anthill.reasoning.epistemic_recovery import recover_epistemic_projection
-from anthill.case.orchestration import report_admission
+from anthill.host import report_authority
 from anthill.case.orchestration.decision_admission import bind_missing_entry
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.context_pack import ContextEpochs
@@ -57,7 +57,7 @@ def test_archived_descriptor_and_receipts_without_upgrading_v16_report(tmp_path,
             return instant.astimezone(tz)
 
     store = Fixture(db_path)
-    monkeypatch.setattr(report_admission, "datetime", Clock)
+    monkeypatch.setattr(report_authority, "datetime", Clock)
     with store.transaction(write=False) as tx:
         case = tx.get(case_id)
         events = tx.diagnosis_events(case_id)

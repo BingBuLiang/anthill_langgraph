@@ -38,7 +38,7 @@ from anthill.case.orchestration.read_coordinator import (
 )
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.budget import protected_resources, wire_balance
-from anthill.case.orchestration.report_admission import require_independent_reports
+from anthill.host.report_authority import require_selected_reports
 from anthill.communication.delivery import (
     delivered_report_refs,
     report_delivery_digest,
@@ -252,7 +252,7 @@ class TurnAdmissionService:
                 # Do not forward private authority errors through terminal correction.
                 try:
                     for hypothesis_ref, refs in candidate.proposal.reports_by_hypothesis.items():
-                        require_independent_reports(
+                        require_selected_reports(
                             session, (hypothesis_ref,), refs, self.projector.cognition_material,
                             state=session.epistemic, tx=tx,
                         )

@@ -5,11 +5,9 @@ from collections.abc import Callable
 from pydantic import JsonValue
 
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
-from anthill.case.orchestration.report_admission import (
-    independent_report_gate,
-    report_audit,
-    report_is_current,
-)
+from anthill.host.report_authority import assess_reports
+from anthill.communication.delivery import report_audit
+from anthill.reasoning.reports import report_is_current
 from anthill.communication.delivery import delivered_report_refs
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.entrypoints.presentation import render_diagnosis_result, render_diagnosis_stop
@@ -53,7 +51,7 @@ def finalize_diagnosis(
         )
     }
     eligible = set().union(*(
-        independent_report_gate(session, ref, projector.cognition_material)[0]
+        assess_reports(session, ref, projector.cognition_material)[0]
         for ref in {report.target_ref for report in saved_reports if report.coverage == "FULL_MECHANISM"}
     ))
     reports = report_audit(

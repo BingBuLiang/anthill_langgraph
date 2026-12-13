@@ -312,3 +312,61 @@ def reviewed_reports_available(
         return True
 
     return check(report)
+
+
+def report_audit(reports, events, result, *, delivered, current, eligible) -> list[dict]:
+    """Project saved reports using confirmed delivery and committed GDA adoption."""
+
+    revised = {
+        (pin["ref"], pin["version"])
+        for event in events
+        if event["kind"] == "cognition_committed"
+        and event["payload"]["producer"]["role"] == "diagnosis.general"
+        for pins in event["payload"].get("hypothesis_evaluation_basis", {}).values()
+        for pin in pins if pin["ref"].startswith("REPORT:")
+    }
+    response_refs = set(result.proposal.report_refs) if result else set()
+    return [
+        {
+            **report_wire(report),
+            "producer": {"role": "diagnosis.verifier", "assignment_ref": report.assignment_ref},
+            "delivered": report.report_ref in delivered,
+            "applicable": report.report_ref in current,
+            "eligible_for_rca": report.report_ref in eligible,
+            "adopted_in_revise": (report.report_ref, report_fingerprint(report)) in revised,
+            "adopted_in_response": report.report_ref in response_refs,
+        }
+        for report in reports
+    ]
+
+
+def verification_candidates(
+    tx: "DomainTransaction | None", case_id: str, events: tuple[dict, ...],
+    hypothesis_ref: str, known: Iterable[VerificationReport],
+) -> tuple[dict[str, VerificationReport], set[str], bool]:
+    """Use committed envelopes and matching deliveries; never silently lose a disputed report."""
+    blocked = False
+    candidates = {}
+    for event in events:
+        if event["kind"] != "verification_report":
+            continue
+        payload = event["payload"]
+        if payload.get("target_ref") != hypothesis_ref or not payload.get("report_ref"):
+            continue
+        try:
+            if tx is None:
+                raise ContractViolation("VERIFICATION_REPORT_AUTHORITY_UNAVAILABLE")
+            candidate = committed_report(tx, case_id, payload)
+        except (ContractViolation, ValidationError):
+            blocked |= payload.get("conclusion") == "REFUTED"
+            continue
+        candidates[candidate.report_ref] = candidate
+    for candidate in known:
+        if candidate.report_ref:
+            candidates.setdefault(candidate.report_ref, candidate)
+    delivered = {
+        report.report_ref for event in events if event["kind"] == "verification_report_delivered"
+        and (report := candidates.get(event["payload"].get("report_ref"))) is not None
+        and report_delivery_record_matches(report, event["payload"])
+    }
+    return candidates, delivered, blocked

@@ -5,7 +5,7 @@ from functools import partial
 from json import JSONDecodeError, loads
 from typing import TYPE_CHECKING, Never
 
-from anthill.case.orchestration.report_admission import pending_report_disclosable, report_disclosable
+from anthill.host.report_authority import pending_report_disclosable, report_disclosable
 from anthill.communication.delivery import report_disclosures
 from anthill.evidence.disclosure import (
     disclosed_records, freeze_disclosed_material, verify_disclosed_material,

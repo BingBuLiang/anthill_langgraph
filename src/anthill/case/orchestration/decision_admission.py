@@ -6,7 +6,8 @@ from json import dumps
 
 from anthill.evidence.references import evidence_pin
 from anthill.topology.versions import topology_ref
-from anthill.case.orchestration.report_admission import report_is_current, require_independent_reports
+from anthill.reasoning.reports import report_is_current
+from anthill.host.report_authority import require_selected_reports
 from anthill.communication.delivery import delivered_report_refs, report_fingerprint
 from anthill.reasoning.fault_targets import (
     ensure_decision_fault_target,
@@ -592,7 +593,7 @@ def admit_response(
             if anchor:
                 anchors[subject.ref], bindings[subject.ref] = anchor
             check(
-                f"{path}.reports", require_independent_reports, session, (subject.ref,), item.reports,
+                f"{path}.reports", require_selected_reports, session, (subject.ref,), item.reports,
                 projector.cognition_material, state=state,
             )
             reports_by_hypothesis[subject.ref] = item.reports

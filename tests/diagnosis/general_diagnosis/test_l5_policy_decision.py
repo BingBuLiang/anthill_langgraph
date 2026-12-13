@@ -160,7 +160,7 @@ def test_policy_conclusion_uses_structural_evidence_checks(view, peer, history, 
         ),
     )
     # Independent report production and verification are covered by the SDK tests.
-    monkeypatch.setattr(decision_admission, "require_independent_reports", lambda *args, **kw: None)
+    monkeypatch.setattr(decision_admission, "require_selected_reports", lambda *args, **kw: None)
     anchor = ResponseAnchor(
         device=DEVICE, object="IMPORT-UPLINK", entry="route-map IMPORT-UPLINK deny 5",
         fault_kind="INCORRECT",

@@ -19,14 +19,10 @@ from anthill.case.orchestration.decision_admission import (
 )
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.history_authority import require_shareable_report_wire
-from anthill.case.orchestration.report_admission import (
-    applicable_reports,
-    hypothesis_report_pin,
-    independent_report_gate,
-    pending_report_disclosable,
-    report_disclosable,
-    report_is_current,
+from anthill.host.report_authority import (
+    applicable_reports, assess_reports, pending_report_disclosable, report_disclosable,
 )
+from anthill.reasoning.reports import hypothesis_report_pin, report_is_current
 from anthill.communication.delivery import delivered_report_refs, report_wire
 from anthill.evidence.references import ReferenceIssue
 from anthill.topology.versions import present_topology_versions, topology_version
@@ -1095,7 +1091,7 @@ class DiagnosisContextProjector:
                     session, hypothesis_ref, self.cognition_material, delivered=False,
                 )
                 failures: dict[str, str] = {}
-                refs, refutations, blocked_private = independent_report_gate(
+                refs, refutations, blocked_private = assess_reports(
                     session, hypothesis_ref, self.cognition_material, failures=failures,
                 )
                 explicit_reports.update(refutations & delivered)

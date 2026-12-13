@@ -18,12 +18,9 @@ from anthill.topology.versions import topology_ref, topology_version
 from anthill.reasoning.epistemic_state import (
     EpistemicState,
 )
-from anthill.case.orchestration.report_admission import (
-    hypothesis_report_pin,
-    independent_report_gate,
-    report_audit,
-    report_is_current,
-)
+from anthill.reasoning.reports import hypothesis_report_pin, report_is_current
+from anthill.host.report_authority import assess_reports
+from anthill.communication.delivery import report_audit
 from anthill.communication.delivery import (
     committed_report,
     matches_assignment,
@@ -343,7 +340,7 @@ def recover_epistemic_projection(
         )
         for target in {report.target_ref for report in independent_reports.values()
                        if report.coverage == "FULL_MECHANISM"}:
-            support, _, _ = independent_report_gate(
+            support, _, _ = assess_reports(
                 authority_context, target, cognition_material, tx=tx,
             )
             eligible.update(support)
