@@ -97,10 +97,15 @@ def test_diagnosis_prompt_allows_scoped_config_fallback_with_real_anchor() -> No
 def test_scoping_prompt_requires_direct_evidence_without_q1_specific_example() -> None:
     instructions = AgentRoleRegistry.from_package().blueprint("diagnosis.scoping").instructions
 
-    assert "evidence-grounded structural assertions" in instructions
-    assert "Keep uncertain incident causes unresolved" in instructions
-    assert "physical adjacency, and actual forwarding are distinct" in instructions
-    assert "Never widen the task scope" in instructions
+    assert "`assert_structure`" in instructions and "delivered `basis_refs`" in instructions
+    assert "physical adjacency, and actual forwarding each require supporting material" in instructions
+    assert "Leave incident-level causation to diagnosis." in instructions
+    assert "within authorized devices, operations, and selectors" in instructions
+    assert "Do not wait to resolve every unknown." in instructions
+    assert "You can accept later REQUESTs for supplementary investigation." in instructions
+    assert "`report(request_id, content, references)`" in instructions
+    assert "`native_tool_call_id`" in instructions
+    assert not any(f"`{name}`" in instructions for name in ("observe", "look", "explore", "structure_update"))
     assert "record_lead" not in instructions and "record_unknown" not in instructions
     for leaked_detail in (
         "two peers",
