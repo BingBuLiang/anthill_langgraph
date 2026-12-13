@@ -56,10 +56,6 @@ from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillSessionState
 from anthill.network.cli_topology import extract_cli_topology
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES
 from anthill.network.reads import READ_CLI, ReadRequest
-from anthill.network.selectors import (
-    current_network_view_status,
-    pre_policy_view_key,
-)
 from anthill.reasoning.graph import EpistemicState
 from anthill.topology.inspection import inspect_topology, query_path, recalled_structure
 from anthill.topology.query import select_topology
@@ -434,11 +430,6 @@ def runtime_hooks(
                 raise PermissionDenied("USE_READ_CLI")
             request = diagnosis_read_request(case_id, request_id, proposal, task_ref=binding)
             gateway.validate_request(request)
-        if key := pre_policy_view_key(request):
-            visible = [row for row in tx.observations(case_id)
-                       if _authorize_observation(case.task, row)]
-            if current_network_view_status(visible, epochs).get(key) == "UNSUPPORTED":
-                raise ContractViolation("BGP_PRE_POLICY_VIEW_UNAVAILABLE")
         permitted = tx.scope(case_id)
         if request.device not in permitted.observation_targets | permitted.frontier_targets:
             raise PermissionDenied("OUTSIDE_CURRENT_SCOPE")

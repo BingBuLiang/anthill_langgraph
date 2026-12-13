@@ -67,7 +67,7 @@ async def test_terminal_choice_preserves_budget_and_missing_e_gate(
         assert (tx.get(CASE).diagnosis_result is None) == plain_text
 
 
-async def test_known_bgp_view_limit_blocks_another_physical_read(tmp_path, monkeypatch):
+async def test_unsupported_bgp_view_is_reported_by_real_execution(tmp_path, monkeypatch):
     env = RecordEnvironment()
     store = SQLiteDomainStore(tmp_path / "unsupported.db")
     original = env.adapter.read
@@ -94,15 +94,21 @@ async def test_known_bgp_view_limit_blocks_another_physical_read(tmp_path, monke
         if turns == 1:
             return [("read_network", read)]
         if turns == 2:
-            assert "192.0.2.6" in str(work) and "UNSUPPORTED" in str(work), work.get("feedback")
+            [row] = work["feedback"]
+            assert row["result"]["request"]["args"]["peer"] == "192.0.2.6"
+            assert row["result"]["evidence_status"] == "INCOMPLETE"
             return [("read_network", read | {"refresh_reason": "Repeat the unsupported view."})]
         if turns == 3:
-            assert unavailable in str(work["feedback"]), work["feedback"]
+            errors = {row.get("normalization_error") for row in work["observation_summary"]}
+            assert errors == {unavailable}
             return [ABSTAIN]
         return [finish(work["feedback"])]
 
     result, _ = await diagnose(store, monkeypatch, respond, environment=env)
-    assert result.status is CaseStatus.ABSTAINED and len(env.adapter.calls) == 1
+    # 设备不支持某个 BGP 视图属于真实执行结果：重复请求仍会真正下发，
+    # Host 不再按历史观测提前替 Agent 拒绝。
+    assert result.status is CaseStatus.ABSTAINED and len(env.adapter.calls) == 2
     with store.transaction(write=False) as tx:
-        [observation] = tx.observations(CASE)
-        assert observation.normalization_error == unavailable
+        assert [row.normalization_error for row in tx.observations(CASE)] == [
+            unavailable, unavailable
+        ]

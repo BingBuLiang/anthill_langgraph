@@ -1,4 +1,4 @@
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
@@ -33,7 +33,6 @@ from anthill.network.capabilities import (
     CapabilityEvidenceDraft,
     CapabilityReadResult,
     CapabilityRegistry,
-    FactSummary,
 )
 from anthill.network.gateway import GatekeepingReadGateway
 
@@ -430,14 +429,6 @@ class _StaticCapability:
                 ),
             ),
         )
-
-    def summarize_fact(
-        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
-    ) -> FactSummary:
-        # 能力必须自己决定哪些字段可展示；这里只有一个整数，没有任何列表要裁剪。
-        value = fact.get("value")
-        return FactSummary(fields={} if type(value) is not int else {"value": value})
-
 
 def test_interpreter_uses_capability_result_schema_and_semantics() -> None:
     capabilities = CapabilityRegistry([_StaticCapability()])

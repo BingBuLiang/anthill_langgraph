@@ -2,13 +2,12 @@
 
 
 import json
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar, Literal, Protocol
 
 from pydantic import (
     Field,
     IPvAnyAddress,
-    JsonValue,
     ValidationError,
     field_validator,
     model_validator,
@@ -26,7 +25,7 @@ from anthill.network.read_types import BgpPeerState, ConfigSection, PrefixQueryS
 from anthill.contracts.errors import ContractViolation
 from anthill.network.errors import UnsupportedCapability
 from anthill.evidence.records import ConfigPath, Coverage
-from anthill.network.reads import ReadRequest, ReadScope, bgp_route_selection
+from anthill.network.reads import ReadRequest, bgp_route_selection
 from anthill.knowledge import validate_protocol_vocabulary
 from anthill.network.config_slicer import slice_running_config
 from anthill.network.frr import (
@@ -118,35 +117,6 @@ class CapabilityReadResult(StrictModel):
     evidence: tuple[CapabilityEvidenceDraft, ...] = ()
 
 
-class FactSummary(StrictModel):
-    r"""能力对自己规范化事实的**展示摘要**（ContextPack 用）。
-
-    这是纯展示层的投影，不参与判定：不改 Coverage、不改真值、不重新解释原始 CLI。
-    它存在的理由是“哪种事实该怎么显示”本来就是能力的知识，
-    不该让 Case 层按 `if kind == "BGP_ROUTE"` 分支去猜。
-
-    **两类成员的可信度不同**
-
-    - `fields` 是可以直接给人看的键值，已经被 `limit` 裁剪过；
-    - `match_tokens` 是“这条事实与哪些对象相关”的完整标识集合，
-      **不随 `limit` 裁剪**：条目被裁剪掉不代表这条证据与目标无关。
-
-    Attributes:
-        fields: 可以直接展示的键值，值必须是标量（`str` / `int` / `bool`）；
-            `None` 会被丢弃——`None` 表示未知，不是“空值”。列表型字段已按
-            `limit` 裁剪。
-        omitted: 因条目上限或值不可展示而省略的条目数；必须能让读者知道
-            “这里还有东西没显示”，不能悄悄丢。
-        match_tokens: 该事实内部**可以用于相关性匹配**的额外标识
-            （例如邻居摘要里的对端地址）。主体键之外的匹配依据由能力声明，
-            避免 Case 层再按协议解析 `fact`。
-    """
-
-    fields: dict[str, JsonValue] = Field(default_factory=dict)
-    omitted: int = Field(default=0, ge=0)
-    match_tokens: tuple[str, ...] = ()
-
-
 class ReadCapability(Protocol):
     r"""已注册只读能力的结构协议（$\mathcal C_t$ 中单个能力的最小公共面）。
 
@@ -168,10 +138,6 @@ class ReadCapability(Protocol):
 
     具体实现可以携带更多字段，但通用 Runtime 只依赖上述最小面。
     这样新增协议能力时，不需要修改 `ObservationInterpreter` 的分支。
-
-    除形式化元组外，能力还必须能回答“自己的事实该怎么展示”（`summarize_fact`）：
-    该接口只影响 ContextPack 的投影，不参与真值判定，但**同样是能力的责任**，
-    不是 Case 层的知识。缺少它时 Case 层只能退化到“不猜字段”的安全摘要。
 
     **不变量**
 
@@ -248,37 +214,6 @@ class ReadCapability(Protocol):
                 结果语义超出请求契约时。
         """
         ...
-
-    def summarize_fact(
-        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
-    ) -> FactSummary:
-        r"""把本能力产生的规范化事实摘要成可展示字段（**纯函数**）。
-
-        ContextPack 通过能力注册表分派到本方法，因此“哪种事实显示哪些字段”
-        由能力拥有，Case 层不再按协议分支拼装。新增协议只需要实现本方法，
-        不需要修改 `case/context_pack.py`。
-
-        实现约束：
-
-        1. 只读 `fact` 的已规范化字段，不解析原始 CLI、不重新判定 Coverage/真值；
-        2. 值必须是标量；未知（`None`）不展示，不补默认值；
-        3. 列表型字段必须按 `limit` 裁剪，并把裁掉的条数写进 `omitted`；
-        4. 不得把原始日志整块塞进 `fields`；
-        5. `match_tokens` 必须完整，不因 `limit` 裁剪而丢失——它用于判断
-           “这条证据与哪个对象相关”，不是展示内容。
-
-        Args:
-            fact: 本能力 `interpret_payload` 产出的规范化事实。
-            limit: 列表型字段最多保留的条目数；`0` 表示只做匹配、不展示条目。
-            relevant: 已做 `casefold` 归一化的相关性标识集合（例如当前 Pack 的
-                对象线索）。能力可以据此把相关条目排在前面，但**不得**因此
-                改变条数上限，也不得因匹配不到而丢弃条目。
-
-        Returns:
-            展示摘要；能力无法识别该事实形状时应返回空摘要，由调用方兜底。
-        """
-        ...
-
 
 class CapabilityRegistry:
     r"""系统只读能力注册表（$\mathcal C_t$）。
@@ -856,52 +791,6 @@ class BgpRouteCapability(StrictModel):
                 f"{self.operation} does not support query semantics {scope.semantics.value}"
             )
 
-    def summarize_fact(
-        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
-    ) -> FactSummary:
-        """Expose the query selector and the separately observed NLRIs."""
-        kind = fact.get("kind")
-        if kind == "bgp_loc_rib_prefix_projection":
-            fields = {
-                key: fact[key] for key in (
-                    "kind", "device", "vrf", "afi_safi", "safi", "view", "requested_prefix",
-                    "requested_semantics", "presence", "present",
-                ) if key in fact
-            }
-            return FactSummary(
-                fields=fields,
-                match_tokens=tuple(value for key in ("device", "requested_prefix")
-                                   if isinstance(value := fact.get(key), str)),
-            )
-        if kind == "bgp_peer_prefix_projection":
-            selection, paths = fact.get("selection"), fact.get("paths")
-            if isinstance(selection, dict) and isinstance(paths, list):
-                return FactSummary(
-                    fields={
-                        "kind": kind, "selection": selection, "presence": fact.get("presence"),
-                        "paths": paths[:limit], "path_count": len(paths),
-                    },
-                    omitted=max(0, len(paths) - limit),
-                    match_tokens=tuple(value for key in ("device", "prefix", "peer")
-                                       if isinstance(value := selection.get(key), str)),
-                )
-        fields: dict[str, JsonValue] = {}
-        prefix = fact.get("prefix")
-        if isinstance(prefix, str):
-            fields["prefix"] = prefix
-        present = fact.get("present")
-        if isinstance(present, bool):
-            fields["present"] = present
-        if fact.get("selection") == "any":
-            fields["selection"] = "any"
-        observed = fact.get("observed_prefixes")
-        if isinstance(observed, list) and all(isinstance(item, str) for item in observed):
-            fields["observed_prefixes"] = observed[:limit]
-            fields["observed_prefix_count"] = len(observed)
-            return FactSummary(fields=fields, omitted=max(0, len(observed) - limit))
-        return FactSummary(fields=fields)
-
-
 class IpRouteArgs(StrictModel):
     r"""`READ_IP_ROUTE` 操作的操作参数（`ReadRequest.args` 的类型化 Schema）。
 
@@ -1122,25 +1011,6 @@ class IpRouteCapability(StrictModel):
             raise UnsupportedCapability(
                 f"{self.operation} does not support query semantics {scope.semantics.value}"
             )
-
-    def summarize_fact(
-        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
-    ) -> FactSummary:
-        r"""投影查询选择子与本次观测到的前缀。"""
-        fields: dict[str, JsonValue] = {}
-        prefix = fact.get("prefix")
-        if isinstance(prefix, str):
-            fields["prefix"] = prefix
-        present = fact.get("present")
-        if isinstance(present, bool):
-            fields["present"] = present
-        observed = fact.get("observed_prefixes")
-        if isinstance(observed, list) and all(isinstance(item, str) for item in observed):
-            fields["observed_prefixes"] = observed[:limit]
-            fields["observed_prefix_count"] = len(observed)
-            return FactSummary(fields=fields, omitted=max(0, len(observed) - limit))
-        return FactSummary(fields=fields)
-
 
 class BgpPeerScope(StrictModel):
     r"""`READ_BGP_PEER_STATUS` 的规范化查询作用域。
@@ -1550,56 +1420,6 @@ class BgpPeerStatusCapability(StrictModel):
         """
         self.requested_scope(request)
 
-    def summarize_fact(
-        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
-    ) -> FactSummary:
-        r"""BGP 邻居摘要事实的展示摘要：计数器 + 邻居明细。
-
-        邻居明细按 `(是否与 `relevant` 相关, 对端地址)` 排序后裁剪到 `limit` 条，
-        裁掉的条数写进 `omitted`——**被裁掉不等于不相关**，因此每个对端地址都会
-        出现在完整的 `match_tokens` 里，让 Case 层靠能力声明判断相关性，
-        而不是自己去解析 `peers`。
-        """
-        fields: dict[str, JsonValue] = {}
-        count = fact.get("peer_count")
-        if type(count) is int:
-            fields["peer_count"] = count
-        router_id = fact.get("router_id")
-        if isinstance(router_id, str):
-            fields["router_id"] = router_id
-        local_as = fact.get("local_as")
-        if type(local_as) is int:
-            fields["local_as"] = local_as
-
-        rows: list[tuple[bool, int, dict[str, JsonValue]]] = []
-        tokens: list[str] = []
-        raw_peers = fact.get("peers")
-        total = len(raw_peers) if isinstance(raw_peers, list) else 0
-        if isinstance(raw_peers, list):
-            for position, entry in enumerate(raw_peers):
-                if not isinstance(entry, dict):
-                    continue
-                address = entry.get("peer")
-                if not isinstance(address, str):
-                    continue
-                row: dict[str, JsonValue] = {"peer": address}
-                remote_as = entry.get("remote_as")
-                if type(remote_as) is int:
-                    row["remote_as"] = remote_as
-                state = entry.get("state")
-                if isinstance(state, str):
-                    row["state"] = state
-                # 第三键是原始位置：排序完全确定，不因同址重名而随机。
-                rows.append((address.casefold() not in relevant, position, row))
-                tokens.append(address)
-            rows.sort(key=lambda item: (item[0], str(item[2]["peer"]).casefold(), item[1]))
-            visible: list[JsonValue] = [row for _, _, row in rows[: max(limit, 0)]]
-            fields["peers"] = visible
-            # 条目上限裁掉的和形状不可用的都算省略，不能悄悄少显示。
-            total -= len(visible)
-        return FactSummary(fields=fields, omitted=total, match_tokens=tuple(tokens))
-
-
 #: 设备回显里**可以进入断言属性域**的会话状态。
 #:
 #: `Deleted` 不在其中：它是观测域里“邻居正在消失”的短暂标记，不是 FSM 状态。
@@ -1753,34 +1573,6 @@ class BgpPeerReadCapability(StrictModel):
         r"""校验请求（操作标识、参数与作用域）是否符合本能力 Schema。"""
         self.requested_scope(request)
 
-    def summarize_fact(
-        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
-    ) -> FactSummary:
-        r"""会话事实的展示摘要：Peer + 状态 + 可选 AS / 重置原因。
-
-        单条事实没有列表字段，`limit` 不改变输出；`peer` 同时作为匹配标识，
-        让 Case 层不必自己解析 `fact` 就知道这条证据与哪个邻居相关。
-        """
-        fields: dict[str, JsonValue] = {}
-        peer = fact.get("peer")
-        if isinstance(peer, str):
-            fields["peer"] = peer
-        state = fact.get("session_state")
-        if isinstance(state, str):
-            fields["session_state"] = state
-        remote_as = fact.get("remote_as")
-        if type(remote_as) is int:
-            fields["remote_as"] = remote_as
-        local_as = fact.get("local_as")
-        if type(local_as) is int:
-            fields["local_as"] = local_as
-        reason = fact.get("last_reset_reason")
-        if isinstance(reason, str):
-            fields["last_reset_reason"] = reason
-        tokens = (peer,) if isinstance(peer, str) else ()
-        return FactSummary(fields=fields, match_tokens=tokens)
-
-
 class LldpNeighborsScope(StrictModel):
     r"""`READ_LLDP_NEIGHBORS` 的规范化查询作用域：只有设备维度。
 
@@ -1852,7 +1644,7 @@ class LldpNeighborsCapability(StrictModel):
     声明 `protocol_domains = {"l2"}` 只是“该能力产出的证据属于二层邻接域”。
     当前 FRR 镜像没有集成 lldpd，`show lldp neighbor json` 不可用：传输层会
     以显式失败上报，能力注册、命令模板与解析器仍然如实存在，但成功回显只在
-    带 lldpd 的平台上出现（上线前须按模块纪律用 `lab_smoke` 核对回显布局）。
+    带 lldpd 的平台上出现。
     """
 
     operation: ClassVar[str] = READ_LLDP_NEIGHBORS
@@ -1930,47 +1722,6 @@ class LldpNeighborsCapability(StrictModel):
 
     def validate_request(self, request: ReadRequest) -> None:
         self.requested_scope(request)
-
-    def summarize_fact(
-        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
-    ) -> FactSummary:
-        fields: dict[str, JsonValue] = {}
-        count = fact.get("adjacency_count")
-        if type(count) is int:
-            fields["adjacency_count"] = count
-        rows: list[tuple[bool, int, dict[str, JsonValue]]] = []
-        tokens: list[str] = []
-        raw = fact.get("adjacencies")
-        total = len(raw) if isinstance(raw, list) else 0
-        if isinstance(raw, list):
-            for position, entry in enumerate(raw):
-                if not isinstance(entry, dict):
-                    continue
-                remote = entry.get("remote_device")
-                local_if = entry.get("local_interface")
-                if not isinstance(remote, str) or not isinstance(local_if, str):
-                    continue
-                remote_if = entry.get("remote_interface")
-                row: dict[str, JsonValue] = {
-                    "local_interface": local_if,
-                    "remote_device": remote,
-                    "remote_interface": remote_if if isinstance(remote_if, str) else "",
-                }
-                rows.append((remote.casefold() not in relevant, position, row))
-                tokens.extend([remote, remote_if if isinstance(remote_if, str) else ""])
-            rows.sort(
-                key=lambda item: (
-                    item[0],
-                    str(item[2]["remote_device"]).casefold(),
-                    str(item[2]["local_interface"]).casefold(),
-                    item[1],
-                )
-            )
-            visible = [row for _, _, row in rows[: max(limit, 0)]]
-            fields["adjacencies"] = visible
-            total -= len(visible)
-        return FactSummary(fields=fields, omitted=total, match_tokens=tuple(tokens))
-
 
 class VrrpStatusScope(StrictModel):
     r"""`READ_VRRP_STATUS` 的规范化查询作用域：只有设备维度。
@@ -2132,51 +1883,6 @@ class VrrpStatusCapability(StrictModel):
     def validate_request(self, request: ReadRequest) -> None:
         self.requested_scope(request)
 
-    def summarize_fact(
-        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
-    ) -> FactSummary:
-        fields: dict[str, JsonValue] = {}
-        count = fact.get("instance_count")
-        if type(count) is int:
-            fields["instance_count"] = count
-        rows: list[tuple[bool, int, dict[str, JsonValue]]] = []
-        tokens: list[str] = []
-        raw = fact.get("instances")
-        total = len(raw) if isinstance(raw, list) else 0
-        if isinstance(raw, list):
-            for position, entry in enumerate(raw):
-                if not isinstance(entry, dict) or type(entry.get("vrid")) is not int:
-                    continue
-                interface = entry.get("interface")
-                family = entry.get("family")
-                status = entry.get("status")
-                if not isinstance(interface, str) or not isinstance(family, str):
-                    continue
-                identity = f"{interface}:vrid={entry['vrid']}:{family}"
-                row: dict[str, JsonValue] = {
-                    "interface": interface,
-                    "vrid": entry["vrid"],
-                    "family": family,
-                }
-                if isinstance(status, str):
-                    row["status"] = status
-                rows.append((identity.casefold() not in relevant, position, row))
-                tokens.append(identity)
-            rows.sort(
-                key=lambda item: (
-                    item[0],
-                    str(item[2].get("interface")).casefold(),
-                    int(item[2]["vrid"]),
-                    str(item[2].get("family")).casefold(),
-                    item[1],
-                )
-            )
-            visible = [row for _, _, row in rows[: max(limit, 0)]]
-            fields["instances"] = visible
-            total -= len(visible)
-        return FactSummary(fields=fields, omitted=total, match_tokens=tuple(tokens))
-
-
 class ConfigSectionArgs(StrictModel):
     r"""`READ_DEVICE_CONFIG` 的操作参数：**必填** section。
 
@@ -2329,180 +2035,6 @@ class DeviceConfigCapability(StrictModel):
 
     def validate_request(self, request: ReadRequest) -> None:
         self.requested_scope(request)
-
-    def summarize_fact(
-        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
-    ) -> FactSummary:
-        r"""把本能力产出的配置语义事实投影成可展示字段（纯函数）。
-
-        设备配置切片有四种语义事实（见 `config_slicer`）：
-
-        - `route_map_sequence`：路由策略条目。投影 `route_map`/`sequence`/
-          **`action`**（PERMIT/DENY）、被引用的 **`match` 前缀列表名**、以及该
-          策略的 **`policy_sequences`** 全貌；
-        - `prefix_list`：前缀列表。投影 `name` 与 **`entries`**
-          （sequence/action/prefix 明细）；
-        - `bgp_peer`：邻居，投影 `peer`/`remote_as`；
-        - `peer_policy_binding`：邻居↔策略绑定，投影 `peer`/`policy`/`direction`。
-
-        `action`、`match` 与 `entries` 是 L4 能否定位到**具体配置条目**的关键字段；
-        `policy_sequences`/`entries` 是列表，按 `limit` 裁剪并由 `omitted` 如实计数
-        ——“这里还有没显示的条目”必须可见，不能悄悄丢。
-
-        **匹配标识不随展示裁剪**：`match_tokens` 完整保留被引用前缀列表名与每个
-        entry 的前缀，条目被裁掉不代表这条证据与目标无关。
-        """
-        fields: dict[str, JsonValue] = {}
-        tokens: list[str] = []
-        omitted = 0
-        kind = fact.get("kind")
-
-        def put(key: str, *, token: bool = True) -> None:
-            value = fact.get(key)
-            if isinstance(value, (str, int, bool)):
-                fields[key] = value
-                if token and isinstance(value, str):
-                    tokens.append(value)
-
-        # 身份与完整性字段（四种切片共享）。
-        for key in ("kind", "device", "vrf", "afi_safi", "stage"):
-            put(key)
-        put("normalization_complete", token=False)
-
-        if kind == "route_map_sequence":
-            for key in ("route_map", "sequence", "action"):
-                put(key, token=(key == "route_map"))
-            match = fact.get("match")
-            if isinstance(match, dict):
-                match_kind = match.get("kind")
-                match_name = match.get("name")
-                if isinstance(match_kind, str):
-                    fields["match_kind"] = match_kind
-                if isinstance(match_name, str):
-                    fields["match_name"] = match_name
-                    tokens.append(match_name)
-            sequences = fact.get("policy_sequences")
-            if isinstance(sequences, list):
-                ordered = sorted(int(item) for item in sequences if isinstance(item, int))
-                visible = ordered[: max(limit, 0)]
-                fields["policy_sequences"] = visible
-                omitted += len(ordered) - len(visible)
-        elif kind == "prefix_list":
-            put("name")
-            raw_entries = fact.get("entries")
-            if isinstance(raw_entries, list):
-                rows: list[tuple[bool, int, dict[str, JsonValue]]] = []
-                for position, entry in enumerate(raw_entries):
-                    if not isinstance(entry, dict):
-                        continue
-                    sequence = entry.get("sequence")
-                    action = entry.get("action")
-                    prefix = entry.get("prefix")
-                    if (
-                        not isinstance(sequence, int)
-                        or not isinstance(action, str)
-                        or not isinstance(prefix, str)
-                    ):
-                        continue
-                    rows.append((
-                        prefix.casefold() not in relevant,
-                        position,
-                        {"sequence": sequence, "action": action, "prefix": prefix},
-                    ))
-                    tokens.append(prefix)
-                rows.sort(key=lambda item: (item[0], item[1]))
-                visible = [row for _, _, row in rows[: max(limit, 0)]]
-                fields["entries"] = visible
-                omitted += len(rows) - len(visible)
-        elif kind == "bgp_peer":
-            put("peer")
-            put("remote_as", token=False)
-        elif kind == "peer_policy_binding":
-            for key in ("peer", "policy", "direction"):
-                put(key)
-        return FactSummary(fields=fields, omitted=omitted, match_tokens=tuple(tokens))
-
-
-def capability_parameters(capability: ReadCapability) -> dict[str, Any] | None:
-    """Project built-in request models into the existing read proposal shape.
-
-    This is descriptive metadata, not a native tool registration. Custom capabilities
-    may expose their own ``parameters`` dictionary; absent metadata remains unknown.
-    """
-    declarations = {
-        BgpRouteCapability: (BgpRouteScope, BgpRouteArgs, ("vrf", "afi_safi", "table")),
-        IpRouteCapability: (IpRouteScope, IpRouteArgs, ("vrf", "afi_safi", "table")),
-        BgpPeerStatusCapability: (BgpPeerScope, None, ("vrf", "afi_safi")),
-        BgpPeerReadCapability: (BgpPeerSessionScope, BgpPeerArgs, ("vrf", "afi_safi")),
-        LldpNeighborsCapability: (LldpNeighborsScope, None, ()),
-        VrrpStatusCapability: (VrrpStatusScope, None, ()),
-        DeviceConfigCapability: (DeviceConfigScope, ConfigSectionArgs, ()),
-    }
-    declaration = declarations.get(type(capability))
-    if declaration is None:
-        return getattr(capability, "parameters", None)
-
-    scope_model, args_model, scope_fields = declaration
-    scope_schema = scope_model.model_json_schema()
-    args_schema = args_model.model_json_schema() if args_model else {
-        "type": "object", "properties": {}, "additionalProperties": False,
-    }
-    definitions = args_schema.pop("$defs", {})
-    definitions.update(scope_schema.get("$defs", {}))
-    # ReadScope accepts the remaining dimensions, but these operations ignore them.
-    scope_properties = ReadScope.model_json_schema()["properties"]
-    for name in scope_fields:
-        scope_properties[name] = scope_schema["properties"][name]
-    if isinstance(capability, (BgpRouteCapability, IpRouteCapability)):
-        table = scope_properties["table"]
-        table["enum"].append("loc-rib" if isinstance(capability, BgpRouteCapability) else "ip-rib")
-        args_schema["properties"]["semantics"] = {
-            "type": "string",
-            "enum": sorted(item.value for item in capability.supported_semantics),
-            "default": PrefixQuerySemantics.EXACT_PREFIX.value,
-        }
-    scope = {
-        "type": "object", "properties": scope_properties,
-        "required": list(scope_fields), "additionalProperties": False,
-        "description": "Fields not required by this operation are ignored by its validation.",
-    }
-    result: dict[str, Any] = {
-        "type": "object",
-        "description": (
-            "Parameters within the existing read action: device, scope and args. "
-            "The action protocol and host admission remain unchanged."
-        ),
-        "properties": {
-            "device": scope_schema["properties"]["device"],
-            "scope": scope,
-            "args": args_schema,
-        },
-        "required": ["device"] + (["scope"] if scope_fields else [])
-        + (["args"] if args_schema.get("required") else []),
-    }
-    if definitions:
-        result["$defs"] = definitions
-    if isinstance(capability, (BgpRouteCapability, IpRouteCapability)):
-        result["description"] += " The prefix address family must match scope.afi_safi."
-    if isinstance(capability, BgpRouteCapability):
-        result["description"] += (
-            " loc_rib (also loc-rib) forbids a non-null peer; per-peer tables require "
-            "args.peer and support only exact_prefix semantics."
-        )
-        result["allOf"] = [{
-            "if": {"properties": {"scope": {"properties": {"table": {
-                "enum": ["loc_rib", "loc-rib"]
-            }}, "required": ["table"]}}, "required": ["scope"]},
-            "then": {"properties": {"args": {"properties": {"peer": {"type": "null"}}}}},
-            "else": {"properties": {"args": {
-                "required": ["peer"], "properties": {
-                    "peer": {"type": "string"},
-                    "semantics": {"const": PrefixQuerySemantics.EXACT_PREFIX.value},
-                },
-            }}},
-        }]
-    return result
-
 
 def containerlab_capabilities() -> CapabilityRegistry:
     r"""当前装配的只读能力；没有注册能力时不能核定出有效策略。

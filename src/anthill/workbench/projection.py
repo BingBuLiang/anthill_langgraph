@@ -7,7 +7,6 @@ from anthill.host.evidence_execution import EvidenceAccess
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.infrastructure.agent_backends.structured_openai import MAX_INPUT_BYTES
 from anthill.evidence.receipts import Receipt
-from anthill.network.selectors import network_view_hints
 from anthill.reasoning.graph import EpistemicState
 from anthill.topology.versions import topology_version
 from anthill.workbench.cognition import cognition_view
@@ -15,7 +14,6 @@ from anthill.workbench.context_pack import build_context_pack
 from anthill.workbench.working_set import projection_basis, select_working_set
 from copy import deepcopy
 from json import loads
-from anthill.host.native_tools import compact_schema
 
 from pydantic_core import to_json
 
@@ -23,29 +21,11 @@ from anthill.topology.versions import project_topology_material
 
 
 def project_workbench(context: dict) -> dict:
-    """Separate projected facts from locators on all three model views."""
+    """Trim duplicate delivery metadata from all three model views."""
     context.pop("evidence_lineage", None)
     observations = {row["observation_id"]: row for row in context.get("observation_summary", ())}
     for row in observations.values():
         row.pop("epochs", None)
-    facts = []
-    for row in context.get("evidence_summary", ()):
-        fact = row.get("fact")
-        if fact and fact.get("kind") != "raw_cli":
-            facts.append(row)
-            continue
-        ref = row["observation_id"]
-        capture = observations.setdefault(ref, {"observation_id": ref})
-        if fact:
-            capture.update(evidence_id=row["evidence_id"], active=row.get("active", True),
-                           epoch_match=row.get("epoch_match"))
-        else:
-            capture.setdefault("fact_locators", []).append({
-                k: row[k] for k in ("evidence_id", "subject_key", "origin", "active", "epoch_match")
-                if k in row
-            })
-    if "evidence_summary" in context:
-        context["evidence_summary"] = facts
     if observations:
         context["observation_summary"] = list(observations.values())
     hypotheses = {
@@ -77,9 +57,6 @@ def project_workbench(context: dict) -> dict:
             for key in ("captured_bytes", "capture_complete", "truncated")
         ):
             feedback.pop("archived_stdout", None)
-    for row in context.get("evidence_summary", ()):
-        if row.get("semantic_model_version") is None:
-            row.pop("semantic_model_version", None)
     project_topology_material(context.get("topology") or {})
     if (context.get("evidence_access_feedback") or {}).get("operation") == "query_topology":
         project_topology_material(context["evidence_access_feedback"])
@@ -88,35 +65,7 @@ def project_workbench(context: dict) -> dict:
     ):
         transparency.pop("policy_allowed_operations", None)
 
-    if isinstance(capabilities := context.get("available_capabilities"), list):
-        context["available_capabilities"] = [
-            {**item, "parameters": compact_schema(item["parameters"], description_limit=200)}
-            if isinstance(item, dict) and "parameters" in item else item
-            for item in capabilities
-        ]
     return context
-
-
-def suppress_delivered_fact_duplicates(view: dict, *feedbacks: object) -> dict:
-    """Prefer explicit, active inspection content when its fact also occurs in the view."""
-    inspected = {
-        row["evidence_id"]: row["fact"]
-        for feedback in feedbacks
-        if isinstance(feedback, dict) and feedback.get("active")
-        and feedback.get("epoch_match") != "HISTORICAL"
-        and isinstance(row := feedback.get("normalized_evidence"), dict) and row.get("fact")
-    }
-    if not inspected:
-        return view
-    filtered = [
-        row for row in view.get("evidence_summary", ())
-        if not (
-            row.get("active", True) and row.get("epoch_match") != "MISMATCH"
-            and (explicit := inspected.get(row["evidence_id"]))
-            and all(explicit.get(key) == value for key, value in row["fact"].items())
-        )
-    ]
-    return {**view, "evidence_summary": filtered}
 
 
 def _pick(row, *keys):
@@ -159,7 +108,7 @@ def _materials(current, view):
             ):
                 continue
             stream(item, source)
-        item.update(_pick(row, "evidence_id", "fact_locators"))
+        item.update(_pick(row, "evidence_id"))
     for row in current.pop("evidence_working_set", ()):
         data = stream(entry(row), row)
         part = _pick(row, "start_byte", "end_byte", "start_line", "text", "evidence_ref")
@@ -402,8 +351,6 @@ def project_case(tx, case_id, actor, history, snapshot, budget, *, capabilities,
     graph = cognition_view(state, lambda ref, _: topology_version(structure[ref])
                            if ref in structure else (material(tx, case_id, ref) or "").rsplit("@", 1)[-1] or None)
     output = project_workbench(pack.model_dump(mode="json", exclude_none=True))
-    if supported_views := network_view_hints(observations, epochs):
-        output.setdefault("authorized_investigation", {})["network_view_capabilities"] = supported_views
     output["cognition"] = graph
     refs = set()
     topology_pins = {ref: f"{ref}@{topology_version(basis)}" for ref, basis in structure.items()}
@@ -412,7 +359,7 @@ def project_case(tx, case_id, actor, history, snapshot, budget, *, capabilities,
             row["version_ref"] = pin
             refs.add(pin)
     for item in output["evidence_summary"]:
-        if item.get("fact") and (pin := material(tx, case_id, item["evidence_id"])):
+        if pin := material(tx, case_id, item["evidence_id"]):
             item["version_ref"] = pin
             refs.add(pin)
     refs.update(row["ref"] for row in graph["relations"])

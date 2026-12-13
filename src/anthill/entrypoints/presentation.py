@@ -18,7 +18,6 @@ r"""把已提交的结构化结果渲染为可读文本（Presenter）。
 
 from collections.abc import Mapping, Sequence
 
-from anthill.case.intent import derive_network_intents
 from anthill.ctbench.output import requested_destination, scoring_line
 from anthill.case.records import CaseStatus, OutputSpec, TaskContract
 from anthill.case.diagnosis import DiagnosisResult
@@ -93,7 +92,6 @@ def render_task_initialization(
     else:
         lines.append("reported context: (none)")
 
-    lines.extend(_intent_lines(task))
     lines.extend(_capability_transparency_lines(task, capabilities, network_context))
 
     lines.extend(
@@ -156,35 +154,6 @@ def _ref_line(ref: EndpointRef) -> str:
         scope = ", ".join(f"{key}={value}" for key, value in sorted(ref.scope.items()))
         return f"open:{ref.domain_type}({identity})" + (f" [{scope}]" if scope else "")
     return f"{ref.object_type.value if ref.object_type else 'UNRESOLVED'}({identity})"
-
-
-def _intent_lines(task: TaskContract) -> list[str]:
-    r"""渲染网络意图 $\widehat I_t$（$\eta$ 的分层投影）。
-
-    每条意图都标明层级与来源：用户报告恒为 `INFERRED`，绝不会显示成
-    `EXPLICIT`；来源与依据引用保留，读者能一路追回 $\eta$ 的原始陈述。
-    """
-    intents = derive_network_intents(task)
-    if not intents:
-        return ["network-intents (projected from reported context): (none)"]
-    lines = ["network-intents (reported or inferred, not authoritative design intent):"]
-    for item in intents:
-        scope = ", ".join(
-            f"{ref.object_type.value}({', '.join(ref.identity.values())})"
-            for ref in item.scope_refs
-        )
-        basis = ", ".join(item.basis_refs)
-        lines.append(
-            f"  - {item.intent_id} [{item.level.value}] [{item.origin.value}] "
-            f"{item.category.value}: {item.statement}"
-        )
-        if scope:
-            lines.append(f"    scope: {scope}")
-        if basis:
-            lines.append(f"    basis: {basis}")
-        if item.version is not None:
-            lines.append(f"    version: {item.version}")
-    return lines
 
 
 def _capability_transparency_lines(

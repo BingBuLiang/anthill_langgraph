@@ -22,7 +22,7 @@ $\operatorname{op}(c)=\operatorname{op}(req)=\operatorname{op}(obs)$ 由结构�
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, ClassVar
 
@@ -51,7 +51,6 @@ from anthill.network.capabilities import (
     CapabilityEvidenceDraft,
     CapabilityReadResult,
     CapabilityRegistry,
-    FactSummary,
 )
 from anthill.network.gateway import GatekeepingReadGateway
 
@@ -111,12 +110,6 @@ class _EchoCapability:
                 origin=EvidenceOrigin.OBSERVED_STATE,
             ),),
         )
-
-    def summarize_fact(
-        self, fact: Mapping[str, Any], *, limit: int, relevant: Collection[str] = ()
-    ) -> FactSummary:
-        return FactSummary(fields=dict(fact))
-
 
 class _NamelessCapability(_EchoCapability):
     r"""操作标识为空的“能力”：注册表必须在构造时就拒绝它。"""

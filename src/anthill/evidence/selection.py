@@ -8,12 +8,10 @@ from typing import Protocol
 
 from anthill.evidence.epochs import ContextEpochs, EpochMatch
 from anthill.evidence.status import ObservationStatus
-from anthill.network.errors import UnsupportedCapability
 from anthill.evidence.records import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.evidence.observation_records import ObservationRecord
 from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
-from anthill.network.capabilities import CapabilityRegistry, ReadCapability
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 
@@ -46,7 +44,6 @@ def _select_evidence(
     active: dict[str, EvidenceRecord],
     hints: set[str],
     source_refs: set[str],
-    capabilities: CapabilityRegistry,
     detail_ids: set[str] | None = None,
 ) -> list[EvidenceRecord]:
     records = [
@@ -55,7 +52,7 @@ def _select_evidence(
         if (
             record.evidence_id in source_refs
             or (detail_ids is not None and record.evidence_id in detail_ids)
-            or _evidence_matches(record, hints, capabilities)
+            or _evidence_matches(record, hints)
         )
     ]
     # An invalidated source remains useful for explaining provenance, but is marked inactive.
@@ -66,41 +63,17 @@ def _select_evidence(
     return records
 
 
-def _capability_for(
-    record: EvidenceRecord, capabilities: CapabilityRegistry
-) -> ReadCapability | None:
-    """按能力指纹找回产出该事实的能力；缺失或已下线时返回 `None`。
+def _evidence_matches(record: EvidenceRecord, hints: set[str]) -> bool:
+    """主体域命中即相关；原始回显按设备命中。
 
-    这里**不能**退化成“按 `subject_key` 前缀猜协议”或“按 `evidence_id` 后缀猜
-    能力”：那正是 T06 要从 Case 层移除的知识。找不到指纹就老实走安全摘要，
-    让缺失可见，而不是猜一个可能解释错字段的能力。
-    """
-    if record.capability is None:
-        return None
-    try:
-        return capabilities.get(record.capability)
-    except UnsupportedCapability:
-        return None
-
-
-def _evidence_matches(
-    record: EvidenceRecord, hints: set[str], capabilities: CapabilityRegistry
-) -> bool:
-    """主体域命中即相关；否则由能力声明该事实内部的额外匹配标识。
-
-    列表型事实（例如邻居清单）里的单个条目不是主体键的一部分，却可能是当前
-    关心的对象。哪些字段可以当匹配依据属于能力的知识，Case 层不解析 `fact`。
+    证据与当前焦点是否相关只看它自己的主体键（以及原始回显的设备），
+    不再按协议解析 `fact` 或依赖能力提供的额外匹配标识。
     """
     if hints & _normalized(_subject_parts(record.subject_key)):
         return True
     if record.fact.get("kind") == "raw_cli":
         return bool(hints & _normalized((record.fact.get("device"),)))
-    capability = _capability_for(record, capabilities)
-    if capability is None:
-        return False
-    # `limit=0` 表示只取匹配标识、不取展示条目，避免为了判断相关性而搬运列表。
-    summary = capability.summarize_fact(record.fact, limit=0, relevant=hints)
-    return bool(hints & _normalized(summary.match_tokens))
+    return False
 
 
 def _subject_parts(key: str) -> tuple[str, ...]:

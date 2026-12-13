@@ -7,10 +7,7 @@ from ipaddress import ip_address, ip_network
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Literal
 
-from pydantic import JsonValue
-
 from anthill.host.budget import BudgetLedger
-from anthill.case.intent import derive_network_intents
 from anthill.case.records import CaseRecord, TaskContract
 from anthill.network.object_ref import ObjectRef
 from anthill.workbench.views import (
@@ -42,9 +39,9 @@ from anthill.host.scopes import InvestigationScope
 from anthill.topology.details import RelationApplicability, TopologySupport
 from anthill.evidence.ledger import source_observation_ids
 from anthill.evidence.selection import (
-    ContextPackEvidence, _capability_for, _epoch_match, _evidence_matches, _normalized, _select_evidence,
+    ContextPackEvidence, _epoch_match, _evidence_matches, _normalized, _select_evidence,
 )
-from anthill.network.capabilities import CapabilityRegistry, capability_parameters
+from anthill.network.capabilities import CapabilityRegistry
 from anthill.topology.conflicts import _has_relation_conflict
 from anthill.topology.pool import TopologyPool
 from anthill.topology.query import (
@@ -56,8 +53,6 @@ from anthill.topology.query import (
 from anthill.network.inventory import AttestedInventory
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
-# P0-2 按需明细的条目上限：比默认 `limit` 更宽，但仍是有界投影，绝不整块塞进 Pack。
-EVIDENCE_DETAIL_LIMIT = 200
 _CONNECTION_RELATIONS = {
     "ROUTE_NEXT_HOP", "PHYSICAL_LINK", "NEIGHBOR_REPORTED", "REFERENCE_BINDING", "REPORTED_CONNECTIVITY",
 }
@@ -106,11 +101,8 @@ def build_context_pack(
     默认沿用活动范围和报告对象线索。调用方可指定确切对象线索来提取
     更窄的视图。已有版本、来源和覆盖声明原样保留；Epoch 匹配只用于提示时效。
 
-
-    **协议无关**：证据事实里哪些字段可见、列表怎么裁剪、哪些标识可用于相关性
-    匹配，全部由产出该事实的能力（`ReadCapability.summarize_fact`）决定。
-    本模块只按 `EvidenceRecord.capability` 分派，新增协议不需要改这里；
-    找不到能力时退化为不依赖协议的安全摘要。
+    **只投影定位与身份**：证据行给出 `evidence_id`、主体键、来源、覆盖、版本与
+    时效，不搬运事实内容。事实原文由已授权的证据访问工具按需读取。
     """
     if not scope.case_id == network_view.case_id == case.case_id:
         raise ContractViolation("CASE_MISMATCH: context pack inputs belong to different cases")
@@ -271,16 +263,16 @@ def build_context_pack(
     priority_facts = {ref: index for index, ref in enumerate(sorted(scoped_facts, key=fact_rank)[:max(1, limit // 2)])}
     source_refs.update(scoped_facts)
     # Give the new read a bounded window in the same evidence projection. Within
-    # that window prefer subject matches and the capability's related fact tokens.
+    # that window prefer evidence whose subject matches the current focus.
     relevant_read_refs = {
-        ref for ref in read_refs if _evidence_matches(active[ref], hints, capabilities)
+        ref for ref in read_refs if _evidence_matches(active[ref], hints)
     }
     recent_detail = set(sorted(
         read_refs, key=lambda ref: (ref not in relevant_read_refs, evidence_key(active[ref])),
     )[:max(1, limit // 2)])
     detail_ids.update(recent_detail)
     evidence = _select_evidence(
-        case.case_id, ledger, active, hints, source_refs, capabilities, detail_ids=detail_ids
+        case.case_id, ledger, active, hints, source_refs, detail_ids=detail_ids
     )
     evidence.sort(
         key=lambda record: (
@@ -292,7 +284,7 @@ def build_context_pack(
             record.evidence_id not in read_refs,
             record.evidence_id not in active,
             _epoch_match(record.version, target) is not EpochMatch.MATCH,
-            not _evidence_matches(record, hints, capabilities),
+            not _evidence_matches(record, hints),
             -(observation_by_ref[record.observation_id].collected_at.timestamp()
               if record.observation_id in observation_by_ref and observation_by_ref[record.observation_id].collected_at
               else 0),
@@ -305,16 +297,11 @@ def build_context_pack(
     lineage = _evidence_lineage(tuple(active.values())) if scoped_operations is None else EvidenceLineage()
     shared_source_counts = _shared_source_counts(tuple(active.values()))
     visible_evidence = tuple(
-        _summarize_evidence(
+        _evidence_summary(
             record,
-            capabilities=capabilities,
             active=record.evidence_id in active,
             target=target,
-            hints=hints,
-            limit=limit,
             shared_source_count=shared_source_counts.get(record.observation_id, 1),
-            extended_fact=record.evidence_id in detail_ids,
-            include_scoping_fact=record.evidence_id in scoped_facts,
         )
         for record in evidence[: selection.evidence_max_items or limit]
     )
@@ -434,7 +421,6 @@ def build_context_pack(
                                    for row in group.rows) for group in projection.edges) - len(relations)
                            if research_topology else len(selected_groups) - len(relations)),
         ),
-        network_intents=derive_network_intents(task) if scoped_operations is None else (),
         evidence_summary=visible_evidence,
         evidence_lineage=lineage,
         omitted_evidence=len(evidence) - len(visible_evidence),
@@ -442,7 +428,6 @@ def build_context_pack(
             CapabilitySummary(
                 operation=capability.operation,
                 required_parameters=capability.required_parameters,
-                parameters=capability_parameters(capability),
             )
             for capability in (capabilities.get(name) for name in sorted(allowed_operations))
         ),
@@ -583,48 +568,20 @@ def _observation_key(row: ObservationRecord) -> tuple:
     )
 
 
-def _summarize_evidence(
+def _evidence_summary(
     record: EvidenceRecord,
     *,
-    capabilities: CapabilityRegistry,
     active: bool,
     target: ContextEpochs,
-    hints: set[str],
-    limit: int,
     shared_source_count: int = 1,
-    extended_fact: bool = False,
-    include_scoping_fact: bool = False,
 ) -> EvidenceSummary:
-    """由产出该事实的能力决定显示哪些字段，并按条目上限裁剪。
+    """投影证据身份、来源、覆盖、版本与时效，不搬运事实内容本身。
 
-    没有能力指纹（旧记录）或能力已不在注册表里时，退化为**不依赖协议**的安全摘要：
-    保留类型、主体、来源、覆盖、版本与引用，不展示任何 `fact` 字段，
-    但把未展示的条目数如实记进 `omitted_fact_items`。
-    原始回显由调用方在授权和预算允许时单独投影，不在此处读取归档。
-
-    `extended_fact` 只调整已提交结构化事实的条目上限，用于呈现完整的配置事实。
-    原始回显的确认交付及当前范围由接收方的 Workbench 在发送时投影。
-
-    `shared_source_count` 是 P2-1 谱系去重视图：本 Case 里与该证据共享同一
-    源观测的证据条数（`>=1`），由 `_shared_source_counts` 在全量活跃证据上算好
-    传入，不随可见子集的裁剪变化。
+    事实原文属于权威 `EvidenceRecord`，需要明细时由已授权的证据访问工具读取；
+    此处只给出定位与可审计身份。`shared_source_count` 是 P2-1 谱系去重视图：
+    本 Case 里与该证据共享同一源观测的证据条数（`>=1`），由
+    `_shared_source_counts` 在全量活跃证据上算好传入，不随可见子集的裁剪变化。
     """
-    capability = _capability_for(record, capabilities)
-    fact: dict[str, JsonValue] = {}
-    omitted = len(record.fact)
-    if include_scoping_fact and record.fact.get("kind") == VRP_TOPOLOGY_FACT:
-        fact = dict(record.fact)
-        omitted = 0
-    elif capability is not None:
-        effective_limit = EVIDENCE_DETAIL_LIMIT if extended_fact else limit
-        summary = capability.summarize_fact(
-            record.fact, limit=effective_limit, relevant=hints
-        )
-        fact = dict(summary.fields)
-        omitted = summary.omitted
-    elif record.fact.get("kind") == "raw_cli":
-        fact = {key: value for key, value in record.fact.items() if key != "raw_output_refs"}
-        omitted -= len(fact)
     return EvidenceSummary(
         evidence_id=record.evidence_id,
         observation_id=record.observation_id,
@@ -636,8 +593,6 @@ def _summarize_evidence(
         active=active,
         parser_version=record.parser_version,
         semantic_model_version=record.semantic_model_version,
-        fact=fact,
-        omitted_fact_items=omitted,
         shared_source_evidence_count=max(1, shared_source_count),
     )
 
@@ -709,7 +664,7 @@ def _evidence_lineage(records: Sequence[EvidenceRecord]) -> EvidenceLineage:
 def with_investigation_view(
     result: ContextPack, *, task: TaskContract, scope: InvestigationScope, limit: int,
     readable: frozenset[str], inventory: AttestedInventory, per_device_platform: Mapping[str, str],
-    supported: frozenset[str] | None, network_views: list[dict[str, JsonValue]],
+    supported: frozenset[str] | None,
     boundary: Collection[str] | None, devices: Collection[str],
     scoped_read_operations: dict[str, list[str]] | None,
 ) -> ContextPack:
@@ -753,7 +708,6 @@ def with_investigation_view(
                 if name in visible_devices and task.can_read(name)
             },
             "authorized_investigation": {
-                "network_view_capabilities": network_views,
                 "readable_devices": sorted(
                     task.readable_devices - task.denied_read_devices
                 ),
@@ -777,7 +731,6 @@ def with_investigation_view(
                 "network_read_operations_by_device": scoped_read_operations or {},
                 "seeds": sorted({item.upper() for item in devices}.intersection(boundary)),
                 "footprint": sorted(scope.observation_targets.intersection(boundary)),
-                "network_view_capabilities": network_views,
             },
         }
     )

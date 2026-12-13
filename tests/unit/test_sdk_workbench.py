@@ -5,22 +5,20 @@ import json
 from anthill.workbench.projection import project_request, project_workbench
 
 
-def test_current_workbench_keeps_fact_not_its_archive_payload():
+def test_current_workbench_keeps_evidence_identity_without_archive_payload():
     projected = project_workbench({
         "evidence_lineage": "private",
         "observation_summary": [{"observation_id": "o:1", "epochs": {"state": "private"}}],
         "evidence_summary": [
-            {"observation_id": "o:1", "evidence_id": "raw:1", "fact": {
-                "kind": "raw_cli", "archive_digest": "hidden",
-            }},
-            {"observation_id": "o:1", "evidence_id": "derived:1", "fact": {"state": "ready"}},
+            {"observation_id": "o:1", "evidence_id": "raw:1", "subject_key": "s:1"},
+            {"observation_id": "o:1", "evidence_id": "derived:1", "subject_key": "s:2"},
         ],
     })
     assert "evidence_lineage" not in projected and "private" not in str(projected)
     [source] = projected["observation_summary"]
-    [fact] = projected["evidence_summary"]
-    assert source["evidence_id"] == "raw:1" and "hidden" not in str(source)
-    assert fact["evidence_id"] == "derived:1" and fact["fact"] == {"state": "ready"}
+    assert "epochs" not in source
+    assert [row["evidence_id"] for row in projected["evidence_summary"]] == ["raw:1", "derived:1"]
+    assert all("fact" not in row for row in projected["evidence_summary"])
 
 
 def test_partial_and_folded_streams_and_route_context():

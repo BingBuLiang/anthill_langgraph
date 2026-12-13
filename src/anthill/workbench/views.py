@@ -14,7 +14,6 @@ from anthill.evidence.status import EvidenceOrigin, ObservationStatus
 from anthill.host.resources import BudgetResource
 from anthill.host.scopes import ScopeReadiness
 from anthill.knowledge.skill_material import KnowledgeSlice, SkillCatalogEntry, SkillLoadFeedback
-from anthill.network.intent import NetworkIntent
 from anthill.reasoning.records import Hypothesis
 from anthill.topology.details import TopologyEdgeDetail
 from anthill.topology.relations import ReferenceAssociations, TopologyNode
@@ -77,8 +76,6 @@ class EvidenceSummary(StrictModel):
     active: bool
     parser_version: str
     semantic_model_version: str | None
-    fact: dict[str, JsonValue]
-    omitted_fact_items: int = 0
     shared_source_evidence_count: int = 1
     """同一源观测派生的证据数量。"""
 
@@ -108,7 +105,6 @@ class CapabilitySummary(StrictModel):
 
     operation: str
     required_parameters: tuple[str, ...]
-    parameters: dict[str, JsonValue] | None = None
 
 
 class PackCapabilityTransparency(StrictModel):
@@ -156,8 +152,6 @@ class ContextPack(StrictModel):
     investigation_scope: PackScope
     target_epochs: ContextEpochs
     topology: PackTopology
-    network_intents: tuple[NetworkIntent, ...] = ()
-    """用户报告与 Agent 推断不能升级为显式意图。"""
     evidence_summary: tuple[EvidenceSummary, ...]
     evidence_lineage: EvidenceLineage = EvidenceLineage()
     """同源证据只计一次采样。"""

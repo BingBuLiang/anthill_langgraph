@@ -37,7 +37,6 @@ def context(*, evidence=False, operations=None):
             ),
             epoch_match=EpochMatch.MATCH, active=True,
             parser_version="test", semantic_model_version="test",
-            fact={"peers": [{"peer": "192.0.2.2", "state": "Established"}]},
         ),)
     return ContextPack(
         case_id="case:controlled", diagnosis_goal=DiagnosisGoal.single_symptom("route unavailable"),

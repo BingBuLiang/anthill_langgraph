@@ -54,8 +54,7 @@ JSON 保留结构、属性和来源引用，不包含原始命令回显。SVG �
     │   ├── gateway.py                    # 只读请求准入与网关
     │   ├── objects.py                    # 网络对象的类型及规范身份
     │   ├── capabilities.py               # 查询能力、参数及回显解释
-    │   ├── frr.py                        # FRR 命令模板和回显解析
-    │   └── lab_smoke.py                  # 实验连接和只读查询冒烟入口
+    │   └── frr.py                        # FRR 命令模板和回显解析
     └── ctbench/                          # CTBench 任务、HTTP 客户端与静态回放会话
 ```
 
@@ -134,12 +133,8 @@ containerlab deploy -t configs/containerlab/ebgp-evidence-p0/topology_f1.clab.ym
 test -f .env || cp .env.example .env
 # 编辑 .env：实验名、endpoint、可选的 Engine ID
 
-# 3. 只读冒烟：核对 Engine / 实验名 / 节点清单
-uv run python -m anthill.network.lab_smoke
-
-# 4. 读取 BGP 邻居摘要（可选）
-uv run python -m anthill.network.lab_smoke --summary
-uv run python -m anthill.network.lab_smoke --device CE --route 10.10.10.0/24
+# 3. 真实实验接入验收（只发现与只读查询，不部署不改拓扑）
+ANTHILL_LIVE_LAB=1 uv run pytest tests/e2e/test_live_containerlab.py -q
 ```
 
 ### `.env` 与代码的对应关系

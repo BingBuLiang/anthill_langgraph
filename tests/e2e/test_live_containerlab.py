@@ -4,9 +4,6 @@ r"""真实实验的可选验收测试。
 运行的实验时才执行。它**不会部署或修改拓扑**，只做发现与只读查询。
 
     ANTHILL_LIVE_LAB=1 uv run pytest tests/e2e/test_live_containerlab.py -q
-
-若失败，先运行 ``python -m anthill.network.lab_smoke`` 定位是 Engine、实验名、
-容器状态还是 FRR 回显格式的问题。
 """
 
 import os
