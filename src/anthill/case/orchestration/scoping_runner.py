@@ -25,7 +25,7 @@ from anthill.communication.scoping import (
     screen_initial_handoff,
 )
 from anthill.workbench.scoping import initial_handoff_refs, scoping_focus, scoping_model_input
-from anthill.host.scoping_budget import ScopingLimits, scoping_availability, scoping_usage
+from anthill.host.scoping_budget import ScopingLimits, parent_call_capacity, scoping_availability, scoping_usage
 from anthill.communication.delivery import combine_source_proofs
 from anthill.host import history_authority
 from anthill.host.history_authority import bind_disclosed_sources
@@ -187,16 +187,10 @@ class ScopingRunner:
         authorize()
         if min(session.read_seconds(), host.remaining_seconds(assignment)) <= 0:
             raise BudgetExceeded("DISCOVER_PARENT_DEADLINE")
-        reserve = max(1, dict(self.delegated_limits.parent_reserve).get(BudgetResource.LLM_CALL, 0))
-        role_limit = getattr(self.model, "role_call_limit", lambda _: None)
-        parent_provider = role_limit("diagnosis.verifier")
-        child_provider = role_limit(SCOPING_ROLE)
-        if (
-            (left := host.remaining_budget(assignment).get(BudgetResource.LLM_CALL.value, 0)) is not None
-            and left <= reserve
-            or (parent_provider is not None and parent_provider <= 1)
-            or child_provider == 0
-        ):
+        if parent_call_capacity(
+            host.remaining_budget(assignment).get(BudgetResource.LLM_CALL.value, 0),
+            limits=self.delegated_limits, role_limit=getattr(self.model, "role_call_limit", lambda _: None),
+        ) == 0:
             raise BudgetExceeded("DISCOVER_PARENT_DECISION_UNAVAILABLE")
         action = CommunicationAction(invocation=parent_call[0], call_id=parent_call[1])
         sender = AgentEndpoint(role="diagnosis.verifier")

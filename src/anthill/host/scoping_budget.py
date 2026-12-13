@@ -98,6 +98,21 @@ def scoping_usage(
     return {resource.value: amount for resource, amount in case.used.items()}
 
 
+def parent_call_capacity(
+    balance: int | None, *, limits: ScopingLimits, role_limit: Callable[[str], int | None],
+) -> int | None:
+    """Nested calls spend the existing lease, leaving at least one real HVA decision."""
+    capacities = []
+    if balance is not None:
+        reserve = max(1, dict(limits.parent_reserve).get(BudgetResource.LLM_CALL, 0))
+        capacities.append(balance - reserve)
+    if (parent := role_limit("diagnosis.verifier")) is not None:
+        capacities.append(parent - 1)
+    if (child := role_limit(SCOPING_ROLE)) is not None:
+        capacities.append(child)
+    return max(0, min(capacities)) if capacities else None
+
+
 def scoping_availability(
     resource: BudgetResource, *, case: BudgetLedger, limits: ScopingLimits,
     initial_usage: Mapping[str, int], parent: tuple[VerificationAssignment, VerificationHost] | None,
@@ -116,25 +131,16 @@ def scoping_availability(
         if case_available is not None:
             case_available += (reserved or 0) - parent_used
         parent_balance = host.remaining_budget(assignment).get(resource.value, 0)
-        if parent_balance is not None:
-            reserve = dict(limits.parent_reserve).get(resource, 0)
-            if resource is BudgetResource.LLM_CALL:
-                reserve = max(1, reserve)
-            parent_available = parent_balance - reserve
+        if resource is BudgetResource.LLM_CALL:
+            parent_available = parent_call_capacity(parent_balance, limits=limits, role_limit=role_limit)
+        elif parent_balance is not None:
+            parent_available = parent_balance - dict(limits.parent_reserve).get(resource, 0)
     case_reserve = 0 if parent or scoping_only else dict(limits.case_reserve).get(resource, 0)
     available = None if case_available is None else case_available - case_reserve
     if parent_available is not None:
         available = parent_available if available is None else min(available, parent_available)
-    if resource is BudgetResource.LLM_CALL:
-        if parent:
-            # remaining_calls() reports the unreserved Case balance. A
-            # nested call is charged to the already-reserved parent lease,
-            # so use that balance above plus any real provider role caps.
-            if (parent_provider := role_limit("diagnosis.verifier")) is not None:
-                available = parent_provider - 1 if available is None else min(available, parent_provider - 1)
-            if (child_provider := role_limit(SCOPING_ROLE)) is not None:
-                available = child_provider if available is None else min(available, child_provider)
-        elif (backend := model_calls_remaining()) is not None:
+    if resource is BudgetResource.LLM_CALL and not parent:
+        if (backend := model_calls_remaining()) is not None:
             available = backend if available is None else min(available, backend)
     local = {
         BudgetResource.NETWORK_READ: limits.max_reads,
