@@ -25,9 +25,22 @@ async def test_exact_scope_prompt_and_independent_action_order(tmp_path, monkeyp
     async def provider(body, ctx):
         turns.append(ctx)
         assert body["messages"][0] == {"role": "system", "content": prompt}
-        assert not any(message["role"] in {"assistant", "tool"} for message in body["messages"])
+        roles = [message["role"] for message in body["messages"]]
+        if len(turns) == 1:
+            assert roles == ["system", "user"]
+        if len(turns) == 2:
+            assert roles == ["system", "assistant", "tool", "tool", "user"]
+            assistant, *results = body["messages"][1:-1]
+            assert [call["id"] for call in assistant["tool_calls"]] == [
+                result["tool_call_id"] for result in results
+            ]
         schemas = {row["function"]["name"]: row["function"] for row in body["tools"]}
         assert {"read_cli", "query_topology", "assert_structure", "handoff"} <= schemas.keys()
+        named = {"read_cli", "read_network", "query_topology", "inspect_evidence", "restore_evidence", "assert_structure"}
+        assert all(schemas[name]["description"] for name in named if name in schemas)
+        assert "Empty results do not prove absence" in schemas["query_topology"]["description"]
+        assert "basis_refs" in schemas["assert_structure"]["description"]
+        assert "why it matters" in schemas["read_cli"]["parameters"]["properties"]["purpose"]["description"]
         assert set(schemas["handoff"]["parameters"]["properties"]) == {
             "receiver", "content", "references",
         }

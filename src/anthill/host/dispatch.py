@@ -16,6 +16,25 @@ from anthill.host.native_tools import native_action
 from anthill.host.validation import validation_detail
 
 
+_PUBLIC_PERMISSION_GUIDANCE = {
+    "ARCHIVE_CURSOR_INVALID": "Restart the search or use the cursor returned for the same query.",
+    "ARCHIVE_SOURCE_STALE": "Obtain current authorized evidence before restoring this text.",
+    "ARCHIVE_SOURCE_UNAVAILABLE": "Use another authorized observation or obtain current evidence.",
+    "ARCHIVE_TEXT_DISABLED": "Raw archive text is unavailable; use authorized structured evidence.",
+    "DEVICE_OUTSIDE_SCOPE": "Choose a device in readable_devices and an authorized operation.",
+    "EVIDENCE_UNAVAILABLE": "Use a current evidence reference available to you.",
+    "EXCERPT_REQUIRES_AUTHORIZED_ARCHIVE": (
+        "inspect_evidence does not accept Span references. If the text is no longer visible, "
+        "use restore_evidence with the authorized observation_id and its byte_range or line selector."
+    ),
+    "RECALL_CURSOR_INVALID": "Restart recall or use the cursor returned for the same target.",
+    "RECALL_UNAVAILABLE": "Use a current authorized record and the matching target kind.",
+    "TOPOLOGY_CURSOR_STALE": "Restart the topology query against the current view.",
+    "TOPOLOGY_DEVICE_OUTSIDE_SCOPE": "Choose a device in readable_devices.",
+    "USE_READ_CLI": "For CLI reads, use read_cli with device, command, and purpose.",
+}
+
+
 def start(tx, case_id, root, roles, authorize, limits, quotas, *, budget=None):
     """Bind the existing Case and its authorized execution ledger once."""
     case = tx.get(case_id)
@@ -223,8 +242,12 @@ def dispatch(
         }
     except ModelCallFailed:
         feedback = {"outcome": "REJECTED", "reason_code": "INVALID_ACTION"}
-    except PermissionDenied:
-        feedback = {"outcome": "REJECTED", "reason_code": "POLICY_DENIED"}
+    except PermissionDenied as error:
+        code = str(error)
+        guidance = _PUBLIC_PERMISSION_GUIDANCE.get(code)
+        feedback = {"outcome": "REJECTED", "reason_code": code if guidance else "POLICY_DENIED"}
+        if guidance:
+            feedback["guidance"] = guidance
     except BudgetExceeded:
         feedback = {"outcome": "REJECTED", "reason_code": "BUDGET_EXHAUSTED"}
     except ContractViolation as error:

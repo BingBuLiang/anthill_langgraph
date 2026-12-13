@@ -6,6 +6,12 @@ from anthill.network.reads import ReadScope
 from anthill.reasoning.records import Text
 
 
+_READ_PURPOSE = (
+    "State what you intend to learn or clarify through this action and why it matters "
+    "to the current investigation. Do not merely describe the operation being performed."
+)
+
+
 class DiagnosisReadProposal(StrictModel):
     """Model-facing query and purpose. The Host supplies ReadRequest identity."""
 
@@ -13,7 +19,7 @@ class DiagnosisReadProposal(StrictModel):
     operation: Text
     scope: ReadScope = ReadScope()
     args: dict[str, JsonValue] = Field(default_factory=dict, max_length=16)
-    purpose: Text
+    purpose: Text = Field(description=_READ_PURPOSE)
     refresh_reason: Text | None = None
     hypothesis_refs: tuple[Text, ...] = Field(default=(), max_length=4)
     evidence_refs: tuple[Text, ...] = Field(default=(), max_length=12)
@@ -30,7 +36,7 @@ class CliReadProposal(StrictModel):
 
     device: Text
     command: Text
-    purpose: Text
+    purpose: Text = Field(description=_READ_PURPOSE)
     refresh_reason: Text | None = None
     hypothesis_refs: tuple[Text, ...] = Field(default=(), max_length=4)
 

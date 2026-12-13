@@ -76,12 +76,12 @@ from anthill.topology.updates import (
 from anthill.topology.versions import topology_rows, topology_version
 
 
-def _tool(name, model, callback, *, external=False, menu_model=None):
+def _tool(name, model, callback, description, *, external=False, menu_model=None):
     parser = TypeAdapter(model)
     def bind(tx, case_id, actor, args):
         return callback(tx, case_id, actor, parser.validate_python(args))
     wire = {"type": "function", "function": {
-        "name": name, "parameters": compact_schema(
+        "name": name, "description": description, "parameters": compact_schema(
             TypeAdapter(menu_model).json_schema() if menu_model else parser.json_schema(),
             description_limit=200,
         ),
@@ -229,31 +229,50 @@ def runtime_hooks(
     def snapshot(tx, case_id):
         return topology_snapshot(tx, case_id, store, epochs, capabilities, allow_model_raw_output)
 
-    def native_history(tx, case_id, actor, history, structure):
+    def native_history(tx, case_id, actor, history, structure, resident):
         from anthill.host.native_tools import tool_result
 
-        messages, replayed = [], {}
+        messages, replayed, material_refs = [], {}, set()
         for reply, events in history:
             calls = reply.get("tool_calls", ())
-            if not events or len(calls) != len(events):
+            if not calls and not reply.get("content"):
                 continue
             messages.append(reply)
-            for call, event in zip(calls, events, strict=True):
-                safe = _feedback_current(event, material, tx, case_id, structure)
-                if event["name"] == "list_commands" and "result" in event:
-                    row = event["result"]
-                    safe = set(row["commands"]) <= set(catalog(tx, case_id, actor, row["device"]))
-                value = _project_feedback(event) if safe else {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
+            by_ordinal = {event["ordinal"]: event for event in events}
+            for ordinal, call in enumerate(calls):
+                event = by_ordinal.get(ordinal)
+                if event is None:
+                    value = {"status": "HISTORICAL_OUTCOME_UNAVAILABLE"}
+                else:
+                    safe = _feedback_current(event, material, tx, case_id, structure)
+                    if event["name"] == "list_commands" and "result" in event:
+                        row = event["result"]
+                        try:
+                            safe = set(row["commands"]) <= set(catalog(tx, case_id, actor, row["device"]))
+                        except DomainError:
+                            safe = False
+                    value = _project_feedback(event) if safe else {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
+                    if safe:
+                        replayed[event["turn"], ordinal] = call["id"]
+                        result = value.get("result")
+                        if (event["name"] in {"restore_evidence", "read_cli"}
+                                and isinstance(result, dict)
+                                and isinstance(text := result.get("text"), str)
+                                and (pin := result.get("material_ref"))):
+                            material_refs.add(pin)
+                            if resident.get(pin) == text:
+                                value = {**value, "result": {
+                                    **{key: val for key, val in result.items() if key != "text"},
+                                    "text_in_workbench": True,
+                                }}
                 messages.append(tool_result(call["id"], value))
-                if safe:
-                    replayed[event["turn"], event["ordinal"]] = call["id"]
-        return messages, replayed
+        return messages, replayed, material_refs
 
     def project(tx, case_id, actor, history):
         view = snapshot(tx, case_id)
         structure = view[3].citation_basis()
         topology_pins = {ref: f"{ref}@{topology_version(basis)}" for ref, basis in structure.items()}
-        output, refs, replayed = {}, set(), {}
+        output, refs = {}, set()
         if workbench_enabled:
             from anthill.workbench.projection import project_case
             _, budget = tx.budget(case_id)
@@ -263,16 +282,15 @@ def runtime_hooks(
                 capabilities=capabilities, epochs=epochs,
                 store=store, material=material, allow_raw=allow_model_raw_output,
             )
-        else:
-            output["native_history"], replayed = native_history(tx, case_id, actor, history, structure)
-            refs.update(
-                result["material_ref"]
-                for _, events in history for event in events
-                if (event["turn"], event["ordinal"]) in replayed
-                and event["name"] in {"restore_evidence", "read_cli"}
-                and isinstance(result := event.get("result"), dict)
-                and "text" in result and "material_ref" in result
-            )
+        resident = {
+            window["evidence_ref"]: window["text"]
+            for window in output.get("evidence_working_set", ())
+            if "evidence_ref" in window and "text" in window
+        }
+        output["native_history"], replayed, history_refs = native_history(
+            tx, case_id, actor, history, structure, resident,
+        )
+        refs.update(history_refs)
         output["source_revision"] = _source_revision(tx, case_id)
         _, limits = tx.execution(case_id)
         pending = tx.pending(case_id, actor)[:limits.get("inbox_capacity")]
@@ -313,12 +331,20 @@ def runtime_hooks(
                 allowed = catalog(tx, case_id, actor, result["device"])
                 if not set(result["commands"]).issubset(allowed):
                     raise PermissionDenied("REPLAY_CATALOG_AUTHORITY_CHANGED")
-        output["feedback"] = [
-            {**{key: value for key, value in event.items() if key not in {"result", "detail"}},
-             "native_tool_call_id": replayed[event["turn"], event["ordinal"]]}
-            if (event["turn"], event["ordinal"]) in replayed else event
-            for event in feedback
-        ]
+        output["feedback"] = []
+        for event in feedback:
+            call_id = replayed.get((event["turn"], event["ordinal"]))
+            if call_id is None:
+                output["feedback"].append(event)
+                continue
+            if not workbench_enabled:
+                entry = {key: value for key, value in event.items() if key not in {"result", "detail"}}
+            else:
+                entry = dict(event)
+                if (event["name"] in {"read_cli", "restore_evidence"}
+                        and isinstance(result := entry.get("result"), dict) and "text" in result):
+                    entry["result"] = {key: value for key, value in result.items() if key != "text"}
+            output["feedback"].append({**entry, "native_tool_call_id": call_id})
         for event in feedback:
             result = event.get("result")
             if isinstance(result, dict) and "material_ref" in result:
@@ -345,6 +371,9 @@ def runtime_hooks(
 
     def inspect(tx, case_id, actor, args):
         ref = args["ref"]
+        if ref.startswith("span:"):
+            # This is a type error, regardless of whether the supplied Span exists.
+            raise PermissionDenied("EXCERPT_REQUIRES_AUTHORIZED_ARCHIVE")
         if not (pin := material(tx, case_id, ref)):
             raise PermissionDenied("EVIDENCE_UNAVAILABLE")
         row, _, span = evidence_source(tx, case_id, pin, epochs=epochs)
@@ -1056,35 +1085,80 @@ def runtime_hooks(
         )
 
     tools = dict([
-        _named("inspect_evidence", {"type": "object", "properties": {"ref": {"type": "string"}},
-                                   "required": ["ref"], "additionalProperties": False}, inspect),
-        ("list_commands", _tool("list_commands", ListCommands, list_commands)),
-        ("query_topology", _tool("query_topology", QueryTopologyAction, query_structure)),
-        ("propose_hypotheses", _tool("propose_hypotheses", ProposeHypotheses, write_cognition)),
-        ("revise_hypothesis", _tool("revise_hypothesis", ReviseHypothesis, write_cognition)),
-        ("submit_claims", _tool("submit_claims", SubmitClaims, write_cognition)),
+        _named("inspect_evidence", {
+            "type": "object", "properties": {"ref": {
+                "type": "string", "description": "Known normalized evidence ID, not a span or observation ID.",
+            }}, "required": ["ref"], "additionalProperties": False,
+        }, inspect, "Inspect a normalized fact. For missing span text use restore_evidence with its observation ID."),
+        ("list_commands", _tool(
+            "list_commands", ListCommands, list_commands,
+            "List exact static replay commands for one authorized device without reading it.",
+        )),
+        ("query_topology", _tool(
+            "query_topology", QueryTopologyAction, query_structure,
+            "Query current accessible topology knowledge, not the network itself. Empty results do not prove "
+            "absence. FIND_PATH returns candidates, not proof of forwarding.",
+        )),
+        ("propose_hypotheses", _tool(
+            "propose_hypotheses", ProposeHypotheses, write_cognition,
+            "Record candidate causal mechanisms and their available supporting references.",
+        )),
+        ("revise_hypothesis", _tool(
+            "revise_hypothesis", ReviseHypothesis, write_cognition,
+            "Revise a committed hypothesis by its Host-issued hyp: ID.",
+        )),
+        ("submit_claims", _tool(
+            "submit_claims", SubmitClaims, write_cognition,
+            "Record claims or relations and the delivered sources that support them.",
+        )),
         ("evaluate_independently", _tool(
             "evaluate_independently", EvaluateIndependently, evaluate_independently,
+            "Record an independent evaluation for an exact requested version. Cite the evaluation in the "
+            "REPORT for that request.",
         )),
-        ("propose_result", _tool("propose_result", TerminalAction, propose_result)),
+        ("propose_result", _tool(
+            "propose_result", TerminalAction, propose_result,
+            "Propose a complete or partial diagnosis or abstention. This does not finish the case.",
+        )),
         ("assert_structure", _tool(
             "assert_structure", ScopingStructuralAssertions | DirectedRemovals, assert_structure,
+            "Add missing structure supported by delivered sources. Name a device, visible node or network "
+            "object and cite its basis_refs. For a link supply both relation and target.",
             menu_model=StructuralAssertionArguments,
         )),
-        ("load_skill", _tool("load_skill", SkillLoadProposal, load_skill)),
-        ("read_network", _tool("read_network", DiagnosisReadProposal, prepare_read, external=True)),
-        ("recall", _tool("recall", RecallEvidenceAction, recall)),
-        ("search_evidence", _tool("search_evidence", SearchEvidenceAction, search_archive, external=True)),
-        ("restore_evidence", _tool(
-            "restore_evidence", ReadEvidenceAction, restore, external=True,
+        ("load_skill", _tool(
+            "load_skill", SkillLoadProposal, load_skill,
+            "Discover a relevant skill or load a skill by ID and optional section.",
         )),
-        ("read_cli", _tool("read_cli", CliReadProposal, prepare_read, external=True)),
+        ("read_network", _tool(
+            "read_network", DiagnosisReadProposal, prepare_read,
+            "Read an authorized structured network operation. For a CLI command use read_cli.", external=True,
+        )),
+        ("recall", _tool(
+            "recall", RecallEvidenceAction, recall,
+            "Revisit an authorized record or earlier interaction without reading a device.",
+        )),
+        ("search_evidence", _tool(
+            "search_evidence", SearchEvidenceAction, search_archive,
+            "Find literal text in known archives. Matches locate text but do not deliver it.", external=True,
+        )),
+        ("restore_evidence", _tool(
+            "restore_evidence", ReadEvidenceAction, restore,
+            "Restore only missing text from one known archived observation. Supply its observation ID, not "
+            "a span ID. ALREADY_VISIBLE refers to existing text and adds no evidence.", external=True,
+        )),
+        ("read_cli", _tool(
+            "read_cli", CliReadProposal, prepare_read,
+            "Run an authorized read-only CLI command. The result may include the first text window.", external=True,
+        )),
     ])
     return {"tools": tools, "authorize": authorize, "resolve": resolve, "project": project}
 
 
-def _named(name, schema, callback):
-    return name, ({"type": "function", "function": {"name": name, "parameters": schema}}, callback)
+def _named(name, schema, callback, description):
+    return name, ({"type": "function", "function": {
+        "name": name, "description": description, "parameters": schema,
+    }}, callback)
 
 
 def _assertion_feedback(receipt):
