@@ -12,6 +12,7 @@ from pydantic import JsonValue, ValidationError
 
 from anthill.evidence.receipts import delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref
 from anthill.evidence.coverage import unread_handoffs
+from anthill.evidence.disclosure import require_scoping_cues
 from anthill.communication.messages import AgentEndpoint, RequestEnvelope, communication_message_id, root_task_ref
 from anthill.contracts.scopes import InvestigationTarget
 from anthill.communication.messages import VerificationPurpose
@@ -540,8 +541,10 @@ class TurnAdmissionService:
                 if isinstance(action, DelegateScopingAction):
                     if not tool_call or session.general_endpoint is None or session.store is None:
                         raise ContractViolation("SCOPING_REQUEST_REQUIRES_NATIVE_AUTHORITY")
-                    self.scoping.require_request_sources(
-                        action, session.general_disclosures, self.scoping.delegation_source_allowed,
+                    require_scoping_cues(
+                        action.context_cues, disclosed=session.general_disclosures,
+                        permits=self.scoping.delegation_source_allowed, rows=session.committed_observations,
+                        ledger=session.ledger, epochs=session.epochs,
                     )
                     if session.read_seconds() <= 0:
                         raise ContractViolation("SCOPING_DEADLINE")
