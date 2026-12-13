@@ -1,7 +1,9 @@
 """Per-role interaction facts backed by the existing turn, event and message journal."""
 
 from hashlib import sha256
-from json import loads
+from json import dumps, loads
+
+from anthill.communication.messages import PARAMETERS
 
 
 def material_delivered(tx, case_id, actor):
@@ -33,6 +35,87 @@ def delivered_requests(tx, case_id, actor):
     return {
         event["message_id"] for _, event in tx.confirmed(case_id, actor)
         if "message_id" in event and tx.message(case_id, event["message_id"])["primitive"] == "REQUEST"
+    }
+
+
+def repetition_feedback(history, basis, previous_basis, *, role, is_owner, has_request):
+    """Compare the latest three consecutive actions within one unchanged invocation basis."""
+    recent = []
+    for reply, events in reversed(history):
+        calls = reply.get("tool_calls", ())
+        if len(calls) != len(events):
+            break  # The result of an interrupted call is unknown.
+        recent.extend(reversed(tuple(zip(calls, events, strict=True))))
+        if len(recent) >= 3:
+            break
+    if len(recent) < 3:
+        return None
+    recent = recent[:3]
+    if any(previous_basis(turn) != basis for turn in {row["turn"] for _, row in recent}):
+        return None
+
+    def fingerprint(call, action):
+        fn = call["function"]
+        name = fn["name"]
+        if name in PARAMETERS or name != action["name"]:
+            return None
+        try:
+            args = loads(fn["arguments"])
+        except (TypeError, ValueError):
+            # Repeating the identical malformed request is still a repeat.
+            args = fn["arguments"]
+        if isinstance(args, dict):
+            if name in {"read_cli", "read_network"}:
+                args = {key: value for key, value in args.items() if key not in {"purpose", "refresh_reason"}}
+            if name in {"restore_evidence", "search_evidence", "query_topology", "recall"}:
+                default_operation = {"restore_evidence": "restore", "search_evidence": "search"}.get(name, name)
+                if args.get("operation") == default_operation:
+                    args.pop("operation")  # The selected tool already fixes this value.
+                args = {key: value for key, value in args.items() if value is not None}
+                if name in {"restore_evidence", "search_evidence"} and args.get("stream") == "stdout":
+                    args.pop("stream")
+                if name == "restore_evidence":
+                    for key in ("before", "after"):
+                        if args.get(key) == 0:
+                            args.pop(key)
+        result = action.get("result")
+        if name == "restore_evidence" and isinstance(result, dict) and result.get("material_ref"):
+            # A replay and ALREADY_VISIBLE are the same version/range, not new evidence.
+            result = tuple(result.get(key) for key in (
+                "material_ref", "observation_id", "stream", "start_byte", "end_byte",
+            ))
+        elif isinstance(result, dict):
+            incidental = {"reused", "reused_result", "_archive_stamp"}
+            if name in {"read_cli", "read_network"}:
+                incidental.update({"request", "adapter_calls", "physical_reads"})
+                if result.get("material_ref"):
+                    incidental.update({"raw_delivery", "text", "_archive_digest"})
+            result = {key: value for key, value in result.items() if key not in incidental}
+        return name, dumps(args, sort_keys=True), dumps(
+            (action["outcome"], action.get("reason_code"), action.get("detail"), result), sort_keys=True,
+        )
+
+    key = fingerprint(*recent[0])
+    if key is None or any(fingerprint(call, event) != key for call, event in recent[1:]):
+        return None
+    call, event = recent[0]
+    advice = {
+        "restore_evidence": "Use the text already delivered, select a different missing range, or locate another source.",
+        "inspect_evidence": "Use the existing fact; if a different fact is needed, select its exact evidence reference.",
+        "query_topology": "Change the query or gather a different authorized observation. An empty result is not proof of absence.",
+    }.get(key[0], "Use the existing result, change the input or source, or pursue a different action.")
+    if event["outcome"] in {"REJECTED", "FAILED"}:
+        advice = "Address the recorded rejection or error before retrying. " + advice
+    if role == "diagnosis.scoping":
+        if is_owner:
+            advice += " If the network context is sufficient for GDA to begin diagnosis, consider HANDOFF."
+        elif has_request:
+            advice += " If the delegated question can be answered or its limits explained, consider REPORT."
+    return {
+        "kind": "REPEATED_TOOL_ACTION", "tool": key[0], "consecutive_count": 3,
+        "last_tool_call_id": call["id"],
+        "reason": "Three consecutive calls had the same substantive arguments and outcome; no new result.",
+        "guidance": advice,
     }
 
 

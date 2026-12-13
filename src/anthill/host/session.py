@@ -1,7 +1,12 @@
 """Read one persistent, Case-local role's authorized inputs and open requests."""
 
+from hashlib import sha256
+from json import dumps
+
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.host.history import delivered_requests
+from anthill.evidence.decision_basis import evidence_version
+from anthill.evidence.epochs import current_epochs
+from anthill.host.history import delivered_requests, repetition_feedback
 
 
 def load_context(tx, case_id, actor, roles, authorize, resolve, project):
@@ -35,6 +40,7 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
     known = delivered_requests(tx, case_id, actor)
     known.update(item["message"]["message_id"] for item in events if "message" in item)
     task = tx.get(case_id).task
+    history = tx.history(case_id, actor) if project else ()
     context = {
         "instance_handle": actor,
         "capability": row["capability"],
@@ -49,8 +55,27 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
         "outbound": [ref for ref, (caller, _) in relations.items() if caller == actor],
         "events": events,
         "backlog": len(pending) - len(batch),
-        "workbench": project(tx, case_id, actor, tx.history(case_id, actor)) if project else {},
+        "workbench": project(tx, case_id, actor, history) if project else {},
     }
     if actor == owner:
         context["task"] = task.question
+    if source := context["workbench"].get("source_revision"):
+        scope = sorted(ref for ref, (_, callee) in relations.items() if callee == actor)
+        # Keep exact open-request scope in the comparison without disclosing hidden inbox IDs.
+        snapshot = (owner, scope, task.revision,
+                    evidence_version(current_epochs(tx, case_id), tx.evidence(case_id)))
+        source["repetition"] = sha256(dumps(snapshot).encode()).hexdigest()
+
+        def previous_basis(turn):
+            try:
+                return tx.invocation(case_id, turn).get("basis")
+            except KeyError:
+                return None
+
+        feedback = repetition_feedback(
+            history, source, previous_basis, role=row["capability"],
+            is_owner=actor == owner, has_request=bool(context["inbound"]),
+        )
+        if feedback:
+            context["repetition_feedback"] = feedback
     return context
