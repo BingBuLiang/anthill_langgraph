@@ -27,7 +27,7 @@ from test_structural_assertions_k4 import (
     synthetic_body,
 )
 
-from anthill.case.orchestration import structural_assertions
+from anthill.host import topology_commit
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment
@@ -197,7 +197,7 @@ async def test_retest03_exact_address_attribute_and_scoped_negatives(
         observed.extend(((CORE, RIB), (CORE, VRRP)))
     historical_match = []
     if historical_round == 6:
-        original_commit = structural_assertions.commit_structural_assertion
+        original_commit = topology_commit.commit_structural_assertion
 
         def enforce_old_epoch(session, item, *, access, item_index, **kw):
             if item_index != 1:
@@ -217,7 +217,7 @@ async def test_retest03_exact_address_attribute_and_scoped_negatives(
             historical_match.append(outcome["code"])
             return outcome
 
-        monkeypatch.setattr(structural_assertions, "commit_structural_assertion", enforce_old_epoch)
+        monkeypatch.setattr(topology_commit, "commit_structural_assertion", enforce_old_epoch)
     collected = {}
     pending = []
     outcomes = []

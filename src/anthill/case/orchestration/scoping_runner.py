@@ -1450,9 +1450,8 @@ class _ScopingPass:
     def prepare_assertions(
         self, delivered: Collection[str], invocation: str, tool_call_id: str,
     ) -> Callable[[StructuralAssertion, int], dict[str, JsonValue]]:
-        from anthill.case.orchestration.structural_assertions import (
-            commit_structural_assertion, independent_assertion_parts,
-        )
+        from anthill.host.topology_commit import commit_structural_assertion
+        from anthill.topology.structural_assertions import independent_assertion_parts
 
         visible = frozenset(self.relation_projection().citation_basis())
         devices = frozenset(self.boundary_devices)

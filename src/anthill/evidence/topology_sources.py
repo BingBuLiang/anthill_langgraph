@@ -1,8 +1,12 @@
 """Verify a topology source against the authorized capture and current epochs."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from hashlib import sha256
 
+from pydantic import JsonValue
+
+from anthill.evidence.citations import Window
+from anthill.evidence.ledger import source_observation_ids
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import ContextEpochs
@@ -10,7 +14,7 @@ from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
-from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.network.cli_topology import source_locator
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES, MAX_WINDOW_BYTES
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
@@ -135,3 +139,92 @@ def topology_source_lookup(
         return resolved[ref]
 
     return resolve
+
+
+HARD_SOURCE_ERRORS = {
+    "DIAGNOSIS_READ_SCOPE_CHANGED", "TOPOLOGY_CONTEXT_CHANGED", "MODEL_CASE_CONTEXT_CHANGED",
+    "DIAGNOSIS_READ_EVIDENCE_CHANGED", "EVIDENCE_ACCESS_DEADLINE", "SCOPING_DEADLINE",
+    "RAW_OUTPUT_ARCHIVE_FAILED", "TOPOLOGY_SOURCE_ARCHIVE_CHANGED",
+}
+
+
+def assertion_basis(
+    refs: Collection[str], *, access, material_cache: dict, delivered_evidence: Collection[str],
+    roots: dict[str, ObservationRecord], active: dict[str, EvidenceRecord], before_epochs: ContextEpochs,
+    current: Callable[[ObservationRecord | None], bool],
+) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[Window, ...]]] | dict[str, JsonValue]:
+    """Bind only current, actually delivered facts and exact byte windows to this assertion."""
+    snapshots: dict[str, tuple[str, ...]] = {}
+    windows: dict[str, tuple[Window, ...]] = {}
+
+    def unavailable_source(field: str, ref: str) -> dict[str, JsonValue]:
+        hint = (
+            "This is an observation lookup reference, not the evidence for this item. "
+            "Use the matching window's evidence_ref/source_ref, or use look to restore the relevant range."
+            if ref.startswith("obs:") else
+            "Use a current, delivered normalized fact or an evidence_ref/source_ref for the supporting "
+            "stdout window. If it is not visible, use look to retrieve it before citing."
+        )
+        return {
+            "status": "SOURCE_NOT_AUTHORIZED", "code": "STRUCTURAL_SOURCE_UNAVAILABLE",
+            "field_path": field, "detail": hint,
+        }
+
+    for index, ref in enumerate(refs):
+        field = f"basis_refs[{index}]"
+        if ref.startswith(("receipt:", "span:")) and access is not None:
+            try:
+                selected = access.scoping_assertion_windows((ref,), material_cache)
+            except (ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
+                if str(exc).partition(":")[0] in HARD_SOURCE_ERRORS:
+                    raise
+                return unavailable_source(field, ref)
+            if not selected or any(
+                roots.get(row.observation_id) != row or not current(row) for row, *_ in selected
+            ):
+                return unavailable_source(field, ref)
+            windows[ref] = selected
+            snapshots[ref] = tuple(sorted({row.observation_id for row, *_ in selected}))
+            continue
+        record = active.get(ref)
+        if ref not in delivered_evidence or record is None or record.fact.get("kind") == "raw_cli":
+            return unavailable_source(field, ref)
+        sources = tuple(sorted(source_observation_ids((record,))))
+        if (
+            not record.fact or not sources or not all(current(roots.get(root)) for root in sources)
+            or (record.version.config_epoch, record.version.state_epoch) != (
+                before_epochs.config_epoch, before_epochs.state_epoch,
+            )
+        ):
+            return unavailable_source(field, ref)
+        raw_digest = record.fact.get("stdout_digest") or record.fact.get("archive_digest")
+        if raw_digest is not None and (
+            access is None or not isinstance(raw_digest, str)
+            or not access.permits_topology_window(record.observation_id, raw_digest)
+            or record.fact.get("archive_digest") is not None and not access.projection_is_current(record)
+        ):
+            return unavailable_source(field, ref)
+        snapshots[ref] = sources
+    return snapshots, windows
+
+
+def recheck_assertion_basis(
+    tx: DomainTransaction, case_id: str, *, access, material_cache: dict,
+    snapshots: dict[str, tuple[str, ...]], windows: dict[str, tuple[Window, ...]],
+    roots: dict[str, ObservationRecord], cited_evidence: dict[str, EvidenceRecord],
+    current: Callable[[ObservationRecord | None], bool],
+) -> None:
+    """Repeat identity, validity and archive checks inside the actual committing transaction."""
+    if cited_evidence and {
+        row.evidence_id: row for row in tx.evidence(case_id) if row.evidence_id in cited_evidence
+    } != cited_evidence:
+        raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")
+    for ref, ids in snapshots.items():
+        if tx.invalidations(case_id, ref) or any(
+            tx.observation(case_id, oid) != roots[oid] or not current(roots[oid]) for oid in ids
+        ):
+            raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")
+    if access is not None and windows:
+        for ref, selected in windows.items():
+            if access.scoping_assertion_windows((ref,), material_cache, recheck_only=True) != selected:
+                raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")

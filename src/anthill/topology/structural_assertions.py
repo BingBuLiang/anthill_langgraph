@@ -1,15 +1,14 @@
-"""Admit one Scoping discovery into the existing Case topology transaction."""
+"""Resolve and validate structural assertions against a private copy of the shared graph."""
 
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator
 from ipaddress import ip_address, ip_network
 import re
-from typing import TYPE_CHECKING
 
 from pydantic import JsonValue, ValidationError
 
 from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import CaseStatus, ObjectType, ObservationStatus
+from anthill.contracts.enums import ObjectType
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import (
@@ -17,10 +16,11 @@ from anthill.contracts.relations import (
     SourcedRouteObservation, RouteNextHopRef, RouteObservation, TopologyNode, TopologyObjectRef, TopologyProducer,
     TopologySource, TopologyValidation, require_relation_endpoints, topology_domain_label,
 )
-from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.topology_update import StructuralAssertion
 from anthill.evidence.citations import Window, citation_segments, covered_sources, source_lines
-from anthill.evidence.ledger import source_observation_ids
+from anthill.contracts.evidence import EvidenceRecord
+from anthill.evidence.receipts import Receipt
+from anthill.evidence.topology_sources import HARD_SOURCE_ERRORS
 from anthill.network.structural_fields import (
     VRRP_ALIASES, VRRP_SIGNAL, address_fields, complete_address_capture, matches_address,
     normalized_mac, relation_parameters, reported_route, route_label, vrrp_identity, vrrp_value,
@@ -28,15 +28,10 @@ from anthill.network.structural_fields import (
 from anthill.network.cli_topology import (
     SCOPED_ROUTE_RULE, archived_cli_source, scoped_linux_cli_rows, source_locator,
 )
-from anthill.topology.pool import canonical_object, semantic_attributes, update_attributes
+from anthill.topology.pool import TopologyPool, canonical_object, semantic_attributes, update_attributes
 from anthill.network.objects import IncompleteObjectIdentity
 from anthill.topology.query import material_anchor, object_within_devices
 from anthill.network.vrp_topology import interface_state, scoped_vrrp_runtime, vrp_evidence_fact, vrp_facts, vrp_stdout
-
-if TYPE_CHECKING:
-    from anthill.case.evidence_access import EvidenceAccess
-    from anthill.host.diagnosis_session import DiagnosisSession
-    from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 
 # Host-controlled keys, including current consumers' identity/address/path vocabulary.
 _RESERVED_ATTRIBUTES = frozenset("""
@@ -54,11 +49,6 @@ _KNOWN_ATTRIBUTES = frozenset("""
     link_state addresses address routing_context member_ports link_type
 """.split())
 _NON_RELATIONS = {"related", "related_to", "association", "connection", "linked", "open"}
-_HARD_SOURCE_ERRORS = {
-    "DIAGNOSIS_READ_SCOPE_CHANGED", "TOPOLOGY_CONTEXT_CHANGED", "MODEL_CASE_CONTEXT_CHANGED",
-    "DIAGNOSIS_READ_EVIDENCE_CHANGED", "EVIDENCE_ACCESS_DEADLINE", "SCOPING_DEADLINE",
-    "RAW_OUTPUT_ARCHIVE_FAILED", "TOPOLOGY_SOURCE_ARCHIVE_CHANGED",
-}
 
 
 def _failure(
@@ -183,49 +173,18 @@ def _mentions(ref: TopologyObjectRef, line: str, *, existence: bool) -> bool:
     return bool(local) and all(_token(line, value) for value in local)
 
 
-def commit_structural_assertion(
-    session: "DiagnosisSession", item: StructuralAssertion, *,
-    access: "EvidenceAccess | None", delivered_evidence: Collection[str],
-    visible_refs: Collection[str], devices: frozenset[str],
-    permits: Callable[[ObservationRecord], bool], delegation_id: str,
-    invocation: str, tool_call_id: str, item_index: int, material_cache: dict,
-    advance_footprint: Callable[[tuple[ObservationRecord, ...]], InvestigationScope] | None = None,
-    bind_visible_version: Callable[[str], str] | None = None,
-    component: str | None = None,
-    interface_owner: str | None = None,
-) -> dict[str, JsonValue]:
-    """Evaluate an independently typed item; only successful graph deltas reach CAS."""
-    if session.store is None:
-        raise ContractViolation("TOPOLOGY_STORE_UNAVAILABLE")
-    session.require_current_model_context()
-    original = session.network_context
-    graph = original.model_copy(deep=True)
-    before_case, before_scope, before_epochs = session.case, session.scope, session.epochs
-    before_raw = session.allow_model_raw_output
-    roots = {row.observation_id: row for row in session.committed_observations}
-    active = {row.evidence_id: row for row in session.ledger.active_for_case(graph.case_id)}
-    known = session.inventory.devices
-    snapshots: dict[str, tuple[str, ...]] = {}
-    windows: dict[str, tuple[Window, ...]] = {}
-    producer = TopologyProducer(
-        actor=access.actor if access is not None else f"diagnosis.scoping:{delegation_id}",
-        delegation_id=delegation_id, invocation=invocation, tool_call_id=tool_call_id, index=item_index,
-    )
-
-    def current(row: ObservationRecord | None) -> bool:
-        return (
-            row is not None and row.case_id == graph.case_id and row.status is ObservationStatus.SUCCEEDED
-            and row.error_code is None and row.device.upper() in devices and permits(row)
-            and (row.payload.get("config_epoch"), row.payload.get("state_epoch"))
-            == (before_epochs.config_epoch, before_epochs.state_epoch)
-            and bool(before_epochs.config_epoch and before_epochs.state_epoch)
-        )
-
+def locate_assertion_subjects(
+    original: TopologyPool, item: StructuralAssertion, *, visible_refs: Collection[str],
+    known: Collection[str], devices: frozenset[str], can_read: Callable[[str], bool],
+    bind_visible_version: Callable[[str], str] | None,
+    component: str | None, interface_owner: str | None,
+) -> tuple[TopologyObjectRef, TopologyObjectRef | None, bool] | dict[str, JsonValue]:
+    """Reject invalid subjects before requesting or charging for any source material."""
     def real_device(device: str) -> bool:
         try:
             ip_address(device)
         except ValueError:
-            return (device in known and device in devices and before_case.task.can_read(device)
+            return (device in known and device in devices and can_read(device)
                     and device not in {"UNKNOWN", "UNRESOLVED"} and not device.startswith("UNRESOLVED_"))
         return False
 
@@ -295,53 +254,20 @@ def commit_structural_assertion(
             ):
                 return _failure("AMBIGUOUS_SUBJECT", "STRUCTURAL_SUBJECT_UNRESOLVED", "target",
                                 locator_hint(item.target))
+    return left, right, route_parts
 
-    def unavailable_source(field: str, ref: str) -> dict[str, JsonValue]:
-        hint = (
-            "This is an observation lookup reference, not the evidence for this item. "
-            "Use the matching window's evidence_ref/source_ref, or use look to restore the relevant range."
-            if ref.startswith("obs:") else
-            "Use a current, delivered normalized fact or an evidence_ref/source_ref for the supporting "
-            "stdout window. If it is not visible, use look to retrieve it before citing."
-        )
-        return _failure("SOURCE_NOT_AUTHORIZED", "STRUCTURAL_SOURCE_UNAVAILABLE", field, hint)
 
-    for index, ref in enumerate(item.basis_refs):
-        field = f"basis_refs[{index}]"
-        if ref.startswith(("receipt:", "span:")) and access is not None:
-            try:
-                selected = access.scoping_assertion_windows((ref,), material_cache)
-            except (ContractViolation, PermissionDenied, UnsupportedCapability) as exc:
-                if str(exc).partition(":")[0] in _HARD_SOURCE_ERRORS:
-                    raise
-                return unavailable_source(field, ref)
-            if not selected or any(
-                roots.get(row.observation_id) != row or not current(row) for row, *_ in selected
-            ):
-                return unavailable_source(field, ref)
-            windows[ref] = selected
-            snapshots[ref] = tuple(sorted({row.observation_id for row, *_ in selected}))
-            continue
-        record = active.get(ref)
-        if ref not in delivered_evidence or record is None or record.fact.get("kind") == "raw_cli":
-            return unavailable_source(field, ref)
-        sources = tuple(sorted(source_observation_ids((record,))))
-        if (
-            not record.fact or not sources or not all(current(roots.get(root)) for root in sources)
-            or (record.version.config_epoch, record.version.state_epoch) != (
-                before_epochs.config_epoch, before_epochs.state_epoch,
-            )
-        ):
-            return unavailable_source(field, ref)
-        raw_digest = record.fact.get("stdout_digest") or record.fact.get("archive_digest")
-        if raw_digest is not None and (
-            access is None or not isinstance(raw_digest, str)
-            or not access.permits_topology_window(record.observation_id, raw_digest)
-            or record.fact.get("archive_digest") is not None and not access.projection_is_current(record)
-        ):
-            return unavailable_source(field, ref)
-        snapshots[ref] = sources
-
+def stage_structural_assertion(
+    original: TopologyPool, graph: TopologyPool, item: StructuralAssertion, *,
+    left: TopologyObjectRef, right: TopologyObjectRef | None, route_parts: bool,
+    producer: TopologyProducer, visible_refs: Collection[str],
+    roots: dict[str, ObservationRecord], active: dict[str, EvidenceRecord],
+    snapshots: dict[str, tuple[str, ...]], windows: dict[str, tuple[Window, ...]],
+    current: Callable[[ObservationRecord | None], bool],
+    confirmed_receipt: Callable[[str], Receipt | None] | None,
+    route_support: Callable[[RouteObservation, str], tuple[str, ...]] | None,
+) -> dict[str, JsonValue]:
+    """Apply supported relations to the draft only. The Host owns the atomic write."""
     def local_basis(ref: TopologyObjectRef) -> tuple[str, ...]:
         device = _owner(ref)
         return tuple(key for key, ids in snapshots.items() if any(roots[i].device.upper() == device for i in ids))
@@ -373,8 +299,8 @@ def commit_structural_assertion(
             return material_anchor(roots[snapshots[ref][0]])
         if (where := source_locator(ref)) is not None and where[0] in roots:
             return material_anchor(roots[where[0]])
-        if access is not None and ref.startswith("receipt:"):
-            if (receipt := access.confirmed_stdout_receipt(ref)) is not None:
+        if confirmed_receipt is not None and ref.startswith("receipt:"):
+            if (receipt := confirmed_receipt(ref)) is not None:
                 if receipt.observation_id in roots:
                     return material_anchor(roots[receipt.observation_id])
         return None
@@ -420,30 +346,6 @@ def commit_structural_assertion(
         if consume:
             used.update(selected)
         return True
-
-    def check_sources(tx: "DomainTransaction") -> None:
-        if (
-            session.case != before_case or session.scope != before_scope or session.epochs != before_epochs
-            or session.allow_model_raw_output != before_raw
-        ):
-            raise ContractViolation("STRUCTURAL_CONTEXT_CHANGED")
-        if tx.get(graph.case_id) != before_case:
-            raise ContractViolation("STRUCTURAL_CONTEXT_CHANGED")
-        cited_evidence = {ref: active[ref] for ref in snapshots if ref in active}
-        session.require_current_read_context(tx, tuple(cited_evidence))
-        if cited_evidence and {
-            row.evidence_id: row for row in tx.evidence(graph.case_id) if row.evidence_id in cited_evidence
-        } != cited_evidence:
-            raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")
-        for ref, ids in snapshots.items():
-            if tx.invalidations(graph.case_id, ref) or any(
-                tx.observation(graph.case_id, oid) != roots[oid] or not current(roots[oid]) for oid in ids
-            ):
-                raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")
-        if access is not None and windows:
-            for ref, selected in windows.items():
-                if access.scoping_assertion_windows((ref,), material_cache, recheck_only=True) != selected:
-                    raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")
 
     if route_parts:
         attributes = item.attributes or {}
@@ -510,8 +412,6 @@ def commit_structural_assertion(
             reuse("REMOTE_ADDRESS", owners, "STRUCTURAL_REMOTE_ADDRESS_BASIS_REQUIRED")
         if not refs:
             return {"status": "NO_VERIFIED_PARTS"}
-        with session.store.transaction(write=False) as tx:
-            check_sources(tx)
         return {"status": "PARTIAL", "parts": parts, "topology_refs": refs}
 
     def cited_interface_state(field: str, value: JsonValue) -> bool:
@@ -1105,14 +1005,14 @@ def commit_structural_assertion(
                 route = reported_route(left, value)
             except (ValueError, ValidationError):
                 return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_ROUTE_SHAPE", "attributes")
-            if access is None:
+            if route_support is None:
                 return _failure("SOURCE_NOT_AUTHORIZED", "STRUCTURAL_SOURCE_UNAVAILABLE", "basis_refs")
             try:
-                locators = access.scoping_route_support(tuple(windows), route, _owner(left), material_cache)
+                locators = route_support(route, _owner(left))
             except PermissionDenied:
                 return _failure("SOURCE_NOT_AUTHORIZED", "STRUCTURAL_SOURCE_UNAVAILABLE", "basis_refs")
             except (ContractViolation, UnsupportedCapability) as exc:
-                if str(exc).partition(":")[0] in _HARD_SOURCE_ERRORS:
+                if str(exc).partition(":")[0] in HARD_SOURCE_ERRORS:
                     raise
                 return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_RULE_NO_MATCH", "basis_refs")
             if not locators:
@@ -1404,41 +1304,10 @@ def commit_structural_assertion(
         **({"basis_indices": [i for i, ref in enumerate(item.basis_refs) if ref in used]} if used else {}),
     }
 
-    def check(tx: "DomainTransaction") -> None:
-        check_sources(tx)
-        if access is not None and windows:
-            for route, locations, _ in route_checks:
-                if access.scoping_route_support(
-                    tuple(windows), route, _owner(left), material_cache, recheck_only=True,
-                ) != locations:
-                    raise ContractViolation("STRUCTURAL_SOURCE_CHANGED")
-
     if not changed:
-        with session.store.transaction(write=False) as tx:
-            check(tx)
         return receipt
     changes = [name for name, present in (
         ("STRUCTURE", structure), ("ATTRIBUTES", attr_change), ("SOURCE", True),
     ) if present]
     receipt["changes"] = changes
-    graph = type(graph).model_validate(graph.model_dump())
-    scope = advance_footprint(tuple(
-        roots[ref] for ref in sorted({root for ids in snapshots.values() for root in ids})
-    )) if advance_footprint is not None else before_scope
-    successor = before_case.advance(CaseStatus.RUNNING)
-
-    def persist(tx: "DomainTransaction") -> None:
-        check(tx)
-        tx.replace(successor, before_case.revision)
-        tx.replace_topology(original, graph)
-        if scope != before_scope:
-            tx.replace_scope(scope, before_scope.revision)
-
-    session.trace.append("scoping_structural_assertion_committed", {
-        "invocation": invocation, "tool_call_id": tool_call_id, "delegation_id": delegation_id,
-        "index": item_index, "case_revision": successor.revision, "status": "COMMITTED",
-        **({"component": component} if component is not None else {}),
-        "topology_refs": changed, "changes": changes, "assurance": assurance,
-    }, commit=persist)
-    session.case, session.network_context, session.scope = successor, graph, scope
     return receipt
