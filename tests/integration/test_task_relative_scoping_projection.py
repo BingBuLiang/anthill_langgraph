@@ -12,7 +12,7 @@ import pytest
 from pydantic_core import to_json
 
 from anthill.workbench.context_pack import build_context_pack
-from anthill.topology.sources import topology_source_lookup
+from anthill.evidence.topology_sources import topology_source_lookup
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.scoping_runner import _initial_handoff_refs
 from anthill.topology.versions import present_topology_versions

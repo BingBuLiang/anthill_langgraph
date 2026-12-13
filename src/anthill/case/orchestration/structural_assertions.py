@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator
-from ipaddress import ip_address, ip_interface, ip_network
+from ipaddress import ip_address, ip_network
 import re
 from typing import TYPE_CHECKING
 
@@ -11,7 +11,7 @@ from pydantic import JsonValue, ValidationError
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.enums import CaseStatus, ObjectType, ObservationStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
-from anthill.contracts.observations import ObservationRecord, RawOutputRef
+from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import (
     NetworkRelationType, OpenTopologyObject, OpenTopologyRelation, RelationOrigin,
     SourcedRouteObservation, RouteNextHopRef, RouteObservation, TopologyNode, TopologyObjectRef, TopologyProducer,
@@ -19,7 +19,12 @@ from anthill.contracts.relations import (
 )
 from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.topology_update import StructuralAssertion
+from anthill.evidence.citations import Window, citation_segments, covered_sources, source_lines
 from anthill.evidence.ledger import source_observation_ids
+from anthill.network.structural_fields import (
+    VRRP_ALIASES, VRRP_SIGNAL, address_fields, complete_address_capture, matches_address,
+    normalized_mac, relation_parameters, reported_route, route_label, vrrp_identity, vrrp_value,
+)
 from anthill.network.cli_topology import (
     SCOPED_ROUTE_RULE, archived_cli_source, scoped_linux_cli_rows, source_locator,
 )
@@ -33,7 +38,6 @@ if TYPE_CHECKING:
     from anthill.host.diagnosis_session import DiagnosisSession
     from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 
-_ROUTES = {"reported_route", "observed_route"}
 # Host-controlled keys, including current consumers' identity/address/path vocabulary.
 _RESERVED_ATTRIBUTES = frozenset("""
     id ref device reporter reported_device owner kind type object object_type identity name local_id
@@ -56,8 +60,6 @@ _HARD_SOURCE_ERRORS = {
     "RAW_OUTPUT_ARCHIVE_FAILED", "TOPOLOGY_SOURCE_ARCHIVE_CHANGED",
 }
 
-type Window = tuple[ObservationRecord, RawOutputRef, int, int, bytes]
-
 
 def _failure(
     status: str, code: str, field: str, detail: str | None = None,
@@ -66,20 +68,6 @@ def _failure(
             **({"detail": detail} if detail is not None else {})}
 
 
-
-_VRRP_ALIASES = {
-    "vrrp_vrid": "vrid", "vrid": "vrid", "vrrp_family": "family", "family": "family",
-    "vrrp_state": "state", "reported_vrrp_state": "state", "state": "state",
-    "vip": "virtual_ip", "virtual_ip": "virtual_ip", "vrrp_virtual_ip": "virtual_ip",
-    "vrrp_virtual_address": "virtual_ip", "master_ip": "master_ip", "vrrp_master_ip": "master_ip",
-    "virtual_mac": "virtual_mac", "vrrp_virtual_mac": "virtual_mac",
-    "priorityrun": "effective_priority", "priorityconfig": "configured_priority",
-    "priority_run": "effective_priority", "vrrp_priority": "effective_priority",
-    "effective_priority": "effective_priority", "configured_priority": "configured_priority",
-}
-_VRRP_SIGNAL = frozenset(key for key in _VRRP_ALIASES if "vrrp" in key) | {
-    "vip", "virtual_ip", "master_ip", "virtual_mac", "priority_run",
-}
 _NETWORK_VALUE_FIELDS = {
     "ip_address", "ip_addresses", "mac_address", "default_gateway", "connected_subnet", "oper_state",
 }
@@ -91,7 +79,7 @@ _INTERFACE_PART_FIELDS = {
         "oper_state", "admin_state", "physical_state", "protocol_state",
         "physical_marker", "protocol_marker", "phy", "physical", "protocol",
     },
-    "VRRP_INSTANCE": _VRRP_ALIASES.keys(),
+    "VRRP_INSTANCE": VRRP_ALIASES.keys(),
 }
 
 
@@ -115,90 +103,6 @@ def independent_assertion_parts(item: StructuralAssertion) -> Iterator[tuple[str
             })
 
 
-def _mac(value: JsonValue) -> str | None:
-    if not isinstance(value, str) or not re.fullmatch(
-        r"(?:[0-9A-Fa-f]{4}-){2}[0-9A-Fa-f]{4}|(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", value,
-    ):
-        return None
-    return re.sub(r"[:-]", "", value.lower())
-
-
-def _address_fields(value: JsonValue) -> dict[str, str] | None:
-    values = {"address": value} if isinstance(value, str) else value
-    if not isinstance(values, dict) or set(values) - {
-        "address", "family", "address_scope", "routing_context",
-    }:
-        return None
-    address = values.get("address")
-    if not isinstance(address, str) or "/" not in address:
-        return None
-    try:
-        interface = ip_interface(address)
-    except ValueError:
-        return None
-    family = f"ipv{interface.version}"
-    if "family" in values and (
-        not isinstance(indicated := values["family"], str) or indicated.casefold() != family
-    ):
-        return None
-    parsed = {"address": str(interface), "family": family}
-    if "address_scope" in values:
-        if not isinstance(scope := values["address_scope"], str):
-            return None
-        parsed["address_scope"] = scope.casefold()
-    if "routing_context" in values:
-        if not isinstance(context := values["routing_context"], str) or not context:
-            return None
-        parsed["routing_context"] = context
-    return parsed
-
-
-def _matches_address(wanted: dict[str, str], offered: JsonValue) -> bool:
-    material = _address_fields(offered)
-    return material is not None and all(material.get(key) == value for key, value in wanted.items())
-
-
-def _vr_value(field: str, value: object) -> str | int | None:
-    if field in {"virtual_ip", "master_ip"} and isinstance(value, str):
-        try:
-            return str(ip_address(value))
-        except ValueError:
-            return None
-    if field == "virtual_mac":
-        return _mac(value) if isinstance(value, str) else None
-    if field == "state" and isinstance(value, str):
-        value = value.casefold()
-        return {"master": "MASTER", "backup": "BACKUP", "init": "INITIALIZE",
-                "initialize": "INITIALIZE"}.get(value)
-    if field == "family" and isinstance(value, str):
-        return {"ipv4": "ipv4", "ipv6": "ipv6"}.get(value.casefold())
-    if field in {"vrid", "effective_priority", "configured_priority"}:
-        candidate = value
-        if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 3:
-            candidate = int(value)
-        if type(candidate) is int and (1 if field == "vrid" else 0) <= candidate <= 255:
-            return candidate
-    return None
-
-
-def _citation_segments(windows: Collection[Window]) -> Iterator[Window]:
-    """Merge only contiguous/overlapping bytes of one cited archive identity."""
-    grouped = defaultdict(list)
-    for window in windows:
-        grouped[(window[0].observation_id, window[1].digest)].append(window)
-    for pieces in grouped.values():
-        prior = None
-        for row, raw, start, end, data in sorted(pieces, key=lambda item: item[2:4]):
-            if prior is None or start > prior[3]:
-                if prior is not None:
-                    yield prior
-                prior = (row, raw, start, end, data)
-            elif end > prior[3]:
-                prior = (row, raw, prior[2], end, prior[4] + data[prior[3] - start:])
-        if prior is not None:
-            yield prior
-
-
 def _owner(ref: TopologyObjectRef) -> str:
     return ref.identity.get("device", ref.identity.get("reporter", "")).upper()
 
@@ -207,22 +111,6 @@ def _token(text: str, value: str) -> bool:
     return bool(value and re.search(
         rf"(?<![A-Za-z0-9_./:-]){re.escape(value)}(?![A-Za-z0-9_./:-])", text, re.I,
     ))
-
-
-def _source_lines(window: Window) -> list[str]:
-    row, raw, start, end, data = window
-    lines = data.splitlines(keepends=True)
-    if start and lines:
-        lines = lines[1:]  # cannot prove the boundary before this window
-    if lines and (end != raw.captured_bytes or not raw.capture_complete or row.truncated) and not (
-        lines[-1].endswith(b"\n")
-    ):
-        lines.pop()
-    out = (line.decode("utf-8", errors="replace").strip() for line in lines if line.strip())
-    return [line for line in out if not re.search(
-        r"(?i)^(?:[<\[]|error\b|failed\b|unrecognized\b|invalid\b)|"
-        r"\b(?:does not exist|not found|no such)\b", line,
-    )]
 
 
 def _locator(subject: str) -> TopologyObjectRef:
@@ -274,31 +162,7 @@ def _locator(subject: str) -> TopologyObjectRef:
 
 
 def _vrrp_locator(name: str | None, identity: dict[str, str]) -> ObjectRef:
-    """Normalize provided qualifiers; a partial locator is never a graph identity."""
-    if identity.keys() - {"device", "interface", "vrid", "family", "vrf", "virtual_ip"}:
-        raise ValueError("unknown VRRP identity qualifier")
-    values = {key: value.strip() for key, value in identity.items()}
-    if not all(values.values()):
-        raise ValueError("blank VRRP identity qualifier")
-    values["device"] = values["device"].upper()
-    for field in ("vrid", "family", "virtual_ip"):
-        if field in values:
-            value = _vr_value(field, values[field])
-            if value is None:
-                raise ValueError("invalid VRRP identity qualifier")
-            values[field] = str(value)
-    if (vip := values.get("virtual_ip")) and "family" in values:
-        if values["family"] != f"ipv{ip_address(vip).version}":
-            raise ValueError("conflicting VRRP address family")
-    if name is not None:
-        interface = name.strip()
-        if composite := re.fullmatch(r"(.+)/VRID([^/]*)", interface, re.IGNORECASE):
-            interface = composite[1].strip()
-            vrid = _vr_value("vrid", composite[2])
-            if vrid is None or values.setdefault("vrid", str(vrid)) != str(vrid):
-                raise ValueError("conflicting or invalid VRRP ID")
-        if not interface or values.setdefault("interface", interface) != interface:
-            raise ValueError("conflicting interface")
+    values = vrrp_identity(name, identity)
     ref = ObjectRef(object_type=ObjectType.VRRP_INSTANCE, identity=values)
     return canonical_object(ref) if "virtual_ip" not in values and (
         {"interface", "vrid", "family"} <= values.keys()
@@ -317,28 +181,6 @@ def _mentions(ref: TopologyObjectRef, line: str, *, existence: bool) -> bool:
         return _token(line, _owner(ref))
     local = tuple(value for key, value in ref.identity.items() if key not in {"device", "reporter"})
     return bool(local) and all(_token(line, value) for value in local)
-
-
-def _route_label(key: str) -> str | None:
-    return key.lower() if key.lower() in _ROUTES else None
-
-
-def _route(node: TopologyObjectRef, value: JsonValue) -> RouteObservation:
-    if not isinstance(value, dict) or node.object_type != ObjectType.INTERFACE:
-        raise ValueError("a single reported route must use its actual egress interface")
-    fields = dict(value)
-    if "interface" in fields:
-        interface = fields.pop("interface")
-        if fields.setdefault("out_interface", interface) != interface:
-            raise ValueError("conflicting route egress fields")
-    # This is the only candidate view admitted by the scoped rule. No
-    # assumption enters the topology until the actual cited Public header
-    # and row independently prove this routing context.
-    fields.setdefault("routing_context", "default")
-    route = RouteObservation.model_validate(fields)
-    if route.out_interface != node.identity.get("name"):
-        raise ValueError("route egress and subject disagree")
-    return route
 
 
 def commit_structural_assertion(
@@ -519,7 +361,7 @@ def commit_structural_assertion(
         return any(
             (not existence or _owner(ref) == row.device.upper()) and (
                 ref.object_type == ObjectType.DEVICE and row.device.upper() == _owner(ref)
-                or any(_mentions(ref, line, existence=existence) for line in _source_lines(window))
+                or any(_mentions(ref, line, existence=existence) for line in source_lines(window))
             )
             for window in windows.get(key, ()) for row, *_ in (window,)
         )
@@ -543,19 +385,6 @@ def commit_structural_assertion(
         used.update(refs)
         return TopologySource(origin=RelationOrigin.AGENT_PROPOSED, refs=tuple(sorted(set(refs))),
                               producer=producer, validation=validation)
-
-    def covered(obs: str, digest: str, lo: int, hi: int) -> set[str]:
-        cursor, refs = lo, set()
-        for start, end, ref in sorted(
-            (start, end, ref) for ref, rows in windows.items() for row, raw, start, end, _ in rows
-            if row.observation_id == obs and raw.digest == digest and start < hi and lo < end
-        ):
-            if start <= cursor < end:
-                cursor = end
-                refs.add(ref)
-                if cursor >= hi:
-                    return refs
-        return set()
 
     def qualified_parser(
         source_: TopologySource, *, consume: bool = True, matched: set[str] | None = None,
@@ -583,7 +412,7 @@ def commit_structural_assertion(
                 digest = record.fact.get("stdout_digest")
                 ranges = tuple((observation.observation_id, digest, lo, hi) for lo, hi in fact.ranges)
             for capture, digest, lo, hi in ranges:
-                if not (covered_refs := covered(capture, digest, lo, hi)):
+                if not (covered_refs := covered_sources(windows, capture, digest, lo, hi)):
                     return False
                 selected.update(covered_refs)
         if matched is not None:
@@ -671,7 +500,7 @@ def commit_structural_assertion(
                 # Do not attribute a member of a merged multi-address list
                 # to an unrelated source for that list.
                 for field, value in points:
-                    if ((fields := _address_fields(value)) is None
+                    if ((fields := address_fields(value)) is None
                             or fields["address"].partition("/")[0] != hop):
                         continue
                     basis = set()
@@ -712,7 +541,7 @@ def commit_structural_assertion(
     def cited_segments() -> tuple[Window, ...]:
         nonlocal segments
         if segments is None:
-            segments = tuple(_citation_segments(
+            segments = tuple(citation_segments(
                 [window for rows in windows.values() for window in rows],
             ))
         return segments
@@ -725,7 +554,7 @@ def commit_structural_assertion(
                 if key != kind or name is None:
                     continue
                 matches = [
-                    covered(row.observation_id, raw.digest, line.start, line.end) for line in lines
+                    covered_sources(windows, row.observation_id, raw.digest, line.start, line.end) for line in lines
                 ]
                 if matches and all(matches):
                     yield name, value, set().union(*matches)
@@ -746,7 +575,7 @@ def commit_structural_assertion(
                 interface = node.identity.get("interface", node.identity.get("name"))
                 if identity.identity["interface"] != interface:
                     continue
-                matches = [covered(row.observation_id, raw.digest, lo, hi) for lo, hi in ranges]
+                matches = [covered_sources(windows, row.observation_id, raw.digest, lo, hi) for lo, hi in ranges]
                 if matches and all(matches):
                     yield (identity, fields, set().union(*matches),
                            archived_cli_source(row.observation_id, raw.digest, ranges).refs)
@@ -790,7 +619,7 @@ def commit_structural_assertion(
     def cited_neighbor_macs(node: TopologyObjectRef, ip: str) -> dict[str, set[str]]:
         neighbors = defaultdict(set)
         for value, refs in linux_rows(node, "reported_neighbor"):
-            if isinstance(value, dict) and value.get("ip") == ip and (mac := _mac(value.get("mac"))):
+            if isinstance(value, dict) and value.get("ip") == ip and (mac := normalized_mac(value.get("mac"))):
                 neighbors[mac].update(refs)
         return neighbors
 
@@ -809,35 +638,6 @@ def commit_structural_assertion(
         if len(locators) > 8:
             return None
         return TopologyValidation(rule=f"cli_{label}:v1", fields=tuple(sorted(fields)), locators=locators)
-
-    def relation_parameters(
-        facts: dict[str, tuple[JsonValue, set[str]]], aliases: dict[str, str] | None = None,
-    ) -> dict[str, tuple[JsonValue, set[str]]] | None:
-        parameters = {}
-        for raw_key, raw in (item.attributes or {}).items():
-            key = (aliases or {}).get(raw_key, raw_key)
-            if key not in facts:
-                return None
-            expected, support = facts[key]
-            if key in {"via_vip", "vrid", "virtual_mac", "vrrp_state"}:
-                value = _vr_value({"via_vip": "virtual_ip", "vrrp_state": "state"}.get(key, key), raw)
-            elif key == "next_hop":
-                try:
-                    value = str(ip_address(raw)) if isinstance(raw, str) else None
-                except ValueError:
-                    value = None
-            elif key == "next_hop_mac":
-                value = _mac(raw)
-            else:
-                value = raw
-            if not support or value is None or value != expected:
-                return None
-            normalized = (
-                ":".join(value[i:i + 2] for i in range(0, 12, 2))
-                if key in {"virtual_mac", "next_hop_mac"} and isinstance(value, str) else value
-            )
-            parameters[key] = normalized, support
-        return parameters
 
     def resolve_vrrp(ref: TopologyObjectRef, field: str) -> ObjectRef | dict[str, JsonValue]:
         assert isinstance(ref, ObjectRef) and ref.object_type == ObjectType.VRRP_INSTANCE
@@ -859,7 +659,7 @@ def commit_structural_assertion(
                 qualified_parser(entry, consume=False, matched=support)
             vip_support: set[str] = set()
             if vip is not None:
-                current_vip = _vr_value("virtual_ip", node.attributes.get("virtual_ip"))
+                current_vip = vrrp_value("virtual_ip", node.attributes.get("virtual_ip"))
                 if current_vip is not None and current_vip != vip:
                     continue
                 if current_vip == vip:
@@ -976,12 +776,12 @@ def commit_structural_assertion(
             ):
                 continue
             vrid = int(ref.identity["vrid"])
-            state = _vr_value("state", fields.get("state"))
+            state = vrrp_value("state", fields.get("state"))
             key = graph.node_id(ref)
             instance = original.nodes.get(key)
             current_match = (
                 instance is not None and instance.attributes.get("virtual_ip") == vip
-                and _vr_value("state", instance.attributes.get("state")) == state
+                and vrrp_value("state", instance.attributes.get("state")) == state
             )
             if (
                 fields.get("virtual_mac") != mac or mac != f"00005e0001{vrid:02x}"
@@ -998,7 +798,7 @@ def commit_structural_assertion(
             return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_GATEWAY_VRRP_NOT_MASTER", "basis_refs",
                             "The cited VRRP role does not establish that the target was Master.")
         support = route_refs | neighbor_refs | owner_refs
-        params = relation_parameters({
+        params = relation_parameters(item.attributes, {
             "via_vip": (vip, support), "vrid": (vrid, owner_refs),
             "virtual_mac": (mac, neighbor_refs | owner_refs), "vrrp_state": (state, owner_refs),
         }, {"virtual_ip": "via_vip", "vip": "via_vip"})
@@ -1025,7 +825,7 @@ def commit_structural_assertion(
         (_, hop), refs = next(iter(routes.items()))
         neighbors = cited_neighbor_macs(right, hop) if hop is not None else {}
         mac, neighbor_refs = next(iter(neighbors.items())) if len(neighbors) == 1 else (None, set())
-        params = relation_parameters({
+        params = relation_parameters(item.attributes, {
             "prefix": ("0.0.0.0/0", refs), "next_hop": (hop, refs),
             "next_hop_mac": (mac, neighbor_refs),
         })
@@ -1068,7 +868,7 @@ def commit_structural_assertion(
                             "Cite evidence that the routed address is reported by the distinct remote interface.")
         assert hop is not None and node is not None
         neighbors = cited_neighbor_macs(left, hop)
-        remote_mac = _mac(node.attributes.get("mac_address"))
+        remote_mac = normalized_mac(node.attributes.get("mac_address"))
         mac_refs: set[str] = set()
         if remote_mac is not None and set(neighbors) == {remote_mac}:
             for entry in node.attribute_sources.get("mac_address", ()):
@@ -1077,7 +877,7 @@ def commit_structural_assertion(
             return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_NEXT_HOP_BINDING_REQUIRED", "basis_refs",
                             "Cite the local neighbor mapping and the matching remote interface MAC.")
         support = route_refs | ownership | mac_refs | neighbors[remote_mac]
-        params = relation_parameters({"next_hop": (hop, support), "next_hop_mac": (remote_mac, support)})
+        params = relation_parameters(item.attributes, {"next_hop": (hop, support), "next_hop_mac": (remote_mac, support)})
         if params is None:
             return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_NEXT_HOP_VALUE_UNPROVED", "attributes",
                             "Use the observed next-hop IP; do not use this relation to assign other properties.")
@@ -1089,13 +889,13 @@ def commit_structural_assertion(
                             "VRRP state belongs to an authorized VRRP instance, not a device or address.")
         expected: dict[str, JsonValue] = {}
         for key, raw in (item.attributes or {}).items():
-            if (field := _VRRP_ALIASES.get(key)) is None:
+            if (field := VRRP_ALIASES.get(key)) is None:
                 if key in _KNOWN_ATTRIBUTES or key in _NETWORK_VALUE_FIELDS:
                     return _failure("INVALID_ARGUMENTS", "STRUCTURAL_VRRP_MIXED_OWNERS", f"attributes.{key}",
                                     "Separate the interface property from the VRRP instance.")
                 return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_VRRP_UNMAPPED",
                                 "attributes", "Share the unmapped observation with its source in the handoff or report.")
-            val = _vr_value(field, raw)
+            val = vrrp_value(field, raw)
             if val is None or (field in expected and expected[field] != val):
                 return _failure("INVALID_ARGUMENTS", "STRUCTURAL_VRRP_INVALID_VALUE", "attributes",
                                 "Use a valid VRID, family, IP, MAC, role, or priority for that field.")
@@ -1135,7 +935,7 @@ def commit_structural_assertion(
         for field, value in expected.items():
             if field in {"family", "vrid"}:
                 continue
-            old = _vr_value(field, node.attributes.get(field))
+            old = vrrp_value(field, node.attributes.get(field))
             if old == value and any(qualified_parser(entry) for entry in node.attribute_sources.get(field, ())):
                 continue
             if field in {"master_ip", "virtual_mac"}:
@@ -1195,7 +995,7 @@ def commit_structural_assertion(
     vrrp_updates: dict[str, tuple[JsonValue, TopologySource]] = {}
     vr_keys = (item.attributes or {}).keys()
     is_vrrp = item.kind != "relation" and bool(vr_keys) and (
-        left.object_type == ObjectType.VRRP_INSTANCE or bool(vr_keys & _VRRP_SIGNAL)
+        left.object_type == ObjectType.VRRP_INSTANCE or bool(vr_keys & VRRP_SIGNAL)
     )
     if is_vrrp:
         verified = vr_instance()
@@ -1297,12 +1097,12 @@ def commit_structural_assertion(
         # A verified route can independently establish its own real egress;
         # validate the exact route before touching graph, even on duplicate.
         for key, value in (item.attributes or {}).items():
-            if _route_label(key) is None:
+            if route_label(key) is None:
                 continue
             if route_checks:
                 return _failure("INVALID_ARGUMENTS", "STRUCTURAL_ROUTE_ALIAS_CONFLICT", "attributes")
             try:
-                route = _route(left, value)
+                route = reported_route(left, value)
             except (ValueError, ValidationError):
                 return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_ROUTE_SHAPE", "attributes")
             if access is None:
@@ -1338,24 +1138,6 @@ def commit_structural_assertion(
             return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_SUBJECT_NOT_ESTABLISHED", "basis_refs")
 
 
-    def complete_address_capture(entry: TopologySource) -> bool:
-        # Existing Linux full-address output produces a collection. VRP brief
-        # rows and family-limited commands establish members, not that list.
-        locators = [source_locator(ref) for ref in entry.refs]
-        if any(where is None for where in locators):
-            return False
-        captures = {(where[0], where[1]) for where in locators if where is not None}
-        if len(captures) != 1:
-            return False
-        [(observation, digest)] = captures
-        row = roots.get(observation)
-        return bool(
-            row and row.request and row.request.args.get("command") in {"ip addr", "ip addr show"}
-            and row.payload.get("platform") in {"ctbench-ip", "linux"} and not row.truncated
-            and any(raw.stream == "stdout" and raw.digest == digest and raw.capture_complete
-                    and not raw.truncated for raw in row.raw_output_refs)
-        )
-
     def check_network_field(key: str, value: JsonValue) -> dict[str, JsonValue] | None:
         assert entity is not None
         if left.object_type != ObjectType.INTERFACE or item.kind == "relation":
@@ -1371,7 +1153,7 @@ def commit_structural_assertion(
                 collection, proposed = True, value
             else:
                 collection, proposed = False, [value]
-            parsed = [_address_fields(item) for item in proposed]
+            parsed = [address_fields(item) for item in proposed]
             if not parsed or any(address is None for address in parsed):
                 return _failure("INVALID_ARGUMENTS", "STRUCTURAL_IP_ADDRESS_FORMAT", "attributes",
                                 "Use an address with its prefix length, or a list of such addresses.")
@@ -1383,7 +1165,7 @@ def commit_structural_assertion(
             # Do not relabel that fact in the graph or use it to prove absence of siblings.
             known = entity.attributes.get("ip_addresses")
             prefix = entity.attributes.get("reported_ip_prefix")
-            has_prefix = _address_fields(prefix) is not None
+            has_prefix = address_fields(prefix) is not None
             known_properties: dict[str, list[JsonValue]] = {}
             if isinstance(known, list):
                 known_properties["ip_addresses"] = known
@@ -1399,9 +1181,9 @@ def commit_structural_assertion(
                                  "address report; a RIB or VRRP role alone is insufficient."))
             matching = [
                 field for field, values in known_properties.items()
-                if all(any(_matches_address(want, have) for have in values) for want in members)
+                if all(any(matches_address(want, have) for have in values) for want in members)
                 and (not collection or len(values) == len(members) and (
-                    not has_prefix or any(_matches_address(want, prefix) for want in members)
+                    not has_prefix or any(matches_address(want, prefix) for want in members)
                 ))
             ]
             if not matching:
@@ -1411,13 +1193,13 @@ def commit_structural_assertion(
                                  "or use ip_address for a single evidenced member." if collection else
                                  "The proposed ip_address member does not match this interface. "
                                  "Check its family, prefix length and cited row."))
-            if any((not collection or complete_address_capture(entry)) and qualified_parser(entry)
+            if any((not collection or complete_address_capture(entry, roots)) and qualified_parser(entry)
                    for field in matching for entry in entity.attribute_sources.get(field, ())):
                 return None
             if not collection and "ip_addresses" in matching:
                 [wanted] = members
                 for values, refs in linux_rows(left, "ip_addresses"):
-                    if isinstance(values, list) and any(_matches_address(wanted, row) for row in values):
+                    if isinstance(values, list) and any(matches_address(wanted, row) for row in values):
                         used.update(refs)
                         return None
             return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_IP_ADDRESS_FIELD_UNCOVERED", "basis_refs",
@@ -1427,8 +1209,8 @@ def commit_structural_assertion(
                              if collection else "ip_address needs the interface heading and matching "
                              "address row in the cited material; another interface's row is insufficient."))
         if key == "mac_address":
-            wanted = _mac(value)
-            if wanted is not None and wanted == _mac(entity.attributes.get("mac_address")):
+            wanted = normalized_mac(value)
+            if wanted is not None and wanted == normalized_mac(entity.attributes.get("mac_address")):
                 if any(qualified_parser(entry) for entry in entity.attribute_sources.get(key, ())):
                     return None
             return _failure("INSUFFICIENT_BASIS", "STRUCTURAL_INTERFACE_MAC_UNSUPPORTED", "basis_refs",
@@ -1490,7 +1272,7 @@ def commit_structural_assertion(
         if is_vrrp or verified_relation:
             continue  # The relevant proposition already checked every supplied field.
         lowered = key.casefold()
-        if relation is None and item.kind == "relation" and lowered in _VRRP_ALIASES:
+        if relation is None and item.kind == "relation" and lowered in VRRP_ALIASES:
             return _failure("INVALID_ARGUMENTS", "STRUCTURAL_RELATION_ATTRIBUTE_SCOPE", "attributes",
                             "Submit endpoint properties on the endpoint, or specify a sourced association parameter.")
         if lowered in _NETWORK_VALUE_FIELDS:
@@ -1517,7 +1299,7 @@ def commit_structural_assertion(
                 ref: line for ref, rows in windows.items() for window in rows
                 if window[0].device.upper() == _owner(left) and window[0].request is not None
                 and window[0].request.args.get("command") == "display vrrp verbose"
-                for line in _source_lines(window)
+                for line in source_lines(window)
                 if report is not None and line.casefold() == report[1].casefold()
             }
             if not reports:
@@ -1525,7 +1307,7 @@ def commit_structural_assertion(
                                 "Preserve only the bounded VRRP4 command report that was actually cited.")
             assertions["open:vrrp_note"] = (next(iter(reports.values())), source(reports))
             continue
-        if _route_label(key) is not None:
+        if route_label(key) is not None:
             if item.kind == "relation":
                 return _failure("UNSUPPORTED_REPRESENTATION", "STRUCTURAL_ROUTE_SHAPE", "attributes")
             continue

@@ -338,7 +338,7 @@ def _producer_topology(
     permitted: Callable, evaluated_at: datetime,
 ) -> dict[str, dict]:
     from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-    from anthill.topology.sources import topology_source_lookup
+    from anthill.evidence.topology_sources import topology_source_lookup
     from anthill.contracts.scopes import InvestigationTarget
     from anthill.evidence.ledger import InMemoryEvidenceLedger
     from anthill.topology.query import select_topology

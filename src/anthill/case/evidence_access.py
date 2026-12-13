@@ -63,7 +63,7 @@ from anthill.network.route_projection import (
     project_loc_rib_route,
     project_peer_route,
 )
-from anthill.topology.sources import topology_source_lookup
+from anthill.evidence.topology_sources import topology_source_lookup
 from anthill.topology.query import TopologySelection, object_within_devices
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 

@@ -11,7 +11,7 @@ from sqlite3 import connect
 import pytest
 
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.topology.sources import topology_source_lookup
+from anthill.evidence.topology_sources import topology_source_lookup
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import ContextEpochs
