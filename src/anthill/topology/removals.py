@@ -21,7 +21,7 @@ def stage_topology_removals(
     evidence: dict[str, EvidenceRecord], observed: dict[str, ObservationRecord],
     resolve: Callable[[Collection[str], str], dict[str, tuple[str, ...]]],
     topology_sources: Callable[[str], str | None] | None, stdout_coverage: Callable | None,
-) -> tuple[dict[str, JsonValue], list[dict[str, JsonValue]], dict[str, tuple[str, ...]], set[str]]:
+) -> tuple[dict[str, JsonValue], list[dict[str, JsonValue]], dict[str, tuple[str, ...]]]:
     """Stage the complete list on a private graph, never mutate the authoritative graph."""
     material_roots: dict[str, tuple[str, ...]] = {}
     allowed = set(visible_refs)
@@ -110,12 +110,4 @@ def stage_topology_removals(
     }
     if graph == original:
         receipt["status"] = "NO_CHANGE"
-    graph_roots = {
-        root for ref in changed
-        for entity in (graph.nodes.get(ref) or graph.edges[ref],)
-        for source in (*entity.sources, *(
-            source for entries in entity.attribute_sources.values() for source in entries
-        ))
-        for material in source.refs for root in material_roots.get(material, ())
-    }
-    return receipt, removals, material_roots, graph_roots
+    return receipt, removals, material_roots

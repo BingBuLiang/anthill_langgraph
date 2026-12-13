@@ -18,6 +18,7 @@ from anthill.host.budget import wire_balance
 from anthill.host.budget import ACCESS_RESOURCES
 from anthill.network.inventory import DeviceCapabilityApplicability
 from anthill.host.context_projector import DiagnosisContextProjector
+from anthill.host.scope import initial_footprint
 from anthill.host.scoping_execution import investigate_structure
 from anthill.communication.scoping import (
     bind_scoping_return, build_scoping_result, require_scoping_replay_identity, scoping_request,
@@ -30,7 +31,6 @@ from anthill.host import history_authority
 from anthill.host.history_authority import bind_disclosed_sources
 from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.network.cli_policy import cli_admission_issue
-from anthill.evidence.capture import complete_stdout_digest
 from anthill.host.availability import exact_replay_commands, topology_query_stamp
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.structural_batch import apply_assertion_parts
@@ -78,7 +78,6 @@ from anthill.contracts.errors import (
 from anthill.contracts.verification import RequestDiscoveryAction, VerificationAssignment
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream
-from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
 from anthill.contracts.scoping import (
     ScopingGoal,
     InitialScopingHandoff,
@@ -272,6 +271,12 @@ class _ScopingPass:
         self.permits_parent_raw = permits_parent_raw
         self.permits_parent_observation = permits_parent_observation
         self.initial = request is None
+        self.advance_footprint = None
+        if self.initial:
+            self.advance_footprint = lambda rows: initial_footprint(
+                rows, scope=runner.session.scope, epochs=runner.session.epochs,
+                permits=self.permits_observation,
+            )
 
     async def run(self) -> ScopingResult:
         session = self.runner.session
@@ -777,7 +782,7 @@ class _ScopingPass:
             delivered_evidence=delivered,
             visible_refs=selection.citation_basis().keys(),
             devices=frozenset(self.boundary_devices), permits=self.permits_observation,
-            delegation_id=self.delegation_id, advance_footprint=self.advance_footprint,
+            delegation_id=self.delegation_id,
         )
         if isinstance(items := receipt.get("topology_refs"), list):
             self.topology_refs.update(item for item in items if isinstance(item, str))
@@ -867,30 +872,6 @@ class _ScopingPass:
         ):
             return None
         return "NO_SAFE_READ_SCOPE"
-
-    def advance_footprint(self, rows: Collection[ObservationRecord]) -> InvestigationScope:
-        session = self.runner.session
-        scope = session.scope
-        if not self.initial:
-            return scope
-        devices = {
-            row.device for row in rows
-            if self.permits_observation(row) and row.status is ObservationStatus.SUCCEEDED
-            and not row.truncated and row.raw_archive_status != "FAILED"
-            and row.normalization_status != "FAILED"
-            and row.payload.get("config_epoch") == session.epochs.config_epoch
-            and row.payload.get("state_epoch") == session.epochs.state_epoch
-            and (row.operation != READ_CLI or complete_stdout_digest(row) is not None)
-        } - scope.observation_targets
-        if not devices:
-            return scope
-        return InvestigationScope.model_validate(scope.model_dump() | {
-            "revision": scope.revision + 1,
-            "observation_targets": scope.observation_targets | devices,
-            "frontier_targets": scope.frontier_targets - devices,
-            "readiness": ScopeReadiness.READY,
-            "readiness_detail": "",
-        })
 
     def permits_catalog_request(self, request: ReadRequest) -> bool:
         if not self.permits_scope_request(request):

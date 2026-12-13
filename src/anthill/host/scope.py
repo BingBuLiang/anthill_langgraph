@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
+
+from anthill.contracts.context_pack import ContextEpochs
+from anthill.contracts.enums import ObservationStatus
+from anthill.contracts.network import READ_CLI
+from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.capture import complete_stdout_digest
 
 from anthill.entrypoints.interpretation import (
     extract_seeds,
@@ -196,3 +202,28 @@ def revise_scope(
         readiness=ScopeReadiness.READY,
         task_contract_revision=current_scope.task_contract_revision,
     )
+
+
+def initial_footprint(
+    rows: Collection[ObservationRecord], *, scope: InvestigationScope, epochs: ContextEpochs,
+    permits: Callable[[ObservationRecord], bool],
+) -> InvestigationScope:
+    """Extend the initial footprint only with complete, current and authorized reads."""
+    devices = {
+        row.device for row in rows
+        if permits(row) and row.status is ObservationStatus.SUCCEEDED
+        and not row.truncated and row.raw_archive_status != "FAILED"
+        and row.normalization_status != "FAILED"
+        and row.payload.get("config_epoch") == epochs.config_epoch
+        and row.payload.get("state_epoch") == epochs.state_epoch
+        and (row.operation != READ_CLI or complete_stdout_digest(row) is not None)
+    } - scope.observation_targets
+    if not devices:
+        return scope
+    return InvestigationScope.model_validate(scope.model_dump() | {
+        "revision": scope.revision + 1,
+        "observation_targets": scope.observation_targets | devices,
+        "frontier_targets": scope.frontier_targets - devices,
+        "readiness": ScopeReadiness.READY,
+        "readiness_detail": "",
+    })

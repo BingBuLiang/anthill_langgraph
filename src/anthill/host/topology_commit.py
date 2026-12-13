@@ -147,7 +147,6 @@ def commit_topology_removals(
     access: "EvidenceAccess | None", delivered_evidence: Collection[str],
     visible_refs: Collection[str], devices: frozenset[str],
     permits: Callable[[ObservationRecord], bool], delegation_id: str,
-    advance_footprint: Callable[[tuple[ObservationRecord, ...]], InvestigationScope] | None = None,
 ) -> tuple[dict[str, JsonValue], tuple[int, dict, dict] | None]:
     if session.store is None:
         raise ContractViolation("TOPOLOGY_STORE_UNAVAILABLE")
@@ -173,7 +172,7 @@ def commit_topology_removals(
             permits=permits, devices=devices, current=current,
         )
 
-    receipt, removals, material_roots, graph_roots = stage_topology_removals(
+    receipt, removals, material_roots = stage_topology_removals(
         original, graph, update, visible_refs=visible_refs, devices=devices,
         known_devices=session.inventory.devices | session.case.task.denied_read_devices,
         evidence=evidence, observed=observed, resolve=resolve, topology_sources=topology_sources,
@@ -181,9 +180,6 @@ def commit_topology_removals(
     )
     if receipt["status"] == "NO_CHANGE":
         return receipt, None
-    scope = session.scope
-    if advance_footprint and receipt["topology_refs"]:
-        scope = advance_footprint(tuple(observed[root] for root in sorted(graph_roots)))
 
     successor = session.case.advance(CaseStatus.RUNNING)
 
@@ -195,8 +191,6 @@ def commit_topology_removals(
         )
         tx.replace(successor, session.case.revision)
         tx.replace_topology(original, graph)
-        if scope != session.scope:
-            tx.replace_scope(scope, session.scope.revision)
 
     session.trace.append(
         "scoping_topology_committed", {
@@ -208,7 +202,6 @@ def commit_topology_removals(
         }, commit=persist,
     )
     session.case, session.network_context = successor, graph
-    session.scope = scope
     sequence = len(session.trace.events)
     return receipt, (sequence, deepcopy(session.trace.events[-1]), deepcopy(receipt))
 
