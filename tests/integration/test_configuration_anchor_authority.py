@@ -19,7 +19,7 @@ from test_p3_s5_verification import events, sdk_role, working_windows
 from test_p3_s5_verification import s5 as s5
 
 from anthill.host.context_projector import DiagnosisContextProjector
-from anthill.case.orchestration.turn_admission import TurnAdmissionService
+from anthill.case import results
 from anthill.contracts.enums import BudgetResource
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CONFIG_CAPTURE
@@ -217,7 +217,7 @@ async def test_missing_anchor_current_authority(s5, tmp_path, monkeypatch, scena
     seen = {}
     errors = []
     original_pack = DiagnosisContextProjector.pack
-    original_review = TurnAdmissionService.review_native_decision
+    original_review = results.commit_response
 
     def next_pack(projector, *args, **kwargs):
         if seen.pop("transition", False):
@@ -266,18 +266,18 @@ async def test_missing_anchor_current_authority(s5, tmp_path, monkeypatch, scena
             seen["transitioned"] = True
         return original_pack(projector, *args, **kwargs)
 
-    def observe_review(service, action, revision, stop, identity):
+    def observe_review(service, action, revision, stop, identity, **kwargs):
         if getattr(action, "selected", None):
             session = service.session
             before = authority_snapshot(session)
-            rejected = original_review(service, action, revision, stop, identity)
+            rejected = original_review(service, action, revision, stop, identity, **kwargs)
             after = authority_snapshot(session)
             if scenario != "text-only-mismatch":
                 assert rejected is not None and rejected.get("committed") is False
                 assert before == after and after["decision"] is None
             seen["transaction"] = (identity, before, after)
             return rejected
-        return original_review(service, action, revision, stop, identity)
+        return original_review(service, action, revision, stop, identity, **kwargs)
 
     def gda(turn, payload, menu):
         try:
@@ -352,7 +352,7 @@ async def test_missing_anchor_current_authority(s5, tmp_path, monkeypatch, scena
             raise
 
     monkeypatch.setattr(DiagnosisContextProjector, "pack", next_pack)
-    monkeypatch.setattr(TurnAdmissionService, "review_native_decision", observe_review)
+    monkeypatch.setattr(results, "commit_response", observe_review)
     out = tmp_path / "recipient"
     result, store = await s5.run(
         fixture(s5, scenario),

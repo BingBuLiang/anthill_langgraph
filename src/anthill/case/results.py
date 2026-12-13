@@ -1,20 +1,31 @@
 """Assemble the formal Case result from an authorized, verified diagnosis."""
 
+from asyncio import CancelledError
 from collections.abc import Callable
+from hashlib import sha256
+
+from pydantic import JsonValue
 
 from anthill.agents.general_diagnosis.supervisor import (
+    AbstainAction,
     ConcludeAction,
     DiagnosisTurn,
     PartialAction,
+    TerminalAction,
 )
 from anthill.communication.delivery import delivered_report_refs
 from anthill.contracts.diagnosis import (
     DiagnosisDecisionProposal,
     DiagnosisResult,
 )
+from anthill.contracts.enums import CaseStatus
+from anthill.contracts.errors import ContractViolation
 from anthill.ctbench.scoring import scoring_line
+from anthill.host.cognition import reasoning_rejection, require_response_snapshot
 from anthill.host.decision_sources import response_sources
 from anthill.host.report_authority import require_selected_reports
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction
+from anthill.network.raw_outputs import RawOutputError
 from anthill.reasoning.decision import evaluate_response
 from anthill.reasoning.decision_basis import index_cited_claims
 
@@ -64,3 +75,109 @@ def admit_response(
         ),
         check_output=scoring_line, assemble=assemble,
     )
+
+
+def commit_response(
+    projector, action: TerminalAction, revision: int, required_stop: str | None,
+    tool_call: tuple[str, str], *, validate_conclusion: Callable[[DiagnosisResult], None] | None = None,
+) -> JsonValue | None:
+    session = projector.session
+    digest = sha256(action.model_dump_json().encode()).hexdigest()
+    if result := session.case.diagnosis_result:
+        if result.action_identity == tool_call and result.action_digest == digest:
+            return None
+        return {"stage": "HOST_ADMISSION", "code": "CASE_ALREADY_FINALIZED",
+                "reason": "The Case already has a formal response.", "retryable": False}
+
+    session.refresh_projection_evidence()
+    snapshot = projector.model_snapshot
+    authority_kinds = {"cognition_committed", "verification_report", "verification_report_delivered"}
+    authority = tuple(row for row in session.trace.events if row["kind"] in authority_kinds)
+    try:
+        require_response_snapshot(session, snapshot)
+        if isinstance(action, ConcludeAction):
+            journal_reports = {
+                row["payload"].get("report_ref") for row in authority
+                if row["kind"] == "verification_report" and row["payload"].get("report_ref")
+            }
+            if journal_reports != {
+                row.report_ref for row in session.completed_reports.values() if row.report_ref
+            }:
+                raise ContractViolation("DECISION_REPORT_AUTHORITY_UNSYNCHRONIZED")
+        turn = DiagnosisTurn(action=action)
+        candidate, issue = admit_response(
+            projector, turn, action_identity=tool_call, action_digest=digest,
+            validate_conclusion=validate_conclusion,
+        )
+    except ContractViolation as exc:
+        if isinstance(exc, RawOutputError) or str(exc) == "DECISION_ANCHOR_ARCHIVE_INTEGRITY":
+            raise
+        return reasoning_rejection(session, exc, revision, tool_call, extra={"committed": False})
+    if issue is not None:
+        session.trace.append("diagnosis_turn_rejected", {
+            "diagnosis_revision": revision, "invocation": tool_call[0], "tool_call_id": tool_call[1],
+            "reason": issue["reason"], "admission_issue": issue,
+        })
+        return issue
+    assert candidate is not None
+    status = CaseStatus.ABSTAINED if isinstance(action, AbstainAction) else CaseStatus.COMPLETED
+    completed = session.case.advance(status, result=candidate)
+    previous_budget_revision = session.budget_revision
+    def validate_snapshot(tx: DomainTransaction) -> None:
+        require_response_snapshot(session, snapshot, tx)
+        if tuple(row for row in tx.diagnosis_events(session.case.case_id)
+                 if row["kind"] in authority_kinds) != authority:
+            raise ContractViolation("DECISION_REPORT_OR_COGNITION_AUTHORITY_CHANGED")
+        if isinstance(action, ConcludeAction):
+            # Re-evaluate independent support under the same snapshot as the commit.
+            # Do not forward private authority errors through terminal correction.
+            try:
+                for hypothesis_ref, refs in candidate.proposal.reports_by_hypothesis.items():
+                    require_selected_reports(
+                        session, (hypothesis_ref,), refs, projector.cognition_material,
+                        state=session.epistemic, tx=tx,
+                    )
+            except ContractViolation as exc:
+                raise ContractViolation("DECISION_REPORT_OR_COGNITION_AUTHORITY_CHANGED") from exc
+        session.persist_budget(tx)
+
+    payload = {
+        "action": action.model_dump(mode="json"),
+        "diagnosis_revision": revision,
+        "invocation": tool_call[0], "tool_call_id": tool_call[1], "action_digest": digest,
+        "decision": turn.decision.value, "diagnostic_decision": candidate.diagnostic_decision,
+        "proposal": candidate.proposal.model_dump(mode="json"),
+        "host_admission": candidate.host_admission,
+        "closing_trigger": required_stop,
+    }
+    try:
+        session.trace.append("diagnosis_turn", payload, completion=completed, commit=validate_snapshot)
+    except (Exception, CancelledError) as exc:
+        if session.store is None:
+            raise
+        # Only the authoritative response, keyed to this action, can settle a lost acknowledgement.
+        try:
+            with session.store.transaction(write=False) as tx:
+                saved = tx.get(session.case.case_id)
+                revision_on_disk, _ = tx.budget(session.case.case_id, "VERIFICATION")
+                events = tx.diagnosis_events(session.case.case_id)
+        except Exception:
+            raise ContractViolation("DIAGNOSIS_COMMIT_UNCONFIRMED") from exc
+        session.budget_revision = revision_on_disk
+        if saved.diagnosis_result != candidate:
+            session.budget_revision = previous_budget_revision
+            if isinstance(exc, ContractViolation) and str(exc) in {
+                "DECISION_REPORT_OR_COGNITION_AUTHORITY_CHANGED",
+                "DECISION_EVIDENCE_CHANGED", "REASONING_CONTEXT_CHANGED",
+                "MODEL_CASE_CONTEXT_CHANGED", "DIAGNOSIS_READ_SCOPE_CHANGED",
+                "TOPOLOGY_CONTEXT_CHANGED",
+            }:
+                if saved != session.case or events != tuple(session.trace.events):
+                    session.decision_conflict = True
+                session.trace.events[:] = events
+                return reasoning_rejection(session, exc, revision, tool_call, extra={"committed": False})
+            raise
+        completed = saved
+        session.trace.events[:] = events
+    session.case = completed
+    return None

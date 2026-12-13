@@ -1,6 +1,9 @@
 """Assemble, start and finalize the diagnosis in the current Case."""
 
 from asyncio import CancelledError
+from functools import partial
+
+from anthill.case import results
 from collections.abc import Callable
 from sqlite3 import Error as SQLiteError
 
@@ -154,7 +157,7 @@ async def run_diagnosis(
     failure_already_persisted = False
     admission = TurnAdmissionService(
         session, projector, read_coordinator, scoping_runner, model_calls_remaining,
-        {symptom.symptom_type for symptom in case.task.goal.symptoms}, validate_conclusion,
+        partial(results.commit_response, projector, validate_conclusion=validate_conclusion),
     )
     try:
         stop = await execute_diagnosis(

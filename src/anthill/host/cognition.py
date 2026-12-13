@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 from anthill.contracts.cognition import Producer
 from anthill.contracts.errors import ContractViolation
+from anthill.evidence.decision_basis import evidence_version
+from anthill.evidence.references import ReferenceIssue
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.reasoning.cognition import (
@@ -88,3 +90,45 @@ def commit_cognition(
     if evidence_access is not None:
         evidence_access.note_committed_references(material)
     return True, commit.local_refs
+
+
+def require_response_snapshot(
+    session: DiagnosisSession, snapshot: tuple[int, int, str] | None,
+    tx: DomainTransaction | None = None, *, check_evidence: bool = True,
+) -> None:
+    """Keep pre-execution checks separate from the commit transaction's authoritative check."""
+    if tx is None:
+        session.require_current_model_context()
+    else:
+        if tx.get(session.case.case_id) != session.case:
+            raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
+        session.require_current_read_context(tx, ())
+    if snapshot is None or snapshot[:2] != (session.case.revision, session.scope.revision):
+        raise ContractViolation("REASONING_CONTEXT_CHANGED")
+    if check_evidence:
+        case_id = session.case.case_id
+        ledger = tx.evidence(case_id) if tx is not None else session.ledger.active_for_case(case_id)
+        if snapshot[2] != evidence_version(session.epochs, ledger):
+            raise ContractViolation("REASONING_CONTEXT_CHANGED")
+
+
+def reasoning_rejection(
+    session: DiagnosisSession, exc: ContractViolation, revision: int, tool_call: tuple[str, str], *,
+    extra: dict | None = None,
+) -> dict:
+    reason = str(exc)
+    if reason in {"MODEL_CASE_CONTEXT_CHANGED", "TOPOLOGY_CONTEXT_CHANGED"}:
+        session.decision_conflict = True
+    changed = reason.endswith(("_CHANGED", "_UNSYNCHRONIZED"))
+    issue = {
+        "stage": "HOST_ADMISSION", "code": reason.partition(":")[0], "reason": reason,
+        **({"responsibility": "HOST", "reason": reason + ". Host snapshot changed. Editing parameters cannot restore it."}
+           if changed else {}),
+        **(exc.feedback() if isinstance(exc, ReferenceIssue) else {}),
+        **(extra or {}),
+    }
+    session.trace.append("diagnosis_turn_rejected", {
+        "diagnosis_revision": revision, "invocation": tool_call[0], "tool_call_id": tool_call[1],
+        "reason": reason, "admission_issue": issue,
+    })
+    return issue

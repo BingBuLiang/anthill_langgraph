@@ -17,7 +17,7 @@ from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.orchestration import turn_admission
+from anthill.case import results
 from anthill.host.report_authority import require_selected_reports
 from anthill.communication.delivery import committed_report, report_delivery_record_matches
 from anthill.communication.messages import AgentEndpoint, ReportEnvelope
@@ -45,7 +45,7 @@ async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
     stages = {"gda": 0, "hva": [0, 0]}
     checks = []
     errors = []
-    admit_response = turn_admission.admit_response
+    admit_response = results.admit_response
 
     def inspect_admission(projector, turn, **kwargs):
         candidate = admit_response(projector, turn, **kwargs)
@@ -128,7 +128,7 @@ async def test_rca_checks_each_selected_mechanism_with_envelope_authority(
         checks.append("production RCA gate exercised before the terminal transaction")
         return candidate
 
-    monkeypatch.setattr(turn_admission, "admit_response", inspect_admission)
+    monkeypatch.setattr(results, "admit_response", inspect_admission)
 
     def look():
         return tools_reply("look", {"request": inspect_stdout(refs["observation"], ENTRY)["request"]})

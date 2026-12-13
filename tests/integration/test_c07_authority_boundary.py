@@ -9,7 +9,8 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 from anthill.workbench.projection import material_ranges
 from anthill.communication.delivery import committed_report
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
-from anthill.case.orchestration import turn_admission, verification_runner
+from anthill.case import results
+from anthill.case.orchestration import verification_runner
 from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.evidence.references import ReferenceIssue
 from anthill.contracts.enums import BudgetResource, CaseStatus
@@ -39,7 +40,7 @@ async def test_c07_refutation_authority_is_not_the_recipient_view(tmp_path, monk
     """
     original_material = DiagnosisContextProjector.cognition_material
     original_commit = verification_runner._VerificationAssignmentSession.commit
-    original_admit = turn_admission.admit_response
+    original_admit = results.admit_response
     collected = {}
     gda_wires = []
     errors = []
@@ -101,7 +102,7 @@ async def test_c07_refutation_authority_is_not_the_recipient_view(tmp_path, monk
 
     monkeypatch.setattr(DiagnosisContextProjector, "cognition_material", receiver_material)
     monkeypatch.setattr(verification_runner._VerificationAssignmentSession, "commit", record_report)
-    monkeypatch.setattr(turn_admission, "admit_response", inspect_complete_admission)
+    monkeypatch.setattr(results, "admit_response", inspect_complete_admission)
 
     def handle(request):
         wire = json.loads(request.content)

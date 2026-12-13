@@ -12,7 +12,7 @@ from anthill.workbench.projection import material_ranges
 from anthill.infrastructure.diagnosis_graph_export import load_snapshot
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.case import finalizer
-from anthill.case.orchestration.turn_admission import TurnAdmissionService
+from anthill.case import results
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
 
@@ -37,7 +37,7 @@ async def test_formal_abstain_commit_and_recovery(tmp_path, monkeypatch, mode):
     append = DomainTransaction.append_diagnosis_event
     complete = DomainTransaction.complete
     transaction = SQLiteDomainStore.transaction
-    review = TurnAdmissionService.review_native_decision
+    review = results.commit_response
 
     def inject_commit(tx, *args, **kwargs):
         nonlocal committed
@@ -77,7 +77,7 @@ async def test_formal_abstain_commit_and_recovery(tmp_path, monkeypatch, mode):
     monkeypatch.setattr(DomainTransaction, "append_diagnosis_event", inject_audit)
     monkeypatch.setattr(SQLiteDomainStore, "transaction", inject_transaction)
     if mode == "duplicate":
-        monkeypatch.setattr(TurnAdmissionService, "review_native_decision", duplicate)
+        monkeypatch.setattr(results, "commit_response", duplicate)
     if mode == "presenter":
         monkeypatch.setattr(finalizer, "render_diagnosis_result", fail_presenter)
 
@@ -196,7 +196,7 @@ async def test_joint_attribution_can_remain_partial(tmp_path, monkeypatch):
 @pytest.mark.parametrize("timing", ["undelivered", "after_gate", "evidence_after_gate", "scope_after_gate"])
 async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeypatch, timing):
     """C07 through two real Assignments and the existing SQLite authority fences."""
-    from anthill.case.orchestration import turn_admission, verification_runner
+    from anthill.case.orchestration import verification_runner
     from anthill.contracts.enums import BudgetResource
     from anthill.agents.general_diagnosis import supervisor
 
@@ -205,7 +205,7 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
     gda_turn = 0
     assignments = []
     commit = verification_runner._VerificationAssignmentSession.commit
-    admit = turn_admission.admit_response
+    admit = results.admit_response
     compact = supervisor._compact_verification_feedback
 
     def delay_refutation(worker, report, interruption):
@@ -246,7 +246,7 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
         return payload
 
     monkeypatch.setattr(verification_runner._VerificationAssignmentSession, "commit", delay_refutation)
-    monkeypatch.setattr(turn_admission, "admit_response", after_gate)
+    monkeypatch.setattr(results, "admit_response", after_gate)
     monkeypatch.setattr(supervisor, "_compact_verification_feedback", withhold)
 
     def handle(request):
@@ -482,9 +482,8 @@ async def test_connection_failure_preserves_terminal_rejection(tmp_path, monkeyp
 
 @pytest.mark.parametrize("owners", [("HOST",), ("INVESTIGATION",), ("AGENT", "HOST")])
 async def test_admission_feedback_preserves_investigation(tmp_path, monkeypatch, owners):
-    from anthill.case.orchestration import turn_admission
 
-    original = turn_admission.admit_response
+    original = results.admit_response
     attempts = []
 
     def reject(projector, turn, **kwargs):
@@ -495,7 +494,7 @@ async def test_admission_feedback_preserves_investigation(tmp_path, monkeypatch,
         return None, {"stage": "HOST_ADMISSION", "reason": "Controlled rejection",
                       "code": failures[0]["code"], "errors": failures, "committed": False}
 
-    monkeypatch.setattr(turn_admission, "admit_response", reject)
+    monkeypatch.setattr(results, "admit_response", reject)
 
     def provider(request):
         wire = json.loads(request.content)

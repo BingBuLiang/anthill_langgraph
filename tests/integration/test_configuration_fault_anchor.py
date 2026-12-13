@@ -242,9 +242,9 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
 
         monkeypatch.setattr(working_set, "select_working_set", exclude_from_current_view)
     if scenario == "commit-invalidation":
-        from anthill.case.orchestration import turn_admission
+        from anthill.case import results
 
-        admit = turn_admission.admit_response
+        admit = results.admit_response
 
         def invalidate_after_gate(projector, *args, **kwargs):
             candidate, issue = admit(projector, *args, **kwargs)
@@ -258,7 +258,7 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
                     )
             return candidate, issue
 
-        monkeypatch.setattr(turn_admission, "admit_response", invalidate_after_gate)
+        monkeypatch.setattr(results, "admit_response", invalidate_after_gate)
 
     def checked(fn):
         def validate(*args):

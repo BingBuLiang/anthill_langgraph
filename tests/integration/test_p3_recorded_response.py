@@ -26,7 +26,7 @@ from anthill.reasoning.versions import note_cognition_delivery
 from anthill.case.results import admit_response
 from anthill.evidence.decision_basis import evidence_version
 from anthill.reasoning.epistemic_state import EpistemicState
-from anthill.case.orchestration.turn_admission import TurnAdmissionService
+from anthill.case import results
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.evidence.references import ReferenceIssue, resolve_evidence
 from anthill.reasoning.versions import bind_delivered_version
@@ -476,8 +476,8 @@ async def test_recorded_response_uses_confirmed_historical_scope(
         assert "investigation_value" not in recovered["diagnosis_result"]["proposal"]
         assert_original_unchanged()
         return
-    review = TurnAdmissionService(session, projector, None, None, lambda: 0, set(), None)
-    issue = review.review_native_decision(
+    issue = results.commit_response(
+        projector,
         action, sequence, "LLM_LAST_CALL" if sequence == 17 else None,
         ("historical-contract-replay", call["id"]),
     )

@@ -1,12 +1,10 @@
 """Case-side authority and persistence for the diagnosis supervisor's tools."""
 
-from asyncio import CancelledError
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from functools import partial
-from hashlib import sha256
 
 from pydantic import JsonValue, ValidationError
 
@@ -15,11 +13,10 @@ from anthill.evidence.coverage import unread_handoffs
 from anthill.evidence.disclosure import require_scoping_cues
 from anthill.communication.protocol import verification_request
 from anthill.reasoning.cognition import CognitionUpdate
-from anthill.host.cognition import commit_cognition
+from anthill.host.cognition import commit_cognition, reasoning_rejection, require_response_snapshot
 from anthill.reasoning.versions import note_cognition_delivery
 from anthill.host.executor import DiagnosisActionExecutor
 from anthill.host.context_projector import DiagnosisContextProjector
-from anthill.case.results import admit_response
 from anthill.evidence.decision_basis import evidence_version
 from anthill.host.diagnosis_read import (
     DiagnosisReadAlreadyObserved,
@@ -29,7 +26,6 @@ from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.network.cli_policy import cli_admission_issue
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.budget import protected_resources, wire_balance
-from anthill.host.report_authority import require_selected_reports
 from anthill.communication.scoping import require_scoping_wire, scoping_delivery_events, scoping_request
 from anthill.communication.delivery import (
     confirmed_report_deliveries,
@@ -40,14 +36,10 @@ from anthill.topology.versions import note_topology_delivery
 from anthill.reasoning.versions import canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.communication.messages import CommunicationAction
-from anthill.contracts.case import SymptomType
 from anthill.contracts.cognition import BoundRef, Producer
 from anthill.contracts.context_pack import (
     EpochMatch,
     KnowledgeSlice,
-)
-from anthill.contracts.diagnosis import (
-    DiagnosisResult,
 )
 from anthill.contracts.enums import (
     BudgetResource,
@@ -83,7 +75,6 @@ from anthill.agents.general_diagnosis.supervisor import (
     ReviseScopeAction,
     VerifyOpenAction,
 )
-from anthill.network.raw_outputs import RawOutputError
 
 
 @dataclass(frozen=True)
@@ -101,8 +92,7 @@ class TurnAdmissionService:
     read_coordinator: DiagnosisReadCoordinator
     scoping: ScopingRunner
     model_calls_remaining: Callable[[], int | None]
-    symptom_types: set[SymptomType]
-    validate_conclusion: Callable[[DiagnosisResult], None] | None
+    commit_response: Callable[[TerminalAction, int, str | None, tuple[str, str]], JsonValue | None]
     admission_state: dict[str, JsonValue] = dataclass_field(
         default_factory=lambda: {"consecutive_rejections": 0},
         init=False,
@@ -119,46 +109,6 @@ class TurnAdmissionService:
         default_factory=dict, init=False,
     )
 
-    def _require_response_snapshot(
-        self, tx: DomainTransaction | None = None, *, check_evidence: bool = True,
-    ) -> None:
-        session = self.session
-        if tx is None:
-            session.require_current_model_context()
-            ledger = session.ledger.active_for_case(session.case.case_id)
-        else:
-            if tx.get(session.case.case_id) != session.case:
-                raise ContractViolation("MODEL_CASE_CONTEXT_CHANGED")
-            session.require_current_read_context(tx, ())
-            ledger = tx.evidence(session.case.case_id)
-        current = session.case.revision, session.scope.revision, evidence_version(session.epochs, ledger)
-        snapshot = self.projector.model_snapshot
-        if snapshot is None or snapshot[:2] != current[:2]:
-            raise ContractViolation("REASONING_CONTEXT_CHANGED")
-        if check_evidence and snapshot[2] != current[2]:
-            raise ContractViolation("REASONING_CONTEXT_CHANGED")
-
-    def _reasoning_rejection(
-        self, exc: ContractViolation, revision: int, tool_call: tuple[str, str], *,
-        extra: dict | None = None,
-    ) -> dict:
-        reason = str(exc)
-        if reason in {"MODEL_CASE_CONTEXT_CHANGED", "TOPOLOGY_CONTEXT_CHANGED"}:
-            self.session.decision_conflict = True
-        changed = reason.endswith(("_CHANGED", "_UNSYNCHRONIZED"))
-        issue = {
-            "stage": "HOST_ADMISSION", "code": reason.partition(":")[0], "reason": reason,
-            **({"responsibility": "HOST", "reason": reason + ". Host snapshot changed. Editing parameters cannot restore it."}
-               if changed else {}),
-            **(exc.feedback() if isinstance(exc, ReferenceIssue) else {}),
-            **(extra or {}),
-        }
-        self.session.trace.append("diagnosis_turn_rejected", {
-            "diagnosis_revision": revision, "invocation": tool_call[0], "tool_call_id": tool_call[1],
-            "reason": reason, "admission_issue": issue,
-        })
-        return issue
-
     def review_reasoning(
         self, delta: CognitionUpdate, revision: int, required_stop: str | None,
         tool_call: tuple[str, str],
@@ -169,7 +119,8 @@ class TurnAdmissionService:
             if required_stop is not None:
                 raise ContractViolation(required_stop)
             session.refresh_projection_evidence()
-            self._require_response_snapshot(check_evidence=False)
+            snapshot = self.projector.model_snapshot
+            require_response_snapshot(session, snapshot, check_evidence=False)
             changed, refs = commit_cognition(
                 session, delta, producer=Producer(role="diagnosis.general"),
                 tool_call=tool_call, revision=revision,
@@ -177,119 +128,17 @@ class TurnAdmissionService:
                 current_material=self.projector.cognition_material,
                 resolve_report=self.projector.hypothesis_report,
                 bind_version=session.bind_cognition_version,
-                validate_transaction=self._require_response_snapshot, evidence_access=session.access,
+                validate_transaction=partial(require_response_snapshot, session, snapshot),
+                evidence_access=session.access,
             )
         except (ContractViolation, PermissionDenied, ValidationError) as exc:
-            return {}, self._reasoning_rejection(
+            return {}, reasoning_rejection(
+                session,
                 exc if isinstance(exc, ContractViolation) else ContractViolation(str(exc)),
                 revision, tool_call, extra={"committed": False},
             )
         self.reasoning_receipt = {"changed": changed}
         return refs, None
-
-    def review_native_decision(
-        self, action: TerminalAction, revision: int, required_stop: str | None,
-        tool_call: tuple[str, str],
-    ) -> JsonValue | None:
-        session = self.session
-        digest = sha256(action.model_dump_json().encode()).hexdigest()
-        if result := session.case.diagnosis_result:
-            if result.action_identity == tool_call and result.action_digest == digest:
-                return None
-            return {"stage": "HOST_ADMISSION", "code": "CASE_ALREADY_FINALIZED",
-                    "reason": "The Case already has a formal response.", "retryable": False}
-
-        session.refresh_projection_evidence()
-        authority_kinds = {"cognition_committed", "verification_report", "verification_report_delivered"}
-        authority = tuple(row for row in session.trace.events if row["kind"] in authority_kinds)
-        try:
-            self._require_response_snapshot()
-            if isinstance(action, ConcludeAction):
-                journal_reports = {
-                    row["payload"].get("report_ref") for row in authority
-                    if row["kind"] == "verification_report" and row["payload"].get("report_ref")
-                }
-                if journal_reports != {
-                    row.report_ref for row in session.completed_reports.values() if row.report_ref
-                }:
-                    raise ContractViolation("DECISION_REPORT_AUTHORITY_UNSYNCHRONIZED")
-            turn = DiagnosisTurn(action=action)
-            candidate, issue = admit_response(
-                self.projector, turn, action_identity=tool_call, action_digest=digest,
-                validate_conclusion=self.validate_conclusion,
-            )
-        except ContractViolation as exc:
-            if isinstance(exc, RawOutputError) or str(exc) == "DECISION_ANCHOR_ARCHIVE_INTEGRITY":
-                raise
-            return self._reasoning_rejection(exc, revision, tool_call, extra={"committed": False})
-        if issue is not None:
-            session.trace.append("diagnosis_turn_rejected", {
-                "diagnosis_revision": revision, "invocation": tool_call[0], "tool_call_id": tool_call[1],
-                "reason": issue["reason"], "admission_issue": issue,
-            })
-            return issue
-        assert candidate is not None
-        status = CaseStatus.ABSTAINED if isinstance(action, AbstainAction) else CaseStatus.COMPLETED
-        completed = session.case.advance(status, result=candidate)
-        previous_budget_revision = session.budget_revision
-        def validate_snapshot(tx: DomainTransaction) -> None:
-            self._require_response_snapshot(tx)
-            if tuple(row for row in tx.diagnosis_events(session.case.case_id)
-                     if row["kind"] in authority_kinds) != authority:
-                raise ContractViolation("DECISION_REPORT_OR_COGNITION_AUTHORITY_CHANGED")
-            if isinstance(action, ConcludeAction):
-                # Re-evaluate independent support under the same snapshot as the commit.
-                # Do not forward private authority errors through terminal correction.
-                try:
-                    for hypothesis_ref, refs in candidate.proposal.reports_by_hypothesis.items():
-                        require_selected_reports(
-                            session, (hypothesis_ref,), refs, self.projector.cognition_material,
-                            state=session.epistemic, tx=tx,
-                        )
-                except ContractViolation as exc:
-                    raise ContractViolation("DECISION_REPORT_OR_COGNITION_AUTHORITY_CHANGED") from exc
-            session.persist_budget(tx)
-
-        payload = {
-            "action": action.model_dump(mode="json"),
-            "diagnosis_revision": revision,
-            "invocation": tool_call[0], "tool_call_id": tool_call[1], "action_digest": digest,
-            "decision": turn.decision.value, "diagnostic_decision": candidate.diagnostic_decision,
-            "proposal": candidate.proposal.model_dump(mode="json"),
-            "host_admission": candidate.host_admission,
-            "closing_trigger": required_stop,
-        }
-        try:
-            session.trace.append("diagnosis_turn", payload, completion=completed, commit=validate_snapshot)
-        except (Exception, CancelledError) as exc:
-            if session.store is None:
-                raise
-            # Only the authoritative response, keyed to this action, can settle a lost acknowledgement.
-            try:
-                with session.store.transaction(write=False) as tx:
-                    saved = tx.get(session.case.case_id)
-                    revision_on_disk, _ = tx.budget(session.case.case_id, "VERIFICATION")
-                    events = tx.diagnosis_events(session.case.case_id)
-            except Exception:
-                raise ContractViolation("DIAGNOSIS_COMMIT_UNCONFIRMED") from exc
-            session.budget_revision = revision_on_disk
-            if saved.diagnosis_result != candidate:
-                session.budget_revision = previous_budget_revision
-                if isinstance(exc, ContractViolation) and str(exc) in {
-                    "DECISION_REPORT_OR_COGNITION_AUTHORITY_CHANGED",
-                    "DECISION_EVIDENCE_CHANGED", "REASONING_CONTEXT_CHANGED",
-                    "MODEL_CASE_CONTEXT_CHANGED", "DIAGNOSIS_READ_SCOPE_CHANGED",
-                    "TOPOLOGY_CONTEXT_CHANGED",
-                }:
-                    if saved != session.case or events != tuple(session.trace.events):
-                        session.decision_conflict = True
-                    session.trace.events[:] = events
-                    return self._reasoning_rejection(exc, revision, tool_call, extra={"committed": False})
-                raise
-            completed = saved
-            session.trace.events[:] = events
-        session.case = completed
-        return None
 
     def review_native_action(
         self, action: DiagnosisAction, revision: int, required_stop: str | None,
@@ -302,9 +151,9 @@ class TurnAdmissionService:
             )):
                 self.session.refresh_projection_evidence()
                 try:
-                    self._require_response_snapshot()
+                    require_response_snapshot(self.session, self.projector.model_snapshot)
                 except ContractViolation as exc:
-                    return self._reasoning_rejection(exc, revision, tool_call)
+                    return reasoning_rejection(self.session, exc, revision, tool_call)
             return self._admit_action(action, revision, required_stop, tool_call=tool_call)
         finally:
             if self.session.access:
@@ -336,7 +185,7 @@ class TurnAdmissionService:
         tool_call: tuple[str, str],
     ) -> JsonValue | None:
         if isinstance(action, (ConcludeAction, PartialAction, AbstainAction)):
-            return self.review_native_decision(
+            return self.commit_response(
                 action, revision, required_stop, tool_call,
             )
         turn = DiagnosisTurn(action=action)
@@ -1153,7 +1002,7 @@ class TurnAdmissionService:
         if access is not None and access.allow_text != self.session.allow_model_raw_output:
             raise PermissionDenied("MODEL_WIRE_RAW_POLICY_CHANGED")
         self.session.refresh_projection_evidence()
-        self._require_response_snapshot()
+        require_response_snapshot(self.session, self.projector.model_snapshot)
 
     def dispatch_general_evidence(
         self, payload: dict, invocation: str, tool_results: tuple[dict, ...] = (),
