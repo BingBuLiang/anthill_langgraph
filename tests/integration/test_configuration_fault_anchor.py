@@ -222,9 +222,9 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
     observed = {}
     exceptions = []
     if scenario == "folded":
-        from anthill.case.evidence_access import EvidenceAccess
+        from anthill.workbench import working_set
 
-        select = EvidenceAccess.select_working_set
+        select = working_set.select_working_set
 
         def exclude_from_current_view(access, feedbacks, **kwargs):
             if access.actor.startswith("diagnosis.general:") and "omit_from_wire" in observed:
@@ -238,7 +238,7 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
                 )
             return select(access, feedbacks, **kwargs)
 
-        monkeypatch.setattr(EvidenceAccess, "select_working_set", exclude_from_current_view)
+        monkeypatch.setattr(working_set, "select_working_set", exclude_from_current_view)
     if scenario == "commit-invalidation":
         from anthill.case.orchestration import turn_admission
 

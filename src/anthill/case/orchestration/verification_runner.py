@@ -10,8 +10,9 @@ from time import monotonic
 from typing import Literal, cast
 
 
+from anthill.workbench import working_set
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.context_pack import build_context_pack
+from anthill.workbench.context_pack import build_context_pack
 from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.host.budget import ACCESS_RESOURCES
@@ -46,12 +47,9 @@ from anthill.communication.messages import (
     VerificationReportPayload, VerificationRequestPayload, communication_message_id,
 )
 from anthill.contracts.cognition import BoundRef, ClaimEvaluation, Producer, Relation, SubmitClaims
-from anthill.case.references import (
-    topology_version,
-    present_topology_versions,
-    note_topology_delivery,
-    ReferenceIssue, bind_delivered_version, canonical_ref, resolve_evidence,
-)
+from anthill.evidence.references import ReferenceIssue, resolve_evidence
+from anthill.topology.versions import topology_version, present_topology_versions, note_topology_delivery
+from anthill.reasoning.versions import bind_delivered_version, canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.context_pack import (
     ContextPack,
@@ -673,7 +671,7 @@ class _VerificationAssignmentSession:
                 payload.pop("evidence_working_set", None)
             return fits(payload)
 
-        from anthill.case.evidence_access import projection_basis
+        from anthill.workbench.working_set import projection_basis
 
         context = payload.get("context", {})
         decisions, associated = projection_basis(
@@ -681,8 +679,8 @@ class _VerificationAssignmentSession:
             explicit=(*self.goal.evidence_refs, *self.goal.span_refs, *self.cues),
             confirmed_counter_reports=context.get("prior_verification_reports", ()),
         )
-        windows = access.select_working_set(
-            feedbacks, fits=fits_windows, terminal=payload.get("execution_phase") == "CLOSING",
+        windows = working_set.select_working_set(
+            access, feedbacks, fits=fits_windows, terminal=payload.get("execution_phase") == "CLOSING",
             decision_refs=decisions, associated_refs=associated,
         )
         if windows:

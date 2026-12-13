@@ -25,7 +25,8 @@ from anthill.case.orchestration.decision_admission import admit_response, eviden
 from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
+from anthill.evidence.references import ReferenceIssue, resolve_evidence
+from anthill.reasoning.versions import bind_delivered_version
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.case import OutputSpec
 from anthill.contracts.cognition import CognitionCommit

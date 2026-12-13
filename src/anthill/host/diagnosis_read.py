@@ -5,7 +5,8 @@ from dataclasses import dataclass
 
 from anthill.host.budget import BudgetLedger, reservation_key
 from anthill.network.selectors import bind_unique_afi, read_option_key
-from anthill.case.references import ReferenceIssue, canonical_ref
+from anthill.evidence.references import ReferenceIssue
+from anthill.reasoning.versions import canonical_ref
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import ContextEpochs, ReadFeedback
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal

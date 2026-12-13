@@ -14,7 +14,9 @@ from uuid import NAMESPACE_URL, uuid5
 from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.reasoning.fault_targets import ensure_hypothesis_fault_targets
-from anthill.case.references import ReferenceIssue, canonical_ref, topology_version
+from anthill.evidence.references import ReferenceIssue
+from anthill.topology.versions import topology_version
+from anthill.reasoning.versions import canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.case import TaskContract
 from anthill.contracts.cognition import (

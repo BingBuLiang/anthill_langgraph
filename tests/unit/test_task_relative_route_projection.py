@@ -1,4 +1,4 @@
-from anthill.case.context_pack import _select_relation_groups
+from anthill.workbench.context_pack import _select_relation_groups
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.relations import RouteNextHopRef, object_fingerprint
 from anthill.contracts.scoping import TopologySupport

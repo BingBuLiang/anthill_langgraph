@@ -11,8 +11,9 @@ from anthill.reasoning.fault_targets import (
     ensure_decision_fault_target,
     ensure_hypothesis_fault_targets,
 )
-from anthill.case.presentation import scoring_line, scoring_locators
-from anthill.case.references import ReferenceIssue, canonical_ref
+from anthill.ctbench.scoring import scoring_line, scoring_locators
+from anthill.evidence.references import ReferenceIssue
+from anthill.reasoning.versions import canonical_ref
 from anthill.contracts.cognition import BoundRef
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.diagnosis import (

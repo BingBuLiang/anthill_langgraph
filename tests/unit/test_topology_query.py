@@ -6,7 +6,7 @@ import pytest
 from fixtures.config_evidence import SAMPLE_BGP_RAW, produce_config_material
 
 from anthill.host.budget import BudgetLedger
-from anthill.case.context_pack import build_context_pack
+from anthill.workbench.context_pack import build_context_pack
 from anthill.network.inventory import AttestedInventory, EndpointAlias
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef

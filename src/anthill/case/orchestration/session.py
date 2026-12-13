@@ -25,7 +25,8 @@ from anthill.host.verification_host import (
 )
 from anthill.reasoning.fault_targets import fault_search_targets
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.case.references import ReferenceIssue, bind_delivered_version, resolve_evidence
+from anthill.evidence.references import ReferenceIssue, resolve_evidence
+from anthill.reasoning.versions import bind_delivered_version
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.communication.messages import AgentEndpoint, AgentRole, CommunicationSourceProof, RequestEnvelope
 from anthill.contracts.case import CaseRecord

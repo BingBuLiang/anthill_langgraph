@@ -9,7 +9,7 @@ r"""L1 结构化协议知识模型：带版本、可校验、可被 L1 各层消
 引擎）都能消费同一份事实：
 
 - ``anthill.case.interpretation``：症状 / 上下文文本 → $\Pi$（文本证据推断协议域）；
-- ``anthill.case.context_pack``：$\Pi$ → 面向辅助 Agent 的结构化协议知识摘要；
+- ``anthill.workbench.context_pack``：$\Pi$ → 面向辅助 Agent 的结构化协议知识摘要；
 - ``anthill.network.capabilities``：能力声明的 `protocol_domains` 词汇表校验。
 
 **纪律**

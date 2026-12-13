@@ -7,11 +7,12 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
+from anthill.workbench import working_set
 from anthill.host.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import EvidenceAccess, coverage_principal
 from anthill.host.budget import ACCESS_LIMITS
-from anthill.case.references import ReferenceIssue
+from anthill.evidence.references import ReferenceIssue
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
@@ -98,7 +99,7 @@ def restore_span(session, oid, total):
 
 
 def send(session, invocation, *feedbacks):
-    windows = session.select_working_set([dict(feedback) for feedback in feedbacks])
+    windows = working_set.select_working_set(session, [dict(feedback) for feedback in feedbacks])
     session.dispatch_working_set(invocation, windows)
     session.confirm_working_set(invocation, windows)
     return windows
@@ -187,7 +188,7 @@ def test_closing_workbench_rechecks_current_authority_and_applicability(archive)
     session.observation_is_fresh = lambda row: row.device != "CE3"
     stale_search, *_ = session.revalidate_detached(state, current_only=True)
     assert stale_search["status"] == "REJECTED" and "matches" not in stale_search
-    [retained] = session.select_working_set([stale_search], current_stdout_only=True)
+    [retained] = working_set.select_working_set(session, [stale_search], current_stdout_only=True)
     assert retained["observation_id"] == "obs:CE"
     assert len(session.receipts) == 3
 
@@ -208,7 +209,7 @@ def test_scoping_closing_retains_multiple_slices_and_never_grants_undelivered(ar
         session.raw_turn_bytes = limit
     def fits(rows):
         return not via_wire or sum(len(w["text"].encode()) for w in rows) <= limit
-    windows = session.select_working_set([], current_stdout_only=True, fits=fits)
+    windows = working_set.select_working_set(session, [], current_stdout_only=True, fits=fits)
     session.dispatch_working_set("closing", windows)
     event = session.trace.events[-1]["payload"]
     assert event["charged_bytes"] == 0
@@ -279,7 +280,7 @@ def test_working_set_has_no_per_window_threshold(archive, length):
     session = open_access()
     session.epochs = ContextEpochs(config_epoch="old")
     send(session, "first", read(session, row.observation_id, 0, length))
-    [window] = session.select_working_set([])
+    [window] = working_set.select_working_set(session, [])
     assert (window["start_byte"], window["end_byte"]) == (0, length)
     assert window["slice_digest"] == sha256(data).hexdigest()
     span, source = session.resolve_span(window["evidence_ref"], "basis_refs[0]", delivered=True)
@@ -327,29 +328,29 @@ def test_working_set_rechecks_permission_archive_and_budgets(archive, monkeypatc
         prepared = session.prepare_delivery(feedback, oid)
         send(session, oid, prepared)
     before = session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES]
-    windows = session.select_working_set([])
+    windows = working_set.select_working_set(session, [])
     assert len(windows) == 2
     after = session.budget.used[BudgetResource.ARCHIVE_SCAN_BYTES]
     assert after - before == 2 * len(text) + 1
 
     session.permits_raw = lambda row, _: row.observation_id == "obs:valid"
-    assert [row["observation_id"] for row in session.select_working_set([])] == ["obs:valid"]
+    assert [row["observation_id"] for row in working_set.select_working_set(session, [])] == ["obs:valid"]
     assert not session.delivered_answer_receipts("obs:revoked")
     session.permits_raw = None
     raw = BudgetResource.MODEL_RAW_BYTES
     usage = session.budget.used[raw]
-    prepared = session.select_working_set([])
+    prepared = working_set.select_working_set(session, [])
     session.permits_raw = lambda row, _: row.observation_id == "obs:valid"
     with pytest.raises(PermissionDenied, match="RAW_CAPTURE_OUTSIDE_ASSIGNMENT"):
         session.dispatch_working_set("revoked-after-preparation", prepared)
     assert session.budget.used[raw] == usage
     session.permits_raw = None
     session.budget.limits[raw] = 0
-    assert session.select_working_set([]) == []
+    assert working_set.select_working_set(session, []) == []
     session.budget.limits[raw] = ACCESS_LIMITS[raw]
     scan = BudgetResource.ARCHIVE_SCAN_BYTES
     session.budget.limits[scan] = session.budget.used[scan]
-    assert session.select_working_set([]) == []
+    assert working_set.select_working_set(session, []) == []
     session.budget.limits[scan] = ACCESS_LIMITS[scan]
     read_output = store.read_raw_output
 
@@ -359,7 +360,7 @@ def test_working_set_rechecks_permission_archive_and_budgets(archive, monkeypatc
         return read_output(case, observation_id, stream, **options)
 
     monkeypatch.setattr(store, "read_raw_output", corrupt)
-    assert [row["observation_id"] for row in session.select_working_set([])] == ["obs:valid"]
+    assert [row["observation_id"] for row in working_set.select_working_set(session, [])] == ["obs:valid"]
     assert not session.delivered_answer_receipts("obs:revoked")
     assert any(row["payload"].get("code") == "RAW_OUTPUT_CORRUPT"
                for row in session.trace.events if row["kind"] == "evidence_carry_revalidated")
@@ -642,10 +643,10 @@ def test_historical_redelivery_and_cleanup_leave_existing_authority_intact(archi
     used = session.budget.used[BudgetResource.EVIDENCE_ACCESS]
     session.budget.limits[BudgetResource.EVIDENCE_ACCESS] = used
 
-    first_sent = session.select_working_set([dict(first)])
+    first_sent = working_set.select_working_set(session, [dict(first)])
     session.dispatch_working_set("llm:failed", first_sent)
     redelivery = session.prepare_delivery(feedback, "llm:success")
-    second_sent = session.select_working_set([dict(redelivery)])
+    second_sent = working_set.select_working_set(session, [dict(redelivery)])
     session.dispatch_working_set("llm:success", second_sent)
     assert session.budget.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
     assert redelivery["windows"] == first["windows"]
@@ -712,14 +713,14 @@ def test_working_set_cannot_carry_between_assignments_or_cases(archive):
         access.epochs = ContextEpochs(config_epoch="old")
     feedback = read(first, row.observation_id, 0, 24)
     send(first, "first", feedback)
-    [window] = first.select_working_set([])
+    [window] = working_set.select_working_set(first, [])
     assert first.confirmed_stdout_receipt(window["receipt_id"]) is not None
-    assert not second.select_working_set([])
+    assert not working_set.select_working_set(second, [])
     assert not second.delivered_answer_receipts(window["receipt_id"])
     assert second.confirmed_stdout_receipt(window["receipt_id"]) is None
     other = read(second, row.observation_id, 0, 24)
     send(second, "second", other)
-    [own_window] = second.select_working_set([])
+    [own_window] = working_set.select_working_set(second, [])
     assert own_window["slice_digest"] == window["slice_digest"]
     assert own_window["receipt_id"] != window["receipt_id"]
 
@@ -727,7 +728,7 @@ def test_working_set_cannot_carry_between_assignments_or_cases(archive):
     with store.transaction() as tx:
         tx.create(another_case)
     first.case = lambda: another_case
-    assert first.select_working_set([]) == []
+    assert working_set.select_working_set(first, []) == []
     assert not first.delivered_answer_receipts(window["receipt_id"])
     assert first.confirmed_stdout_receipt(window["receipt_id"]) is None
 
@@ -741,7 +742,7 @@ def test_working_set_preserves_each_authorized_stream_without_granting_answer_ba
         feedback = perform(access, operation="restore", observation_ids=[row.observation_id],
                            stream=stream, byte_range=(0, 12))
         send(access, stream, feedback)
-    windows = access.select_working_set([])
+    windows = working_set.select_working_set(access, [])
     assert [window["stream"] for window in windows] == ["stdout", "stderr"]
     assert access.delivered_answer_receipts(row.observation_id) == (f"receipt:{windows[0]['receipt_id']}",)
 
@@ -757,7 +758,7 @@ def test_joint_acquisition_orders_same_tier_by_recency_size_and_stable_key(archi
     fresh = read(access, "obs:fresh", 0, 14) | {"_projection_source": "TOOL_RESULT"}
     recall = read(access, "obs:recall", 0, 6)
     access.raw_turn_bytes = capacity
-    windows = access.select_working_set([recall, fresh])
+    windows = working_set.select_working_set(access, [recall, fresh])
     if capacity == 12:
         assert [(row["observation_id"], row["end_byte"]) for row in windows] == [
             ("obs:recall", 6), ("obs:fresh", 6),
@@ -1055,12 +1056,12 @@ def test_unconfirmed_retry_and_release_settle_first_delivery_once(archive):
     oid = record("obs:retry", data).observation_id
     session = open_access()
     prepared = read(session, oid, 0, len(data))
-    first = session.select_working_set([dict(prepared)])
+    first = working_set.select_working_set(session, [dict(prepared)])
     session.dispatch_working_set("llm:failed", first)
     assert session.budget.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
     session.release_working_set()
     assert session.budget.used.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
-    second = session.select_working_set([dict(prepared)])
+    second = working_set.select_working_set(session, [dict(prepared)])
     session.dispatch_working_set("llm:success", second)
     session.confirm_working_set("llm:success", second)
     assert session.budget.used[BudgetResource.MODEL_RAW_BYTES] == len(data)
@@ -1095,13 +1096,13 @@ def test_settlement_restore_requires_own_current_exact_coverage(archive):
         gda.require_confirmed_restore(broader)
 
     recovery = read(gda, oid, 0, end)
-    [restored] = gda.select_working_set([recovery], confirmed_only=True)
+    [restored] = working_set.select_working_set(gda, [recovery], confirmed_only=True)
     assert restored["evidence_ref"] == window["evidence_ref"]
     assert restored["text"] == raw[:end].decode()
     gda.permits_observation = lambda _: False
     with pytest.raises(PermissionDenied):
         gda.require_confirmed_restore(request.root)
-    assert not gda.select_working_set([read(gda, oid, 0, end)], confirmed_only=True)
+    assert not working_set.select_working_set(gda, [read(gda, oid, 0, end)], confirmed_only=True)
 
     gda.permits_observation = None
     with store.transaction() as tx:
@@ -1190,7 +1191,7 @@ def test_scp_grace_is_receiver_local_and_only_used_under_pressure(archive):
     access.raw_turn_bytes = 12
     pending = read(access, "obs:pending", 0, 4)
     options = dict(decision_refs={"obs:decision"}, associated_refs={"obs:associated"})
-    selected = access.select_working_set([pending], **options)
+    selected = working_set.select_working_set(access, [pending], **options)
     assert {x["observation_id"] for x in selected} == {"obs:decision", "obs:recent", "obs:pending"}
     access.dispatch_working_set("pressure", selected)
     omitted = access.trace.events[-1]["payload"]["omitted_windows"]
@@ -1208,7 +1209,7 @@ def test_scp_pending_is_subtracted_only_after_confirmation_and_keeps_utf8(archiv
     access.epochs = ContextEpochs(config_epoch="old")
     primary = read(access, "obs:pending", 0, len(data))
     access.raw_turn_bytes = 5
-    planned = access.select_working_set([primary])
+    planned = working_set.select_working_set(access, [primary])
     assert [(w["start_byte"], w["end_byte"]) for w in planned] == [(0, 3)]
     access.dispatch_working_set("no-ack", planned)
     access.release_projection()
@@ -1229,11 +1230,11 @@ def test_scp_closing_uses_only_unoccupied_capacity_and_current_delivered_basis(a
     access.raw_turn_bytes = 4
     [active] = send(access, "pressure", read(access, "obs:active", 0, 4))
     assert former["receipt_id"] in access.receipts
-    [still] = access.select_working_set([], terminal=True,
+    [still] = working_set.select_working_set(access, [], terminal=True,
                                       decision_refs=("obs:former", "obs:unknown"))
     assert still["receipt_id"] == active["receipt_id"]
     access.raw_turn_bytes = 8
-    rows = access.select_working_set([], terminal=True, decision_refs=("obs:former", "obs:unknown"))
+    rows = working_set.select_working_set(access, [], terminal=True, decision_refs=("obs:former", "obs:unknown"))
     assert {x["receipt_id"] for x in rows} == {active["receipt_id"], former["receipt_id"]}
     # Unrelated, byte-identical observation is a separate receipt, never aliases the former.
     rows = send(access, "separate", read(access, "obs:independent", 0, 4))
@@ -1250,13 +1251,13 @@ def test_scp_capacity_choice_and_wire_order_are_stable_under_permutation(archive
     feedback = tuple(read(access, "obs:" + name, 0, 4) for name in ("z", "b", "a"))
     access.raw_turn_bytes = 8
     for current in (feedback, feedback[::-1]):
-        rows = access.select_working_set([dict(item) for item in current])
+        rows = working_set.select_working_set(access, [dict(item) for item in current])
         assert [row["observation_id"] for row in rows] == ["obs:a", "obs:b"]
         access.release_projection()
 
 
 def test_scp_rank_keeps_counter_report_authority_separate_from_raw_capacity(archive):
-    from anthill.case.evidence_access import projection_basis
+    from anthill.workbench.working_set import projection_basis
 
     record, open_access, _, _ = archive
     for name in ("counter", "pending", "ordinary"):
@@ -1276,7 +1277,7 @@ def test_scp_rank_keeps_counter_report_authority_separate_from_raw_capacity(arch
     assert decisions == {known["obs:counter"]} and related == {known["obs:ordinary"]}
     pending = read(access, "obs:pending", 0, 4)
     access.raw_turn_bytes = 4
-    [winner] = access.select_working_set([pending], terminal=True, decision_refs=decisions, associated_refs=related)
+    [winner] = working_set.select_working_set(access, [pending], terminal=True, decision_refs=decisions, associated_refs=related)
     assert winner["observation_id"] == "obs:pending"
     access.dispatch_working_set("pressure", [winner])
     access.confirm_working_set("pressure", [winner])
@@ -1297,7 +1298,7 @@ def test_retain_disjoint_and_adjacent_ranges_past_32k_until_actual_input_pressur
     assert [(row["start_byte"], row["end_byte"]) for row in rows
             if row["observation_id"] == route.observation_id] == [(0, 4096), (4096, 6428)]
     assert [r["text"] for r in send(access, "unchanged")] == [r["text"] for r in rows]
-    limited = access.select_working_set([], fits=lambda parts: len(parts) <= 1)
+    limited = working_set.select_working_set(access, [], fits=lambda parts: len(parts) <= 1)
     access.dispatch_working_set("limited", limited)
     omitted = access.trace.events[-1]["payload"]["omitted_windows"]
     assert omitted and all(row["code"] == "MODEL_INPUT_CAPACITY" for row in omitted)

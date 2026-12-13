@@ -11,11 +11,11 @@ import openai
 import pytest
 from pydantic_core import to_json
 
-from anthill.case.context_pack import build_context_pack
+from anthill.workbench.context_pack import build_context_pack
 from anthill.topology.sources import topology_source_lookup
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.scoping_runner import _initial_handoff_refs
-from anthill.case.references import present_topology_versions
+from anthill.topology.versions import present_topology_versions
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus, ReadFeedback
 from anthill.contracts.scoping import ScopingGoal

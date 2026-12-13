@@ -129,14 +129,14 @@ async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkey
 
 @pytest.mark.parametrize("opportunities", [0, 1, 2, 3, 5])
 async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypatch, opportunities):
-    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.workbench import working_set
     from anthill.case.orchestration.session import DiagnosisSession
     from anthill.host.structured import MeteredStructuredModel
 
     monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: _environment({SEED: RAW}))
     calls = 0
     initial = 2 + opportunities if opportunities else 0
-    original = EvidenceAccess.select_working_set
+    original = working_set.select_working_set
     folded = False
 
     def select(access, feedbacks, **kwargs):
@@ -153,7 +153,7 @@ async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypa
                 access.raw_turn_bytes = cap
         return original(access, feedbacks, **kwargs)
 
-    monkeypatch.setattr(EvidenceAccess, "select_working_set", select)
+    monkeypatch.setattr(working_set, "select_working_set", select)
     monkeypatch.setattr(
         MeteredStructuredModel, "role_call_limit",
         lambda _, role: max(0, initial - calls) if role == "diagnosis.general" else None,

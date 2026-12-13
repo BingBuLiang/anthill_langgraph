@@ -157,7 +157,7 @@ async def test_benchmark_requires_answer_fields_before_host_commits(tmp_path):
                 })
             return decision
 
-    from anthill.case.presentation import render_diagnosis_result
+    from anthill.entrypoints.presentation import render_diagnosis_result
 
     output = runner._ctbench_output_spec(case.question)
     model = MissingFieldsFirst()

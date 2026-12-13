@@ -9,7 +9,7 @@ from subprocess import DEVNULL, SubprocessError, check_output
 from pydantic import JsonValue
 
 from anthill.host.budget import BudgetLedger
-from anthill.case.presentation import render_diagnosis_result, render_diagnosis_stop
+from anthill.entrypoints.presentation import render_diagnosis_result, render_diagnosis_stop
 from anthill.case.short_references import CaseReferences
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.base import StrictModel

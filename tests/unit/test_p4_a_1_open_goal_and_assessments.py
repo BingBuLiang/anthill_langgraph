@@ -198,7 +198,7 @@ async def test_model_verification_planner_receives_direct_report_prompt_and_sche
                 "rationale": "Grounded in the delivered span.",
             })
 
-    from anthill.case.context_pack import build_context_pack
+    from anthill.workbench.context_pack import build_context_pack
     from anthill.topology.pool import TopologyPool
 
     context = build_context_pack(

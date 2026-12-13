@@ -21,7 +21,8 @@ from anthill.communication.delivery import (
     report_wire,
     verification_request,
 )
-from anthill.case.references import require_reference, topology_version
+from anthill.evidence.references import require_reference
+from anthill.topology.versions import topology_version
 from anthill.contracts.cognition import BoundRef
 from anthill.communication.messages import CommunicationSourceProof
 from anthill.contracts.enums import BudgetResource, CaseStatus, ObservationStatus

@@ -2,7 +2,7 @@
 
 import pytest
 
-from anthill.case.presentation import render_diagnosis_result
+from anthill.entrypoints.presentation import render_diagnosis_result
 from anthill.contracts.case import DiagnosisGoal, OutputSpec, TaskContract
 from anthill.contracts.diagnosis import DiagnosisDecisionProposal, DiagnosisResult, FaultAnchor
 from anthill.contracts.enums import DiagnosisDecision

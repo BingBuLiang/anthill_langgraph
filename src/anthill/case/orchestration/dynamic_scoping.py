@@ -11,10 +11,11 @@ from sqlite3 import Error as SQLiteError
 
 from pydantic import JsonValue, ValidationError
 
+from anthill.workbench import working_set
 from anthill.host.loop import run_agent_turns, invoke_native
 from anthill.host.session import RoleSession
 from anthill.case.evidence_access import EvidenceAccess
-from anthill.case.references import ReferenceIssue
+from anthill.evidence.references import ReferenceIssue
 from anthill.communication.messages import ScopingRequestPayload
 from anthill.contracts.context_pack import ContextPack, EpochMatch
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
@@ -962,8 +963,8 @@ async def investigate_structure(
                         choose_graph([])
                     if access is None:
                         return encode([])
-                    windows = access.select_working_set(
-                        [result for _, _, result in entries],
+                    windows = working_set.select_working_set(
+                        access, [result for _, _, result in entries],
                         fits=choose_graph, current_stdout_only=terminal,
                     )
                     if initial and not terminal and validate_handoff is not None and task_message is not None:

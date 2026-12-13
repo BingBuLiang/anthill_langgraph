@@ -10,6 +10,7 @@ from hashlib import sha256
 
 from pydantic import JsonValue, ValidationError
 
+from anthill.workbench import working_set
 from anthill.communication.messages import AgentEndpoint, RequestEnvelope, communication_message_id, root_task_ref
 from anthill.contracts.scopes import InvestigationTarget
 from anthill.communication.messages import VerificationPurpose
@@ -42,7 +43,9 @@ from anthill.communication.delivery import (
     report_delivery_digest,
     report_matches_delivery,
 )
-from anthill.case.references import ReferenceIssue, canonical_ref, note_topology_delivery
+from anthill.evidence.references import ReferenceIssue
+from anthill.topology.versions import note_topology_delivery
+from anthill.reasoning.versions import canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.communication.messages import CommunicationAction
 from anthill.contracts.case import SymptomType
@@ -1234,7 +1237,7 @@ class TurnAdmissionService:
             graph_view(kept, low)
             return True
 
-        from anthill.case.evidence_access import projection_basis
+        from anthill.workbench.working_set import projection_basis
 
         counters = [
             report for report in wire.get("verification_reports", ())
@@ -1243,8 +1246,8 @@ class TurnAdmissionService:
         if isinstance(current := payload.get("feedback"), dict) and current.get("report_ref"):
             counters.append(current)
         decisions, associated = projection_basis(wire, confirmed_counter_reports=counters)
-        windows = access.select_working_set(
-            all_feedback, fits=fits_windows, confirmed_only=terminal, retain_unconfirmed=True,
+        windows = working_set.select_working_set(
+            access, all_feedback, fits=fits_windows, confirmed_only=terminal, retain_unconfirmed=True,
             terminal=terminal, decision_refs=decisions, associated_refs=associated,
         )
         if bounded_handoff_view:

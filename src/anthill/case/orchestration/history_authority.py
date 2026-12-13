@@ -10,7 +10,8 @@ from anthill.case.orchestration.context_projector import require_shareable_repor
 from anthill.communication.delivery import report_wire
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.case.references import canonical_ref, topology_version
+from anthill.topology.versions import topology_version
+from anthill.reasoning.versions import canonical_ref
 from anthill.communication.messages import CommunicationSourceProof
 from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
 from anthill.contracts.observations import ObservationRecord, OutputStream

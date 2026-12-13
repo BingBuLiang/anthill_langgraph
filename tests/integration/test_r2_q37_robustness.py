@@ -8,7 +8,7 @@ from test_r1_multihop_integration import COMMAND, SEED, _checked_wire, _environm
 from test_runtime_p01 import events, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.evidence_access import EvidenceAccess
+from anthill.workbench import working_set
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI
@@ -25,7 +25,7 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(
     tmp_path, monkeypatch, scenario, access_budget,
 ):
     monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: _environment({SEED: RAW}))
-    initial_selection = EvidenceAccess.select_working_set
+    initial_selection = working_set.select_working_set
     delivered = {}
     folded = False
     settlement_turns = 0
@@ -50,7 +50,7 @@ async def test_settlement_uses_receiver_coverage_and_real_remaining_budget(
                 access.raw_turn_bytes = cap
         return initial_selection(access, feedbacks, **kwargs)
 
-    monkeypatch.setattr(EvidenceAccess, "select_working_set", fold_at_settlement)
+    monkeypatch.setattr(working_set, "select_working_set", fold_at_settlement)
 
     def provider(_, payload):
         nonlocal gda_turns, settlement_turns, native_correction_seen

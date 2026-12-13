@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from ipaddress import ip_address, ip_network
 from collections.abc import Callable, Collection, Sequence
-from typing import Literal, Protocol
+from typing import Literal
 
 from pydantic import JsonValue
 
@@ -34,16 +34,20 @@ from anthill.contracts.context_pack import (
 )
 from anthill.contracts.enums import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation, UnsupportedCapability
-from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
+from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import EvidenceSpan
 from anthill.contracts.observations import ObservationRecord
 from anthill.contracts.relations import (
     RELATION_SPECS, EndpointRef, OpenTopologyObject, RelationOrigin, RouteNextHopRef, object_fingerprint,
 )
 from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.scoping import PremiseStatus, RelationApplicability, TopologySupport
+from anthill.contracts.scoping import RelationApplicability, TopologySupport
 from anthill.evidence.ledger import source_observation_ids
+from anthill.evidence.selection import (
+    ContextPackEvidence, _capability_for, _epoch_match, _evidence_matches, _normalized, _select_evidence,
+)
 from anthill.network.capabilities import CapabilityRegistry, ReadCapability, capability_parameters
+from anthill.topology.conflicts import _has_relation_conflict
 from anthill.topology.pool import TopologyPool
 from anthill.topology.query import (
     EdgeQuery,
@@ -58,12 +62,6 @@ EVIDENCE_DETAIL_LIMIT = 200
 _CONNECTION_RELATIONS = {
     "ROUTE_NEXT_HOP", "PHYSICAL_LINK", "NEIGHBOR_REPORTED", "REFERENCE_BINDING", "REPORTED_CONNECTIVITY",
 }
-
-
-class ContextPackEvidence(Protocol):
-    def active_for_case(self, case_id: str) -> tuple[EvidenceRecord, ...]: ...
-
-    def get(self, evidence_id: str) -> EvidenceRecord | None: ...
 
 
 def build_context_pack(
@@ -459,22 +457,6 @@ def build_context_pack(
     return pack.model_copy(deep=True)
 
 
-def _has_relation_conflict(group: EdgeQuery) -> bool:
-    return (
-        bool(group.summary.conflicting_relation_refs)
-        or any(
-            "IDENTITY_CONFLICT" in row.source.reasons
-            for row in group.rows
-        )
-        or any(
-            premise.status is PremiseStatus.REFUTED
-            or premise.reason == "REVERSE_TABLE_REPORTS_CONFLICT"
-            for composition in group.summary.compositions
-            for premise in composition.required_premises
-        )
-    )
-
-
 def _selection_tokens(endpoint: EndpointRef) -> set[str]:
     tokens = tuple(
         value for key, value in endpoint.identity.items()
@@ -592,96 +574,6 @@ def _observation_key(row: ObservationRecord) -> tuple:
         row.status.value, row.error_code or "",
         tuple(sorted((stream.stream, stream.digest) for stream in row.raw_output_refs)),
     )
-
-
-def _normalized(values: Sequence[str | None]) -> set[str]:
-    return {value.strip().casefold() for value in values if value and value.strip()}
-
-
-def _epoch_match(
-    actual: ContextEpochs | VersionAnchor | EvaluationContext | None, target: ContextEpochs
-) -> EpochMatch:
-    if actual is None:
-        return EpochMatch.UNKNOWN
-    pairs = ((actual.config_epoch, target.config_epoch), (actual.state_epoch, target.state_epoch))
-    if any(observed and expected and observed != expected for observed, expected in pairs):
-        return EpochMatch.MISMATCH
-    if all(observed and expected for observed, expected in pairs):
-        return EpochMatch.MATCH
-    return EpochMatch.UNKNOWN
-
-
-def _select_evidence(
-    case_id: str,
-    ledger: ContextPackEvidence,
-    active: dict[str, EvidenceRecord],
-    hints: set[str],
-    source_refs: set[str],
-    capabilities: CapabilityRegistry,
-    detail_ids: set[str] | None = None,
-) -> list[EvidenceRecord]:
-    records = [
-        record
-        for record in active.values()
-        if (
-            record.evidence_id in source_refs
-            or (detail_ids is not None and record.evidence_id in detail_ids)
-            or _evidence_matches(record, hints, capabilities)
-        )
-    ]
-    # An invalidated source remains useful for explaining provenance, but is marked inactive.
-    for ref in sorted(source_refs - active.keys()):
-        record = ledger.get(ref)
-        if record is not None and record.case_id == case_id:
-            records.append(record)
-    return records
-
-
-def _capability_for(
-    record: EvidenceRecord, capabilities: CapabilityRegistry
-) -> ReadCapability | None:
-    """按能力指纹找回产出该事实的能力；缺失或已下线时返回 `None`。
-
-    这里**不能**退化成“按 `subject_key` 前缀猜协议”或“按 `evidence_id` 后缀猜
-    能力”：那正是 T06 要从 Case 层移除的知识。找不到指纹就老实走安全摘要，
-    让缺失可见，而不是猜一个可能解释错字段的能力。
-    """
-    if record.capability is None:
-        return None
-    try:
-        return capabilities.get(record.capability)
-    except UnsupportedCapability:
-        return None
-
-
-def _evidence_matches(
-    record: EvidenceRecord, hints: set[str], capabilities: CapabilityRegistry
-) -> bool:
-    """主体域命中即相关；否则由能力声明该事实内部的额外匹配标识。
-
-    列表型事实（例如邻居清单）里的单个条目不是主体键的一部分，却可能是当前
-    关心的对象。哪些字段可以当匹配依据属于能力的知识，Case 层不解析 `fact`。
-    """
-    if hints & _normalized(_subject_parts(record.subject_key)):
-        return True
-    if record.fact.get("kind") == "raw_cli":
-        return bool(hints & _normalized((record.fact.get("device"),)))
-    capability = _capability_for(record, capabilities)
-    if capability is None:
-        return False
-    # `limit=0` 表示只取匹配标识、不取展示条目，避免为了判断相关性而搬运列表。
-    summary = capability.summarize_fact(record.fact, limit=0, relevant=hints)
-    return bool(hints & _normalized(summary.match_tokens))
-
-
-def _subject_parts(key: str) -> tuple[str, ...]:
-    try:
-        parts = json.loads(key)
-    except ValueError:
-        return (key, key)
-    if isinstance(parts, list) and all(isinstance(part, str) for part in parts):
-        return tuple(parts) if parts else (key, key)
-    return (key, key)
 
 
 def _summarize_evidence(

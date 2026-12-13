@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from anthill.case.orchestration.decision_admission import bind_missing_entry
-from anthill.case.references import ReferenceIssue
+from anthill.evidence.references import ReferenceIssue
 from anthill.contracts.diagnosis import ResponseAnchor
 from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.observations import RawOutputRef

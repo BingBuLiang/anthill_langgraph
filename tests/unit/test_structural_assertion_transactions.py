@@ -6,6 +6,7 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 
+from anthill.workbench import working_set
 from anthill.host.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import EvidenceAccess
@@ -80,7 +81,7 @@ def transaction(tmp_path):
         }))
         feedback = access.take_feedback()
         assert feedback is not None and feedback["status"] == "OK"
-        windows = access.select_working_set([feedback])
+        windows = working_set.select_working_set(access, [feedback])
         invocation = f"fixture:{name}"
         access.dispatch_working_set(invocation, windows)
         access.confirm_working_set(invocation, windows)

@@ -11,7 +11,7 @@ from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.case.orchestration.verification_runner import _VerificationAssignmentSession
-from anthill.case.references import ReferenceIssue
+from anthill.evidence.references import ReferenceIssue
 from anthill.contracts.cognition import BoundRef, CognitionCommit, Hypothesis, Producer
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal
 from anthill.contracts.enums import BudgetResource

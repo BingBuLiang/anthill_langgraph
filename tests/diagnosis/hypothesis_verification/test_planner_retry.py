@@ -9,7 +9,7 @@ from pydantic import JsonValue
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.budget import BudgetLedger
-from anthill.case.context_pack import ContextPack
+from anthill.contracts.context_pack import ContextPack
 from anthill.host.grants import issue_verification_assignment
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import BudgetResource, NegativeProofStatus

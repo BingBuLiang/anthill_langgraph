@@ -1,0 +1,512 @@
+"""Select from authorized receipts for the current invocation."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Collection
+from dataclasses import replace
+from hashlib import sha256
+from json import dumps
+from typing import TYPE_CHECKING
+
+from anthill.contracts.enums import BudgetResource
+from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
+from anthill.contracts.evidence_access import ReadEvidenceAction
+from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id
+from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
+
+if TYPE_CHECKING:
+    from anthill.case.evidence_access import EvidenceAccess
+
+RECENT_EXPLORATION_DECISIONS = 3
+
+
+def projection_basis(context: dict, *, explicit=(), confirmed_counter_reports=()) -> tuple[set[str], set[str]]:
+    """Extract bounded signal from the existing, authorized knowledge projection.
+
+    The visible graph is already version-checked. A graph edge alone never
+    grants decision priority; only the Host-selected independent reports do.
+    """
+    decisions = {ref for ref in explicit if isinstance(ref, str)}
+    graph = context.get("cognition_graph") or {}
+    associated = {node["ref"] for node in graph.get("nodes", ())
+                  if node.get("kind") == "evidence" and isinstance(node.get("ref"), str)}
+    for report in confirmed_counter_reports:
+        if (report.get("status", report.get("conclusion")) == "REFUTED"
+                and report.get("coverage") == "FULL_MECHANISM"
+                and report.get("execution_outcome") in {"COMPLETED", "PARTIAL"}):
+            decisions.update(ref for ref in report.get("material_refs", ()) if isinstance(ref, str))
+    return decisions, associated
+
+
+def _working_piece(window: dict, start: int, end: int) -> dict | None:
+    if (start, end) == (window["start_byte"], window["end_byte"]):
+        return window
+    if window.get("text_lossy"):
+        return None
+    offset = window["start_byte"]
+    data = window["text"].encode()[start-offset:end-offset]
+    try:
+        text = data.decode()
+    except UnicodeDecodeError:
+        return None
+    digest = sha256(data).hexdigest()
+    identity = sha256(dumps([window["receipt_id"], start, end, digest]).encode()).hexdigest()
+    piece = {**window, "start_byte": start, "end_byte": end, "text": text,
+             "slice_digest": digest, "receipt_id": identity}
+    piece.pop("evidence_ref", None)
+    if isinstance(piece.get("start_line"), int):
+        piece["start_line"] += window["text"].encode()[:start-offset].count(b"\n")
+    if "next_byte" in piece and end < window["end_byte"]:
+        piece["next_byte"] = end
+    return piece
+
+
+def select_working_set(
+    access: EvidenceAccess, feedbacks: Collection[dict], *,
+    fits: Callable[[list[dict]], bool] = lambda _: True,
+    terminal: bool = False,
+    confirmed_only: bool = False,
+    current_stdout_only: bool = False,
+    retain_unconfirmed: bool = False,
+    decision_refs: Collection[str] = (),
+    associated_refs: Collection[str] = (),
+) -> list[dict]:
+    """Select one request's locators and remove inline text from tool results."""
+    access._working_plan = {}
+    if access.seconds() <= 0:
+        raise ContractViolation("EVIDENCE_ACCESS_DEADLINE")
+    capacity = access.raw_turn_capacity()
+    fresh_quota = access.available(BudgetResource.MODEL_RAW_BYTES)
+    candidates = []
+    requested = []
+    active = access._working_set
+    ineligible = []
+    access._projection_exploration.clear()
+    access._projection_touches.clear()
+    decision_refs = frozenset(decision_refs)
+    associated_refs = frozenset(associated_refs)
+
+    def links(receipt: Receipt, identity: str) -> set[str]:
+        # Aliases refer to the exact window or an explicitly selected capture.
+        return {receipt.observation_id, identity, f"receipt:{identity}",
+                retained_span_id(receipt), f"ev:{receipt.observation_id}:raw-cli"}
+
+    def reject_window(receipt, identity, exc):
+        code = _access_code(exc)
+        kind = (
+            "SCOPE_OR_APPLICABILITY_CHANGE" if code == "EVIDENCE_RECEIPT_CONTEXT_CHANGED"
+            else "CAPACITY_PRESSURE" if isinstance(exc, BudgetExceeded)
+            else "INVALIDATION" if code == "EVIDENCE_ARCHIVE_SOURCE_INVALIDATED"
+            else "AUTHORIZATION_REVOKED" if isinstance(exc, PermissionDenied)
+            else "INVALIDATION"
+        )
+        ineligible.append({**receipt.audit(identity), "code": code, "reason": kind})
+
+    def require_current(receipt):
+        access._current_receipt_source(receipt)
+        with access.store.transaction(write=False) as tx:
+            if tx.invalidations(receipt.case_id, f"ev:{receipt.observation_id}:raw-cli"):
+                raise ContractViolation("EVIDENCE_PROJECTION_NOT_CURRENT")
+
+    def tier_for(receipt, identity, *, immediate=False):
+        if immediate:
+            return 0
+        refs = links(receipt, identity) if decision_refs or associated_refs else ()
+        if decision_refs.intersection(refs):
+            return 1
+        q = access._recent_exploration.get(receipt.locator)
+        if q is not None and 1 <= access._access_sequence + 1 - q <= RECENT_EXPLORATION_DECISIONS:
+            return 2
+        return 3 if associated_refs.intersection(refs) else 4
+    materialized: dict[str, dict] = {}
+
+    def active_window(identity: str) -> dict:
+        if identity not in materialized:
+            materialized[identity] = access._active_window(identity)
+        return materialized[identity]
+
+    original_windows = [(feedback, feedback.pop("windows", [])) for feedback in feedbacks]
+    if (access._role_windows and not access._access_sequence and access.allow_text
+            and not confirmed_only and capacity > 0):
+        # Another activation owns new credentials. Resume only previously visible
+        # ranges, rechecking current authorization, epoch and immutable identity.
+        supplied = {window["observation_id"] for _, windows in original_windows for window in windows}
+        for (oid, start, end), digest in access._role_windows.items():
+            if oid in supplied:
+                continue
+            try:
+                row, raw = access._require_current_stdout(oid)
+                if raw.digest != digest or access._epoch(row) != "MATCH":
+                    continue
+                if access.observation_is_fresh and not access.observation_is_fresh(row):
+                    continue
+                state = access.prepare_handoff(oid, end, start=start)
+            except _ACCESS_ERRORS:
+                continue
+            if state and state[0].get("windows"):
+                original_windows.append(({"_projection_source": "HANDOFF"}, state[0]["windows"]))
+    for feedback, original in original_windows:
+        demand = list(original)
+        source = feedback.pop("_projection_source", "ACCESS")
+        if confirmed_only:
+            feedback.pop("normalized_evidence", None)
+        if feedback.get("requested_range"):
+            bounds = tuple(feedback["requested_range"])
+            for identity in access._visible_receipts:
+                prior = access.receipts[identity]
+                if (prior.observation_id, prior.stream) != (
+                    feedback.get("observation_id"), feedback.get("stream"),
+                ) or not prior.start < bounds[1] or not bounds[0] < prior.end:
+                    continue
+                try:
+                    piece = active_window(identity)
+                except _ACCESS_ERRORS:
+                    continue
+                demand.append(piece)
+        projection = access.projection_bytes(feedback)
+        if projection:
+            fact = access._projected_feedback(feedback)
+            novel = (
+                fact is not None
+                and ("route_projection", access.case().task.revision, fact["evidence_id"])
+                not in access._presented
+                and ("route_projection", access.case().task.revision, fact["evidence_id"])
+                not in access._principal_coverage["projections"]
+            )
+            if (
+                projection <= capacity and (not novel or projection <= fresh_quota)
+                and fits([])
+            ):
+                capacity -= projection
+                if novel:
+                    fresh_quota -= projection
+            else:
+                operation = feedback.get("operation")
+                exhausted = projection > capacity or novel and projection > fresh_quota
+                feedback.clear()
+                feedback.update(
+                    operation=operation, status="REJECTED",
+                    code=("MODEL_RAW_BYTES_EXHAUSTED" if exhausted and novel
+                          else "WORKING_SET_CAPACITY" if exhausted else "MODEL_INPUT_CAPACITY"),
+                )
+        requests = []
+        for window in demand:
+            try:
+                receipt = access._window_receipt(window)
+            except _ACCESS_ERRORS as exc:
+                feedback.update(status="REJECTED", code=_access_code(exc))
+                continue
+            if confirmed_only:
+                try:
+                    access.require_confirmed_restore(ReadEvidenceAction(
+                        observation_ids=(receipt.observation_id,), stream=receipt.stream,
+                        byte_range=(receipt.start, receipt.end),
+                    ))
+                except _ACCESS_ERRORS as exc:
+                    feedback.update(status="REJECTED", code=_access_code(exc))
+                    continue
+            kind = window.get("projection_source", source)
+            identity = window.get("receipt_id", "")
+            explicit = feedback.get("operation") in {"restore", "search"} and kind != "HANDOFF"
+            gaps = access._range_gaps((receipt.start, receipt.end), access._charge_ranges(receipt))
+            immediate = bool(gaps) or (explicit and feedback.get("operation") == "restore")
+            tier = tier_for(receipt, identity, immediate=immediate)
+            if immediate and identity and not window.get("text_lossy") and receipt.epoch_match != "HISTORICAL":
+                access._pending_projection.setdefault(
+                    receipt.locator, (receipt, identity, kind, [(receipt.start, receipt.end)]),
+                )
+            if explicit and feedback.get("status") in {"OK", "ALREADY_IN_CONTEXT", "REUSED_QUERY"}:
+                access._projection_touches.add(receipt.locator)
+            if kind == "TOOL_RESULT" or (
+                explicit and feedback.get("operation") == "restore"
+                and feedback.get("status") != "ALREADY_IN_CONTEXT"
+            ):
+                access._projection_exploration.add(receipt.locator)
+            candidates.append((tier, len(candidates), receipt,
+                               {**window, "projection_source": kind}))
+            requests.append(receipt)
+        requested.append((feedback, requests, feedback.copy()))
+
+    queued = {item[2].locator for item in candidates}
+    for locator, (receipt, identity, kind, ranges_left) in list(access._pending_projection.items()):
+        if locator in queued:
+            continue
+        try:
+            if confirmed_only:
+                access.require_confirmed_restore(ReadEvidenceAction(
+                    observation_ids=(receipt.observation_id,), stream=receipt.stream,
+                    byte_range=(receipt.start, receipt.end),
+                ))
+            require_current(receipt)
+            if identity not in materialized:
+                materialized[identity] = access._active_window(identity, receipt)
+            window = materialized[identity]
+        except _ACCESS_ERRORS as exc:
+            reject_window(receipt, identity, exc)
+            if not confirmed_only and not isinstance(exc, BudgetExceeded):
+                del access._pending_projection[locator]
+            continue
+        if kind == "TOOL_RESULT":
+            access._projection_exploration.add(locator)
+        for left, right in ranges_left:
+            if (piece := _working_piece(window, left, right)) is not None:
+                candidates.append((0, len(candidates), receipt,
+                                   {**piece, "projection_source": kind}))
+
+    for identity, (_, order) in active.items():
+        receipt = access.receipts[identity]
+        try:
+            # Eligibility is evaluated before priority, even when the window cannot fit.
+            if (confirmed_only or current_stdout_only) and receipt.stream == "stdout":
+                access._require_current_stdout(receipt.observation_id)
+            require_current(receipt)
+        except _ACCESS_ERRORS as exc:
+            reject_window(receipt, identity, exc)
+            continue
+        candidates.append((tier_for(receipt, identity), order, receipt, identity))
+
+    supplemental = []
+    if terminal:
+        for identity, receipt in access.receipts.items():
+            if identity in active or not links(receipt, identity) & (decision_refs | associated_refs):
+                continue
+            try:
+                require_current(receipt)
+            except _ACCESS_ERRORS:
+                continue
+            supplemental.append((tier_for(receipt, identity), len(active), receipt, identity))
+
+    def rank(item):
+        tier, _, receipt, candidate = item
+        size = (receipt.end - receipt.start if isinstance(candidate, str)
+                else len(candidate["text"].encode()))
+        active_at = access._access_recency.get(receipt.locator, -1)
+        return tier, -active_at, size, (
+            receipt.observation_id, str(receipt.stream),
+            receipt.start if isinstance(candidate, str) else candidate["start_byte"],
+            receipt.end if isinstance(candidate, str) else candidate["end_byte"],
+            receipt.blob_digest, receipt.slice_digest,
+        )
+
+    confirmed_locators = {receipt.locator: (identity, receipt.slice_digest)
+                          for identity, receipt in access.receipts.items()}
+    initial_capacity, initial_quota = capacity, fresh_quota
+
+    def choose(*, pressure, closing=False):
+        access._working_plan.clear()
+        capacity, fresh_quota = initial_capacity, initial_quota
+        selected: list[tuple[int, int, dict]] = []
+        coverage: dict[tuple, list[tuple[int, int, str]]] = {}
+        source_order: dict[tuple, int] = {}
+        selection_order = []
+        omitted = list(ineligible)
+        pending = access.unconfirmed_dispatch_windows() if retain_unconfirmed else {}
+        ordered = (sorted(candidates, key=rank) if pressure else [
+            *(item for item in candidates if isinstance(item[3], str)),
+            *(item for item in candidates if not isinstance(item[3], str)),
+        ])
+        if closing:
+            ordered = [*ordered, *sorted(supplemental, key=rank)]
+        for selection_index, (priority, index, receipt, candidate) in enumerate(ordered):
+            ranges = coverage.setdefault(receipt.source, [])
+            bounds = ((receipt.start, receipt.end) if isinstance(candidate, str)
+                      else (candidate["start_byte"], candidate["end_byte"]))
+            blocked = [
+                (max(left, bounds[0]), min(right, bounds[1]), "")
+                for left, right in pending.get((receipt.observation_id, receipt.stream, receipt.blob_digest), ())
+                if left < bounds[1] and bounds[0] < right
+            ]
+            for left, right, _ in blocked:
+                omitted.append({**receipt.audit(""), "start_byte": left, "end_byte": right,
+                                "code": "PREVIOUS_DELIVERY_UNCONFIRMED"})
+            for left, right in [
+                gap for permitted in access._range_gaps(bounds, blocked)
+                for gap in access._range_gaps(permitted, ranges)
+            ]:
+                selected_end = right
+                # First-delivery previews are bounded when staged. Confirmed,
+                # resident slices compete only for the actual turn capacities.
+                if right - left > capacity:
+                    prefix = left + capacity if pressure and priority == 0 else left
+                    if prefix > left and isinstance(candidate, dict) and not candidate.get("text_lossy"):
+                        data = candidate["text"].encode()
+                        offset = candidate["start_byte"]
+                        while prefix > left and data[prefix - offset] & 0xC0 == 0x80:
+                            prefix -= 1
+                    else:
+                        prefix = left
+                    selected_end = prefix
+                    omitted.append({**receipt.audit(""), "start_byte": selected_end, "end_byte": right,
+                                    "code": "WORKING_SET_CAPACITY"})
+                    if selected_end == left:
+                        continue
+                right = selected_end
+                try:
+                    window = active_window(candidate) if isinstance(candidate, str) else candidate
+                    piece = _working_piece(window, left, right)
+                except _ACCESS_ERRORS as exc:
+                    omitted.append({**receipt.audit(""), "start_byte": left, "end_byte": right,
+                                    "code": _access_code(exc)})
+                    continue
+                if piece is None:
+                    omitted.append({**receipt.audit(""), "start_byte": left, "end_byte": right,
+                                    "code": "WORKING_SET_CAPACITY",
+                                    "detail": "WINDOW_CANNOT_BE_SAFELY_SPLIT"})
+                    continue
+                size = len(piece["text"].encode())
+                if size > capacity:
+                    omitted.append({**receipt.audit(""), "start_byte": left, "end_byte": right,
+                                    "code": "WORKING_SET_CAPACITY"})
+                    continue
+                fresh = 0
+                if not piece.get("text_lossy"):
+                    fresh = sum(
+                        gap_right - gap_left
+                        for gap_left, gap_right in access._range_gaps(
+                            (left, right), access._charge_ranges(receipt),
+                        )
+                    )
+                if fresh > fresh_quota:
+                    prefix = left
+                    if (
+                        pressure and priority == 0 and fresh_quota > 0
+                        and isinstance(candidate, dict) and not candidate.get("text_lossy")
+                    ):
+                        data = candidate["text"].encode()
+                        offset = candidate["start_byte"]
+                        prefix = min(right, left + fresh_quota)
+                        while prefix > left and data[prefix - offset] & 0xC0 == 0x80:
+                            prefix -= 1
+                    omitted.append({**receipt.audit(""), "start_byte": prefix, "end_byte": right,
+                                    "code": "MODEL_RAW_BYTES_EXHAUSTED"})
+                    if prefix <= left:
+                        continue
+                    right = prefix
+                    piece = _working_piece(window if isinstance(candidate, str) else candidate, left, right)
+                    if piece is None:
+                        continue
+                    size = len(piece["text"].encode())
+                    fresh = 0 if piece.get("text_lossy") else sum(
+                        gap_right - gap_left
+                        for gap_left, gap_right in access._range_gaps(
+                            (left, right), access._charge_ranges(receipt),
+                        )
+                    )
+                # Selection priority is per range; display is grouped by
+                # immutable source and ordered by offset within that source.
+                display = source_order.setdefault(
+                    receipt.source,
+                    min((order for identity, (_, order) in active.items()
+                         if access.receipts[identity].source == receipt.source),
+                        default=len(active) + (selection_index if pressure else index)),
+                )
+                touched = access._access_recency.get(receipt.locator, -1)
+                def presentation(piece, end):
+                    # Material and references used by fits are the ones actually sent.
+                    identity = piece.get("receipt_id")
+                    prior = confirmed_locators.get((*receipt.source, left, end))
+                    if identity and prior is not None and prior[1] == piece["slice_digest"]:
+                        identity = prior[0]
+                    if identity and receipt.stream == "stdout" and _substantive_text(piece["text"]):
+                        position = replace(receipt, start=left, end=end, slice_digest=piece["slice_digest"])
+                        piece = {**piece, "capture_ref": receipt.observation_id,
+                                 "evidence_ref": retained_span_id(position), "source_ref": f"receipt:{identity}"}
+                    piece = {**piece, "receipt_id": identity}
+                    trial = sorted([*selected, (display, left, piece)], key=lambda item: (
+                        *item[:2], str(item[2]["observation_id"]), str(item[2]["stream"])
+                    ))
+                    return piece, trial
+
+                piece, trial = presentation(piece, right)
+                # The default pass checks the complete annotated request once.
+                # Only pressure requires incremental priority and prefix trials.
+                if pressure and not fits([item[2] for item in trial]):
+                    # Find a safe prefix only for a true, legally pending range.
+                    failed_end = right
+                    best = None
+                    if pressure and priority == 0 and not window.get("text_lossy"):
+                        boundaries = [
+                            left + n for n, byte in enumerate(
+                                window["text"].encode()[left-window["start_byte"]:right-window["start_byte"]],
+                            ) if n and byte & 0xC0 != 0x80
+                        ]
+                        lo, hi = 0, len(boundaries) - 1
+                        while lo <= hi:
+                            midpoint = (lo + hi) // 2
+                            end = boundaries[midpoint]
+                            prefix = _working_piece(window, left, end)
+                            assert prefix is not None
+                            proposed, partial = presentation(prefix, end)
+                            if fits([item[2] for item in partial]):
+                                best = end, proposed, partial
+                                lo = midpoint + 1
+                            else:
+                                hi = midpoint - 1
+                    omitted.append({**receipt.audit(""), "start_byte": best[0] if best else left,
+                                    "end_byte": failed_end, "code": "MODEL_INPUT_CAPACITY"})
+                    if best is None:
+                        continue
+                    right, piece, trial = best
+                    size = len(piece["text"].encode())
+                    fresh = sum(b - a for a, b in access._range_gaps(
+                        (left, right), access._charge_ranges(receipt),
+                    ))
+                if identity := piece["receipt_id"]:
+                    access._working_plan[identity] = (
+                        replace(receipt, start=left, end=right, slice_digest=piece["slice_digest"]),
+                        touched, display,
+                    )
+                selected = trial
+                selection_order.append((receipt.source, piece))
+                ranges.append((left, right, piece.get("receipt_id") or ""))
+                capacity -= size
+                fresh_quota -= fresh
+
+        access._annotate_window_delivery(requested, coverage, omitted)
+        while selected and not fits([entry[2] for entry in selected]):
+            source, removed = selection_order.pop()
+            selected = [entry for entry in selected if entry[2] is not removed]
+            coverage[source].remove((removed["start_byte"], removed["end_byte"], removed["receipt_id"] or ""))
+            access._working_plan.pop(removed["receipt_id"], None)
+            omitted.append({**{key: removed[key] for key in (
+                "observation_id", "stream", "blob_digest", "start_byte", "end_byte",
+            )}, "code": "MODEL_INPUT_CAPACITY"})
+            access._annotate_window_delivery(requested, coverage, omitted)
+
+        return selected, omitted
+
+    selected, omitted = choose(pressure=False)
+    capacity_codes = {"WORKING_SET_CAPACITY", "MODEL_INPUT_CAPACITY", "MODEL_RAW_BYTES_EXHAUSTED"}
+    pressure = any(row["code"] in capacity_codes for row in omitted)
+    if pressure:
+        selected, omitted = choose(pressure=True)
+    if supplemental:
+        # Re-use the exact same selector; supplemental candidates follow all ordinary ones.
+        chosen, gaps = choose(pressure=pressure, closing=True)
+        ordinary = {access.window_key(row[2]) for row in selected}
+        if ordinary <= {access.window_key(row[2]) for row in chosen}:
+            selected, omitted = chosen, gaps
+        else:
+            selected, omitted = choose(pressure=pressure)
+    for row in omitted:
+        affected = [
+            candidate for candidate in candidates + supplemental
+            if access.window_key(row)[:3] == (
+                candidate[2].observation_id, candidate[2].stream, candidate[2].blob_digest,
+            )
+            and candidate[2].start < row["end_byte"] and row["start_byte"] < candidate[2].end
+        ]
+        row["was_active"] = any(
+            access.window_key(row)[:3] == (r.observation_id, r.stream, r.blob_digest)
+            and r.start < row["end_byte"] and row["start_byte"] < r.end
+            for identity in active if (r := access.receipts.get(identity)) is not None
+        )
+        if row["code"] in capacity_codes:
+            row["reason"] = "CAPACITY_PRESSURE"
+            keys = sorted({rank(candidate) for candidate in affected})
+            row["priority_keys"] = [[tier, recent, size, list(stable)]
+                                    for tier, recent, size, stable in keys]
+            if any(key[0] == 0 for key in keys):
+                row["pending"] = "PENDING_NOT_FIT"
+    access._working_set_omissions = omitted
+    return [entry[2] for entry in selected]

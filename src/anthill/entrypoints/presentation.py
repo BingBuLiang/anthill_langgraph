@@ -16,14 +16,12 @@ r"""把已提交的结构化结果渲染为可读文本（Presenter）。
 并明确说明“视图里没有某条关系”不等于“网络中不存在”。
 """
 
-import re
 from collections.abc import Mapping, Sequence
-from ipaddress import ip_address
 
 from anthill.entrypoints.intent import derive_network_intents
-from anthill.case.references import ReferenceIssue
+from anthill.ctbench.scoring import requested_destination, scoring_line
 from anthill.contracts.case import OutputSpec, TaskContract
-from anthill.contracts.diagnosis import DiagnosisResult, FaultAnchor, ResponseAnchor
+from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import CaseStatus
 from anthill.contracts.relations import RELATION_SPECS, EndpointRef, OpenTopologyObject
 from anthill.contracts.scopes import InvestigationScope
@@ -34,11 +32,6 @@ from anthill.network.derivation import DerivationGap
 _INIT_NOTE = (
     "note: 本次只完成任务解释、策略核定与初始范围初始化。"
     "General Diagnosis（L4）尚未装配，因此没有提交任何候选假设或诊断结论。"
-)
-
-_REPORT_NOTE = (
-    "note: 本次只执行了 Hypothesis Verification（L3/L4）。"
-    "未提交 L5 诊断结论，因此 Case 状态按 ABSTAINED 记录。"
 )
 
 
@@ -266,66 +259,6 @@ def _output_spec_line(spec: OutputSpec | None) -> str:
 def _join(values: frozenset[str] | Sequence[str]) -> str:
     ordered = sorted(values)
     return ", ".join(ordered) if ordered else "(none)"
-
-
-def requested_destination(task: TaskContract | None) -> str | None:
-    """Use an explicitly assigned destination only when the task is unambiguous."""
-    if task is None:
-        return None
-    assignments = re.findall(
-        r"\b(?:use|and)\s+([0-9a-fA-F:.]+)\s+for\s+destination-IP\b",
-        task.question,
-        flags=re.IGNORECASE,
-    )
-    addresses = set()
-    for value in assignments:
-        try:
-            addresses.add(str(ip_address(value)))
-        except ValueError:
-            return None
-    return next(iter(addresses)) if len(addresses) == 1 else None
-
-
-def scoring_locators(output: OutputSpec, reason: str | None) -> dict[str, str]:
-    return {
-        locator: label for locator, categories in output.fault_reasons_by_locator.items()
-        for label in categories if reason and label.casefold() == reason.casefold()
-    }
-
-
-def scoring_line(anchor: FaultAnchor | ResponseAnchor, output: OutputSpec, field: str) -> str:
-    """Validate and render one explicit product scoring row."""
-    def issue(key: str, message: str) -> ReferenceIssue:
-        return ReferenceIssue("CTBENCH", "ANSWER_FIELDS", f"{field}.{key}", "", guidance=message)
-
-    labels = scoring_locators(output, anchor.fault_reason)
-    if not labels:
-        message = (
-            "fault_reason is required for a scoring row."
-            if not anchor.fault_reason else "Use a listed fault_reason supported by the diagnosis."
-        )
-        raise issue("fault_reason", message)
-    values = {"destination-IP": anchor.destination, "fault-port": anchor.fault_port}
-    if len(labels) > 1:
-        labels = {key: label for key, label in labels.items() if values[key]}
-        if len(labels) != 1:
-            raise issue("fault_reason", "For this fault_reason supply exactly one matching locator.")
-    locator, label = next(iter(labels.items()))
-    value = values[locator]
-    key = "destination" if locator == "destination-IP" else "fault_port"
-    if not value:
-        raise issue(key, f"{key} is required for the selected fault_reason.")
-    if locator == "destination-IP":
-        try:
-            ip_address(value)
-        except ValueError as exc:
-            raise issue(key, "Supply a valid destination IP address.") from exc
-    for field_name, token in (("device", anchor.device), (key, value)):
-        if not token.isascii() or any(
-            c == ";" or c.isspace() or not c.isprintable() for c in token
-        ):
-            raise issue(field_name, "Supply one printable ASCII field with no delimiter or whitespace.")
-    return (output.delimiter or ";").join((anchor.device, value, label))
 
 
 def render_diagnosis_result(

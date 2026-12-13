@@ -11,7 +11,7 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 from anthill.workbench.projection import material_ranges
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.communication.delivery import committed_report, report_delivery_record_matches, report_ref, report_wire
-from anthill.case.references import ReferenceIssue
+from anthill.evidence.references import ReferenceIssue
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.communication.messages import VerificationReport

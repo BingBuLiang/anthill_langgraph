@@ -12,7 +12,7 @@ from anthill.case.orchestration.report_admission import (
 )
 from anthill.communication.delivery import delivered_report_refs
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.case.presentation import render_diagnosis_result, render_diagnosis_stop
+from anthill.entrypoints.presentation import render_diagnosis_result, render_diagnosis_stop
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.commands import CaseRunResult
 from anthill.contracts.enums import CaseStatus

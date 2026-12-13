@@ -53,7 +53,7 @@ from pydantic import JsonValue
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.budget import BudgetLedger, set_protected_resources
-from anthill.case.context_pack import build_context_pack
+from anthill.workbench.context_pack import build_context_pack
 from anthill.case.diagnosis_trace import (
     DiagnosisTrace,
     recover_diagnosis_trace,
@@ -81,7 +81,7 @@ from anthill.host.policy import (
     default_lab_host_policy,
     resolve_policy,
 )
-from anthill.case.presentation import render_task_initialization
+from anthill.entrypoints.presentation import render_task_initialization
 from anthill.host.scope import initialize_scope
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.scopes import InvestigationScope

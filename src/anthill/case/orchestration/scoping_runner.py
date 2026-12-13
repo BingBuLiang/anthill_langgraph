@@ -14,7 +14,7 @@ from time import monotonic
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from anthill.host.budget import wire_balance
-from anthill.case.context_pack import _epoch_match
+from anthill.evidence.selection import _epoch_match
 from anthill.host.budget import ACCESS_RESOURCES
 from anthill.network.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
@@ -37,7 +37,9 @@ from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.topology_update import commit_topology_removals
 from anthill.network.selectors import observation_target
 from anthill.host.verification_host import VerificationHost
-from anthill.case.references import ReferenceIssue, canonical_ref, resolve_evidence, topology_version
+from anthill.evidence.references import ReferenceIssue, resolve_evidence
+from anthill.topology.versions import topology_version
+from anthill.reasoning.versions import canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.claims import ObjectRef
 from anthill.communication.messages import (
@@ -1761,7 +1763,7 @@ class _ScopingPass:
 
     def model_input(self, context: ContextPack) -> dict:
         view = self.runner.projector.scoping_model_input(context)
-        from anthill.case.references import present_topology_versions
+        from anthill.topology.versions import present_topology_versions
 
         present_topology_versions(view.get("topology", {}), self.relation_projection().citation_basis())
         selectors = []

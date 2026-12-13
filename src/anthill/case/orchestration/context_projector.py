@@ -10,7 +10,7 @@ from pydantic import JsonValue
 
 from anthill.communication.messages import ScopingRequestPayload
 from anthill.host.budget import protected_resources
-from anthill.case.context_pack import build_context_pack
+from anthill.workbench.context_pack import build_context_pack
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.topology.sources import topology_source_lookup
 from anthill.case.interpretation import scoping_task_limits
@@ -27,7 +27,9 @@ from anthill.case.orchestration.report_admission import (
     report_is_current,
 )
 from anthill.communication.delivery import delivered_report_refs, report_wire
-from anthill.case.references import ReferenceIssue, canonical_ref, present_topology_versions, topology_version
+from anthill.evidence.references import ReferenceIssue
+from anthill.topology.versions import present_topology_versions, topology_version
+from anthill.reasoning.versions import canonical_ref
 from anthill.case.orchestration.cognition import (
     cognition_view, evidence_pin, topology_ref,
 )

@@ -240,7 +240,7 @@ async def test_parallel_tool_calls_execute_and_preserve_complete_history():
     assert [e[1]["status"] for e in events if e[0] == "scoping_tool_result"] == ["EXECUTED", "EXECUTED"]
 
 
-async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_response():
+async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_response(monkeypatch):
     class Access:
         relations = path_query = None
         allow_text = True
@@ -249,14 +249,6 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
             self.pending = None
         def available(self, _): return 100
         def remaining(self): return {}
-        def select_working_set(self, feedbacks, **_):
-            if not feedbacks:
-                return []
-            assert len(feedbacks) == 3
-            first, second, omitted = [feedback.pop("windows") for feedback in feedbacks]
-            assert all(len(batch[0]["text"]) == 4096 for batch in (first, second, omitted))
-            feedbacks[2].update(code="WORKING_SET_CAPACITY", undelivered_ranges=[[0, 4096]])
-            return first + second
         def authorize_wire(self, payload, results):
             # Stand-in for EvidenceAccess in this focused delivery timing test.
             # Accept only the two exact synthetic candidates selected above.
@@ -291,6 +283,18 @@ async def test_auto_echo_submits_all_candidates_and_confirms_only_after_model_re
             self.receipts.extend(windows)
             return ()
 
+    from anthill.workbench import working_set
+
+    def select_working_set(self, feedbacks, **_):
+        if not feedbacks:
+            return []
+        assert len(feedbacks) == 3
+        first, second, omitted = [feedback.pop("windows") for feedback in feedbacks]
+        assert all(len(batch[0]["text"]) == 4096 for batch in (first, second, omitted))
+        feedbacks[2].update(code="WORKING_SET_CAPACITY", undelivered_ranges=[[0, 4096]])
+        return first + second
+
+    monkeypatch.setattr(working_set, "select_working_set", select_working_set)
     access = Access()
     class Model:
         def __init__(self): self.calls = 0

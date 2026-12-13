@@ -11,7 +11,7 @@ from anthill.communication.delivery import committed_report
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.orchestration import turn_admission, verification_runner
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
-from anthill.case.references import ReferenceIssue
+from anthill.evidence.references import ReferenceIssue
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
 

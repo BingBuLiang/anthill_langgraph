@@ -16,7 +16,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.communication.messages import ReportEnvelope, VerificationReportPayload
 from anthill.host.loop import invoke_native
 from anthill.host.session import RoleSession
-from anthill.case.references import ReferenceIssue
+from anthill.evidence.references import ReferenceIssue
 from anthill.contracts.cognition import SubmitClaims
 from anthill.contracts.case import ReportedSymptom
 from anthill.contracts.context_pack import ContextPack

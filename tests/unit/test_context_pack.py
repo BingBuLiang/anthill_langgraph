@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 import pytest
 
 from anthill.host.budget import BudgetLedger
-from anthill.case.context_pack import build_context_pack
+from anthill.workbench.context_pack import build_context_pack
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.context_pack import ContextEpochs, ContextPack, ContextPackFocus
