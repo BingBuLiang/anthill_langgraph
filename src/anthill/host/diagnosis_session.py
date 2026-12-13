@@ -24,7 +24,7 @@ from anthill.host.verification_host import (
 from anthill.reasoning.fault_targets import fault_search_targets
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.evidence.references import ReferenceIssue, resolve_evidence
-from anthill.reasoning.versions import bind_delivered_version
+from anthill.reasoning.versions import bind_delivered_version, bind_hypothesis
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.communication.messages import AgentEndpoint, CommunicationSourceProof
 from anthill.contracts.case import CaseRecord
@@ -260,6 +260,11 @@ class DiagnosisSession:
             ref, field, current=version, delivered=self.delivered_cognition_versions,
             request=self.request_cognition_versions, kind=kind,
         )
+
+    def bind_read_hypothesis_version(self, ref: str, field: str) -> str:
+        return bind_hypothesis(
+            ref, field, state=self.epistemic, bind_version=self.bind_cognition_version,
+        ).ref
 
     def resolve_general_evidence(
         self, ref: str, field: str, *,

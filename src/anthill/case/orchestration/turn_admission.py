@@ -24,7 +24,7 @@ from anthill.network.cli_policy import cli_admission_issue
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.communication.scoping import scoping_request
 from anthill.evidence.references import ReferenceIssue
-from anthill.reasoning.versions import canonical_ref
+from anthill.reasoning.versions import bind_hypothesis, canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.communication.messages import CommunicationAction
 from anthill.contracts.cognition import BoundRef, Producer
@@ -133,23 +133,6 @@ class TurnAdmissionService:
             if self.session.access:
                 self.session.access.discard_staged_spans()
 
-    def bind_hypothesis(self, ref: str, field: str) -> BoundRef:
-        session = self.session
-        canonical = canonical_ref(ref)
-        row = session.epistemic.hypothesis(canonical)
-        if row is None:
-            raise ReferenceIssue(
-                "UNKNOWN_SELECTED" if field.startswith("selected_hypotheses")
-                else "UNKNOWN_VERIFICATION" if field.startswith("target_hypotheses") else "UNKNOWN",
-                "HYPOTHESIS", field, ref,
-                guidance="Use a committed hypothesis from the current Workbench.",
-            )
-        session.bind_cognition_version(ref, field, row.snapshot_version, "HYPOTHESIS")
-        return BoundRef(ref=canonical, version=row.snapshot_version)
-
-    def bind_read_hypothesis_version(self, ref: str, field: str) -> str:
-        return self.bind_hypothesis(ref, field).ref
-
     def _commit_tool(
         self,
         action: DiagnosisAction,
@@ -202,17 +185,15 @@ class TurnAdmissionService:
                 if not tool_call or not session.general_endpoint or not session.store:
                     raise ContractViolation("VERIFICATION_REQUEST_REQUIRES_NATIVE_AUTHORITY")
                 full = action.coverage == "full_mechanism"
-                refs = action.target_hypotheses
-                bindings = tuple(
-                    self.bind_hypothesis(ref, f"target_hypotheses[{index}]")
-                    for index, ref in enumerate(refs)
-                )
                 target_bindings = []
-                for pin in bindings:
-                    hypothesis = session.epistemic.hypothesis(pin.ref)
-                    assert hypothesis is not None
+                for index, ref in enumerate(action.target_hypotheses):
+                    hypothesis = bind_hypothesis(
+                        ref, f"target_hypotheses[{index}]", state=session.epistemic,
+                        bind_version=session.bind_cognition_version,
+                    )
                     target_bindings.append(VerificationTargetBinding(
-                        hypothesis=pin, mechanism=hypothesis.mechanism,
+                        hypothesis=BoundRef(ref=hypothesis.ref, version=hypothesis.snapshot_version),
+                        mechanism=hypothesis.mechanism,
                         mechanism_version=hypothesis.mechanism_version,
                         fault_targets=tuple(hypothesis.fault_targets),
                     ))
@@ -305,14 +286,14 @@ class TurnAdmissionService:
                         context,
                         set(session.epistemic.hypothesis_refs),
                         session.read_seconds(),
-                        bind_hypothesis_version=self.bind_read_hypothesis_version,
+                        bind_hypothesis_version=session.bind_read_hypothesis_version,
                     )
                 if isinstance(action, ReadCliDiagnosisAction):
                     admitted_read = self.read_coordinator.prepare_cli_read(
                         action.request,
                         set(session.epistemic.hypothesis_refs),
                         session.read_seconds(),
-                        bind_hypothesis_version=self.bind_read_hypothesis_version,
+                        bind_hypothesis_version=session.bind_read_hypothesis_version,
                     )
                 source_proof = None
                 if isinstance(action, DelegateScopingAction):

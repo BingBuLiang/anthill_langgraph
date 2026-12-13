@@ -1,8 +1,12 @@
 """Check either an explicitly delivered version or an unambiguous current binding."""
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
+from typing import TYPE_CHECKING
 
 from anthill.evidence.references import ReferenceIssue
+
+if TYPE_CHECKING:
+    from anthill.reasoning.epistemic_state import EpistemicState, HypothesisSnapshot
 
 
 def bind_delivered_version(
@@ -48,3 +52,19 @@ def note_cognition_delivery(
         else:
             continue
         versions.setdefault(row["ref"], set()).add(version)
+
+
+def bind_hypothesis(
+    ref: str, field: str, *, state: "EpistemicState",
+    bind_version: Callable[[str, str, int, str], str],
+) -> "HypothesisSnapshot":
+    """Return the same snapshot that was checked against actual delivery."""
+    row = state.hypothesis(canonical_ref(ref))
+    if row is None:
+        raise ReferenceIssue(
+            "UNKNOWN_VERIFICATION" if field.startswith("target_hypotheses") else "UNKNOWN",
+            "HYPOTHESIS", field, ref,
+            guidance="Use a committed hypothesis from the current Workbench.",
+        )
+    bind_version(ref, field, row.snapshot_version, "HYPOTHESIS")
+    return row

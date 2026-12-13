@@ -9,7 +9,6 @@ from anthill.host.budget import BudgetLedger
 from anthill.host.diagnosis_read import admit_cli_read, admit_diagnosis_read
 from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.host.diagnosis_session import DiagnosisSession
-from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.case.orchestration.verification_runner import _VerificationAssignmentSession
 from anthill.evidence.references import ReferenceIssue
 from anthill.contracts.cognition import BoundRef, CognitionCommit, Hypothesis, Producer
@@ -77,9 +76,7 @@ def test_snapshot_read_authority(variant, role, mode):
     )
     if role == "gda":
         session.bind_cognition_version = DiagnosisSession.bind_cognition_version.__get__(session)
-        service = SimpleNamespace(session=session)
-        service.bind_hypothesis = TurnAdmissionService.bind_hypothesis.__get__(service)
-        bind = TurnAdmissionService.bind_read_hypothesis_version.__get__(service)
+        bind = DiagnosisSession.bind_read_hypothesis_version.__get__(session)
     else:
         service = SimpleNamespace(
             runner=SimpleNamespace(session=session),
