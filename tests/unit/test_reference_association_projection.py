@@ -126,7 +126,8 @@ def test_versioned_relation_detail_uses_current_and_actual_delivered_version(tmp
 
     from anthill.host.budget import BudgetLedger
     from anthill.case.diagnosis_trace import DiagnosisTrace
-    from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
+    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.host.budget import ACCESS_LIMITS
     from anthill.case.references import ReferenceIssue, topology_version
     from anthill.case.sqlite_store import SQLiteDomainStore
     from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract

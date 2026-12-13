@@ -42,24 +42,26 @@ async def test_nested_last_round_and_scoped_free_text(tmp_path, monkeypatch, res
         def __init__(self, **kwargs):
             super().__init__(max_rounds=round_limit, verification_research=mode == "research", **kwargs)
 
-        def _assemble(self, **kwargs):
-            if restricted_parent:
-                # Test-only trusted Host configuration: the actual HVA grant is
-                # narrower than the root Case. The restriction is not a model cue.
-                scope = kwargs["scope"]
-                target = InvestigationTarget(device=device)
-                kwargs["scope"] = scope.model_copy(update={
-                    "observation_targets": frozenset({device}),
-                    "fault_search_targets": scope.fault_search_targets & {device},
-                    "targets": (target,),
-                })
-                kwargs["targets"] = (target,)
-            result = super()._assemble(**kwargs)
-            if mode == "expires_after_dispatch":
-                expires = result.assignment.expires_at
-                result.host.now = lambda: expires + timedelta(seconds=1) if expired else datetime.now(UTC)
-            return result
+    from anthill.case import application
 
+    issue = application.open_verification
+
+    def grant(case, scope, goal, targets, budget, **kwargs):
+        if restricted_parent:
+            target = InvestigationTarget(device=device)
+            scope = scope.model_copy(update={
+                "observation_targets": frozenset({device}),
+                "fault_search_targets": scope.fault_search_targets & {device},
+                "targets": (target,),
+            })
+            targets = (target,)
+        assignment, host = issue(case, scope, goal, targets, budget, **kwargs)
+        if mode == "expires_after_dispatch":
+            expires = assignment.expires_at
+            host.now = lambda: expires + timedelta(seconds=1) if expired else datetime.now(UTC)
+        return assignment, host
+
+    monkeypatch.setattr(application, "open_verification", grant)
     denied = SEED if restricted_parent else "UNAUTHORIZED"
     allowed = {device} if restricted_parent else {SEED, device}
     monkeypatch.setattr(runtime_fixture, "VerificationCaseApplication", FixtureApp)

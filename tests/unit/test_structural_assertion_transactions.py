@@ -8,7 +8,8 @@ import pytest
 
 from anthill.host.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess
+from anthill.case.evidence_access import EvidenceAccess
+from anthill.host.budget import ACCESS_LIMITS
 from anthill.case.orchestration.session import DiagnosisSession
 from anthill.case.orchestration.structural_assertions import commit_structural_assertion
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore

@@ -9,7 +9,8 @@ from pydantic import ValidationError
 
 from anthill.host.budget import BudgetLedger
 from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.evidence_access import ACCESS_LIMITS, EvidenceAccess, coverage_principal
+from anthill.case.evidence_access import EvidenceAccess, coverage_principal
+from anthill.host.budget import ACCESS_LIMITS
 from anthill.case.references import ReferenceIssue
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract

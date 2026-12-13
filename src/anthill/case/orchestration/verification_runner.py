@@ -11,10 +11,10 @@ from typing import Literal, cast
 
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.assembly import AssembleDelegation, Assembly
 from anthill.case.context_pack import build_context_pack
 from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
-from anthill.case.evidence_access import ACCESS_RESOURCES, EvidenceAccess
+from anthill.case.evidence_access import EvidenceAccess
+from anthill.host.budget import ACCESS_RESOURCES
 from anthill.case.orchestration.context_projector import (
     DiagnosisContextProjector,
     require_shareable_report_wire,
@@ -32,9 +32,7 @@ from anthill.case.orchestration.read_coordinator import (
 )
 from anthill.case.orchestration.scoping_runner import ScopingRunner
 from anthill.case.orchestration.session import DiagnosisSession
-from anthill.host.verification_host import (
-    VerificationHost,
-)
+from anthill.host.verification_host import IssueVerification, VerificationHost
 from anthill.evidence.capture import capture_is_exact
 from anthill.network.selectors import observation_grant_target, observation_target
 from anthill.case.orchestration.cognition import (
@@ -91,6 +89,7 @@ from anthill.contracts.goals import (
     LoadSkillAction,
     ReadCliAction,
     ReadNetworkAction,
+    VerificationAssignment,
     VerificationReferenceIssue,
     VerificationReport,
 )
@@ -102,9 +101,6 @@ from anthill.host.native_tools import project_topology_material
 from anthill.host.structured import StructuredModel
 from anthill.diagnosis.hypothesis_verification import HypothesisVerificationAgent
 from anthill.diagnosis.hypothesis_verification.planner import ModelVerificationPlanner
-from anthill.diagnosis.hypothesis_verification.tool import (
-    VerificationWork,
-)
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.knowledge.skills import SkillSessionState
@@ -169,7 +165,7 @@ class VerificationRunner:
     session: DiagnosisSession
     read_coordinator: DiagnosisReadCoordinator
     model: StructuredModel
-    assemble: AssembleDelegation[VerificationHost]
+    issue_verification: IssueVerification
     probe_gw: GatekeepingReadGateway
     max_rounds: int | None
     projector: DiagnosisContextProjector
@@ -235,8 +231,7 @@ class VerificationRunner:
 
     def authorize(
         self, request: RequestEnvelope,
-
-    ) -> VerificationWork | VerificationReport:
+    ) -> "_VerificationAssignmentSession | VerificationReport":
         goal = request.payload
         assert isinstance(goal, VerificationRequestPayload)
         session = self.session
@@ -303,7 +298,7 @@ class VerificationRunner:
                 return blocked("NO_AUTHORIZED_VERIFICATION_PATH",
                                "No authorized investigation target in the current parent scope.")
             permitted_cues = self.locate_cues(goal.reference_cues, targets)
-            assembly = self.assemble(authority, goal, targets, session.budget)
+            assignment, host = self.issue_verification(session.case, authority, goal, targets, session.budget)
         except UnsupportedCapability as exc:
             return blocked("UNSUPPORTED", str(exc))
         except BudgetExceeded as exc:
@@ -311,23 +306,23 @@ class VerificationRunner:
         except (ContractViolation, PermissionDenied) as exc:
             return blocked("ASSIGNMENT_REJECTED", str(exc))
         if session.general_endpoint is None or session.store is None:
-            assembly.host.cancel_unstarted(assembly.assignment)
+            host.cancel_unstarted(assignment)
             return blocked("ASSIGNMENT_REJECTED", "Verification requires registered durable endpoints.")
-        assignment_session = _VerificationAssignmentSession(
-            self, assembly, context, self.approved_focus(goal), request=request, cues=permitted_cues,
-        )
         try:
-            work = assignment_session.create_work()
+            assignment_session = _VerificationAssignmentSession(
+                self, assignment, host, context, self.approved_focus(goal), request=request, cues=permitted_cues,
+            )
+            assignment_session.prepare_worker()
             path = assignment_session.executable_path()
-        except Exception:
-            assembly.host.cancel_unstarted(assembly.assignment)
+        except BaseException:
+            host.cancel_unstarted(assignment)
             raise
         allowed = set(assignment_session.reference_cues())
         for index, ref in enumerate(goal.reference_cues):
             if ref not in allowed:
                 self.warn_cue(index)
         if not path:
-            assembly.host.cancel_unstarted(assembly.assignment)
+            host.cancel_unstarted(assignment)
             return blocked(
                 "NO_AUTHORIZED_VERIFICATION_PATH",
                 "No current Assignment material or executable reads. Select authorized sources "
@@ -342,15 +337,15 @@ class VerificationRunner:
         try:
             session.trace.append(
                 "verification_assignment",
-                assembly.assignment.model_dump(mode="json"),
+                assignment.model_dump(mode="json"),
                 commit=persist_assignment,
             )
-        except Exception:
+        except BaseException:
             session.budget_revision = budget_revision
-            assembly.host.cancel_unstarted(assembly.assignment)
+            host.cancel_unstarted(assignment)
             raise
-        session.assignment_hosts.append(assembly.host)
-        return work
+        session.assignment_hosts.append(host)
+        return assignment_session
 
     async def execute_verification(
         self,
@@ -406,15 +401,15 @@ class _VerificationAssignmentSession:
     def __init__(
         self,
         runner: VerificationRunner,
-        assembly: Assembly[VerificationHost],
+        assignment: VerificationAssignment,
+        host: VerificationHost,
         context: ContextPack,
         focus: tuple[InvestigationTarget, ...] = (),
         *, request: RequestEnvelope, cues: tuple[str, ...],
     ) -> None:
         self.runner = runner
-        self.assembly = assembly
-        self.host = assembly.host
-        self.assignment = assembly.assignment
+        self.host = host
+        self.assignment = assignment
         self.cues = cues
         assert isinstance(request.payload, VerificationRequestPayload)
         self.goal = request.payload
@@ -422,7 +417,7 @@ class _VerificationAssignmentSession:
         self.focus = focus
         self.request = request
 
-    def create_work(self) -> VerificationWork:
+    def prepare_worker(self) -> None:
         session = self.runner.session
         self.verifier_role = "diagnosis.verifier"
         self.verifier_actor = self.assignment.assignment_ref
@@ -525,7 +520,7 @@ class _VerificationAssignmentSession:
         )
 
         self.planner = planner
-        worker = HypothesisVerificationAgent(
+        self.worker = HypothesisVerificationAgent(
             planner=planner,
             host=self.host,
             max_rounds=self.runner.max_rounds,
@@ -541,7 +536,22 @@ class _VerificationAssignmentSession:
             ) if self.runner.scoping_runner is not None else None,
             started=self.start_verification,
         )
-        return VerificationWork(self.assignment, worker, self.commit)
+
+    async def run(self) -> VerificationReport:
+        try:
+            report = await self.worker.run(self.assignment)
+        except BaseException as error:
+            try:
+                self.commit(None, type(error).__name__)
+            except BaseException as commit_error:
+                commit_error.add_note(
+                    "Failed to persist verification interruption; "
+                    f"the original {type(error).__name__} is chained as the cause."
+                )
+                raise commit_error from error
+            raise
+        self.commit(report, None)
+        return report
 
     async def discover_verifier_structure(self, proposal):
         invocation, call_id = self.planner.last_invocation, self.planner.active_call_id

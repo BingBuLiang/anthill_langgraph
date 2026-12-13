@@ -1,11 +1,13 @@
 """In-process Host orchestration for a single Case's verification assignments."""
 
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from uuid import uuid4
 from datetime import UTC, datetime, timedelta
 
 from anthill.contracts.goals import VerificationRequestPayload
-from anthill.host.budget import BudgetLedger, protected_resources, set_protected_resources
-from anthill.host.grants import _check_assignment
+from anthill.host.budget import ACCESS_RESOURCES, BudgetLedger, protected_resources, set_protected_resources
+from anthill.host.grants import _check_assignment, issue_verification_assignment
+from anthill.host.scope import grant_exact_targets
 from anthill.network.selectors import bind_unique_afi, observation_grant_target, observation_target
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.contracts.case import CaseRecord
@@ -341,3 +343,118 @@ class VerificationHost:
         if report.report_ref is not None:
             return report
         return report.model_copy(update={"goal_question": self.request.proposition})
+
+
+type IssueVerification = Callable[
+    [CaseRecord, InvestigationScope, VerificationRequestPayload, Sequence[InvestigationTarget], BudgetLedger],
+    tuple[VerificationAssignment, VerificationHost],
+]
+
+
+def open_verification(
+    case: CaseRecord,
+    scope: InvestigationScope,
+    goal: VerificationRequestPayload,
+    targets: Sequence[InvestigationTarget],
+    budget: BudgetLedger,
+    *,
+    authorization_ref: str,
+    capabilities: CapabilityRegistry,
+    quotas: Mapping[BudgetResource, int | None],
+    research: bool,
+    wall_time_seconds: int,
+) -> tuple[VerificationAssignment, VerificationHost]:
+    """Attenuate a live parent grant and reserve a metered verification lease."""
+    now = datetime.now(UTC)
+    assignment_ref = f"assignment:{uuid4()}"
+    granted_scope = grant_exact_targets(
+        scope,
+        targets,
+        scope_id=f"{assignment_ref}:grant",
+        rationale="exact verification selectors reviewed against the active scope",
+    )
+    permissions = ReadPermissionPolicy.for_task(case.task)
+    protected = protected_resources(budget, "verification")
+    settlement = protected_resources(budget, "settlement")
+    resources = (set(quotas) | set(ACCESS_RESOURCES) | {BudgetResource.LLM_CALL}) & budget.limits.keys()
+    resources.discard(BudgetResource.SCOPE_PIVOT)  # Case/GDA only; no HVA lease.
+    remaining = {resource: budget.remaining(resource) for resource in sorted(resources)}
+    local_quotas = {
+        resource: None if amount is None else amount + protected.get(resource, 0)
+        for resource, amount in remaining.items()
+    }
+    calls = local_quotas.get(BudgetResource.LLM_CALL, 0)
+    if calls is None and not research:
+        raise BudgetExceeded("VERIFICATION_REQUIRES_FINITE_CASE_MODEL_BUDGET")
+    combined_calls = None if calls is None else calls + settlement.get(BudgetResource.LLM_CALL, 0)
+    if combined_calls is not None and (not calls or combined_calls < 2):
+        raise BudgetExceeded("VERIFICATION_REQUIRES_REPORT_AND_PARENT_FOLLOW_UP")
+    if (
+        BudgetResource.MODEL_RAW_BYTES in budget.limits
+        and local_quotas.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
+    ):
+        raise BudgetExceeded("MODEL_RAW_BYTES")
+    # Two calls can fund a report using existing material and a parent decision.
+    # A third call adds one investigation or independent evaluation opportunity.
+    if research:
+        # A finite Case keeps the GDA decision reserve. An open Case
+        # grants an uncapped, metered lease; time and authority still apply.
+        if BudgetResource.LLM_CALL not in budget.limits:
+            raise BudgetExceeded("VERIFICATION_REQUIRES_FINITE_CASE_MODEL_BUDGET")
+        if calls is not None and combined_calls is not None:
+            local_quotas[BudgetResource.LLM_CALL] = min(calls, combined_calls - 1)
+    else:
+        assert calls is not None and combined_calls is not None
+        parent_calls = 2 if combined_calls >= 4 else 1
+        local_quotas[BudgetResource.LLM_CALL] = min(
+            calls, combined_calls - parent_calls, 2 * combined_calls // 3,
+        )
+    if not local_quotas:
+        raise BudgetExceeded("VERIFICATION_BUDGET_EXHAUSTED")
+    source = {resource: min(amount, local_quotas.get(resource, 0) if remaining.get(resource, 0) is not None else amount)
+              for resource, amount in protected.items()}
+    set_protected_resources(budget, "verification", {
+        resource: amount - source[resource] for resource, amount in protected.items()
+        if amount > source[resource]
+    })
+    try:
+        assignment = issue_verification_assignment(
+            goal=goal,
+            case=case,
+            requested_scope=scope,
+            active_scope=scope,
+            granted_scope=granted_scope,
+            host_authorized_operations=case.task.allowed_operations,
+            installed_operations=capabilities.operations | {READ_CLI},
+            observation_operations=capabilities.operations | {READ_CLI},
+            allow_normalized_config=True,
+            case_budget=budget,
+            quotas=local_quotas,
+            assignment_ref=assignment_ref,
+            authorization_ref=authorization_ref,
+            budget_lease_ref=f"lease:{uuid4()}",
+            now=now,
+            deadline=now + timedelta(seconds=wall_time_seconds),
+            wall_time_seconds=wall_time_seconds,
+        )
+    except BaseException:
+        set_protected_resources(budget, "verification", protected)
+        raise
+    try:
+        host = VerificationHost(
+            request=goal,
+            case=case,
+            active_scope=scope,
+            diagnosis_revision=goal.diagnosis_revision,
+            assignments={assignment.assignment_ref: assignment},
+            budget=budget,
+            permissions=permissions,
+            capabilities=capabilities,
+            now=lambda: datetime.now(UTC),
+            protected_lease={resource: amount for resource, amount in source.items() if amount},
+        )
+    except BaseException:
+        budget.release(assignment.budget.lease_ref)
+        set_protected_resources(budget, "verification", protected)
+        raise
+    return assignment, host

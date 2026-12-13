@@ -1,6 +1,6 @@
 r"""L4 假设准入的归因闸门（P0-1）单元测试。
 
-直接调用生产闸门 `case/orchestration/diagnosis._review_turn`，固定三件事：
+校验归因约束和命令拒绝反馈。
 
 1. 被排除设备（$E$）不能作为根因归因目标；拒绝反馈是结构化、可解释、可重试的，
    并携带被拒对象与约束；
@@ -14,7 +14,7 @@ r"""L4 假设准入的归因闸门（P0-1）单元测试。
 from __future__ import annotations
 
 
-from anthill.case.orchestration.diagnosis import (
+from anthill.case.orchestration.turn_admission import (
     _cli_admission_issue,
 )
 from anthill.contracts.case import DiagnosisGoal, TaskContract

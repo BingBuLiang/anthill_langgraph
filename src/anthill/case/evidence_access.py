@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
-from anthill.host.budget import BudgetLedger, wire_balance
+from anthill.host.budget import ACCESS_RESOURCES, BudgetLedger, wire_balance
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.case.references import (
@@ -73,17 +73,7 @@ from anthill.network.route_projection import (
 from anthill.network.topology_query import TopologySelection, object_within_devices
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
-ACCESS_RESOURCES = (BudgetResource.EVIDENCE_ACCESS, BudgetResource.ARCHIVE_SCAN_BYTES, BudgetResource.MODEL_RAW_BYTES)
-ACCESS_LIMITS = {
-    BudgetResource.EVIDENCE_ACCESS: None,
-    BudgetResource.ARCHIVE_SCAN_BYTES: 64 * 1024 * 1024,
-    # Count fresh delivery per principal. A Case-wide cap is opt-in: the same
-    # capture may need independent delivery to Scoping, GDA and several HVAs.
-    BudgetResource.MODEL_RAW_BYTES: None,
-}
 ROLE_RAW_TURN_BYTES: dict[str, int | None] = dict.fromkeys(("scoping", "general", "verifier"))
-# Preserve the existing first-delivery reservation independently of the send cap.
-VERIFICATION_RAW_PROTECTION = 24 * 1024
 RECENT_EXPLORATION_DECISIONS = 3
 
 

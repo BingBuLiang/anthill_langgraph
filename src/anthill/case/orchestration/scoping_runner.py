@@ -15,7 +15,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from anthill.host.budget import wire_balance
 from anthill.case.context_pack import _epoch_match
-from anthill.case.evidence_access import ACCESS_RESOURCES
+from anthill.host.budget import ACCESS_RESOURCES
 from anthill.case.inventory import DeviceCapabilityApplicability
 from anthill.case.orchestration.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import (

@@ -456,3 +456,17 @@ class BudgetLedger:
 
         self.reservations.pop(key)
         self.released.add(key)
+
+
+ACCESS_RESOURCES = (BudgetResource.EVIDENCE_ACCESS, BudgetResource.ARCHIVE_SCAN_BYTES, BudgetResource.MODEL_RAW_BYTES)
+ACCESS_LIMITS = {
+    BudgetResource.EVIDENCE_ACCESS: None,
+    BudgetResource.ARCHIVE_SCAN_BYTES: 64 * 1024 * 1024,
+    # Count fresh delivery per principal. A Case-wide cap is opt-in: the same
+    # capture may need independent delivery to Scoping, GDA and several HVAs.
+    BudgetResource.MODEL_RAW_BYTES: None,
+}
+
+
+# Preserve the existing first-delivery reservation independently of the send cap.
+VERIFICATION_RAW_PROTECTION = 24 * 1024

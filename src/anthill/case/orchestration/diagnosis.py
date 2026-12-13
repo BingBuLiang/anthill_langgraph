@@ -5,7 +5,6 @@ from collections.abc import Callable
 from sqlite3 import Error as SQLiteError
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.assembly import AssembleDelegation
 from anthill.host.budget import BudgetLedger, protected_resources, set_protected_resources
 from anthill.contracts.enums import BudgetResource
 from anthill.case.diagnosis_trace import DiagnosisTrace
@@ -31,10 +30,7 @@ from anthill.case.orchestration.session import (
 from anthill.case.orchestration.turn_admission import (
     TurnAdmissionService,
 )
-from anthill.case.orchestration.turn_admission import (
-    _cli_admission_issue as _cli_admission_issue,
-)
-from anthill.host.verification_host import VerificationHost
+from anthill.host.verification_host import IssueVerification
 from anthill.case.orchestration.verification_runner import (
     VerificationRunner,
 )
@@ -93,7 +89,7 @@ async def run_diagnosis(
     read_gateway: Callable[
         [CaseRecord, InMemoryObservationStore, str], GatekeepingReadGateway
     ],
-    assemble: AssembleDelegation[VerificationHost],
+    issue_verification: IssueVerification,
     persist_material: Callable[
         [DomainTransaction, str, InMemoryObservationStore, InMemoryEvidenceLedger], None
     ],
@@ -221,7 +217,7 @@ async def run_diagnosis(
                 validate_conclusion,
             )
             verification = VerificationRunner(
-                session, read_coordinator, model, assemble, probe_gw, max_rounds,
+                session, read_coordinator, model, issue_verification, probe_gw, max_rounds,
                 projector, roles=roles, scoping_runner=scoping_runner,
             )
 

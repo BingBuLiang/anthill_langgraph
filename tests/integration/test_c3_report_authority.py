@@ -346,7 +346,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
     options = {"scoping_limits": ScopingLimits(max_calls=3, case_reserve=())} if scenario == "scoping_history" else {}
     if scenario == "ctbench_research_e2e":
         from anthill.case.application import DEFAULT_QUOTAS
-        from anthill.case.evidence_access import ACCESS_LIMITS
+        from anthill.host.budget import ACCESS_LIMITS
         from anthill.host.structured import CASE_MODEL_CALL_LIMIT
         from scripts.run_ctbench import _configure_scoping, _initial_scoping_limits
 

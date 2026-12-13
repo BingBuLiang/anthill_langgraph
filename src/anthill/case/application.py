@@ -43,18 +43,16 @@ from __future__ import annotations
 
 from asyncio import timeout, to_thread
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Protocol
-from uuid import uuid4
 
 from pydantic import JsonValue
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.assembly import Assembly
-from anthill.host.budget import BudgetLedger, protected_resources, set_protected_resources
+from anthill.host.budget import BudgetLedger, set_protected_resources
 from anthill.case.context_pack import build_context_pack
 from anthill.case.diagnosis_trace import (
     DiagnosisTrace,
@@ -62,7 +60,7 @@ from anthill.case.diagnosis_trace import (
     runtime_source_identity,
 )
 from anthill.case.epistemic_recovery import recover_epistemic_projection
-from anthill.case.evidence_access import ACCESS_LIMITS, ACCESS_RESOURCES, VERIFICATION_RAW_PROTECTION
+from anthill.host.budget import ACCESS_LIMITS, VERIFICATION_RAW_PROTECTION
 from anthill.case.interpretation import (
     TaskInterpretation,
     TaskInterpretationDraft,
@@ -75,10 +73,7 @@ from anthill.case.orchestration.diagnosis import run_diagnosis
 from anthill.case.orchestration.dynamic_scoping import (
     DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits,
 )
-from anthill.host.grants import (
-    issue_verification_assignment,
-)
-from anthill.host.verification_host import VerificationHost
+from anthill.host.verification_host import open_verification
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.policy import (
     EffectivePolicy,
@@ -87,19 +82,15 @@ from anthill.host.policy import (
     resolve_policy,
 )
 from anthill.case.presentation import render_task_initialization
-from anthill.host.scope import grant_exact_targets, initialize_scope
+from anthill.host.scope import initialize_scope
 from anthill.case.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.contracts.scopes import InvestigationScope
 from anthill.contracts.case import CaseRecord, TaskContract
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.diagnosis import DiagnosisResult
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.contracts.errors import BudgetExceeded, ContractViolation
-from anthill.contracts.goals import (
-    VerificationRequestPayload,
-)
-from anthill.contracts.network import READ_CLI
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.structured import (
     CASE_MODEL_CALL_LIMIT,
@@ -686,9 +677,10 @@ class VerificationCaseApplication:
                     permissions=ReadPermissionPolicy.for_task(active_case.task),
                     initiator=initiator,
                 ),
-                assemble=lambda active, goal, targets, budget: self._assemble(
-                    case=case, scope=active, session=session, capabilities=capabilities,
-                    goal=goal, targets=targets, budget=budget,
+                issue_verification=partial(
+                    open_verification, authorization_ref=f"lab:{session.topology.lab_name}",
+                    capabilities=capabilities, quotas=self._quotas,
+                    research=self._verification_research, wall_time_seconds=self._wall_time_seconds,
                 ),
                 persist_material=self._persist_material,
                 validate_conclusion=self._validate_conclusion,
@@ -777,107 +769,6 @@ class VerificationCaseApplication:
             registered_operations=capabilities.operations,
         )
 
-
-    def _assemble(
-        self,
-        *,
-        case: CaseRecord,
-        scope: InvestigationScope,
-        session: DiagnosisSession,
-        capabilities: CapabilityRegistry,
-        goal: VerificationRequestPayload,
-        targets: Sequence[InvestigationTarget],
-        budget: BudgetLedger,
-    ) -> Assembly[VerificationHost]:
-        r"""装配运行时、网关与 Host，并签发一次委派。"""
-        now = datetime.now(UTC)
-        assignment_ref = f"assignment:{uuid4()}"
-        granted_scope = grant_exact_targets(
-            scope,
-            targets,
-            scope_id=f"{assignment_ref}:grant",
-            rationale="exact verification selectors reviewed against the active scope",
-        )
-        permissions = ReadPermissionPolicy.for_task(case.task)
-        protected = protected_resources(budget, "verification")
-        settlement = protected_resources(budget, "settlement")
-        resources = (set(self._quotas) | set(ACCESS_RESOURCES) | {BudgetResource.LLM_CALL}) & budget.limits.keys()
-        resources.discard(BudgetResource.SCOPE_PIVOT)  # Case/GDA only; no HVA lease.
-        remaining = {resource: budget.remaining(resource) for resource in sorted(resources)}
-        local_quotas = {
-            resource: None if amount is None else amount + protected.get(resource, 0)
-            for resource, amount in remaining.items()
-        }
-        calls = local_quotas.get(BudgetResource.LLM_CALL, 0)
-        if calls is None and not self._verification_research:
-            raise BudgetExceeded("VERIFICATION_REQUIRES_FINITE_CASE_MODEL_BUDGET")
-        combined_calls = None if calls is None else calls + settlement.get(BudgetResource.LLM_CALL, 0)
-        if combined_calls is not None and (not calls or combined_calls < 2):
-            raise BudgetExceeded("VERIFICATION_REQUIRES_REPORT_AND_PARENT_FOLLOW_UP")
-        if (
-            BudgetResource.MODEL_RAW_BYTES in budget.limits
-            and local_quotas.get(BudgetResource.MODEL_RAW_BYTES, 0) == 0
-        ):
-            raise BudgetExceeded("MODEL_RAW_BYTES")
-        # Two calls can fund a report using existing material and a parent decision.
-        # A third call adds one investigation or independent evaluation opportunity.
-        if self._verification_research:
-            # A finite Case keeps the GDA decision reserve. An open Case
-            # grants an uncapped, metered lease; time and authority still apply.
-            if BudgetResource.LLM_CALL not in budget.limits:
-                raise BudgetExceeded("VERIFICATION_REQUIRES_FINITE_CASE_MODEL_BUDGET")
-            if calls is not None and combined_calls is not None:
-                local_quotas[BudgetResource.LLM_CALL] = min(calls, combined_calls - 1)
-        else:
-            assert calls is not None and combined_calls is not None
-            parent_calls = 2 if combined_calls >= 4 else 1
-            local_quotas[BudgetResource.LLM_CALL] = min(
-                calls, combined_calls - parent_calls, 2 * combined_calls // 3,
-            )
-        source = {resource: min(amount, local_quotas.get(resource, 0) if remaining.get(resource, 0) is not None else amount)
-                  for resource, amount in protected.items()}
-        set_protected_resources(budget, "verification", {
-            resource: amount - source[resource] for resource, amount in protected.items()
-            if amount > source[resource]
-        })
-        if not local_quotas:
-            raise BudgetExceeded("VERIFICATION_BUDGET_EXHAUSTED")
-        try:
-            assignment = issue_verification_assignment(
-                goal=goal,
-                case=case,
-                requested_scope=scope,
-                active_scope=scope,
-                granted_scope=granted_scope,
-                host_authorized_operations=case.task.allowed_operations,
-                installed_operations=capabilities.operations | {READ_CLI},
-                observation_operations=capabilities.operations | {READ_CLI},
-                allow_normalized_config=True,
-                case_budget=budget,
-                quotas=local_quotas,
-                assignment_ref=assignment_ref,
-                authorization_ref=f"lab:{session.topology.lab_name}",
-                budget_lease_ref=f"lease:{uuid4()}",
-                now=now,
-                deadline=now + timedelta(seconds=self._wall_time_seconds),
-                wall_time_seconds=self._wall_time_seconds,
-            )
-        except BaseException:
-            set_protected_resources(budget, "verification", protected)
-            raise
-        host = VerificationHost(
-            request=goal,
-            case=case,
-            active_scope=scope,
-            diagnosis_revision=goal.diagnosis_revision,
-            assignments={assignment.assignment_ref: assignment},
-            budget=budget,
-            permissions=permissions,
-            capabilities=capabilities,
-            now=lambda: datetime.now(UTC),
-            protected_lease={resource: amount for resource, amount in source.items() if amount},
-        )
-        return Assembly(assignment=assignment, host=host)
 
     @staticmethod
     def _context(session: DiagnosisSession, devices: list[str]) -> dict[str, str]:
