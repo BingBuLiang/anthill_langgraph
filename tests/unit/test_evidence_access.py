@@ -53,6 +53,71 @@ async def test_unconfirmed_retry_overlap_and_exact_coverage(tmp_path, enabled):
         assert not material_delivered(tx, CASE, actor)
 
 
+async def test_exact_native_restore_replays_trace_without_repeating_visible_raw(tmp_path):
+    import json
+    import os
+    import sqlite3
+    from pathlib import Path
+
+    from anthill.case.records import CaseRecord
+    from anthill.contracts.errors import PermissionDenied
+    from anthill.network.raw_outputs import RawOutputStore
+
+    path = os.environ.get("ANTHILL_Q1_REPLAY_DIR")
+    args = {"line": 3, "before": 1, "after": 1}
+    data = b"one\ntwo\nthree\nfour\nfive\n"
+    if path:
+        run = Path(path).resolve()
+        wire = json.loads((run / "sdk/0025-request.json").read_text())["body"]
+        response = json.loads((run / "sdk/0025-response.json").read_text())["body"]
+        call = response["choices"][0]["message"]["tool_calls"][0]["function"]
+        assert call["name"] == "restore_evidence"
+        args = json.loads(call["arguments"])
+        [oid] = args.pop("observation_ids")
+        with sqlite3.connect((run / "state.sqlite3").as_uri() + "?immutable=1", uri=True) as db:
+            case = CaseRecord.model_validate_json(db.execute("select payload from cases").fetchone()[0])
+            source = json.loads(db.execute("select payload from observations where observation_id=?", (oid,)).fetchone()[0])
+        [ref] = [r for r in source["raw_output_refs"] if r["stream"] == "stdout"]
+        data = RawOutputStore(run / "state.sqlite3.raw_outputs", case.case_id).read_capture(
+            ref["digest"], ref["captured_bytes"], account=lambda _: None,
+        )
+        historical = [
+            row["result"]["text"]
+            for entry in wire["messages"] if entry["role"] == "tool"
+            for row in (json.loads(entry["content"]),)
+            if row.get("name") == "restore_evidence" and row.get("result", {}).get("observation_id") == oid
+            and "text" in row["result"]
+        ][-1]
+        assert case.task.can_read("CORE_SW_02")
+        with pytest.raises(PermissionDenied, match="EXCLUDED_FAULT_TARGET"):
+            case.task.require_fault_targets(["CORE_SW_02"])
+
+    store = SQLiteDomainStore(tmp_path / "exact-replay.db")
+    record, call, context, actor, _ = archive_case(store, enabled=False)
+    record(data=data)
+    first = (await call(**args))["result"]
+    if path:
+        assert first["text"] == historical
+    visible = context()
+    current = visible["workbench"]
+    assert "result" not in current["feedback"][0]
+    assert current["feedback"][0]["native_tool_call_id"] == current["native_history"][-1]["tool_call_id"]
+    assert current["material_refs"] == [first["material_ref"]]
+    repeated = (await call(presented=visible, **args))["result"]
+    assert repeated["status"] == "ALREADY_VISIBLE"
+    assert repeated["material_ref"] == first["material_ref"] and "text" not in repeated
+    assert visible["readable_devices"] == ["CE"] and visible["excluded_fault_targets"] == []
+    visible["workbench"]["native_history"] = []
+    restored = (await call(presented=visible, **args))["result"]
+    assert restored["text"] == first["text"]
+    with store.transaction(write=False) as tx:
+        assert material_delivered(tx, CASE, actor) == {first["material_ref"]}
+        ledger = tx.budget(CASE)[1]
+        assert ledger.used[Budget.EVIDENCE_ACCESS] == 3
+        assert ledger.used[Budget.ARCHIVE_SCAN_BYTES] == len(data)
+        assert ledger.used[Budget.MODEL_RAW_BYTES] == len(first["text"].encode())
+
+
 async def test_same_blob_different_observations_and_cases_are_independent(tmp_path):
     store = SQLiteDomainStore(tmp_path / "separate.db")
     pins = set()

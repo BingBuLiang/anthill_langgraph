@@ -50,12 +50,13 @@ async def test_complete_rca_requires_current_structure_without_workbench(tmp_pat
     counts = Counter()
     pins = {}
     sdk = []
+    from test_runtime_evaluation import feedback_from_wire
 
     def respond(ctx):
         role = ctx["capability"]
         counts[role] += 1
         n = counts[role]
-        feedback = ctx["workbench"]["feedback"]
+        feedback = feedback_from_wire(ctx, sdk[-1])
         assert "cognition" not in ctx["workbench"]
         if role == SCOPING:
             if n == 1:

@@ -105,6 +105,18 @@ def proposal(target, refs, *, second=None):
     }
 
 
+def feedback_from_wire(context, wire):
+    """Read tool results through their single SDK channel, leaving the wire untouched."""
+    native = {
+        row["tool_call_id"]: json.loads(row["content"])
+        for row in wire["messages"] if row["role"] == "tool"
+    }
+    return [
+        native[row["native_tool_call_id"]] if "native_tool_call_id" in row else row
+        for row in context["workbench"]["feedback"]
+    ]
+
+
 async def diagnose(
     store,
     monkeypatch,

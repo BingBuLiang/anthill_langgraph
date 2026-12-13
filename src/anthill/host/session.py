@@ -34,6 +34,7 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
             events.append({"sequence": sequence, "system": event})
     known = delivered_requests(tx, case_id, actor)
     known.update(item["message"]["message_id"] for item in events if "message" in item)
+    task = tx.get(case_id).task
     context = {
         "instance_handle": actor,
         "capability": row["capability"],
@@ -41,6 +42,9 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
             cap for cap in roles.ids() if authorize(tx, case_id, actor, "discover", cap)
         ],
         "owner": owner,
+        "readable_devices": sorted(task.readable_devices),
+        "excluded_fault_targets": sorted(task.excluded_fault_targets),
+        "fault_attribution_note": "Attribution exclusions do not prohibit authorized comparison reads.",
         "inbound": [ref for ref, (_, callee) in relations.items() if callee == actor and ref in known],
         "outbound": [ref for ref, (caller, _) in relations.items() if caller == actor],
         "events": events,
@@ -48,5 +52,5 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
         "workbench": project(tx, case_id, actor, tx.history(case_id, actor)) if project else {},
     }
     if actor == owner:
-        context["task"] = tx.get(case_id).task.question
+        context["task"] = task.question
     return context

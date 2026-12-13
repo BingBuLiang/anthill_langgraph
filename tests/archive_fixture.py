@@ -14,6 +14,7 @@ from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.host.dispatch import complete_external, dispatch, start
 from anthill.host.executor import runtime_hooks
+from anthill.host.history import confirm_delivery
 from anthill.host.session import load_context
 from anthill.network.capabilities import containerlab_capabilities
 from anthill.network.reads import ReadRequest
@@ -63,11 +64,13 @@ def archive_case(store, case_id="case:access", *, allow=True, quotas=None, enabl
                 ))
         return row
 
-    async def call(name="restore_evidence", *, pause=None, **args):
+    async def call(name="restore_evidence", *, pause=None, presented=None, **args):
         turn = uuid4().hex
         args.setdefault("observation_ids", ["obs:1"])
         with store.transaction() as tx:
             tx.claim_turn(case_id, actor, turn)
+            if presented is not None:
+                assert confirm_delivery(tx, case_id, actor, turn, presented, (), presented["workbench"]["material_refs"])
             tx.record(case_id, kind="invoked", turn=turn, actor=actor, selected=[], visible=[])
             tx.save_reply(case_id, turn, {"role": "assistant", "tool_calls": [{
                 "type": "function", "id": turn, "function": {"name": name, "arguments": json.dumps(args)},

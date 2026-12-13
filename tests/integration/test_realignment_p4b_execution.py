@@ -57,14 +57,15 @@ async def test_restore_same_and_enlarged_visible_ranges_have_no_backend_repeat(
             n = len(charges)
             result = items[0]["result"]
             if n in (2, 4):
-                assert result["reused"] and charges[-1] == charges[-2]
+                assert result["status"] == "ALREADY_VISIBLE" and "text" not in result
+                assert charges[-1] == charges[-2]
             if n == 1:
                 return [restore(store, (0, 20))]
             if n == 2:
                 return [restore(store)]
             if n == 3:
                 return [restore(store, (0, SIZE))]
-            assert MARKER in result["text"] and n == 4
+            assert n == 4
             return [ABSTAIN]
         return [finish(items)]
 
@@ -107,7 +108,8 @@ async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkey
             return [proposals[key] for key in order]
         if n == 4:
             by_kind = dict(zip(order, items, strict=True))
-            assert by_kind["repeat"]["result"]["reused"]
+            assert by_kind["repeat"]["result"]["status"] == "ALREADY_VISIBLE"
+            assert "text" not in by_kind["repeat"]["result"]
             assert by_kind["fresh"]["outcome"] == "EXECUTED"
             assert by_kind["denied"]["outcome"] == "REJECTED"
             return [ABSTAIN]
@@ -214,13 +216,16 @@ async def test_recovery_cost_wire_usage_and_receipt_are_independent(tmp_path, mo
     bodies = []
     pins = []
 
+    from test_runtime_evaluation import feedback_from_wire
+
     def respond(ctx):
+        feed = feedback_from_wire(ctx, bodies[-1])
         if len(bodies) == 1:
             return [READ]
         if len(bodies) == 2:
             return [restore(store, (0, 20)), restore(store, (12, SIZE)), restore(store, (0, 20))]
         if len(bodies) == 3:
-            feedback = ctx["workbench"]["feedback"]
+            feedback = feed
             assert [item["result"]["text"] for item in feedback] == [
                 MARKER[:20], (MARKER + "\n")[12:], MARKER[:20],
             ]
@@ -230,7 +235,7 @@ async def test_recovery_cost_wire_usage_and_receipt_are_independent(tmp_path, mo
                 assert tx.budget(CASE)[1].used[Budget.MODEL_RAW_BYTES] == SIZE
                 assert not material_delivered(tx, CASE, ctx["instance_handle"]).intersection(pins)
             return [ABSTAIN]
-        return [finish(ctx["workbench"]["feedback"])]
+        return [finish(feed)]
 
     def reply(ctx, payload):
         if lost_reply and len(bodies) == 3:

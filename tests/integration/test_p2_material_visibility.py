@@ -95,7 +95,7 @@ async def test_archive_locator_differs_from_authorized_restored_material(
 
 async def test_case_without_workbench_preserves_native_history_and_scoped_delivery(tmp_path, monkeypatch):
     import sys
-    from test_runtime_evaluation import GDA
+    from test_runtime_evaluation import GDA, feedback_from_wire
     from test_runtime_p2a import ABSTAIN, finish
     from anthill.case.application import VerificationCaseApplication
     from anthill.case.records import CaseStatus
@@ -110,7 +110,8 @@ async def test_case_without_workbench_preserves_native_history_and_scoped_delive
         role = ctx["capability"]
         turns[role] += 1
         n = turns[role]
-        feedback = ctx["workbench"]["feedback"]
+        assert all("result" not in row for row in ctx["workbench"]["feedback"])
+        feedback = feedback_from_wire(ctx, calls[-1])
         menu = {t["function"]["name"] for t in calls[-1]["tools"]}
         assert "list_commands" in menu
         assert ("finish" in menu) == (role == GDA)

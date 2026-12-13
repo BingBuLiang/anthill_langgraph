@@ -83,7 +83,9 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
                         "reason": "No evidence was available to establish a cause.",
                     }
                 elif conclude:
-                    [proposal] = context["workbench"]["feedback"]
+                    from test_runtime_evaluation import feedback_from_wire
+
+                    [proposal] = feedback_from_wire(context, body)
                     name, args = "finish", {
                         "content": "End without an asserted cause.",
                         "references": [proposal["result"]],

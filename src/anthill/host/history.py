@@ -1,5 +1,8 @@
 """Per-role interaction facts backed by the existing turn, event and message journal."""
 
+from hashlib import sha256
+from json import loads
+
 
 def material_delivered(tx, case_id, actor):
     """Host-confirmed model input, never a mere tool execution or queued projection."""
@@ -33,6 +36,34 @@ def delivered_requests(tx, case_id, actor):
     }
 
 
+def _confirmed_raw_spans(tx, case_id, workbench, materials):
+    """Mark only exact raw text actually present on this turn, not citation-only pins."""
+    candidates = [event.get("result") for event in workbench.get("feedback", ())]
+    candidates.extend(workbench.get("evidence_working_set", ()))
+    for item in workbench.get("native_history", ()):
+        if item["role"] == "tool":
+            candidates.append(loads(item["content"]).get("result"))
+    spans = set()
+    for result in candidates:
+        if not isinstance(result, dict) or not isinstance(text := result.get("text"), str):
+            continue
+        pin = result.get("material_ref") or result.get("evidence_ref")
+        if pin not in materials or pin in spans or not pin.startswith("span:"):
+            continue
+        span = tx.span(case_id, pin)
+        if span and sha256(text.encode()).hexdigest() == span.slice_digest:
+            spans.add(pin)
+    return sorted(spans)
+
+
+def raw_span_visible(tx, case_id, actor, pin):
+    turn = tx.instances(case_id)[actor]["turn"]
+    return turn is not None and any(
+        row["kind"] == "material_delivered" and row["turn"] == turn and pin in row.get("raw_spans", ())
+        for _, row in tx.actor_events(case_id, actor)
+    )
+
+
 def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
     """Do not turn a selected inbox entry or a projected reference into a receipt."""
     selected = {item["sequence"] for item in context["events"]}
@@ -54,7 +85,9 @@ def confirm_delivery(tx, case_id, actor, turn, context, confirmed, materials):
         tx.record(case_id, kind="delivery", turn=turn, actor=actor,
                   confirmed=sorted(receipts), references=references)
     if materials:
-        tx.record(case_id, kind="material_delivered", actor=actor, turn=turn, refs=list(materials))
+        raw = _confirmed_raw_spans(tx, case_id, context["workbench"], set(materials))
+        tx.record(case_id, kind="material_delivered", actor=actor, turn=turn, refs=list(materials),
+                  **({"raw_spans": raw} if raw else {}))
     return True
 
 

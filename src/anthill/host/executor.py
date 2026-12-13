@@ -16,7 +16,7 @@ from anthill.case.decision import candidate_for, propose_result
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.capture import capture_within_projection
 from anthill.host.budget import reservation_key
-from anthill.host.history import delivered_messages, delivered_requests, material_delivered
+from anthill.host.history import delivered_messages, delivered_requests, material_delivered, raw_span_visible
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.excerpts import EvidenceSpan
 from anthill.evidence.interpreter import ObservationInterpreter
@@ -232,7 +232,7 @@ def runtime_hooks(
     def native_history(tx, case_id, actor, history, structure):
         from anthill.host.native_tools import tool_result
 
-        messages = []
+        messages, replayed = [], {}
         for reply, events in history:
             calls = reply.get("tool_calls", ())
             if not events or len(calls) != len(events):
@@ -245,13 +245,15 @@ def runtime_hooks(
                     safe = set(row["commands"]) <= set(catalog(tx, case_id, actor, row["device"]))
                 value = _project_feedback(event) if safe else {"status": "HISTORICAL_SOURCE_UNAVAILABLE"}
                 messages.append(tool_result(call["id"], value))
-        return messages
+                if safe:
+                    replayed[event["turn"], event["ordinal"]] = call["id"]
+        return messages, replayed
 
     def project(tx, case_id, actor, history):
         view = snapshot(tx, case_id)
         structure = view[3].citation_basis()
         topology_pins = {ref: f"{ref}@{topology_version(basis)}" for ref, basis in structure.items()}
-        output, refs = {}, set()
+        output, refs, replayed = {}, set(), {}
         if workbench_enabled:
             from anthill.workbench.projection import project_case
             _, budget = tx.budget(case_id)
@@ -262,8 +264,15 @@ def runtime_hooks(
                 store=store, material=material, allow_raw=allow_model_raw_output,
             )
         else:
-            output["readable_devices"] = sorted(view[0].task.readable_devices)
-            output["native_history"] = native_history(tx, case_id, actor, history, structure)
+            output["native_history"], replayed = native_history(tx, case_id, actor, history, structure)
+            refs.update(
+                result["material_ref"]
+                for _, events in history for event in events
+                if (event["turn"], event["ordinal"]) in replayed
+                and event["name"] == "restore_evidence"
+                and isinstance(result := event.get("result"), dict)
+                and "text" in result and "material_ref" in result
+            )
         output["source_revision"] = _source_revision(tx, case_id)
         _, limits = tx.execution(case_id)
         pending = tx.pending(case_id, actor)[:limits.get("inbox_capacity")]
@@ -298,7 +307,12 @@ def runtime_hooks(
                 allowed = catalog(tx, case_id, actor, result["device"])
                 if not set(result["commands"]).issubset(allowed):
                     raise PermissionDenied("REPLAY_CATALOG_AUTHORITY_CHANGED")
-        output["feedback"] = feedback
+        output["feedback"] = [
+            {**{key: value for key, value in event.items() if key not in {"result", "detail"}},
+             "native_tool_call_id": replayed[event["turn"], event["ordinal"]]}
+            if (event["turn"], event["ordinal"]) in replayed else event
+            for event in feedback
+        ]
         for event in feedback:
             result = event.get("result")
             if isinstance(result, dict) and "material_ref" in result:
@@ -607,6 +621,17 @@ def runtime_hooks(
                 and unchanged
             )
 
+        def visible_feedback(current_tx, result):
+            pin = result.get("material_ref")
+            if pin and raw_span_visible(current_tx, case_id, actor, pin):
+                return {
+                    "status": "ALREADY_VISIBLE", "material_ref": pin,
+                    "observation_id": observation_id, "stream": stream,
+                    "start_byte": result["start_byte"], "end_byte": result["end_byte"],
+                    "detail": "The exact archived text is already visible. No new evidence.",
+                }
+            return None
+
         for _, events in reversed(tx.history(case_id, actor)):
             hit = next((
                 result for event in reversed(events) if event["name"] == "restore_evidence"
@@ -636,7 +661,7 @@ def runtime_hooks(
                     return {"status": error}
                 if not current(fresh):
                     raise ContractViolation("ARCHIVE_SOURCE_CHANGED")
-                return {**value, "reused": True}
+                return visible_feedback(fresh, value) or {**value, "reused": True}
 
             return reuse, commit_reuse
         lease = f"archive:{actor}:{uuid4().hex}"
@@ -722,7 +747,7 @@ def runtime_hooks(
                 else:
                     feedback["material_ref"] = span.span_id
             settle(new_bytes(fresh, (feedback["start_byte"], feedback["end_byte"])))
-            return feedback
+            return visible_feedback(fresh, feedback) or feedback
         return run, commit
 
     def assert_structure(tx, case_id, actor, action):

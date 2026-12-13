@@ -59,7 +59,8 @@ async def test_overlap_and_independent_principals_charge_once_each(
             assert items[0]["result"]["material_ref"] == pins[0]
             return [restore(store)]
         if n == 3:
-            assert items[0]["result"]["reused"]
+            assert items[0]["result"]["status"] == "ALREADY_VISIBLE"
+            assert "text" not in items[0]["result"]
             if transition == "request":
                 return [("report", {"request_id": ctx["inbound"][0], "content": "The record was independently restored."}), WAIT]
             return [ABSTAIN]
