@@ -171,7 +171,7 @@ async def test_handoff_transfers_task_not_sender_capture_receipts(tmp_path, monk
             [read] = context["workbench"]["feedback"]
             pin = read["result"]["material_ref"]
             return [("handoff", {"receiver": GDA, "content": "Continue using lawful material.",
-                                  "references": [pin]})]
+                                  "references": [pin]}), WAIT]
         if actor == GDA and n == 1:
             assert context["events"][0]["message"]["references"] == [pin]
             assert pin not in context["workbench"]["material_refs"]

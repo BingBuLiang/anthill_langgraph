@@ -64,12 +64,12 @@ async def test_nested_resources_conserve_case_reads_and_accesses(
         if capability == SCOPE:
             if turns[capability] == 1:
                 return [READ, READ]
-            return [("report", {"content": "Local review complete."})]
+            return [("report", {"request_id": ctx["inbound"][0], "content": "Local review complete."}), WAIT]
         if capability == HVA:
             if turns[capability] == 1:
                 return [delegate(SCOPE), WAIT]
             if reported(ctx):
-                return [("report", {"content": "Nested review closed."})]
+                return [("report", {"request_id": ctx["inbound"][0], "content": "Nested review closed."}), WAIT]
         elif turns[capability] == 1:
             return [delegate(HVA), WAIT]
         return [WAIT]

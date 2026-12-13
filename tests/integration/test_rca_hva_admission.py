@@ -15,9 +15,9 @@ from test_runtime_evaluation import (
     proposal,
 )
 
-from anthill.host.resources import BudgetResource
 from anthill.case.records import CaseStatus
 from anthill.host.report_authority import evaluation_delivered
+from anthill.host.resources import BudgetResource
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
@@ -26,9 +26,9 @@ PRIVATE_COUNTER = "The second record contradicts the assumed closed state."
 
 
 async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
-    """Two independent REQUESTs, distinct instances, observations and formal conclusions."""
+    """Two independent REQUESTs through one persistent HVA, with distinct evidence."""
     store = SQLiteDomainStore(tmp_path / "reviews.db")
-    subjects, reports, children = [], [], []
+    subjects, reports, requests = [], [], []
     counts = Counter()
 
     def request(target):
@@ -39,7 +39,7 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
         }
 
     def respond(ctx):
-        actor = ctx["instance_handle"]
+        actor = ctx["capability"]
         counts[actor] += 1
         n = counts[actor]
         feedback = ctx["workbench"]["feedback"]
@@ -109,16 +109,23 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                 ]
             return [WAIT]
         assert ctx["capability"] == HVA
-        if actor not in children:
-            children.append(actor)
-        index = children.index(actor)
+        if n in {1, 4}:
+            [request_message] = [
+                item["message"]
+                for item in ctx["events"]
+                if item.get("message", {}).get("primitive") == "REQUEST"
+            ]
+            requests.append(request_message["message_id"])
+            assert request_message["references"] == [subjects[0 if conflict else len(requests) - 1]]
+            assert requests[-1] in ctx["inbound"]
+        index = len(requests) - 1
         fact = SECOND if index == 0 else FACT
         target = subjects[0 if conflict else index]
-        if n == 1:
-            [request_message] = ctx["events"]
-            assert request_message["message"]["references"] == [target]
+        stage = (n - 1) % 3 + 1
+        current = requests[-1]
+        if stage == 1:
             return [("inspect_evidence", {"ref": fact})]
-        if n == 2:
+        if stage == 2:
             review = {
                 "target_ref": target,
                 "coverage": "PARTIAL" if index and mode == "PARTIAL" else "FULL_MECHANISM",
@@ -138,21 +145,36 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
                     ("evaluate_independently", {**review, "reviewed_report_refs": [reports[0]]})
                 )
             if index and mode == "forged_producer":
-                calls.append(("evaluate_independently", {**review, "actor": children[0]}))
+                calls.append(("evaluate_independently", {**review, "actor": GDA}))
             if index and mode == "ungrounded_then_corrected":
                 calls.append(("evaluate_independently", {**review, "references": []}))
             if index and mode == "unknown_then_corrected":
-                calls.append(("report", {"content": "Review", "references": ["v:unknown"]}))
+                calls.append(
+                    (
+                        "report",
+                        {"request_id": current, "content": "Review", "references": ["v:unknown"]},
+                    )
+                )
             return [*calls, ("evaluate_independently", review)]
-        if n == 3:
+        if stage == 3:
             if len(feedback) == 2:
                 assert feedback[0]["outcome"] == "REJECTED", feedback
             assert feedback[-1]["outcome"] == "EXECUTED", feedback
             ref = feedback[-1]["result"]["evaluation_ref"]
             reports.append(ref)
             if mode == "recipient_denied" and not index:
-                return [("inform", {"receiver": ctx["inbound"], "content": "In progress."}), WAIT]
-            return [("report", {"references": [ref], "content": "See the cited evaluation."})]
+                return [("inform", {"receiver": GDA, "content": "In progress."}), WAIT]
+            return [
+                (
+                    "report",
+                    {
+                        "request_id": current,
+                        "references": [ref],
+                        "content": "See the cited evaluation.",
+                    },
+                ),
+                WAIT,
+            ]
         raise AssertionError(feedback)
 
     result, wires = await diagnose(store, monkeypatch, respond)
@@ -165,8 +187,8 @@ async def run_pair(tmp_path, monkeypatch, *, mode, conflict=False):
         assert ledger.used[BudgetResource.LLM_CALL] == len(wires)
         assert not ledger.reservations
         reviews = [e for e in log if e["kind"] == "independent_evaluation"]
-        assert len({row["request_id"] for row in reviews}) == len(set(children)) == 2
-        assert [row["actor"] for row in reviews] == children
+        assert [row["request_id"] for row in reviews] == requests and len(set(requests)) == 2
+        assert {row["actor"] for row in reviews} == {HVA}
         assert [row["ref"] for row in reviews] == reports
         assert all(
             row["evaluation"]["references"][0].split("@")[0] == fact

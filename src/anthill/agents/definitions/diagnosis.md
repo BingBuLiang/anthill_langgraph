@@ -16,4 +16,6 @@ with other PARTIAL evaluations.
 Use the result proposal tool to express a candidate with real causal and configuration evidence or
 to state unresolved limits accurately. FINISH must cite the result proposal and any independent
 evaluations you rely on. A rejected FINISH leaves the investigation active; address the feedback.
-When another instance is responsible for this task, submit a REPORT to your caller rather than FINISH.
+Address REQUEST, INFORM and HANDOFF to another role. Only the root owner can HANDOFF or FINISH.
+REPORT answers the original caller using the exact request_id. REPORT and HANDOFF leave your
+session active; WAIT to suspend it.

@@ -1,4 +1,4 @@
-"""A delegated HANDOFF preserves work and contrary knowledge but not the old actor's authority."""
+"""Rejected non-owner HANDOFF preserves the request and all contrary knowledge."""
 
 from collections import Counter
 
@@ -14,7 +14,7 @@ from test_runtime_evaluation import (
 
 
 @pytest.mark.parametrize("earlier_verdict", ["PROVISIONAL", "REFUTED"])
-async def test_transferred_hva_must_produce_own_evaluation_and_cannot_erase_valid_refutation(
+async def test_persistent_hva_cannot_handoff_or_erase_valid_refutation(
     earlier_verdict, tmp_path, monkeypatch,
 ):
     store = SQLiteDomainStore(tmp_path / "transfer.db")
@@ -51,7 +51,7 @@ async def test_transferred_hva_must_produce_own_evaluation_and_cannot_erase_vali
             if n == 3:
                 [event] = context["events"]
                 assert event["message"]["references"] == [refs["current"]]
-                assert event["message"]["sender"] == refs["replacement"]
+                assert event["message"]["sender"] == refs["original"]
                 return [proposal(refs["target"], [refs["current"]])]
             if n == 4:
                 [draft] = feedback
@@ -62,33 +62,25 @@ async def test_transferred_hva_must_produce_own_evaluation_and_cannot_erase_vali
             return [WAIT]
 
         assert role == HVA
-        if "original" not in refs:
-            refs["original"] = actor
-            refs["request"] = context["inbound"]
-        assert context["inbound"] == refs["request"]
-        if actor == refs["original"]:
-            if n == 1:
-                return [INSPECT]
-            return [assess(earlier_verdict), ("handoff", {
-                "receiver": HVA, "content": "Resume the independent review.",
-            })]
         if n == 1:
-            with store.transaction(write=False) as tx:
-                [former] = [e for e in tx.diagnosis_events(CASE) if e["kind"] == "independent_evaluation"]
-            refs["former"] = former["ref"]
-            refs["replacement"] = actor
-            assert not feedback
-            assert context["events"][0]["message"]["primitive"] == "HANDOFF"
-            return [("report", {"content": "Attempt to cite prior review.", "references": [refs["former"]]}),
-                    INSPECT, WAIT]
+            refs["original"] = actor
+            [refs["request"]] = context["inbound"]
+            return [INSPECT]
+        assert context["inbound"] == [refs["request"]]
+        assert actor == refs["original"]
         if n == 2:
-            assert feedback[0]["reason_code"] == "REFERENCE_DENIED"
+            return [assess(earlier_verdict), ("handoff", {
+                "receiver": GDA, "content": "I do not own the root task.",
+            })]
+        if n == 3:
+            refs["former"] = feedback[0]["result"]["evaluation_ref"]
+            assert feedback[1]["outcome"] == "REJECTED"
             return [assess("SUPPORTED")]
         refs["current"] = feedback[0]["result"]["evaluation_ref"]
         return [("report", {
-            "content": "Fresh assessment from actual processing.",
+            "request_id": refs["request"], "content": "Fresh assessment from the same role.",
             "references": [refs["current"]],
-        })]
+        }), WAIT]
 
     result, _ = await diagnose(store, monkeypatch, respond)
     accepted = earlier_verdict == "PROVISIONAL"
@@ -98,7 +90,7 @@ async def test_transferred_hva_must_produce_own_evaluation_and_cannot_erase_vali
         events = tx.diagnosis_events(CASE)
         assert not tx.relations(CASE)
         reviews = [e for e in events if e["kind"] == "independent_evaluation"]
-        assert [row["actor"] for row in reviews] == [refs["original"], refs["replacement"]]
+        assert [row["actor"] for row in reviews] == [refs["original"], refs["original"]]
         assert [row["request_id"] for row in reviews] == [refs["request"], refs["request"]]
         assert tx.message(CASE, refs["request"])["receiver"] == refs["original"]
         assert evaluation_delivered(tx, CASE, owner, refs["current"])

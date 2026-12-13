@@ -34,7 +34,7 @@ async def test_q1_fault_target_exclusions_and_unassessed_candidate(tmp_path, mon
         if capability == "diagnosis.scoping":
             return response(("handoff", {
                 "receiver": "diagnosis.general", "content": "Review leads.",
-            }))
+            }), ("wait", {}))
         feedback = ctx["workbench"]["feedback"]
         stage = turns[capability]
         exposed = {row["function"]["name"]: row["function"] for row in body["tools"]}

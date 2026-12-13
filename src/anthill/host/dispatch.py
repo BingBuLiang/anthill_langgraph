@@ -57,6 +57,8 @@ def terminate(tx, case_id, actor, reason):
         outcome = {"CANCELLED": "CANCELLED", "TIMEOUT": "TIMEOUT"}.get(reason, "FAILED")
         tx.record(case_id, kind="stopped", actor=actor, outcome=outcome, reason_code=reason)
         return
+    # One failed role can own zero, one or many requests. Its failure is not a REPORT.
+    tx.record(case_id, kind="agent_failed", actor=actor, reason_code=reason)
     for ref, (caller, callee) in tx.relations(case_id).items():
         if callee == actor:
             _close(tx, case_id, actor, ref, caller, outcome="FAILED", reason_code=reason)

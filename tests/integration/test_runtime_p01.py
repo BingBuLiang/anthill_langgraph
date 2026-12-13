@@ -47,7 +47,7 @@ async def test_handoff_uses_current_instance_deadline_without_a_forced_extra_tur
             with store.transaction(write=False) as tx:
                 row = tx.instances(CASE)[ctx["instance_handle"]]
                 assert 0 < row["deadline"] - time() <= seconds
-            return [HANDOFF]
+            return [HANDOFF, WAIT]
         items = ctx["workbench"]["feedback"]
         return [finish(items)] if items else [ABSTAIN]
 
@@ -73,11 +73,13 @@ async def test_incomplete_tool_response_is_never_executed(tmp_path, monkeypatch,
         root=SCOPING,
         wire_reply=wire_reply,
     )
-    assert result.status == CaseStatus.STOPPED and len(wires) == 1
+    assert result.status == CaseStatus.STOPPED
+    expected_calls = 2 if finish_reason == "stop" else 1
+    assert len(wires) == expected_calls
     with store.transaction(write=False) as tx:
         assert tx.handoff_count(CASE) == 0 and len(tx.instances(CASE)) == 1
         assert not [e for e in tx.diagnosis_events(CASE) if e["kind"] == "action"]
-        assert tx.budget(CASE, "execution")[1].used[BudgetResource.LLM_CALL] == 1
+        assert tx.budget(CASE, "execution")[1].used[BudgetResource.LLM_CALL] == expected_calls
 
 
 async def test_scoping_confirms_tool_echo_before_duplicate_tool_id_rejection(tmp_path, monkeypatch):
@@ -167,14 +169,17 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
                     },
                 )
             ]
+        assert items[0]["outcome"] == "EXECUTED", items
         return [
             (
                 "report",
                 {
                     "content": "Only the premise was checked.",
+                    "request_id": ctx["inbound"][0],
                     "references": [items[0]["result"]["evaluation_ref"]],
                 },
-            )
+            ),
+            WAIT,
         ]
 
     result, _ = await diagnose(store, monkeypatch, respond)

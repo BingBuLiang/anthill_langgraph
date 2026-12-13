@@ -23,7 +23,16 @@ async def test_hva_committed_report_survives_checkpoint_failure(tmp_path, monkey
 
     def respond(ctx):
         if ctx["capability"] == HVA:
-            return [("report", {"content": "No independent factual conclusion."})]
+            return [
+                (
+                    "report",
+                    {
+                        "request_id": ctx["inbound"][0],
+                        "content": "No independent factual conclusion.",
+                    },
+                ),
+                WAIT,
+            ]
         assert ctx["capability"] == GDA
         if not ctx["workbench"]["feedback"]:
             return [("request", {"receiver": HVA, "content": "Review the note."}), WAIT]

@@ -15,10 +15,10 @@ from test_structural_assertions_k4 import (
     structural_case,
 )
 
-from anthill.network.object_ref import ObjectRef
-from anthill.topology.relations import OpenTopologyRelation, TopologySource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.network.object_ref import ObjectRef
 from anthill.topology.pool import TopologyPool
+from anthill.topology.relations import OpenTopologyRelation, TopologySource
 from anthill.workbench.scoping import initial_handoff_refs
 
 
@@ -90,7 +90,8 @@ async def test_committed_topology_survives_handoff_without_private_receipts(
         if cap == SCOPING and step == 3:
             [node] = graph(store).nodes.values()
             refs["node"] = node.id
-            return [("handoff", {"receiver": recipient, "content": "Continue structural review."})]
+            return [("handoff", {"receiver": recipient, "content": "Continue structural review."}),
+                    WAIT]
         assert cap == recipient
         if step == 1:
             [notice] = [e["message"] for e in ctx["events"]]

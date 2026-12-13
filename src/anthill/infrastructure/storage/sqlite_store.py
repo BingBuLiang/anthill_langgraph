@@ -622,7 +622,8 @@ class DomainTransaction:
 
     def relations(self, case_id: str) -> dict[str, tuple[str, str]]:
         return {r["request_id"]: (r["caller"], r["callee"]) for r in self._db.execute(
-            "SELECT request_id, caller, callee FROM open_requests WHERE case_id=?", (case_id,),
+            "SELECT request_id, caller, callee FROM open_requests WHERE case_id=? ORDER BY rowid",
+            (case_id,),
         )}
 
     def open_request(self, case_id: str, request_id: str, caller: str, callee: str) -> None:

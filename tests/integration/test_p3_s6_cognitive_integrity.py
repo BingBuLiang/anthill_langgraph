@@ -49,7 +49,7 @@ async def test_adverse_causal_comparison_cannot_be_hidden_by_a_supportive_evalua
                     )
                 ]
             refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
-            return [("report", {"content": "Review finished.", "references": [refs["evaluation"]]})]
+            return [("report", {"request_id": ctx["inbound"][0], "content": "Review finished.", "references": [refs["evaluation"]]}), WAIT]
         if n == 1:
             append_observation(store)
             return [
@@ -169,7 +169,7 @@ async def test_independent_instance_cannot_overwrite_shared_claim_statement(tmp_
                     ),
                 ]
             assert [row["outcome"] for row in feedback] == ["REJECTED", "REJECTED", "EXECUTED"]
-            return [("report", {"content": "Shared claim identity was preserved."})]
+            return [("report", {"request_id": ctx["inbound"][0], "content": "Shared claim identity was preserved."}), WAIT]
         if n == 1:
             return [
                 (

@@ -26,8 +26,8 @@ async def test_sdk_and_host_exclude_both_legacy_writes(tmp_path, monkeypatch, de
             if turns[capability] == 1:
                 return RETIRED_TOOLS
             if delegated:
-                return [("report", {"content": "The attachment remains unverified."})]
-            return [("handoff", {"receiver": GDA, "content": "No structure was written."})]
+                return [("report", {"request_id": ctx["inbound"][0], "content": "The attachment remains unverified."}), WAIT]
+            return [("handoff", {"receiver": GDA, "content": "No structure was written."}), WAIT]
         if delegated and turns[capability] == 1:
             return [delegate(SCOPE), WAIT]
         return [WAIT]
@@ -36,7 +36,7 @@ async def test_sdk_and_host_exclude_both_legacy_writes(tmp_path, monkeypatch, de
         store, monkeypatch, respond, menus=menus, root=GDA if delegated else SCOPE,
         environment=env,
     )
-    assert menus and all({"request", "report", "inform", "handoff", "cancel", "wait"} <= menu
+    assert menus and all({"request", "report", "inform", "handoff", "wait"} <= menu
                          for menu in menus)
     assert all(not {name for name, _ in RETIRED_TOOLS} & menu for menu in menus)
     assert not env.backend.calls and turns[SCOPE] == 2
@@ -67,7 +67,7 @@ async def test_confirmed_structured_material_supports_handoff_without_raw(tmp_pa
             return [("handoff", {
                 "receiver": GDA, "content": "One local adjacency was observed.",
                 "references": [pin],
-            })]
+            }), WAIT]
         if calls[capability] == 1:
             assert ctx["events"][0]["message"]["references"] == [pin]
         return [WAIT]

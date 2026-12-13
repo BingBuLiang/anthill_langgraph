@@ -12,11 +12,11 @@ from openai import AsyncOpenAI
 from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.errors import PermissionDenied
+from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host import history, loop
 from anthill.host.dispatch import dispatch
 from anthill.host.resources import BudgetResource
-from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
 CASE = "case:offline"
 WAIT = ("wait", {})
@@ -159,8 +159,6 @@ def actions(log, name):
     return [e for e in log if e["kind"] == "action" and e["name"] == name]
 
 
-
-
 def inform(target, content="Notice", refs=()):
     return "inform", {"receiver": target, "content": content, "references": list(refs)}
 
@@ -191,12 +189,12 @@ async def test_t01_t04_t05_same_worker_three_requests_one_persistent_history(sto
             return [ask(), WAIT] if n == 2 else [WAIT]
         if n == 1:
             first, second = inbound(ctx)
-            assert set(ctx["inbound"]) == {first, second}
+            assert ctx["inbound"] == [first, second]
             pending.append(second)
             return [report(first), WAIT]
         if n == 2:
             [third] = inbound(ctx)
-            assert set(ctx["inbound"]) == {pending[0], third}
+            assert ctx["inbound"] == [pending[0], third]
             assert ctx["workbench"]["feedback"][0]["name"] == "report"
             return [report(pending[0]), report(third), WAIT]
         return [WAIT]
@@ -615,3 +613,266 @@ async def test_t36_no_action_never_generates_a_wakeup_and_preserves_new_input(st
         assert sum(e.get("outcome") == "NO_ACTION" for e in events) == 3
         assert sum(e["kind"] == "quiescence" for e in events) == 1
         assert all(e.get("system", {}).get("outcome") != "NO_ACTION" for w in wires for e in w["events"])
+
+
+async def test_t39_self_addresses_reject_without_waking_or_stealing_the_next_action(store):
+    async def respond(ctx, n, wire):
+        if ctx["capability"] == "origin" and n == 1:
+            return [ask("origin"), inform("origin"), handoff("origin"), inform("worker"), WAIT]
+        return [WAIT]
+
+    _, wires = await run(store, respond)
+    assert [w["capability"] for w in wires] == ["origin", "worker", "origin"]
+    assert [e["system"]["kind"] for e in wires[-1]["events"]] == ["quiescence"]
+    with store.transaction(write=False) as tx:
+        assert tx.execution(CASE)[0] == "origin"
+        rejected = [e for e in tx.diagnosis_events(CASE) if e.get("outcome") == "REJECTED"]
+        assert [e["name"] for e in rejected] == ["request", "inform", "handoff"]
+        assert {e["reason_code"] for e in rejected} == {"SELF_TARGET"}
+        assert not journal_messages(tx, "REQUEST") and not journal_messages(tx, "HANDOFF")
+        [sent] = journal_messages(tx, "INFORM")
+        assert sent["receiver"] == "worker" and not tx.relations(CASE)
+
+
+async def test_t09_t11_handoff_does_not_move_unconfirmed_input(store):
+    def confirm(ctx, n, sequences):
+        return [] if ctx["capability"] == "origin" and n == 2 else sequences
+
+    async def respond(ctx, n, wire):
+        if ctx["capability"] == "origin":
+            if n == 1:
+                return [ask(), WAIT]
+            if n == 2:
+                return [handoff("relay"), WAIT]
+        if ctx["capability"] == "worker":
+            return [inform("origin", "Private notice."), report(ctx["inbound"][0]), WAIT]
+        return [WAIT]
+
+    roles = AgentRoleRegistry(map(role, ("origin", "worker", "relay")))
+    _, wires = await run(store, respond, roles=roles, confirmation=confirm)
+    original = [ctx for ctx in wires if ctx["capability"] == "origin"]
+    assert len(original) == 3 and original[1]["events"] == original[2]["events"]
+    assert original[-1]["owner"] == "relay"
+    for wire in wires:
+        if wire["capability"] == "relay":
+            assert "Private notice." not in str(wire) and "Reviewed." not in str(wire)
+    with SQLiteDomainStore(store.path).transaction() as tx:
+        before = tx.diagnosis_events(CASE)
+        [action] = actions(before, "handoff")
+        assert dispatch(tx, CASE, action["turn"], action["ordinal"], roles=None,
+                        authorize=None, resolve=None) == action
+        assert tx.execution(CASE)[0] == "relay" and tx.handoff_count(CASE) == 1
+        assert len(tx.confirmed(CASE, "origin")) == 2 and not tx.pending(CASE, "origin")
+        assert [m["receiver"] for m in journal_messages(tx, "REPORT")] == ["origin"]
+        assert tx.diagnosis_events(CASE) == before
+
+
+async def test_t05_t06_t16_unconfirmed_then_duplicate_and_late_report(store):
+    completed = []
+
+    def acknowledge(ctx, n, sequences):
+        return [] if ctx["capability"] == "worker" and n == 1 else sequences
+
+    async def respond(ctx, n, wire):
+        if ctx["capability"] == "origin":
+            return [ask(), ask(), WAIT] if n == 1 else [WAIT]
+        if n == 1:
+            completed.append(ctx["inbound"][0])
+            return [report(completed[0]), WAIT]
+        if n == 2:
+            assert ctx["workbench"]["feedback"][0]["reason_code"] == "REQUEST_NOT_DELIVERED"
+            return [report(completed[0]), report(completed[0])]
+        [other] = ctx["inbound"]
+        assert other != completed[0]
+        return [report(completed[0]), report(other), WAIT]
+
+    _, wires = await run(store, respond, confirmation=acknowledge)
+    assert len(messages(wires, "REPORT")) == 2
+    with SQLiteDomainStore(store.path).transaction() as tx:
+        before = tx.diagnosis_events(CASE)
+        results = actions(before, "report")
+        assert [e.get("reason_code", e["outcome"]) for e in results] == [
+            "REQUEST_NOT_DELIVERED", "ACCEPTED", "REQUEST_CLOSED", "REQUEST_CLOSED", "ACCEPTED",
+        ]
+        for row in results:
+            assert dispatch(tx, CASE, row["turn"], row["ordinal"], roles=None,
+                            authorize=None, resolve=None) == row
+        closed = [e["request_id"] for e in before if e["kind"] == "closed"]
+        assert len(closed) == len(set(closed)) == 2
+        assert not tx.relations(CASE) and tx.diagnosis_events(CASE) == before
+
+
+@pytest.mark.parametrize("reported", [False, True])
+@pytest.mark.parametrize("crash", ["mid_receipt", "after_commit"])
+async def test_t16_t37_failure_receipts_and_report_survive_restart(
+    store, monkeypatch, crash, reported,
+):
+    roles = AgentRoleRegistry(map(role, ("origin", "review", "worker", "peer")))
+
+    async def respond(ctx, n, wire):
+        role_id = ctx["capability"]
+        if role_id == "origin" and n == 1:
+            return [inform("review"), ask(), ask(), ask("peer"), WAIT]
+        if role_id == "review" and n == 1:
+            return [ask(), WAIT]
+        if role_id == "worker":
+            if n == 1:
+                assert len(ctx["inbound"]) == 3
+                if reported:
+                    first = next(e["message"]["message_id"] for e in ctx["events"]
+                                 if e["message"]["sender"] == "origin")
+                    return [report(first, "Actually reported.")]
+            return None
+        if role_id == "peer":
+            return [report(ctx["inbound"][0]), WAIT]
+        return [WAIT]
+
+    enqueue = DomainTransaction.enqueue
+    cleanup = loop.drain_cleanup
+
+    def crash_during(tx, case, recipient, sequence):
+        enqueue(tx, case, recipient, sequence)
+        if tx.diagnosis_event(case, sequence).get("outcome") == "FAILED":
+            raise RuntimeError("simulated interruption between receipts")
+
+    def crash_after(tx, case):
+        if tx.instances(case).get("worker", {}).get("status") == "DONE":
+            raise RuntimeError("simulated interruption after terminal commit")
+        cleanup(tx, case)
+
+    with monkeypatch.context() as fault:
+        if crash == "mid_receipt":
+            fault.setattr(DomainTransaction, "enqueue", crash_during)
+        else:
+            fault.setattr(loop, "drain_cleanup", crash_after)
+        with pytest.raises(RuntimeError, match="simulated interruption"):
+            await run(store, respond, roles=roles)
+
+    reopened = SQLiteDomainStore(store.path)
+    rows, open_requests, log, _ = snapshot(reopened)
+    failures = [e for e in log if e.get("outcome") == "FAILED" and e["kind"] == "closed"]
+    still_open = sum(callee == "worker" for _, callee in open_requests.values())
+    if crash == "mid_receipt":
+        assert rows["worker"]["status"] == "RUNNING" and not failures
+        assert still_open == 3 - reported
+    else:
+        assert rows["worker"]["status"] == "DONE" and not still_open
+        assert len(failures) == 3 - reported
+        assert rows["origin"]["status"] == rows["review"]["status"] == "RUNNING"
+
+    async def resume(ctx, n, wire):
+        assert ctx["capability"] != "worker"
+        if ctx["capability"] == "peer":
+            return [report(ctx["inbound"][0]), WAIT]
+        return [WAIT]
+
+    _, wires = await run(reopened, resume, roles=roles, recover=True)
+    notices = [(ctx["capability"], item["system"]) for ctx in wires for item in ctx["events"]
+               if item.get("system", {}).get("outcome") == "FAILED"]
+    expected = "PROVIDER_INTERRUPTED" if crash == "mid_receipt" else "PROVIDER_ERROR"
+    assert len(notices) == 3 - reported
+    assert {recipient for recipient, _ in notices} == {"origin", "review"}
+    with reopened.transaction(write=False) as tx:
+        journal = tx.diagnosis_events(CASE)
+        [failure] = [e for e in journal if e["kind"] == "agent_failed"]
+        assert failure["actor"] == "worker" and failure["reason_code"] == expected
+        for recipient, notice in notices:
+            assert notice["reason_code"] == expected and "message_id" not in notice
+            assert tx.message(CASE, notice["request_id"])["sender"] == recipient
+        closed = [e for e in journal if e["kind"] == "closed"]
+        assert len({e["request_id"] for e in closed}) == len(closed) == 4
+        assert len(journal_messages(tx, "REPORT")) == 1 + reported
+        assert not tx.relations(CASE)
+    _, again = await run(SQLiteDomainStore(store.path), resume, roles=roles, recover=True)
+    assert not again and snapshot(reopened)[2] == journal
+
+
+async def test_t16_t37_failure_commits_before_persisted_report_dispatch(store, monkeypatch):
+    async def respond(ctx, n, wire):
+        if ctx["capability"] == "origin":
+            return [ask(), WAIT] if n == 1 else [WAIT]
+        return [report(ctx["inbound"][0])]
+
+    def interrupt(tx, case, turn, ordinal, **options):
+        if tx.turn(case, turn)[0] == "worker":
+            raise RuntimeError("before report dispatch")
+        return dispatch(tx, case, turn, ordinal, **options)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(loop, "dispatch", interrupt)
+        with pytest.raises(RuntimeError, match="before report dispatch"):
+            await run(store, respond)
+
+    with store.transaction() as tx:
+        [request] = tx.relations(CASE)
+        turn = tx.instances(CASE)["worker"]["turn"]
+        assert tx.turn(CASE, turn)[1]["tool_calls"][0]["function"]["name"] == "report"
+        loop.terminate(tx, CASE, "worker", "PROVIDER_INTERRUPTED")
+
+    reopened = SQLiteDomainStore(store.path)
+    with reopened.transaction() as tx:
+        before = tx.diagnosis_events(CASE)
+        with pytest.raises(ContractViolation, match="INACTIVE_TURN"):
+            dispatch(tx, CASE, turn, 0, roles=None, authorize=None, resolve=None)
+        assert tx.diagnosis_events(CASE) == before
+        assert not tx.relations(CASE) and not journal_messages(tx, "REPORT")
+        [closure] = [e for e in before if e["kind"] == "closed"]
+        assert closure["request_id"] == request and closure["outcome"] == "FAILED"
+
+    async def resume(ctx, n, wire):
+        assert ctx["capability"] == "origin"
+        return [WAIT]
+
+    _, wires = await run(reopened, resume, recover=True)
+    [receipt] = [item["system"] for ctx in wires for item in ctx["events"]
+                 if item.get("system", {}).get("outcome") == "FAILED"]
+    assert receipt["request_id"] == request
+    assert [e for e in snapshot(reopened)[2] if e["kind"] == "closed"] == [closure]
+
+
+async def test_t06_t10_delivery_denial_leaves_no_partial_actions(store):
+    def authorize(tx, case, actor, op, target):
+        return op != "receive" or actor not in {"blocked", "origin"}
+
+    async def respond(ctx, n, wire):
+        if ctx["capability"] == "origin":
+            if n == 1:
+                return [ask("blocked"), inform("blocked"), handoff("blocked"), ask(), WAIT]
+            return [WAIT]
+        assert ctx["capability"] == "worker"
+        if n == 1:
+            return [report(ctx["inbound"][0])]
+        [feedback] = ctx["workbench"]["feedback"]
+        assert feedback["reason_code"] == "POLICY_DENIED"
+        with store.transaction(write=False) as tx:
+            assert set(tx.relations(CASE)) == set(ctx["inbound"])
+            assert not tx.pending(CASE, "origin") and not journal_messages(tx, "REPORT")
+        return [WAIT]
+
+    roles = AgentRoleRegistry(map(role, ("origin", "worker", "blocked")))
+    await run(store, respond, roles=roles, authorize=authorize)
+    with store.transaction(write=False) as tx:
+        assert set(tx.instances(CASE)) == {"origin", "worker"}
+        assert tx.execution(CASE)[0] == "origin"
+        assert not journal_messages(tx, "HANDOFF") and not journal_messages(tx, "INFORM")
+        [sent] = journal_messages(tx, "REQUEST")
+        assert sent["receiver"] == "worker"
+        denied = [e for e in tx.diagnosis_events(CASE) if e.get("outcome") == "REJECTED"]
+        assert [e["name"] for e in denied] == ["request", "inform", "handoff", "report"]
+        assert {e["reason_code"] for e in denied} == {"POLICY_DENIED"}
+
+
+async def test_t37_failed_inform_recipient_has_no_request_to_close(store):
+    async def respond(ctx, n, wire):
+        if ctx["capability"] == "worker":
+            return None
+        return [inform("worker"), WAIT] if n == 1 else [WAIT]
+
+    _, wires = await run(store, respond)
+    assert [e["system"]["kind"] for e in wires[-1]["events"]] == ["quiescence"]
+    with store.transaction(write=False) as tx:
+        journal = tx.diagnosis_events(CASE)
+        [failure] = [e for e in journal if e["kind"] == "agent_failed"]
+        assert failure["actor"] == "worker" and failure["reason_code"] == "PROVIDER_ERROR"
+        assert not any(e["kind"] == "closed" for e in journal)
+        assert not journal_messages(tx, "REPORT") and not tx.relations(CASE)

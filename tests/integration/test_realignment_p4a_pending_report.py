@@ -58,10 +58,12 @@ async def test_committed_review_is_not_visible_until_actual_confirmed_delivery(
                 (
                     "report",
                     {
+                        "request_id": ctx["inbound"][0],
                         "content": "Completed the requested review.",
                         "references": [refs["evaluation"]],
                     },
-                )
+                ),
+                WAIT,
             ]
 
         if n == 1:

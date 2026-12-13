@@ -40,7 +40,7 @@ async def test_initial_scope_resource_constraints_preserve_real_read_feedback(
         else:
             assert feedback["result"]["observation_id"]
             assert ctx["workbench"]["evidence_summary"]
-        return [("handoff", {"receiver": GDA, "content": "Continue with known limitations."})]
+        return [("handoff", {"receiver": GDA, "content": "Continue with known limitations."}), WAIT]
 
     result, _ = await diagnose(
         store, monkeypatch, respond, root=SCOPE, environment=env,

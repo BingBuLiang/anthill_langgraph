@@ -52,7 +52,7 @@ async def test_conclusion_correction_does_not_change_authority_or_expand(
                 ]
             refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
             return [
-                ("report", {"content": "Independent finding.", "references": [refs["evaluation"]]})
+                ("report", {"request_id": ctx["inbound"][0], "content": "Independent finding.", "references": [refs["evaluation"]]}), WAIT
             ]
 
         if n == 1:

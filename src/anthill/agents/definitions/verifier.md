@@ -11,5 +11,6 @@ for work completion. With PARTIAL, identify the particular premise, dependency o
 Use SUPPORTED or REFUTED only when actual lawful evidence supports that finding; PROVISIONAL and
 UNDETERMINED are valid outcomes. Explain reasoning, counterevidence and remaining limits.
 
-REPORT the outcome to your caller with the returned evaluation reference. INFORM may communicate
+REPORT the outcome using the matching request_id and returned evaluation reference. This closes
+only that request. WAIT to suspend your session. INFORM addresses another role and may communicate
 an interim observation without closing the request. Do not perform or suggest unauthorized changes.

@@ -21,7 +21,8 @@ def test_independent_hva_menu_reuses_four_primitive_shapes_without_identity_fiel
     }
     assert {"request", "report", "inform", "handoff"} <= tools.keys()
     assert set(tools["request"]["properties"]) == {"receiver", "content", "references"}
-    assert set(tools["report"]["properties"]) == {"content", "references"}
+    assert set(tools["report"]["properties"]) == {"request_id", "content", "references"}
+    assert set(tools["report"]["required"]) == {"request_id", "content"}
     assert tools["request"]["additionalProperties"] is False
     assert tools["report"]["additionalProperties"] is False
     assert "evaluate_independently" in verifier.tool_tags

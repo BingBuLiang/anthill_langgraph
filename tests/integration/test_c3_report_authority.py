@@ -15,8 +15,8 @@ from test_runtime_evaluation import (
     proposal,
 )
 
-from anthill.host.resources import BudgetResource
 from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
 
@@ -109,8 +109,14 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 "content": "The closed state explains this symptom.",
             }
             reject = {
-                "forged_citation": ("report", {"content": "Forged.", "references": ["v:no"]}),
-                "status_without_evaluation": ("report", {"content": "SUPPORTED"}),
+                "forged_citation": (
+                    "report",
+                    {"request_id": ctx["inbound"][0], "content": "Forged.", "references": ["v:no"]},
+                ),
+                "status_without_evaluation": (
+                    "report",
+                    {"request_id": ctx["inbound"][0], "content": "SUPPORTED"},
+                ),
                 "wrong_target": ("evaluate_independently", {**evaluate, "target_ref": "hyp:no@1"}),
                 "claim_without_evidence": (
                     "evaluate_independently",
@@ -119,7 +125,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
                 "unsupported_basis": ("evaluate_independently", {**evaluate, "references": []}),
                 "metadata_spoof": (
                     "evaluate_independently",
-                    {**evaluate, "request_id": ctx["inbound"]},
+                    {**evaluate, "request_id": ctx["inbound"][0]},
                 ),
                 "unversioned_target": (
                     "evaluate_independently",
@@ -131,7 +137,17 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
             if scenario != "commit_failed":
                 assert feedback[0]["outcome"] == "REJECTED", feedback
             reference = feedback[-1]["result"]["evaluation_ref"]
-            return [("report", {"content": "Reviewed.", "references": [reference]})]
+            return [
+                (
+                    "report",
+                    {
+                        "request_id": ctx["inbound"][0],
+                        "content": "Reviewed.",
+                        "references": [reference],
+                    },
+                ),
+                WAIT,
+            ]
         raise AssertionError(feedback)
 
     if scenario == "commit_failed":
@@ -149,7 +165,7 @@ async def test_native_report_controls_complete_rca(tmp_path, monkeypatch, scenar
         return
     result, wires = await diagnose(store, monkeypatch, respond)
     assert result.status == CaseStatus.COMPLETED
-    assert {w["inbound"] for w in wires if w["capability"] == HVA} != {None}
+    assert all(w["inbound"] for w in wires if w["capability"] == HVA)
     with store.transaction(write=False) as tx:
         log = tx.diagnosis_events(CASE)
         assert len([e for e in log if e["kind"] == "closed"]) == 1
@@ -177,7 +193,16 @@ async def test_accepted_open_goal_with_no_read_budget_is_blocked_without_handoff
             append_observation(store)
             return [INSPECT]
         assert ctx["workbench"]["feedback"][0]["reason_code"] == "BUDGET_EXHAUSTED"
-        return [("report", {"content": "The evidence access limit blocked this review."})]
+        return [
+            (
+                "report",
+                {
+                    "request_id": ctx["inbound"][0],
+                    "content": "The evidence access limit blocked this review.",
+                },
+            ),
+            WAIT,
+        ]
 
     result, _ = await diagnose(
         store,
@@ -222,7 +247,16 @@ async def test_retired_tools_are_unavailable_even_when_named_in_a_native_reply(
         if turns[cap] == 2:
             assert ctx["workbench"]["feedback"][0]["outcome"] == "REJECTED"
             if cap == HVA:
-                return [("report", {"content": "Not a formal validation request."})]
+                return [
+                    (
+                        "report",
+                        {
+                            "request_id": ctx["inbound"][0],
+                            "content": "Not a formal validation request.",
+                        },
+                    ),
+                    WAIT,
+                ]
             return [("request", {"receiver": HVA, "content": "Read-only question."}), WAIT]
         return [WAIT]
 

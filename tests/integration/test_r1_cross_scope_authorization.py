@@ -4,17 +4,16 @@ from collections import Counter
 from types import SimpleNamespace
 
 import pytest
+from test_runtime_evaluation import CASE, GDA, HVA, WAIT, OfflineEnvironment, diagnose
 
-from anthill.host.resources import BudgetResource
 from anthill.case.records import CaseStatus
 from anthill.host.policy import HostPolicy
+from anthill.host.resources import BudgetResource
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.network.adapters.fake import FakeReadGateway
 from anthill.network.capabilities import containerlab_capabilities
 from anthill.network.frr import READ_LLDP_NEIGHBORS
 from anthill.network.gateway import GatekeepingReadGateway
-
-from test_runtime_evaluation import CASE, GDA, HVA, WAIT, OfflineEnvironment, diagnose
 
 PUBLIC, OTHER = "EXAMPLE", "OTHER"
 
@@ -62,7 +61,8 @@ async def test_delegation_uses_persisted_actual_read_authority(mode, tmp_path, m
             return [WAIT]
         assert role == HVA
         if n == 1:
-            identities.update(worker=context["instance_handle"], request=context["inbound"])
+            [request] = context["inbound"]
+            identities.update(worker=context["instance_handle"], request=request)
             return [("read_network", {
                 "device": target, "operation": READ_LLDP_NEIGHBORS,
                 "purpose": "Review the inert live-role fixture.",
@@ -71,7 +71,9 @@ async def test_delegation_uses_persisted_actual_read_authority(mode, tmp_path, m
         assert read["outcome"] == ("EXECUTED" if mode == "authorized" else "REJECTED")
         if mode != "authorized":
             assert read["reason_code"] == "POLICY_DENIED"
-        return [("report", {"content": "Investigation outcome, not a formal causal evaluation."})]
+        return [("report", {"request_id": identities["request"],
+                            "content": "Investigation outcome, not a formal causal evaluation."}),
+                WAIT]
 
     readable = {PUBLIC} if mode == "denied" else {PUBLIC, OTHER}
     result, _ = await diagnose(

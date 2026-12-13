@@ -53,11 +53,13 @@ async def test_directed_request_discloses_only_current_permitted_pins(
         [incoming] = [e["message"] for e in ctx["events"]]
         assert incoming["content"] == QUESTION
         assert incoming["receiver"] == ctx["instance_handle"]
-        assert incoming["message_id"] == ctx["inbound"]
+        assert ctx["inbound"] == [incoming["message_id"]]
         assert incoming["references"] == ([] if scenario == "withheld" else pins)
         assert incoming.get("references_withheld", False) == (scenario == "withheld")
         assert not ctx["workbench"]["feedback"]
-        return [("report", {"content": "Inspected the authorized record."})]
+        return [("report", {
+            "request_id": incoming["message_id"], "content": "Inspected the authorized record.",
+        }), WAIT]
 
     _, wires = await diagnose(store, monkeypatch, respond)
     with store.transaction(write=False) as tx:

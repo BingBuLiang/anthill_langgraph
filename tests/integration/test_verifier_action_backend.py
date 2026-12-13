@@ -48,7 +48,7 @@ async def test_structured_model_thinking_request(monkeypatch, role, base_url, th
     assert body["tool_calls"][0]["function"]["name"] == "wait"
     assert finish == "tool_calls" and "response_format" not in wire
     assert wire["max_tokens"] == (16000 if on_wire == "enabled" else 6000)
-    assert wire["tool_choice"] == ("auto" if on_wire == "enabled" else "required")
+    assert wire["tool_choice"] == "auto"  # A role may suspend without issuing a tool call.
     assert wire.get("thinking") == ({"type": on_wire} if on_wire else None)
     assert wire.get("temperature") == (None if on_wire == "enabled" else 0)
 

@@ -28,11 +28,11 @@ def test_retired_role_tools_cannot_be_called(name):
 
 @pytest.mark.parametrize(("action", "required"), [
     ("request", ("receiver", "content")),
-    ("report", ("content",)),
+    ("report", ("request_id", "content")),
     ("inform", ("receiver", "content")),
     ("handoff", ("receiver", "content")),
 ])
-def test_native_primitive_exposes_only_content_refs_and_necessary_receiver(action, required):
+def test_native_primitive_exposes_content_refs_and_only_the_required_address(action, required):
     schema = next(item["function"]["parameters"] for item in communication_tools()
                   if item["function"]["name"] == action)
     assert set(schema["required"]) == set(required)
@@ -72,3 +72,13 @@ def test_native_batch_accepts_distinct_ids_but_never_a_duplicate_or_truncated_ba
         native_actions(reply, "length")
     with pytest.raises(ModelCallFailed, match="require unique"):
         native_actions({**reply, "tool_calls": [request, request]}, "tool_calls")
+
+
+@pytest.mark.parametrize("args", [
+    {"content": "Unbound."},
+    {"content": "Blank.", "request_id": " "},
+    {"content": "Forged.", "request_id": "r:one", "receiver": "worker"},
+])
+def test_report_needs_a_single_request_identity_and_never_selects_a_receiver(args):
+    with pytest.raises(ValueError, match="INVALID_ACTION"):
+        native_action(call("report", json.dumps(args)), {})

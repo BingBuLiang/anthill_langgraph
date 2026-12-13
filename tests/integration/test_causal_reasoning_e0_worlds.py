@@ -136,8 +136,10 @@ async def run_observed_world(tmp_path, monkeypatch, case_id, table, evidence, as
             return [
                 (
                     "report",
-                    {"content": "Review of the recorded session.", "references": [evaluation]},
-                )
+                    {"request_id": ctx["inbound"][0],
+                     "content": "Review of the recorded session.", "references": [evaluation]},
+                ),
+                WAIT,
             ]
         if n == 1:
             return [

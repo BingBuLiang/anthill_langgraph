@@ -72,7 +72,7 @@ async def test_scoping_restore_remains_private_after_followup_and_handoff(tmp_pa
             return [("handoff", {
                 "receiver": GDA, "content": "One local capture is available.",
                 "references": [refs["span"]],
-            })]
+            }), WAIT]
 
         assert role == GDA
         assert RAW.decode().strip() not in str(workbench)

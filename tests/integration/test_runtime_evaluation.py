@@ -11,13 +11,13 @@ import pytest
 from anthill.case.application import VerificationCaseApplication
 from anthill.case.commands import StartDiagnosisCommand
 from anthill.case.records import CaseStatus
-from anthill.evidence.status import EvidenceOrigin
-from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
-from anthill.network.reads import ReadRequest
 from anthill.evidence.observation_records import ObservationRecord
+from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
+from anthill.evidence.status import EvidenceOrigin
 from anthill.host.report_authority import evaluation_delivered
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.network.reads import ReadRequest
 
 CASE = "case:independent"
 GDA = "diagnosis.general"
@@ -347,7 +347,10 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
         if n == 1:
             assert ctx["events"][0]["message"]["references"] == [targets[0]]
             if scenario == "missing":
-                return [("report", {"content": "Assessment omitted."}), INSPECT, WAIT]
+                return [
+                    ("report", {"request_id": ctx["inbound"][0], "content": "Assessment omitted."}),
+                    INSPECT,
+                ]
             return [INSPECT]
         if n == 2:
             if scenario == "missing":
@@ -367,8 +370,18 @@ async def test_real_production_evaluation(scenario, tmp_path, monkeypatch):
             assert all(e["outcome"] == "EXECUTED" for e in feedback), feedback
             refs.extend(e["result"]["evaluation_ref"] for e in feedback)
             if scenario == "undelivered":
-                return [("inform", {"receiver": ctx["inbound"], "content": "Progress only."}), WAIT]
-            return [("report", {"content": "Review complete.", "references": refs})]
+                return [("inform", {"receiver": GDA, "content": "Progress only."}), WAIT]
+            return [
+                (
+                    "report",
+                    {
+                        "request_id": ctx["inbound"][0],
+                        "content": "Review complete.",
+                        "references": refs,
+                    },
+                ),
+                WAIT,
+            ]
         raise AssertionError(feedback)
 
     result, wires = await diagnose(store, monkeypatch, respond)

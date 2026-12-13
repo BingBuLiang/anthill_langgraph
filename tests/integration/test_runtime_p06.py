@@ -55,6 +55,7 @@ async def test_report_rejects_inline_judgments_and_preserves_committed_work(
             invalid = (
                 "report",
                 {
+                    "request_id": ctx["inbound"][0],
                     "content": "Inline judgment.",
                     "verdict": "SUPPORTED",
                     "coverage": "FULL_MECHANISM",
@@ -65,7 +66,7 @@ async def test_report_rejects_inline_judgments_and_preserves_committed_work(
         assert items[-1]["ordinal"] == int(with_prior)
         if with_prior:
             assert items[0]["outcome"] == "EXECUTED"
-        return [("report", {"content": "Corrected ordinary report."})]
+        return [("report", {"request_id": ctx["inbound"][0], "content": "Corrected ordinary report."}), WAIT]
 
     result, _ = await diagnose(store, monkeypatch, respond)
     assert result.status == CaseStatus.ABSTAINED and counts[HVA] == 2
@@ -160,10 +161,12 @@ async def test_report_preserves_explicit_relation_without_inferred_edges(
             (
                 "report",
                 {
+                    "request_id": ctx["inbound"][0],
                     "content": "The state was checked.",
                     "references": [items[0]["result"]["evaluation_ref"]],
                 },
-            )
+            ),
+            WAIT,
         ]
 
     result, _ = await diagnose(store, monkeypatch, respond)

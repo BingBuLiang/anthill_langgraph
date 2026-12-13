@@ -8,10 +8,10 @@ from test_configuration_fault_anchor import CONFIG, EPOCH, OBS, captured_config
 from test_runtime_evaluation import CASE, HVA, WAIT, OfflineEnvironment, diagnose
 
 from anthill.case.records import CaseStatus
-from anthill.network.reads import ReadRequest, ReadScope
 from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.network.reads import ReadRequest, ReadScope
 
 
 async def test_gda_window_requires_its_own_hva_wire_delivery(tmp_path, monkeypatch):
@@ -52,10 +52,12 @@ async def test_gda_window_requires_its_own_hva_wire_delivery(tmp_path, monkeypat
                 (
                     "report",
                     {
+                        "request_id": ctx["inbound"][0],
                         "content": "Independent exact source review complete.",
                         "references": [refs["evaluation"]],
                     },
-                )
+                ),
+                WAIT,
             ]
         if n == 1:
             captured_config(store, CONFIG)

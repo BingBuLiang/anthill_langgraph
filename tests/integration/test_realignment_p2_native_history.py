@@ -1,13 +1,13 @@
-"""Current per-instance history, tested across actual native calls with reused IDs."""
+"""Persistent per-role history across repeated native provider IDs and explicit REPORTs."""
 
 from collections import Counter
 
 from test_interaction_c0_native_wire import diagnose, response
 
-from anthill.host.resources import BudgetResource
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
+from anthill.host.resources import BudgetResource
 
 
 async def test_actual_sdk_reuse_of_provider_ids_keeps_private_history_and_unique_returns(
@@ -33,21 +33,25 @@ async def test_actual_sdk_reuse_of_provider_ids_keeps_private_history_and_unique
         actor = ctx["instance_handle"]
         counts[actor] += 1
         if ctx["inbound"]:
-            if counts[actor] == 1:
-                [message] = [e["message"] for e in ctx["events"] if "message" in e]
-                children[actor] = message
-            received = children[actor]
+            assert actor == "diagnosis.scoping"
             assert [m["role"] for m in body["messages"]] == ["system", "user"]
-            if counts[actor] == 1:
-                assert not ctx["workbench"]["feedback"]
+            if counts[actor] == 2:
+                for event in ctx["events"]:
+                    message = event["message"]
+                    children[message["message_id"]] = message
+                assert set(ctx["inbound"]) == set(children)
+                assert ctx["workbench"]["feedback"]
                 return response(("query_topology", {"mode": "LIST_DEVICES"}))
             [local] = ctx["workbench"]["feedback"]
             assert local["actor"] == actor and local["outcome"] == "EXECUTED"
-            return response(("report", {"content": received["content"] + " answered."}))
+            return response(*(
+                ("report", {"request_id": ref, "content": children[ref]["content"] + " answered."})
+                for ref in ctx["inbound"]
+            ), ("wait", {}))
         if ctx["capability"] == "diagnosis.scoping":
             return response(("handoff", {
                 "receiver": "diagnosis.general", "content": "Continue.",
-            }))
+            }), ("wait", {}))
         if counts[actor] == 1:
             return response(
                 ("request", {"receiver": "diagnosis.scoping", "content": "First task."}),
@@ -67,10 +71,10 @@ async def test_actual_sdk_reuse_of_provider_ids_keeps_private_history_and_unique
         receipts = [e for e in events if e["kind"] == "closed"]
         assert {e["request_id"] for e in receipts} == {m["message_id"] for m in children.values()}
         assert {e["outcome"] for e in receipts} == {"REPORTED"}
-        for actor in children:
-            history = tx.history(result.case_id, actor)
-            assert len(history) == 2
-            assert all(reply["tool_calls"][0]["id"] == "call-0" for reply, _ in history)
-            assert {action["actor"] for _, batch in history for action in batch} == {actor}
-            assert len({action["turn"] for _, batch in history for action in batch}) == 2
+        actor = "diagnosis.scoping"
+        history = tx.history(result.case_id, actor)
+        assert len(history) == 3
+        assert all(reply["tool_calls"][0]["id"] == "call-0" for reply, _ in history)
+        assert {action["actor"] for _, batch in history for action in batch} == {actor}
+        assert len({action["turn"] for _, batch in history for action in batch}) == 3
         assert "PRIVATE_REASONING" not in str(events)

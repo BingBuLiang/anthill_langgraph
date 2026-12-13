@@ -108,7 +108,17 @@ async def test_independent_judgment_can_use_a_delivered_exact_claim_basis(tmp_pa
             ]
         assert n == 4 and feedback[0]["outcome"] == "EXECUTED", feedback
         refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
-        return [("report", {"content": "Confirmed basis.", "references": [refs["evaluation"]]})]
+        return [
+            (
+                "report",
+                {
+                    "request_id": ctx["inbound"][0],
+                    "content": "Confirmed basis.",
+                    "references": [refs["evaluation"]],
+                },
+            ),
+            WAIT,
+        ]
 
     result, _ = await diagnose(store, monkeypatch, respond)
     assert result.status == CaseStatus.COMPLETED

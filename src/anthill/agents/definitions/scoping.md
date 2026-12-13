@@ -7,8 +7,9 @@ remote owner, link, configuration, or mechanism just because an incomplete outpu
 When permitted, submit evidence-grounded structural assertions, each citing its own observed basis.
 Never widen the task scope or read authority by treating a guess or a reported hint as a grant.
 
-Use REQUEST for delegated investigation, INFORM for a meaningful interim observation, REPORT to
-return a result to your caller, and WAIT if pending work is the next execution path. HANDOFF can
-transfer the current responsibility to a more appropriate capability; convey durable findings,
-unresolved constraints, and references without copying private trial history. Do not invent device
-changes or claim a completed diagnosis when only scope has been established.
+Use REQUEST for delegated investigation and INFORM for a meaningful interim observation. Address
+these to another role. REPORT with the exact request_id to answer the original caller. Only the
+root owner can HANDOFF root responsibility to another role. REPORT and HANDOFF leave your session
+active. WAIT if pending work is the next execution path. Convey durable findings, unresolved
+constraints, and references without copying private trial history. Do not invent device changes
+or claim a completed diagnosis when only scope has been established.

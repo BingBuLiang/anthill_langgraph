@@ -43,7 +43,7 @@ async def test_overlap_and_independent_principals_charge_once_each(
                     transition,
                     {"receiver": second, "content": "Check the same material.", "references": pins},
                 )
-                return [action, WAIT] if transition == "request" else [action]
+                return [action, WAIT]
             if n == 4:
                 assert ctx["events"][0]["message"]["primitive"] == "REPORT"
                 return [ABSTAIN]
@@ -60,7 +60,7 @@ async def test_overlap_and_independent_principals_charge_once_each(
         if n == 3:
             assert items[0]["result"]["reused"]
             if transition == "request":
-                return [("report", {"content": "The record was independently restored."})]
+                return [("report", {"request_id": ctx["inbound"][0], "content": "The record was independently restored."}), WAIT]
             return [ABSTAIN]
         return [finish(items)]
 
@@ -135,7 +135,10 @@ async def test_finite_raw_authority_preserves_review_without_forging_support(
                 )
             ]
         reference = items[0]["result"]["evaluation_ref"]
-        return [("report", {"content": "Review complete.", "references": [reference]})]
+        return [("report", {
+            "request_id": ctx["inbound"][0],
+            "content": "Review complete.", "references": [reference],
+        }), WAIT]
 
     result, _ = await recorded(
         store,

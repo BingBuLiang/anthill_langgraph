@@ -72,7 +72,7 @@ async def test_new_address_candidate_does_not_block_historical_query_or_handoff(
             return [read(other, interfaces)]
         if turn == 5:
             return [query]
-        return [("handoff", {"receiver": GDA, "content": note})]
+        return [("handoff", {"receiver": GDA, "content": note}), WAIT]
 
     store = SQLiteDomainStore(tmp_path / "case.db")
     catalog = {core.upper(): (rib, interfaces), other: (interfaces,)}

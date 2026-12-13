@@ -96,12 +96,18 @@ def _run(monkeypatch, tmp_path, capsys, *, live=True, interruption=None, conclud
         else:
             # Preserve deterministic interpretation when the fixture needs only advisory hints.
             name, args = "interpret_task", {}
+        actions = [(name, args)]
+        if context.get("capability") == SCOPING and not context["inbound"]:
+            actions.append(("wait", {}))
         return httpx.Response(200, json={
             "id": "offline", "model": "mock", "object": "chat.completion", "created": 1,
             "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
                 "role": "assistant", "content": None,
-                "tool_calls": [{"id": "call-one", "type": "function",
-                                "function": {"name": name, "arguments": json.dumps(args)}}],
+                "tool_calls": [
+                    {"id": f"call-{index}", "type": "function",
+                     "function": {"name": action, "arguments": json.dumps(arguments)}}
+                    for index, (action, arguments) in enumerate(actions)
+                ],
             }}],
             "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
         })
@@ -183,9 +189,8 @@ def test_cli_turns_and_exports_follow_committed_root_handoff(monkeypatch, tmp_pa
         assert tx.handoff_count(CASE) == 1
         owner, _ = tx.execution(CASE)
         assert owner == wires[-1]["instance_handle"]
-        original = tx.instances(CASE)[wires[0]["instance_handle"]]
-        assert original["limits"]["llm_calls"] == 8
-        assert original["limits"]["model_raw_bytes"] == 24 * 1024
+        assert set(tx.instances(CASE)) == {SCOPING, GENERAL}
+        assert wires[0]["instance_handle"] == SCOPING
         assert not tx.relations(CASE)
     assert cli.main(["resume", "--diagnosis", "--case-id", CASE, "--state-db", str(path)]) == 0
     restored = json.loads(capsys.readouterr().out)
@@ -244,9 +249,7 @@ def test_cli_recovers_terminal_cleanup_without_lab_or_provider(monkeypatch, tmp_
         assert all(row["status"] == "DONE" and not row["turn"]
                    for row in tx.instances(CASE).values())
         assert sum(event["kind"] == "finished" for event in tx.diagnosis_events(CASE)) == 1
-        [delegated] = [row for row in tx.instances(CASE).values()
-                       if row["capability"] == SCOPING and row["limits"]["llm_calls"] == 12]
-        assert delegated["limits"]["model_raw_bytes"] == 64 * 1024
+        assert set(tx.instances(CASE)) == {SCOPING, GENERAL}
 
 
 def test_registered_scoping_retains_initial_and_delegated_resource_bounds():

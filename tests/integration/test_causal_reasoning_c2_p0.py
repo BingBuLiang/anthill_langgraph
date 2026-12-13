@@ -60,7 +60,7 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
                 assert feedback[0]["reason_code"] == "REFERENCE_DENIED"
                 [request] = context["outbound"]
                 assert request == refs["request"]
-                return [("inform", {"receiver": request, "content": "Send your finished assessment."}), WAIT]
+                return [("inform", {"receiver": HVA, "content": "Send your finished assessment."}), WAIT]
             if n == 6:
                 [event] = context["events"]
                 assert event["message"]["primitive"] == "REPORT"
@@ -74,7 +74,7 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
 
         assert role == HVA
         if n == 1:
-            refs["request"] = context["inbound"]
+            refs["request"] = context["inbound"][0]
             return [INSPECT]
         if n == 2:
             assert feedback[0]["outcome"] == "EXECUTED"
@@ -86,10 +86,10 @@ async def test_inform_then_actual_report_preserves_request_and_blocks_evaluation
         if n == 3:
             refs["evaluation"] = feedback[0]["result"]["evaluation_ref"]
             return [("inform", {
-                "receiver": context["inbound"], "content": "The assessment is being considered.",
+                "receiver": GDA, "content": "The assessment is being considered.",
             }), WAIT]
-        assert context["inbound"] == refs["request"]
-        return [("report", {"content": "Assessment complete.", "references": [refs["evaluation"]]})]
+        assert refs["request"] in context["inbound"]
+        return [("report", {"request_id": context["inbound"][0], "content": "Assessment complete.", "references": [refs["evaluation"]]}), WAIT]
 
     result, _ = await diagnose(store, monkeypatch, respond)
     assert result.status is (CaseStatus.COMPLETED if verdict == "SUPPORTED" else CaseStatus.STOPPED)

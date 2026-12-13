@@ -45,7 +45,9 @@ async def test_report_ref_revalidated_for_its_actual_recipient(tmp_path, monkeyp
             return [("inspect_evidence", {"ref": FACT})]
         [pin] = [ref for ref in ctx["workbench"]["material_refs"] if ref.startswith(FACT + "@")]
         expected.append(pin)
-        return [("report", {"content": "Read the state.", "references": [pin]})]
+        return [("report", {
+            "request_id": ctx["inbound"][0], "content": "Read the state.", "references": [pin],
+        }), WAIT]
 
     _, wires = await diagnose(store, monkeypatch, respond)
     [report] = [item for wire in wires if wire["capability"] == GDA for item in wire["events"]

@@ -142,8 +142,10 @@ async def runtime_anchor(
                 return [
                     (
                         "report",
-                        {"content": "Independent archival review complete.", "references": [ref]},
-                    )
+                        {"request_id": ctx["inbound"][0],
+                         "content": "Independent archival review complete.", "references": [ref]},
+                    ),
+                    runtime.WAIT,
                 ]
             raise AssertionError(feedback)
 

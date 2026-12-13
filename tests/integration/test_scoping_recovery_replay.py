@@ -5,13 +5,13 @@ from collections import Counter
 from test_runtime_evaluation import CASE, GDA, WAIT, diagnose
 from test_structural_assertions_k4 import SCOPING, records
 
-from anthill.host.resources import BudgetResource
-from anthill.network.reads import READ_CLI
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.host.policy import HostPolicy
+from anthill.host.resources import BudgetResource
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+from anthill.network.reads import READ_CLI
 
 
 async def test_catalog_denials_do_not_fall_back_to_a_physical_read(tmp_path, monkeypatch):
@@ -50,7 +50,7 @@ async def test_catalog_denials_do_not_fall_back_to_a_physical_read(tmp_path, mon
                 assert not actual
                 assert all(row["outcome"] == "REJECTED" for row in ctx["workbench"]["feedback"])
                 return [read(command)]
-            return [("handoff", {"receiver": GDA, "content": note})]
+            return [("handoff", {"receiver": GDA, "content": note}), WAIT]
         if turns[role] == 1:
             assert ctx["events"][0]["message"]["content"] == note
             assert config not in str(ctx)

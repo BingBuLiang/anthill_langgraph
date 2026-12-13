@@ -109,7 +109,7 @@ async def test_vrp_real_capture_derives_topology_before_handoff(tmp_path, monkey
             assert read["result"]["physical_reads"] == 1
             with store.transaction(write=False) as tx:
                 assert len(tx.topology(CASE).edges) == 6
-            return [("handoff", {"receiver": GDA, "content": "Only local state was observed."})]
+            return [("handoff", {"receiver": GDA, "content": "Only local state was observed."}), WAIT]
         if turns[capability] == 1:
             [handoff] = [row["message"] for row in ctx["events"] if "message" in row]
             assert handoff["content"] == "Only local state was observed."

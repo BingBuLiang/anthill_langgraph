@@ -40,6 +40,6 @@ def resolve_receiver(name, arguments, *, capabilities, actor, relations):
     target = arguments["receiver"]
     if target not in capabilities:
         raise ValueError("INVALID_TARGET")
-    if target == actor and name in {"request", "handoff"}:
+    if target == actor:
         raise ValueError("SELF_TARGET")
     return target
