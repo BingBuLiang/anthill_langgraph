@@ -1,15 +1,17 @@
 """Instance-only projections. Messages and committed task relations stay in SQLite."""
 
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.dispatch import lineage
 
 
 def active_instances(tx, case_id, viewer, authorize):
     """Only current handles, capability names and independently disclosable task descriptions."""
-    inbound = {callee: ref for ref, (_, callee) in tx.relations(case_id).items()}
+    instances, relations = tx.instances(case_id), tx.relations(case_id)
+    inbound = {callee: ref for ref, (_, callee) in relations.items()}
     owner, _ = tx.execution(case_id)
     found = []
-    for handle, row in tx.instances(case_id).items():
-        if handle == viewer or row["status"] == "DONE":
+    for handle, row in instances.items():
+        if handle == viewer or lineage(owner, instances, relations, handle) is None:
             continue
         if not authorize(tx, case_id, viewer, "discover_instance", handle):
             continue
@@ -40,7 +42,13 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
             if not authorize(tx, case_id, actor, "receive", message["sender"]):
                 raise ContractViolation("POLICY_DENIED")
             refs = message["references"]
-            message["references"] = [ref for ref in refs if resolve(tx, case_id, actor, ref) == ref]
+            message["references"] = []
+            for ref in refs:
+                try:
+                    if resolve(tx, case_id, actor, ref) == ref:
+                        message["references"].append(ref)
+                except PermissionDenied:
+                    continue
             if len(message["references"]) < len(refs):
                 message["references_withheld"] = True
             events.append({"sequence": sequence, "message": message})
@@ -61,4 +69,8 @@ def load_context(tx, case_id, actor, roles, authorize, resolve, project):
     }
     if not inbound:
         context["task"] = tx.get(case_id).task.question
+    else:
+        original = tx.message(case_id, inbound)
+        if original["receiver"] != actor and authorize(tx, case_id, actor, "describe_task", actor):
+            context["task"] = original["content"]
     return context

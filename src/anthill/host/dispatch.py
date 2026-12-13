@@ -5,7 +5,7 @@ from time import time
 
 from anthill.communication.messages import PARAMETERS, resolve_receiver
 from anthill.contracts.enums import CaseStatus
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host.budget import BudgetLedger
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import native_action
@@ -29,6 +29,8 @@ def start(tx, case_id, root, roles, authorize, limits, quotas):
     roles.get(root)
     if case.status != CaseStatus.CREATED or not authorize(tx, case_id, None, "start", root):
         raise ContractViolation("INVALID_ROOT")
+    if type(limits.get("max_handoffs")) is not int or limits["max_handoffs"] < 0:
+        raise ContractViolation("INVALID_HANDOFF_LIMIT")
     if limits["capacity"] < 1 or limits["depth"] < 0 or (
         "inbox_capacity" in limits and limits["inbox_capacity"] < 1
     ):
@@ -94,6 +96,40 @@ def drain_cleanup(tx, case_id):
             done.append(child)
 
 
+def _transfer(tx, case_id, actor, target, inbound, relations, authorize):
+    """Recheck every necessary responsibility before changing any current owner."""
+    if not authorize(tx, case_id, target, "accept_handoff", actor) or not authorize(
+        tx, case_id, target, "invoke", tx.instances(case_id)[target]["capability"]
+    ):
+        raise ValueError("POLICY_DENIED")
+    for ref, (caller, callee) in relations.items():
+        if actor not in (caller, callee):
+            continue
+        role, peer = ("caller", callee) if caller == actor else ("callee", caller)
+        if not authorize(tx, case_id, target, "inherit_request", (ref, role, peer)):
+            raise ValueError("POLICY_DENIED")
+    for sequence, event in tx.pending(case_id, actor):
+        if not authorize(tx, case_id, target, "inherit_event", sequence):
+            raise ValueError("POLICY_DENIED")
+        if "message_id" in event:
+            sender = tx.message(case_id, event["message_id"])["sender"]
+            if not authorize(tx, case_id, target, "receive", sender):
+                raise ValueError("POLICY_DENIED")
+    tx.transfer_task(case_id, actor, target, inbound)
+    tx.change_status(case_id, actor, "RUNNING", "DONE")
+
+
+def _cancel(tx, case_id, actor, ref, authorize):
+    endpoints = tx.relations(case_id).get(ref)
+    if endpoints is None:
+        raise ValueError("REQUEST_CLOSED")
+    caller, callee = endpoints
+    if caller != actor or not authorize(tx, case_id, actor, "cancel", ref):
+        raise ValueError("POLICY_DENIED")
+    terminate(tx, case_id, callee, "CANCELLED")
+    return {"request_id": ref}
+
+
 def _send(tx, case_id, actor, name, args, roles, authorize, resolve, turn):
     owner, limits = tx.execution(case_id)
     instances, relations = tx.instances(case_id), tx.relations(case_id)
@@ -124,21 +160,27 @@ def _send(tx, case_id, actor, name, args, roles, authorize, resolve, turn):
         if sum(row["status"] != "DONE" for row in instances.values()) >= limits["capacity"]:
             raise ValueError("CAPACITY_LIMIT")
         target = _create(tx, case_id, target, limits)
+    elif name == "handoff":
+        if tx.handoff_count(case_id) >= limits["max_handoffs"]:
+            raise ValueError("HANDOFF_LIMIT_REACHED")
+        target = _create(tx, case_id, target, limits)
+        _transfer(tx, case_id, actor, target, inbound, relations, authorize)
 
+    if not authorize(tx, case_id, target, "receive", actor):
+        raise ValueError("POLICY_DENIED")
     identity = ("r:" if name == "request" else "m:") + token_urlsafe(9)
     tx.add_message(
         case_id, identity, name.upper(), actor, target, args["content"], pins,
         inbound if name == "report" else None,
     )
-    if name == "inform":
+    if name != "report":
+        if name == "request":
+            tx.open_request(case_id, identity, actor, target)
         seq = tx.record(case_id, kind="sent", message_id=identity)
         tx.enqueue(case_id, target, seq)
+        if name == "request":
+            return {"request_id": identity, "instance_handle": target}
         return {"message_id": identity}
-    if name == "request":
-        tx.open_request(case_id, identity, actor, target)
-        seq = tx.record(case_id, kind="sent", message_id=identity)
-        tx.enqueue(case_id, target, seq)
-        return {"request_id": identity, "instance_handle": target}
     _close(tx, case_id, actor, inbound, target, outcome="REPORTED", message_id=identity)
     tx.change_status(case_id, actor, "RUNNING", "DONE")
     return {"message_id": identity, "request_id": inbound}
@@ -174,9 +216,14 @@ def dispatch(tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=Non
         name, args = native_action(call, tools)
         if name in PARAMETERS:
             with tx.savepoint():
-                result = {} if name == "wait" else _send(
-                    tx, case_id, actor, name, args, roles, authorize, resolve, turn,
-                )
+                if name == "wait":
+                    result = {}
+                elif name == "cancel":
+                    result = _cancel(tx, case_id, actor, args["request_id"], authorize)
+                else:
+                    result = _send(
+                        tx, case_id, actor, name, args, roles, authorize, resolve, turn,
+                    )
             feedback = {"outcome": "ACCEPTED", **result}
         else:
             # The supplied local capability runs in this transaction, never external I/O.
@@ -188,8 +235,16 @@ def dispatch(tx, case_id, turn, ordinal, *, roles, authorize, resolve, tools=Non
                 feedback = {"outcome": "FAILED", "reason_code": "TOOL_ERROR"}
     except ModelCallFailed:
         feedback = {"outcome": "REJECTED", "reason_code": "INVALID_ACTION"}
+    except PermissionDenied:
+        feedback = {"outcome": "REJECTED", "reason_code": "POLICY_DENIED"}
     except ValueError as error:
-        feedback = {"outcome": "REJECTED", "reason_code": str(error)}
+        code = str(error)
+        if code not in {
+            "INVALID_ACTION", "INVALID_TARGET", "REQUEST_CLOSED", "POLICY_DENIED",
+            "REFERENCE_DENIED", "DEPTH_LIMIT_REACHED", "CAPACITY_LIMIT", "HANDOFF_LIMIT_REACHED",
+        }:
+            code = "INVALID_ACTION"
+        feedback = {"outcome": "REJECTED", "reason_code": code}
     event = dict(kind="action", actor=actor, turn=turn, ordinal=ordinal, name=name, **feedback)
     tx.record(case_id, **event)
     return event

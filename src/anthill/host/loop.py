@@ -5,7 +5,7 @@ from time import time
 from uuid import uuid4
 
 from anthill.contracts.enums import BudgetResource
-from anthill.contracts.errors import BudgetExceeded, ContractViolation
+from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
 from anthill.host.budget import reserve, settle
 from anthill.host.dispatch import dispatch, drain_cleanup, lineage, start, terminate
 from anthill.host.exceptions import ModelCallFailed
@@ -36,7 +36,7 @@ def _quiescence(tx, case_id, owner, limits):
             return
         if event["kind"] == "action" and (
             event["outcome"] == "EXECUTED"
-            or event["outcome"] == "ACCEPTED" and event["name"] in {"request", "inform"}
+            or event["outcome"] == "ACCEPTED" and event["name"] in {"request", "inform", "handoff"}
         ):
             break
     sequence = tx.record(
@@ -62,7 +62,7 @@ async def _turn(store, case_id, actor, roles, invoke, authorize, resolve, projec
         available = {tag: tools[tag] for tag in definition.tool_tags if tag in tools}
         try:
             context = load_context(tx, case_id, actor, roles, authorize, resolve, project)
-        except ContractViolation:
+        except (ContractViolation, PermissionDenied):
             terminate(tx, case_id, actor, "POLICY_DENIED")
             return
         try:
@@ -98,6 +98,7 @@ async def _turn(store, case_id, actor, roles, invoke, authorize, resolve, projec
         error = "PROVIDER_ERROR"
 
     with store.transaction() as tx:
+        owner, _ = tx.execution(case_id)
         if tokens is not None and (
             type(tokens) is not int or not 0 <= tokens <= limits["token_bound"]
         ):
@@ -106,7 +107,7 @@ async def _turn(store, case_id, actor, roles, invoke, authorize, resolve, projec
             terminate(tx, case_id, owner, "COST_BOUND_EXCEEDED")
         settle(tx, case_id, turn, tokens)
         instances = tx.instances(case_id)
-        if lineage(tx.execution(case_id)[0], instances, tx.relations(case_id), actor) is None:
+        if lineage(owner, instances, tx.relations(case_id), actor) is None:
             tx.record(case_id, kind="late_return", turn=turn, actor=actor)
             tx.end_turn(case_id, turn)
             return
@@ -141,7 +142,7 @@ async def _turn(store, case_id, actor, roles, invoke, authorize, resolve, projec
                 break
             wait |= event["name"] == "wait" and event["outcome"] == "ACCEPTED"
             rejected_terminal |= (
-                event["name"] in {"report", "finish"} and event["outcome"] == "REJECTED"
+                event["name"] in {"report", "handoff", "finish"} and event["outcome"] == "REJECTED"
             )
     with store.transaction() as tx:
         tx.end_turn(case_id, turn)

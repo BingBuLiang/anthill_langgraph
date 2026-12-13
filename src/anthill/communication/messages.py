@@ -4,7 +4,9 @@ PARAMETERS = {
     "request": ("receiver", "content", "references"),
     "report": ("content", "references"),
     "inform": ("receiver", "content", "references"),
+    "handoff": ("receiver", "content", "references"),
     "wait": (),
+    "cancel": ("request_id",),
 }
 
 
@@ -27,7 +29,7 @@ def validate_action(name: str, arguments: dict) -> dict:
 
 def resolve_receiver(name, receiver, *, capabilities, actor, inbound, relations, visible):
     """Resolve an address in one supplied snapshot, without granting access."""
-    if name == "request":
+    if name in {"request", "handoff"}:
         if receiver not in capabilities:
             raise ValueError("INVALID_TARGET")
         return receiver

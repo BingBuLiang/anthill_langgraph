@@ -1,6 +1,6 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 """Isolated execution slice. Older stores require their original Anthill version."""
 
 SCHEMA = """
@@ -29,7 +29,7 @@ SCHEMA = """
     CREATE TABLE messages (
         case_id TEXT NOT NULL,
         message_id TEXT NOT NULL,
-        primitive TEXT NOT NULL CHECK(primitive IN ('REQUEST','REPORT','INFORM')),
+        primitive TEXT NOT NULL CHECK(primitive IN ('REQUEST','REPORT','INFORM','HANDOFF')),
         sender TEXT NOT NULL,
         receiver TEXT NOT NULL,
         content TEXT NOT NULL CHECK(length(trim(content)) > 0),

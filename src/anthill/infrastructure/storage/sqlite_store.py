@@ -622,6 +622,34 @@ class DomainTransaction:
         )
         _check_cas(result.rowcount, "OPEN_REQUEST", request_id)
 
+    def handoff_count(self, case_id: str) -> int:
+        return self._one(
+            "SELECT COUNT(*) AS n FROM messages WHERE case_id=? AND primitive='HANDOFF'", case_id,
+        )["n"]
+
+    def transfer_task(self, case_id: str, actor: str, target: str, inbound: str | None) -> None:
+        """CAS the current task, then move only open relations and unconfirmed queue entries."""
+        if inbound is None:
+            result = self._db.execute(
+                "UPDATE cases SET owner=? WHERE case_id=? AND owner=?", (target, case_id, actor),
+            )
+        else:
+            result = self._db.execute(
+                """UPDATE open_requests SET callee=?
+                   WHERE case_id=? AND request_id=? AND callee=?""",
+                (target, case_id, inbound, actor),
+            )
+        _check_cas(result.rowcount, "TASK_OWNER", actor)
+        self._db.execute(
+            "UPDATE open_requests SET caller=? WHERE case_id=? AND caller=?",
+            (target, case_id, actor),
+        )
+        self._db.execute(
+            """UPDATE inbox SET recipient=?
+               WHERE case_id=? AND recipient=? AND confirmed IS NULL""",
+            (target, case_id, actor),
+        )
+
     def add_message(
         self, case_id, message_id, primitive, sender, receiver, content, pins, request_id=None,
     ) -> None:

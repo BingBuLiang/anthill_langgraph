@@ -3,6 +3,8 @@
 import asyncio
 import json
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from time import time
 
 import httpx
@@ -13,9 +15,10 @@ from anthill.agents.models import AgentBlueprint
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.enums import BudgetResource
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.host import loop
 from anthill.host.dispatch import dispatch
+from anthill.host.scope import initialize_scope
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 CASE = "case:offline"
@@ -133,7 +136,7 @@ async def run(
                 roles=roles or AgentRoleRegistry(map(role, ("origin", "worker"))),
                 invoke=invoke, authorize=authorize, resolve=resolve, project=project,
                 limits={"deadline": time() + 10, "capacity": 12, "depth": 5, "token_bound": 100,
-                        **(limits or {})},
+                        "max_handoffs": 6, **(limits or {})},
                 quotas={CALL: calls, TOKEN: tokens}, **options,
             ), timeout=15)
         finally:
@@ -659,3 +662,390 @@ async def test_t14_delivery_rechecks_reference_rights_after_enqueue(store):
     _, wires = await run(store, respond, resolve=resolve, roles=roles,
                          tools={"revoke": (schema, revoke)})
     assert len(messages(wires, "REPORT")) == 1
+
+
+def handoff(capability):
+    return "handoff", {"receiver": capability, "content": "Continue the assigned work."}
+
+
+def cancel(ref):
+    return "cancel", {"request_id": ref}
+
+
+async def until(store, check):
+    """Wait for an actual commit boundary, never a guessed ordering delay."""
+    async with asyncio.timeout(3):
+        while True:
+            with store.transaction(write=False) as tx:
+                if check(tx):
+                    return
+            await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("report_first", [True, False])
+async def test_t07_root_transfer_races_with_inform_and_report(store, report_first):
+    root_ready = asyncio.Event()
+    former = None
+
+    async def respond(ctx, n, wire):
+        nonlocal former
+        if ctx["capability"] == "origin":
+            former = ctx["instance_handle"]
+            if n == 1:
+                return [ask()]
+            root_ready.set()
+            if report_first:
+                await until(store, lambda tx: not tx.relations(CASE))
+            return [handoff("relay"), ask()]
+        if ctx["inbound"]:
+            await root_ready.wait()
+            if not report_first:
+                await until(store, lambda tx: tx.execution(CASE)[0] != former)
+            return [inform(ctx["inbound"], "before report"), report("final answer")]
+        if n == 1:
+            assert ctx["workbench"]["calls"] == []
+            assert ctx["task"] == "Check the records."
+        return [WAIT]
+
+    roles = AgentRoleRegistry(map(role, ("origin", "worker", "relay")))
+    _, wires = await run(store, respond, roles=roles)
+    relay = [w for w in wires if w["capability"] == "relay"]
+    current = relay[0]["instance_handle"]
+    queued = [e["message"] for w in relay for e in w["events"] if "message" in e]
+    order = ["INFORM", "REPORT", "HANDOFF"] if report_first else ["HANDOFF", "INFORM", "REPORT"]
+    assert [m["primitive"] for m in queued] == order
+    [request] = messages(wires, "REQUEST")
+    [answer] = messages(wires, "REPORT")
+    assert request["sender"] == former and request["receiver"] == answer["sender"]
+    assert answer["request_id"] == request["message_id"]
+    assert answer["receiver"] == (former if report_first else current)
+    with store.transaction(write=False) as tx:
+        assert tx.execution(CASE)[0] == current
+        assert tx.handoff_count(CASE) == 1
+        assert not tx.pending(CASE, former)
+        assert not tx.relations(CASE)
+
+
+@pytest.mark.parametrize("transfer_first", [True, False])
+async def test_t08_t16_t28_both_sides_of_a_delegated_handoff(store, transfer_first):
+    ready = asyncio.Event()
+    leaf_started = asyncio.Event()
+    identities = {}
+    received = []
+
+    async def respond(ctx, n, wire):
+        cap = ctx["capability"]
+        identities[cap] = ctx["instance_handle"]
+        if cap == "origin" and n == 1:
+            return [ask("worker", "Review the draft.")]
+        if cap == "worker":
+            if n == 1:
+                identities["r1"] = ctx["inbound"]
+                return [ask("leaf")]
+            ready.set()
+            await leaf_started.wait()
+            if not transfer_first:
+                await until(store, lambda tx: len(tx.pending(CASE, identities["worker"])) == 2)
+            return [handoff("relay")]
+        if cap == "relay":
+            assert ctx["task"] == "Review the draft."
+            received.extend(e["message"]["content"] for e in ctx["events"] if "message" in e)
+            if n == 1:
+                assert ctx["inbound"] == identities["r1"]
+                assert ctx["outbound"] == [identities["r2"]]
+                assert not ctx["workbench"]["calls"]
+                return [inform(ctx["inbound"], "to root"),
+                        inform(ctx["outbound"][0], "to leaf"), WAIT]
+            if {"from root", "from leaf", "leaf result"} <= set(received):
+                return [report("relay result")]
+            return [WAIT]
+        if cap == "origin" and n > 2:
+            return [WAIT]
+        if cap == "leaf" and n > 1:
+            return [inform(identities["worker"], "stale"),
+                    inform(identities["r1"], "nonparticipant"), report("leaf result")]
+        if cap == "leaf":
+            identities["r2"] = ctx["inbound"]
+            leaf_started.set()
+        await ready.wait()
+        if transfer_first:
+            await until(store, lambda tx: tx.instances(CASE)[identities["worker"]]["status"]
+                        == "DONE")
+        if cap == "leaf":
+            return [inform(ctx["inbound"], "from leaf"), WAIT]
+        return [inform(ctx["outbound"][0], "from root"), WAIT]
+
+    roles = AgentRoleRegistry(map(role, ("origin", "worker", "leaf", "relay")))
+    _, wires = await run(store, respond, roles=roles)
+    notices = {m["content"]: m for m in messages(wires, "INFORM")}
+    assert set(notices) == {"from root", "from leaf", "to root", "to leaf"}
+    target = identities["relay" if transfer_first else "worker"]
+    assert notices["from root"]["receiver"] == notices["from leaf"]["receiver"] == target
+    assert notices["to root"]["receiver"] == identities["origin"]
+    assert notices["to leaf"]["receiver"] == identities["leaf"]
+    assert {m["request_id"]: m["receiver"] for m in messages(wires, "REPORT")} == {
+        identities["r2"]: identities["relay"], identities["r1"]: identities["origin"],
+    }
+    with store.transaction(write=False) as tx:
+        assert tx.message(CASE, identities["r1"])["receiver"] == identities["worker"]
+        assert tx.message(CASE, identities["r2"])["sender"] == identities["worker"]
+        assert not tx.relations(CASE)
+        rejected = [e["reason_code"] for e in actions(tx.diagnosis_events(CASE), "inform")
+                    if e["outcome"] == "REJECTED"]
+        assert rejected == ["INVALID_TARGET", "POLICY_DENIED"]
+
+
+@pytest.mark.parametrize("report_first", [True, False])
+async def test_t09_t28_cancel_and_report_have_one_winner(store, report_first):
+    started = asyncio.Event()
+    ref = None
+
+    async def respond(ctx, n, wire):
+        nonlocal ref
+        if ctx["inbound"]:
+            ref = ctx["inbound"]
+            started.set()
+            if not report_first:
+                try:
+                    await until(store, lambda tx: not tx.relations(CASE))
+                except asyncio.CancelledError:
+                    pass  # An already submitted I/O can still return.
+            return [report("finished")]
+        if n == 1:
+            return [ask()]
+        if n == 2:
+            await started.wait()
+            if report_first:
+                await until(store, lambda tx: not tx.relations(CASE))
+            return [cancel(ref), inform(ref, "too late"), WAIT]
+        return [WAIT]
+
+    _, wires = await run(store, respond)
+    _, opened, log, ledger = snapshot(store)
+    [closed] = [e for e in log if e["kind"] == "closed"]
+    assert not opened and closed["request_id"] == ref
+    assert closed["outcome"] == ("REPORTED" if report_first else "CANCELLED")
+    assert len(messages(wires, "REPORT")) == int(report_first)
+    assert len(actions(log, "report")) == int(report_first)
+    [attempt] = actions(log, "cancel")
+    if report_first:
+        assert attempt["reason_code"] == "REQUEST_CLOSED"
+    else:
+        assert attempt["outcome"] == "ACCEPTED"
+        assert any(e["kind"] == "late_return" for e in log)
+    assert actions(log, "inform")[0]["reason_code"] == "REQUEST_CLOSED"
+    assert ledger.used[CALL] + len(ledger.reservations) == len(wires)
+
+
+@pytest.mark.parametrize("denied", [
+    "handoff", "accept_handoff", "inherit_request", "inherit_event", "receive", "invoke",
+])
+async def test_t17_denied_transfer_is_atomic_and_retains_the_original_queue(store, denied):
+    def policy(tx, case, actor, operation, target):
+        if (operation in {"receive", "invoke"}
+                and tx.instances(case)[actor]["capability"] != "relay"):
+            return True
+        return operation != denied
+
+    async def respond(ctx, n, wire):
+        if ctx["inbound"]:
+            return [inform(ctx["inbound"], "retained"), WAIT] if n == 1 else [report("done")]
+        if n == 1:
+            return [ask()]
+        if n == 2:
+            await until(store, lambda tx: tx.pending(CASE, ctx["instance_handle"]))
+            return [WAIT, handoff("relay")]
+        if n == 3:
+            [notice] = ctx["events"]
+            assert notice["message"]["content"] == "retained"
+            assert ctx["workbench"]["feedback"][-1]["reason_code"] == "POLICY_DENIED"
+            return [inform(ctx["outbound"][0]), WAIT]
+        return [WAIT]
+
+    roles = AgentRoleRegistry(map(role, ("origin", "worker", "relay")))
+    _, wires = await run(store, respond, roles=roles, authorize=policy)
+    assert len(messages(wires, "REPORT")) == 1
+    with store.transaction(write=False) as tx:
+        assert len(tx.instances(CASE)) == 2
+        assert tx.execution(CASE)[0] == wires[0]["instance_handle"]
+        assert tx.handoff_count(CASE) == 0
+
+
+@pytest.mark.parametrize("by_caller", [False, True])
+async def test_t09_t15_subtree_closure_preserves_committed_knowledge_and_sibling(store, by_caller):
+    def remember(tx, case, actor, args):
+        tx.create_scope(initialize_scope(
+            task=tx.get(case).task, case_id=case, known_topology=("EXAMPLE",),
+        ))
+        return "stored"
+
+    def stored(tx):
+        return bool(actions(tx.diagnosis_events(CASE), "remember"))
+
+    async def respond(ctx, n, wire):
+        cap = ctx["capability"]
+        if cap == "origin":
+            if n == 1:
+                return [ask(), ask("other")]
+            if by_caller and n == 2:
+                await until(store, stored)
+                ref = ctx["workbench"]["feedback"][0]["request_id"]
+                return [cancel(ref), WAIT]
+            return [WAIT]
+        if cap == "worker":
+            if n == 1:
+                return [cancel(ctx["inbound"]), ask("leaf")]
+            if by_caller:
+                return [WAIT]
+            await until(store, stored)
+            return [report("complete"), ask()]
+        if cap == "leaf":
+            return [ask("child"), WAIT]
+        if cap == "child":
+            return [("remember", {}), WAIT]
+        await until(store, lambda tx: any(
+            e.get("outcome") == "CANCELLED" for e in tx.diagnosis_events(CASE)
+        ))
+        return [report("sibling")]
+
+    roles = AgentRoleRegistry([
+        role("origin"), role("worker"), role("leaf"), role("child", ("remember",)), role("other"),
+    ])
+    schema = {"type": "function", "function": {"name": "remember", "parameters": {}}}
+    _, wires = await run(store, respond, roles=roles, tools={"remember": (schema, remember)})
+    rows, opened, log, _ = snapshot(store)
+    assert not opened and len(actions(log, "request")) == 4
+    assert actions(log, "cancel")[0]["reason_code"] == "POLICY_DENIED"
+    outcomes = {rows[e["actor"]]["capability"]: e["outcome"] for e in log
+                if e["kind"] == "closed"}
+    assert outcomes == {
+        "worker": "CANCELLED" if by_caller else "REPORTED", "other": "REPORTED",
+        "leaf": "CANCELLED", "child": "CANCELLED",
+    }
+    assert len(messages(wires, "REPORT")) == (1 if by_caller else 2)
+    with SQLiteDomainStore(store.path).transaction(write=False) as tx:
+        assert tx.scope(CASE).case_id == CASE
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+async def test_t23_t31_different_tasks_share_one_handoff_limit_not_one_recipient(store, limit):
+    candidates = set()
+    ready = asyncio.Event()
+
+    async def respond(ctx, n, wire):
+        if ctx["capability"] == "origin":
+            return [ask(), ask(), WAIT] if n == 1 else [WAIT]
+        if ctx["capability"] == "relay":
+            assert ctx["inbound"] in candidates
+            return [report("transferred")]
+        if n == 1:
+            candidates.add(ctx["inbound"])
+            if len(candidates) == 2:
+                ready.set()
+            await ready.wait()
+            return [WAIT, handoff("relay")]
+        assert ctx["workbench"]["feedback"][-1]["reason_code"] == "HANDOFF_LIMIT_REACHED"
+        assert ctx["inbound"] in candidates
+        return [report("kept")]
+
+    roles = AgentRoleRegistry(map(role, ("origin", "worker", "relay")))
+    _, wires = await run(store, respond, roles=roles, limits={"max_handoffs": limit})
+    before = snapshot(store)
+    assert {m["request_id"] for m in messages(wires, "REPORT")} == candidates
+    assert len({m["receiver"] for m in messages(wires, "HANDOFF")}) == limit
+    attempts = actions(before[2], "handoff")
+    assert len(attempts) == 2
+    assert sum(e["outcome"] == "ACCEPTED" for e in attempts) == limit
+    with store.transaction() as tx:
+        for event in attempts:
+            assert dispatch(tx, CASE, event["turn"], event["ordinal"], roles=None,
+                            authorize=None, resolve=None) == event
+        assert tx.handoff_count(CASE) == limit
+    assert snapshot(store) == before
+
+
+async def test_t31_reverse_and_initial_transfers_count_until_the_same_case_limit(store):
+    async def respond(ctx, n, wire):
+        if n == 1:
+            next_cap = "worker" if ctx["capability"] == "origin" else "origin"
+            return [WAIT, handoff(next_cap)]
+        if n == 2:
+            assert ctx["workbench"]["feedback"][-1]["reason_code"] == "HANDOFF_LIMIT_REACHED"
+        return [WAIT]
+
+    _, wires = await run(store, respond, limits={"max_handoffs": 2, "capacity": 1, "depth": 0})
+    assert [w["capability"] for w in wires[:3]] == ["origin", "worker", "origin"]
+    assert len({w["instance_handle"] for w in wires[:3]}) == 3
+    with store.transaction(write=False) as tx:
+        assert tx.handoff_count(CASE) == 2
+        assert tx.execution(CASE)[0] == wires[2]["instance_handle"] == wires[-1]["instance_handle"]
+
+
+async def test_t23_t31_interrupted_handoff_and_competing_commits(store, monkeypatch):
+    async def respond(ctx, n, wire):
+        return [handoff("worker"), handoff("other")]
+
+    def interrupt(*args, **kwargs):
+        dispatch(*args, **kwargs)
+        raise RuntimeError("interrupted before commit")
+
+    roles = AgentRoleRegistry(map(role, ("origin", "worker", "other")))
+    monkeypatch.setattr(loop, "dispatch", interrupt)
+    with pytest.raises(RuntimeError, match="interrupted before commit"):
+        await run(store, respond, roles=roles)
+    with store.transaction(write=False) as tx:
+        owner, _ = tx.execution(CASE)
+        assert list(tx.instances(CASE)) == [owner] and not tx.handoff_count(CASE)
+        turn = tx.instances(CASE)[owner]["turn"]
+    barrier = Barrier(3)
+
+    def compete(ordinal):
+        barrier.wait(timeout=3)
+        with store.transaction() as tx:
+            try:
+                return dispatch(tx, CASE, turn, ordinal, roles=roles, authorize=allow, resolve=pin)
+            except ContractViolation as denied:
+                return str(denied)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first, replay, stale = pool.map(compete, [0, 0, 1])
+    assert first == replay and first["outcome"] == "ACCEPTED"
+    assert stale in {"INACTIVE_TURN", "INVALID_ACTION_IDENTITY"}
+    with store.transaction(write=False) as tx:
+        current = tx.execution(CASE)[0]
+        assert current != owner and tx.instances(CASE)[current]["capability"] == "worker"
+        assert tx.handoff_count(CASE) == 1 and len(tx.pending(CASE, current)) == 1
+        assert tx.actions(CASE, turn) == [first]
+        assert tx.budget(CASE, "execution")[1].used[CALL] == 1
+
+
+async def test_t07_t14_only_unconfirmed_results_transfer_without_reference_permissions(store):
+    def confirm(ctx, n, sequences):
+        return sequences[:1] if ctx["capability"] == "origin" else sequences
+
+    def resolve(tx, case, actor, ref):
+        if tx.instances(case)[actor]["capability"] == "relay":
+            raise PermissionDenied("private receipt")
+        return pin(tx, case, actor, ref)
+
+    async def respond(ctx, n, wire):
+        if ctx["capability"] == "worker":
+            return [inform(ctx["inbound"], "accepted notice"), report("result", ["record@1"])]
+        if ctx["capability"] == "origin":
+            if n == 1:
+                return [ask(), WAIT]
+            name, args = handoff("relay")
+            return [(name, {**args, "references": ["record@1"]})]
+        return [WAIT]
+
+    roles = AgentRoleRegistry(map(role, ("origin", "worker", "relay")))
+    _, wires = await run(store, respond, roles=roles, resolve=resolve, confirmation=confirm)
+    relay = [ctx for ctx in wires if ctx["capability"] == "relay"]
+    delivered = [e["message"] for ctx in relay for e in ctx["events"] if "message" in e]
+    assert [m["primitive"] for m in delivered] == ["REPORT", "HANDOFF"]
+    assert messages(wires, "REPORT")[0]["message_id"] == delivered[0]["message_id"]
+    with store.transaction(write=False) as tx:
+        for message in delivered:
+            assert not message["references"] and message["references_withheld"]
+            assert tx.message(CASE, message["message_id"])["references"] == ["record@1"]
+    assert "private receipt" not in str(wires)
