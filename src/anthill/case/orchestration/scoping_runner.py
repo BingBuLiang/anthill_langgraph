@@ -29,7 +29,7 @@ from anthill.host.history_authority import bind_disclosed_sources
 from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.network.cli_policy import cli_admission_issue
 from anthill.evidence.capture import complete_stdout_digest
-from anthill.host.availability import exact_replay_commands
+from anthill.host.availability import exact_replay_commands, topology_query_stamp
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.topology_commit import commit_topology_removals
 from anthill.network.selectors import observation_target
@@ -72,7 +72,6 @@ from anthill.contracts.errors import (
 from anthill.contracts.verification import RequestDiscoveryAction, VerificationAssignment
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream
-from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
 from anthill.contracts.scoping import (
     ScopingGoal,
@@ -93,7 +92,6 @@ from anthill.evidence.ledger import InvalidationKind, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState, evaluate_applicability
 from anthill.network.cli_topology import source_locator
 from anthill.network.gateway import GatekeepingReadGateway
-from anthill.network.path_reconstruction import reconstruct_path
 from anthill.network.raw_outputs import RawOutputError
 from anthill.topology.query import (
     TopologySelection, original_report_proof,
@@ -361,21 +359,19 @@ class _ScopingPass:
             self.seconds,
             availability=self.scoping_availability,
             permits_raw=self.permits_parent_raw,
-            relations=self.relation_projection,
+            relations=self.relation_projection, permits_observation=self.permits_observation,
             raw_role="scoping",
             raw_turn_bytes=self.limits.working_set_bytes,
             access_budget=(self.parent[1].access_budget(self.parent[0], ACCESS_RESOURCES)
                            if self.parent is not None else None),
         )
         if self.child_access is not None:
-            self.child_access.permits_observation = self.permits_observation
             self.child_access.topology_devices = lambda: frozenset(self.boundary_devices)
             self.child_access.replay_commands = lambda device: (
                 exact_replay_commands(session, self.runner.probe_gw, device, self.permits_catalog_request)
             )
-            self.child_access.path_query = self.query_path
-            self.child_access.topology_query_stamp = lambda: self.runner.projector.topology_query_stamp(
-                self.child_access, self.permits_observation,
+            self.child_access.topology_query_stamp = lambda: topology_query_stamp(
+                session, self.child_access, self.permits_observation,
             )
         self.initial_topology = session.network_context.fingerprints()
         self.topology_refs: set[str] = set()
@@ -1513,12 +1509,6 @@ class _ScopingPass:
             return True
         assert self.permits_parent_observation is not None
         return self.permits_parent_observation(row)
-
-    def query_path(self, requested: PathQuery) -> PathResult:
-        return reconstruct_path(
-            requested, self.relation_projection(), self.runner.projector.current_path_evidence,
-            deadline=monotonic() + max(0, self.seconds()),
-        ).model_copy(update={"case_revision": self.runner.session.case.revision})
 
     def relation_projection(self) -> TopologySelection:
         return self.runner.projector.structural_projection(

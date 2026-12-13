@@ -78,7 +78,7 @@ def require_report_disclosure_sources(
         for key, version, original_only in proof.topology:
             if original_only:
                 if topology_basis is None:
-                    projector = getattr(recipient, "read_relation_projection", None) or getattr(
+                    projector = getattr(recipient, "structural_projection", None) or getattr(
                         recipient, "verifier_relations", None,
                     )
                     if projector is None:

@@ -1451,7 +1451,7 @@ class TurnAdmissionService:
         session = self.session
         authorize_sources = bind_disclosed_sources(
             session, payload, results, permitted=session.permits_relation_source,
-            relations=self.projector.read_relation_projection, access=session.access,
+            relations=self.projector.structural_projection, access=session.access,
             skills=session.skill_state, report_material=self.projector.cognition_material,
             archive_proofs=self.history_archive_proofs,
         )

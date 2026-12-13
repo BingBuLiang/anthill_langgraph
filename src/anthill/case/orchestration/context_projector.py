@@ -2,8 +2,6 @@
 
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from time import monotonic
 
 
 from anthill.communication.messages import ScopingRequestPayload
@@ -42,13 +40,11 @@ from anthill.contracts.errors import (
     DomainError,
     PermissionDenied,
 )
-from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import RecallTarget
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.communication.messages import VerificationReport
 from anthill.contracts.network import READ_CLI
 from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.paths import PathQuery, PathResult
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 from anthill.workbench.projection import project_workbench
@@ -62,7 +58,6 @@ from anthill.contracts.scoping import (
 from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.gateway import GatekeepingReadGateway
-from anthill.network.path_reconstruction import reconstruct_path
 from anthill.topology.query import TopologySelection, select_topology
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 
@@ -127,63 +122,6 @@ class DiagnosisContextProjector:
             invalidations=session.ledger.invalidations,
             raw_material=raw_material or self.topology_sources(permitted, role_access),
         )
-
-    def read_relation_projection(self) -> TopologySelection:
-        return self.structural_projection()
-
-    def topology_query_stamp(
-        self, access: EvidenceAccess, permits: Callable[[ObservationRecord], bool],
-    ) -> tuple | None:
-        """Take a conservative Case-wide stamp without rebuilding the topology projection."""
-        session = self.session
-        case_id = session.case.case_id
-        if session.store is None:
-            return None
-        with session.store.transaction(write=False) as tx:
-            session.require_current_read_context(tx, ())
-            material = tx.material_watermarks(case_id)
-            inventories = tx.inventories(case_id)
-        now = datetime.now(UTC)
-        active_aliases = tuple(
-            (inventory.source_ref, index)
-            for inventory in inventories for index, alias in enumerate(inventory.endpoint_aliases)
-            if (alias.valid_from is None or alias.valid_from <= now)
-            and (alias.valid_until is None or now < alias.valid_until)
-        )
-        archive = session.store.raw_outputs(case_id)
-        sources = []
-        for row in session.committed_observations:
-            if not permits(row):
-                continue
-            stdout = next((ref for ref in row.raw_output_refs if ref.stream == "stdout"), None)
-            raw_allowed = access.permits_raw is None or access.permits_raw(row, "stdout")
-            sources.append((row.observation_id, raw_allowed, archive.archive_stamp(
-                stdout.digest, stdout.captured_bytes,
-            ) if stdout is not None else None))
-        return (session.scope, session.network_context.fingerprints(), material, inventories, active_aliases,
-                tuple(sources), tuple(event["payload"]["receipt_id"] for event in session.trace.events
-                                      if event["kind"] == "evidence_window_delivered"))
-
-    def query_path(
-        self,
-        requested: PathQuery,
-        *,
-        seconds: float,
-    ) -> PathResult:
-        session = self.session
-        deadline = monotonic() + max(0, seconds)
-        projection = self.read_relation_projection()
-        return reconstruct_path(
-            requested,
-            projection,
-            self.current_path_evidence,
-            deadline=deadline,
-        ).model_copy(update={"case_revision": session.case.revision})
-
-    def current_path_evidence(self, ref: str) -> EvidenceRecord | None:
-        session = self.session
-        record = session.ledger.get(ref)
-        return record if record is not None and not session.ledger.invalidations(ref) else None
 
     def current_epistemic(self) -> EpistemicStateSummary:
         summary = self.session.epistemic.summary()

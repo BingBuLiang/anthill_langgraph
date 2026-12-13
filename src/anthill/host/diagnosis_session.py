@@ -3,7 +3,6 @@
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from time import monotonic
-from typing import Protocol
 
 from pydantic import JsonValue
 
@@ -56,7 +55,6 @@ from anthill.communication.messages import (
 )
 from anthill.contracts.network import ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream
-from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
@@ -68,15 +66,7 @@ from anthill.network.capabilities import (
 from anthill.topology.pool import TopologyPool
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 from anthill.topology.query import TopologySelection
-
-
-class _QueryPath(Protocol):
-    def __call__(
-        self,
-        requested: PathQuery,
-        *,
-        seconds: float,
-    ) -> PathResult: ...
+from anthill.topology.inspection import query_path
 
 
 @dataclass
@@ -191,11 +181,10 @@ class DiagnosisSession:
         access_budget: BudgetLedger | None = None,
         raw_role: str = "general",
         raw_turn_bytes: int | None = None,
-        permits_observation: Callable[[ObservationRecord], bool] | None = None,
+        permits_observation: Callable[[ObservationRecord], bool],
         permits_raw: Callable[[ObservationRecord, OutputStream], bool] | None = None,
         availability: Callable[[BudgetResource], int | float | None] | None = None,
-        relations: Callable[[], TopologySelection] | None = None,
-        query_path: _QueryPath | None = None,
+        relations: Callable[[], TopologySelection],
         observation_is_fresh: Callable[[ObservationRecord], bool] | None = None,
         project_route_captures: bool = False,
     ) -> EvidenceAccess | None:
@@ -221,11 +210,10 @@ class DiagnosisSession:
             principal_confirmed_coverage=self.principal_coverage.setdefault(
                 coverage_principal(actor), {},
             ),
-            relations=relations if permits_observation is None else None,
-            path_query=(
-                (lambda requested: query_path(requested, seconds=seconds()))
-                if permits_observation is None and query_path is not None
-                else None
+            relations=relations,
+            path_query=lambda requested: query_path(
+                requested, relations=relations, ledger=self.ledger,
+                seconds=seconds(), case_revision=self.case.revision,
             ),
         )
 

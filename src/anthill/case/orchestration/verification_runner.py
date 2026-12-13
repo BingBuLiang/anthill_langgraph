@@ -6,7 +6,6 @@ from datetime import UTC, datetime
 from ipaddress import ip_address
 from re import Match, sub
 from sqlite3 import Error as SQLiteError
-from time import monotonic
 from typing import Literal, cast
 
 
@@ -27,7 +26,7 @@ from anthill.host.diagnosis_read import (
 from anthill.host.history_authority import bind_disclosed_sources, require_shareable_report_wire
 from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.case.orchestration.scoping_runner import ScopingRunner
-from anthill.host.availability import exact_replay_commands
+from anthill.host.availability import exact_replay_commands, topology_query_stamp
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.verification_host import IssueVerification, VerificationHost
 from anthill.evidence.read_reuse import diagnosis_read_key
@@ -86,7 +85,6 @@ from anthill.contracts.verification import (
 from anthill.communication.messages import VerificationReport
 from anthill.contracts.network import READ_CLI, ReadRequest
 from anthill.contracts.observations import ObservationRecord, OutputStream, observation_fresh
-from anthill.contracts.paths import PathQuery, PathResult
 from anthill.contracts.scopes import InvestigationTarget
 from anthill.topology.versions import project_topology_material
 from anthill.host.structured import StructuredModel
@@ -99,7 +97,6 @@ from anthill.network.capabilities import (
     READ_BGP_ROUTE,
 )
 from anthill.network.gateway import GatekeepingReadGateway
-from anthill.network.path_reconstruction import reconstruct_path
 from anthill.topology.query import TopologySelection
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 
@@ -417,7 +414,7 @@ class _VerificationAssignmentSession:
         self.verifier_access = session.local_access(
             self.verifier_actor,
             self.verifier_seconds,
-            raw_role="verifier",
+            raw_role="verifier", relations=self.verifier_relations,
             access_budget=self.host.access_budget(self.assignment, ACCESS_RESOURCES)
             if session.store
             else None,
@@ -465,16 +462,14 @@ class _VerificationAssignmentSession:
 
         if self.verifier_access is not None:
             self.verifier_access.topology_devices = lambda: self.assignment.granted_scope.devices
-            self.verifier_access.path_query = lambda goal: self.verifier_path(goal)
             self.verifier_access.replay_commands = lambda device: (
                 exact_replay_commands(
                     session, self.runner.probe_gw, device,
                     lambda request: self.host.permits_observation(self.assignment, request),
                 )
             )
-            self.verifier_access.relations = self.verifier_relations
-            self.verifier_access.topology_query_stamp = lambda: self.runner.projector.topology_query_stamp(
-                self.verifier_access, lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
+            self.verifier_access.topology_query_stamp = lambda: topology_query_stamp(
+                session, self.verifier_access, lambda row: self.permits_observation(row) and self.observation_is_fresh(row),
             )
         planner = ModelVerificationPlanner(
             self.runner.model,
@@ -1341,13 +1336,6 @@ class _VerificationAssignmentSession:
         if "context" in payload:
             self.delegation_disclosures.append(validate)
         return validate
-
-    def verifier_path(self, goal: PathQuery) -> PathResult:
-        return reconstruct_path(
-            goal, self.verifier_relations(),
-            self.runner.projector.current_path_evidence,
-            deadline=monotonic() + max(0, self.verifier_seconds()),
-        ).model_copy(update={"case_revision": self.runner.session.case.revision})
 
     def verifier_relations(
         self, *, raw_material: Callable[[str], str | None] | None = None,

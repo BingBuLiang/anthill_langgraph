@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from pydantic import JsonValue
@@ -10,10 +11,12 @@ from pydantic import JsonValue
 from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.contracts.observations import ObservationRecord
 from anthill.host.budget import BudgetLedger, protected_resources
 from anthill.network.gateway import GatekeepingReadGateway
 
 if TYPE_CHECKING:
+    from anthill.case.evidence_access import EvidenceAccess
     from anthill.host.diagnosis_session import DiagnosisSession
 
 
@@ -77,3 +80,36 @@ def verification_calls(budget: BudgetLedger) -> int:
         protected_resources(budget, purpose).get(BudgetResource.LLM_CALL, 0)
         for purpose in ("verification", "settlement")
     )
+
+
+def topology_query_stamp(
+    session: DiagnosisSession, access: EvidenceAccess, permits: Callable[[ObservationRecord], bool],
+) -> tuple | None:
+    """Take a conservative Case-wide stamp without rebuilding the topology projection."""
+    case_id = session.case.case_id
+    if session.store is None:
+        return None
+    with session.store.transaction(write=False) as tx:
+        session.require_current_read_context(tx, ())
+        material = tx.material_watermarks(case_id)
+        inventories = tx.inventories(case_id)
+    now = datetime.now(UTC)
+    active_aliases = tuple(
+        (inventory.source_ref, index)
+        for inventory in inventories for index, alias in enumerate(inventory.endpoint_aliases)
+        if (alias.valid_from is None or alias.valid_from <= now)
+        and (alias.valid_until is None or now < alias.valid_until)
+    )
+    archive = session.store.raw_outputs(case_id)
+    sources = []
+    for row in session.committed_observations:
+        if not permits(row):
+            continue
+        stdout = next((ref for ref in row.raw_output_refs if ref.stream == "stdout"), None)
+        raw_allowed = access.permits_raw is None or access.permits_raw(row, "stdout")
+        sources.append((row.observation_id, raw_allowed, archive.archive_stamp(
+            stdout.digest, stdout.captured_bytes,
+        ) if stdout is not None else None))
+    return (session.scope, session.network_context.fingerprints(), material, inventories, active_aliases,
+            tuple(sources), tuple(event["payload"]["receipt_id"] for event in session.trace.events
+                                  if event["kind"] == "evidence_window_delivered"))

@@ -1,7 +1,7 @@
 """Execute the initial scoping call and the registered diagnosis role."""
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.host.availability import exact_replay_commands
+from anthill.host.availability import exact_replay_commands, topology_query_stamp
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.case.orchestration.verification_runner import VerificationRunner
@@ -76,15 +76,14 @@ async def execute_diagnosis(
         assert session.general_endpoint is not None
         session.access = session.local_access(
             session.general_actor, session.read_seconds, raw_role="general",
-            relations=projector.read_relation_projection, query_path=projector.query_path,
+            relations=projector.structural_projection, permits_observation=session.permits_relation_source,
         )
         if session.access is not None:
             session.access.topology_devices = session.readable_devices
             session.access.replay_commands = lambda device: exact_replay_commands(session, probe_gw, device)
-            session.access.permits_observation = session.permits_relation_source
             session.access.recall_rows = projector.recall_rows
-            session.access.topology_query_stamp = lambda: projector.topology_query_stamp(
-                session.access, session.permits_relation_source,
+            session.access.topology_query_stamp = lambda: topology_query_stamp(
+                session, session.access, session.permits_relation_source,
             )
         actions = DiagnosisActionExecutor(session)
         verification = VerificationRunner(

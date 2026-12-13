@@ -3,17 +3,25 @@
 from collections.abc import Callable
 from json import dumps
 from re import fullmatch
+from time import monotonic
 
 from pydantic import JsonValue
 
 from anthill.contracts.enums import ObjectType
 from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.contracts.evidence import EvidenceRecord
 from anthill.contracts.evidence_access import QueryTopologyAction
 from anthill.contracts.paths import PathQuery, PathResult
+from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.references import ReferenceIssue
+from anthill.network.path_reconstruction import reconstruct_path
 from anthill.reasoning.versions import bind_delivered_version
 from anthill.topology.query import TopologySelection, object_within_devices
-from anthill.topology.versions import present_topology_versions, project_topology_material, topology_version
+from anthill.topology.versions import (
+    present_topology_versions,
+    project_topology_material,
+    topology_version,
+)
 
 
 def inspect_topology(
@@ -220,3 +228,19 @@ def topology_content_keys(details: dict) -> set[tuple]:
             )) for chain in result.paths
         ), tuple((gap.reason, gap.frontier.model_dump_json()) for gap in result.gaps)))
     return keys
+
+
+def query_path(
+    requested: PathQuery, *, relations: Callable[[], TopologySelection],
+    ledger: InMemoryEvidenceLedger, seconds: float, case_revision: int,
+) -> PathResult:
+    """Bind the current role's selection and case deadline to the existing path query."""
+    deadline = monotonic() + max(0, seconds)
+
+    def current_evidence(ref: str) -> EvidenceRecord | None:
+        record = ledger.get(ref)
+        return record if record is not None and not ledger.invalidations(ref) else None
+
+    return reconstruct_path(
+        requested, relations(), current_evidence, deadline=deadline,
+    ).model_copy(update={"case_revision": case_revision})
