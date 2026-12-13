@@ -11,7 +11,8 @@ from anthill.contracts.enums import ObservationStatus
 from anthill.contracts.errors import UnsupportedCapability
 from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
 from anthill.contracts.observations import ObservationRecord
-from anthill.evidence.ledger import source_observation_ids
+from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
+from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 from anthill.network.capabilities import CapabilityRegistry, ReadCapability
 from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
@@ -138,3 +139,46 @@ def context_material_visibility(
         )
 
     return context_material_visible
+
+
+def verification_evidence(
+    records: Sequence[EvidenceRecord], rows: Sequence[ObservationRecord], *,
+    epochs: ContextEpochs, fresh: Callable[[ObservationRecord], bool],
+    projection_current: Callable[[EvidenceRecord], bool] | None,
+) -> tuple[EvidenceRecord, ...]:
+    """The caller provides only observations admitted under the current assignment."""
+    observations = {
+        row.observation_id for row in rows if row.status is ObservationStatus.SUCCEEDED and fresh(row)
+    }
+    return tuple(
+        row for row in records
+        if row.observation_id in observations and _epoch_match(row.version, epochs) is not EpochMatch.MISMATCH
+        and (row.fact.get("kind") not in ROUTE_PROJECTION_KINDS
+             or projection_current is not None and projection_current(row))
+    )
+
+
+def unavailable_verification_material(
+    ref: str, *, ledger: InMemoryEvidenceLedger, observations: Sequence[ObservationRecord],
+    permits: Callable[[ObservationRecord], bool], fresh: Callable[[ObservationRecord], bool],
+    epochs: ContextEpochs,
+) -> str:
+    evidence = ledger.get(ref)
+    if evidence is None:
+        return "EVIDENCE_NOT_CURRENT"
+    origin = next(
+        (row for row in observations
+         if row.observation_id == evidence.observation_id),
+        None,
+    )
+    if origin is None:
+        return "EVIDENCE_SOURCE_UNAVAILABLE"
+    if not permits(origin):
+        return "EVIDENCE_OUTSIDE_ASSIGNMENT"
+    if (
+        ledger.invalidations(ref) or not fresh(origin)
+        or any(expected and origin.payload.get(name) != expected
+               for name, expected in epochs.model_dump().items())
+    ):
+        return "EVIDENCE_STALE"
+    return "EVIDENCE_PROJECTION_UNAVAILABLE"

@@ -37,6 +37,9 @@ from anthill.network.selectors import observation_grant_target, observation_targ
 from anthill.workbench.cognition import cognition_view
 from anthill.host.cognition import commit_cognition
 from anthill.evidence.references import evidence_pin
+from anthill.evidence.selection import (
+    context_material_visibility, unavailable_verification_material, verification_evidence,
+)
 from anthill.evidence.receipts import (
     delivered_answer_refs, delivered_fact_refs, delivered_lookup_ref, project_foreign_receipts, report_observations, report_receipts,
 )
@@ -624,7 +627,8 @@ class _VerificationAssignmentSession:
         resources = self.host.remaining_budget(self.assignment)
         if resources.get("NETWORK_READ", 0) != 0 and self.executable_read_targets():
             return True
-        records = self.visible_evidence()
+        sources = self.visible_rows()
+        records = self.visible_evidence(sources)
         if any(row.fact.get("kind") not in {"raw_cli", *ROUTE_PROJECTION_KINDS} for row in records):
             return True
         if not self.verifier_access or resources.get("EVIDENCE_ACCESS", 0) == 0:
@@ -636,7 +640,6 @@ class _VerificationAssignmentSession:
             return False
         projection_sources = {row.observation_id for row in records
                               if row.fact.get("kind") in ROUTE_PROJECTION_KINDS}
-        sources = self.visible_rows()
         for row in sources:
             capture = self.verifier_access.route_projection_bytes(row.observation_id)
             scans = 1 if row.observation_id in projection_sources else 2
@@ -912,31 +915,13 @@ class _VerificationAssignmentSession:
         if not self.host.permits_observation(self.assignment, request):
             raise PermissionDenied("OBSERVATION_OUTSIDE_ASSIGNMENT")
 
-    def visible_evidence(self) -> tuple[EvidenceRecord, ...]:
+    def visible_evidence(self, rows: Sequence[ObservationRecord]) -> tuple[EvidenceRecord, ...]:
         session = self.runner.session
-        observations = {
-            row.observation_id
-            for row in self.visible_rows()
-            if row.status is ObservationStatus.SUCCEEDED and self.observation_is_fresh(row)
-        }
-        return tuple(
-            row
-            for row in session.ledger.active_for_case(session.case.case_id)
-            if row.observation_id in observations
-            and (
-                row.version.config_epoch is None
-                or session.epochs.config_epoch is None
-                or row.version.config_epoch == session.epochs.config_epoch
-            )
-            and (
-                row.version.state_epoch is None
-                or session.epochs.state_epoch is None
-                or row.version.state_epoch == session.epochs.state_epoch
-            )
-            and (row.fact.get("kind") not in ROUTE_PROJECTION_KINDS
-                 or self.verifier_access is not None and self.verifier_access.projection_is_current(row))
+        return verification_evidence(
+            session.ledger.active_for_case(session.case.case_id), rows,
+            epochs=session.epochs, fresh=self.observation_is_fresh,
+            projection_current=self.verifier_access.projection_is_current if self.verifier_access else None,
         )
-
 
     def note_verifier_delivery(self, payload: dict, results: tuple[dict, ...], invocation: str) -> None:
         context = payload.get("context", {})
@@ -1103,35 +1088,14 @@ class _VerificationAssignmentSession:
             raw_material=raw_material,
         )
 
-    def unavailable_goal_material(self, ref: str) -> str:
-        session = self.runner.session
-        evidence = session.ledger.get(ref)
-        if evidence is None:
-            return "EVIDENCE_NOT_CURRENT"
-        origin = next(
-            (row for row in session.committed_observations
-             if row.observation_id == evidence.observation_id),
-            None,
-        )
-        if origin is None:
-            return "EVIDENCE_SOURCE_UNAVAILABLE"
-        if not self.permits_observation(origin):
-            return "EVIDENCE_OUTSIDE_ASSIGNMENT"
-        if (
-            session.ledger.invalidations(ref) or not self.observation_is_fresh(origin)
-            or any(expected and origin.payload.get(name) != expected
-                   for name, expected in session.epochs.model_dump().items())
-        ):
-            return "EVIDENCE_STALE"
-        return "EVIDENCE_PROJECTION_UNAVAILABLE"
-
     def verifier_pack(self) -> ContextPack:
         session = self.runner.session
         access = self.verifier_access
         reference_cues = self.reference_cues()
+        visible = self.visible_rows()
         focus, observations, records, material = verification_focus(
             self.request.payload, devices={item.device for item in self.focus}, reference_cues=reference_cues,
-            records=self.visible_evidence(), visible=self.visible_rows(), feedback=self.verifier_feedback,
+            records=self.visible_evidence(visible), visible=visible, feedback=self.verifier_feedback,
             delivered=self.delivered_verifier_evidence,
             received_observations=tuple(row.observation_id for row in access.receipts.values()) if access else (),
             span_observations=tuple(
@@ -1139,7 +1103,7 @@ class _VerificationAssignmentSession:
                 if access and (span := access.visible_span(ref)) is not None
             ),
         )
-        scoped_observations = {row.observation_id for row in observations}
+        scoped_observations = {row.observation_id: row for row in observations}
         catalog, omitted_catalog = self.verifier_skills.catalog()
         slices, omitted_slices = self.verifier_skills.slices(for_model=True)
         feedback = self.verifier_feedback
@@ -1152,13 +1116,6 @@ class _VerificationAssignmentSession:
                 }
             )
         topology_sources = self.verifier_access.topology_sources() if self.verifier_access is not None else None
-
-        def permitted_context_material(ref: str) -> bool:
-            if ref.startswith(("span:", "receipt:")):
-                return topology_sources is not None and topology_sources(ref) in scoped_observations
-            if ref.startswith(("obs:", "observation:")):
-                return ref.removeprefix("observation:") in scoped_observations
-            return material.get(ref) is not None
 
         result = build_context_pack(
             case=session.case,
@@ -1176,7 +1133,9 @@ class _VerificationAssignmentSession:
                 devices=frozenset(focus.object_hints) & self.assignment.granted_scope.devices,
                 raw_material=topology_sources,
             ),
-            permitted_context_material=permitted_context_material,
+            permitted_context_material=context_material_visibility(
+                material, {row.evidence_id for row in records}, session.epochs, scoped_observations, topology_sources,
+            ),
             read_feedback=feedback,
             skill_catalog=catalog,
             omitted_skills=omitted_catalog,
@@ -1210,7 +1169,12 @@ class _VerificationAssignmentSession:
                 "evidence_access_options": verification_options(
                     self.request.payload, records=records, observations=observations, raw_sources=raw_sources,
                     reference_cues=reference_cues, feedback=feedback, permits_raw=self.permits_raw,
-                    unavailable=self.unavailable_goal_material, delivered=self.delivered_verifier_evidence,
+                    unavailable=partial(
+                        unavailable_verification_material, ledger=session.ledger,
+                        observations=session.committed_observations, permits=self.permits_observation,
+                        fresh=self.observation_is_fresh, epochs=session.epochs,
+                    ),
+                    delivered=self.delivered_verifier_evidence,
                     normalized_config_devices=self.assignment.normalized_config_devices,
                     delivered_windows=access.delivered_windows(), remaining=access.remaining(),
                 ) if access else {},
@@ -1286,7 +1250,7 @@ class _VerificationAssignmentSession:
                 admitted = admit_diagnosis_read(
                     case=session.case,
                     proposal=action.request,
-                    visible_evidence_ids={row.evidence_id for row in self.visible_evidence()},
+                    visible_evidence_ids={row.evidence_id for row in self.visible_evidence(self.visible_rows())},
                     hypothesis_refs=self.request.payload.hypothesis_refs,
                     bind_hypothesis_version=self.bind_read_hypothesis_version,
                     budget=None,
