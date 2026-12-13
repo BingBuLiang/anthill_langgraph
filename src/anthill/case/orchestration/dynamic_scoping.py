@@ -17,7 +17,7 @@ from anthill.host.session import RoleSession
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.evidence.references import ReferenceIssue
 from anthill.communication.messages import SCOPING_ROLE, ScopingRequestPayload
-from anthill.contracts.context_pack import ContextPack, EpochMatch
+from anthill.contracts.context_pack import ContextPack
 from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.host import scoping_budget
 from anthill.host.budget import wire_balance
@@ -67,7 +67,8 @@ from anthill.infrastructure.agent_backends.model_debug import (
 )
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES, RawOutputError
-from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
+from anthill.evidence.disclosure import delivered_scoping_facts
+from anthill.topology.versions import delivered_topology_refs
 
 _EVIDENCE_BUDGET_ERRORS = {
     f"{resource.value}_EXHAUSTED": resource
@@ -678,41 +679,12 @@ async def investigate_structure(
                         access.topology_progress(wire.get("topology") or {}, confirm=True)
                         for row in batch:
                             access.delivered(row, invocation)
-                    sent_evidence = {row["evidence_id"]: row["fact"] for row in wire.get("evidence_summary", [])
-                                     if row.get("fact")}
-                    retrieved.update(
-                        row.evidence_id for row in context.evidence_summary
-                        if row.evidence_id in sent_evidence
-                        and row.active and row.epoch_match is EpochMatch.MATCH
-                        and row.fact.get("kind") != "raw_cli"
-                        and (row.fact.get("kind") != VRP_TOPOLOGY_FACT
-                             or sent_evidence[row.evidence_id] == row.fact)
-                    )
-                    for sent in batch:
-                        normalized = sent.get("normalized_evidence")
-                        if (
-                            isinstance(normalized, dict) and normalized.get("fact")
-                            and normalized["fact"].get("kind") != "raw_cli"
-                            and sent.get("active") is True and sent.get("epoch_match") == "MATCH"
-                            and (normalized["fact"].get("kind") != VRP_TOPOLOGY_FACT or access is not None
-                                 and access.confirmed_topology_fact(normalized["evidence_id"], normalized["fact"]))
-                        ):
-                            retrieved.add(normalized["evidence_id"])
+                    retrieved.update(delivered_scoping_facts(
+                        context.evidence_summary, wire, batch,
+                        confirmed=(lambda ref, fact: access.confirmed_topology_fact(ref, fact)) if access else None,
+                    ))
                     evidence_delivered(retrieved)
-                    topology_refs = {
-                        item["id"] for group in ("nodes", "edges")
-                        for item in wire.get("topology", {}).get(group, ()) if "id" in item
-                    }
-                    for item in batch:
-                        for group in ("nodes", "edges", "devices"):
-                            topology_refs.update(
-                                row["id"] for row in item.get(group, ()) if "id" in row
-                            )
-                        for key in ("node", "edge"):
-                            row = item.get(key)
-                            if isinstance(row, dict) and "id" in row:
-                                topology_refs.add(row["id"])
-                    topology_delivered(topology_refs)
+                    topology_delivered(delivered_topology_refs(wire.get("topology", {}), batch))
                     sent_knowledge = {
                         knowledge_refs[key] for item in wire.get("knowledge_slices", ())
                         if (key := (item["skill_id"], item["section_id"], item["content_digest"]))

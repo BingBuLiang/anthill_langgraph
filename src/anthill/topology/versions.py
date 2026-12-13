@@ -1,6 +1,6 @@
 """Stable topology versions and their delivery records."""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from hashlib import sha256
 from json import dumps, loads
 
@@ -97,3 +97,21 @@ def project_topology_material(view: dict, *, compact: bool = True) -> None:
             row["source_validation"] = scoped
         if any("UNQUALIFIED_IDENTITY_CONFLICT" in source.get("reasons", ()) for source in sources):
             row["source_limits"] = ["UNQUALIFIED_IDENTITY_CONFLICT"]
+
+
+def delivered_topology_refs(view: dict, batch: Iterable[dict]) -> set[str]:
+    """Record actual model-visible references, not the full topology pool."""
+    topology_refs = {
+        item["id"] for group in ("nodes", "edges")
+        for item in view.get(group, ()) if "id" in item
+    }
+    for item in batch:
+        for group in ("nodes", "edges", "devices"):
+            topology_refs.update(
+                row["id"] for row in item.get(group, ()) if "id" in row
+            )
+        for key in ("node", "edge"):
+            row = item.get(key)
+            if isinstance(row, dict) and "id" in row:
+                topology_refs.add(row["id"])
+    return topology_refs

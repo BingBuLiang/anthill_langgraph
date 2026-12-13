@@ -5,10 +5,12 @@ from hashlib import sha256
 from json import dumps
 from typing import TYPE_CHECKING, Never
 
+from anthill.contracts.context_pack import EpochMatch, EvidenceSummary
 from anthill.contracts.errors import PermissionDenied
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.evidence.ledger import InMemoryEvidenceLedger, InvalidationKind, source_observation_ids
 from anthill.network.raw_outputs import RawOutputError
+from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 if TYPE_CHECKING:
     from anthill.infrastructure.storage.sqlite_store import DomainTransaction
@@ -193,3 +195,31 @@ def verify_report_disclosures(
             read_capture(digest, length)
         elif digest != sha256(b"").hexdigest():
             deny()
+
+
+def delivered_scoping_facts(
+    summaries: Collection[EvidenceSummary], wire: dict, batch: Collection[dict],
+    *, confirmed: Callable[[str, object], bool] | None,
+) -> set[str]:
+    """Require current structured facts; topology support must match its source."""
+    sent_evidence = {row["evidence_id"]: row["fact"] for row in wire.get("evidence_summary", [])
+                     if row.get("fact")}
+    retrieved = set(
+        row.evidence_id for row in summaries
+        if row.evidence_id in sent_evidence
+        and row.active and row.epoch_match is EpochMatch.MATCH
+        and row.fact.get("kind") != "raw_cli"
+        and (row.fact.get("kind") != VRP_TOPOLOGY_FACT
+             or sent_evidence[row.evidence_id] == row.fact)
+    )
+    for sent in batch:
+        normalized = sent.get("normalized_evidence")
+        if (
+            isinstance(normalized, dict) and normalized.get("fact")
+            and normalized["fact"].get("kind") != "raw_cli"
+            and sent.get("active") is True and sent.get("epoch_match") == "MATCH"
+            and (normalized["fact"].get("kind") != VRP_TOPOLOGY_FACT or confirmed is not None
+                 and confirmed(normalized["evidence_id"], normalized["fact"]))
+        ):
+            retrieved.add(normalized["evidence_id"])
+    return retrieved
