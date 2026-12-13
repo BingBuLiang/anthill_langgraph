@@ -285,3 +285,80 @@ def detached_sources(feedback: dict, *, omit_empty: bool = False) -> dict:
     if sources or not omit_empty:
         result["window_source_refs"] = sources
     return result
+
+
+def initial_disclosure_refs(
+    disclosed_messages: Sequence[dict],
+) -> tuple[set[str], set[str], dict[str, list[dict]], set[tuple[str, str, str]],
+           set[tuple[str, str, str]], set[str]]:
+    """Only Host-authored material in the sent Initial wire is eligible as a source."""
+    observations: set[str] = set()
+    evidence: set[str] = set()
+    topology: dict[str, list[dict]] = {}
+    skills: set[tuple[str, str, str]] = set()
+    raw: set[tuple[str, str, str]] = set()
+    path_sources: set[str] = set()
+
+    def scan(obj: object, structure: bool = False) -> None:
+        if isinstance(obj, list):
+            for member in obj:
+                scan(member, structure)
+        elif isinstance(obj, dict):
+            if isinstance(ref := obj.get("observation_id"), str):
+                observations.add(ref)
+                for row in (obj, *obj.get("raw_output_refs", ())):
+                    digest = row.get("blob_digest", row.get("digest"))
+                    if isinstance(digest, str) and row.get("stream") in ("stdout", "stderr"):
+                        raw.add((ref, row["stream"], digest))
+            if isinstance(ref := obj.get("evidence_id"), str) and obj.get("fact"):
+                evidence.add(ref)
+            if isinstance(ref := obj.get("id"), str) and structure:
+                topology.setdefault(ref, []).append(obj)
+            if obj.get("outcome") in ("WRITTEN", "ALREADY_EXISTS", "PARTIAL") and isinstance(obj.get("index"), int):
+                for ref in obj.get("refs", ()):
+                    if isinstance(ref, str) and ref.startswith(("topology:node:", "topology:edge:")):
+                        topology.setdefault(ref, [])
+            if obj.get("operation") == "query_topology" and isinstance(path := obj.get("path_result"), dict):
+                # Gap references are not positive support. Bind the
+                # actual committed sources asserted by disclosed hops.
+                related = path.get("related_route_segments", ())
+                for segment in related:
+                    predecessor = segment["after_report_ref"]
+                    topology.setdefault(predecessor, [])
+                    for ref in segment["ingress_binding_refs"]:
+                        topology.setdefault(ref, []).append({
+                            "resolves": predecessor, "target_object": segment["ingress_endpoint"],
+                        })
+                for candidate in (
+                    *path.get("route_candidates", ()), *(segment["candidate"] for segment in related),
+                ):
+                    report = topology.setdefault(candidate["report_ref"], [])
+                    if candidate["resolution"] == "RESOLVED":
+                        report.append({
+                            "reported_target": candidate["report"],
+                            "target_object": candidate["resolved_endpoint"],
+                            "binding_refs": candidate["binding_refs"],
+                        })
+                    for ref in candidate.get("binding_refs", ()):
+                        topology.setdefault(ref, [])
+                    observations.update(candidate.get("observation_refs", ()))
+                for candidate in path.get("paths", ()):
+                    for hop in candidate.get("hops", ()):
+                        path_sources.update(
+                            ref for field in ("material_refs", "observation_refs",
+                                              "evidence_refs", "span_refs", "alias_refs")
+                            for ref in hop.get(field, ())
+                        )
+            if all(isinstance(obj.get(key), str)
+                   for key in ("skill_id", "section_id", "content_digest")):
+                skills.add((obj["skill_id"], obj["section_id"], obj["content_digest"]))
+            for key, value in obj.items():
+                if key != "text":
+                    scan(value, structure or key in {"topology", "committed_parser_updates"}
+                         or obj.get("operation") == "query_topology" and key in {
+                             "node", "edge", "nodes", "edges", "devices", "references"
+                         })
+
+    for message in disclosed_messages:
+        scan(message)
+    return observations, evidence, topology, skills, raw, path_sources
