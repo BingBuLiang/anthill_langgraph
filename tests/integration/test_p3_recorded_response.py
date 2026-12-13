@@ -16,7 +16,7 @@ import pytest
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.budget import BudgetLedger
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace, recover_diagnosis_trace
-from anthill.case.evidence_access import EvidenceAccess
+from anthill.host.evidence_execution import EvidenceAccess
 from anthill.evidence.receipts import Receipt
 from anthill.host import report_authority
 from anthill.contracts.errors import ContractViolation

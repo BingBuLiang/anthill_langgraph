@@ -32,7 +32,7 @@ from anthill.topology.query import TopologySelection, original_report_proof
 
 if TYPE_CHECKING:
     from anthill.host.context_projector import DiagnosisContextProjector
-    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.host.evidence_execution import EvidenceAccess
 
 
 def require_shareable_report_wire(

@@ -266,7 +266,7 @@ async def test_scp_claim_can_raise_complete_request_cost_without_becoming_an_evi
 
 
 async def test_report_restores_context_beyond_cited_tail_to_gda(s5, tmp_path, monkeypatch):
-    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.host.evidence_execution import EvidenceAccess
 
     fixture = make_fixture(s5, 0)
     key = next(key for key in fixture.replies if key[1] == MATERIAL)

@@ -1,4 +1,4 @@
-"""Bounded, shared access to committed Case material for one Agent invocation."""
+"""Authorize Evidence tools and settle dispatches against the actual receiver and budget."""
 
 import sys
 from collections.abc import Callable, Collection, Mapping
@@ -42,7 +42,7 @@ from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
 from anthill.workbench.working_set import WorkingSet, settlement_restore_options
 from anthill.workbench.recall import recall_page
 from anthill.evidence.coverage import range_gaps
-from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id, window_key
+from anthill.evidence.receipts import raw_window_bytes, Receipt, _substantive_text, retained_span_id, window_key
 from anthill.network.raw_outputs import (
     MAX_WINDOW_BYTES,
 )
@@ -56,16 +56,8 @@ ROLE_RAW_TURN_BYTES: dict[str, int | None] = dict.fromkeys(("scoping", "general"
 
 def coverage_principal(actor: str) -> str:
     """Stable first-delivery principal: role, or one HVA Assignment."""
-    if actor.startswith("assignment:"):
-        return actor
-    if actor.startswith("diagnosis.general"):
-        return "diagnosis:general"
-    if actor.startswith("diagnosis.scoping"):
-        return actor
-    parts = actor.split(":")
-    if len(parts) >= 2 and parts[0] == "diagnosis":
-        return f"{parts[0]}:{parts[1]}"
-    return actor
+    return "diagnosis:general" if actor.startswith("diagnosis.general:") else actor
+
 
 _TEXT_OPERATIONS = {"search", "restore"}
 _REUSABLE_TOPOLOGY_MODES = {
@@ -122,13 +114,8 @@ class EvidenceAccess(AuthorizedEvidence):
         self._feedback_epoch: tuple[str, tuple[object, ...]] | None = None
 
     @staticmethod
-    def raw_bytes(feedback: dict | None) -> int:
-        return sum(len(window["text"].encode()) for window in (feedback or {}).get("windows", ())
-                   if isinstance(window.get("text"), str))
-
-    @staticmethod
     def projection_bytes(feedback: dict | None) -> int:
-        return EvidenceAccess.raw_bytes(feedback) + (
+        return raw_window_bytes(feedback) + (
             EvidenceAccess._projection_size(feedback)
             if feedback and EvidenceAccess._projected_feedback(feedback) is not None else 0
         )
@@ -208,7 +195,7 @@ class EvidenceAccess(AuthorizedEvidence):
         self, windows: list[dict], *, feedbacks: Collection[dict] = (),
     ) -> tuple[int, int, int, int]:
         """Split send bytes, already-confirmed overlap, and first-delivery debit."""
-        raw_bytes = self.raw_bytes({"windows": windows})
+        raw_bytes = raw_window_bytes({"windows": windows})
         reprojected = 0
         unconfirmed = 0
         coverage: dict[tuple, list[tuple[int, int, str]]] = {}
@@ -466,7 +453,7 @@ class EvidenceAccess(AuthorizedEvidence):
             )
             if code is None:
                 code = (
-                    "WORKING_SET_CAPACITY" if self.raw_bytes({"windows": windows}) >= self.raw_turn_bytes
+                    "WORKING_SET_CAPACITY" if raw_window_bytes({"windows": windows}) >= self.raw_turn_bytes
                     else preparation_code or "RAW_RANGE_NOT_PRESENTED"
                 )
         elif incomplete:

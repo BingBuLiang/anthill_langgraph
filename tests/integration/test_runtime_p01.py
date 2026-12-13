@@ -362,7 +362,7 @@ async def test_t6_native_gda_revises_from_material_counterfactual(tmp_path, monk
 
 @pytest.mark.parametrize("truncate", [False, True])
 async def test_gda_sdk_handoff_earns_its_own_receipt(tmp_path, monkeypatch, truncate):
-    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.host.evidence_execution import EvidenceAccess
     prepared = []
     original = EvidenceAccess.prepare_handoff
 

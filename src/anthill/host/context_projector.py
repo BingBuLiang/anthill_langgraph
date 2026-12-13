@@ -59,7 +59,7 @@ from anthill.workbench.projection import project_workbench
 from anthill.workbench.scoping import projected_handoff
 
 if TYPE_CHECKING:
-    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.host.evidence_execution import EvidenceAccess
 
 
 @dataclass

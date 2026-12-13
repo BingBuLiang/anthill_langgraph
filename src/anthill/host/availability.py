@@ -16,7 +16,7 @@ from anthill.host.budget import BudgetLedger, protected_resources
 from anthill.network.gateway import GatekeepingReadGateway
 
 if TYPE_CHECKING:
-    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.host.evidence_execution import EvidenceAccess
     from anthill.host.diagnosis_session import DiagnosisSession
 
 

@@ -11,7 +11,7 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 from gda_fixtures import sdk_feedback
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
+from anthill.host.evidence_execution import ROLE_RAW_TURN_BYTES
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.contracts.enums import BudgetResource, CaseStatus
 from anthill.communication.delivery import project_report_audit_events

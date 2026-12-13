@@ -841,7 +841,7 @@ async def test_handoff_model_failure_does_not_register_delivery(tmp_path, monkey
 async def test_handoff_rejects_evidence_changed_before_dispatch(tmp_path, monkeypatch, fake_docker):
     import sqlite3
 
-    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.host.evidence_execution import EvidenceAccess
     from anthill.host.exceptions import ModelCallFailed
 
     original = EvidenceAccess.revalidate_detached

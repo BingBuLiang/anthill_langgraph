@@ -70,7 +70,7 @@ from anthill.evidence.disclosure import delivered_scoping_facts
 from anthill.topology.versions import delivered_topology_refs
 
 if TYPE_CHECKING:
-    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.host.evidence_execution import EvidenceAccess
 
 _EVIDENCE_BUDGET_ERRORS = {
     f"{resource.value}_EXHAUSTED": resource

@@ -11,7 +11,7 @@ from anthill.host.session import RoleSession
 from anthill.host.budget import BudgetLedger
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.reasoning.epistemic_history import KnowledgeProjection
-from anthill.case.evidence_access import EvidenceAccess, ROLE_RAW_TURN_BYTES, coverage_principal
+from anthill.host.evidence_execution import EvidenceAccess, ROLE_RAW_TURN_BYTES, coverage_principal
 from anthill.network.inventory import AttestedInventory
 from anthill.host.diagnosis_read import (
     AdmittedDiagnosisRead,

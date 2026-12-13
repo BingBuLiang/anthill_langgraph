@@ -9,7 +9,7 @@ import pytest
 from anthill.workbench import working_set
 from anthill.host.budget import BudgetLedger
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.case.evidence_access import EvidenceAccess
+from anthill.host.evidence_execution import EvidenceAccess
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.topology_commit import commit_structural_assertion

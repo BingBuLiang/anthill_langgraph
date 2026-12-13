@@ -12,7 +12,7 @@ from anthill.evidence.coverage import unread_handoffs
 from anthill.workbench import working_set
 from anthill.host.budget import BudgetLedger
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.case.evidence_access import EvidenceAccess, coverage_principal
+from anthill.host.evidence_execution import EvidenceAccess, coverage_principal
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.evidence.references import ReferenceIssue
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
@@ -958,6 +958,8 @@ def _dispatched(session, invocation):
 
 
 def test_coverage_principal_is_role_or_assignment():
+    assert coverage_principal("diagnosis.generalized:one") != coverage_principal("diagnosis.general:one")
+    assert coverage_principal("diagnosis:general:one") != coverage_principal("diagnosis:general:two")
     assert coverage_principal("diagnosis.general:aaaa") == "diagnosis:general"
     assert coverage_principal("diagnosis.general:bbbb") == "diagnosis:general"
     assert coverage_principal("assignment:one") != coverage_principal("assignment:two")

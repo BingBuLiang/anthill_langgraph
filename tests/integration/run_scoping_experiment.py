@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import run_ctbench as runner
 
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
+from anthill.host.evidence_execution import ROLE_RAW_TURN_BYTES
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.enums import BudgetResource as Resource
 from anthill.ctbench import CTBenchCase

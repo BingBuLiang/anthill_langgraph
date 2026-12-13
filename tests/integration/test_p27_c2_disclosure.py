@@ -8,7 +8,7 @@ from native_tool_fixture import stored_material
 import pytest
 import test_runtime_p01 as runtime
 from anthill.workbench.projection import material_ranges
-from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
+from anthill.host.evidence_execution import ROLE_RAW_TURN_BYTES
 from anthill.host.verification import VerificationRunner
 from anthill.communication.delivery import committed_report
 from anthill.host.diagnosis_session import DiagnosisSession

@@ -124,7 +124,7 @@ async def test_changed_archive_blocks_location_only_feedback_before_final_http(
     tmp_path, monkeypatch
 ):
     """A changed file of the same size cannot leak a previously verified locator."""
-    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.host.evidence_execution import EvidenceAccess
 
     monkeypatch.setattr(runtime, "LabEnvironment", lambda **_: _environment({SEED: FIRST}))
     requests = []

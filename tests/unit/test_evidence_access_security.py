@@ -26,7 +26,7 @@ import pytest
 from anthill.host.budget import BudgetLedger
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.enums import BudgetResource
-from anthill.case.evidence_access import EvidenceAccess
+from anthill.host.evidence_execution import EvidenceAccess
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract

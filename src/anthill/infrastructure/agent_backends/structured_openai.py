@@ -17,7 +17,7 @@ from pydantic_core import to_json
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.budget import BudgetLedger, wire_balance
-from anthill.case.evidence_access import EvidenceAccess
+from anthill.evidence.receipts import raw_window_bytes
 from anthill.contracts.enums import BudgetResource
 from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed
 from anthill.host.native_tools import (
@@ -842,7 +842,7 @@ def _wire_material_sizes(payloads: tuple[dict, ...]) -> tuple[int, int]:
     ]
     from anthill.workbench.projection import material_ranges
 
-    raw_bytes = sum(EvidenceAccess.raw_bytes(row) for row in evidence_feedback)
+    raw_bytes = sum(raw_window_bytes(row) for row in evidence_feedback)
     raw_bytes += sum(len(r["text"].encode()) for p in payloads for r in material_ranges(p))
     return sum(len(to_json(row)) for row in evidence_feedback), raw_bytes
 

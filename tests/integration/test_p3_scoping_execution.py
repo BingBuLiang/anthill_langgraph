@@ -12,7 +12,7 @@ import test_runtime_p01 as runtime
 from gda_fixtures import sdk_feedback
 
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.case.evidence_access import EvidenceAccess
+from anthill.host.evidence_execution import EvidenceAccess
 from anthill.workbench.working_set import WorkingSet
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase

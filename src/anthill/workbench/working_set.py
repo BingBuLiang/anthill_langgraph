@@ -18,7 +18,7 @@ from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_
 from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
 
 if TYPE_CHECKING:
-    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.host.evidence_execution import EvidenceAccess
 
 RECENT_EXPLORATION_DECISIONS = 3
 

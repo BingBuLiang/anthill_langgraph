@@ -45,6 +45,11 @@ class Receipt:
         }
 
 
+def raw_window_bytes(feedback: dict | None) -> int:
+    return sum(len(window["text"].encode()) for window in (feedback or {}).get("windows", ())
+               if isinstance(window.get("text"), str))
+
+
 def retained_span_id(receipt: Receipt) -> str:
     return "span:" + sha256(dumps([
         receipt.case_id, receipt.observation_id, receipt.stream, receipt.blob_digest,

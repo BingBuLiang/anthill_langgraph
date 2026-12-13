@@ -5,7 +5,7 @@ import pytest
 
 from anthill.host.budget import BudgetLedger
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.case.evidence_access import EvidenceAccess
+from anthill.host.evidence_execution import EvidenceAccess
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.evidence.capture import capture_is_exact
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

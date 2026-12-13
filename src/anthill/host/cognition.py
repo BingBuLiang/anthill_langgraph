@@ -25,7 +25,7 @@ from anthill.topology.query import TopologySelection
 from anthill.topology.versions import topology_ref, topology_version
 
 if TYPE_CHECKING:
-    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.host.evidence_execution import EvidenceAccess
 
 
 def cognition_material_pin(

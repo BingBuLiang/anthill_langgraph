@@ -24,7 +24,7 @@ import pytest
 
 from anthill.workbench.projection import material_ranges
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
-from anthill.case.evidence_access import EvidenceAccess
+from anthill.host.evidence_execution import EvidenceAccess
 from anthill.host import history_authority
 from anthill.host.scoping_budget import INITIAL_SCOPING_LIMITS
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

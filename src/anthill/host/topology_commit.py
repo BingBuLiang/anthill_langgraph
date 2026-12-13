@@ -19,7 +19,7 @@ from anthill.topology.removals import stage_topology_removals
 from anthill.topology.structural_assertions import locate_assertion_subjects, stage_structural_assertion
 
 if TYPE_CHECKING:
-    from anthill.case.evidence_access import EvidenceAccess
+    from anthill.host.evidence_execution import EvidenceAccess
     from anthill.host.diagnosis_session import DiagnosisSession
     from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 
