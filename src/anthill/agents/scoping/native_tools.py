@@ -7,14 +7,17 @@ still go through the ordinary Scoping host admission and execution path.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any, cast
+
+from pydantic import ValidationError
 
 from anthill.contracts.base import StrictModel
 from anthill.contracts.evidence_access import QueryTopologyAction
 from anthill.contracts.scoping import (
     ScopingEvidenceRequest,
+    ScopingReturnTrigger,
     ScopingInspectEvidence,
     ScopingLoadSkill,
     ScopingReadCli,
@@ -25,10 +28,13 @@ from anthill.contracts.scoping import (
 )
 from anthill.contracts.topology_update import (
     DirectedRemovals,
+    MAX_STRUCTURAL_ITEM_BYTES,
+    StructuralAssertionOutcome,
     ScopingStructuralAssertions,
     StructuralAssertionArguments,
 )
 from anthill.host.native_tools import (
+    argument_failure,
     base_native_request,
     base_native_tool,
     function_tool,
@@ -56,6 +62,23 @@ class ScopingToolAvailability:
     cli_devices: frozenset[str] | None = None
     relations_available: bool = False
     topology_update_available: bool = True
+
+    @classmethod
+    def from_authorized_operations(
+        cls, operations: Mapping[str, Collection[str]], *,
+        topology_update_available: bool, evidence_available: bool, relations_available: bool,
+    ) -> ScopingToolAvailability:
+        cli_devices = frozenset(name for name, ops in operations.items() if "READ_CLI" in ops)
+        return cls(
+            device_operations={
+                name: frozenset(op for op in ops if op != "READ_CLI")
+                for name, ops in operations.items() if ops
+            },
+            topology_update_available=topology_update_available,
+            cli_available=bool(cli_devices), cli_devices=cli_devices,
+            evidence_available=evidence_available, skills_available=True,
+            relations_available=evidence_available and relations_available,
+        )
 
 
 type ScopingAction = (
@@ -260,3 +283,86 @@ def scoping_native_action(
                 "Choose an authorized operation supported on this device.", stage="HOST_ADMISSION",
             )
     return cast(ScopingAction, action)
+
+
+_ASSERTION_SCHEMA = StructuralAssertionArguments.model_json_schema()
+_ASSERTION_ITEM_SCHEMA = {
+    **_ASSERTION_SCHEMA["properties"]["assertions"]["items"], "$defs": _ASSERTION_SCHEMA["$defs"],
+}
+
+
+def assertion_rejection(index: int, code: str) -> StructuralAssertionOutcome:
+    # Raw exception details can contain private input, a hidden identity or a
+    # filesystem path. Map only a small host-owned vocabulary to the native result.
+    if "ENDPOINT" in code or code.startswith("INVALID_RELATION"):
+        outcome, detail = "INVALID_RELATION", "The supplied material does not establish this relation and its endpoints."
+    elif any(part in code for part in ("AUTHORIZ", "PERMISSION", "SCOPE_MISMATCH", "SOURCE_UNAVAILABLE")):
+        outcome, detail = "SOURCE_NOT_AUTHORIZED", "Use current, delivered material permitted for this subject."
+    elif any(part in code for part in ("AMBIGU", "IDENTITY", "UNKNOWN_DEVICE", "REF_UNAVAILABLE", "SUBJECT")):
+        outcome, detail = "AMBIGUOUS_SUBJECT", "The subject or its scope cannot be uniquely located from the supplied material."
+    elif any(part in code for part in ("UNSUPPORTED", "RESERVED")):
+        outcome, detail = "UNSUPPORTED_REPRESENTATION", "This representation cannot be used for the supplied assertion."
+    else:
+        outcome, detail = "INSUFFICIENT_BASIS", "The cited range does not establish the submitted assertion."
+    return StructuralAssertionOutcome(index=index, outcome=outcome, code=outcome, detail=detail)
+
+
+def invalid_assertion(index: int, error: ValueError) -> StructuralAssertionOutcome:
+    """Use the existing redacted validation vocabulary, never Pydantic input/exception text."""
+    path = f"assertions[{index}]"
+    detail = f"Use valid UTF-8 JSON and keep each assertion within {MAX_STRUCTURAL_ITEM_BYTES} bytes."
+    if isinstance(error, ValidationError):
+        locations = error.errors(include_input=False, include_url=False, include_context=False)
+        if any(
+            len(issue["loc"]) == 3 and issue["loc"][-1:] == ("[key]",)
+            and "attributes" in issue["loc"][:2]
+            for issue in locations
+        ):
+            path += ".attributes.<key>"
+            detail = (
+                "Attribute key: use 1–64 characters, starting with an ASCII letter, followed by "
+                "letters, digits, spaces or underscores. Put addresses "
+                "or prefixes in an attribute value, not in a key."
+            )
+        elif any(issue["loc"] for issue in locations):
+            issues = argument_failure(error, _ASSERTION_ITEM_SCHEMA).detail
+            if issues:
+                field = str(issues[0]["field_path"])
+                if field != "$":
+                    path += f".{field}"
+                detail = issues[0]["message"]
+        elif any(issue["type"] == "value_error" for issue in locations):
+            detail = "Pair each relation with its target. List each attribute and source once."
+    return StructuralAssertionOutcome(
+        index=index, outcome="INVALID_ARGUMENTS", code="INVALID_TOOL_ARGUMENTS",
+        field_path=path[:128], detail=detail.encode()[:512].decode(errors="ignore"),
+    )
+
+
+_FINAL_INTERACTION = (
+    "Investigation has ended. Call handoff once using committed, currently visible knowledge. "
+    "Report gaps and limitations."
+)
+
+_RETURN_REASONS = {
+    "MODEL_BUDGET": "The last available Scoping model call is reserved for handoff.",
+}
+
+
+def return_only_input(trigger: ScopingReturnTrigger, *, directed: bool = False) -> dict:
+    return {
+        "phase": "RETURN_ONLY",
+        "termination": {"trigger": trigger, "reason": _RETURN_REASONS[trigger]},
+        "allowed_actions": ["report" if directed else "handoff"],
+        "remaining_resources_basis": "BEFORE_THIS_REQUEST_CHARGE",
+        "final_instruction": (
+            _FINAL_INTERACTION.replace("handoff", "report") if directed else _FINAL_INTERACTION
+            + " If you cannot cite a supported source, leave that statement out. "
+            "A PARTIAL handoff may report unresolved premises and limitations without sources."
+        ),
+    }
+
+
+def removal_rejected(feedback: dict) -> None:
+    feedback.update(status="REJECTED", knowledge_committed=False,
+                    next_actions="Use current delivered material for a visible item, or report the remaining gap.")
