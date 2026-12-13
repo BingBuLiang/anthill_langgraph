@@ -23,7 +23,7 @@ from anthill.communication.messages import CommunicationSourceProof, Verificatio
 from anthill.contracts.enums import BudgetResource, CaseStatus, ObservationStatus
 from anthill.contracts.errors import DomainError, PermissionDenied
 from anthill.contracts.observations import observation_fresh
-from anthill.evidence.disclosure import verify_disclosed_material
+from anthill.evidence.disclosure import verify_report_disclosures
 from anthill.evidence.report_material import producer_material_status
 from anthill.reasoning.reports import (
     ReportAuthority,
@@ -67,7 +67,7 @@ def require_report_disclosure_sources(
         nonlocal topology_basis
         if proof.inventory and proof.inventory != getattr(session.inventory, "source_ref", None):
             deny()
-        verify_disclosed_material(
+        verify_report_disclosures(
             tx, case_id, records=records, observations=proof.observations, evidence=proof.evidence,
             archives=proof.archives, permit=permit, epochs=session.epochs.model_dump(),
             allow_raw=getattr(session, "allow_model_raw_output", False),

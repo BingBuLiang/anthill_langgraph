@@ -153,7 +153,7 @@ def freeze_disclosed_material(
     )
 
 
-def verify_disclosed_material(
+def verify_report_disclosures(
     tx: "DomainTransaction", case_id: str, *, records: dict, observations: Collection[tuple[str, str]],
     evidence: Collection[tuple[str, str]], archives: Collection[tuple[str, OutputStream, str, int]],
     permit: Callable[[ObservationRecord], bool], epochs: dict, allow_raw: bool,

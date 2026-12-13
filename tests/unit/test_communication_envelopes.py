@@ -16,7 +16,8 @@ from anthill.communication.messages import (
     VerificationRequestPayload, communication_message_id, root_task_ref,
 )
 from anthill.contracts.enums import CaseStatus
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.communication.delivery import verify_source_closure
 
 CASE_ID = "case:communication"
 GDA = AgentEndpoint(role="diagnosis.general")
@@ -220,3 +221,20 @@ async def test_case_sessions_yield_without_permitting_same_role_reentry():
 
     assert await run_agent_turns(general, diagnose) == "complete"
     assert not general.active and not verifier.active
+
+
+
+def test_disclosure_closure_verifies_shared_sources_once_and_denies_gaps_and_cycles():
+    def event(ref, *sources):
+        return {
+            "kind": "verification_report", "payload": {"report_ref": ref},
+            "epistemic_commit": {"communication_sources": {"inventory": ref, "communications": sources}},
+        }
+
+    journal = [event("root", "one", "two"), event("one", "shared"), event("two", "shared")]
+    checked = []
+    verify_source_closure("root", [*journal, event("shared")], lambda proof: checked.append(proof.inventory))
+    assert checked == ["root", "one", "shared", "two"]
+    for incomplete in (journal, [*journal, event("shared", "one")]):
+        with pytest.raises(PermissionDenied, match="VERIFICATION_REPORT_DISCLOSURE_UNPROVEN"):
+            verify_source_closure("root", incomplete, lambda proof: None)
