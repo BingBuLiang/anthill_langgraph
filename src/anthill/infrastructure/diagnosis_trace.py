@@ -10,7 +10,7 @@ from pydantic import JsonValue
 
 from anthill.communication.recovery import recover_verification_tasks
 from anthill.entrypoints.presentation import render_diagnosis_result, render_diagnosis_stop
-from anthill.case.short_references import CaseReferences
+from anthill.evidence.material_names import CaseReferences
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.base import StrictModel
 from anthill.contracts.case import CaseRecord

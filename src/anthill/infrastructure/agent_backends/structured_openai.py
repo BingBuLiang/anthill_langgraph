@@ -22,6 +22,7 @@ from anthill.contracts.enums import BudgetResource
 from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed
 from anthill.host.native_tools import (
     _remove_json_trailing_commas,
+    project_material_arguments,
     validate_tool_history,
 )
 from anthill.host.structured import (
@@ -541,7 +542,7 @@ class OpenAIStructuredModel:
                 # Delivery proofs and native history retain their original identities.
                 wire_messages = messages
                 if active_delivery is not None and tools is not None and names is not None:
-                    wire_messages, active_delivery.resolve_material = names.project(messages)
+                    wire_messages, active_delivery.resolve_material = project_material_arguments(names, messages)
                     if wire_messages != messages and active_delivery.history is not None:
                         active_delivery.bind_short_wire(messages, wire_messages)
                     content = to_json(wire_messages[1:])

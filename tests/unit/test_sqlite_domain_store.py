@@ -282,7 +282,8 @@ def test_conflicting_observation_rolls_back_transaction(store: SQLiteDomainStore
 
 
 def test_material_names_are_case_stable_and_never_recycle(store):
-    from anthill.case.short_references import CaseReferences
+    from anthill.evidence.material_names import CaseReferences
+    from anthill.host.native_tools import project_material_arguments
     from anthill.host.exceptions import ModelCallFailed
 
     def wire(**body):
@@ -292,7 +293,7 @@ def test_material_names_are_case_stable_and_never_recycle(store):
     span = "span:" + "b" * 64
     raw = f"interface E1\n description {span}"
     original = wire(observation_id="obs:1", evidence_ref=span, source_ref="receipt:1", text=raw)
-    short, resolve = first.project(original)
+    short, resolve = project_material_arguments(first, original)
     assert json.loads(short[0]["content"]) == {
         "observation_id": "E1", "evidence_ref": "E2", "source_ref": "E3", "text": raw,
     }
@@ -311,7 +312,7 @@ def test_material_names_are_case_stable_and_never_recycle(store):
     assert history["request"]["observation_ids"][0] == " e001 "
     assert resolve({"basis_refs": ["E3"]})["basis_refs"] == ["receipt:1"]
     reopened = CaseReferences(CASE_ID, SQLiteDomainStore(store.path))
-    projected, resolve = reopened.project(wire(evidence_ref="span:new"))
+    projected, resolve = project_material_arguments(reopened, wire(evidence_ref="span:new"))
     assert json.loads(projected[0]["content"]) == {"evidence_ref": "E4"}
     assert resolve({"grounds": ["E2"]})["grounds"] == [span]
     with pytest.raises(ModelCallFailed) as rejected:
@@ -321,14 +322,15 @@ def test_material_names_are_case_stable_and_never_recycle(store):
     with store.transaction() as tx:
         tx.create(CaseRecord(case_id="case:second", task=tx.get(CASE_ID).task))
     other = CaseReferences("case:second", store)
-    _, resolve = other.project(wire(evidence_ref="span:different"))
+    _, resolve = project_material_arguments(other, wire(evidence_ref="span:different"))
     assert resolve({"evidence": "E1"}) == {"evidence": "span:different"}
     with pytest.raises(ModelCallFailed):
         resolve({"source_refs": ["E2"]})
 
 
 def test_material_preview_and_feedback_stay_with_visible_workbench(store):
-    from anthill.case.short_references import CaseReferences, restore_material_ids
+    from anthill.evidence.material_names import CaseReferences, restore_material_ids
+    from anthill.host.native_tools import project_material_arguments
     from anthill.host.exceptions import ModelCallFailed
 
     names = CaseReferences(CASE_ID, store)
@@ -344,7 +346,7 @@ def test_material_preview_and_feedback_stay_with_visible_workbench(store):
     assistant = {"role": "assistant", "content": "E1", "tool_calls": []}
     wire = [assistant, {"role": "user", "content": json.dumps(body)}]
     preview = names.preview(wire)
-    sent, resolve = names.project(wire)
+    sent, resolve = project_material_arguments(names, wire)
     assert sent == preview and sent[0] == assistant
     projected = json.loads(sent[1]["content"])
     assert projected["feedback"]["material_refs"] == ["E2"]

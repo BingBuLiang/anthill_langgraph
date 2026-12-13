@@ -422,7 +422,7 @@ async def run(
 
 
 def audit(directory, store, case, requests):
-    from anthill.case.short_references import restore_material_ids
+    from anthill.evidence.material_names import restore_material_ids
 
     with store.transaction(write=False) as tx:
         index = tx.material_index(case)

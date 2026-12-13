@@ -285,7 +285,8 @@ def test_q1_handoff_wire_material_roundtrip(run, turn):
     """Only reproject archived inputs. Actual role authorization is tested on fresh Cases."""
     import re
     from pydantic_core import to_json
-    from anthill.case.short_references import CaseReferences, restore_material_ids
+    from anthill.evidence.material_names import CaseReferences, restore_material_ids
+    from anthill.host.native_tools import project_material_arguments
     from test_structural_assertions_k4 import ROOT
 
     sdk = ROOT / ".anthill/ctbench" / run / "sdk"
@@ -295,11 +296,11 @@ def test_q1_handoff_wire_material_roundtrip(run, turn):
     for i in range(1, turn + 1):
         request = json.loads((sdk / f"{i:04d}-request.json").read_bytes())["body"]
         original = request["messages"]
-        projected, resolve = refs.project(original)
+        projected, resolve = project_material_arguments(refs, original)
         for row, sent in zip(original, projected, strict=True):
             if row != sent:
                 assert row["role"] in {"tool", "user"}
-                assert restore_material_ids(json.loads(sent["content"]), refs._originals) == json.loads(row["content"])
+                assert restore_material_ids(json.loads(sent["content"]), refs.index) == json.loads(row["content"])
 
     def contents(batch):
         return to_json([json.loads(row["content"]) for row in batch if row["role"] in {"user", "tool"}])
@@ -312,5 +313,5 @@ def test_q1_handoff_wire_material_roundtrip(run, turn):
         cited = set(re.findall(r"span:[0-9a-f]{64}", call["function"]["arguments"]))
         # The mistyped reference was never shown. Only nine of ten have a name.
         assert len(cited) == 10
-        [unknown] = cited.difference(refs._names)
+        [unknown] = cited.difference(refs.index.values())
         assert resolve({"source_refs": [unknown]})["source_refs"] == [unknown]

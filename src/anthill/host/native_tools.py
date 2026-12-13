@@ -20,7 +20,9 @@ from anthill.contracts.errors import ContractViolation, UnsupportedCapability
 from anthill.contracts.evidence_access import EvidenceAction, QueryTopologyAction
 from anthill.contracts.verification import InspectEvidenceAction
 from anthill.contracts.network import READ_CLI
+from anthill.evidence.material_names import CaseReferences, map_material_refs, short_name
 from anthill.host.exceptions import ModelCallFailed
+from anthill.workbench.projection import material_ranges
 from anthill.host.validation import schema_issue, validation_detail
 
 if TYPE_CHECKING:
@@ -33,6 +35,58 @@ def tool_failure(code: str, path: str, message: str, *, stage: str = "TOOL_PROTO
         f"INVALID_MODEL_OUTPUT: {message}", code=code, stage=stage,
         retryable=True, detail=(issue,),
     )
+
+
+def project_material_arguments(
+    names: CaseReferences, messages: list[dict],
+) -> tuple[list[dict], Callable[[dict], dict]]:
+    """Bind native arguments to this wire; suggest only material in the authorized projection."""
+    projected, candidates = names.shorten(messages, preview=False)
+    # Prefer the latest workbench. Never look up a description outside it.
+
+    descriptions = {}
+    if projected and projected[-1].get("role") == "user":
+        try:
+            current = loads(projected[-1]["content"])
+        except (TypeError, ValueError):
+            current = None
+        if isinstance(current, dict):
+            for row in material_ranges(current):
+                label = " · ".join(str(v) for v in (row.get("device"), row.get("command") or row.get("operation")) if v)
+                for field in ("evidence_ref", "source_ref", "ref"):
+                    if (ref := row.get(field)) in names.index:
+                        candidates[ref] = field
+                        if label:
+                            descriptions[ref] = label[:120]
+
+    def resolve(arguments: dict) -> dict:
+        def expand(key, value):
+            name = short_name(value)
+            if not name:
+                return value
+            if name in names.index:
+                return names.index[name]
+
+            # Suggestions come only from this authorized request, never a Case search.
+            preferred = "ref" if key in {"observation_ids", "reference_cues", "source"} else "evidence_ref"
+            options = sorted(candidates, key=lambda ref: (
+                ref not in descriptions, candidates[ref] != preferred, candidates[ref] != key,
+            ))[:4]
+            hint = " Check visible references: " + ", ".join(options) + "." if options else ""
+            failure = tool_failure(
+                "REFERENCE_NOT_FOUND", key, f"Unknown material reference {name[:24]}." + hint,
+                stage="TOOL_ARGUMENT_VALIDATION",
+            )
+            failure.detail[0].update(submitted=name[:24], candidates=[
+                {"ref": option, "field": candidates[option],
+                 **({"description": descriptions[option]} if option in descriptions else {})}
+                for option in options
+            ])
+            raise failure
+
+        return map_material_refs(arguments, expand)
+
+    return projected, resolve
 
 
 def tool_calls(message: dict) -> list[dict]:
