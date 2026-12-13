@@ -3,6 +3,7 @@
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.availability import exact_replay_commands, topology_query_stamp
 from anthill.host.diagnosis_session import DiagnosisSession
+from anthill.host.recall import recall_general
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.case.orchestration.verification_runner import VerificationRunner
 from anthill.contracts.context_pack import ContextPack
@@ -81,7 +82,10 @@ async def execute_diagnosis(
         if session.access is not None:
             session.access.topology_devices = session.readable_devices
             session.access.replay_commands = lambda device: exact_replay_commands(session, probe_gw, device)
-            session.access.recall_rows = projector.recall_rows
+            session.access.recall_rows = lambda target: recall_general(
+                target, session=session, material=projector.cognition_material,
+                hypothesis_report=projector.hypothesis_report, relations=projector.structural_projection,
+            )
             session.access.topology_query_stamp = lambda: topology_query_stamp(
                 session, session.access, session.permits_relation_source,
             )

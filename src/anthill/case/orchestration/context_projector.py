@@ -17,13 +17,12 @@ from anthill.host.history_authority import require_shareable_report_wire
 from anthill.host.report_authority import (
     assess_reports, pending_report_disclosable, report_disclosable,
 )
-from anthill.reasoning.reports import hypothesis_report_pin, report_is_current
-from anthill.communication.delivery import delivered_report_refs, report_wire
+from anthill.reasoning.reports import hypothesis_report_pin
+from anthill.communication.delivery import delivered_report_refs
 from anthill.evidence.references import ReferenceIssue
-from anthill.topology.versions import present_topology_versions, topology_version
+from anthill.topology.versions import topology_version
 from anthill.reasoning.versions import canonical_ref
 from anthill.workbench.cognition import cognition_view
-from anthill.workbench.history_projection import recalled_interaction
 from anthill.evidence.references import evidence_pin
 from anthill.topology.versions import topology_ref
 from anthill.contracts.context_pack import (
@@ -35,17 +34,14 @@ from anthill.contracts.enums import (
 )
 from anthill.contracts.errors import (
     ContractViolation,
-    DomainError,
     PermissionDenied,
 )
-from anthill.contracts.evidence_access import RecallTarget
 from anthill.contracts.explanation import DiagnosisDecisionInput
 from anthill.communication.messages import VerificationReport
 from anthill.contracts.observations import ObservationRecord
 from anthill.network.raw_outputs import MAX_CAPTURE_BYTES
 from anthill.workbench.general import general_view, project_verification_reports
 from anthill.workbench.projection import project_workbench
-from anthill.topology.versions import project_topology_material
 from anthill.contracts.scopes import InvestigationScope
 from anthill.communication.messages import HandoffEnvelope
 from anthill.contracts.scoping import (
@@ -205,232 +201,6 @@ class DiagnosisContextProjector:
             self.session.epistemic, self.cognition_material, bounded=bounded,
             resolve_report=self.hypothesis_report, recall_index=recall_index,
         )
-
-    def _recall_hypothesis(self, ref: str, version: int | None = None):
-        state = self.session.epistemic
-        row = state.hypothesis(ref) if version is None else state.hypothesis_at(ref, version)
-        if row and all(self.session.case.task.allows_fault_target(device) for device in row.fault_targets):
-            return row
-        return None
-
-    def _recall_producing_batch(self, commit: dict) -> bool:
-        access = self.session.access
-        if access is None:
-            return False
-        return self.session.roles["diagnosis.general"].permits_history_source(access.actor, commit)
-
-    def _recall_claim_permitted(
-        self, claim: str, version: int, *, historical: bool = False,
-    ) -> bool:
-        """Do not reveal a saved Claim body whose original explicit basis cannot be checked."""
-        session = self.session
-        for event in reversed(session.trace.events):
-            if event["kind"] != "cognition_committed":
-                continue
-            payload = event["payload"]
-            if not any(row["ref"] == claim and row["version"] == version for row in payload["claims"]):
-                continue
-            pins = [
-                pin for row in payload["evaluations"]
-                if row["subject"] == {"ref": claim, "version": version}
-                for pin in row["basis"]
-            ]
-            pins += [
-                row["source"] for row in payload["relations"]
-                if row["target"] == {"ref": claim, "version": version}
-            ]
-            if historical and not pins:
-                return self._recall_producing_batch(payload)
-            for pin in pins:
-                # A nested source requires independently current material; do
-                # not use a Claim ID alone to authorize its producer's prose.
-                try:
-                    if self.cognition_material(pin["ref"], "recall") != pin["version"]:
-                        return False
-                except DomainError:
-                    return False
-            return True
-        return False
-
-    def _recall_observation(self, ref: str) -> dict | None:
-        session = self.session
-        row = next(
-            (item for item in session.committed_observations if item.observation_id == ref),
-            None,
-        )
-        if row is None or not session.permits_relation_source(row):
-            return None
-        return {
-            "observation_id": row.observation_id, "device": row.device,
-            "operation": row.operation, "status": row.status.value,
-            "collected_at": row.collected_at.isoformat() if row.collected_at else None,
-            "epoch_match": "CURRENT" if all(
-                row.payload.get(key) == value for key, value in session.epochs.model_dump().items()
-            ) else "HISTORICAL",
-            **({"capture_ref": ref, "restore_with": "look.restore"}
-               if session.access and session.access.archived_stdout_hint(ref, include_incomplete=True)
-               else {}),
-        }
-
-    def _recall_interactions(self, *, invocation: str | None = None, selectors: set[str] | None = None):
-        session = self.session
-        if session.access is None:
-            return
-        role = session.roles["diagnosis.general"]
-        for batch in role.authorized_history(session.access.actor, invocation=invocation):
-            row = recalled_interaction(
-                batch.project(), batch.invocation, explicit=invocation is not None, selectors=selectors,
-                history_arguments=session.trace.material_refs.history_arguments,
-            )
-            if row is not None:
-                yield row
-
-    def recall_rows(self, target: RecallTarget) -> tuple[object, list[dict]]:
-        """Page authorized existing rows; no acquisition, Case writes or delivery grants."""
-        session = self.session
-        ref = target.ref
-        selectors = {ref, canonical_ref(ref)}
-        rows = []
-
-        def put(section: str, value: dict) -> None:
-            rows.append({"section": section, "value": value})
-
-        if target.kind == "observation":
-            if observed := self._recall_observation(ref):
-                put("observations", observed)
-        elif target.kind == "symptom":
-            symptom = next((row for row in session.case.task.goal.symptoms if row.symptom_id == ref), None)
-            if symptom:
-                put("symptoms", symptom.model_dump(mode="json"))
-                hints = {item.casefold() for item in symptom.object_hints}
-                for row in session.committed_observations:
-                    if row.device.casefold() in hints and (observed := self._recall_observation(row.observation_id)):
-                        put("observations", observed)
-                        selectors.update((row.observation_id, row.device))
-        elif target.kind == "structure":
-            projection = self.structural_projection()
-            canonical = canonical_ref(ref)
-            versions = projection.citation_basis()
-            basis = versions.get(canonical)
-            if basis and (canonical == ref or ref == f"{canonical}@{topology_version(basis)}"):
-                selected = [node for node in projection.nodes if node.id == canonical]
-                edges = projection.select_edges(
-                    mode="GET_RELATION_DETAIL", device=None, relation_type=None,
-                    offset=0, edge_ref=canonical,
-                ) if not selected else ()
-                if edges:
-                    endpoints = tuple(item for edge in edges for item in (edge.source_object, edge.target_object))
-                    selected = [node for node in projection.nodes if node.object in endpoints]
-                top = {
-                    "nodes": [row.model_dump(mode="json") for row in selected],
-                    "edges": [row.model_dump(mode="json") for row in edges],
-                }
-                present_topology_versions(top, versions)
-                project_topology_material(top)
-                if top["nodes"] or top["edges"]:
-                    put("structure", top)
-                    for item in (*top["nodes"], *top["edges"]):
-                        selectors.update(item.get("source_captures", ()))
-        elif target.kind == "cognition":
-            self._recall_cognition(target.ref, put)
-        if rows and target.kind != "interaction":
-            for interaction in self._recall_interactions(selectors=selectors):
-                put("interactions", interaction)
-        if target.kind == "interaction":
-            for interaction in self._recall_interactions(invocation=ref):
-                put("interactions", interaction)
-        return session.scope.revision, rows
-
-    def _recall_cognition(self, ref: str, put: Callable[[str, dict], None]) -> None:
-        session = self.session
-        state = session.epistemic
-        canonical = canonical_ref(ref)
-        if ref.startswith("REPORT:"):
-            delivered = delivered_report_refs(session.trace.events)
-            for report in session.completed_reports.values():
-                if report.report_ref == ref and (
-                    self.can_disclose_report(report) if ref in delivered
-                    else pending_report_disclosable(session, report, self.cognition_material)
-                ):
-                    put("verification_reports", {**report_wire(report), "applicable": report_is_current(
-                        report, state, session.scope.revision, session.case.task.revision,
-                        self.cognition_material,
-                    )})
-            return
-        version = None
-        if canonical != ref:
-            suffix = ref.rsplit("@", 1)[1]
-            if not suffix.isdecimal() or len(suffix) > 9:
-                return
-            version = int(suffix)
-        if canonical.startswith("hyp:"):
-            row = self._recall_hypothesis(canonical, version)
-            if row is None:
-                return
-            if row != state.hypothesis(canonical):
-                if version not in session.delivered_cognition_versions.get(canonical, ()):
-                    return
-                producing_commit = next((
-                    event["payload"] for event in reversed(session.trace.events)
-                    if event["kind"] == "cognition_committed"
-                    and event["payload"]["revision"] == row.revision
-                    and row.hypothesis.model_dump(mode="json") in event["payload"]["hypotheses"]
-                ), None)
-                if producing_commit is None or not self._recall_producing_batch(producing_commit):
-                    return
-                put("nodes", {
-                    "kind": "hypothesis", "ref": canonical, "version_ref": ref,
-                    "snapshot_version": row.snapshot_version, "version": row.mechanism_version,
-                    "mechanism": row.mechanism, "rationale": row.rationale,
-                    "fault_targets": list(row.fault_targets), "historical": True,
-                })
-                return
-        elif claim := state.claims.get(canonical):
-            if version is not None and version != claim.version:
-                if version not in session.delivered_cognition_versions.get(canonical, ()):
-                    return
-                if not self._recall_claim_permitted(canonical, version, historical=True):
-                    return
-                for event in reversed(session.trace.events):
-                    if event["kind"] != "cognition_committed":
-                        continue
-                    for row in event["payload"]["claims"]:
-                        if (row["ref"], row["version"]) == (canonical, version):
-                            put("nodes", {
-                                "kind": "claim", **row, "version_ref": ref, "historical": True,
-                            })
-                            return
-                return
-        else:
-            return
-        graph = cognition_view(
-            state, self.cognition_material, bounded=False, focus_refs=(canonical,),
-            resolve_report=self.hypothesis_report, page_focus=True,
-        )
-        permitted = {}
-        for node in graph["nodes"]:
-            identity = node["ref"]
-            if node["kind"] == "hypothesis" and not self._recall_hypothesis(identity):
-                continue
-            if node["kind"] == "claim" and not self._recall_claim_permitted(identity, node["version"]):
-                continue
-            permitted[identity] = node
-        if canonical not in permitted:
-            return
-        put("nodes", permitted[canonical])
-        # A graph page keeps each selected relationship's endpoints with that
-        # relationship. The omitted tail must not sit behind all evidence stubs.
-        for relation in graph["relations"]:
-            source, target = relation["source"]["ref"], relation["target"]["ref"]
-            if target in permitted and (source in permitted or topology_ref(source)):
-                put("relation_group", {
-                    "relation": relation,
-                    "nodes": [permitted[key] for key in (source, target) if key in permitted],
-                })
-        # Old reports remain indexed separately and never acquire new receipt authority.
-        for report in session.completed_reports.values():
-            if report.target_ref == canonical and report.report_ref:
-                self._recall_cognition(report.report_ref, put)
 
     def pack(
         self,

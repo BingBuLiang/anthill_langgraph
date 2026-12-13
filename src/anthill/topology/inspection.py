@@ -15,7 +15,7 @@ from anthill.contracts.paths import PathQuery, PathResult
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.references import ReferenceIssue
 from anthill.network.path_reconstruction import reconstruct_path
-from anthill.reasoning.versions import bind_delivered_version
+from anthill.reasoning.versions import bind_delivered_version, canonical_ref
 from anthill.topology.query import TopologySelection, object_within_devices
 from anthill.topology.versions import (
     present_topology_versions,
@@ -244,3 +244,28 @@ def query_path(
     return reconstruct_path(
         requested, relations(), current_evidence, deadline=deadline,
     ).model_copy(update={"case_revision": case_revision})
+
+
+def recalled_structure(projection: TopologySelection, ref: str) -> dict | None:
+    """Select the requested visible version, including visible relation endpoints."""
+    canonical = canonical_ref(ref)
+    versions = projection.citation_basis()
+    basis = versions.get(canonical)
+    if basis and (canonical == ref or ref == f"{canonical}@{topology_version(basis)}"):
+        selected = [node for node in projection.nodes if node.id == canonical]
+        edges = projection.select_edges(
+            mode="GET_RELATION_DETAIL", device=None, relation_type=None,
+            offset=0, edge_ref=canonical,
+        ) if not selected else ()
+        if edges:
+            endpoints = tuple(item for edge in edges for item in (edge.source_object, edge.target_object))
+            selected = [node for node in projection.nodes if node.object in endpoints]
+        top = {
+            "nodes": [row.model_dump(mode="json") for row in selected],
+            "edges": [row.model_dump(mode="json") for row in edges],
+        }
+        present_topology_versions(top, versions)
+        project_topology_material(top)
+        if top["nodes"] or top["edges"]:
+            return top
+    return None
