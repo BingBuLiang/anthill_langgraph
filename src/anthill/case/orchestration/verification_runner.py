@@ -10,10 +10,11 @@ from time import monotonic
 from typing import Literal, cast
 
 
+from anthill.communication.protocol import accepted_request
 from anthill.workbench import working_set
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.workbench.context_pack import build_context_pack
-from anthill.case.epistemic_history import EpistemicCommit, KnowledgeProjection
+from anthill.reasoning.epistemic_history import EpistemicCommit, KnowledgeProjection
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.host.budget import ACCESS_RESOURCES
 from anthill.case.orchestration.context_projector import (
@@ -32,7 +33,7 @@ from anthill.case.orchestration.read_coordinator import (
     DiagnosisReadCoordinator,
 )
 from anthill.case.orchestration.scoping_runner import ScopingRunner
-from anthill.case.orchestration.session import DiagnosisSession
+from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.verification_host import IssueVerification, VerificationHost
 from anthill.evidence.capture import capture_is_exact
 from anthill.network.selectors import observation_grant_target, observation_target
@@ -338,7 +339,14 @@ class VerificationRunner:
     ) -> VerificationReport | dict:
         session = self.session
         session.verification_cue_warnings.clear()
-        request = session.accepted_request(action, "diagnosis.verifier")
+        if session.store is None or session.general_endpoint is None:
+            raise ContractViolation("REQUEST_AUTHORITY_UNAVAILABLE")
+        with session.store.transaction(write=False) as tx:
+            session.require_current_read_context(tx, ())
+            request = accepted_request(
+                session.case, session.scope, session.general_endpoint, action, "diagnosis.verifier",
+                lookup=tx.communication,
+            )
         request_ref = request.message_id
         if session.store is None or not isinstance(request.payload, VerificationRequestPayload):
             raise ContractViolation("VERIFICATION_REPORT_AUTHORITY_UNAVAILABLE")

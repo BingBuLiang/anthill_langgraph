@@ -35,7 +35,7 @@ from anthill.case.orchestration.read_coordinator import (
 from anthill.case.orchestration.read_coordinator import (
     _cli_admission_issue,
 )
-from anthill.case.orchestration.session import DiagnosisSession
+from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.budget import protected_resources, wire_balance
 from anthill.case.orchestration.report_admission import require_independent_reports
 from anthill.communication.delivery import (

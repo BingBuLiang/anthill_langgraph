@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import ValidationError
 
+from anthill.evidence.report_material import validate_report_material
 from anthill.communication.delivery import (
     committed_report,
     delivered_report_refs,
@@ -32,7 +33,7 @@ from anthill.communication.messages import VerificationReport
 from anthill.contracts.observations import observation_fresh
 
 if TYPE_CHECKING:
-    from anthill.case.epistemic_history import EpistemicCommit
+    from anthill.reasoning.epistemic_history import EpistemicCommit
     from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 
 
@@ -336,7 +337,7 @@ def _producer_topology(
     session, tx: "DomainTransaction", checkpoint: "EpistemicCommit", events: tuple[dict, ...],
     permitted: Callable, evaluated_at: datetime,
 ) -> dict[str, dict]:
-    from anthill.case.diagnosis_trace import DiagnosisTrace
+    from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
     from anthill.topology.sources import topology_source_lookup
     from anthill.contracts.scopes import InvestigationTarget
     from anthill.evidence.ledger import InMemoryEvidenceLedger
@@ -378,7 +379,7 @@ def _report_authority(
     session, tx: "DomainTransaction", report: VerificationReport, state, events: tuple[dict, ...],
     *, pending_delivery: bool = False,
 ) -> _Authority:
-    from anthill.case.epistemic_history import EpistemicCommit
+    from anthill.reasoning.epistemic_history import EpistemicCommit
     from anthill.case.evidence_access import EvidenceAccess
     from anthill.case.orchestration.cognition import evidence_pin, topology_ref
     from anthill.host.permissions import ReadPermissionPolicy
@@ -550,7 +551,7 @@ def _report_authority(
                     )
                 except DomainError:
                     unresolved = True
-    checkpoint.validate_report_material(tx, report, journal)
+    validate_report_material(tx, report, journal)
     if any(topology_ref(pin.ref) for pin in report.material):
         basis = _producer_topology(session, tx, checkpoint, journal,
                                    lambda row: producer_observation(row) == "CURRENT", now)

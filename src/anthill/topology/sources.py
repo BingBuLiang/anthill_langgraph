@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from hashlib import sha256
 
-from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import ObservationStatus

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from anthill.case.orchestration.session import DiagnosisSession
+from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.scope import revise_scope
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.diagnosis import (

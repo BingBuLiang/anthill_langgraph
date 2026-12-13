@@ -10,8 +10,8 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
 from anthill.infrastructure.diagnosis_graph_export import load_snapshot
-from anthill.case.diagnosis_trace import recover_diagnosis_trace
-from anthill.case.orchestration import finalizer
+from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
+from anthill.case import finalizer
 from anthill.case.orchestration.turn_admission import TurnAdmissionService
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 
@@ -396,12 +396,12 @@ async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeyp
 async def test_execution_end_without_formal_response(tmp_path, monkeypatch, mode, code):
     import httpx
 
-    from anthill.case.orchestration.session import DiagnosisSession
+    from anthill.case import lifecycle
     from anthill.contracts.enums import BudgetResource
     from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
     if mode == "network_knowledge":
-        start = DiagnosisSession.start
+        start = lifecycle.start_diagnosis
 
         def start_with_pivots_spent(session):
             start(session)
@@ -411,7 +411,7 @@ async def test_execution_end_without_formal_response(tmp_path, monkeypatch, mode
             session.budget.commit("p3-test-pivots", quota)
             session.trace.append("p3_test_scope_pivots_spent", {}, commit=session.persist_budget)
 
-        monkeypatch.setattr(DiagnosisSession, "start", start_with_pivots_spent)
+        monkeypatch.setattr(lifecycle, "start_diagnosis", start_with_pivots_spent)
     if mode == "role":
         monkeypatch.setattr(OpenAIStructuredModel, "role_call_limit", lambda _, role: (
             0 if role == "diagnosis.general" else None
@@ -452,7 +452,7 @@ async def test_execution_end_without_formal_response(tmp_path, monkeypatch, mode
 async def test_connection_failure_preserves_terminal_rejection(tmp_path, monkeypatch):
     import httpx
 
-    from anthill.case.orchestration.session import DiagnosisSession
+    from anthill.host.diagnosis_session import DiagnosisSession
 
     monkeypatch.setattr(DiagnosisSession, "hard_stop", lambda _: "INVESTIGATION_BUDGET_EXHAUSTED")
     seen = []

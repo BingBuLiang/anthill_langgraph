@@ -130,7 +130,7 @@ async def test_observe_and_recovery_batch_keeps_tools_available(tmp_path, monkey
 @pytest.mark.parametrize("opportunities", [0, 1, 2, 3, 5])
 async def test_settlement_uses_role_envelope_not_case_balance(tmp_path, monkeypatch, opportunities):
     from anthill.workbench import working_set
-    from anthill.case.orchestration.session import DiagnosisSession
+    from anthill.host.diagnosis_session import DiagnosisSession
     from anthill.host.structured import MeteredStructuredModel
 
     monkeypatch.setattr(runtime_fixture, "LabEnvironment", lambda **_: _environment({SEED: RAW}))

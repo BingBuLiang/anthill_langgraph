@@ -8,7 +8,7 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 from gda_fixtures import sdk_feedback
 
-from anthill.case.diagnosis_trace import recover_diagnosis_trace
+from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.contracts.enums import BudgetResource, CaseStatus
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")

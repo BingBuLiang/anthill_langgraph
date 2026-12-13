@@ -11,7 +11,7 @@ from uuid import uuid4
 from pydantic import JsonValue
 
 from anthill.host.budget import ACCESS_RESOURCES, BudgetLedger, wire_balance
-from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.evidence.references import ReferenceIssue, require_reference, resolve_evidence
 from anthill.topology.versions import note_topology_delivery, present_topology_versions, topology_version

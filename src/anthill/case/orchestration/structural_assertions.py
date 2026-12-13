@@ -30,7 +30,7 @@ from anthill.network.vrp_topology import interface_state, scoped_vrrp_runtime, v
 
 if TYPE_CHECKING:
     from anthill.case.evidence_access import EvidenceAccess
-    from anthill.case.orchestration.session import DiagnosisSession
+    from anthill.host.diagnosis_session import DiagnosisSession
     from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 
 _ROUTES = {"reported_route", "observed_route"}

@@ -611,7 +611,7 @@ async def test_case_deadline_is_not_restarted_after_scoping(tmp_path, monkeypatc
 async def test_initial_scoping_handoff_without_automatic_probe(
     tmp_path, monkeypatch, fake_docker,
 ):
-    from anthill.case.diagnosis_trace import recover_diagnosis_trace
+    from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 
     def read(payload):
         pack = payload["context_pack"]
@@ -704,7 +704,7 @@ async def test_diagnosis_checkpoint_modes_read_scoping_records_locally(
 async def test_session_start_rejects_budget_revised_after_initialization(
     tmp_path, monkeypatch, fake_docker,
 ):
-    from anthill.case.diagnosis_trace import DiagnosisTrace
+    from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 
     record = DiagnosisTrace.record
 

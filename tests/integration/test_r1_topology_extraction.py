@@ -10,7 +10,7 @@ from sqlite3 import connect
 
 import pytest
 
-from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.topology.sources import topology_source_lookup
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.claims import ObjectRef

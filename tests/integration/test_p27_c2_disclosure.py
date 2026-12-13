@@ -11,7 +11,7 @@ from anthill.workbench.projection import material_ranges
 from anthill.case.evidence_access import ROLE_RAW_TURN_BYTES
 from anthill.case.orchestration.verification_runner import VerificationRunner
 from anthill.communication.delivery import committed_report
-from anthill.case.orchestration.session import DiagnosisSession
+from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.communication.messages import AgentEndpoint
 from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind
 from test_r1_multihop_integration import _environment, COMMAND

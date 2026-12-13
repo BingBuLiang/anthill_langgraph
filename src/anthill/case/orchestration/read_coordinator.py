@@ -19,7 +19,7 @@ from anthill.host.diagnosis_read import (
 from anthill.case.orchestration.dynamic_scoping import (
     SCOPING_ROLE,
 )
-from anthill.case.orchestration.session import DiagnosisSession
+from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.verification_host import (
     VerificationHost,
 )

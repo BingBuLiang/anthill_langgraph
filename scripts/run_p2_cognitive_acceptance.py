@@ -29,7 +29,7 @@ from pydantic import ValidationError
 from run_ctbench import _diagnose
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.diagnosis_trace import runtime_source_identity
+from anthill.infrastructure.diagnosis_trace import runtime_source_identity
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.communication.delivery import project_report_audit_events, report_wire
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

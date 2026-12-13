@@ -159,7 +159,7 @@ def test_backend_respects_bound_case_deadline_beyond_standalone_default():
     from time import monotonic
 
     from anthill.host.budget import BudgetLedger
-    from anthill.case.diagnosis_trace import DiagnosisTrace
+    from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
     from anthill.contracts.enums import BudgetResource
 
     model = run_ctbench.CTBenchModel(

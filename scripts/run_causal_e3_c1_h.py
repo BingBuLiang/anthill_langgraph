@@ -19,7 +19,7 @@ import openai
 from dotenv import dotenv_values
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.diagnosis_trace import runtime_source_identity
+from anthill.infrastructure.diagnosis_trace import runtime_source_identity
 from anthill.communication.delivery import committed_report
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.sdk_audit import archive_sdk_http

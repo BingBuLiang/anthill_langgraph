@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable
 
 from anthill.contracts.case import CaseRecord
 from anthill.communication.messages import (
+    AgentEndpoint, AgentRole, CommunicationAction, communication_message_id,
     CommunicationEnvelope, ReportEnvelope, RequestEnvelope, VerificationReportPayload,
     VerificationRequestPayload, root_task_ref,
 )
@@ -66,3 +67,18 @@ def validate_communication(
                 for event in events()
             ):
                 raise ContractViolation("COMMUNICATION_VERIFICATION_GOAL_MISMATCH")
+
+
+def accepted_request(
+    case: CaseRecord, scope: InvestigationScope, sender: AgentEndpoint | None,
+    action: CommunicationAction, role: AgentRole, *, lookup: Callable,
+) -> RequestEnvelope:
+    """Resolve a previously committed request inside the Host's checked transaction."""
+    if sender is None:
+        raise ContractViolation("REQUEST_AUTHORITY_UNAVAILABLE")
+    ref = communication_message_id("REQUEST", case.case_id, sender, action)
+    message = lookup(case.case_id, ref, receiver=AgentEndpoint(role=role))
+    if (not isinstance(message, RequestEnvelope) or message.sender != sender
+            or message.case_revision != case.revision or message.scope_revision != scope.revision):
+        raise ContractViolation("REQUEST_NOT_COMMITTED")
+    return message

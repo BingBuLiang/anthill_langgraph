@@ -6,7 +6,7 @@ from typing import Any, cast
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.enums import BudgetResource
 from anthill.infrastructure.agent_backends.structured_openai import (
     OpenAIStructuredModel,

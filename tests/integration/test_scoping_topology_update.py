@@ -579,7 +579,7 @@ async def test_invalid_assertion_and_independent_cli_on_native_wire(tmp_path, mo
 async def test_scoping_commit_rejects_stale_authority_and_writes_no_partial_delta(
     tmp_path, monkeypatch, changed, error,
 ):
-    from anthill.case.diagnosis_trace import DiagnosisTrace
+    from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
     from anthill.contracts.claims import ObjectRef
     from anthill.contracts.errors import ContractViolation
     from anthill.contracts.relations import RelationOrigin, TopologySource

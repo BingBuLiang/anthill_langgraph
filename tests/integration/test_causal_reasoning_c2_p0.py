@@ -23,7 +23,7 @@ from test_p3_s5_verification import sdk_role, working_windows
 
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
 from anthill.communication.delivery import project_report_audit_events
-from anthill.case.diagnosis_trace import runtime_source_identity
+from anthill.infrastructure.diagnosis_trace import runtime_source_identity
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.sdk_audit import archive_sdk_http
 from anthill.ctbench.session import CTBenchEnvironment

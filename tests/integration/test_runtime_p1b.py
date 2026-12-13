@@ -78,7 +78,7 @@ async def test_cognition_rejects_external_revision_then_uses_fresh_snapshot(
 
 
 async def test_read_commit_rechecks_scope_after_dispatch(tmp_path, monkeypatch):
-    from anthill.case.diagnosis_trace import DiagnosisTrace
+    from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 
     append = DiagnosisTrace.append
     dispatches = []

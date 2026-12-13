@@ -25,7 +25,7 @@ from ctbench_p2_inputs import (
 from run_ctbench import CTBenchModel, _diagnose
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.diagnosis_trace import runtime_source_identity
+from anthill.infrastructure.diagnosis_trace import runtime_source_identity
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.sdk_audit import archive_sdk_http

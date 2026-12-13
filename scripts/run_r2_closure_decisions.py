@@ -12,7 +12,7 @@ from ctbench_p2_inputs import sdk_record, user_payload, window_key
 from run_p3_stabilization_replay import dump, replay
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.diagnosis_trace import runtime_source_identity
+from anthill.infrastructure.diagnosis_trace import runtime_source_identity
 from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS
 from anthill.ctbench.sdk_audit import CTBenchSDKArchive
 from anthill.entrypoints.pipeline import load_pipeline_config

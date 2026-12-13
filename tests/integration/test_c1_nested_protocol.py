@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import test_runtime_p01 as runtime_fixture
 from anthill.case.application import VerificationCaseApplication
-from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.case.orchestration.dynamic_scoping import ScopingLimits
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.network import READ_CLI

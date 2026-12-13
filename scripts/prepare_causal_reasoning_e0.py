@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 from openai import AsyncOpenAI
 
-from anthill.case.diagnosis_trace import runtime_source_identity
+from anthill.infrastructure.diagnosis_trace import runtime_source_identity
 from anthill.ctbench.session import CTBenchReadPolicy, capture_commands
 
 ROOT = Path(__file__).resolve().parents[1]

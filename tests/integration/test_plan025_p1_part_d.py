@@ -5,7 +5,7 @@ from native_tool_fixture import native_call
 from test_p4_a_1_vertical_slices import IndependentRouteModel, _app
 from test_p4_a_2_vertical_slices import event_rows
 
-from anthill.case.diagnosis_trace import recover_diagnosis_trace
+from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.host.policy import HostPolicy
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.enums import CaseStatus

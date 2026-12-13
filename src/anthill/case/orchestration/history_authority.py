@@ -8,7 +8,7 @@ from typing import Never
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.context_projector import require_shareable_report_wire
 from anthill.communication.delivery import report_wire
-from anthill.case.orchestration.session import DiagnosisSession
+from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.topology.versions import topology_version
 from anthill.reasoning.versions import canonical_ref

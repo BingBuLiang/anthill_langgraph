@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.case.epistemic_history import (
+from anthill.reasoning.epistemic_history import (
     EPISTEMIC_SCHEMA_VERSION,
     EpistemicCommit,
 )

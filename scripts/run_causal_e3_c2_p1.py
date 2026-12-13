@@ -21,7 +21,7 @@ from ctbench_p1 import response
 from run_causal_e3_c1_h import Block, Ledger as ResearchLedger, enc, need, private_write, scan, utc
 from run_ctbench import CTBenchModel, _diagnose
 from anthill.workbench.projection import material_ranges
-from anthill.case.diagnosis_trace import runtime_source_identity
+from anthill.infrastructure.diagnosis_trace import runtime_source_identity
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.ctbench.sdk_audit import archive_sdk_http
 from anthill.ctbench.session import CTBenchEnvironment

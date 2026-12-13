@@ -125,7 +125,7 @@ def test_versioned_relation_detail_uses_current_and_actual_delivered_version(tmp
     import pytest
 
     from anthill.host.budget import BudgetLedger
-    from anthill.case.diagnosis_trace import DiagnosisTrace
+    from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
     from anthill.case.evidence_access import EvidenceAccess
     from anthill.host.budget import ACCESS_LIMITS
     from anthill.evidence.references import ReferenceIssue

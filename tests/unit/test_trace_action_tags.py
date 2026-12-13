@@ -1,6 +1,6 @@
 import pytest
 
-from anthill.case.diagnosis_trace import DiagnosisTrace, derive_trace_action_tag
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace, derive_trace_action_tag
 from anthill.entrypoints.bootstrap import build_application
 
 

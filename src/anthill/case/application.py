@@ -54,12 +54,12 @@ from pydantic import JsonValue
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.budget import BudgetLedger, set_protected_resources
 from anthill.workbench.context_pack import build_context_pack
-from anthill.case.diagnosis_trace import (
+from anthill.infrastructure.diagnosis_trace import (
     DiagnosisTrace,
     recover_diagnosis_trace,
     runtime_source_identity,
 )
-from anthill.case.epistemic_recovery import recover_epistemic_projection
+from anthill.reasoning.epistemic_recovery import recover_epistemic_projection
 from anthill.host.budget import ACCESS_LIMITS, VERIFICATION_RAW_PROTECTION
 from anthill.case.interpretation import (
     TaskInterpretation,
@@ -69,7 +69,7 @@ from anthill.case.interpretation import (
     extract_seeds,
 )
 from anthill.network.inventory import attested_inventory
-from anthill.case.orchestration.diagnosis import run_diagnosis
+from anthill.case.lifecycle import run_diagnosis
 from anthill.case.orchestration.dynamic_scoping import (
     DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits,
 )

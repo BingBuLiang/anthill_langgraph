@@ -12,7 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 
 from anthill.reasoning.epistemic_state import EpistemicState
-from anthill.case.orchestration.session import DiagnosisSession
+from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.reasoning.fault_targets import ensure_hypothesis_fault_targets
 from anthill.evidence.references import ReferenceIssue
 from anthill.topology.versions import topology_version

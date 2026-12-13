@@ -5,7 +5,7 @@ from os import O_RDONLY, close
 from os import open as open_fd
 from pathlib import Path
 
-from anthill.case.epistemic_recovery import recover_epistemic_projection
+from anthill.reasoning.epistemic_recovery import recover_epistemic_projection
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.contracts.errors import ContractViolation
 from anthill.infrastructure import export_files

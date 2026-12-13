@@ -6,7 +6,7 @@ from xml.sax.saxutils import escape
 
 from pydantic import JsonValue
 
-from anthill.case.diagnosis_trace import derive_trace_action_tag
+from anthill.infrastructure.diagnosis_trace import derive_trace_action_tag
 from anthill.infrastructure.export_files import serialize, write_atomic
 
 TRACE_STEM = "multi_agent_trace"

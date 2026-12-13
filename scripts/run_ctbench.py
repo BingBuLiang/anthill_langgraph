@@ -21,7 +21,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.infrastructure.agent_trajectory import export_agent_trajectory
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
 from anthill.infrastructure.diagnosis_graph_export import export_graphs
-from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.case.orchestration.dynamic_scoping import (
     INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits,
 )

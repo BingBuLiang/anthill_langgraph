@@ -9,8 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from anthill.case.epistemic_history import EPISTEMIC_SCHEMA_VERSION
-from anthill.case.epistemic_recovery import recover_epistemic_projection
+from anthill.reasoning.epistemic_history import EPISTEMIC_SCHEMA_VERSION
+from anthill.reasoning.epistemic_recovery import recover_epistemic_projection
 from anthill.case.orchestration import report_admission
 from anthill.case.orchestration.decision_admission import bind_missing_entry
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction

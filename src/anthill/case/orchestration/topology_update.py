@@ -20,7 +20,7 @@ from anthill.network.vrp_topology import FACT as VRP_TOPOLOGY_FACT
 
 if TYPE_CHECKING:
     from anthill.case.evidence_access import EvidenceAccess
-    from anthill.case.orchestration.session import DiagnosisSession
+    from anthill.host.diagnosis_session import DiagnosisSession
     from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 
 

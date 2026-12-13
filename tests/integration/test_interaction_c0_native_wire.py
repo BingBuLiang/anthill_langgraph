@@ -23,7 +23,7 @@ from native_tool_fixture import stored_material, canonical_values
 import pytest
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.diagnosis_trace import recover_diagnosis_trace
+from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.case.orchestration.scoping_runner import _ScopingPass
 from anthill.case.orchestration.dynamic_scoping import INITIAL_SCOPING_LIMITS

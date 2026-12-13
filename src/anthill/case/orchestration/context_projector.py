@@ -17,7 +17,7 @@ from anthill.case.interpretation import scoping_task_limits
 from anthill.case.orchestration.decision_admission import (
     evidence_version,
 )
-from anthill.case.orchestration.session import DiagnosisSession
+from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.case.orchestration.report_admission import (
     applicable_reports,
     hypothesis_report_pin,

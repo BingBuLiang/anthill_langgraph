@@ -13,6 +13,7 @@ from time import monotonic
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from anthill.communication.protocol import accepted_request
 from anthill.host.budget import wire_balance
 from anthill.evidence.selection import _epoch_match
 from anthill.host.budget import ACCESS_RESOURCES
@@ -33,7 +34,7 @@ from anthill.case.orchestration.read_coordinator import (
     _cli_admission_issue,
     _complete_stdout_digest,
 )
-from anthill.case.orchestration.session import DiagnosisSession
+from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.case.orchestration.topology_update import commit_topology_removals
 from anthill.network.selectors import observation_target
 from anthill.host.verification_host import VerificationHost
@@ -301,7 +302,14 @@ class ScopingRunner:
 
     async def delegate_scoping(self, action: CommunicationAction) -> ScopingResult:
         session = self.session
-        request = session.accepted_request(action, SCOPING_ROLE)
+        if session.store is None or session.general_endpoint is None:
+            raise ContractViolation("REQUEST_AUTHORITY_UNAVAILABLE")
+        with session.store.transaction(write=False) as tx:
+            session.require_current_read_context(tx, ())
+            request = accepted_request(
+                session.case, session.scope, session.general_endpoint, action, SCOPING_ROLE,
+                lookup=tx.communication,
+            )
         proposal = request.payload
         assert isinstance(proposal, ScopingRequestPayload)
         disclosed = tuple(session.general_disclosures)

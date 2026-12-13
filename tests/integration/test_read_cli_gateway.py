@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from anthill.host.budget import BudgetLedger
-from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import EvidenceAccess
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore

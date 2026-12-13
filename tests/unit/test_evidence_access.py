@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from anthill.workbench import working_set
 from anthill.host.budget import BudgetLedger
-from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.case.evidence_access import EvidenceAccess, coverage_principal
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.evidence.references import ReferenceIssue

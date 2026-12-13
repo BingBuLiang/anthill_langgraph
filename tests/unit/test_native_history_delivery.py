@@ -9,7 +9,7 @@ import openai
 import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.contracts.errors import PermissionDenied
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.structured import (

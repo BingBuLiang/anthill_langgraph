@@ -7,7 +7,7 @@ from dotenv import dotenv_values
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
-from anthill.case.diagnosis_trace import DiagnosisTrace
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.case.orchestration.dynamic_scoping import (
     DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, ScopingLimits,
 )

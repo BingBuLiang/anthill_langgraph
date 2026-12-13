@@ -105,7 +105,7 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
     if scenario == "delayed":
         from datetime import datetime, timedelta
 
-        from anthill.case import epistemic_recovery
+        from anthill.reasoning import epistemic_recovery
         from anthill.case.orchestration import read_coordinator, report_admission, verification_runner
 
         class Later(datetime):

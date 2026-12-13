@@ -7,11 +7,10 @@ from typing import Protocol
 
 from pydantic import JsonValue
 
-from anthill.communication.messages import CommunicationAction, communication_message_id
 from anthill.host.session import RoleSession
 from anthill.host.budget import BudgetLedger
-from anthill.case.diagnosis_trace import DiagnosisTrace
-from anthill.case.epistemic_history import KnowledgeProjection
+from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
+from anthill.reasoning.epistemic_history import KnowledgeProjection
 from anthill.case.evidence_access import EvidenceAccess, ROLE_RAW_TURN_BYTES, coverage_principal
 from anthill.network.inventory import AttestedInventory
 from anthill.host.diagnosis_read import (
@@ -28,7 +27,7 @@ from anthill.host.permissions import ReadPermissionPolicy
 from anthill.evidence.references import ReferenceIssue, resolve_evidence
 from anthill.reasoning.versions import bind_delivered_version
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.communication.messages import AgentEndpoint, AgentRole, CommunicationSourceProof, RequestEnvelope
+from anthill.communication.messages import AgentEndpoint, CommunicationSourceProof
 from anthill.contracts.case import CaseRecord
 from anthill.contracts.context_pack import (
     ContextEpochs,
@@ -466,30 +465,3 @@ class DiagnosisSession:
     @property
     def general_actor(self) -> str:
         return f"diagnosis.general:{self.case.case_id}"
-
-    def accepted_request(self, action: CommunicationAction, role: AgentRole) -> RequestEnvelope:
-        if self.general_endpoint is None or self.store is None:
-            raise ContractViolation("REQUEST_AUTHORITY_UNAVAILABLE")
-        ref = communication_message_id("REQUEST", self.case.case_id, self.general_endpoint, action)
-        with self.store.transaction(write=False) as tx:
-            self.require_current_read_context(tx, ())
-            message = tx.communication(self.case.case_id, ref, receiver=AgentEndpoint(role=role))
-        if (not isinstance(message, RequestEnvelope) or message.sender != self.general_endpoint
-                or message.case_revision != self.case.revision or message.scope_revision != self.scope.revision):
-            raise ContractViolation("REQUEST_NOT_COMMITTED")
-        return message
-
-    def start(self) -> None:
-        self.epistemic = EpistemicState(case_id=self.case.case_id)
-        running = self.case.advance(CaseStatus.RUNNING)
-        if self.store is not None:
-            with self.store.transaction() as tx:
-                try:
-                    revision, persisted_budget = tx.budget(self.case.case_id, "VERIFICATION")
-                except KeyError as exc:
-                    raise ContractViolation("DIAGNOSIS_INITIAL_BUDGET_MISSING") from exc
-                if revision != self.budget_revision or persisted_budget != self.budget:
-                    raise ContractViolation("DIAGNOSIS_INITIAL_BUDGET_MISMATCH")
-                tx.replace(running, self.case.revision)
-                tx.append_inventory(self.case.case_id, self.inventory)
-        self.case = running
