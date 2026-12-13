@@ -3,10 +3,9 @@
 from collections.abc import Callable, Collection
 from hashlib import sha256
 from json import dumps
-from typing import TYPE_CHECKING, Never
+from typing import TYPE_CHECKING, Never, Protocol
 
 from anthill.evidence.epochs import ContextEpochs, EpochMatch
-from anthill.workbench.views import EvidenceSummary
 from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.evidence.observation_records import ObservationRecord, OutputStream
@@ -252,8 +251,24 @@ def verify_report_disclosures(
             deny()
 
 
+class _DisclosedFact(Protocol):
+    """Only the material fields needed for disclosure checking, not a Workbench view."""
+
+    @property
+    def evidence_id(self) -> str: ...
+
+    @property
+    def active(self) -> bool: ...
+
+    @property
+    def epoch_match(self) -> EpochMatch: ...
+
+    @property
+    def fact(self) -> dict: ...
+
+
 def delivered_scoping_facts(
-    summaries: Collection[EvidenceSummary], wire: dict, batch: Collection[dict],
+    summaries: Collection[_DisclosedFact], wire: dict, batch: Collection[dict],
     *, confirmed: Callable[[str, object], bool] | None,
 ) -> set[str]:
     """Require current structured facts; topology support must match its source."""

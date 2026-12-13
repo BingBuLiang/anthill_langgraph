@@ -40,17 +40,12 @@ from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
 from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.evidence.observation_records import ObservationRecord, observation_version_scope
 from anthill.network.capabilities import (
-    BgpRouteEntry,
-    BgpRouteResponse,
     CapabilityEvidenceDraft,
     CapabilityRegistry,
     ReadCapability,
 )
 
-# 兼容旧的导入路径；权威定义在 `anthill.network.capabilities`。
 __all__ = [
-    "BgpRouteEntry",
-    "BgpRouteResponse",
     "InterpretationResult",
     "ObservationInterpreter",
 ]
