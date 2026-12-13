@@ -6,7 +6,8 @@ from json import dumps
 from typing import TYPE_CHECKING, Never
 
 from anthill.contracts.context_pack import ContextEpochs, EpochMatch, EvidenceSummary
-from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.contracts.enums import ObservationStatus
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
 from anthill.contracts.observations import ObservationRecord, OutputStream
 from anthill.evidence.ledger import InMemoryEvidenceLedger, InvalidationKind, source_observation_ids
 from anthill.evidence.references import resolve_evidence
@@ -307,3 +308,91 @@ def require_scoping_material(
                 raise ContractViolation("SCOPING_HANDOFF_SOURCE_UNAVAILABLE")
     else:
         raise ContractViolation("SCOPING_HANDOFF_SOURCE_KIND_UNSUPPORTED")
+
+
+def require_scoping_cues(
+    cues: Collection[str], *, disclosed: Collection[Callable],
+    permits: Callable[[ObservationRecord], bool], rows: Collection[ObservationRecord],
+    ledger: InMemoryEvidenceLedger, epochs: ContextEpochs,
+) -> None:
+    try:
+        if not disclosed:
+            raise PermissionDenied("DELEGATION_PROVENANCE_UNAVAILABLE")
+        for proof in disclosed:
+            proof(permits)
+        observations = {row.observation_id: row for row in rows}
+        for cue in cues:
+            if cue.startswith("ev:"):
+                evidence = ledger.get(cue)
+                row = observations.get(evidence.observation_id) if evidence else None
+                if (evidence is None or ledger.invalidations(cue)
+                        or _epoch_match(evidence.version, epochs) is not EpochMatch.MATCH):
+                    raise PermissionDenied("DELEGATION_CUE_UNAVAILABLE")
+            else:
+                row = observations.get(cue)
+            if row is None or not permits(row):
+                raise PermissionDenied("DELEGATION_CUE_UNAVAILABLE")
+    except (DomainError, RawOutputError):
+        raise PermissionDenied("SCOPING_REQUEST_DISCLOSURE_UNPROVEN") from None
+
+
+def scoping_material_refs(
+    *, observations: Collection[ObservationRecord], ledger: InMemoryEvidenceLedger,
+    case_id: str, permits: Callable[[ObservationRecord], bool], access,
+) -> frozenset[str]:
+    permitted = {
+        row.observation_id for row in observations if permits(row)
+    }
+    evidence = {
+        row.evidence_id for row in ledger.all_for_case(case_id)
+        if row.observation_id in permitted
+    }
+    spans = {row.span_id for row in access.spans(limit=None)} if access else set()
+    return frozenset(permitted | evidence | spans)
+
+
+def delivered_material_observation(
+    *, observations: Collection[ObservationRecord], ledger: InMemoryEvidenceLedger,
+    case_id: str, permits: Callable[[ObservationRecord], bool], access,
+    epochs: ContextEpochs, delivered_evidence: Collection[str],
+) -> str | None:
+    """Find current, useful material actually received by this Scoping invocation."""
+    current_epochs = epochs.model_dump()
+    current = {
+        row.observation_id for row in observations
+        if row.case_id == case_id and row.status is ObservationStatus.SUCCEEDED
+        and row.error_code is None and permits(row)
+        and all(value is not None and row.payload.get(key) == value
+                for key, value in current_epochs.items())
+    }
+    verify_archive = access.topology_sources() if access is not None else None
+    for record in ledger.active_for_case(case_id):
+        if (
+            record.evidence_id not in delivered_evidence
+            or record.observation_id not in current
+            or not record.fact or record.fact.get("kind") == "raw_cli"
+            or _epoch_match(record.version, epochs) is not EpochMatch.MATCH
+        ):
+            continue
+        if record.fact.get("stdout_digest") is not None and (
+            verify_archive is None
+            or verify_archive(record.evidence_id) != record.observation_id
+        ):
+            continue
+        if (digest := record.fact.get("archive_digest")) is not None and (
+            access is None or not isinstance(digest, str)
+            or not access.projection_is_current(record)
+            or not access.permits_topology_window(record.observation_id, digest)
+        ):
+            continue
+        return record.observation_id
+    if access is not None and verify_archive is not None:
+        # Inspecting a Span delivers a stdout window through the same per-role Receipt path.
+        for identity in reversed(access.receipts):
+            if (
+                (receipt := access.confirmed_stdout_receipt(identity)) is not None
+                and receipt.observation_id in current
+                and verify_archive(f"receipt:{identity}") == receipt.observation_id
+            ):
+                return receipt.observation_id
+    return None

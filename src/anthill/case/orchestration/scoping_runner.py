@@ -16,7 +16,6 @@ from pydantic import JsonValue
 from anthill.communication.messages import SCOPING_ROLE
 from anthill.communication.protocol import accepted_request
 from anthill.host.budget import wire_balance
-from anthill.evidence.selection import _epoch_match
 from anthill.host.budget import ACCESS_RESOURCES
 from anthill.network.inventory import DeviceCapabilityApplicability
 from anthill.host.context_projector import DiagnosisContextProjector
@@ -41,7 +40,9 @@ from anthill.agents.scoping.native_tools import assertion_outcome
 from anthill.network.selectors import observation_target
 from anthill.host.verification_host import VerificationHost
 from anthill.evidence.references import ReferenceIssue
-from anthill.evidence.disclosure import require_scoping_material
+from anthill.evidence.disclosure import (
+    delivered_material_observation, require_scoping_cues, require_scoping_material, scoping_material_refs,
+)
 from anthill.reasoning.versions import canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
 from anthill.contracts.claims import ObjectRef
@@ -88,9 +89,6 @@ from anthill.contracts.scoping import (
 from anthill.contracts.topology_update import StructuralAssertion
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.structured import StructuredModel
-from anthill.agents.general_diagnosis.supervisor import (
-    ScopingProposal,
-)
 from anthill.agents.scoping.agent import ModelScopingAgent
 from anthill.evidence.ledger import source_observation_ids
 from anthill.knowledge.skills import SkillSessionState
@@ -158,31 +156,6 @@ class ScopingRunner:
         target = observation_target(row.request) if row.request is not None else None
         return session.permits_relation_source(row) and target is not None and scope.admits(target)
 
-    def require_request_sources(
-        self, proposal: ScopingProposal | ScopingRequestPayload, disclosed: Collection[Callable],
-        permits: Callable[[ObservationRecord], bool],
-    ) -> None:
-        session = self.session
-        try:
-            if not disclosed:
-                raise PermissionDenied("DELEGATION_PROVENANCE_UNAVAILABLE")
-            for proof in disclosed:
-                proof(permits)
-            observations = {row.observation_id: row for row in session.committed_observations}
-            for cue in proposal.context_cues:
-                if cue.startswith("ev:"):
-                    evidence = session.ledger.get(cue)
-                    row = observations.get(evidence.observation_id) if evidence else None
-                    if (evidence is None or session.ledger.invalidations(cue)
-                            or _epoch_match(evidence.version, session.epochs) is not EpochMatch.MATCH):
-                        raise PermissionDenied("DELEGATION_CUE_UNAVAILABLE")
-                else:
-                    row = observations.get(cue)
-                if row is None or not permits(row):
-                    raise PermissionDenied("DELEGATION_CUE_UNAVAILABLE")
-        except (DomainError, RawOutputError):
-            raise PermissionDenied("SCOPING_REQUEST_DISCLOSURE_UNPROVEN") from None
-
     async def delegate_scoping(self, action: CommunicationAction) -> ScopingResult:
         session = self.session
         if session.store is None or session.general_endpoint is None:
@@ -196,12 +169,16 @@ class ScopingRunner:
         proposal = request.payload
         assert isinstance(proposal, ScopingRequestPayload)
         disclosed = tuple(session.general_disclosures)
-        self.require_request_sources(proposal, disclosed, self.delegation_source_allowed)
+
+        def authorize() -> None:
+            require_scoping_cues(
+                proposal.context_cues, disclosed=disclosed, permits=self.delegation_source_allowed,
+                rows=session.committed_observations, ledger=session.ledger, epochs=session.epochs,
+            )
+
+        authorize()
         return await _ScopingPass(
-            self, None, self.delegated_limits, request=request,
-            request_check=lambda: self.require_request_sources(
-                proposal, disclosed, self.delegation_source_allowed,
-            ),
+            self, None, self.delegated_limits, request=request, request_check=authorize,
         ).run()
 
     async def discover_for_verification(
@@ -218,7 +195,10 @@ class ScopingRunner:
         def authorize() -> None:
             host.authorize_turn(assignment)
             session.require_current_model_context()
-            self.require_request_sources(proposal, disclosed, permits_observation)
+            require_scoping_cues(
+                proposal.context_cues, disclosed=disclosed, permits=permits_observation,
+                rows=session.committed_observations, ledger=session.ledger, epochs=session.epochs,
+            )
 
         authorize()
         if min(session.read_seconds(), host.remaining_seconds(assignment)) <= 0:
@@ -407,7 +387,10 @@ class _ScopingPass:
                     audit=self.audit,
                     charge_model_call=self.charge_model_call if self.parent else None,
                     current_read_operations=self.read_operations,
-                    material_refs=self.material_refs,
+                    material_refs=lambda: scoping_material_refs(
+                        case_id=session.case.case_id, observations=session.committed_observations,
+                        ledger=session.ledger, access=self.child_access, permits=self.permits_observation,
+                    ),
                     validate_handoff=self.validate_handoff,
                     prepare_initial_handoff=self.prepare_initial_handoff if self.initial else None,
                     directed_payload=self.request.payload if self.request else None,
@@ -450,7 +433,11 @@ class _ScopingPass:
             if (row := session.ledger.get(ref)) is not None
         )
         delivered_material = (
-            self.delivered_material_observation() if returned is not None else None
+            delivered_material_observation(
+                case_id=session.case.case_id, observations=session.committed_observations,
+                ledger=session.ledger, access=self.child_access, permits=self.permits_observation,
+                epochs=session.epochs, delivered_evidence=self.delivered_evidence,
+            ) if returned is not None else None
         )
         if delivered_material is not None:
             observation_ids.add(delivered_material)
@@ -898,62 +885,6 @@ class _ScopingPass:
             return assertion_outcome(receipt)
 
         return partial(apply_assertion_parts, evaluate=evaluate)
-
-    def material_refs(self) -> frozenset[str]:
-        session = self.runner.session
-        permitted = {
-            row.observation_id for row in session.committed_observations if self.permits_observation(row)
-        }
-        evidence = {
-            row.evidence_id for row in session.ledger.all_for_case(session.case.case_id)
-            if row.observation_id in permitted
-        }
-        spans = {row.span_id for row in self.child_access.spans(limit=None)} if self.child_access else set()
-        return frozenset(permitted | evidence | spans)
-
-    def delivered_material_observation(self) -> str | None:
-        """Find current, useful material actually received by this Scoping invocation."""
-        session = self.runner.session
-        epochs = session.epochs.model_dump()
-        current = {
-            row.observation_id for row in session.committed_observations
-            if row.case_id == session.case.case_id and row.status is ObservationStatus.SUCCEEDED
-            and row.error_code is None and self.permits_observation(row)
-            and all(value is not None and row.payload.get(key) == value
-                    for key, value in epochs.items())
-        }
-        access = self.child_access
-        verify_archive = access.topology_sources() if access is not None else None
-        for record in session.ledger.active_for_case(session.case.case_id):
-            if (
-                record.evidence_id not in self.delivered_evidence
-                or record.observation_id not in current
-                or not record.fact or record.fact.get("kind") == "raw_cli"
-                or _epoch_match(record.version, session.epochs) is not EpochMatch.MATCH
-            ):
-                continue
-            if record.fact.get("stdout_digest") is not None and (
-                verify_archive is None
-                or verify_archive(record.evidence_id) != record.observation_id
-            ):
-                continue
-            if (digest := record.fact.get("archive_digest")) is not None and (
-                access is None or not isinstance(digest, str)
-                or not access.projection_is_current(record)
-                or not access.permits_topology_window(record.observation_id, digest)
-            ):
-                continue
-            return record.observation_id
-        if access is not None and verify_archive is not None:
-            # Inspecting a Span delivers a stdout window through the same per-role Receipt path.
-            for identity in reversed(access.receipts):
-                if (
-                    (receipt := access.confirmed_stdout_receipt(identity)) is not None
-                    and receipt.observation_id in current
-                    and verify_archive(f"receipt:{identity}") == receipt.observation_id
-                ):
-                    return receipt.observation_id
-        return None
 
     def permits_observation(self, row: ObservationRecord) -> bool:
         if row.device.upper() not in self.boundary_devices or not self.runner.session.permits_relation_source(row):
