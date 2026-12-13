@@ -7,11 +7,11 @@ from time import monotonic
 
 from pydantic import JsonValue
 
-from anthill.contracts.enums import ObjectType
+from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.evidence_access import QueryTopologyAction
-from anthill.contracts.paths import PathQuery, PathResult
+from anthill.evidence.records import EvidenceRecord
+from anthill.topology.requests import QueryTopologyAction
+from anthill.topology.paths import PathQuery, PathResult
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.references import ReferenceIssue
 from anthill.network.path_reconstruction import reconstruct_path

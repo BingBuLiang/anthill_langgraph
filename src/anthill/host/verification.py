@@ -46,50 +46,43 @@ from anthill.reasoning.reports import bind_report_basis
 from anthill.host.report_authority import applicable_reports, require_report_disclosure_sources
 from anthill.communication.delivery import submitted_verification_report, bind_verification_report, require_verification_status, combine_source_proofs, replay_verification, report_wire
 from anthill.communication.messages import (
-    AgentEndpoint, CommunicationAction, CommunicationSourceProof, RequestEnvelope,
+    AgentEndpoint,
+    CommunicationAction,
+    CommunicationSourceProof,
+    RequestEnvelope,
+    VerificationReport,
     VerificationRequestPayload,
 )
-from anthill.contracts.cognition import BoundRef, Producer, SubmitClaims
+from anthill.agents.cognition import SubmitClaims
+from anthill.reasoning.records import BoundRef, Producer
 from anthill.evidence.references import resolve_evidence
 from anthill.topology.versions import present_topology_versions, note_topology_delivery
 from anthill.reasoning.versions import bind_delivered_version
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
-from anthill.contracts.context_pack import (
-    ContextPack,
-    KnowledgeSlice,
-    ReadFeedback,
-)
-from anthill.contracts.enums import (
-    BudgetResource,
-    CaseStatus,
-    ObservationStatus,
-)
-from anthill.contracts.errors import (
-    DomainError,
-    BudgetExceeded,
-    ContractViolation,
-    PermissionDenied,
-    UnsupportedCapability,
-)
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.evidence_access import (
-    EvidenceAction,
-    ReadEvidenceAction,
-    SearchEvidenceAction,
-)
-from anthill.contracts.verification import (
-    ReportVerification,
+from anthill.evidence.feedback import ReadFeedback
+from anthill.knowledge.skill_material import KnowledgeSlice
+from anthill.workbench.views import ContextPack
+from anthill.case.records import CaseStatus
+from anthill.evidence.status import ObservationStatus
+from anthill.host.resources import BudgetResource
+from anthill.contracts.errors import DomainError, ContractViolation, PermissionDenied
+from anthill.host.exceptions import BudgetExceeded
+from anthill.network.errors import UnsupportedCapability
+from anthill.evidence.records import EvidenceRecord
+from anthill.agents.inspection import EvidenceAction
+from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
+from anthill.agents.hypothesis_verification.actions import (
     InspectEvidenceAction,
     LoadSkillAction,
     ReadCliAction,
     ReadNetworkAction,
-    VerificationAssignment,
-    VerificationReferenceIssue,
+    ReportVerification,
 )
-from anthill.communication.messages import VerificationReport
-from anthill.contracts.network import READ_CLI, ReadRequest
-from anthill.contracts.observations import ObservationRecord, OutputStream, observation_fresh
-from anthill.contracts.scopes import InvestigationTarget
+from anthill.communication.verification import VerificationReferenceIssue
+from anthill.host.assignments import VerificationAssignment
+from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.evidence.observation_records import ObservationRecord, OutputStream, observation_fresh
+from anthill.host.scopes import InvestigationTarget
 from anthill.topology.versions import project_topology_material
 from anthill.host.structured import StructuredModel
 from anthill.agents.hypothesis_verification.agent import HypothesisVerificationAgent

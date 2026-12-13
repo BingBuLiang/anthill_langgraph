@@ -3,8 +3,8 @@
 from collections.abc import Callable
 
 from anthill.communication.messages import VerificationReport
-from anthill.contracts.cognition import BoundRef
-from anthill.contracts.diagnosis import (
+from anthill.reasoning.records import BoundRef
+from anthill.reasoning.diagnosis import (
     DiagnosisBasisBinding,
     FaultAnchorBinding,
 )

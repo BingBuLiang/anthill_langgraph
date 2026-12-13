@@ -8,7 +8,7 @@ import pytest
 
 import test_runtime_p01 as runtime
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment
 from ctbench_p2_inputs import StaticReplay, user_payload

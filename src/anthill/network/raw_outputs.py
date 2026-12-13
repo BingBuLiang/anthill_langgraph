@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.observations import RawOutputRef
+from anthill.evidence.observation_records import RawOutputRef
 
 MAX_CAPTURE_BYTES = 1_048_576
 MAX_WINDOW_BYTES = 4096

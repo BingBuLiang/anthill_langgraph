@@ -28,13 +28,11 @@ r"""Step 2-a：设备运行配置读取能力（READ_DEVICE_CONFIG）。
 import pytest
 
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.contracts.case import DiagnosisGoal, ReportedSymptom, TaskContract
-from anthill.contracts.enums import (
-    ConfigSection,
-    NegativeProofStatus,
-)
+from anthill.case.records import DiagnosisGoal, ReportedSymptom, TaskContract
+from anthill.evidence.status import NegativeProofStatus
+from anthill.network.read_types import ConfigSection
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.network.reads import ReadRequest, ReadScope
 from anthill.network.capabilities import (
     CONFIG_PARSER_VERSION,
     CONFIG_SEMANTIC_MODEL_VERSION,

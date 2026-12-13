@@ -6,11 +6,11 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol
 
-from anthill.contracts.context_pack import ContextEpochs, EpochMatch
-from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.errors import UnsupportedCapability
-from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
-from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.epochs import ContextEpochs, EpochMatch
+from anthill.evidence.status import ObservationStatus
+from anthill.network.errors import UnsupportedCapability
+from anthill.evidence.records import EvaluationContext, EvidenceRecord, VersionAnchor
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.evidence.ledger import InMemoryEvidenceLedger, source_observation_ids
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 from anthill.network.capabilities import CapabilityRegistry, ReadCapability

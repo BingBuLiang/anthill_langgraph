@@ -13,16 +13,14 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType
+from anthill.network.object_ref import ObjectRef
+from anthill.network.read_types import ObjectType
 from anthill.topology.pool import TopologyPool
-from anthill.contracts.relations import (
-    RelationInput,
-    TopologySource,
-    NetworkRelationKind,
+from anthill.topology.relations import (
     NetworkRelationType,
+    RelationInput,
     RelationOrigin,
-    relation_spec,
+    TopologySource,
 )
 
 _CASE = "case:network-relation"
@@ -87,8 +85,6 @@ def test_reported_connectivity_uses_devices_and_is_not_a_physical_link() -> None
                    material=TopologySource(origin=RelationOrigin.USER_REPORTED, refs=("reported-context:0",)),
                )
 
-    assert not relation_spec(reported.relation_type).directed
-    assert relation_spec(reported.relation_type).kind is NetworkRelationKind.UNSPECIFIED
     # “用户说两台设备相连”不是“这两个端口物理直连”。
     assert reported.relation_type != _link("rel:observed").relation_type
     with pytest.raises(ValidationError, match="REPORTED_CONNECTIVITY requires DEVICE"):
@@ -101,9 +97,7 @@ def test_reported_connectivity_uses_devices_and_is_not_a_physical_link() -> None
         )
 
 
-def test_kind_and_direction_derive_from_the_relation_type() -> None:
-    assert relation_spec(NetworkRelationType.PHYSICAL_LINK).kind is NetworkRelationKind.PHYSICAL
-    assert not relation_spec(NetworkRelationType.PHYSICAL_LINK).directed
+def test_relation_input_cannot_override_kind() -> None:
     assert "kind" not in RelationInput.model_fields
 
 
@@ -122,9 +116,7 @@ def test_relation_rejects_endpoints_outside_the_spec() -> None:
             material=TopologySource(origin=RelationOrigin.LAB_DECLARED, refs=("lab:topology",)),
         )
 
-    binding = _binding("rel:binding", source=_CE_POLICY, target=_CE_PEER)
-    assert relation_spec(binding.relation_type).directed
-    assert relation_spec(binding.relation_type).kind is NetworkRelationKind.CONFIG_DEPENDENCY
+    _binding("rel:binding", source=_CE_POLICY, target=_CE_PEER)
 
 
 def test_relation_needs_two_distinct_endpoints_and_traceable_refs() -> None:

@@ -21,15 +21,16 @@ from datetime import UTC, datetime
 import pytest
 
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.enums import (
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.evidence.status import (
     CoverageCompleteness,
     NegativeProofStatus,
     ObservationStatus,
 )
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.network.reads import ReadRequest, ReadScope
 from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
+from anthill.evidence.observations import InMemoryObservationStore
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.adapters.fake import FakeReadGateway
 from anthill.network.capabilities import (
     READ_BGP_ROUTE,

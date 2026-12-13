@@ -8,18 +8,16 @@ from hashlib import sha256
 from re import fullmatch
 from uuid import NAMESPACE_URL, uuid5
 
-from anthill.contracts.case import TaskContract
-from anthill.contracts.cognition import (
+from anthill.case.records import TaskContract
+from anthill.agents.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
+from anthill.reasoning.records import (
     BoundRef,
     Claim,
     ClaimEvaluation,
     CognitionCommit,
     Hypothesis,
     Producer,
-    ProposeHypotheses,
     Relation,
-    ReviseHypothesis,
-    SubmitClaims,
 )
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.evidence.references import ReferenceIssue

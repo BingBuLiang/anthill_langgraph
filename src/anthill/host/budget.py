@@ -11,8 +11,9 @@ def wire_balance(value: int | float | None) -> int | None:
 
 from pydantic import JsonValue
 
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.errors import BudgetExceeded, ContractViolation
+from anthill.host.resources import BudgetResource
+from anthill.contracts.errors import ContractViolation
+from anthill.host.exceptions import BudgetExceeded
 
 
 def reservation_key(case_id: str, request_id: str) -> str:

@@ -3,9 +3,9 @@
 from collections.abc import Collection
 
 
-from anthill.contracts.cognition import SubmitClaims
-from anthill.contracts.diagnosis import CliReadProposal
-from anthill.contracts.verification import (
+from anthill.agents.cognition import SubmitClaims
+from anthill.agents.reads import CliReadProposal
+from anthill.agents.hypothesis_verification.actions import (
     InspectEvidenceAction,
     LoadSkillAction,
     ReadCliAction,
@@ -13,8 +13,8 @@ from anthill.contracts.verification import (
     ReportVerification,
     RequestDiscoveryAction,
     VerificationAction,
-    VerificationAssignment,
 )
+from anthill.host.assignments import VerificationAssignment
 from anthill.host.native_tools import (
     ClaimAction,
     RelateAction,

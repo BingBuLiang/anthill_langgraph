@@ -19,28 +19,27 @@ from anthill.host.session import RoleSession
 from anthill.host.structural_batch import execute_structural_batch
 from anthill.evidence.references import ReferenceIssue
 from anthill.communication.messages import SCOPING_ROLE, ScopingRequestPayload
-from anthill.contracts.context_pack import ContextPack
-from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
+from anthill.workbench.views import ContextPack
+from anthill.agents.reads import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
 from anthill.host import scoping_budget
 from anthill.host.budget import wire_balance
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
-from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.observations import OutputStream
-from anthill.contracts.scoping import (
-    ScopingGoal,
-    ScopingInspectEvidence,
-    InitialScopingHandoff,
+from anthill.host.resources import BudgetResource
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
+from anthill.agents.inspection import EvidenceAction
+from anthill.evidence.observation_records import OutputStream
+from anthill.agents.scoping.actions import (
     DirectedScopingReturn,
-    ScopingReturnTrigger,
+    InitialScopingHandoff,
+    ScopingInspectEvidence,
     ScopingRemoval,
 )
-from anthill.contracts.topology_update import (
+from anthill.host.scoping_records import ScopingGoal, ScopingReturnTrigger
+from anthill.topology.updates import (
     MAX_STRUCTURAL_ASSERTIONS,
     ScopingStructuralAssertions,
     StructuralAssertion,
 )
-from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import (
     argument_failure,
     error_result,

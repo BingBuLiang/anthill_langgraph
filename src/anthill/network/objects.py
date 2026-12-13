@@ -7,10 +7,10 @@ from typing import Annotated, Literal
 
 from pydantic import BeforeValidator, Field, IPvAnyAddress, ValidationError, model_validator
 
-from anthill.contracts.addressing import RoutePrefix
+from anthill.network.addressing import RoutePrefix
 from anthill.contracts.base import StrictModel
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType
+from anthill.network.object_ref import ObjectRef
+from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
 
 type IPFamily = Literal["ipv4", "ipv6"]

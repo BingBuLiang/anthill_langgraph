@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from anthill.contracts.case import TaskContract
+from anthill.case.records import TaskContract
 from anthill.contracts.errors import PermissionDenied
 
 

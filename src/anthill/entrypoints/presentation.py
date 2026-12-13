@@ -20,11 +20,10 @@ from collections.abc import Mapping, Sequence
 
 from anthill.entrypoints.intent import derive_network_intents
 from anthill.ctbench.scoring import requested_destination, scoring_line
-from anthill.contracts.case import OutputSpec, TaskContract
-from anthill.contracts.diagnosis import DiagnosisResult
-from anthill.contracts.enums import CaseStatus
-from anthill.contracts.relations import RELATION_SPECS, EndpointRef, OpenTopologyObject
-from anthill.contracts.scopes import InvestigationScope
+from anthill.case.records import CaseStatus, OutputSpec, TaskContract
+from anthill.case.diagnosis import DiagnosisResult
+from anthill.topology.relations import RELATION_SPECS, EndpointRef, OpenTopologyObject
+from anthill.host.scopes import InvestigationScope
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.topology.pool import TopologyPool
 from anthill.network.derivation import DerivationGap

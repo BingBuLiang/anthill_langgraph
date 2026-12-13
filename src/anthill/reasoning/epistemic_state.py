@@ -2,10 +2,10 @@
 
 from dataclasses import dataclass, field
 
-from anthill.contracts.cognition import (
+from anthill.reasoning.records import (
     BoundRef, Claim, ClaimEvaluation, CognitionCommit, Hypothesis, Relation,
 )
-from anthill.contracts.context_pack import EpistemicStateSummary, HypothesisStateSummary
+from anthill.workbench.views import EpistemicStateSummary, HypothesisStateSummary
 from anthill.contracts.errors import ContractViolation
 
 

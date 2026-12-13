@@ -4,8 +4,8 @@ import pytest
 from gda_fixtures import material_index, validate_scripted_turn
 from test_p4_a_1_vertical_slices import _app
 
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.enums import CaseStatus
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.case.records import CaseStatus
 
 
 @pytest.mark.parametrize("load_stage", ["before_read", "after_read", "never"])

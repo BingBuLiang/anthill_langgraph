@@ -13,42 +13,39 @@ from typing import TYPE_CHECKING, Protocol
 
 from pydantic import JsonValue
 
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import (
-    CoverageCompleteness,
-    EvidenceOrigin,
-    ObjectType,
-    ObservationStatus,
-)
-from anthill.contracts.errors import ContractViolation, UnsupportedCapability
-from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
-from anthill.contracts.observations import ObservationRecord, observation_version_scope
-from anthill.contracts.relations import (
-    RELATION_SPECS,
-    OpenTopologyRelation,
+from anthill.network.object_ref import ObjectRef
+from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.status import CoverageCompleteness, EvidenceOrigin, ObservationStatus
+from anthill.network.read_types import ObjectType
+from anthill.contracts.errors import ContractViolation
+from anthill.network.errors import UnsupportedCapability
+from anthill.evidence.records import EvaluationContext, EvidenceRecord, VersionAnchor
+from anthill.evidence.observation_records import ObservationRecord, observation_version_scope
+from anthill.topology.relations import (
     EndpointRef,
+    NetworkRelationType,
+    ObjectFingerprint,
+    OpenTopologyRelation,
+    PremiseStatus,
+    RELATION_SPECS,
+    ReferenceAddressMatch,
+    ReferenceAssociations,
+    RelationOrigin,
+    RelationPremise,
+    RelationSemanticKey,
+    RouteNextHopRef,
     TopologyNode,
     TopologyObjectRef,
     TopologySource,
-    RouteNextHopRef,
-    ReferenceAddressMatch,
-    ReferenceAssociations,
     UnresolvedEndpoint,
     UnresolvedRef,
-    NetworkRelationType,
-    ObjectFingerprint,
-    RelationOrigin,
-    RelationSemanticKey,
     object_fingerprint,
 )
-from anthill.contracts.scoping import (
-    PremiseStatus,
+from anthill.topology.details import (
     RelationApplicability,
     RelationComposition,
-    RelationPremise,
-    TopologySupport,
     TopologyEdgeDetail,
+    TopologySupport,
 )
 from anthill.evidence.applicability import (
     EvidenceApplicability,

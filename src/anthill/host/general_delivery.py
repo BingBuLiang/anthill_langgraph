@@ -10,13 +10,11 @@ from anthill.communication.scoping import (
     require_scoping_wire,
     scoping_delivery_events,
 )
-from anthill.contracts.context_pack import (
+from anthill.knowledge.skill_material import (
     KnowledgeSlice,
 )
-from anthill.contracts.enums import (
-    BudgetResource,
-    ObservationStatus,
-)
+from anthill.evidence.status import ObservationStatus
+from anthill.host.resources import BudgetResource
 from anthill.contracts.errors import (
     ContractViolation,
     DomainError,

@@ -20,7 +20,7 @@ from test_p3_s5_verification import s5 as s5
 
 from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.case import results
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CONFIG_CAPTURE
 from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind

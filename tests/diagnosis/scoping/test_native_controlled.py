@@ -14,25 +14,20 @@ from anthill.workbench.scoping import scoping_model_input
 from anthill.host.scoping_execution import (
     investigate_structure,
 )
-from anthill.contracts.case import DiagnosisGoal
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context_pack import (
-    ContextEpochs,
+from anthill.case.records import DiagnosisGoal
+from anthill.network.object_ref import ObjectRef
+from anthill.evidence.epochs import ContextEpochs, EpochMatch
+from anthill.workbench.views import (
     ContextPack,
-    EpochMatch,
     EvidenceSummary,
-    PackTopology,
     PackScope,
     PackTaskConstraints,
+    PackTopology,
 )
-from anthill.contracts.enums import (
-    BudgetResource,
-    CoverageCompleteness,
-    EvidenceOrigin,
-    NegativeProofStatus,
-)
-from anthill.contracts.evidence import Coverage, VersionAnchor
-from anthill.contracts.scopes import ScopeReadiness
+from anthill.evidence.status import CoverageCompleteness, EvidenceOrigin, NegativeProofStatus
+from anthill.host.resources import BudgetResource
+from anthill.evidence.records import Coverage, VersionAnchor
+from anthill.host.scopes import ScopeReadiness
 from anthill.communication.messages import ScopingRequestPayload
 from anthill.agents.scoping.agent import ModelScopingAgent
 
@@ -83,7 +78,7 @@ def test_scoping_view_retains_evidence_and_authorization_without_mutating_host_c
 
 
 def test_scoping_view_uses_capture_locators_for_edges_with_multiple_sources():
-    from anthill.contracts.scoping import TopologyEdgeDetail, TopologySupport
+    from anthill.topology.details import TopologyEdgeDetail, TopologySupport
 
     left, right = (ObjectRef(object_type="INTERFACE", identity={"device": dev, "name": "eth0"})
                    for dev in ("CE", "ISP"))

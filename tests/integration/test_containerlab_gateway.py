@@ -18,12 +18,12 @@ import pytest
 from anthill.host.task_constraints import UserTaskConstraints
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.policy import default_lab_host_policy, resolve_policy
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.enums import (
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.evidence.status import (
     ObservationStatus,
 )
-from anthill.contracts.errors import UnsupportedCapability
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.network.errors import UnsupportedCapability
+from anthill.network.reads import ReadRequest, ReadScope
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import (
     READ_BGP_ROUTE,

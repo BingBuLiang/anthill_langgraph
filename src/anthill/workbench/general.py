@@ -5,11 +5,11 @@ from itertools import islice
 
 from anthill.communication.delivery import report_wire
 from anthill.communication.messages import HandoffEnvelope, VerificationReport
-from anthill.contracts.case import OutputSpec
-from anthill.contracts.context_pack import ContextPack
-from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.scoping import ScopingResult
+from anthill.case.records import OutputSpec
+from anthill.workbench.views import ContextPack
+from anthill.evidence.status import ObservationStatus
+from anthill.evidence.observation_records import ObservationRecord
+from anthill.host.scoping_records import ScopingResult
 from anthill.evidence.citations import merge_ranges
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS

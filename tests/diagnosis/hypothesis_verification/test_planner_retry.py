@@ -10,14 +10,16 @@ from pydantic import JsonValue
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.session import RoleSession
 from anthill.host.budget import BudgetLedger
-from anthill.contracts.context_pack import ContextPack
+from anthill.workbench.views import ContextPack
 from anthill.host.grants import issue_verification_assignment
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.enums import BudgetResource, NegativeProofStatus
-from anthill.contracts.verification import VerificationAction, VerificationAssignment
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.evidence.status import NegativeProofStatus
+from anthill.host.resources import BudgetResource
+from anthill.agents.hypothesis_verification.actions import VerificationAction
+from anthill.host.assignments import VerificationAssignment
 from anthill.communication.messages import VerificationRequestPayload
-from anthill.contracts.network import ReadScope
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.network.reads import ReadScope
+from anthill.host.scopes import InvestigationScope, InvestigationTarget
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import tool_failure
 from anthill.host.validation import schema_issue

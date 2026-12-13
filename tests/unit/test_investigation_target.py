@@ -8,9 +8,9 @@ from anthill.network.selectors import (
     _OPTION_SELECTORS,
     observation_target,
 )
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.network import ReadRequest, ReadScope
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.network.object_ref import ObjectRef
+from anthill.network.reads import ReadRequest, ReadScope
+from anthill.host.scopes import InvestigationScope, InvestigationTarget
 from anthill.network.objects import (
     IncompleteObjectIdentity,
     ObjectSchemaRegistry,

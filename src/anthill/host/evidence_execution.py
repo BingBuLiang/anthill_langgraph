@@ -17,26 +17,18 @@ from anthill.evidence.references import ReferenceIssue
 from anthill.topology.versions import note_topology_delivery, topology_version
 from anthill.reasoning.versions import bind_delivered_version, canonical_ref
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.errors import (
-    BudgetExceeded,
-    ContractViolation,
-    PermissionDenied,
-)
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.evidence_access import (
-    EvidenceAction,
-    QueryTopologyAction,
-    ReadEvidenceAction,
-    RecallEvidenceAction,
-    RecallTarget,
-    SearchEvidenceAction,
-)
-from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
-from anthill.contracts.relations import ReferenceAssociations
-from anthill.contracts.paths import PathQuery, PathResult
+from anthill.case.records import CaseRecord
+from anthill.evidence.epochs import ContextEpochs
+from anthill.host.resources import BudgetResource
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.exceptions import BudgetExceeded
+from anthill.evidence.records import EvidenceRecord
+from anthill.agents.inspection import EvidenceAction, RecallEvidenceAction, RecallTarget
+from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
+from anthill.topology.requests import QueryTopologyAction
+from anthill.evidence.observation_records import ObservationRecord, OutputStream, RawOutputRef
+from anthill.topology.relations import ReferenceAssociations
+from anthill.topology.paths import PathQuery, PathResult
 from anthill.topology.inspection import inspect_topology
 from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
 from anthill.workbench.working_set import WorkingSet, settlement_restore_options

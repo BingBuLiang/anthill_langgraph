@@ -6,8 +6,8 @@ observation's coverage is sufficient to prove negative claims (absence of entiti
 
 from collections.abc import Callable, Mapping
 
-from anthill.contracts.enums import EvidenceOrigin
-from anthill.contracts.evidence import Coverage, EvidenceRecord
+from anthill.evidence.status import EvidenceOrigin
+from anthill.evidence.records import Coverage, EvidenceRecord
 
 
 def can_prove_absence(coverage: Coverage, requested_domain: str) -> bool:

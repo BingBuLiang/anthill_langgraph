@@ -9,8 +9,8 @@ from anthill.workbench.projection import material_ranges
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.host.scoping import ScopingRunner
 from anthill.host import general_delivery
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.network import READ_CLI
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI
 from ctbench_p2_inputs import user_payload
 from test_r1_multihop_integration import SEED, TRANSIT, _environment, _observe
 from test_realignment_p2_native_history import SEED_RAW, _user_field

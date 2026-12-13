@@ -10,10 +10,10 @@ from threading import Lock
 from pydantic import AwareDatetime, Field
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import CoverageCompleteness, EvidenceOrigin, ObservationStatus
+from anthill.evidence.status import CoverageCompleteness, EvidenceOrigin, ObservationStatus
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import EvidenceRecord, VersionAnchor
-from anthill.evidence.observations import ObservationRecord
+from anthill.evidence.records import EvidenceRecord, VersionAnchor
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.capabilities import READ_DEVICE_CONFIG, ConfigSnapshotResponse
 
 

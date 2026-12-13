@@ -9,7 +9,7 @@ from typing import cast
 
 from pydantic import JsonValue
 
-from anthill.contracts.observations import OutputStream, RawOutputRef
+from anthill.evidence.observation_records import OutputStream, RawOutputRef
 
 
 @dataclass(frozen=True, slots=True)

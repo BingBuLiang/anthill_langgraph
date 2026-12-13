@@ -13,9 +13,8 @@ from anthill.entrypoints.presentation import render_diagnosis_result, render_dia
 from anthill.evidence.material_names import CaseReferences
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.contracts.base import StrictModel
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.diagnosis import DiagnosisDecisionProposal
-from anthill.contracts.enums import CaseStatus
+from anthill.case.records import CaseRecord, CaseStatus
+from anthill.reasoning.diagnosis import DiagnosisDecisionProposal
 from anthill.contracts.errors import ContractViolation
 
 
@@ -80,8 +79,6 @@ def derive_trace_action_tag(kind: str, payload: dict[str, JsonValue]) -> str | N
     action = payload.get("action")
     if isinstance(action, dict):
         action = action.get("kind")
-    if not isinstance(action, str):
-        action = payload.get("next_action")
     decision = payload.get("decision")
     if action == "CONCLUDE" or decision == "CONCLUDE":
         return "DIAGNOSIS.CONCLUDE"

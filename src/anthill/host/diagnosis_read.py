@@ -7,12 +7,15 @@ from anthill.host.budget import BudgetLedger, reservation_key
 from anthill.network.selectors import bind_unique_afi
 from anthill.evidence.references import ReferenceIssue
 from anthill.reasoning.versions import canonical_ref
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.context_pack import ReadFeedback
-from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal
-from anthill.contracts.enums import BudgetResource, EvidenceReadStatus
-from anthill.contracts.errors import BudgetExceeded, ContractViolation, ObservationProcessingError
-from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.case.records import CaseRecord
+from anthill.evidence.feedback import ReadFeedback
+from anthill.agents.reads import CliReadProposal, DiagnosisReadProposal
+from anthill.evidence.status import EvidenceReadStatus
+from anthill.host.resources import BudgetResource
+from anthill.contracts.errors import ContractViolation
+from anthill.evidence.errors import ObservationProcessingError
+from anthill.host.exceptions import BudgetExceeded
+from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.evidence.interpreter import InterpretationResult, ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.gateway import GatekeepingReadGateway

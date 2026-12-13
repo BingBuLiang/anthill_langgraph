@@ -35,39 +35,30 @@ from anthill.communication.scoping import (
     scoping_request,
     screen_initial_handoff,
 )
-from anthill.contracts.context_pack import (
-    ContextPack,
-    EpochMatch,
-)
-from anthill.contracts.diagnosis import (
+from anthill.evidence.epochs import EpochMatch
+from anthill.workbench.views import ContextPack
+from anthill.agents.reads import (
     CliReadProposal,
     DiagnosisReadProposal,
     SkillLoadProposal,
 )
-from anthill.contracts.enums import (
-    BudgetResource,
-    CaseStatus,
-    ObservationStatus,
-)
-from anthill.contracts.errors import (
-    BudgetExceeded,
-    ContractViolation,
-    DomainError,
-    PermissionDenied,
-    UnsupportedCapability,
-)
-from anthill.contracts.network import READ_CLI, ReadRequest
-from anthill.contracts.observations import ObservationRecord, OutputStream
-from anthill.contracts.scoping import (
+from anthill.case.records import CaseStatus
+from anthill.evidence.status import ObservationStatus
+from anthill.host.resources import BudgetResource
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
+from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
+from anthill.network.errors import UnsupportedCapability
+from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.evidence.observation_records import ObservationRecord, OutputStream
+from anthill.agents.scoping.actions import (
     DirectedScopingReturn,
     InitialScopingHandoff,
-    ScopingGoal,
-    ScopingRawCoverage,
     ScopingRemoval,
-    ScopingResult,
 )
-from anthill.contracts.topology_update import StructuralAssertion
-from anthill.contracts.verification import RequestDiscoveryAction, VerificationAssignment
+from anthill.host.scoping_records import ScopingGoal, ScopingRawCoverage, ScopingResult
+from anthill.topology.updates import StructuralAssertion
+from anthill.agents.hypothesis_verification.actions import RequestDiscoveryAction
+from anthill.host.assignments import VerificationAssignment
 from anthill.evidence.disclosure import (
     delivered_material_observation,
     require_scoping_cues,
@@ -80,7 +71,6 @@ from anthill.host.availability import exact_replay_commands, topology_query_stam
 from anthill.host.budget import ACCESS_RESOURCES, wire_balance
 from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.host.diagnosis_session import DiagnosisSession
-from anthill.host.exceptions import ModelCallFailed
 from anthill.host.history_authority import bind_disclosed_sources
 from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.host.scope import initial_footprint

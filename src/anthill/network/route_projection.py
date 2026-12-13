@@ -11,10 +11,11 @@ from ipaddress import ip_address, ip_network
 from math import isfinite
 from re import fullmatch
 
-from anthill.contracts.enums import ObservationStatus, PrefixQuerySemantics
+from anthill.evidence.status import ObservationStatus
+from anthill.network.read_types import PrefixQuerySemantics
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.network import ReadRequest, bgp_route_selection
-from anthill.contracts.observations import ObservationRecord
+from anthill.network.reads import ReadRequest, bgp_route_selection
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.capabilities import BgpRouteCapability, BgpRouteResponse, BgpRouteScope
 from anthill.network.frr import compile_read
 

@@ -3,10 +3,10 @@
 import pytest
 
 from anthill.entrypoints.presentation import render_diagnosis_result
-from anthill.contracts.case import DiagnosisGoal, OutputSpec, TaskContract
-from anthill.contracts.diagnosis import DiagnosisDecisionProposal, DiagnosisResult, FaultAnchor
-from anthill.contracts.enums import DiagnosisDecision
-from anthill.contracts.evidence import VersionAnchor
+from anthill.case.records import DiagnosisGoal, OutputSpec, TaskContract
+from anthill.case.diagnosis import DiagnosisResult
+from anthill.reasoning.diagnosis import DiagnosisDecision, DiagnosisDecisionProposal, FaultAnchor
+from anthill.evidence.records import VersionAnchor
 
 
 def fixture_result():

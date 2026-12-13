@@ -16,20 +16,23 @@ from anthill.host.grants import (
 )
 from anthill.host.verification_host import VerificationHost
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
-from anthill.contracts.context_pack import (
+from anthill.case.records import (
+    CaseRecord,
+    CaseStatus,
+    DiagnosisGoal,
+    ReportedSymptom,
+    TaskContract,
+)
+from anthill.evidence.epochs import (
     ContextEpochs,
 )
-from anthill.contracts.enums import (
-    BudgetResource,
-    CaseStatus,
-)
+from anthill.host.resources import BudgetResource
 from anthill.contracts.errors import PermissionDenied
 from anthill.communication.messages import (
     VerificationRequestPayload,
     VerificationPurpose,
 )
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.host.scopes import InvestigationScope, InvestigationTarget
 from anthill.agents.hypothesis_verification.planner import (
     ModelVerificationPlanner,
 )
@@ -248,7 +251,7 @@ async def test_model_verification_planner_receives_direct_report_prompt_and_sche
     ],
 )
 def test_observation_read_requires_a_live_grant(mode: str, denial: str) -> None:
-    from anthill.contracts.network import ReadRequest
+    from anthill.network.reads import ReadRequest
 
     case, scope = _case_and_scope()
     goal = _open_goal(case.case_id, scope.scope_id)
@@ -281,7 +284,7 @@ def test_observation_read_requires_a_live_grant(mode: str, denial: str) -> None:
     ("READ_VRRP_STATUS", {}, {}, {}, {"vrid": "1"}),
 ])
 def test_observation_scope_matches_operation_selectors(operation, grant, scope_fields, args, forbidden):
-    from anthill.contracts.network import ReadRequest, ReadScope
+    from anthill.network.reads import ReadRequest, ReadScope
 
     case, scope = _case_and_scope()
     case = case.model_copy(update={"task": case.task.model_copy(update={

@@ -7,7 +7,7 @@ import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.infrastructure.agent_backends.structured_openai import (
     OpenAIStructuredModel,
     _parse_model_json,

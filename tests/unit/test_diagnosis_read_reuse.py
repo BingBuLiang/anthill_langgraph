@@ -2,9 +2,9 @@
 
 from anthill.evidence.read_reuse import reusable_read_feedback
 from anthill.network.selectors import bind_unique_afi, unique_afi_from_prefix
-from anthill.contracts.context_pack import ReadFeedback
-from anthill.contracts.enums import EvidenceReadStatus, ObservationStatus
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.evidence.feedback import ReadFeedback
+from anthill.evidence.status import EvidenceReadStatus, ObservationStatus
+from anthill.network.reads import ReadRequest, ReadScope
 
 
 def _feedback(**updates: object) -> ReadFeedback:

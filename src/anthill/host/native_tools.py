@@ -11,15 +11,23 @@ from pydantic import BaseModel, Field, ValidationError
 from pydantic_core import to_json
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.cognition import (
-    DEVICE_TARGETS, NEUTRAL_BASIS, ClaimUpdate, EvidenceAssessment, ProposeHypotheses,
-    ProposeHypothesis, Ref, RelationKind, RelationUpdate, SubmitClaims, Text,
+from anthill.agents.cognition import (
+    ClaimUpdate,
+    DEVICE_TARGETS,
+    NEUTRAL_BASIS,
+    ProposeHypotheses,
+    ProposeHypothesis,
+    RelationUpdate,
+    SubmitClaims,
 )
-from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
-from anthill.contracts.errors import ContractViolation, UnsupportedCapability
-from anthill.contracts.evidence_access import EvidenceAction, QueryTopologyAction
-from anthill.contracts.verification import InspectEvidenceAction
-from anthill.contracts.network import READ_CLI
+from anthill.reasoning.records import EvidenceAssessment, Ref, RelationKind, Text
+from anthill.agents.reads import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
+from anthill.contracts.errors import ContractViolation
+from anthill.network.errors import UnsupportedCapability
+from anthill.agents.inspection import EvidenceAction
+from anthill.topology.requests import QueryTopologyAction
+from anthill.agents.hypothesis_verification.actions import InspectEvidenceAction
+from anthill.network.reads import READ_CLI
 from anthill.evidence.material_names import CaseReferences, map_material_refs, short_name
 from anthill.host.exceptions import ModelCallFailed
 from anthill.workbench import projection

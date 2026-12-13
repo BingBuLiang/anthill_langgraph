@@ -16,17 +16,19 @@ from anthill.host.budget import BudgetLedger
 from anthill.host.scope import initialize_scope
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import BudgetResource, CaseStatus, ObjectType, ObservationStatus
+from anthill.case.records import CaseRecord, CaseStatus, DiagnosisGoal, TaskContract
+from anthill.network.object_ref import ObjectRef
+from anthill.evidence.status import ObservationStatus
+from anthill.host.resources import BudgetResource
+from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.relations import (
+from anthill.topology.relations import (
     RelationInput,
     TopologySource,
     NetworkRelationType,
     RelationOrigin,
 )
-from anthill.evidence.observations import ObservationRecord
+from anthill.evidence.observation_records import ObservationRecord
 
 CASE_ID = "case:p3-f1"
 READ = BudgetResource.NETWORK_READ
@@ -71,7 +73,7 @@ def test_schema_and_commits_are_visible_in_a_new_process(store: SQLiteDomainStor
 import json
 import sys
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 
 with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
     case = tx.get(sys.argv[2])
@@ -101,7 +103,7 @@ with SQLiteDomainStore(sys.argv[1]).transaction(write=False) as tx:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15, 17])
+@pytest.mark.parametrize("legacy_version", [0, 1, 8, 9, 10, 11, 12, 15, 17, 19])
 @pytest.mark.parametrize("journal_mode", ["DELETE", "WAL"])
 def test_refuses_legacy_schema_without_touching_database_or_archive(
     tmp_path, legacy_version, journal_mode,
@@ -154,7 +156,7 @@ def test_new_schema_only_creates_current_tables(store):
         assert tx.get(CASE_ID).status is CaseStatus.CREATED
 
 
-@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, 17, SCHEMA_VERSION + 1])
+@pytest.mark.parametrize("version", [8, 9, 10, 11, 12, 15, 17, 19, SCHEMA_VERSION + 1])
 def test_refuses_legacy_schema_still_in_wal_without_opening_for_write(tmp_path, monkeypatch, version):
     path = tmp_path / "legacy.db"
 

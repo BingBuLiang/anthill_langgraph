@@ -16,10 +16,11 @@ from anthill.case.application import VerificationCaseApplication
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.network import READ_CLI
+from anthill.network.reads import READ_CLI
 from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.network.containerlab import DockerExecTransport
 from anthill.network.adapters.containerlab import ContainerlabReadGateway

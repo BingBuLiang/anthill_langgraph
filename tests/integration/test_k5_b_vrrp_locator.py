@@ -16,8 +16,8 @@ from test_structural_assertions_k4 import (
 )
 
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType
+from anthill.network.object_ref import ObjectRef
+from anthill.network.read_types import ObjectType
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.network import derivation

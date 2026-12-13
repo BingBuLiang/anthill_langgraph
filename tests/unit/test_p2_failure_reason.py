@@ -4,15 +4,15 @@ from datetime import UTC, datetime
 
 import pytest
 
-from anthill.contracts.enums import (
+from anthill.evidence.status import (
     EvidenceReadStatus,
     NegativeProofStatus,
     ObservationStatus,
 )
-from anthill.contracts.evidence import EvaluationContext
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.evidence.records import EvaluationContext
+from anthill.network.reads import ReadRequest, ReadScope
 from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.observations import ObservationRecord
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
 
 NOW = datetime(2026, 11, 22, tzinfo=UTC)

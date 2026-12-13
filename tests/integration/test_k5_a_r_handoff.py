@@ -35,9 +35,9 @@ from anthill.host import context_projector
 from anthill.communication.scoping import RESULT_RELATION_LIMIT
 from anthill.workbench.scoping import initial_handoff_refs
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.relations import OpenTopologyRelation, TopologySource
-from anthill.contracts.scoping import ScopingGoal
+from anthill.network.object_ref import ObjectRef
+from anthill.topology.relations import OpenTopologyRelation, TopologySource
+from anthill.host.scoping_records import ScopingGoal
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.topology.pool import TopologyPool

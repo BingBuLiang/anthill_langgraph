@@ -18,7 +18,7 @@ import run_ctbench as runner
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.host.evidence_execution import ROLE_RAW_TURN_BYTES
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.enums import BudgetResource as Resource
+from anthill.host.resources import BudgetResource as Resource
 from anthill.ctbench import CTBenchCase
 from anthill.host.structured import model_delivery
 from anthill.infrastructure.agent_backends.structured_openai import MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS

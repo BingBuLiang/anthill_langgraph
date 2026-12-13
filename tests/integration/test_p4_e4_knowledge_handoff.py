@@ -8,7 +8,7 @@ import test_runtime_p01 as runtime
 from test_runtime_p01 import completion, events, run_case, tools_reply
 from anthill.workbench.projection import material_ranges
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.contracts.network import READ_CLI
+from anthill.network.reads import READ_CLI
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import SCOPED_CONFIG, CTBenchEnvironment
 from gda_fixtures import sdk_feedback

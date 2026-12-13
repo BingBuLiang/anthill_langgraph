@@ -16,15 +16,17 @@ from anthill.host.evidence_execution import EvidenceAccess, coverage_principal
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.evidence.references import ReferenceIssue
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import BudgetResource, ObjectType, ObservationStatus
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.network.object_ref import ObjectRef
+from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.status import ObservationStatus
+from anthill.host.resources import BudgetResource
+from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
-from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.network import ReadRequest
-from anthill.contracts.observations import ObservationRecord, RawOutputRef
+from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
+from anthill.agents.inspection import EvidenceAction
+from anthill.network.reads import ReadRequest
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 from anthill.network.raw_outputs import MAX_WINDOW_BYTES
 
 
@@ -489,7 +491,7 @@ def test_legacy_identity_never_substitutes_for_authorized_delivery(archive):
     from hashlib import sha256
     from json import dumps
 
-    from anthill.contracts.evidence_access import EvidenceSpan
+    from anthill.evidence.excerpts import EvidenceSpan
 
     record, open_access, store, case = archive
     data = b"router bgp 65000\n neighbor 192.0.2.1 remote-as 65001\n"
@@ -530,7 +532,7 @@ def test_conflicting_canonical_span_source_is_rejected(archive):
     from hashlib import sha256
     from json import dumps
 
-    from anthill.contracts.evidence_access import EvidenceSpan
+    from anthill.evidence.excerpts import EvidenceSpan
 
     record, open_access, store, case = archive
     data = b"router bgp 65000\n"
@@ -827,7 +829,7 @@ def test_topology_binding_uses_confirmed_ranges_and_current_raw_permission(archi
 
 
 def test_quote_requires_unique_confirmed_bytes_and_charges_scans(archive):
-    from anthill.contracts.evidence_access import EvidenceQuote
+    from anthill.evidence.excerpts import EvidenceQuote
 
     record, open_access, store, case = archive
     body = ("same\n界面 active\nsame\nunseen suffix\n").encode()
@@ -864,7 +866,7 @@ def test_quote_requires_unique_confirmed_bytes_and_charges_scans(archive):
 
 
 def test_quote_contiguous_receiver_coverage_and_utf8_byte_limit(archive):
-    from anthill.contracts.evidence_access import EvidenceQuote
+    from anthill.evidence.excerpts import EvidenceQuote
 
     record, open_access, _, _ = archive
     body = ("é" * 1024 + "!").encode()

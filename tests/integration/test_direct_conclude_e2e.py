@@ -6,9 +6,9 @@ from test_p4_a_1_vertical_slices import DirectRouteModel, IndependentRouteModel,
 from test_p4_a_2_vertical_slices import event_rows
 
 from anthill.host.context_projector import DiagnosisContextProjector
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.diagnosis import AlternativeJudgment, DecisionBasis, FaultAnchor
-from anthill.contracts.enums import CaseStatus
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.reasoning.diagnosis import AlternativeJudgment, DecisionBasis, FaultAnchor
+from anthill.case.records import CaseStatus
 
 
 def test_conclusion_schema_uses_evidence_references():

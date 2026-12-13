@@ -7,8 +7,8 @@ from test_p4_a_2_vertical_slices import event_rows
 
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.host.policy import HostPolicy
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.enums import CaseStatus
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.case.records import CaseStatus
 
 
 class RecoveryModel(IndependentRouteModel):

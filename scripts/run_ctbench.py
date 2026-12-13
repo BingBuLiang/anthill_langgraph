@@ -27,11 +27,11 @@ from anthill.host.scoping_budget import INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.infrastructure.topology_export import export_topology
-from anthill.contracts.case import OutputSpec
-from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.records import CaseStatus, OutputSpec
+from anthill.case.commands import CaseRunResult, StartDiagnosisCommand
+from anthill.host.resources import BudgetResource
 from anthill.contracts.errors import DomainError
-from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.ctbench import CTBenchCase, CTBenchClient
 from anthill.ctbench.sdk_audit import CTBenchSDKArchive, archive_sdk_http, guard_case_model_cost
 from anthill.ctbench.session import CTBenchEnvironment

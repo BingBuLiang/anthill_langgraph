@@ -1,11 +1,11 @@
 """Non-authoritative address association holds independently of graph binding."""
 from datetime import UTC, datetime
 
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.network import READ_CLI, ReadRequest
-from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import NetworkRelationType, RouteNextHopRef, TopologySource
+from anthill.network.object_ref import ObjectRef
+from anthill.evidence.epochs import ContextEpochs
+from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.evidence.observation_records import ObservationRecord
+from anthill.topology.relations import NetworkRelationType, RouteNextHopRef, TopologySource
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import containerlab_capabilities
 from anthill.topology.pool import TopologyPool
@@ -131,8 +131,8 @@ def test_versioned_relation_detail_uses_current_and_actual_delivered_version(tmp
     from anthill.evidence.references import ReferenceIssue
     from anthill.topology.versions import topology_version
     from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-    from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-    from anthill.contracts.evidence_access import QueryTopologyAction
+    from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+    from anthill.topology.requests import QueryTopologyAction
 
     graph, report, origin, nodes, project = _graph([("B", None, "s")])
     store = SQLiteDomainStore(tmp_path / "case.sqlite3")

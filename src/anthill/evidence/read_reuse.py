@@ -3,10 +3,11 @@
 from collections.abc import Sequence
 from datetime import datetime
 
-from anthill.contracts.context_pack import ContextEpochs, ReadFeedback
-from anthill.contracts.enums import EvidenceReadStatus, ObservationStatus
-from anthill.contracts.network import READ_CLI, ReadRequest
-from anthill.contracts.observations import ObservationRecord, observation_fresh
+from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.feedback import ReadFeedback
+from anthill.evidence.status import EvidenceReadStatus, ObservationStatus
+from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.evidence.observation_records import ObservationRecord, observation_fresh
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.selectors import read_option_key
 

@@ -14,14 +14,13 @@ from anthill.host.budget import ACCESS_LIMITS
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.topology_commit import commit_structural_assertion
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import CaseStatus
-from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.network import ReadRequest
-from anthill.contracts.observations import ObservationRecord, RawOutputRef
-from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.topology_update import validate_structural_assertion
+from anthill.case.records import CaseRecord, CaseStatus, DiagnosisGoal, TaskContract
+from anthill.evidence.epochs import ContextEpochs
+from anthill.agents.inspection import EvidenceAction
+from anthill.network.reads import ReadRequest
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.host.scopes import InvestigationScope
+from anthill.topology.updates import validate_structural_assertion
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 
 

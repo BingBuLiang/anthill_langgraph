@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 from anthill.communication.delivery import delivered_report_refs, report_wire
 from anthill.contracts.errors import DomainError
-from anthill.contracts.evidence_access import RecallTarget
+from anthill.agents.inspection import RecallTarget
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.report_authority import pending_report_disclosable, report_disclosable
 from anthill.reasoning.reports import report_is_current

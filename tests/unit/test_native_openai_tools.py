@@ -9,7 +9,7 @@ from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.structured import ModelCallFailed
 
 from anthill.host.budget import BudgetLedger
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.host.structured import MeteredStructuredModel
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 

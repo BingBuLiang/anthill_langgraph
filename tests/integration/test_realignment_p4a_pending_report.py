@@ -13,7 +13,8 @@ from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.communication.delivery import committed_report, report_delivery_record_matches, report_ref, report_wire
 from anthill.evidence.references import ReferenceIssue
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 from anthill.communication.messages import VerificationReport
 from anthill.agents.general_diagnosis import supervisor
 

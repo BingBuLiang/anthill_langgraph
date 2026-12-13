@@ -12,20 +12,20 @@ from anthill.communication.messages import (
     ScopingRequestPayload,
     VerificationReport,
 )
-from anthill.contracts.context_pack import (
+from anthill.workbench.views import (
     ContextPack,
     EpistemicStateSummary,
 )
-from anthill.contracts.enums import (
+from anthill.host.resources import (
     BudgetResource,
 )
 from anthill.contracts.errors import (
     ContractViolation,
     PermissionDenied,
 )
-from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.scoping import (
+from anthill.evidence.observation_records import ObservationRecord
+from anthill.host.scopes import InvestigationScope
+from anthill.host.scoping_records import (
     ScopingGoal,
     ScopingResult,
 )

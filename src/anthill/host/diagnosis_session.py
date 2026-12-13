@@ -28,37 +28,30 @@ from anthill.evidence.references import ReferenceIssue, resolve_evidence
 from anthill.reasoning.versions import bind_delivered_version, bind_hypothesis
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
 from anthill.communication.messages import (
-    AgentEndpoint, CommunicationAction, CommunicationSourceProof, RequestEnvelope,
+    AgentEndpoint,
+    CommunicationAction,
+    CommunicationSourceProof,
+    RequestEnvelope,
+    VerificationReport,
 )
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.context_pack import (
-    ContextEpochs,
-    ReadFeedback,
-)
-from anthill.contracts.diagnosis import (
+from anthill.case.records import CaseRecord, CaseStatus
+from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.feedback import ReadFeedback
+from anthill.agents.reads import (
     CliReadProposal,
     DiagnosisReadProposal,
     SkillLoadProposal,
 )
-from anthill.contracts.enums import (
-    BudgetResource,
-    CaseStatus,
-)
-from anthill.contracts.errors import (
-    ContractViolation,
-    PermissionDenied,
-    UnsupportedCapability,
-)
-from anthill.contracts.evidence_access import (
+from anthill.host.resources import BudgetResource
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.network.errors import UnsupportedCapability
+from anthill.agents.inspection import (
     EvidenceAction,
 )
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.communication.messages import (
-    VerificationReport,
-)
-from anthill.contracts.network import ReadRequest
-from anthill.contracts.observations import ObservationRecord, OutputStream
-from anthill.contracts.scopes import InvestigationScope, ScopeReadiness
+from anthill.evidence.records import EvidenceRecord
+from anthill.network.reads import ReadRequest
+from anthill.evidence.observation_records import ObservationRecord, OutputStream
+from anthill.host.scopes import InvestigationScope, ScopeReadiness
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.knowledge.skills import SkillSessionState

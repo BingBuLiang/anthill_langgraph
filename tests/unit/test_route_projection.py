@@ -5,8 +5,8 @@ from datetime import UTC, datetime
 import pytest
 
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.network import ReadRequest, ReadScope
-from anthill.contracts.observations import ObservationRecord, RawOutputRef
+from anthill.network.reads import ReadRequest, ReadScope
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 from anthill.network.capabilities import BgpRouteCapability
 from anthill.network.frr import compile_read
 from anthill.network.route_projection import project_bgp_route, project_peer_route

@@ -17,8 +17,10 @@ from anthill.workbench.scoping import scoping_model_input
 from anthill.workbench.scoping import initial_handoff_refs
 from anthill.topology.versions import present_topology_versions
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus, ReadFeedback
-from anthill.contracts.scoping import ScopingGoal
+from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.feedback import ReadFeedback
+from anthill.workbench.views import ContextPackFocus
+from anthill.host.scoping_records import ScopingGoal
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.infrastructure.agent_backends.structured_openai import MAX_INPUT_BYTES
 from anthill.network.capabilities import CapabilityRegistry

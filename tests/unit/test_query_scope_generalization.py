@@ -24,7 +24,7 @@ from __future__ import annotations
 import pytest
 
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.network.reads import ReadRequest, ReadScope
 from anthill.network.capabilities import BgpPeerScope, BgpRouteScope
 from anthill.network.frr import (
     READ_BGP_PEER_STATUS,

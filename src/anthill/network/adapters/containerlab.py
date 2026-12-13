@@ -32,16 +32,17 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
-from anthill.contracts.network import READ_CLI, ReadRequest
-from anthill.contracts.observations import (
+from anthill.evidence.status import ObservationStatus
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.network.errors import UnsupportedCapability
+from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.evidence.observation_records import (
     ArchiveStatus,
     NormalizationStatus,
+    ObservationRecord,
     OutputStream,
     RawOutputRef,
 )
-from anthill.evidence.observations import ObservationRecord
 from anthill.network.capabilities import BgpPeerResponse
 from anthill.network.cli_policy import (
     DEFAULT_CLI_SAFETY_POLICY,

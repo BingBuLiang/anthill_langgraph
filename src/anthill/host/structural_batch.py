@@ -6,13 +6,13 @@ from sqlite3 import Error as SQLiteError
 from pydantic import JsonValue, ValidationError
 
 from anthill.agents.scoping.native_tools import assertion_rejection, invalid_assertion
-from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
-from anthill.contracts.topology_update import (
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
+from anthill.topology.updates import (
     ScopingStructuralAssertions, StructuralAssertion, StructuralAssertionOutcome,
     structural_assertion_result, validate_structural_assertion,
 )
 from anthill.evidence.references import ReferenceIssue
-from anthill.host.exceptions import ModelCallFailed
 from anthill.host.structured import ModelDelivery
 from anthill.topology.structural_assertions import independent_assertion_parts
 from anthill.workbench.scoping import annotate_structural_source

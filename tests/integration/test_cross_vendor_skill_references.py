@@ -10,7 +10,7 @@ from ctbench_p2_inputs import StaticReplay, user_payload
 from test_scoping_capability_p2 import CORPUS
 
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY, SkillSessionState

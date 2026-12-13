@@ -14,20 +14,19 @@ from pydantic import (
     model_validator,
 )
 
-from anthill.contracts.addressing import RoutePrefix as RoutePrefix
+from anthill.network.addressing import RoutePrefix
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import (
-    BgpPeerState,
-    ConfigSection,
+from anthill.evidence.status import (
     CoverageCompleteness,
     EvidenceOrigin,
     EvidenceReadStatus,
     NegativeProofStatus,
-    PrefixQuerySemantics,
 )
-from anthill.contracts.errors import ContractViolation, UnsupportedCapability
-from anthill.contracts.evidence import ConfigPath, Coverage
-from anthill.contracts.network import ReadRequest, ReadScope, bgp_route_selection
+from anthill.network.read_types import BgpPeerState, ConfigSection, PrefixQuerySemantics
+from anthill.contracts.errors import ContractViolation
+from anthill.network.errors import UnsupportedCapability
+from anthill.evidence.records import ConfigPath, Coverage
+from anthill.network.reads import ReadRequest, ReadScope, bgp_route_selection
 from anthill.evidence.coverage import can_prove_absence
 from anthill.knowledge import validate_protocol_vocabulary
 from anthill.network.config_slicer import slice_running_config

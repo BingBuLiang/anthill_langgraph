@@ -8,7 +8,7 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.contracts.network import READ_CLI
+from anthill.network.reads import READ_CLI
 
 
 async def test_gda_reuses_zero_text_matches_without_advancing_progress(tmp_path, monkeypatch):

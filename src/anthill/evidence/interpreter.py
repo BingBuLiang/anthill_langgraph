@@ -26,21 +26,19 @@ import json
 from pydantic import ValidationError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import (
+from anthill.evidence.status import (
     CoverageCompleteness,
     EvidenceOrigin,
     EvidenceReadStatus,
     NegativeProofStatus,
     ObservationStatus,
 )
-from anthill.contracts.errors import (
-    ContractViolation,
-    ObservationProcessingError,
-    UnsupportedCapability,
-)
-from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
-from anthill.contracts.network import READ_CLI, ReadRequest
-from anthill.evidence.observations import ObservationRecord, observation_version_scope
+from anthill.contracts.errors import ContractViolation
+from anthill.evidence.errors import ObservationProcessingError
+from anthill.network.errors import UnsupportedCapability
+from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
+from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.evidence.observation_records import ObservationRecord, observation_version_scope
 from anthill.network.capabilities import (
     BgpRouteEntry,
     BgpRouteResponse,

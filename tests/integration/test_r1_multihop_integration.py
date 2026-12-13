@@ -17,9 +17,9 @@ from anthill.case.application import VerificationCaseApplication
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.communication.delivery import committed_report, report_delivery_record_matches
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.network import READ_CLI
+from anthill.evidence.epochs import ContextEpochs
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.network.capabilities import CapabilityRegistry

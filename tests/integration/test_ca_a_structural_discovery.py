@@ -18,8 +18,8 @@ from test_r1_multihop_integration import SEED, TRANSIT, _checked_wire, _environm
 from anthill.workbench.projection import material_ranges
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.network import READ_CLI
-from anthill.contracts.observations import ObservationRecord
+from anthill.network.reads import READ_CLI
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment, capture_commands
 from anthill.network.raw_outputs import RawOutputStore

@@ -7,15 +7,14 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, StringConstraints, model_validator
 
-from anthill.contracts.base import StrictModel
-from anthill.contracts.cognition import BoundRef, EvidenceAssessment
-from anthill.contracts.evidence import Coverage
-from anthill.contracts.verification import InvestigationProgress, Ref, ReportRationale, VerificationReferenceIssue
-from anthill.contracts.scopes import InvestigationTarget
+from anthill.contracts.base import Ref, StrictModel
+from anthill.reasoning.records import BoundRef, EvidenceAssessment
+from anthill.evidence.records import Coverage
+from anthill.communication.verification import ReportRationale, VerificationReferenceIssue
+from anthill.host.scopes import InvestigationTarget
 from pydantic_core import PydanticCustomError
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-Identity = Annotated[str, StringConstraints(min_length=1)]
 SCOPING_ROLE = "diagnosis.scoping"
 AgentRole = Literal["diagnosis.scoping", "diagnosis.general", "diagnosis.verifier"]
 
@@ -32,20 +31,20 @@ class AgentEndpoint(StrictModel):
 class CommunicationAction(StrictModel):
     """A trusted Host invocation and call ID, scoped by the Envelope sender."""
 
-    invocation: Identity
-    call_id: Identity
+    invocation: Ref
+    call_id: Ref
 
 
 class ContextStatement(StrictModel):
     statement: NonBlank
     epistemic_status: Literal["OBSERVED", "INFERRED", "CANDIDATE"]
-    source_refs: tuple[Identity, ...] = Field(min_length=1)
+    source_refs: tuple[Ref, ...] = Field(min_length=1)
 
 
 class UnresolvedPremise(StrictModel):
     premise: NonBlank
     impact_on_diagnosis: NonBlank
-    source_refs: tuple[Identity, ...] = ()
+    source_refs: tuple[Ref, ...] = ()
 
 
 class _ScopingContextPayload(StrictModel):
@@ -67,12 +66,17 @@ class ScopingHandoffPayload(_ScopingContextPayload):
         return self
 
 
-class ScopingRequestPayload(StrictModel):
+class ScopingRequestFields[Question: str, Device: str](StrictModel):
+    """Tools require nonblank inputs. Formal requests normalize text and bind device IDs."""
+
+    question: Question
+    purpose: Question
+    focus_devices: tuple[Device, ...] = ()
+    context_cues: tuple[Ref, ...] = ()
+
+
+class ScopingRequestPayload(ScopingRequestFields[NonBlank, Ref]):
     kind: Literal["SCOPING"] = "SCOPING"
-    question: NonBlank
-    purpose: NonBlank
-    context_cues: tuple[Identity, ...] = ()
-    focus_devices: tuple[Identity, ...] = ()
 
 
 class ScopingReportPayload(_ScopingContextPayload):
@@ -243,7 +247,6 @@ class VerificationReport(StrictModel):
     read_statuses: tuple[Ref, ...] = ()
     read_coverages: tuple[Coverage | None, ...] = ()
     reference_issues: tuple[VerificationReferenceIssue, ...] = ()
-    investigation: InvestigationProgress | None = None
 
 
 class VerificationReportPayload(VerificationReport):
@@ -258,22 +261,22 @@ class CommunicationSourceProof(StrictModel):
     assertion that that material supports the communication.
     """
 
-    observations: tuple[tuple[Identity, Identity], ...] = ()
-    evidence: tuple[tuple[Identity, Identity], ...] = ()
-    archives: tuple[tuple[Identity, Literal["stdout", "stderr"], Identity, int], ...] = ()
-    topology: tuple[tuple[Identity, Identity, bool], ...] = ()
-    skills: tuple[tuple[Identity, Identity, Identity, Identity], ...] = ()
-    communications: tuple[Identity, ...] = ()
-    inventory: Identity | None = None
+    observations: tuple[tuple[Ref, Ref], ...] = ()
+    evidence: tuple[tuple[Ref, Ref], ...] = ()
+    archives: tuple[tuple[Ref, Literal["stdout", "stderr"], Ref, int], ...] = ()
+    topology: tuple[tuple[Ref, Ref, bool], ...] = ()
+    skills: tuple[tuple[Ref, Ref, Ref, Ref], ...] = ()
+    communications: tuple[Ref, ...] = ()
+    inventory: Ref | None = None
 
 
 class EnvelopeBase(StrictModel):
-    message_id: Identity
+    message_id: Ref
     sender: AgentEndpoint
     receiver: AgentEndpoint
-    case_ref: Identity
-    task_ref: Identity
-    correlation_ref: Identity | None = None
+    case_ref: Ref
+    task_ref: Ref
+    correlation_ref: Ref | None = None
     case_revision: int = Field(strict=True, ge=0)
     scope_revision: int = Field(strict=True, ge=0)
 
@@ -310,7 +313,7 @@ class RequestEnvelope(EnvelopeBase):
 
 class ReportEnvelope(EnvelopeBase):
     primitive: Literal["REPORT"] = "REPORT"
-    correlation_ref: Identity
+    correlation_ref: Ref
     payload: Annotated[
         ScopingReportPayload | VerificationReportPayload, Field(discriminator="kind"),
     ]

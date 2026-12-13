@@ -4,8 +4,8 @@ import re
 from ipaddress import ip_address
 
 from anthill.evidence.references import ReferenceIssue
-from anthill.contracts.case import OutputSpec, TaskContract
-from anthill.contracts.diagnosis import FaultAnchor, ResponseAnchor
+from anthill.case.records import OutputSpec, TaskContract
+from anthill.reasoning.diagnosis import FaultAnchor, ResponseAnchor
 
 
 def requested_destination(task: TaskContract | None) -> str | None:

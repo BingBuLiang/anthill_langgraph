@@ -1,7 +1,7 @@
 from anthill.workbench.context_pack import _select_relation_groups
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.relations import RouteNextHopRef, object_fingerprint
-from anthill.contracts.scoping import TopologySupport
+from anthill.network.object_ref import ObjectRef
+from anthill.topology.relations import RouteNextHopRef, object_fingerprint
+from anthill.topology.details import TopologySupport
 from anthill.topology.query import EdgeQuery, EdgeUse, TopologySelection, edge_detail
 
 

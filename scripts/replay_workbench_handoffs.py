@@ -10,7 +10,7 @@ from anthill.host.budget import DEFAULT_QUOTAS
 from anthill.host.scoping_budget import RESEARCH_SCOPING_LIMITS
 from run_p3_stabilization_replay import replay
 
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.workbench.projection import material_ranges
 
 

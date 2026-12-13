@@ -6,7 +6,8 @@ from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 
 from anthill.workbench.projection import material_ranges
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 
 CLI = {"device": "CE", "command": "show interface brief", "purpose": "Inspect local interfaces"}
 HYPOTHESIS = {

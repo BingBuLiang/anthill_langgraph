@@ -22,10 +22,10 @@ from anthill.entrypoints.interpretation import TaskInterpretation, TaskInterpret
 from anthill.agents.scoping.symptoms import accept_symptom_type
 from anthill.host.task_constraints import UserTaskConstraints
 from anthill.contracts.base import StrictModel
-from anthill.contracts.case import (
+from anthill.case.records import (
     DiagnosisGoal, OutputSpec, ReportedContextItem, ReportedSymptom, SymptomType,
 )
-from anthill.contracts.errors import TaskInterpretationError
+from anthill.case.errors import TaskInterpretationError
 from anthill.host.structured import StructuredModel
 from anthill.agents.scoping.gaps import InterpretationGap
 

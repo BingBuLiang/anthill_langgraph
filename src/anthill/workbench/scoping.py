@@ -7,10 +7,12 @@ from re import fullmatch
 
 from anthill.agents.scoping.task_limits import scoping_task_limits
 from anthill.communication.scoping import RESULT_RELATION_LIMIT
-from anthill.contracts.context_pack import ContextPack, EpochMatch
-from anthill.contracts.network import READ_CLI
-from anthill.contracts.scopes import InvestigationTarget
-from anthill.contracts.scoping import ScopingGoal, ScopingResult, TopologyEdgeDetail
+from anthill.evidence.epochs import EpochMatch
+from anthill.workbench.views import ContextPack
+from anthill.network.reads import READ_CLI
+from anthill.host.scopes import InvestigationTarget
+from anthill.host.scoping_records import ScopingGoal, ScopingResult
+from anthill.topology.details import TopologyEdgeDetail
 from anthill.network.cli_topology import source_locator
 from anthill.topology.pool import TopologyPool
 from anthill.topology.query import TopologySelection

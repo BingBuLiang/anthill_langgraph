@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from anthill.contracts.case import ReportedContextKind, TaskContract
-from anthill.contracts.intent import IntentLevel, IntentOrigin, NetworkIntent
+from anthill.case.records import ReportedContextKind, TaskContract
+from anthill.network.intent import IntentLevel, IntentOrigin, NetworkIntent
 
 
 def derive_network_intents(task: TaskContract) -> tuple[NetworkIntent, ...]:

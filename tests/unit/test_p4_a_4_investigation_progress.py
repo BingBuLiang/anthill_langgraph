@@ -7,9 +7,9 @@ from test_p4_a_1_open_goal_and_assessments import NOW, _case_and_scope, _host_en
 
 from anthill.host.grants import issue_verification_assignment
 from anthill.host.verification_host import VerificationHost, preview_verification_delivery
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.errors import BudgetExceeded
-from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.host.resources import BudgetResource
+from anthill.host.exceptions import BudgetExceeded
+from anthill.network.reads import READ_CLI, ReadRequest
 
 
 def test_host_reports_local_read_quota_while_case_can_still_fund_other_assignments():

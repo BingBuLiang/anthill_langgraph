@@ -1,7 +1,7 @@
 """Versioned DDL for the SQLite domain store."""
 
-SCHEMA_VERSION = 19
-"""Current Case topology and formal communication. Previous Case schemas require their original Anthill version."""
+SCHEMA_VERSION = 20
+"""Formal REPORT payloads exclude execution statistics. Older cases require their original version."""
 
 SCHEMA = """
     CREATE TABLE cases (

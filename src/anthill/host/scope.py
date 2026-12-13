@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Sequence
 
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.network import READ_CLI
-from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.status import ObservationStatus
+from anthill.network.reads import READ_CLI
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.evidence.capture import complete_stdout_digest
 
 from anthill.entrypoints.interpretation import (
@@ -16,9 +16,9 @@ from anthill.entrypoints.interpretation import (
     normalize_device_name,
 )
 from anthill.reasoning.fault_targets import fault_search_targets
-from anthill.contracts.case import TaskContract
+from anthill.case.records import TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.contracts.scopes import (
+from anthill.host.scopes import (
     InvestigationScope,
     InvestigationTarget,
     ScopeExpansionRequest,

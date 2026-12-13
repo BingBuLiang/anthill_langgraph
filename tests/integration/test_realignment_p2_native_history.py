@@ -17,8 +17,8 @@ from anthill.workbench.projection import material_ranges
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.host.read_coordinator import DiagnosisReadCoordinator
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.network import READ_CLI
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI
 from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind
 from anthill.infrastructure.agent_backends import model_debug, structured_openai
 

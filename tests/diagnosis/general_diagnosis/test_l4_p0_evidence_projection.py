@@ -45,17 +45,14 @@ import pytest
 
 from anthill.host.budget import BudgetLedger
 from anthill.workbench.context_pack import build_context_pack
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus
-from anthill.contracts.enums import (
-    BudgetResource,
-    CoverageCompleteness,
-    EvidenceOrigin,
-    NegativeProofStatus,
-)
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.evidence.epochs import ContextEpochs
+from anthill.workbench.views import ContextPackFocus
+from anthill.evidence.status import CoverageCompleteness, EvidenceOrigin, NegativeProofStatus
+from anthill.host.resources import BudgetResource
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
-from anthill.contracts.scopes import InvestigationScope
+from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
+from anthill.host.scopes import InvestigationScope
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import (
     CONFIG_PARSER_VERSION,

@@ -4,11 +4,12 @@ from collections.abc import Callable, Collection, Iterator, Sequence
 
 from anthill.communication.delivery import report_wire
 from anthill.communication.messages import VerificationReport, VerificationRequestPayload
-from anthill.contracts.context_pack import ContextPack, ContextPackFocus, ReadFeedback
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.verification import VerificationAssignment
+from anthill.evidence.feedback import ReadFeedback
+from anthill.workbench.views import ContextPack, ContextPackFocus
+from anthill.host.resources import BudgetResource
+from anthill.evidence.records import EvidenceRecord
+from anthill.evidence.observation_records import ObservationRecord
+from anthill.host.assignments import VerificationAssignment
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.route_projection import ROUTE_PROJECTION_KINDS
 from anthill.reasoning.epistemic_state import EpistemicState

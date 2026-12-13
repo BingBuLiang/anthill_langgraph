@@ -10,31 +10,26 @@ from pydantic_core import to_jsonable_python
 from anthill.host.loop import run_agent_turns
 from anthill.communication.delivery import report_fingerprint
 from anthill.host.verification_host import VerificationHost
-from anthill.contracts.context_pack import ReadFeedback
-from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.errors import (
-    BudgetExceeded,
-    ContractViolation,
-    PermissionDenied,
-    UnsupportedCapability,
-)
-from anthill.contracts.evidence import Coverage
-from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.verification import (
+from anthill.evidence.feedback import ReadFeedback
+from anthill.evidence.status import ObservationStatus
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
+from anthill.network.errors import UnsupportedCapability
+from anthill.evidence.records import Coverage
+from anthill.agents.inspection import EvidenceAction
+from anthill.agents.hypothesis_verification.actions import (
     InspectEvidenceAction,
     LoadSkillAction,
     ReadCliAction,
     ReadNetworkAction,
     ReportVerification,
     RequestDiscoveryAction,
-    VerificationAssignment,
-    VerificationReferenceIssue,
 )
+from anthill.communication.verification import VerificationReferenceIssue
+from anthill.host.assignments import VerificationAssignment
 from anthill.communication.messages import VerificationReport
-from anthill.contracts.cognition import SubmitClaims
-from anthill.contracts.scoping import ScopingResult
-from anthill.host.exceptions import ModelCallFailed
-from anthill.agents.hypothesis_verification.investigation import InvestigationProgressTracker
+from anthill.agents.cognition import SubmitClaims
+from anthill.host.scoping_records import ScopingResult
 from anthill.agents.hypothesis_verification.planner import (
     PlannerExhausted,
     VerificationPlanner,
@@ -139,7 +134,7 @@ class HypothesisVerificationAgent:
         acquisition_gaps: set[str] = set()
         reference_issues: list[VerificationReferenceIssue] = []
         latest_reference_issues: tuple[VerificationReferenceIssue, ...] = ()
-        tracker = InvestigationProgressTracker()
+        physical_reads = unknown_reads = 0
         rounds = 0
         stop = "ROUND_LIMIT"
         closing_reason: str | None = None
@@ -158,7 +153,6 @@ class HypothesisVerificationAgent:
                 read_statuses=tuple(statuses),
                 reference_issues=latest_reference_issues,
                 remaining_budget=resources,
-                investigation=tracker.snapshot(self._host.resource_usage(assignment)),
                 remaining_seconds=seconds,
                 closing_reason=closing_reason,
             )
@@ -166,12 +160,13 @@ class HypothesisVerificationAgent:
         async def investigate_turn(
             action: ReadNetworkAction | ReadCliAction | LoadSkillAction | InspectEvidenceAction,
             result_payload: dict[str, JsonValue],
-        ) -> tuple[str, str | None, str | None, str | None]:
+        ) -> tuple[str, str | None, str | None]:
+            nonlocal physical_reads, unknown_reads
             feedback, issue, repeated = await self._investigation_action(
                 assignment, action,
             )
             if feedback == "RESTORED_FOLDED":
-                return "EXECUTED", None, None, None
+                return "EXECUTED", None, None
             if issue:
                 gaps.add(issue)
             if isinstance(feedback, ReadFeedback):
@@ -181,16 +176,13 @@ class HypothesisVerificationAgent:
                 statuses.append(feedback.evidence_status.value)
                 coverages.append(feedback.coverage)
                 collected_ids.update(feedback.evidence_refs)
-                tracker.reads += feedback.physical_reads or 0
-                tracker.unknown_reads += int(feedback.physical_reads is None)
-                tracker.reuses += int(feedback.reused)
+                physical_reads += feedback.physical_reads or 0
+                unknown_reads += int(feedback.physical_reads is None)
                 if feedback.error_code:
                     acquisition_gaps.add(feedback.error_code)
                 if feedback.status is not ObservationStatus.SUCCEEDED:
                     issue = feedback.error_code or feedback.status.value
             elif isinstance(feedback, str):
-                tracker.skill_loads += int(feedback == "LOADED")
-                tracker.skill_reuses += int(feedback == "REUSED")
                 repeated = feedback == "REUSED"
                 if feedback not in {"LOADED", "REUSED", "CATALOG_SEARCHED"}:
                     issue = feedback
@@ -202,12 +194,7 @@ class HypothesisVerificationAgent:
                     isinstance(feedback, ReadFeedback) and feedback.reused
                 ) else "EXECUTED"
             )
-            boundary = None
-            key = action.kind + ":" + action.request.model_dump_json(exclude={
-                "purpose", "refresh_reason", "hypothesis_refs", "evidence_refs",
-            })
-            tracker.action(action, key, issue, repeated=repeated)
-            return outcome, acquisition_status, issue, boundary
+            return outcome, acquisition_status, issue
 
         def action_refs() -> dict[str, set[str]]:
             return {
@@ -345,9 +332,6 @@ class HypothesisVerificationAgent:
                             if changed:
                                 latest_reference_issues = ()
                                 committed_cognition = True
-                                tracker.note_cognition_commit()
-                            else:
-                                tracker.action(action, action.kind, repeated=True)
                             result_payload.update(committed=changed, refs=local_refs)
                             outcome = "COMMITTED" if changed else "NO_CHANGE"
                         return None
@@ -381,7 +365,7 @@ class HypothesisVerificationAgent:
                     if isinstance(action, (
                         ReadNetworkAction, ReadCliAction, LoadSkillAction, InspectEvidenceAction,
                     )):
-                        outcome, acquisition_status, issue, boundary = await investigate_turn(
+                        outcome, acquisition_status, issue = await investigate_turn(
                             action, result_payload,
                         )
                         if issue:
@@ -391,11 +375,6 @@ class HypothesisVerificationAgent:
                                 "RESOURCE_EXHAUSTION" if issue.endswith("_EXHAUSTED") else
                                 "HOST_ADMISSION"
                             )
-                        if boundary:
-                            if closing_reason or calls is None:
-                                stop = issue or boundary
-                                return True
-                            closing_reason = boundary
                         return None
 
                     if isinstance(action, RequestDiscoveryAction):
@@ -494,9 +473,8 @@ class HypothesisVerificationAgent:
             stop = "DEADLINE_REACHED"
 
         finish_batch(stop)
-        investigation = tracker.snapshot(self._host.resource_usage(assignment))
         if verified_report is not None:
-            return verified_report.model_copy(update={"investigation": investigation})
+            return verified_report
         if observations or committed_cognition:
             execution = "PARTIAL"
         elif interaction_error:
@@ -510,7 +488,9 @@ class HypothesisVerificationAgent:
             "stop_reason": stop, "reason_code": stop, "rounds": rounds,
             "closing_reason": closing_reason, "interaction_error": interaction_error,
             "unresolved_conditions": sorted(gaps | acquisition_gaps),
-            "investigation": investigation, "reference_issues": reference_issues,
+            "physical_reads": physical_reads, "unknown_physical_reads": unknown_reads,
+            "resource_usage": self._host.resource_usage(assignment),
+            "reference_issues": reference_issues,
             "observation_refs": list(dict.fromkeys(observations)),
             "span_refs": self._host.report_spans(assignment),
             "read_statuses": statuses, "read_coverages": coverages,

@@ -30,9 +30,9 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.observations import ObservationRecord, RawOutputRef
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 from anthill.network.raw_outputs import RawOutputError
 
 CASE_ID = "case:sdo-p0-4"

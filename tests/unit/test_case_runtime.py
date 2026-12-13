@@ -4,15 +4,12 @@ import pytest
 
 from anthill.host.budget import BudgetLedger
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.contracts.case import DiagnosisGoal, TaskContract
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.errors import (
-    BudgetExceeded,
-    ContractViolation,
-    PermissionDenied,
-    UnsupportedCapability,
-)
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.case.records import DiagnosisGoal, TaskContract
+from anthill.host.resources import BudgetResource
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.exceptions import BudgetExceeded
+from anthill.network.errors import UnsupportedCapability
+from anthill.network.reads import ReadRequest, ReadScope
 
 
 def make_task(**overrides: Any) -> TaskContract:

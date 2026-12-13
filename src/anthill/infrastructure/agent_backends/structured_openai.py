@@ -18,7 +18,7 @@ from pydantic_core import to_json
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.budget import BudgetLedger, wire_balance
 from anthill.evidence.receipts import raw_window_bytes
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.host.exceptions import AgentBackendUnavailable, ModelCallFailed
 from anthill.host.native_tools import (
     _remove_json_trailing_commas,

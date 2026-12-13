@@ -18,7 +18,7 @@ from typing import Literal
 
 from pydantic import JsonValue
 
-from anthill.contracts.errors import CliCommandDenied
+from anthill.network.errors import CliCommandDenied
 
 FRR_CLI_POLICY_VERSION = "frr-cli-safety-v1"
 FRR_PLATFORM = "frr"

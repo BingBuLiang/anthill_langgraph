@@ -6,11 +6,9 @@ from ipaddress import IPv4Network
 
 import pytest
 
-from anthill.contracts.enums import (
-    NegativeProofStatus,
-    PrefixQuerySemantics,
-)
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.evidence.status import NegativeProofStatus
+from anthill.network.read_types import PrefixQuerySemantics
+from anthill.network.reads import ReadRequest, ReadScope
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability
 from anthill.network.frr import compile_read
 

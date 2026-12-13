@@ -16,26 +16,21 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.entrypoints.intent import derive_network_intents
-from anthill.contracts.case import (
+from anthill.case.records import (
     DiagnosisGoal,
     ReportedContextItem,
     ReportedContextKind,
     TaskContract,
 )
-from anthill.contracts.context_pack import (
-    ContextEpochs,
-    ContextPack,
-    PackTopology,
-    PackScope,
-    PackTaskConstraints,
-)
-from anthill.contracts.intent import (
+from anthill.evidence.epochs import ContextEpochs
+from anthill.workbench.views import ContextPack, PackTopology, PackScope, PackTaskConstraints
+from anthill.network.intent import (
     IntentCategory,
     IntentLevel,
     IntentOrigin,
     NetworkIntent,
 )
-from anthill.contracts.scopes import ScopeReadiness
+from anthill.host.scopes import ScopeReadiness
 
 
 def _task(

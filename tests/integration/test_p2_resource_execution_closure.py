@@ -11,7 +11,8 @@ from gda_fixtures import material_index, sdk_feedback
 
 from anthill.workbench.projection import material_ranges
 from anthill.host.budget import VERIFICATION_RAW_PROTECTION
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 
 
 def _gda_dispatches(result):

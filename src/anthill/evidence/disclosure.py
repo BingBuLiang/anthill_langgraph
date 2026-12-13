@@ -5,10 +5,11 @@ from hashlib import sha256
 from json import dumps
 from typing import TYPE_CHECKING, Never
 
-from anthill.contracts.context_pack import ContextEpochs, EpochMatch, EvidenceSummary
-from anthill.contracts.enums import ObservationStatus
+from anthill.evidence.epochs import ContextEpochs, EpochMatch
+from anthill.workbench.views import EvidenceSummary
+from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
-from anthill.contracts.observations import ObservationRecord, OutputStream
+from anthill.evidence.observation_records import ObservationRecord, OutputStream
 from anthill.evidence.ledger import InMemoryEvidenceLedger, InvalidationKind, source_observation_ids
 from anthill.evidence.references import resolve_evidence
 from anthill.evidence.selection import _epoch_match

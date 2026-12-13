@@ -2,8 +2,8 @@
 
 from ipaddress import ip_network
 
-from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.status import ObservationStatus
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.frr import READ_BGP_PEER, READ_BGP_ROUTE, READ_DEVICE_CONFIG
 
 

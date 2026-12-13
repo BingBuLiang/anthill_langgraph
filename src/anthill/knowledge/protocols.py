@@ -38,8 +38,8 @@ from re import search as _search
 from pydantic import Field, field_validator, model_validator
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import ObjectType
-from anthill.contracts.relations import NetworkRelationType
+from anthill.network.read_types import ObjectType
+from anthill.topology.relations import NetworkRelationType
 
 DEFAULT_SCHEMA_VERSION = "protocol-knowledge-v1"
 """知识表 schema 版本；注册表复用该值标记整表的可校验性。

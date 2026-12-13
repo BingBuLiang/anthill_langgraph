@@ -10,8 +10,8 @@ from test_runtime_p01 import events, run_case, tools_reply
 from anthill.workbench.projection import material_ranges
 from anthill.workbench import working_set
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.network import READ_CLI
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI
 
 
 RAW = "S* 0.0.0.0/0 [1/0] via 192.0.2.1\n"

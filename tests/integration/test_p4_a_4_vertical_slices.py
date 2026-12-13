@@ -3,8 +3,9 @@
 import pytest
 from test_p4_a_1_vertical_slices import DirectRouteModel, IndependentRouteModel, _app
 
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 
 
 @pytest.mark.asyncio

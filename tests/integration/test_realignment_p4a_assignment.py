@@ -11,8 +11,8 @@ from test_runtime_p01 import CONFIG, SCOPING, completion, events, run_case, tool
 
 from anthill.workbench.projection import material_ranges
 from anthill.communication.delivery import committed_report, report_delivery_record_matches
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.network import READ_CLI
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI
 from anthill.network.frr import READ_DEVICE_CONFIG
 
 MECHANISM = "The inbound policy discards the watched route."

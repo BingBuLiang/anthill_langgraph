@@ -13,7 +13,8 @@ from anthill.case import results
 from anthill.host import verification
 from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.evidence.references import ReferenceIssue
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 
 
 PRIVATE_REASON = "Fixture private REFUTED assessment: peer observations dispute the proposed mechanism."

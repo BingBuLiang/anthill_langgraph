@@ -8,7 +8,7 @@ from test_r1_multihop_integration import SEED, TRANSIT, _checked_wire, _environm
 
 from anthill.workbench.projection import material_ranges
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.contracts.network import READ_CLI
+from anthill.network.reads import READ_CLI
 from anthill.host.structured import model_delivery
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 

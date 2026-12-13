@@ -1,5 +1,3 @@
-"""Shared Scoping discoveries and directed-only removals."""
-
 from json import dumps
 from typing import Annotated, ClassVar, Literal, Self
 
@@ -15,8 +13,8 @@ from pydantic import (
     model_validator,
 )
 
-from anthill.contracts.base import StrictModel
-from anthill.contracts.verification import ProposalText
+from anthill.contracts.base import ProposalText, StrictModel
+
 
 class TopologyRemoval(StrictModel):
     ref: ProposalText
@@ -56,26 +54,33 @@ def _as_float(value: object) -> object:
 
 _Ref = Annotated[str, Field(min_length=1, max_length=256), AfterValidator(_bounded_utf8(256))]
 _Label = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")]
-# Case-insensitive known attribute aliases are narrowed by semantic admission.
 _AttributeKey = Annotated[
     str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z][A-Za-z0-9_]*( [A-Za-z0-9_]+)*$"),
 ]
 _Text = Annotated[str, Field(min_length=1, max_length=512), AfterValidator(_bounded_utf8(512))]
 _Number = Annotated[int, Field(ge=-(2**63), le=2**63 - 1)]
 _Float = Annotated[FiniteFloat, BeforeValidator(_as_float)]
+
+
 type _Scalar = _Text | _Number | _Float | bool | None
 _Identifier = Annotated[str, Field(min_length=1, max_length=96, pattern=r"^[A-Za-z0-9_.:@/-]+$")]
 _Code = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Z][A-Z0-9_]*$")]
 _FieldPath = Annotated[
     str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.\[\]/:$@<>-]+$")
 ]
+
+
 _ClosedKeys: dict[str, JsonValue] = {"additionalProperties": False}
 _ScalarArray = Annotated[list[_Scalar], Field(min_length=1, max_length=8)]
 _ScalarMap = Annotated[
     dict[_Label, _Scalar],
     Field(min_length=1, max_length=8, json_schema_extra=_ClosedKeys),
 ]
+
+
 type _Value1 = _Scalar | _ScalarArray | _ScalarMap
+
+
 type _Value2 = (
     _Scalar
     | Annotated[list[_Value1], Field(min_length=1, max_length=8)]
@@ -176,8 +181,14 @@ type StructuralAssertionStatus = Literal[
     "SYSTEM_FAILURE",
     "NOT_EXECUTED",
 ]
+
+
 type StructuralChange = Literal["STRUCTURE", "ATTRIBUTES", "SOURCE"]
+
+
 type StructuralAssurance = Literal["DETERMINISTIC", "GROUNDED_INTERPRETATION"]
+
+
 type StructuralAggregateStatus = Literal["COMPLETED", "PARTIAL", "REJECTED", "STOPPED"]
 
 

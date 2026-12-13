@@ -13,9 +13,9 @@ from ctbench_p2_inputs import StaticReplay
 from anthill.case.application import VerificationCaseApplication
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.network import READ_CLI
+from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.status import ObservationStatus
+from anthill.network.reads import READ_CLI
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.workbench.projection import material_ranges
 from anthill.network.capabilities import CapabilityRegistry

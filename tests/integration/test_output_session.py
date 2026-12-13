@@ -4,11 +4,11 @@ from datetime import UTC, datetime
 import pytest
 
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.enums import ObservationStatus
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.network import READ_CLI, ReadRequest
-from anthill.contracts.observations import ObservationRecord, RawOutputRef
+from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy

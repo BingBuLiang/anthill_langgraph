@@ -49,8 +49,8 @@ from typing import Any, Final
 from pydantic import Field
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.enums import CoverageCompleteness
-from anthill.contracts.evidence import ConfigPath
+from anthill.evidence.status import CoverageCompleteness
+from anthill.evidence.records import ConfigPath
 
 #: 策略语义归一化器身份（Slicer 兼任可信归一化器）。必须与
 #: 解析来源使用归一化器身份和版本进行追溯。

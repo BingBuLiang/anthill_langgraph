@@ -17,13 +17,13 @@ import json
 
 import pytest
 
-from anthill.contracts.enums import (
+from anthill.evidence.status import (
     CoverageCompleteness,
     EvidenceReadStatus,
     NegativeProofStatus,
     ObservationStatus,
 )
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.network.reads import ReadRequest, ReadScope
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.network.adapters.containerlab import ContainerlabReadGateway
 from anthill.network.capabilities import (

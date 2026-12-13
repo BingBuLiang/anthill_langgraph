@@ -4,16 +4,13 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from uuid import uuid4
 
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.errors import (
-    CliCommandDenied,
-    ContractViolation,
-    PermissionDenied,
-    UnsupportedCapability,
-)
-from anthill.contracts.network import READ_CLI, ReadRequest
-from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
+from anthill.case.records import CaseRecord
+from anthill.evidence.status import ObservationStatus
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.network.errors import CliCommandDenied, UnsupportedCapability
+from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.evidence.observations import InMemoryObservationStore
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_policy import CliAdmissionDecision, CommandSafetyPolicy
 
@@ -46,7 +43,7 @@ class ReadGateway(Protocol):
        属于工具执行层状态，绝不能被上层诊断逻辑解释为“没有路由”或“对象不存在”。
 
     3. **可追溯性与完整原始记录**：
-       返回的 `ObservationRecord` 必须包含完整原始回显，供后续提取 `EvidenceRef` 与 `EvidenceSpan`。
+       返回的 `ObservationRecord` 必须包含完整原始回显，供后续提取 `EvidenceRecord` 与 `EvidenceSpan`。
     """
 
     async def read(self, request: ReadRequest) -> ObservationRecord:

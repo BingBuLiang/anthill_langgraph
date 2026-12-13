@@ -15,14 +15,15 @@ from anthill.evidence.disclosure import (
 from anthill.evidence.ledger import source_observation_ids
 from anthill.topology.disclosure import bind_initial_topology, initial_topology_matches
 from anthill.workbench.history_projection import initial_disclosure_refs, scan_projected_sources
-from anthill.contracts.enums import ObservationStatus
+from anthill.evidence.status import ObservationStatus
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.topology.versions import topology_version
 from anthill.reasoning.versions import canonical_ref
 from anthill.communication.messages import CommunicationSourceProof
-from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
-from anthill.contracts.observations import ObservationRecord, OutputStream
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.network.errors import UnsupportedCapability
+from anthill.evidence.observation_records import ObservationRecord, OutputStream
 from anthill.host.native_tools import _remove_json_trailing_commas
 from anthill.knowledge.skills import SkillSessionState
 from anthill.network.cli_topology import source_locator

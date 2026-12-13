@@ -1,6 +1,6 @@
 """Derive a read-only display of committed topology relations and reported endpoints."""
 
-from anthill.contracts.relations import (
+from anthill.topology.relations import (
     OpenTopologyObject,
     RouteNextHopRef,
     TopologyNode,

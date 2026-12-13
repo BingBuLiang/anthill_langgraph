@@ -3,10 +3,10 @@ from time import monotonic
 
 import pytest
 
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.paths import PathQuery
-from anthill.contracts.relations import RouteNextHopRef, object_fingerprint
-from anthill.contracts.scoping import TopologyEdgeDetail, TopologySupport
+from anthill.network.object_ref import ObjectRef
+from anthill.topology.paths import PathQuery
+from anthill.topology.relations import RouteNextHopRef, object_fingerprint
+from anthill.topology.details import TopologyEdgeDetail, TopologySupport
 from anthill.network.path_reconstruction import reconstruct_path
 from anthill.topology.query import EdgeQuery, EdgeUse, TopologySelection
 

@@ -160,7 +160,7 @@ def test_backend_respects_bound_case_deadline_beyond_standalone_default():
 
     from anthill.host.budget import BudgetLedger
     from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-    from anthill.contracts.enums import BudgetResource
+    from anthill.host.resources import BudgetResource
 
     model = run_ctbench.CTBenchModel(
         DiagnosisTrace("case:custom-timeout", None), api_key="fixture", base_url="https://fixture.invalid/v1",

@@ -5,8 +5,9 @@ from typing import Any, cast
 import pytest
 from test_p4_a_1_vertical_slices import DirectRouteModel, IndependentRouteModel, _app
 
-from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.commands import CaseRunResult, StartDiagnosisCommand
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 
 OSPF_COMMAND = "show ip ospf interface json"
 CE_MTU = "The CE interface eth0 reports MTU 1500."

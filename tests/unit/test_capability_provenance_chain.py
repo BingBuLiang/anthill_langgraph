@@ -30,20 +30,22 @@ import pytest
 
 from anthill.contracts.base import StrictModel
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.enums import (
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.evidence.status import (
     CoverageCompleteness,
     EvidenceOrigin,
     EvidenceReadStatus,
     NegativeProofStatus,
     ObservationStatus,
 )
-from anthill.contracts.errors import ContractViolation, ObservationProcessingError
-from anthill.contracts.evidence import Coverage, EvidenceRecord
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.contracts.errors import ContractViolation
+from anthill.evidence.errors import ObservationProcessingError
+from anthill.evidence.records import Coverage, EvidenceRecord
+from anthill.network.reads import ReadRequest, ReadScope
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger
-from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
+from anthill.evidence.observations import InMemoryObservationStore
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
 from anthill.network.capabilities import (
     CapabilityEvidenceDraft,

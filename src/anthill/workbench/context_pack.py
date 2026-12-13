@@ -12,39 +12,37 @@ from pydantic import JsonValue
 from anthill.host.budget import BudgetLedger
 from anthill.entrypoints.intent import derive_network_intents
 from anthill.communication.messages import ScopingRequestPayload
-from anthill.contracts.case import CaseRecord, TaskContract
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context_pack import (
+from anthill.case.records import CaseRecord, TaskContract
+from anthill.network.object_ref import ObjectRef
+from anthill.evidence.epochs import ContextEpochs, EpochMatch
+from anthill.evidence.feedback import ReadFeedback
+from anthill.knowledge.skill_material import KnowledgeSlice, SkillCatalogEntry, SkillLoadFeedback
+from anthill.workbench.views import (
     CapabilitySummary,
-    ContextEpochs,
     ContextPack,
     ContextPackFocus,
     EpistemicStateSummary,
-    EpochMatch,
     EvidenceLineage,
     EvidenceSourceGroup,
     EvidenceSummary,
-    KnowledgeSlice,
     ObservationSummary,
     PackCapabilityTransparency,
-    PackTopology,
     PackScope,
     PackTaskConstraints,
-    ReadFeedback,
-    SkillCatalogEntry,
-    SkillLoadFeedback,
+    PackTopology,
 )
-from anthill.contracts.enums import EvidenceOrigin
+from anthill.evidence.status import EvidenceOrigin
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.network import READ_CLI
-from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import (
+from anthill.evidence.records import EvidenceRecord
+from anthill.evidence.excerpts import EvidenceSpan
+from anthill.network.reads import READ_CLI
+from anthill.evidence.observation_records import ObservationRecord
+from anthill.topology.relations import (
     RELATION_SPECS, EndpointRef, OpenTopologyObject, RelationOrigin, RouteNextHopRef, object_fingerprint,
 )
-from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.scoping import RelationApplicability, ScopingGoal, ScopingResult, TopologySupport
+from anthill.host.scopes import InvestigationScope
+from anthill.host.scoping_records import ScopingGoal, ScopingResult
+from anthill.topology.details import RelationApplicability, TopologySupport
 from anthill.evidence.ledger import source_observation_ids
 from anthill.evidence.selection import (
     ContextPackEvidence, _capability_for, _epoch_match, _evidence_matches, _normalized, _select_evidence,

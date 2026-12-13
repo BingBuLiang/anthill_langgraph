@@ -8,7 +8,7 @@ import pytest
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from test_p3_s5_verification import working_windows
 
 
@@ -144,7 +144,7 @@ async def test_discovery_uses_device_catalog_and_hands_off_conditional_dependenc
     import test_r1_multihop_integration as lab
     import test_runtime_p01 as runtime
     from gda_fixtures import sdk_feedback
-    from anthill.contracts.network import READ_CLI
+    from anthill.network.reads import READ_CLI
 
     command = "display current-configuration"
     monkeypatch.setattr(lab, "COMMAND", command)

@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import pytest
 
-from anthill.contracts.enums import EvidenceReadStatus, NegativeProofStatus
+from anthill.evidence.status import EvidenceReadStatus, NegativeProofStatus
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.network.reads import ReadRequest, ReadScope
 from anthill.network.capabilities import containerlab_capabilities
 from anthill.network.frr import (
     READ_LLDP_NEIGHBORS,

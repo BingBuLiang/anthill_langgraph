@@ -15,9 +15,10 @@ from anthill.host.scoping_budget import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.enums import BudgetResource, CaseStatus
-from anthill.contracts.network import READ_CLI
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI
 from anthill.network.capabilities import READ_BGP_ROUTE
 from anthill.network.environment import LabEnvironment
 

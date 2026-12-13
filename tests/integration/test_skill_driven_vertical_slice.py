@@ -8,7 +8,7 @@ from typing import TypeVar
 
 from pydantic import BaseModel
 
-from anthill.contracts.enums import CaseStatus
+from anthill.case.records import CaseStatus
 from anthill.knowledge.skills import SkillRegistry, SkillSessionState
 
 TModel = TypeVar("TModel", bound=BaseModel)

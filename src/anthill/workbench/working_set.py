@@ -8,9 +8,10 @@ from hashlib import sha256
 from json import dumps
 from typing import TYPE_CHECKING
 
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied
-from anthill.contracts.evidence_access import ReadEvidenceAction
+from anthill.host.resources import BudgetResource
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.exceptions import BudgetExceeded
+from anthill.evidence.requests import ReadEvidenceAction
 from anthill.evidence.citations import merge_ranges
 from anthill.topology.inspection import topology_content_keys
 from anthill.evidence.coverage import range_gaps

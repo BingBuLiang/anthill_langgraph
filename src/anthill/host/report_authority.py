@@ -20,9 +20,11 @@ from anthill.communication.delivery import (
     verify_source_closure,
 )
 from anthill.communication.messages import CommunicationSourceProof, VerificationReport
-from anthill.contracts.enums import BudgetResource, CaseStatus, ObservationStatus
+from anthill.case.records import CaseStatus
+from anthill.evidence.status import ObservationStatus
+from anthill.host.resources import BudgetResource
 from anthill.contracts.errors import DomainError, PermissionDenied
-from anthill.contracts.observations import observation_fresh
+from anthill.evidence.observation_records import observation_fresh
 from anthill.evidence.disclosure import verify_report_disclosures
 from anthill.evidence.report_material import producer_material_status
 from anthill.reasoning.reports import (
@@ -145,7 +147,7 @@ def _producer_topology(
     session, tx: "DomainTransaction", checkpoint: "EpistemicCommit", events: tuple[dict, ...],
     permitted: Callable, evaluated_at: datetime,
 ) -> dict[str, dict]:
-    from anthill.contracts.scopes import InvestigationTarget
+    from anthill.host.scopes import InvestigationTarget
     from anthill.evidence.ledger import InMemoryEvidenceLedger
     from anthill.evidence.topology_sources import topology_source_lookup
     from anthill.infrastructure.diagnosis_trace import DiagnosisTrace

@@ -20,8 +20,8 @@ from test_runtime_p01 import events, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.network import READ_CLI
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI
 from anthill.infrastructure.agent_backends import model_debug
 
 
@@ -154,10 +154,10 @@ async def test_hva_fact_survives_real_receipt_or_outcome_failure(tmp_path, monke
         [report] = events(result, "verification_interrupted")
         assert report["stop_reason"] == "VERIFICATION_INTERACTION_ARCHIVE_FAILED"
         assert not report.get("report_ref") and report["primitive"] == "STATUS"
-        assert report["investigation"]["physical_reads"] == 1
-        assert report["investigation"]["resource_usage"]["NETWORK_READ"] == 1
-        assert report["investigation"]["resource_usage"]["LLM_CALL"] == 1
-        assert report["investigation"]["resource_usage"].get("MODEL_RAW_BYTES", 0) == 0
+        assert report["physical_reads"] == 1
+        assert report["resource_usage"]["NETWORK_READ"] == 1
+        assert report["resource_usage"]["LLM_CALL"] == 1
+        assert report["resource_usage"].get("MODEL_RAW_BYTES", 0) == 0
         [failed, unavailable] = events(result, "verification_interaction_tool_outcome")
         assert failed["record"] == unavailable["record"] == {"status": "UNAVAILABLE"}
         assert [failed["tool_call_id"], unavailable["tool_call_id"]] == ["call-0", "call-1"]

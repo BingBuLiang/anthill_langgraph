@@ -13,11 +13,11 @@ import pytest
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.evidence.topology_sources import topology_source_lookup
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.network import READ_CLI, ReadRequest
-from anthill.contracts.observations import ObservationRecord, RawOutputRef
-from anthill.contracts.relations import RouteObservation
+from anthill.network.object_ref import ObjectRef
+from anthill.evidence.epochs import ContextEpochs
+from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.topology.relations import RouteObservation
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import CapabilityRegistry
 from anthill.network.cli_topology import (
@@ -143,7 +143,7 @@ def test_wide_interface_rows_keep_vpn_and_address_families(make_capture):
 
 
 def _routes(writes, interface, table):
-    from anthill.contracts.relations import RelationInput, RouteNextHopRef
+    from anthill.topology.relations import RelationInput, RouteNextHopRef
 
     return [
         row.target_object.model_dump(exclude={"kind", "observer"}, exclude_none=True)
@@ -243,7 +243,7 @@ def test_exact_public_route_proof_uses_only_complete_cited_p7_rows():
     writes = extract_cli_topology(row, archive)
     routes = _routes(writes, "Vlanif202", "default")
     assert len(routes) == 4
-    from anthill.contracts.relations import RelationInput, RouteNextHopRef
+    from anthill.topology.relations import RelationInput, RouteNextHopRef
 
     source_ranges = {
         relation.target_object.prefix: {
@@ -354,7 +354,7 @@ async def test_q37_archived_outputs_write_minimal_topology_and_filter_revoked_so
 
 
 def test_typed_route_binding_needs_exact_observer_egress_and_rechecks_remote_evidence(make_capture):
-    from anthill.contracts.paths import PathQuery
+    from anthill.topology.paths import PathQuery
     from anthill.network.path_reconstruction import reconstruct_path
 
     rib, routes = make_capture("display ip routing-table", (

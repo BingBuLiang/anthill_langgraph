@@ -13,7 +13,7 @@ from test_structural_assertions_k4 import (
 )
 
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.paths import PathResult
+from anthill.topology.paths import PathResult
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment
 

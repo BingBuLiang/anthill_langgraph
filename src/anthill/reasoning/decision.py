@@ -3,17 +3,19 @@
 from collections.abc import Callable
 
 from anthill.communication.delivery import report_fingerprint
-from anthill.contracts.cognition import BoundRef
-from anthill.contracts.diagnosis import (
+from anthill.reasoning.records import BoundRef
+from anthill.agents.general_diagnosis.terminal import (
     AbstainAction,
     ConcludeAction,
-    DiagnosisDecisionProposal,
-    DiagnosisResult,
     PartialAction,
-    SymptomExplanation,
     TerminalAction,
 )
-from anthill.contracts.enums import DiagnosisDecision
+from anthill.case.diagnosis import DiagnosisResult
+from anthill.reasoning.diagnosis import (
+    DiagnosisDecision,
+    DiagnosisDecisionProposal,
+    SymptomExplanation,
+)
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.evidence.references import ReferenceIssue
 from anthill.network.raw_outputs import RawOutputError

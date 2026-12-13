@@ -1,7 +1,7 @@
 import pytest
 
-from anthill.contracts.enums import CoverageCompleteness, NegativeProofStatus
-from anthill.contracts.evidence import Coverage
+from anthill.evidence.status import CoverageCompleteness, NegativeProofStatus
+from anthill.evidence.records import Coverage
 from anthill.evidence.coverage import can_prove_absence
 
 

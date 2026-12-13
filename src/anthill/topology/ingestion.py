@@ -2,10 +2,10 @@
 
 from collections.abc import Callable, Collection, Sequence
 
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import RelationInput
+from anthill.case.records import CaseRecord
+from anthill.evidence.records import EvidenceRecord
+from anthill.evidence.observation_records import ObservationRecord
+from anthill.topology.relations import RelationInput
 from anthill.network.cli_topology import source_locator
 from anthill.network.derivation import DerivationGap, relations_from_reported_context
 from anthill.topology.pool import ObservedAttributes, TopologyPool

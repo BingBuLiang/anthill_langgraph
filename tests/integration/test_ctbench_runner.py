@@ -14,8 +14,9 @@ from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 from anthill.contracts.errors import ContractViolation
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.client import HTTPReply

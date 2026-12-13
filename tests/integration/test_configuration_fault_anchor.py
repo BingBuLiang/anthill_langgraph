@@ -521,7 +521,7 @@ async def test_native_configuration_anchor(s5, tmp_path, monkeypatch, scenario):
             [audit] = rebuilt["current_epistemic"]["verification_reports"]
             assert audit["eligible_for_rca"] and audit["delivered"]
             from anthill.case.application import VerificationCaseApplication
-            from anthill.contracts.context_pack import ContextEpochs
+            from anthill.evidence.epochs import ContextEpochs
             from anthill.ctbench.session import CTBenchEnvironment
             from anthill.network.capabilities import CapabilityRegistry
 
@@ -559,7 +559,7 @@ def test_original_q37_anchor_calls_remain_immutable():
         pytest.skip("Private Q37 SDK evidence is not present")
     from pydantic import ValidationError
 
-    from anthill.contracts.diagnosis import ResponseAnchor
+    from anthill.reasoning.diagnosis import ResponseAnchor
 
     for sequence in range(21, 27):
         path = archive / f"{sequence:04d}-response.json"

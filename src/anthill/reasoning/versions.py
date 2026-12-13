@@ -3,7 +3,7 @@
 from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING
 
-from anthill.contracts.cognition import BoundRef, ClaimEvaluation, Relation
+from anthill.reasoning.records import BoundRef, ClaimEvaluation, Relation
 from anthill.evidence.references import ReferenceIssue
 
 if TYPE_CHECKING:

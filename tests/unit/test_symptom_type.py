@@ -18,7 +18,7 @@ import pytest
 from anthill.entrypoints.interpretation import draft_interpretation
 from anthill.agents.scoping.symptoms import accept_symptom_type, classify_symptom_type
 from anthill.host.scope import initialize_scope
-from anthill.contracts.case import SymptomType, TaskContract
+from anthill.case.records import SymptomType, TaskContract
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 
 _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"

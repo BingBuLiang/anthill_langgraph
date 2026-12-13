@@ -2,9 +2,8 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.evidence.read_reuse import diagnosis_read_key
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import NextAction
-from anthill.contracts.network import ReadRequest
+from anthill.evidence.epochs import ContextEpochs
+from anthill.network.reads import ReadRequest
 from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
 
 EMPTY = {}
@@ -18,7 +17,7 @@ READ = {
 
 def test_action_schema_separates_read_and_lifecycle() -> None:
     turn = DiagnosisTurn.model_validate(EMPTY | {"action": {"kind": "READ_NETWORK", "request": READ}})
-    assert turn.next_action is NextAction.READ_NETWORK
+    assert turn.action.kind == "READ_NETWORK"
     with pytest.raises(ValidationError):
         DiagnosisTurn.model_validate(EMPTY)
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):

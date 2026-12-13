@@ -14,8 +14,8 @@ from anthill.reasoning.epistemic_recovery import recover_epistemic_projection
 from anthill.host import report_authority
 from anthill.evidence.anchors import bind_missing_entry
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.diagnosis import ResponseAnchor
+from anthill.evidence.epochs import ContextEpochs
+from anthill.reasoning.diagnosis import ResponseAnchor
 from anthill.workbench.cognition import cognition_view
 from anthill.network.capabilities import CapabilityRegistry
 

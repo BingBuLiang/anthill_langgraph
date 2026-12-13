@@ -22,10 +22,10 @@ from gda_fixtures import sdk_feedback
 from anthill.workbench.projection import material_ranges
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.network import READ_CLI
-from anthill.contracts.paths import PathResult
-from anthill.contracts.relations import RelationOrigin
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI
+from anthill.topology.paths import PathResult
+from anthill.topology.relations import RelationOrigin
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
@@ -641,7 +641,7 @@ async def test_k4_real_default_route_gap_is_repaired_through_native_item(tmp_pat
     """T01b: suppress a single parser insert in an isolated new DB; repair it from its real receipt."""
     from anthill.network.cli_topology import source_locator
     from anthill.host import read_coordinator
-    from anthill.contracts.relations import RouteNextHopRef
+    from anthill.topology.relations import RouteNextHopRef
 
     envelopes = {(CORE, RIB): CORE_RIB.body()}
     replay = ReplayOnly(question=1, devices=("Core_SW_01",), envelopes=envelopes)

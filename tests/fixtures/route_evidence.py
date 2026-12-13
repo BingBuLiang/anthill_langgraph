@@ -24,7 +24,7 @@ warning / 反例形状（同一次实测）：
 - 查询不存在的邻居：``{ "warning": "No such neighbor in this view/vrf" }``。
 """
 
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.network.reads import ReadRequest, ReadScope
 from anthill.network.capabilities import READ_BGP_ROUTE, READ_IP_ROUTE
 
 # --------------------------------------------------------------------------- #

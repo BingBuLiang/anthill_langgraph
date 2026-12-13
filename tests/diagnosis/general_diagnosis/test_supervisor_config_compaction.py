@@ -2,7 +2,7 @@ from pydantic import BaseModel
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.session import RoleSession
-from anthill.contracts.context_pack import EpistemicStateSummary, HypothesisStateSummary
+from anthill.workbench.views import EpistemicStateSummary, HypothesisStateSummary
 from anthill.workbench.projection import project_workbench, suppress_delivered_fact_duplicates
 from anthill.agents.general_diagnosis.supervisor import (
     GeneralDiagnosisAgent,

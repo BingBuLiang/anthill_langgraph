@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Literal
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.context_pack import (
+from anthill.knowledge.skill_material import (
     KnowledgeSlice,
     SkillCatalogEntry,
     SkillLoadFeedback,

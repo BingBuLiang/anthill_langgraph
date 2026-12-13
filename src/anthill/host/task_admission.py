@@ -2,11 +2,10 @@
 
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.agents.scoping.merge import propose_task_interpretation
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.errors import BudgetExceeded
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
 from anthill.entrypoints.input import checked_interpretation
 from anthill.entrypoints.interpretation import TaskInterpretation, TaskInterpretationDraft
-from anthill.host.exceptions import ModelCallFailed
 from anthill.host.policy import EffectivePolicy, HostPolicy, default_lab_host_policy, resolve_policy
 from anthill.host.structured import StructuredModel
 from anthill.host.task_constraints import UserTaskConstraints

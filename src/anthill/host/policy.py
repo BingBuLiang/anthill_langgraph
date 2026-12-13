@@ -47,7 +47,7 @@ from pydantic import Field, model_validator
 from anthill.host.task_constraints import UserTaskConstraints
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import PermissionDenied
-from anthill.contracts.network import READ_CLI
+from anthill.network.reads import READ_CLI
 
 
 def _normalize(devices: Iterable[str]) -> frozenset[str]:

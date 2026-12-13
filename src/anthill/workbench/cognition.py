@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 
-from anthill.contracts.cognition import ClaimEvaluation, Relation
+from anthill.reasoning.records import ClaimEvaluation, Relation
 from anthill.reasoning.cognition import (
     DIRECTIONAL, HypothesisReport, Material, current_basis, current_hypothesis_assessment,
     grounded_claims, valid_relations,

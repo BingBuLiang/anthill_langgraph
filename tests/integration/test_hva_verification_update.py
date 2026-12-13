@@ -12,7 +12,8 @@ from gda_fixtures import sdk_feedback
 from anthill.communication.messages import CommunicationAction
 from anthill.workbench.projection import material_ranges
 from anthill.host import task_admission
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 from anthill.agents.general_diagnosis.native_tools import bind_diagnosis_action
 from anthill.agents.general_diagnosis.supervisor import DiagnosisStop, GeneralDiagnosisAgent
 

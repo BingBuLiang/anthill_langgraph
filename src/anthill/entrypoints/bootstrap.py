@@ -11,7 +11,7 @@ from anthill.host.budget import DEFAULT_QUOTAS
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.host.scoping_budget import DELEGATED_SCOPING_LIMITS, INITIAL_SCOPING_LIMITS, ScopingLimits
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.entrypoints.pipeline import deepseek_thinking_enabled, trace_action_tags_enabled
 from anthill.infrastructure.agent_backends.structured_openai import (
     OpenAIStructuredModel,

@@ -3,9 +3,9 @@ import json
 
 import pytest
 
-from anthill.contracts.enums import ObservationStatus
+from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import PermissionDenied
-from anthill.contracts.network import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
+from anthill.network.reads import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.ctbench.session import (
     CONFIG_CAPTURE,

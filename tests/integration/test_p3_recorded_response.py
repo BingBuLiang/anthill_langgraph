@@ -31,10 +31,9 @@ from anthill.host.permissions import ReadPermissionPolicy
 from anthill.evidence.references import ReferenceIssue, resolve_evidence
 from anthill.reasoning.versions import bind_delivered_version
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
-from anthill.contracts.case import OutputSpec
-from anthill.contracts.cognition import CognitionCommit
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import CaseStatus
+from anthill.case.records import CaseStatus, OutputSpec
+from anthill.reasoning.records import CognitionCommit
+from anthill.evidence.epochs import ContextEpochs
 from anthill.communication.messages import VerificationReport
 from anthill.agents.general_diagnosis.native_tools import (
     diagnosis_native_action,
@@ -284,6 +283,8 @@ async def test_recorded_response_uses_confirmed_historical_scope(
             # Preserve the historical correlation key within this archived trace only.
             recorded = dict(event["payload"])
             recorded["request_ref"] = recorded.pop("goal_id")
+            # The archived execution counters remain in history, outside the HVA assessment.
+            recorded.pop("investigation", None)
             report = VerificationReport.model_validate(recorded)
             reports[report.request_ref] = report
 

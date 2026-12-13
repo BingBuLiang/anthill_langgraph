@@ -4,7 +4,7 @@ import json
 import pytest
 
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.contracts.network import READ_CLI
+from anthill.network.reads import READ_CLI
 from test_p4_e4_knowledge_handoff import DEVICES, exercise, replay, view
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 

@@ -4,11 +4,11 @@ from collections.abc import Callable
 
 from pydantic import JsonValue
 
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import ObservationStatus
+from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.records import EvidenceRecord
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.topology.versions import topology_version
 
 _GUIDANCE = {

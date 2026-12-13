@@ -7,15 +7,15 @@ from hashlib import sha256
 from pydantic import JsonValue
 
 from anthill.communication.delivery import delivered_report_refs
-from anthill.contracts.diagnosis import (
+from anthill.agents.general_diagnosis.terminal import (
     AbstainAction,
     ConcludeAction,
-    DiagnosisDecisionProposal,
-    DiagnosisResult,
     PartialAction,
     TerminalAction,
 )
-from anthill.contracts.enums import CaseStatus
+from anthill.case.diagnosis import DiagnosisResult
+from anthill.reasoning.diagnosis import DiagnosisDecisionProposal
+from anthill.case.records import CaseStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.ctbench.scoring import scoring_line
 from anthill.host.cognition import reasoning_rejection, require_response_snapshot

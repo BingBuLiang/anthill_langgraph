@@ -30,18 +30,15 @@ from anthill.host.budget import BudgetLedger
 from anthill.host.grants import issue_verification_assignment
 from anthill.host.verification_host import VerificationHost
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.enums import (
-    BudgetResource,
-    CoverageCompleteness,
-    NegativeProofStatus,
-    ObservationStatus,
-)
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.evidence.status import CoverageCompleteness, NegativeProofStatus, ObservationStatus
+from anthill.host.resources import BudgetResource
 from anthill.communication.messages import VerificationRequestPayload
-from anthill.contracts.network import ReadRequest, ReadScope
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.network.reads import ReadRequest, ReadScope
+from anthill.host.scopes import InvestigationScope, InvestigationTarget
 from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.observations import InMemoryObservationStore, ObservationRecord
+from anthill.evidence.observations import InMemoryObservationStore
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.adapters.fake import FakeReadGateway
 from anthill.network.capabilities import READ_BGP_ROUTE, BgpRouteCapability, CapabilityRegistry
 from anthill.network.gateway import GatekeepingReadGateway

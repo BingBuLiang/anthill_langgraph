@@ -9,7 +9,8 @@ from test_runtime_p01 import CONFIG_READ, SCOPING, completion, events, run_case,
 from gda_fixtures import sdk_feedback
 
 from anthill.workbench.projection import material_ranges
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
 

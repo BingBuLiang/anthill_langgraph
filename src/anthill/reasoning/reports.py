@@ -6,9 +6,9 @@ from typing import Literal
 
 from anthill.communication.delivery import report_fingerprint
 from anthill.communication.messages import VerificationReport
-from anthill.contracts.cognition import BoundRef
+from anthill.reasoning.records import BoundRef
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.verification import ReportVerification
+from anthill.agents.hypothesis_verification.actions import ReportVerification
 from anthill.evidence.references import ReferenceIssue, require_reference
 from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.reasoning.versions import canonical_ref

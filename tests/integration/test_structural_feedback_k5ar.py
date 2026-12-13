@@ -7,7 +7,7 @@ import pytest
 import test_runtime_p01 as runtime
 
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.contracts.network import READ_CLI
+from anthill.network.reads import READ_CLI
 from anthill.ctbench.session import CTBenchEnvironment
 from gda_fixtures import sdk_feedback
 from test_structural_assertions_k4 import (

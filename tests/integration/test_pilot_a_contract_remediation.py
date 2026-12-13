@@ -16,25 +16,25 @@ from anthill.workbench.projection import material_ranges
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseStatus, DiagnosisGoal, TaskContract
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.context_pack import (
-    ContextEpochs,
+from anthill.case.records import CaseStatus, DiagnosisGoal, TaskContract
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.evidence.epochs import ContextEpochs
+from anthill.workbench.views import (
     ContextPack,
     EpistemicStateSummary,
     EvidenceSummary,
     HypothesisStateSummary,
-    PackTopology,
     PackScope,
     PackTaskConstraints,
+    PackTopology,
 )
-from anthill.contracts.enums import (
+from anthill.evidence.status import (
     CoverageCompleteness,
     EvidenceOrigin,
     NegativeProofStatus,
 )
-from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
-from anthill.contracts.scopes import ScopeReadiness
+from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
+from anthill.host.scopes import ScopeReadiness
 from anthill.network.capabilities import (
     READ_DEVICE_CONFIG,
 )

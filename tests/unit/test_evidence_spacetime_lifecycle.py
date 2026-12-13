@@ -29,14 +29,14 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from pydantic import ValidationError
 
-from anthill.contracts.enums import (
+from anthill.evidence.status import (
     CoverageCompleteness,
     EvidenceOrigin,
     NegativeProofStatus,
     ObservationStatus,
     TargetTimeSemantics,
 )
-from anthill.contracts.evidence import (
+from anthill.evidence.records import (
     Coverage,
     EvaluationContext,
     EvidenceRecord,
@@ -54,7 +54,7 @@ from anthill.evidence.ledger import (
     InvalidationKind,
     supersede_stale_evidence,
 )
-from anthill.evidence.observations import (
+from anthill.evidence.observation_records import (
     ObservationRecord,
     observation_version_scope,
 )
@@ -768,7 +768,7 @@ def test_F4_invalidation_persists_in_sqlite_and_is_recoverable(
 ) -> None:
     """F4：失效事件随证据落库（SQLite-recoverable），恢复后不含失效记录，历史可审计。"""
     from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-    from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
+    from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
 
     store = SQLiteDomainStore(tmp_path / "state.sqlite3")
     task = TaskContract(

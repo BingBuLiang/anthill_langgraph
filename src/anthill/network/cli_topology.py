@@ -8,11 +8,12 @@ from typing import NamedTuple
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType, ObservationStatus
-from anthill.contracts.network import READ_CLI
-from anthill.contracts.observations import ObservationRecord, RawOutputRef
-from anthill.contracts.relations import (
+from anthill.network.object_ref import ObjectRef
+from anthill.evidence.status import ObservationStatus
+from anthill.network.read_types import ObjectType
+from anthill.network.reads import READ_CLI
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.topology.relations import (
     NetworkRelationType,
     RelationInput,
     RelationOrigin,

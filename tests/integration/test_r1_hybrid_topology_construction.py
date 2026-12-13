@@ -15,9 +15,9 @@ from anthill.case.application import VerificationCaseApplication
 from anthill.host import read_coordinator
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.network import READ_CLI
+from anthill.evidence.epochs import ContextEpochs
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.network.capabilities import CapabilityRegistry
@@ -309,8 +309,8 @@ async def test_one_topology_reaches_scoping_gda_hva_and_sqlite_with_variable_ass
 
 
 def test_address_context_and_ambiguous_attribute_preserve_independent_sources():
-    from anthill.contracts.claims import ObjectRef
-    from anthill.contracts.relations import RelationOrigin, TopologySource
+    from anthill.network.object_ref import ObjectRef
+    from anthill.topology.relations import RelationOrigin, TopologySource
     from anthill.topology.pool import TopologyPool
     from anthill.topology.query import TopologySelection, object_within_devices
 

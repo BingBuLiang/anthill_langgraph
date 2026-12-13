@@ -140,7 +140,7 @@ def scoping_assertion_private_bound(
     JSON-encoded string in the aggregate record (up to twice its compact bytes),
     but a direct JSON object in each private item record. No space is allocated.
     """
-    from anthill.contracts.topology_update import (
+    from anthill.topology.updates import (
         MAX_STRUCTURAL_ASSERTIONS,
         MAX_STRUCTURAL_ITEM_OUTCOME_BYTES,
         MAX_STRUCTURAL_RESULT_BYTES,
@@ -417,7 +417,7 @@ def _write_public_interaction(
                 if not grouped and not arguments.lstrip().startswith("{"):
                     return {"status": "UNSAFE_ENVELOPE"}
         elif kind == "structure_item_outcome":
-            from anthill.contracts.topology_update import (
+            from anthill.topology.updates import (
                 MAX_STRUCTURAL_ITEM_OUTCOME_BYTES,
                 StructuralAssertionOutcome,
             )

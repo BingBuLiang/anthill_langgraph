@@ -2,18 +2,18 @@
 
 from collections.abc import Callable, Iterable, Mapping
 
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.context_pack import ContextPack, EpochMatch
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.verification import VerificationReferenceIssue
+from anthill.case.records import CaseRecord, CaseStatus
+from anthill.evidence.epochs import EpochMatch
+from anthill.workbench.views import ContextPack
+from anthill.evidence.records import EvidenceRecord
+from anthill.communication.verification import VerificationReferenceIssue
 from anthill.communication.messages import (
     AgentEndpoint, AgentRole, CommunicationAction, communication_message_id,
     CommunicationEnvelope, ReportEnvelope, RequestEnvelope, VerificationReportPayload,
     VerificationPurpose, VerificationRequestPayload, VerificationTargetBinding, root_task_ref,
 )
-from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.host.scopes import InvestigationScope, InvestigationTarget
 
 
 def validate_communication(

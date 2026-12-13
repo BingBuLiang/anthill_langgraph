@@ -33,7 +33,7 @@ import asyncio
 import json
 import sys
 
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.network.reads import ReadRequest, ReadScope
 from anthill.network.environment import DEFAULT_DOTENV_PATH, LabConfigurationError, LabEnvironment
 from anthill.network.frr import (
     READ_BGP_PEER,

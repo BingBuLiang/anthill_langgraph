@@ -13,10 +13,11 @@ from gda_fixtures import sdk_feedback
 from anthill.workbench.projection import material_ranges
 from anthill.host.evidence_execution import ROLE_RAW_TURN_BYTES
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 from anthill.communication.delivery import project_report_audit_events
 from anthill.communication.messages import VerificationReport
-from anthill.contracts.network import READ_CLI
+from anthill.network.reads import READ_CLI
 from anthill.network.containerlab import Capture, DockerExecTransport
 
 OSPF = "show ip ospf neighbor json"

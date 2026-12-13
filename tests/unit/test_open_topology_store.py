@@ -8,11 +8,11 @@ from pydantic import ValidationError
 
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.network.object_ref import ObjectRef
+from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.relations import (
+from anthill.topology.relations import (
     NetworkRelationType,
     OpenTopologyObject,
     OpenTopologyRelation,
@@ -196,7 +196,7 @@ def test_new_topology_graph_reopens_from_v15_sqlite_and_v14_files_are_untouched(
         assert tx.topology(CASE) == graph
         assert tx.topology(CASE).fingerprints() == graph.fingerprints()
     with sqlite3.connect(path) as db:
-        assert db.execute("pragma user_version").fetchone() == (SCHEMA_VERSION,) == (19,)
+        assert db.execute("pragma user_version").fetchone() == (SCHEMA_VERSION,) == (20,)
 
     legacy = tmp_path / "legacy.sqlite3"
     with sqlite3.connect(legacy) as db:
@@ -205,7 +205,7 @@ def test_new_topology_graph_reopens_from_v15_sqlite_and_v14_files_are_untouched(
         db.execute("pragma user_version=14")
     before = legacy.read_bytes()
     for read_only in (True, False):
-        with pytest.raises(ContractViolation, match="version 14; expected 19"):
+        with pytest.raises(ContractViolation, match=f"version 14; expected {SCHEMA_VERSION}"):
             SQLiteDomainStore(legacy, read_only=read_only)
         assert legacy.read_bytes() == before
 

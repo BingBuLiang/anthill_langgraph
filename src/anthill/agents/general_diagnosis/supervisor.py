@@ -13,31 +13,27 @@ from pydantic_core import PydanticCustomError, to_json
 
 from anthill.workbench.history_projection import detached_sources
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.communication.messages import CommunicationAction
+from anthill.communication.messages import (
+    CommunicationAction,
+    ScopingRequestFields,
+    VerificationReport,
+)
 from anthill.host.loop import run_agent_turns, invoke_native
 from anthill.host.session import RoleSession
 from anthill.communication.delivery import report_matches_delivery, report_wire
-from anthill.contracts.scoping import ScopingResult
-from anthill.contracts.base import StrictModel
-from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
-from anthill.contracts.context_pack import ContextPack
-from anthill.contracts.diagnosis import (
-    AbstainAction,
-    CliReadProposal,
-    DiagnosisReadProposal,
-    SkillLoadProposal,
-    TerminalAction,
-)
-from anthill.contracts.enums import DiagnosisDecision, NextAction
-from anthill.contracts.errors import BudgetExceeded
-from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.verification import ProposalText, ScopingProposal
-from anthill.communication.messages import VerificationReport
-from anthill.contracts.scopes import (
+from anthill.host.scoping_records import ScopingResult
+from anthill.contracts.base import ProposalText, StrictModel
+from anthill.agents.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
+from anthill.workbench.views import ContextPack
+from anthill.agents.general_diagnosis.terminal import AbstainAction, TerminalAction
+from anthill.agents.reads import CliReadProposal, DiagnosisReadProposal, SkillLoadProposal
+from anthill.reasoning.diagnosis import DiagnosisDecision
+from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
+from anthill.agents.inspection import EvidenceAction
+from anthill.host.scopes import (
     InvestigationTarget,
     ScopeExpansionRequest,
 )
-from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import error_result, tool_result
 from anthill.workbench.projection import project_workbench
 from anthill.host.structured import (
@@ -175,7 +171,7 @@ class LoadSkillDiagnosisAction(StrictModel):
     request: SkillLoadProposal
 
 
-class DelegateScopingAction(ScopingProposal):
+class DelegateScopingAction(ScopingRequestFields[ProposalText, ProposalText]):
     """Delegate unresolved structural knowledge needed for a diagnostic decision to Scoping."""
 
     kind: Literal["DELEGATE_SCOPING"] = "DELEGATE_SCOPING"
@@ -269,28 +265,10 @@ DiagnosisAction = Annotated[
     Field(discriminator="kind"),
 ]
 
-_NEXT_ACTION_BY_KIND = {
-    "VERIFY_OPEN": NextAction.VERIFY,
-    "REVISE_SCOPE": NextAction.REVISE_SCOPE,
-    "READ_NETWORK": NextAction.READ_NETWORK,
-    "READ_CLI": NextAction.READ_CLI,
-    "LOAD_SKILL": NextAction.LOAD_SKILL,
-    "INSPECT_EVIDENCE": NextAction.INSPECT_EVIDENCE,
-    "DELEGATE_SCOPING": NextAction.DELEGATE_SCOPING,
-    "CONCLUDE": NextAction.NONE,
-    "PARTIAL": NextAction.NONE,
-    "ABSTAIN": NextAction.NONE,
-}
-
-
 class DiagnosisTurn(StrictModel):
     """Host-resolved diagnosis turn after binding hypothesis updates."""
 
     action: DiagnosisAction
-
-    @property
-    def next_action(self) -> NextAction:
-        return _NEXT_ACTION_BY_KIND[self.action.kind]
 
     @property
     def decision(self) -> DiagnosisDecision:

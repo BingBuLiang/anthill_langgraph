@@ -9,8 +9,8 @@ import test_runtime_p01 as runtime_fixture
 from anthill.case.application import VerificationCaseApplication
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.communication.messages import AgentEndpoint
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.network import READ_CLI
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI
 from anthill.infrastructure.agent_backends import model_debug
 from test_p3_s5_verification import working_windows
 from test_r1_multihop_integration import COMMAND, SEED, TRANSIT, _environment, _observe

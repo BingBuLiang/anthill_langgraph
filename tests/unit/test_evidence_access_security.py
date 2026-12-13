@@ -25,16 +25,16 @@ import pytest
 
 from anthill.host.budget import BudgetLedger
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.host.evidence_execution import EvidenceAccess
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.context_pack import ContextEpochs
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.evidence.epochs import ContextEpochs
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.network import ReadRequest
-from anthill.contracts.observations import ObservationRecord, RawOutputRef
+from anthill.agents.inspection import EvidenceAction
+from anthill.network.reads import ReadRequest
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 from anthill.network.raw_outputs import RawOutputWindow
 
 CASE_ID = "case:security"

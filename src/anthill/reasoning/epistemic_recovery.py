@@ -32,14 +32,15 @@ from anthill.communication.delivery import (
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction, SQLiteDomainStore
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.cognition import CognitionCommit
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
+from anthill.case.records import CaseRecord
+from anthill.reasoning.records import CognitionCommit
+from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.status import ObservationStatus
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.network.errors import UnsupportedCapability
 from anthill.communication.messages import VerificationReport
-from anthill.contracts.network import READ_CLI
-from anthill.contracts.observations import observation_fresh
+from anthill.network.reads import READ_CLI
+from anthill.evidence.observation_records import observation_fresh
 from anthill.evidence.interpreter import RAW_CLI_PARSER_VERSION
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY

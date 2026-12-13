@@ -5,7 +5,7 @@ import test_runtime_p01 as runtime
 
 from test_realignment_p2_native_history import _verify_private_frame
 
-from anthill.contracts.enums import CaseStatus
+from anthill.case.records import CaseStatus
 
 
 async def test_native_batch_keeps_candidate_when_a_sibling_call_is_invalid(tmp_path, monkeypatch):

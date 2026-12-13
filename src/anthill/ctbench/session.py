@@ -9,11 +9,11 @@ from uuid import uuid4
 from pydantic import JsonValue
 
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.enums import ObservationStatus
+from anthill.case.records import CaseRecord
+from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import PermissionDenied
-from anthill.contracts.network import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
-from anthill.contracts.observations import ArchiveStatus, ObservationRecord, RawOutputRef
+from anthill.network.reads import READ_CLI, STATIC_REPLAY_CONFIGURATION, ReadRequest
+from anthill.evidence.observation_records import ArchiveStatus, ObservationRecord, RawOutputRef
 from anthill.ctbench.client import CTBenchClient
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import CapabilityRegistry

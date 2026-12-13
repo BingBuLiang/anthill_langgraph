@@ -1,27 +1,34 @@
-"""Version-bound L5 proposals and Host-committed diagnosis results."""
-
+from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import Field, JsonValue, StringConstraints, model_validator
+from pydantic import Field, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.cognition import BoundRef
-from anthill.contracts.enums import DiagnosisDecision, EvidenceOrigin
-from anthill.contracts.evidence import ConfigPath, VersionAnchor
-from anthill.contracts.evidence_access import EvidenceQuote, EvidenceSpan
-from anthill.contracts.network import ReadScope
+from anthill.evidence.excerpts import EvidenceQuote, EvidenceSpan
+from anthill.evidence.records import ConfigPath, VersionAnchor
+from anthill.evidence.status import EvidenceOrigin
+from anthill.reasoning.records import BoundRef, Text
 
-Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1600)]
-DirectBasisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^(E[1-9][0-9]*$|claim:)"})]
-ReportRef = Annotated[Text, Field(json_schema_extra={"pattern": "^REPORT:"})]
 HypothesisRef = Annotated[Text, Field(json_schema_extra={"pattern": "^hyp:"})]
-
-
 ConfigFaultKind = Literal["INCORRECT", "EXTRANEOUS", "MISSING"]
 ConfigToken = Annotated[str, StringConstraints(
     min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.:/+-]*$",
 )]
+
+
+class DiagnosisDecision(StrEnum):
+    """诊断提议，须经 Host 校验才能提交。"""
+
+    CONTINUE = "CONTINUE"
+    """提议继续深入诊断，需要下一跳动作进一步取证或验证。"""
+
+    CONCLUDE = "CONCLUDE"
+    """提议结案（需经过 Host Gate 审核确认，不能等同于 CaseStatus.COMPLETED）。"""
+
+    ABSTAIN = "ABSTAIN"
+
+    PARTIAL = "PARTIAL"
 
 
 class ExpectedConfigEntry(StrictModel):
@@ -134,14 +141,6 @@ class ResponseAnchor(StrictModel):
         return self
 
 
-class SelectedMechanism(StrictModel):
-    hypothesis: HypothesisRef = Field(description="Current, delivered Hypothesis version_ref.")
-    reports: tuple[ReportRef, ...] = Field(
-        max_length=16, description="Adopt delivered independent full-mechanism REPORT IDs for this mechanism.",
-    )
-    anchor: ResponseAnchor
-
-
 class SymptomExplanation(StrictModel):
     symptom: Text = Field(description="Exact symptom_id from the Task.")
     explanation: Text
@@ -191,101 +190,6 @@ class ContradictionJudgment(StrictModel):
         return self
 
 
-class DiagnosisReadProposal(StrictModel):
-    """Model-facing query and purpose. The Host supplies ReadRequest identity."""
-
-    device: Text
-    operation: Text
-    scope: ReadScope = ReadScope()
-    args: dict[str, JsonValue] = Field(default_factory=dict, max_length=16)
-    purpose: Text
-    refresh_reason: Text | None = None
-    hypothesis_refs: tuple[Text, ...] = Field(default=(), max_length=4)
-    evidence_refs: tuple[Text, ...] = Field(default=(), max_length=12)
-
-
-class CliReadProposal(StrictModel):
-    """Model-facing general CLI read proposal. The Host supplies ReadRequest identity."""
-
-    device: Text
-    command: Text
-    purpose: Text
-    refresh_reason: Text | None = None
-    hypothesis_refs: tuple[Text, ...] = Field(default=(), max_length=4)
-
-
-class SkillLoadProposal(StrictModel):
-    """Model-facing Skill discovery or loading proposal (Stage K1-K3)."""
-
-    skill_id: Text | None = None
-    section: Text | None = None
-    query: Text | None = None
-    purpose: Text | None = None
-
-    @model_validator(mode="after")
-    def _require_target(self) -> "SkillLoadProposal":
-        if self.skill_id is None and self.query is None:
-            raise PydanticCustomError(
-                "diagnosis_skill_target_required", "SkillLoadProposal requires skill_id or query",
-            )
-        return self
-
-
-class ConcludeAction(StrictModel):
-    """Select the independently supported mechanisms and explain the task symptoms."""
-
-    kind: Literal["CONCLUDE"] = "CONCLUDE"
-    summary: Text
-    selected: tuple[SelectedMechanism, ...] = Field(min_length=1, max_length=16)
-    basis: tuple[DirectBasisRef, ...] = Field(
-        min_length=1, max_length=32,
-        description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID. Adopt REPORT: IDs in selected[].reports.",
-    )
-    explained_symptoms: tuple[Text | SymptomExplanation, ...] = Field(
-        min_length=1, max_length=32,
-        description="For one symptom explain it in text. For multiple symptoms give each Task ID and explanation.",
-    )
-    alternatives: tuple[AlternativeJudgment, ...] = Field(
-        default=(), description="Optional dispositions of committed, unselected hypotheses.",
-    )
-    contradictions: tuple[ContradictionJudgment, ...] = ()
-    limitations: tuple[Text, ...] = Field(default=(), max_length=16)
-    unresolved: tuple[Text, ...] = Field(
-        default=(), max_length=16,
-        description="Remaining conditions that do not prevent explaining the Task symptoms.",
-    )
-
-
-class PartialAction(StrictModel):
-    """State an evidence-grounded diagnosis with remaining causal or localization limits."""
-
-    kind: Literal["PARTIAL"] = "PARTIAL"
-    summary: Text
-    basis: tuple[DirectBasisRef, ...] = Field(
-        default=(), max_length=32, description="Cite a delivered evidence_ref, substantive evidence_id or Claim ID.",
-    )
-    hypotheses: tuple[HypothesisRef, ...] = Field(default=(), max_length=16)
-    reports: tuple[ReportRef, ...] = Field(
-        default=(), max_length=16, description="Delivered independent reports explicitly adopted as partial findings.",
-    )
-    unresolved: tuple[Text, ...] = Field(min_length=1, max_length=16)
-    limitations: tuple[Text, ...] = Field(default=(), max_length=16)
-    follow_up: Text | None = None
-
-
-class AbstainAction(StrictModel):
-    """Stop with an explicit reason and optional material limits."""
-
-    kind: Literal["ABSTAIN"] = "ABSTAIN"
-    reason: Text
-    limitations: tuple[Text, ...] = Field(default=(), max_length=16)
-    unresolved: tuple[Text, ...] = Field(default=(), max_length=8)
-    follow_up: Text | None = None
-
-
-TerminalAction = ConcludeAction | PartialAction | AbstainAction
-
-
 class DiagnosisDecisionProposal(StrictModel):
     """A version-bound diagnosis proposal for Case result admission."""
 
@@ -317,32 +221,3 @@ class DiagnosisDecisionProposal(StrictModel):
             return {key: item for key, item in value.items()
                     if key not in {"causal_adequacy", "investigation_value"}}
         return value
-
-
-class DiagnosisResult(StrictModel):
-    """Historical result recorded in the Case by the successful Host commit."""
-
-    case_id: str
-    case_revision: int
-    proposal: DiagnosisDecisionProposal
-    localization: dict[str, str]
-    mechanisms: dict[str, str]
-    configuration_sources: dict[str, ConfigPath] = {}
-    anchor_bindings: dict[str, FaultAnchorBinding] = {}
-    fault_reasons: dict[str, str] = {}
-    evidence_versions: dict[str, VersionAnchor]
-    evidence_ids: tuple[str, ...] = ()
-    basis_bindings: tuple[DiagnosisBasisBinding, ...] = ()
-    action_identity: tuple[str, str] | None = None
-    action_digest: str | None = None
-    config_epoch: str | None = None
-    semantic_profile_digests: tuple[str, ...] = ()
-    host_admission: Literal["ACCEPTED_GROUNDED_AGENT_JUDGMENT"] = "ACCEPTED_GROUNDED_AGENT_JUDGMENT"
-
-    @property
-    def diagnostic_decision(self) -> Literal["complete", "partial", "abstain"]:
-        return {
-            DiagnosisDecision.CONCLUDE: "complete",
-            DiagnosisDecision.PARTIAL: "partial",
-            DiagnosisDecision.ABSTAIN: "abstain",
-        }[self.proposal.decision]

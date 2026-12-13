@@ -19,7 +19,7 @@ from pydantic_core import to_json
 from anthill.workbench.history_projection import historical_tool_data, suppress_current_cognition_duplicates
 from anthill.workbench.projection import project_request
 from anthill.host.budget import BudgetLedger
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.host.exceptions import ModelCallFailed
 from anthill.infrastructure.agent_backends.model_debug import (

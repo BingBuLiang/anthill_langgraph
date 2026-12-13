@@ -6,7 +6,7 @@ from ipaddress import ip_network
 import pytest
 
 from anthill.network.capabilities import BgpPeerScope, BgpRouteScope
-from anthill.contracts.enums import PrefixQuerySemantics
+from anthill.network.read_types import PrefixQuerySemantics
 from anthill.network.objects import (
     BgpRouteIdentity,
 )

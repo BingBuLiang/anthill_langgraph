@@ -8,13 +8,13 @@ from pydantic import Field
 
 from anthill.evidence.report_material import validate_report_material
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
-from anthill.communication.messages import CommunicationSourceProof
+from anthill.communication.messages import CommunicationSourceProof, VerificationReport
 from anthill.contracts.base import StrictModel
-from anthill.contracts.case import TaskContract
-from anthill.contracts.context_pack import ContextEpochs, KnowledgeSlice
+from anthill.case.records import TaskContract
+from anthill.evidence.epochs import ContextEpochs
+from anthill.knowledge.skill_material import KnowledgeSlice
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.verification import VerificationAssignment
-from anthill.communication.messages import VerificationReport
+from anthill.host.assignments import VerificationAssignment
 from anthill.knowledge.skills import SkillSessionState
 
 EPISTEMIC_SCHEMA_VERSION = 6

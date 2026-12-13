@@ -9,11 +9,11 @@ from typing import Self, overload
 from pydantic import Field, JsonValue, model_validator
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType
+from anthill.network.object_ref import ObjectRef
+from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import VersionAnchor
-from anthill.contracts.relations import (
+from anthill.evidence.records import VersionAnchor
+from anthill.topology.relations import (
     RELATION_SPECS,
     EndpointRef,
     NetworkRelationType,

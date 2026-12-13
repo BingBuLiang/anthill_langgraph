@@ -40,7 +40,7 @@ from typing import Protocol
 from dotenv import dotenv_values
 
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.contracts.case import CaseRecord
+from anthill.case.records import CaseRecord
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.adapters.containerlab import ContainerlabReadGateway
 from anthill.network.capabilities import CapabilityRegistry

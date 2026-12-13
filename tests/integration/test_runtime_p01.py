@@ -18,8 +18,9 @@ from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.host.scoping_budget import DELEGATED_SCOPING_LIMITS, ScopingLimits
 from anthill.host.policy import HostPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 from anthill.infrastructure.agent_backends import structured_openai
 from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 from anthill.network.environment import LabEnvironment

@@ -1,6 +1,6 @@
 """Identify contradictions in an authorized set of reported relations."""
 
-from anthill.contracts.scoping import PremiseStatus
+from anthill.topology.relations import PremiseStatus
 from anthill.topology.query import EdgeQuery
 
 

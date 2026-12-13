@@ -3,8 +3,9 @@ from pathlib import Path
 
 import pytest
 
-from anthill.contracts.errors import ContractViolation, UnsupportedCapability
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.contracts.errors import ContractViolation
+from anthill.network.errors import UnsupportedCapability
+from anthill.network.reads import ReadRequest, ReadScope
 from anthill.network.containerlab import (
     ContainerlabTopology,
     DockerExecTransport,

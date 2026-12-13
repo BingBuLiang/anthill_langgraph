@@ -32,13 +32,10 @@ from anthill.host.policy import (
     resolve_policy,
 )
 from anthill.host.scope import grant_exact_targets, initialize_scope, revise_scope
-from anthill.contracts.case import DiagnosisGoal, TaskContract
-from anthill.contracts.errors import (
-    ContractViolation,
-    PermissionDenied,
-    TaskInterpretationError,
-)
-from anthill.contracts.scopes import (
+from anthill.case.records import DiagnosisGoal, TaskContract
+from anthill.case.errors import TaskInterpretationError
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.scopes import (
     InvestigationScope,
     InvestigationTarget,
     ScopeExpansionRequest,

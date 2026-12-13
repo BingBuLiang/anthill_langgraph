@@ -16,8 +16,9 @@ from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.evidence.topology_sources import topology_source_lookup
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.workbench.scoping import scoping_model_input
-from anthill.contracts.context_pack import ContextEpochs, ContextPack
-from anthill.contracts.network import READ_CLI
+from anthill.evidence.epochs import ContextEpochs
+from anthill.workbench.views import ContextPack
+from anthill.network.reads import READ_CLI
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment, SCOPED_CONFIG, _interface_capture
 from anthill.network.vrp_topology import parse_vrp_topology

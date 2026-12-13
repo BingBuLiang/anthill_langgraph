@@ -8,29 +8,21 @@ from datetime import UTC, datetime
 from pydantic import ValidationError
 
 from anthill.communication.messages import SCOPING_ROLE
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.context_pack import (
-    ContextPack,
-    EpochMatch,
-    ReadFeedback,
-)
-from anthill.contracts.diagnosis import (
+from anthill.case.records import CaseRecord, CaseStatus
+from anthill.evidence.epochs import EpochMatch
+from anthill.evidence.feedback import ReadFeedback
+from anthill.workbench.views import ContextPack
+from anthill.agents.reads import (
     CliReadProposal,
     DiagnosisReadProposal,
 )
-from anthill.contracts.enums import (
-    BudgetResource,
-    CaseStatus,
-    EvidenceReadStatus,
-    ObservationStatus,
-)
-from anthill.contracts.errors import (
-    BudgetExceeded,
-    ContractViolation,
-)
-from anthill.contracts.observations import ObservationRecord, observation_fresh
-from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.verification import (
+from anthill.evidence.status import EvidenceReadStatus, ObservationStatus
+from anthill.host.resources import BudgetResource
+from anthill.contracts.errors import ContractViolation
+from anthill.host.exceptions import BudgetExceeded
+from anthill.evidence.observation_records import ObservationRecord, observation_fresh
+from anthill.host.scopes import InvestigationScope
+from anthill.host.assignments import (
     VerificationAssignment,
 )
 from anthill.evidence.capture import complete_stdout_digest

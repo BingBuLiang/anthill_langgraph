@@ -16,12 +16,12 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
-from anthill.contracts.enums import (
+from anthill.evidence.status import (
     CoverageCompleteness,
     EvidenceOrigin,
     NegativeProofStatus,
 )
-from anthill.contracts.evidence import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
+from anthill.evidence.records import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
 from anthill.evidence.applicability import (
     EvidenceApplicability,
     assess_joint_applicability,

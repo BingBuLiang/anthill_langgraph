@@ -7,8 +7,6 @@ r"""``anthill.knowledge``：L1 结构化领域知识。
 协议知识的消费者：
 
 - ``anthill.entrypoints.interpretation``：从症状 / 上下文文本推断 $\Pi$；
-- ``anthill.workbench.context_pack``：把已确立协议域的结构化知识带给 General Diagnosis
-  （辅助 Agent 可直接消费的取证线索）；
 - ``anthill.network.capabilities``：校验能力声明的协议域词汇表与知识模型一致。
 """
 

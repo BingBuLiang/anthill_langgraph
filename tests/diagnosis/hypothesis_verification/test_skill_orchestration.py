@@ -7,8 +7,8 @@ from native_tool_fixture import ScriptedVerificationFixture, native_call
 from anthill.case.application import VerificationCaseApplication
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.enums import CaseStatus
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.case.records import CaseStatus
 from anthill.network.environment import LabEnvironment
 
 

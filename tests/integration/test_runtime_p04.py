@@ -39,7 +39,8 @@ def test_unrecoverable_native_arguments(value, code):
 
 @pytest.mark.parametrize("plain_text", [True, False])
 async def test_terminal_choice_preserves_budget_and_missing_e_gate(tmp_path, monkeypatch, plain_text):
-    from anthill.contracts.enums import BudgetResource, CaseStatus
+    from anthill.case.records import CaseStatus
+    from anthill.host.resources import BudgetResource
 
     sent = []
     reasons = "".join(

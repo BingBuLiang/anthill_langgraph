@@ -3,11 +3,11 @@
 from collections.abc import Callable
 from hashlib import sha256
 
-from anthill.contracts.diagnosis import FaultAnchorBinding, ResponseAnchor
-from anthill.contracts.enums import ObservationStatus
+from anthill.reasoning.diagnosis import FaultAnchorBinding, ResponseAnchor
+from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.excerpts import EvidenceSpan
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.evidence.references import ReferenceIssue
 from anthill.network.config_scope import captured_config_view, require_absent_entry
 

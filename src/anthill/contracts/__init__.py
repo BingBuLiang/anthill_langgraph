@@ -1,1 +1,1 @@
-"""Core domain contracts, enums, and exceptions for anthill."""
+"""Shared validation primitives and domain errors."""

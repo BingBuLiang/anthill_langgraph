@@ -5,9 +5,9 @@ from ipaddress import ip_address, ip_interface
 
 from pydantic import JsonValue
 
-from anthill.contracts.enums import ObjectType
-from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import RouteObservation, TopologyObjectRef, TopologySource
+from anthill.network.read_types import ObjectType
+from anthill.evidence.observation_records import ObservationRecord
+from anthill.topology.relations import RouteObservation, TopologyObjectRef, TopologySource
 from anthill.network.cli_topology import source_locator
 
 _ROUTES = {"reported_route", "observed_route"}

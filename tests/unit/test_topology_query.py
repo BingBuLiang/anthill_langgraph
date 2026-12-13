@@ -8,19 +8,21 @@ from fixtures.config_evidence import SAMPLE_BGP_RAW, produce_config_material
 from anthill.host.budget import BudgetLedger
 from anthill.workbench.context_pack import build_context_pack
 from anthill.network.inventory import AttestedInventory, EndpointAlias
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context_pack import ContextEpochs, ContextPackFocus
-from anthill.contracts.enums import ObjectType, ObservationStatus
-from anthill.contracts.network import ReadRequest
-from anthill.contracts.relations import NetworkRelationType
-from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.scoping import (
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.network.object_ref import ObjectRef
+from anthill.evidence.epochs import ContextEpochs
+from anthill.workbench.views import ContextPackFocus
+from anthill.evidence.status import ObservationStatus
+from anthill.network.read_types import ObjectType
+from anthill.network.reads import ReadRequest
+from anthill.topology.relations import NetworkRelationType
+from anthill.host.scopes import InvestigationScope
+from anthill.topology.details import (
     TopologyEdgeDetail,
 )
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.ledger import InMemoryEvidenceLedger, InvalidationKind
-from anthill.evidence.observations import ObservationRecord
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.capabilities import containerlab_capabilities
 from anthill.topology.pool import TopologyPool
 from anthill.network.derivation import relations_from_observation_evidence
@@ -305,7 +307,7 @@ def test_expiring_inventory_attestation_leaves_the_observed_endpoint_untouched()
 
 
 def test_p1c_path_honors_joint_time_and_bounds():
-    from anthill.contracts.paths import PathQuery
+    from anthill.topology.paths import PathQuery
     from anthill.network.path_reconstruction import reconstruct_path
 
     a = lldp("A", "a1", "B", "b1")
@@ -330,7 +332,7 @@ def test_p1c_path_honors_joint_time_and_bounds():
 
 
 def test_p1c_same_name_without_attestation_never_joins():
-    from anthill.contracts.paths import PathQuery
+    from anthill.topology.paths import PathQuery
     from anthill.network.path_reconstruction import reconstruct_path
 
     a = lldp("A", "a1", "B", "b1")
@@ -347,7 +349,7 @@ def test_p1c_same_name_without_attestation_never_joins():
 
 
 def test_p1_observed_reciprocal_path_retains_sources_and_operational_uncertainty():
-    from anthill.contracts.paths import PathQuery, PathKind
+    from anthill.topology.paths import PathQuery, PathKind
     from anthill.network.path_reconstruction import reconstruct_path
 
     a = lldp("A", "a1", "B", "b1")
@@ -408,7 +410,7 @@ def test_topology_query_cannot_expand_hidden_endpoints_or_cross_epochs():
 
 
 def test_physical_paths_keep_alternatives_when_forwarding_is_unknown():
-    from anthill.contracts.paths import PathQuery, PathKind
+    from anthill.topology.paths import PathQuery, PathKind
     from anthill.network.path_reconstruction import reconstruct_path
 
     a_to_b = lldp("A", "a1", "B", "b1")
@@ -446,8 +448,8 @@ def test_physical_paths_keep_alternatives_when_forwarding_is_unknown():
 
 
 def test_path_no_physical_connectivity_for_logical_configuration():
-    from anthill.contracts.paths import PathQuery
-    from anthill.contracts.relations import RelationInput, RelationOrigin, TopologySource
+    from anthill.topology.paths import PathQuery
+    from anthill.topology.relations import RelationInput, RelationOrigin, TopologySource
     from anthill.network.path_reconstruction import reconstruct_path
 
     def endpoint(kind, device, **identity):
@@ -494,7 +496,7 @@ def test_path_no_physical_connectivity_for_logical_configuration():
 def test_path_state_budget_and_required_target(monkeypatch):
     from pydantic import ValidationError
 
-    from anthill.contracts.paths import PathQuery
+    from anthill.topology.paths import PathQuery
     from anthill.network import path_reconstruction
 
     a = lldp("A", "a1", "B", "b1")
@@ -517,8 +519,8 @@ def test_path_state_budget_and_required_target(monkeypatch):
 
 
 def test_path_refuses_proposal_only_and_preserves_independent_current_support():
-    from anthill.contracts.paths import PathKind, PathQuery
-    from anthill.contracts.relations import RelationOrigin, TopologySource
+    from anthill.topology.paths import PathKind, PathQuery
+    from anthill.topology.relations import RelationOrigin, TopologySource
     from anthill.network.path_reconstruction import reconstruct_path
 
     source = lldp("A", "a1", "B", "b1")
@@ -565,8 +567,8 @@ def test_path_refuses_proposal_only_and_preserves_independent_current_support():
 
 
 def test_proposed_alias_cannot_veto_independently_supported_path():
-    from anthill.contracts.paths import PathQuery
-    from anthill.contracts.relations import RelationOrigin, TopologySource
+    from anthill.topology.paths import PathQuery
+    from anthill.topology.relations import RelationOrigin, TopologySource
     from anthill.network.path_reconstruction import reconstruct_path
 
     observed = lldp("A", "a1", "reported-name", "b1")
@@ -607,8 +609,8 @@ def test_proposed_alias_cannot_veto_independently_supported_path():
 def test_open_association_is_citable_in_authorized_queries_without_path_or_address_semantics():
     from pydantic import ValidationError
 
-    from anthill.contracts.paths import PathKind, PathQuery
-    from anthill.contracts.relations import OpenTopologyObject, OpenTopologyRelation, TopologySource
+    from anthill.topology.paths import PathKind, PathQuery
+    from anthill.topology.relations import OpenTopologyObject, OpenTopologyRelation, TopologySource
     from anthill.topology.versions import project_topology_material
     from anthill.network.path_reconstruction import reconstruct_path
 
@@ -687,8 +689,8 @@ def test_open_association_is_citable_in_authorized_queries_without_path_or_addre
 def test_inline_routes_prune_only_affected_support_and_project_no_private_locators():
 
     from anthill.host.evidence_execution import EvidenceAccess
-    from anthill.contracts.evidence_access import QueryTopologyAction
-    from anthill.contracts.relations import SourcedRouteObservation, RouteObservation, TopologySource
+    from anthill.topology.requests import QueryTopologyAction
+    from anthill.topology.relations import SourcedRouteObservation, RouteObservation, TopologySource
     from anthill.topology.versions import project_topology_material
 
     first = lldp("A", "a1", "B", "b1")

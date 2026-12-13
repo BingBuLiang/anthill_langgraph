@@ -2,7 +2,7 @@
 
 import re
 
-from anthill.contracts.case import SymptomType
+from anthill.case.records import SymptomType
 
 
 # 症状类型线索：只给症状贴语义标签，不判断根因，也不推断协议事实。

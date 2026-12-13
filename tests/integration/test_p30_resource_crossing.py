@@ -8,8 +8,8 @@ import test_runtime_p01 as runtime
 
 from anthill.case.application import VerificationCaseApplication
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.network import READ_CLI
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI
 from gda_fixtures import sdk_feedback
 from native_tool_fixture import scoping_handoff
 from test_r1_multihop_integration import _environment, _observe

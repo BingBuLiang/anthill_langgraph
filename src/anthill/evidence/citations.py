@@ -4,7 +4,7 @@ import re
 from collections import defaultdict
 from collections.abc import Collection, Iterator
 
-from anthill.contracts.observations import ObservationRecord, RawOutputRef
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 
 type Window = tuple[ObservationRecord, RawOutputRef, int, int, bytes]
 

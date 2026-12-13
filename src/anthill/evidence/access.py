@@ -9,30 +9,28 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import BudgetResource, ObservationStatus
-from anthill.contracts.errors import (
-    BudgetExceeded,
-    ContractViolation,
-    PermissionDenied,
-    UnsupportedCapability,
+from anthill.case.records import CaseRecord
+from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.status import ObservationStatus
+from anthill.host.resources import BudgetResource
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.exceptions import BudgetExceeded
+from anthill.network.errors import UnsupportedCapability
+from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
+from anthill.agents.inspection import EvidenceAction
+from anthill.evidence.excerpts import EvidenceQuote, EvidenceSpan
+from anthill.evidence.requests import ReadEvidenceAction, SearchEvidenceAction
+from anthill.evidence.observation_records import (
+    ObservationRecord,
+    OutputStream,
+    RawOutputRef,
+    observation_version_scope,
 )
-from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
-from anthill.contracts.evidence_access import (
-    EvidenceAction,
-    EvidenceQuote,
-    EvidenceSpan,
-    ReadEvidenceAction,
-    SearchEvidenceAction,
-)
-from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
-from anthill.contracts.relations import RouteObservation
+from anthill.topology.relations import RouteObservation
 from anthill.evidence.access_errors import _ACCESS_ERRORS, _access_code
 from anthill.evidence.citations import merge_ranges
 from anthill.evidence.coverage import range_gaps
 from anthill.evidence.ledger import InvalidationKind
-from anthill.evidence.observations import observation_version_scope
 from anthill.evidence.receipts import Receipt, _substantive_text, retained_span_id
 from anthill.evidence.references import ReferenceIssue, require_reference, resolve_evidence
 from anthill.evidence.topology_sources import topology_source_lookup

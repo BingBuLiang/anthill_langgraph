@@ -8,14 +8,13 @@ from pydantic import TypeAdapter, ValidationError
 
 from anthill.host.scope import initialize_scope
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.case.records import CaseRecord, CaseStatus, DiagnosisGoal, TaskContract
 from anthill.communication.messages import (
     AgentEndpoint, CommunicationAction, CommunicationEnvelope, ContextStatement,
     HandoffEnvelope, ReportEnvelope, RequestEnvelope, ScopingHandoffPayload,
     ScopingReportPayload, ScopingRequestPayload, VerificationReportPayload,
     VerificationRequestPayload, communication_message_id, root_task_ref,
 )
-from anthill.contracts.enums import CaseStatus
 from anthill.contracts.errors import ContractViolation, PermissionDenied
 from anthill.communication.delivery import confirmed_status_delivery, verify_source_closure
 
@@ -257,11 +256,11 @@ def test_status_delivery_is_neither_a_report_nor_an_unrecorded_interruption():
 
 def test_repeated_scoping_question_uses_action_identity_not_knowledge_or_text(store):
     from anthill.communication.scoping import require_scoping_replay_identity, scoping_request
-    from anthill.contracts.verification import ScopingProposal
+    from anthill.agents.general_diagnosis.supervisor import DelegateScopingAction
 
     with store.transaction() as tx:
         case = tx.get(CASE_ID)
-        proposal = ScopingProposal(question="Which endpoint?", purpose="Clarify attribution.",
+        proposal = DelegateScopingAction(question="Which endpoint?", purpose="Clarify attribution.",
                                    focus_devices=("ce", "CE", "DENIED"))
         kwargs = dict(case=case, revision=1, scope_revision=0, sender=GDA, devices={"CE"})
         first = scoping_request(proposal, action=ACTION, **kwargs)

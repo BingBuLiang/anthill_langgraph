@@ -25,7 +25,7 @@ from anthill.host.budget import BudgetLedger
 from anthill.network.inventory import AttestedInventory
 from anthill.host.permissions import authorize_raw_stream
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA, SCHEMA_VERSION
-from anthill.contracts.case import CaseRecord
+from anthill.case.records import CaseRecord, CaseStatus
 from anthill.communication.messages import (
     AgentEndpoint,
     CommunicationAction,
@@ -33,14 +33,15 @@ from anthill.communication.messages import (
     communication_message_id,
 )
 from anthill.communication.protocol import validate_communication
-from anthill.contracts.enums import BudgetResource, CaseStatus, DiagnosisDecision
+from anthill.host.resources import BudgetResource
+from anthill.reasoning.diagnosis import DiagnosisDecision
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.observations import ObservationRecord, OutputStream, RawOutputRef
-from anthill.contracts.relations import TopologyEdge, TopologyNode
-from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.scoping import ScopingResult
+from anthill.evidence.records import EvidenceRecord
+from anthill.evidence.excerpts import EvidenceSpan
+from anthill.evidence.observation_records import ObservationRecord, OutputStream, RawOutputRef
+from anthill.topology.relations import TopologyEdge, TopologyNode
+from anthill.host.scopes import InvestigationScope
+from anthill.host.scoping_records import ScopingResult
 from anthill.evidence.ledger import EvidenceInvalidation
 from anthill.topology.pool import TopologyPool
 from anthill.network.raw_outputs import (

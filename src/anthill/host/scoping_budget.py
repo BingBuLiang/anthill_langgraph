@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING
 
 from anthill.communication.messages import SCOPING_ROLE
 
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.topology_update import MAX_STRUCTURAL_ASSERTIONS
+from anthill.host.resources import BudgetResource
+from anthill.topology.updates import MAX_STRUCTURAL_ASSERTIONS
 
 if TYPE_CHECKING:
-    from anthill.contracts.verification import VerificationAssignment
+    from anthill.host.assignments import VerificationAssignment
     from anthill.host.budget import BudgetLedger
     from anthill.host.verification_host import VerificationHost
 

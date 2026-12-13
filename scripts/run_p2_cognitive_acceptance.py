@@ -33,7 +33,7 @@ from anthill.infrastructure.diagnosis_trace import runtime_source_identity
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.communication.delivery import project_report_audit_events, report_wire
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.communication.messages import VerificationReport
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.sdk_audit import archive_sdk_http

@@ -4,11 +4,16 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType
+from anthill.network.object_ref import ObjectRef
+from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import VersionAnchor
-from anthill.contracts.relations import NetworkRelationType, RelationInput, RelationOrigin, TopologySource
+from anthill.evidence.records import VersionAnchor
+from anthill.topology.relations import (
+    NetworkRelationType,
+    RelationInput,
+    RelationOrigin,
+    TopologySource,
+)
 from anthill.topology.pool import TopologyPool, canonical_object, update_attributes
 
 CASE = "case:topology"

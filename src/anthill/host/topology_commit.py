@@ -6,12 +6,13 @@ from typing import TYPE_CHECKING
 
 from pydantic import JsonValue
 
-from anthill.contracts.enums import CaseStatus, ObservationStatus
+from anthill.case.records import CaseStatus
+from anthill.evidence.status import ObservationStatus
 from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
-from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import RouteObservation, TopologyProducer
-from anthill.contracts.scopes import InvestigationScope
-from anthill.contracts.topology_update import DirectedRemovals, StructuralAssertion
+from anthill.evidence.observation_records import ObservationRecord
+from anthill.topology.relations import RouteObservation, TopologyProducer
+from anthill.host.scopes import InvestigationScope
+from anthill.topology.updates import DirectedRemovals, StructuralAssertion
 from anthill.evidence.topology_sources import (
     assertion_basis, recheck_assertion_basis, recheck_removal_basis, removal_basis, require_removal_sources,
 )

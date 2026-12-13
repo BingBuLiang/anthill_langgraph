@@ -16,7 +16,7 @@ from gda_fixtures import sdk_feedback
 from anthill.workbench.projection import material_ranges
 from anthill.case import application
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment, capture_commands
 from scripts.run_ctbench import _configure_scoping, _diagnose, _initial_scoping_limits
@@ -284,7 +284,7 @@ async def test_scoping_research_wire_passes_historical_calls_reads_and_raw_quota
         assert db.execute("select count(*) from communication_envelopes").fetchone() == (int(consume),)
     with SQLiteDomainStore(store.path, read_only=True).transaction(write=False) as tx:
         from anthill.communication.messages import AgentEndpoint
-        from anthill.contracts.scoping import ScopingResult
+        from anthill.host.scoping_records import ScopingResult
         from pydantic import ValidationError
 
         [persisted] = tx.scoping_results(result.case_id)

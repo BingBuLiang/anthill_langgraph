@@ -105,20 +105,21 @@ from enum import StrEnum
 from pydantic import Field, ValidationError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.case import ReportedContextItem, ReportedContextKind
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import EvidenceOrigin, ObjectType, ObservationStatus
+from anthill.case.records import ReportedContextItem, ReportedContextKind
+from anthill.network.object_ref import ObjectRef
+from anthill.evidence.status import EvidenceOrigin, ObservationStatus
+from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.network import READ_CLI
-from anthill.contracts.relations import (
+from anthill.evidence.records import EvidenceRecord
+from anthill.network.reads import READ_CLI
+from anthill.topology.relations import (
     RelationInput,
     NetworkRelationType,
     RelationOrigin,
     TopologySource,
     UnresolvedRef,
 )
-from anthill.evidence.observations import ObservationRecord
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.capabilities import (
     CONFIG_SEMANTIC_MODEL_VERSION,
     READ_BGP_PEER_STATUS,

@@ -25,8 +25,9 @@ from anthill.host.scoping_budget import ScopingLimits
 from anthill.case.application import VerificationCaseApplication
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 from anthill.contracts.errors import ContractViolation
 from anthill.entrypoints.cli import main
 from anthill.evidence.ledger import InMemoryEvidenceLedger

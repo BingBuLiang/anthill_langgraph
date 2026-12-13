@@ -12,7 +12,7 @@ from native_tool_fixture import scoping_handoff
 
 from anthill.host.scoping_budget import INITIAL_SCOPING_LIMITS
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment
 from gda_fixtures import sdk_feedback

@@ -4,24 +4,20 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from uuid import uuid4
 from datetime import UTC, datetime, timedelta
 
-from anthill.communication.messages import VerificationRequestPayload
+from anthill.communication.messages import VerificationReport, VerificationRequestPayload
 from anthill.host.budget import ACCESS_RESOURCES, BudgetLedger, protected_resources, set_protected_resources
 from anthill.host.grants import _check_assignment, issue_verification_assignment
 from anthill.host.scope import grant_exact_targets
 from anthill.network.selectors import bind_unique_afi, observation_grant_target, observation_target
 from anthill.host.permissions import ReadPermissionPolicy
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.errors import (
-    BudgetExceeded,
-    ContractViolation,
-    PermissionDenied,
-    UnsupportedCapability,
-)
-from anthill.contracts.verification import VerificationAssignment
-from anthill.communication.messages import VerificationReport
-from anthill.contracts.network import READ_CLI, ReadRequest, ReadScope
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.case.records import CaseRecord
+from anthill.host.resources import BudgetResource
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.exceptions import BudgetExceeded
+from anthill.network.errors import UnsupportedCapability
+from anthill.host.assignments import VerificationAssignment
+from anthill.network.reads import READ_CLI, ReadRequest, ReadScope
+from anthill.host.scopes import InvestigationScope, InvestigationTarget
 from anthill.network.capabilities import READ_DEVICE_CONFIG, CapabilityRegistry
 
 def preview_verification_delivery(

@@ -5,18 +5,27 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from pydantic import TypeAdapter, ValidationError
 
 from anthill.communication.messages import (
-    SCOPING_ROLE, AgentEndpoint, CommunicationAction, HandoffEnvelope, RequestEnvelope,
-    ContextStatement, NonBlank, UnresolvedPremise,
-    ReportEnvelope, ScopingHandoffPayload, ScopingReportPayload, ScopingRequestPayload,
-    communication_message_id, root_task_ref,
+    AgentEndpoint,
+    CommunicationAction,
+    ContextStatement,
+    HandoffEnvelope,
+    NonBlank,
+    ReportEnvelope,
+    RequestEnvelope,
+    SCOPING_ROLE,
+    ScopingHandoffPayload,
+    ScopingReportPayload,
+    ScopingRequestFields,
+    ScopingRequestPayload,
+    UnresolvedPremise,
+    communication_message_id,
+    root_task_ref,
 )
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.enums import BudgetResource
+from anthill.case.records import CaseRecord
+from anthill.host.resources import BudgetResource
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.contracts.verification import ScopingProposal
-from anthill.contracts.scoping import (
-    DirectedScopingReturn, InitialScopingHandoff, ScopingGoal, ScopingResult, ScopingReturnTrigger,
-)
+from anthill.agents.scoping.actions import DirectedScopingReturn, InitialScopingHandoff
+from anthill.host.scoping_records import ScopingGoal, ScopingResult, ScopingReturnTrigger
 
 RESULT_RELATION_LIMIT = 16
 
@@ -125,7 +134,7 @@ def scoping_delivery_events(
 
 
 def scoping_request(
-    proposal: ScopingProposal, *, case: CaseRecord, revision: int, scope_revision: int,
+    proposal: ScopingRequestFields[str, str], *, case: CaseRecord, revision: int, scope_revision: int,
     devices: Collection[str], sender: AgentEndpoint, action: CommunicationAction,
     correlation: str | None = None,
 ) -> RequestEnvelope:

@@ -2,9 +2,9 @@
 
 from collections.abc import Callable
 
-from anthill.contracts.case import CaseRecord
+from anthill.case.records import CaseRecord
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.scopes import InvestigationScope
+from anthill.host.scopes import InvestigationScope
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.host.budget import BudgetLedger

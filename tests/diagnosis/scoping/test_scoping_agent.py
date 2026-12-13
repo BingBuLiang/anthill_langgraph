@@ -20,9 +20,9 @@ from anthill.entrypoints.interpretation import draft_interpretation
 from anthill.host.task_constraints import UserTaskConstraints
 from anthill.host.policy import default_lab_host_policy, resolve_policy
 from anthill.host.scope import initialize_scope
-from anthill.contracts.case import DiagnosisGoal, SymptomType, TaskContract
-from anthill.contracts.errors import TaskInterpretationError
-from anthill.contracts.scopes import ScopeReadiness
+from anthill.case.records import DiagnosisGoal, SymptomType, TaskContract
+from anthill.case.errors import TaskInterpretationError
+from anthill.host.scopes import ScopeReadiness
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.agents.scoping.merge import (
     TaskInterpretationProposal, SymptomTypeAssignment, merge_interpretation,
@@ -262,7 +262,7 @@ async def test_application_applies_model_constraint_and_rejects_unverified_sourc
     from types import SimpleNamespace
 
     from anthill.host.task_admission import interpret_request
-    from anthill.contracts.commands import StartDiagnosisCommand
+    from anthill.case.commands import StartDiagnosisCommand
     from anthill.contracts.errors import ContractViolation
     from anthill.network.capabilities import containerlab_capabilities
 
@@ -367,7 +367,7 @@ async def test_unresolved_constraints_cannot_be_cleared_by_candidates(text, quot
     from types import SimpleNamespace
 
     from anthill.host.task_admission import interpret_request
-    from anthill.contracts.commands import StartDiagnosisCommand
+    from anthill.case.commands import StartDiagnosisCommand
     from anthill.contracts.errors import ContractViolation
     from anthill.network.capabilities import containerlab_capabilities
 
@@ -408,7 +408,7 @@ async def test_initial_constraints_remain_separate_from_observation_authority(
 
     from anthill.host.task_admission import interpret_request
     from anthill.host.policy import HostPolicy
-    from anthill.contracts.commands import StartDiagnosisCommand
+    from anthill.case.commands import StartDiagnosisCommand
     from anthill.contracts.errors import ContractViolation
     from anthill.network.capabilities import containerlab_capabilities
 

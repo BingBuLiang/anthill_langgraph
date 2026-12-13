@@ -4,12 +4,12 @@ from collections.abc import Callable, Collection
 
 from pydantic import JsonValue
 
-from anthill.contracts.claims import ObjectRef
+from anthill.network.object_ref import ObjectRef
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import RelationOrigin, TopologyEdge, TopologyNode, TopologySource
-from anthill.contracts.topology_update import DirectedRemovals
+from anthill.evidence.records import EvidenceRecord
+from anthill.evidence.observation_records import ObservationRecord
+from anthill.topology.relations import RelationOrigin, TopologyEdge, TopologyNode, TopologySource
+from anthill.topology.updates import DirectedRemovals
 from anthill.evidence.topology_sources import require_removal_coverage
 from anthill.topology.pool import TopologyPool, compare_sources
 from anthill.topology.query import material_anchor, object_within_devices

@@ -12,9 +12,10 @@ from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.reasoning.cognition import stage_cognition
 from anthill.reasoning.epistemic_state import EpistemicState
-from anthill.contracts.cognition import CognitionCommit, Producer, ReviseHypothesis, SubmitClaims
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import CaseStatus
+from anthill.agents.cognition import ReviseHypothesis, SubmitClaims
+from anthill.reasoning.records import CognitionCommit, Producer
+from anthill.evidence.epochs import ContextEpochs
+from anthill.case.records import CaseStatus
 from anthill.contracts.errors import ContractViolation
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.network.capabilities import CapabilityRegistry

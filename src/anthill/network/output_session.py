@@ -6,10 +6,11 @@ from time import monotonic
 
 from pydantic import ValidationError
 
-from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
-from anthill.contracts.network import ReadRequest
-from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.status import ObservationStatus
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.network.errors import UnsupportedCapability
+from anthill.network.reads import ReadRequest
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.gateway import GatekeepingReadGateway
 from anthill.network.raw_outputs import RawOutputError, RawOutputStore
 

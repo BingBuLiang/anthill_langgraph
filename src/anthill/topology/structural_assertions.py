@@ -7,18 +7,19 @@ import re
 
 from pydantic import JsonValue, ValidationError
 
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType
-from anthill.contracts.errors import ContractViolation, PermissionDenied, UnsupportedCapability
-from anthill.contracts.observations import ObservationRecord
-from anthill.contracts.relations import (
+from anthill.network.object_ref import ObjectRef
+from anthill.network.read_types import ObjectType
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.network.errors import UnsupportedCapability
+from anthill.evidence.observation_records import ObservationRecord
+from anthill.topology.relations import (
     NetworkRelationType, OpenTopologyObject, OpenTopologyRelation, RelationOrigin,
     SourcedRouteObservation, RouteNextHopRef, RouteObservation, TopologyNode, TopologyObjectRef, TopologyProducer,
     TopologySource, TopologyValidation, require_relation_endpoints, topology_domain_label,
 )
-from anthill.contracts.topology_update import StructuralAssertion
+from anthill.topology.updates import StructuralAssertion
 from anthill.evidence.citations import Window, citation_segments, covered_sources, source_lines
-from anthill.contracts.evidence import EvidenceRecord
+from anthill.evidence.records import EvidenceRecord
 from anthill.evidence.receipts import Receipt
 from anthill.evidence.topology_sources import HARD_SOURCE_ERRORS
 from anthill.network.structural_fields import (

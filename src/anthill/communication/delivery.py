@@ -12,9 +12,10 @@ from anthill.communication.messages import (
     VerificationReport, VerificationReportPayload,
     VerificationRequestPayload,
 )
-from anthill.contracts.cognition import BoundRef
+from anthill.reasoning.records import BoundRef
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.contracts.verification import ReportVerification, VerificationAssignment
+from anthill.agents.hypothesis_verification.actions import ReportVerification
+from anthill.host.assignments import VerificationAssignment
 
 if TYPE_CHECKING:
     from anthill.infrastructure.storage.sqlite_store import DomainTransaction
@@ -191,7 +192,7 @@ def report_fingerprint(report: VerificationReport) -> str:
         "material_receipts": dict(sorted(report.material_receipts.items())),
     })
     return sha256(report.model_dump_json(exclude={
-        "report_ref", "investigation",
+        "report_ref",
     }).encode()).hexdigest()
 
 

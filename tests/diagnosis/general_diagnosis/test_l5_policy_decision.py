@@ -12,13 +12,13 @@ from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.evidence.references import resolve_evidence
 from anthill.entrypoints.presentation import render_diagnosis_result
 from anthill.host.scope import initialize_scope
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, OutputSpec, TaskContract
-from anthill.contracts.cognition import Hypothesis
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.diagnosis import ResponseAnchor
-from anthill.contracts.enums import EvidenceOrigin, ObservationStatus
-from anthill.contracts.evidence import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
-from anthill.contracts.observations import ObservationRecord
+from anthill.case.records import CaseRecord, DiagnosisGoal, OutputSpec, TaskContract
+from anthill.reasoning.records import Hypothesis
+from anthill.evidence.epochs import ContextEpochs
+from anthill.reasoning.diagnosis import ResponseAnchor
+from anthill.evidence.status import EvidenceOrigin, ObservationStatus
+from anthill.evidence.records import ConfigPath, Coverage, EvidenceRecord, VersionAnchor
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
 from anthill.network.capabilities import BgpRouteScope
 

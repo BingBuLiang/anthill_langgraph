@@ -12,8 +12,8 @@ from anthill.communication.delivery import delivered_report_refs
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.entrypoints.presentation import render_diagnosis_result, render_diagnosis_stop
 from anthill.infrastructure.storage.diagnosis import persist_stop
-from anthill.contracts.commands import CaseRunResult
-from anthill.contracts.enums import CaseStatus
+from anthill.case.commands import CaseRunResult
+from anthill.case.records import CaseStatus
 from anthill.agents.general_diagnosis.supervisor import DiagnosisStop
 
 

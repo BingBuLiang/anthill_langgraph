@@ -8,7 +8,7 @@ from test_realignment_p2_native_history import native_units, reply_with_prose, s
 from test_runtime_p01 import events, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 
 ABSTAIN = {"decision": "abstain", "summary": "The candidate mechanism remains unresolved."}
 EARLY = "An unrelated configuration is not sufficient to distinguish the failure."
@@ -129,7 +129,7 @@ async def test_oldest_of_49_current_refutations_recalled_on_production_wire(tmp_
     import test_runtime_p01 as runtime_fixture
     from test_r1_multihop_integration import SEED, TRANSIT, _environment, _observe
 
-    from anthill.contracts.network import READ_CLI
+    from anthill.network.reads import READ_CLI
 
     devices = (SEED, *TRANSIT, "TRANSIT_C", "TRANSIT_D")
     assert len(devices) == 5
@@ -244,7 +244,7 @@ async def test_historical_hypothesis_does_not_reveal_revoked_producing_source(tm
     from test_r1_multihop_integration import SEED, TRANSIT, _environment, _observe
 
     from anthill.host.read_coordinator import DiagnosisReadCoordinator
-    from anthill.contracts.network import READ_CLI
+    from anthill.network.reads import READ_CLI
     from anthill.evidence.ledger import EvidenceInvalidation, InvalidationKind
 
     active = TRANSIT[0]
@@ -316,7 +316,7 @@ async def test_capacity_omission_advertises_exact_authorized_recall_invocation(t
     import test_runtime_p01 as runtime_fixture
     from test_r1_multihop_integration import SEED, TRANSIT, _environment, _observe
 
-    from anthill.contracts.network import READ_CLI
+    from anthill.network.reads import READ_CLI
     from anthill.infrastructure.agent_backends import structured_openai
 
     devices = (SEED, *TRANSIT, "TRANSIT_C", "TRANSIT_D")

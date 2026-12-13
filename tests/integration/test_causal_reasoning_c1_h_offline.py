@@ -32,7 +32,7 @@ from anthill.workbench.projection import material_ranges
 from anthill.communication.delivery import committed_report
 from anthill.infrastructure.diagnosis_trace import runtime_source_identity
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.cognition import CognitionCommit
+from anthill.reasoning.records import CognitionCommit
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.sdk_audit import archive_sdk_http
 from anthill.ctbench.session import CTBenchEnvironment

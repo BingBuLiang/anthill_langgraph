@@ -23,31 +23,25 @@ from anthill.communication.messages import (
 )
 from anthill.communication.protocol import verification_request
 from anthill.communication.scoping import scoping_request
-from anthill.contracts.cognition import BoundRef, Producer
-from anthill.contracts.context_pack import (
+from anthill.reasoning.records import BoundRef, Producer
+from anthill.evidence.epochs import (
     EpochMatch,
 )
-from anthill.contracts.diagnosis import (
+from anthill.agents.general_diagnosis.terminal import (
     AbstainAction,
     ConcludeAction,
     PartialAction,
-    SkillLoadProposal,
     TerminalAction,
 )
-from anthill.contracts.enums import (
-    BudgetResource,
-    CaseStatus,
-    ObservationStatus,
-)
-from anthill.contracts.errors import (
-    BudgetExceeded,
-    ContractViolation,
-    DomainError,
-    PermissionDenied,
-    UnsupportedCapability,
-)
-from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.scopes import ScopeExpansionRequest
+from anthill.agents.reads import SkillLoadProposal
+from anthill.case.records import CaseStatus
+from anthill.evidence.status import ObservationStatus
+from anthill.host.resources import BudgetResource
+from anthill.contracts.errors import ContractViolation, DomainError, PermissionDenied
+from anthill.host.exceptions import BudgetExceeded
+from anthill.network.errors import UnsupportedCapability
+from anthill.agents.inspection import EvidenceAction
+from anthill.host.scopes import ScopeExpansionRequest
 from anthill.evidence.decision_basis import evidence_version
 from anthill.evidence.disclosure import require_scoping_cues
 from anthill.evidence.references import ReferenceIssue
@@ -211,7 +205,7 @@ class DiagnosisActionExecutor:
                         "diagnosis_turn_rejected",
                         {
                             "diagnosis_revision": revision,
-                            "next_action": turn.next_action.value,
+                            "action": {"kind": action.kind},
                             "reason": reason,
                         },
                     )
@@ -283,7 +277,7 @@ class DiagnosisActionExecutor:
                 "diagnosis_turn_rejected",
                 {
                     "diagnosis_revision": revision,
-                    "next_action": turn.next_action.value,
+                    "action": {"kind": action.kind},
                     "reason": reason,
                     "admission_issue": feedback,
                     **({"invocation": tool_call[0], "tool_call_id": tool_call[1]} if tool_call else {}),
@@ -321,7 +315,7 @@ class DiagnosisActionExecutor:
             diagnosis_revision=revision,
             scope_revision=session.scope.revision,
         )
-        payload.update(decision=turn.decision.value, next_action=turn.next_action.value)
+        payload["decision"] = turn.decision.value
         payload.update(invocation=tool_call[0], tool_call_id=tool_call[1])
         admitted_read = None
         if rejection is None:

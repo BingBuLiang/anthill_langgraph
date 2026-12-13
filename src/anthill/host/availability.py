@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING
 
 from pydantic import JsonValue
 
-from anthill.contracts.context_pack import ContextPack
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.network import READ_CLI, ReadRequest
-from anthill.contracts.observations import ObservationRecord
+from anthill.workbench.views import ContextPack
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI, ReadRequest
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.host.budget import BudgetLedger, protected_resources
 from anthill.network.gateway import GatekeepingReadGateway
 

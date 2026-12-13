@@ -6,14 +6,19 @@ from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
 from time import monotonic
 
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.paths import (
+from anthill.network.object_ref import ObjectRef
+from anthill.network.read_types import ObjectType
+from anthill.evidence.records import EvidenceRecord
+from anthill.topology.paths import (
     PathGap, PathQuery, PathHop, PathKind, PathResult, RelatedRouteSegment, RouteCandidate, StructuralPath,
 )
-from anthill.contracts.relations import RelationOrigin, RouteNextHopRef, UnresolvedRef, object_fingerprint
-from anthill.contracts.scoping import RelationApplicability
+from anthill.topology.relations import (
+    RelationOrigin,
+    RouteNextHopRef,
+    UnresolvedRef,
+    object_fingerprint,
+)
+from anthill.topology.details import RelationApplicability
 from anthill.evidence.applicability import (
     EvidenceApplicability,
     JointEvidenceKind,

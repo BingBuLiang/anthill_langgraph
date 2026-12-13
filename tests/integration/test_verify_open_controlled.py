@@ -8,7 +8,8 @@ from test_runtime_p01 import PREFIX, READ_ROUTE, ROUTE_SCOPE, SCOPING, completio
 from gda_fixtures import material_index
 
 from anthill.workbench.projection import material_ranges
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 
 
 async def test_direct_report_supports_non_configuration_conclusion(tmp_path, monkeypatch):

@@ -4,26 +4,23 @@ import pytest
 
 from anthill.host.budget import BudgetLedger
 from anthill.workbench.context_pack import build_context_pack
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context_pack import ContextEpochs, ContextPack, ContextPackFocus
-from anthill.contracts.enums import (
-    BudgetResource,
-    CoverageCompleteness,
-    EvidenceOrigin,
-    NegativeProofStatus,
-    ObjectType,
-)
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.network.object_ref import ObjectRef
+from anthill.evidence.epochs import ContextEpochs
+from anthill.workbench.views import ContextPack, ContextPackFocus
+from anthill.evidence.status import CoverageCompleteness, EvidenceOrigin, NegativeProofStatus
+from anthill.host.resources import BudgetResource
+from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
-from anthill.contracts.network import ReadRequest, ReadScope
-from anthill.contracts.relations import (
+from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
+from anthill.network.reads import ReadRequest, ReadScope
+from anthill.topology.relations import (
     RelationInput,
     TopologySource,
     NetworkRelationType,
     RelationOrigin,
 )
-from anthill.contracts.scopes import InvestigationScope
+from anthill.host.scopes import InvestigationScope
 from anthill.evidence.ledger import InMemoryEvidenceLedger
 from anthill.network.capabilities import (
     READ_BGP_PEER_STATUS,

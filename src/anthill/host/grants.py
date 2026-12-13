@@ -4,18 +4,15 @@ from collections.abc import Collection, Mapping
 from datetime import datetime, timedelta
 
 from anthill.host.budget import BudgetLedger
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.enums import (
-    BudgetResource,
-    CaseStatus,
-)
+from anthill.case.records import CaseRecord, CaseStatus
+from anthill.host.resources import BudgetResource
 from anthill.contracts.errors import (
     ContractViolation,
     PermissionDenied,
 )
-from anthill.contracts.verification import LocalBudgetGrant, ResourceQuota, VerificationAssignment
+from anthill.host.assignments import LocalBudgetGrant, ResourceQuota, VerificationAssignment
 from anthill.communication.messages import VerificationRequestPayload
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.host.scopes import InvestigationScope, InvestigationTarget
 from anthill.network.capabilities import READ_DEVICE_CONFIG
 
 

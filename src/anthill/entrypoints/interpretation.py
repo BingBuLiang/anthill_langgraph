@@ -67,14 +67,14 @@ from pydantic import Field
 from anthill.agents.scoping.symptoms import _ACCESS_PATH_FAILURE, classify_symptom_type
 from anthill.contracts.base import StrictModel
 from anthill.host.task_constraints import UserTaskConstraints, _merge_cli_exclusions
-from anthill.contracts.case import (
+from anthill.case.records import (
     DiagnosisGoal,
     OutputSpec,
     ReportedContextItem,
     ReportedContextKind,
     ReportedSymptom,
 )
-from anthill.contracts.errors import TaskInterpretationError
+from anthill.case.errors import TaskInterpretationError
 from anthill.ctbench.scoring import _closed_reason_set, scoring_fields
 from anthill.knowledge import protocol_acronyms, protocol_knowledge_for_text
 

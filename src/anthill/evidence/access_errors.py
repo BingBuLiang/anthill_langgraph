@@ -1,7 +1,9 @@
 """Sanitize evidence access errors before returning feedback."""
 
 from anthill.evidence.references import ReferenceIssue
-from anthill.contracts.errors import BudgetExceeded, ContractViolation, PermissionDenied, UnsupportedCapability
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.exceptions import BudgetExceeded
+from anthill.network.errors import UnsupportedCapability
 
 _ACCESS_ERRORS = (BudgetExceeded, PermissionDenied, ContractViolation, UnsupportedCapability)
 

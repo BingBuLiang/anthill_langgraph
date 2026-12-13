@@ -5,7 +5,8 @@ import json
 import pytest
 import test_runtime_p01 as runtime
 from anthill.case.application import VerificationCaseApplication
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 from test_r1_multihop_integration import COMMAND, _environment
 
 

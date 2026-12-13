@@ -18,9 +18,10 @@ from gda_fixtures import material_index
 from anthill.workbench.projection import material_ranges
 from anthill.case.application import VerificationCaseApplication
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.evidence.epochs import ContextEpochs
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 from anthill.network.environment import LabEnvironment
 
 pytestmark = pytest.mark.usefixtures("named_reasoning_refs")
@@ -59,7 +60,7 @@ import asyncio, json, sys
 from pathlib import Path
 from anthill.case.application import VerificationCaseApplication
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.context_pack import ContextEpochs
+from anthill.evidence.epochs import ContextEpochs
 from anthill.network.environment import LabEnvironment
 app = VerificationCaseApplication(
     environment=LabEnvironment(lab_name='p4a1-slice', docker_endpoint='unix:///unused',

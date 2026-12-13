@@ -4,13 +4,13 @@ from collections.abc import Callable, Iterable
 from hashlib import sha256
 from json import dumps
 
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.diagnosis import (
+from anthill.evidence.epochs import ContextEpochs
+from anthill.reasoning.diagnosis import (
     FaultAnchorBinding,
 )
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.evidence_access import EvidenceSpan
-from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.records import EvidenceRecord
+from anthill.evidence.excerpts import EvidenceSpan
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.evidence.references import ReferenceIssue, evidence_pin
 
 

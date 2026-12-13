@@ -12,8 +12,8 @@ from test_realignment_p2_native_history import (
 from test_runtime_p01 import events, run_case, tools_reply
 
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.network import READ_CLI
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI
 
 
 async def test_two_hva_delegations_at_same_case_revision_use_separate_actors(tmp_path, monkeypatch):

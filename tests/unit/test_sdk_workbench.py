@@ -113,7 +113,8 @@ def test_partial_and_folded_streams_and_route_context():
 def test_delivery_cannot_reuse_proof_for_modified_public_content():
     import pytest
 
-    from anthill.host.structured import ContractViolation, ModelDelivery
+    from anthill.contracts.errors import ContractViolation
+    from anthill.host.structured import ModelDelivery
 
     delivery = ModelDelivery("diagnosis.general", "turn", lambda *_: None)
     host = {

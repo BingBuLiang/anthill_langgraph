@@ -11,10 +11,10 @@ from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.host.diagnosis_session import DiagnosisSession
 from anthill.host.verification import _VerificationAssignmentSession
 from anthill.evidence.references import ReferenceIssue
-from anthill.contracts.cognition import BoundRef, CognitionCommit, Hypothesis, Producer
-from anthill.contracts.diagnosis import CliReadProposal, DiagnosisReadProposal
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.errors import BudgetExceeded
+from anthill.reasoning.records import BoundRef, CognitionCommit, Hypothesis, Producer
+from anthill.agents.reads import CliReadProposal, DiagnosisReadProposal
+from anthill.host.resources import BudgetResource
+from anthill.host.exceptions import BudgetExceeded
 from anthill.communication.messages import VerificationTargetBinding
 
 

@@ -1,18 +1,7 @@
-r"""观测记录存储（L2 Observation Store）。
-
-`ObservationRecord` 的权威定义在 `anthill.contracts.observations`（契约层）。
-本模块只保留内存存储实现，并继续导出该契约模型，使既有的
-``from anthill.evidence.observations import ObservationRecord`` 导入路径保持可用。
-"""
+"""Append-only in-memory observation store."""
 
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.observations import ObservationRecord, observation_version_scope
-
-__all__ = [
-    "InMemoryObservationStore",
-    "ObservationRecord",
-    "observation_version_scope",
-]
+from anthill.evidence.observation_records import ObservationRecord
 
 
 class InMemoryObservationStore:

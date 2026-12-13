@@ -1,5 +1,3 @@
-"""Relationship types, endpoint rules, and topology material contracts."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -18,57 +16,17 @@ from pydantic import (
 )
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType
+from anthill.network.object_ref import ObjectRef
+from anthill.network.read_types import ObjectType
 
 type ObjectFingerprint = tuple[str, tuple[tuple[str, str], ...]]
-r"""对象引用的规范化指纹 $(\tau,\operatorname{sorted}(\iota))$。
 
-用于构造关系语义键：同一对象的不同书写顺序得到同一指纹，
-但**不**补齐缺失的身份键——指纹只忠实反映记录里已有的身份。
-"""
 
 type RelationSemanticKey = tuple[str, ObjectFingerprint, ObjectFingerprint]
-r"""关系语义键 $(\tau_{\mathrm{rel}}, \operatorname{fp}(u), \operatorname{fp}(v))$。
-
-无向关系（如 `PHYSICAL_LINK`）的两端在键内按规范序排列，因此
-`A—B` 与 `B—A` 是同一个语义键；有向关系保持记录时的方向。
-"""
 
 
 class NetworkRelationKind(StrEnum):
-    r"""关系属于哪一类网络语义。
-
-    | 类别 | 回答的问题 | 典型关系 |
-    | --- | --- | --- |
-    | `PHYSICAL` | 哪些端口在物理上相连？ | `PHYSICAL_LINK` |
-    | `LOGICAL` | 实例挂在哪个接口、逻辑邻接在哪两端？ | `VRRP_*`、`BGP_PEER_*` |
-    | `CONFIG_DEPENDENCY` | 哪项配置引用或绑定哪个对象？ | `ROUTE_MAP_BOUND_TO_PEER` |
-    | `UNSPECIFIED` | 谁报告了“这两台设备之间有连接”？ | `REPORTED_CONNECTIVITY` |
-
-    **为什么物理与逻辑必须分开**
-
-    LLDP 看到物理邻居，不证明 VLAN 120 在这个方向上被承载；配置里存在 BGP 邻居，
-    不证明会话 `Established`。把三类关系压成一个“边”集合，就会让
-    “物理可达”悄悄变成“逻辑可通”。
-
-    **为什么还需要 `UNSPECIFIED`**
-
-    用户说“CE 与 ISP 相连”，既没说哪个接口，也没说是直连、经交换机，还是二层
-    网络里的邻接。这时把它写成 `PHYSICAL_LINK` 就是编造连接层次：
-
-    \[
-    \text{reported connectivity}\neq\text{physical link}\neq\text{verified reachability}.
-    \]
-
-    `UNSPECIFIED` 明确表示“连接层次未确定”，下游不能把它当作物理解释，
-    只能当作待细化的线索。
-
-    **类别不表达可信度**
-
-    `kind` 只说“这是哪种关系”，来源与可信度由 `RelationOrigin` 表达，
-    两者不能互相替代：配置解析出来的 `LOGICAL` 关系仍然是配置声明，不是运行状态。
-    """
+    """关系属于哪一类网络语义。"""
 
     PHYSICAL = "PHYSICAL"
     LOGICAL = "LOGICAL"
@@ -78,27 +36,7 @@ class NetworkRelationKind(StrEnum):
 
 
 class RelationOrigin(StrEnum):
-    r"""这条关系从哪来；来源、可信性与适用性是三个不同维度。
-
-    | 来源 | 含义 | 它**不**证明什么 |
-    | --- | --- | --- |
-    | `USER_REPORTED` | 用户 / 工单描述“A 与 B 相连” | 不证明链路当前 UP |
-    | `LAB_DECLARED` | 实验拓扑声明存在这条连接 | 不证明链路当前 UP，也不证明配置一致 |
-    | `OBSERVATION_DERIVED` | 由设备观测解析得到 | 受时间、解析器与覆盖范围限制 |
-    | `AGENT_PROPOSED` | Agent 依据上下文推测 | 需要材料支撑才能作为确定结构 |
-
-    **为什么不用 `VERIFIED / UNVERIFIED`**
-
-    那会把“谁说的”和“可不可信”压成一维。`LAB_DECLARED` 与 `OBSERVATION_DERIVED`
-    都可能是 `UNVERIFIED`，但它们的**适用条件**完全不同：前者描述设计意图，
-    后者描述某时刻的回显。用两值枚举承载这个差别，等于丢掉了判断依据。
-
-    **`AGENT_PROPOSED` 必须隔离**
-
-    模型推断不能冒充观测：一条 `AGENT_PROPOSED` 记录即使看起来完全合理，
-    也不能被改写成 `OBSERVATION_DERIVED`，更不能据此宣称某条链路存在。
-    它可以进入视图作为推理上下文，但下游必须能按来源过滤。
-    """
+    """这条关系从哪来；来源、可信性与适用性是三个不同维度。"""
 
     USER_REPORTED = "USER_REPORTED"
     LAB_DECLARED = "LAB_DECLARED"
@@ -112,82 +50,7 @@ class RelationOrigin(StrEnum):
 
 
 class NetworkRelationType(StrEnum):
-    r"""具体关系类型；第一版只实现少量类型，避免“万物皆 LOGICAL”。
-
-    **为什么不能只有 `kind`**
-
-    `VRRP` 实例绑定接口与 BGP 邻居建立会话都属于 `LOGICAL`，但它们的端点类型、
-    语义方向与诊断价值完全不同。只给类别，下游只能靠字符串猜。
-
-    **第一版实现的关系**
-
-    | 类型 | 类别 | 方向 | 端点 |
-    | --- | --- | --- | --- |
-    | `REPORTED_CONNECTIVITY` | `UNSPECIFIED` | 无向 | 设备 — 设备 |
-    | `PHYSICAL_LINK` | `PHYSICAL` | 无向 | 接口 — 接口 |
-    | `NEIGHBOR_REPORTED` | `PHYSICAL` | 有向 | 本地接口 → LLDP 对端报告 |
-    | `VRRP_INSTANCE_ON_INTERFACE` | `LOGICAL` | 有向 | VRRP 实例 → 接口 |
-    | `BGP_PEER_CONFIGURED` | `LOGICAL` | 有向 | BGP 邻居 → BGP 邻居 |
-    | `BGP_PEER_ON_DEVICE` | `LOGICAL` | 有向 | BGP 邻居 → 设备 |
-    | `ROUTE_MAP_BOUND_TO_PEER` | `CONFIG_DEPENDENCY` | 有向 | 路由策略 → BGP 邻居 |
-    | `VLAN_CONFIGURED_ON_INTERFACE` | `LOGICAL` | 有向 | VLAN → 接口 |
-
-    每种类型**不**证明什么，写在 `RELATION_SPECS` 的 `caveat` 里：报告连接不证明
-    直连或链路 UP，物理邻接不证明链路 UP，实例绑定不证明它是 Master，配置邻居
-    不证明会话已建立，策略绑定不证明任何前缀被拒绝或放行，VLAN 绑定不证明接口
-    活着或标签上有流量。
-
-    **报告连接与物理链路是两种类型，不只是两种来源**
-
-    端点类型不同——`DEVICE` 与 `INTERFACE`——因此它们天然不会共享语义键：
-
-    ```text
-    DEVICE(CE)    —REPORTED_CONNECTIVITY— DEVICE(ISP)        # 用户报告，层次未知
-    INTERFACE(CE/eth1) →NEIGHBOR_REPORTED→ INTERFACE(ISP/eth1)  # 本地 LLDP 报告
-    ```
-
-    即使将来用户报告了接口（“CE 的 eth1 连着 ISP 的 eth1”），那也仍然只是
-    **报告**：它可以是一条 `PHYSICAL_LINK` 记录，但 `origin` 仍是 `USER_REPORTED`，
-    不会因为端点变具体就自动变成观测。
-
-    **报告路径的顺序**
-
-    链式陈述（“CLIENT、CE、ISP 依次连接”）只派生相邻设备对，不补首尾边。
-    这些记录是无向的：叙述顺序不是流量方向，把它写成有向关系会让同一对设备的
-    两份反向报告无法聚合，也会让下游误以为方向被观测过。若将来确实需要表达
-    路径方向，应另立有向的报告路径类型，而不是给本类型加方向。
-
-    **刻意没有实现的类型**
-
-    分析文档还提到 `ROUTE_MAP_REFERENCES_PREFIX_LIST`。它需要 `PREFIX_LIST`
-    这一类对象身份，而当前 `ObjectType` 注册表里没有——补对象类型属于 L3 对象
-    注册表的工作，不该在网络视图里临时造一套分类。因此这里先不声明：宁可少一种
-    关系，也不要一个端点类型无处校验的“空壳类型”。
-
-    （`VLAN_CONFIGURED_ON_INTERFACE` 原先也在第二行，但 `ObjectType.VLAN`
-    已随 Part-3 落地，两端身份都有注册的对象类型可校验，因此它现在是正向实现的
-    关系类型，见 `RELATION_SPECS`。）
-
-    **配置声明与运行状态分离**
-
-    `BGP_PEER_CONFIGURED` 是配置关系。会话是否 `Established` 属于对象属性 / Claim，
-    绝不能因为读到了这条关系就推断会话已建立——这正是 P2-B 要避免的第二个语义错误。
-
-    **为什么还需要 `BGP_PEER_ON_DEVICE`**
-
-    一次 `READ_BGP_PEER_STATUS` 只读一台设备，能证明的是“这台设备上存在这个邻居
-    对象”，而不是“两个邻居对象已经互相配置”。后者的两端需要分别来自两台设备：
-    远端设备的名称与它看到的本地地址都不在一次回显里。把观测到的邻居地址硬塞进
-    远端 `device` 字段，等于用 IP 冒充设备身份；因此单设备枚举只能派生
-    `BGP_PEER_ON_DEVICE`（邻居 → 宿主设备），不能冒充 `BGP_PEER_CONFIGURED`
-    （邻居 → 邻居）：
-
-    \[
-    \text{peer on device}\ \neq\ \text{peer configured with peer}.
-    \]
-
-    两者都只说明逻辑存在，都不证明会话 `Established`，也都不证明远端可达。
-    """
+    """关系类型决定端点约束与方向。"""
 
     REPORTED_CONNECTIVITY = "REPORTED_CONNECTIVITY"
     PHYSICAL_LINK = "PHYSICAL_LINK"
@@ -203,15 +66,7 @@ class NetworkRelationType(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class RelationSpec:
-    r"""一种关系类型的端点与方向约束。
-
-    Attributes:
-        kind: 该关系类型所属的语义类别。
-        directed: 是否有向。无向关系的两端在语义键内按规范序排列。
-        source_types: 允许作为起点（无向关系为任意一端）的对象类型。
-        target_types: 允许作为终点（无向关系为任意一端）的对象类型。
-        caveat: 这条关系**不**证明什么；用于避免下游把它当成更强的事实。
-    """
+    """一种关系类型的端点与方向约束。"""
 
     kind: NetworkRelationKind
     directed: bool
@@ -308,11 +163,6 @@ RELATION_SPECS: dict[NetworkRelationType, RelationSpec] = {
         ),
     ),
 }
-
-
-def relation_spec(relation_type: NetworkRelationType) -> RelationSpec:
-    """取某种关系类型的端点与方向约束。"""
-    return RELATION_SPECS[relation_type]
 
 
 def topology_domain_label(value: str) -> str:
@@ -443,7 +293,6 @@ class RouteNextHopRef(RouteObservation):
         return None
 
 
-
 class ReferenceAddressMatch(StrictModel):
     """A current address match, not a bound reference or citation."""
 
@@ -475,6 +324,7 @@ class ReferenceAssociations(StrictModel):
 
 type EndpointRef = TopologyObjectRef | UnresolvedRef | RouteNextHopRef
 UnresolvedEndpoint = UnresolvedRef | RouteNextHopRef
+
 
 type TopologyRelationType = NetworkRelationType | Literal["OPEN"]
 

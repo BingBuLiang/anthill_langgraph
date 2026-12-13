@@ -20,7 +20,7 @@ from test_structural_assertions_k4 import (
 )
 
 from anthill.host.scoping_budget import ScopingLimits
-from anthill.contracts.network import READ_CLI
+from anthill.network.reads import READ_CLI
 from anthill.ctbench.session import CTBenchEnvironment
 
 CSR, SWITCH = "BJHQ_CSR1000V_GW_01", "CHINAUNICOM_SW"

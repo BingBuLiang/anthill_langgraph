@@ -31,7 +31,7 @@ from anthill.entrypoints.interpretation import (
     infer_protocol_domains,
     normalize_device_name,
 )
-from anthill.contracts.case import SymptomType
+from anthill.case.records import SymptomType
 
 
 class InterpretationGap(StrEnum):

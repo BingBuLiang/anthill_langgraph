@@ -3,10 +3,10 @@
 from collections.abc import Callable, Iterable, Mapping
 from json import dumps
 
-from anthill.contracts.case import DiagnosisGoal
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.evidence_access import RecallTarget
-from anthill.contracts.observations import ObservationRecord
+from anthill.case.records import DiagnosisGoal
+from anthill.evidence.epochs import ContextEpochs
+from anthill.agents.inspection import RecallTarget
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.reasoning.versions import canonical_ref
 from anthill.topology.inspection import recalled_structure
 from anthill.topology.query import TopologySelection

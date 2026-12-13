@@ -9,12 +9,13 @@ from typing import Literal
 from pydantic import JsonValue, ValidationError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import EvidenceOrigin, ObjectType
+from anthill.network.object_ref import ObjectRef
+from anthill.evidence.status import EvidenceOrigin
+from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.observations import ObservationRecord, RawOutputRef
-from anthill.contracts.network import READ_CLI
+from anthill.evidence.records import EvidenceRecord
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
+from anthill.network.reads import READ_CLI
 from anthill.network.capabilities import VrrpInstanceEntry
 from anthill.topology.pool import canonical_object
 

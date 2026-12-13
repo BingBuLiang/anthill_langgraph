@@ -8,8 +8,8 @@ from anthill.host.history_authority import bind_general_history
 from anthill.host.availability import exact_replay_commands, topology_query_stamp
 from anthill.host.recall import recall_general
 from anthill.host.verification import VerificationRunner
-from anthill.contracts.context_pack import ContextPack
-from anthill.contracts.enums import BudgetResource
+from anthill.workbench.views import ContextPack
+from anthill.host.resources import BudgetResource
 from anthill.agents.general_diagnosis.supervisor import DiagnosisStop, GeneralDiagnosisAgent
 from anthill.host.budget import protected_resources, set_protected_resources
 from anthill.host.executor import DiagnosisActionExecutor

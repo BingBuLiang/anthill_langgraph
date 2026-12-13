@@ -20,17 +20,17 @@ import pytest
 
 from anthill.entrypoints.interpretation import infer_protocol_domains
 from anthill.contracts.base import StrictModel
-from anthill.contracts.case import (
+from anthill.case.records import (
     CaseRecord,
     DiagnosisGoal,
     ReportedSymptom,
     SymptomType,
     TaskContract,
 )
-from anthill.contracts.enums import ObjectType
+from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.relations import NetworkRelationType
-from anthill.contracts.scopes import (
+from anthill.topology.relations import NetworkRelationType
+from anthill.host.scopes import (
     InvestigationScope,
 )
 from anthill.knowledge import (
@@ -157,8 +157,8 @@ def test_acronym_vocabulary_is_complete() -> None:
 def test_context_pack_does_not_inject_knowledge_for_established_domains() -> None:
     from anthill.host.budget import BudgetLedger
     from anthill.workbench.context_pack import build_context_pack
-    from anthill.contracts.context_pack import ContextEpochs
-    from anthill.contracts.enums import BudgetResource
+    from anthill.evidence.epochs import ContextEpochs
+    from anthill.host.resources import BudgetResource
     from anthill.evidence.ledger import InMemoryEvidenceLedger
     from anthill.topology.pool import TopologyPool
 
@@ -186,7 +186,6 @@ def test_context_pack_does_not_inject_knowledge_for_established_domains() -> Non
         budget_stage="INITIALIZATION",
     )
     assert pack.investigation_scope.protocol_domains == ("bgp",)
-    assert pack.protocol_knowledge == ()
     assert pack.knowledge_slices == ()
 
 

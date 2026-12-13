@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.contracts.topology_update import (
+from anthill.topology.updates import (
     MAX_STRUCTURAL_ITEM_BYTES,
     StructuralAssertionOutcome,
     structural_assertion_result,

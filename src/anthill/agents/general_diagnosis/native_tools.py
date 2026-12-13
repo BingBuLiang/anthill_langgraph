@@ -8,12 +8,13 @@ from typing import TYPE_CHECKING
 from pydantic import Field
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
-from anthill.contracts.diagnosis import (
-    AbstainAction, CliReadProposal, ConcludeAction, PartialAction, SymptomExplanation, Text,
-)
-from anthill.contracts.evidence_access import QueryTopologyAction
-from anthill.contracts.network import READ_CLI
+from anthill.agents.cognition import ProposeHypotheses, ReviseHypothesis, SubmitClaims
+from anthill.agents.general_diagnosis.terminal import AbstainAction, ConcludeAction, PartialAction
+from anthill.agents.reads import CliReadProposal
+from anthill.reasoning.diagnosis import SymptomExplanation
+from anthill.reasoning.records import Text
+from anthill.topology.requests import QueryTopologyAction
+from anthill.network.reads import READ_CLI
 from anthill.host.native_tools import (
     Hypothesize,
     RelateAction,

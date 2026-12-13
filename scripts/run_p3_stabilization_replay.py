@@ -22,10 +22,11 @@ from anthill.host.scoping_budget import ScopingLimits
 from anthill.communication.delivery import delivered_report_refs
 from anthill.infrastructure.storage.sqlite_schema import SCHEMA_VERSION
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.observations import ObservationRecord
+from anthill.case.records import CaseRecord
+from anthill.network.object_ref import ObjectRef
+from anthill.topology.relations import TopologyNode
+from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.session import CTBenchEnvironment, capture_commands
 from anthill.network.capabilities import CapabilityRegistry
@@ -90,7 +91,7 @@ def runtime_metrics(events):
 def _recorded_replay_inputs(path: Path, case_id: str):
     """Use the committed historic fixture as inputs, not as a modern graph store."""
     with recorded_fixture_db(path) as (db, version):
-        if version in {13, 14, 16, 17, 18}:
+        if version in {13, 14, 16, 17, 18, 19}:
             [(record,)] = db.execute("SELECT payload FROM cases WHERE case_id = ?", (case_id,))
             observations = tuple(ObservationRecord.model_validate_json(payload) for (payload,) in db.execute(
                 "SELECT payload FROM observations WHERE case_id = ? ORDER BY rowid", (case_id,),
@@ -98,7 +99,10 @@ def _recorded_replay_inputs(path: Path, case_id: str):
             # Rebinding simulated replies only needs actual old IDs and canonical
             # endpoint identities, not v13 graph semantics or route values.
             node_objects = {
-                node_id: ObjectRef.model_validate(json.loads(payload)["object"]).model_dump_json()
+                node_id: (
+                    TopologyNode.model_validate_json(payload).object if version == 19
+                    else ObjectRef.model_validate(json.loads(payload)["object"])
+                ).model_dump_json()
                 for node_id, payload in db.execute(
                     "SELECT node_id, payload FROM topology_nodes WHERE case_id = ?", (case_id,),
                 )

@@ -9,7 +9,8 @@ from test_runtime_p01 import CONFIG, SCOPING, completion, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
 from anthill.communication.delivery import project_report_audit_events
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 
 ACTIVE_DENY = "route-map FROM-ISP deny 5"
 BACKUP_PERMIT = "route-map FROM-ISP-BACKUP permit 5"

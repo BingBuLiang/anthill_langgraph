@@ -28,9 +28,9 @@ from anthill.host.evidence_execution import EvidenceAccess
 from anthill.host import history_authority
 from anthill.host.scoping_budget import INITIAL_SCOPING_LIMITS
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.enums import BudgetResource
+from anthill.host.resources import BudgetResource
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.ctbench import CTBenchCase
 from anthill.ctbench.client import HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment

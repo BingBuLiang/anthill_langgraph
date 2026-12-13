@@ -3,12 +3,12 @@
 from collections.abc import Callable
 from functools import partial
 
-from anthill.contracts.diagnosis import (
+from anthill.reasoning.diagnosis import (
     FaultAnchor,
     ResponseAnchor,
 )
-from anthill.contracts.enums import EvidenceOrigin
-from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.status import EvidenceOrigin
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.ctbench.scoring import scoring_locators
 from anthill.evidence.anchors import bind_missing_entry, cited_lines
 from anthill.evidence.decision_basis import bind_material

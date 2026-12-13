@@ -4,9 +4,9 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from anthill.contracts.diagnosis import ResponseAnchor
-from anthill.contracts.network import READ_CLI, STATIC_REPLAY_CONFIGURATION
-from anthill.contracts.observations import ObservationRecord
+from anthill.reasoning.diagnosis import ResponseAnchor
+from anthill.network.reads import READ_CLI, STATIC_REPLAY_CONFIGURATION
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.capabilities import READ_DEVICE_CONFIG
 
 _WORD = r"[A-Za-z0-9_][A-Za-z0-9_.:/+-]*"

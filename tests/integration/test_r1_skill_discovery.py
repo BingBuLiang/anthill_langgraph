@@ -72,6 +72,5 @@ async def test_applicable_slices_cross_roles_once_and_empty_search_is_not_progre
     assert [row["matches"] for row in searched] == [0, 0]
     assert [row["reused_result"] for row in searched] == [False, True]
     [report] = events(result, "verification_report")
-    assert report["investigation"]["repeated_actions"] == 1
-    assert "consecutive_no_progress" not in report["investigation"]
+    assert "investigation" not in report
     assert not events(result, "verification_read")

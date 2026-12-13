@@ -12,14 +12,13 @@ from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.host.evidence_execution import EvidenceAccess
 from anthill.host.permissions import ReadPermissionPolicy
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import BudgetResource, EvidenceReadStatus, ObservationStatus
-from anthill.contracts.evidence_access import (
-    EvidenceAction,
-    ReadEvidenceAction,
-)
-from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.case.records import CaseRecord, DiagnosisGoal, ReportedSymptom, TaskContract
+from anthill.evidence.epochs import ContextEpochs
+from anthill.evidence.status import EvidenceReadStatus, ObservationStatus
+from anthill.host.resources import BudgetResource
+from anthill.agents.inspection import EvidenceAction
+from anthill.evidence.requests import ReadEvidenceAction
+from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.evidence.observations import InMemoryObservationStore
 from anthill.network.capabilities import (

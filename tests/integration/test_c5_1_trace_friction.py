@@ -5,7 +5,7 @@ import json
 from test_runtime_p01 import SCOPING, completion, run_case, tools_reply
 
 
-from anthill.contracts.enums import CaseStatus
+from anthill.case.records import CaseStatus
 
 CANDIDATE = {
     "mechanism": "A local configuration rule may block the affected traffic.",

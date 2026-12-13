@@ -48,13 +48,13 @@ from pydantic import JsonValue
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.case.lifecycle import run_diagnosis
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.diagnosis import DiagnosisResult
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.records import CaseRecord, CaseStatus
+from anthill.case.commands import CaseRunResult, StartDiagnosisCommand
+from anthill.evidence.epochs import ContextEpochs
+from anthill.case.diagnosis import DiagnosisResult
+from anthill.host.resources import BudgetResource
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.scopes import InvestigationScope
+from anthill.host.scopes import InvestigationScope
 from anthill.entrypoints.input import freeze_task
 from anthill.entrypoints.interpretation import (
     draft_interpretation,

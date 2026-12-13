@@ -17,27 +17,24 @@ from anthill.workbench.history_projection import prior_verification_scopes
 from anthill.host.loop import invoke_native
 from anthill.host.session import RoleSession
 from anthill.evidence.references import ReferenceIssue
-from anthill.contracts.cognition import SubmitClaims
-from anthill.contracts.case import ReportedSymptom
-from anthill.contracts.context_pack import ContextPack
-from anthill.contracts.errors import (
-    BudgetExceeded,
-    ContractViolation,
-    PermissionDenied,
-    UnsupportedCapability,
-)
-from anthill.contracts.verification import (
-    MAX_REPORT_RATIONALE_LENGTH,
+from anthill.agents.cognition import SubmitClaims
+from anthill.case.records import ReportedSymptom
+from anthill.workbench.views import ContextPack
+from anthill.contracts.errors import ContractViolation, PermissionDenied
+from anthill.host.exceptions import BudgetExceeded, ModelCallFailed
+from anthill.network.errors import UnsupportedCapability
+from anthill.agents.hypothesis_verification.actions import (
     InspectEvidenceAction,
-    InvestigationProgress,
     ReadNetworkAction,
     ReportVerification,
     VerificationAction,
-    VerificationAssignment,
+)
+from anthill.communication.verification import (
+    MAX_REPORT_RATIONALE_LENGTH,
     VerificationReferenceIssue,
 )
+from anthill.host.assignments import VerificationAssignment
 from anthill.communication.messages import VerificationRequestPayload, VerificationReport
-from anthill.host.exceptions import ModelCallFailed
 from anthill.host.native_tools import (
     exposed_tools,
     error_result,
@@ -70,7 +67,6 @@ class VerificationProgress:
     read_statuses: tuple[str, ...] = ()
     reference_issues: tuple[VerificationReferenceIssue, ...] = ()
     remaining_budget: dict[str, int | None] = field(default_factory=dict)
-    investigation: InvestigationProgress | None = None
     remaining_seconds: float | None = None
     closing_reason: str | None = None
 

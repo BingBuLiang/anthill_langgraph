@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from anthill.contracts.enums import (
+from anthill.evidence.status import (
     CoverageCompleteness,
     EvidenceOrigin,
 )
@@ -209,7 +209,7 @@ def test_binding_relations_are_scoped_and_new_complete_config_supersedes_old_sou
 
     from fixtures.config_evidence import produce_config_material
 
-    from anthill.contracts.relations import NetworkRelationType
+    from anthill.topology.relations import NetworkRelationType
     from anthill.evidence.ledger import InMemoryEvidenceLedger, supersede_stale_evidence
     from anthill.topology.pool import TopologyPool
     from anthill.network.derivation import relations_from_observation_evidence

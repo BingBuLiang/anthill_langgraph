@@ -1,5 +1,3 @@
-"""Targets and bounded structural path summaries for Case investigation."""
-
 from enum import StrEnum
 from ipaddress import ip_address
 from typing import Literal, Self
@@ -8,9 +6,14 @@ from pydantic import Field, model_validator
 from pydantic_core import PydanticCustomError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType
-from anthill.contracts.relations import RelationOrigin, RelationPremise, RouteNextHopRef, UnresolvedRef
+from anthill.network.object_ref import ObjectRef
+from anthill.network.read_types import ObjectType
+from anthill.topology.relations import (
+    RelationOrigin,
+    RelationPremise,
+    RouteNextHopRef,
+    UnresolvedRef,
+)
 
 
 class PathKind(StrEnum):
@@ -61,7 +64,6 @@ class PathQuery(StrictModel):
                 {"field": "target"},
             )
         return self
-
 
     @property
     def is_config_dependency(self) -> bool:
@@ -131,11 +133,7 @@ class RouteCandidate(StrictModel):
 
 
 class RelatedRouteSegment(StrictModel):
-    """A local RIB report on an independently identified adjacent observer.
-
-    The binding identifies the interface, not the routing instance used on
-    ingress. This view never asserts a continuation or a selected route.
-    """
+    """A local route observation does not prove end-to-end forwarding."""
 
     after_report_ref: str
     ingress_endpoint: ObjectRef

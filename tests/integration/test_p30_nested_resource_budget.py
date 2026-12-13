@@ -11,13 +11,13 @@ from anthill.host.budget import BudgetLedger
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.host.grants import issue_verification_assignment
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.enums import BudgetResource
-from anthill.contracts.errors import BudgetExceeded
-from anthill.contracts.verification import VerificationAssignment
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.host.resources import BudgetResource
+from anthill.host.exceptions import BudgetExceeded
+from anthill.host.assignments import VerificationAssignment
 from anthill.communication.messages import VerificationRequestPayload
-from anthill.contracts.network import READ_CLI
-from anthill.contracts.scopes import InvestigationScope, InvestigationTarget
+from anthill.network.reads import READ_CLI
+from anthill.host.scopes import InvestigationScope, InvestigationTarget
 from test_p3_s5_verification import working_windows
 from test_r1_multihop_integration import COMMAND, SEED, TRANSIT, _environment, _observe
 from test_realignment_p2_native_history import ABSTAIN, _user_field, native_units

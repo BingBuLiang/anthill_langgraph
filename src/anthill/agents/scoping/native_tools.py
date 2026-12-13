@@ -14,19 +14,19 @@ from typing import Any, cast
 from pydantic import JsonValue, ValidationError
 
 from anthill.contracts.base import StrictModel
-from anthill.contracts.evidence_access import QueryTopologyAction
-from anthill.contracts.scoping import (
+from anthill.topology.requests import QueryTopologyAction
+from anthill.agents.scoping.actions import (
+    DirectedScopingReturn,
+    InitialScopingHandoff,
     ScopingEvidenceRequest,
-    ScopingReturnTrigger,
     ScopingInspectEvidence,
     ScopingLoadSkill,
     ScopingReadCli,
     ScopingReadNetwork,
-    InitialScopingHandoff,
-    DirectedScopingReturn,
     ScopingRemoval,
 )
-from anthill.contracts.topology_update import (
+from anthill.host.scoping_records import ScopingReturnTrigger
+from anthill.topology.updates import (
     DirectedRemovals,
     MAX_STRUCTURAL_ITEM_BYTES,
     StructuralAssertionOutcome,

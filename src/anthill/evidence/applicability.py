@@ -5,8 +5,8 @@ from enum import StrEnum
 
 from pydantic import AwareDatetime
 
-from anthill.contracts.enums import TargetTimeSemantics
-from anthill.contracts.evidence import EvaluationContext, EvidenceRecord, VersionAnchor
+from anthill.evidence.status import TargetTimeSemantics
+from anthill.evidence.records import EvaluationContext, EvidenceRecord, VersionAnchor
 
 
 class EvidenceApplicability(StrEnum):

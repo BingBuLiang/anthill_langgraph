@@ -13,29 +13,27 @@ r"""P2-B3：从 $\eta$ 与观测派生关系记录。
 
 from __future__ import annotations
 
-from anthill.contracts.relations import relation_spec
 
 from datetime import UTC, datetime
 
 import pytest
 
-from anthill.contracts.case import ReportedContextItem, ReportedContextKind
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import (
+from anthill.case.records import ReportedContextItem, ReportedContextKind
+from anthill.network.object_ref import ObjectRef
+from anthill.evidence.status import (
     CoverageCompleteness,
     EvidenceOrigin,
     NegativeProofStatus,
-    ObjectType,
     ObservationStatus,
 )
+from anthill.network.read_types import ObjectType
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import Coverage, EvidenceRecord, VersionAnchor
-from anthill.contracts.relations import (
-    NetworkRelationKind,
+from anthill.evidence.records import Coverage, EvidenceRecord, VersionAnchor
+from anthill.topology.relations import (
     NetworkRelationType,
     RelationOrigin,
 )
-from anthill.evidence.observations import ObservationRecord
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.capabilities import READ_BGP_PEER_STATUS
 from anthill.topology.pool import TopologyPool
 from anthill.network.derivation import (
@@ -176,7 +174,6 @@ def test_a_plain_link_statement_becomes_a_user_reported_relation() -> None:
     assert relation.material.origin is RelationOrigin.USER_REPORTED
     assert relation.relation_type is NetworkRelationType.REPORTED_CONNECTIVITY
     # 用户没有说明连接层次：这是 UNSPECIFIED，不是物理链路。
-    assert relation_spec(relation.relation_type).kind is NetworkRelationKind.UNSPECIFIED
     assert relation.material.refs == ("reported-context:0",)
     assert relation.case_id == _CASE
     # 用户没有给出网络版本：没有锚点，而不是“与所有版本兼容”。
@@ -396,7 +393,7 @@ def test_replaying_the_same_observation_is_idempotent() -> None:
 
 
 def test_incomplete_observation_epochs_keep_only_the_applicable_edge():
-    from anthill.contracts.context_pack import ContextEpochs
+    from anthill.evidence.epochs import ContextEpochs
     from anthill.evidence.ledger import InMemoryEvidenceLedger
     from anthill.network.capabilities import containerlab_capabilities
     from anthill.topology.query import select_topology
@@ -430,7 +427,6 @@ def test_bgp_peer_listing_derives_peer_on_device_with_evidence_sources() -> None
     derivation = relations_from_bgp_peer_evidence(observation, (evidence,))
 
     (relation,) = derivation.relations
-    assert relation_spec(relation.relation_type).kind is NetworkRelationKind.LOGICAL
     assert relation.relation_type is NetworkRelationType.BGP_PEER_ON_DEVICE
     assert relation.material.origin is RelationOrigin.OBSERVATION_DERIVED
     assert relation.source_object.object_type is ObjectType.BGP_PEER

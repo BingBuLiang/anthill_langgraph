@@ -3,7 +3,8 @@
 import pytest
 from fixtures.route_evidence import ip_route_request, route_request
 
-from anthill.contracts.errors import ContractViolation, UnsupportedCapability
+from anthill.contracts.errors import ContractViolation
+from anthill.network.errors import UnsupportedCapability
 from anthill.network.capabilities import READ_BGP_ROUTE, READ_IP_ROUTE, containerlab_capabilities
 from anthill.network.frr import compile_read
 

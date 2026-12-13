@@ -32,9 +32,9 @@ from anthill.infrastructure.diagnosis_graph_export import export_graphs
 from anthill.infrastructure.diagnosis_trace import recover_diagnosis_trace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from anthill.infrastructure.topology_export import export_topology
-from anthill.contracts.commands import StartDiagnosisCommand
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.enums import CaseStatus
+from anthill.case.commands import StartDiagnosisCommand
+from anthill.evidence.epochs import ContextEpochs
+from anthill.case.records import CaseStatus
 from anthill.contracts.errors import DomainError
 from anthill.host.structured import CASE_MODEL_CALL_LIMIT
 from anthill.entrypoints.bootstrap import build_application

@@ -15,11 +15,12 @@ from anthill.host.evidence_execution import EvidenceAccess
 from anthill.host import read_coordinator
 from anthill.host.scoping_budget import ScopingLimits
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import BudgetResource, CaseStatus
-from anthill.contracts.network import READ_CLI
-from anthill.contracts.paths import PathResult
-from anthill.contracts.relations import RelationInput, RelationOrigin, TopologySource
+from anthill.network.object_ref import ObjectRef
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
+from anthill.network.reads import READ_CLI
+from anthill.topology.paths import PathResult
+from anthill.topology.relations import RelationInput, RelationOrigin, TopologySource
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment
 from anthill.evidence.interpreter import ObservationInterpreter

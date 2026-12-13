@@ -3,7 +3,7 @@ from http.client import IncompleteRead
 
 import pytest
 
-from anthill.contracts.network import READ_CLI, ReadRequest
+from anthill.network.reads import READ_CLI, ReadRequest
 from anthill.ctbench.client import CTBenchClient, HTTPReply
 from anthill.ctbench.session import CTBenchEnvironment, SCOPED_CONFIG
 from anthill.network.raw_outputs import RawOutputStore

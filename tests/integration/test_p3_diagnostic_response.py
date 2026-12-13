@@ -197,7 +197,7 @@ async def test_joint_attribution_can_remain_partial(tmp_path, monkeypatch):
 async def test_complete_cannot_bypass_authoritative_refutation(tmp_path, monkeypatch, timing):
     """C07 through two real Assignments and the existing SQLite authority fences."""
     from anthill.host import verification
-    from anthill.contracts.enums import BudgetResource
+    from anthill.host.resources import BudgetResource
     from anthill.agents.general_diagnosis import supervisor
 
     collected = {}
@@ -397,7 +397,7 @@ async def test_execution_end_without_formal_response(tmp_path, monkeypatch, mode
     import httpx
 
     from anthill.case import lifecycle
-    from anthill.contracts.enums import BudgetResource
+    from anthill.host.resources import BudgetResource
     from anthill.infrastructure.agent_backends.structured_openai import OpenAIStructuredModel
 
     if mode == "network_knowledge":

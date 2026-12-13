@@ -17,7 +17,7 @@ import json
 
 import pytest
 
-from anthill.contracts.enums import (
+from anthill.evidence.status import (
     CoverageCompleteness,
     EvidenceOrigin,
     EvidenceReadStatus,
@@ -25,7 +25,7 @@ from anthill.contracts.enums import (
     ObservationStatus,
 )
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.network import ReadRequest, ReadScope
+from anthill.network.reads import ReadRequest, ReadScope
 from anthill.evidence.interpreter import ObservationInterpreter
 from anthill.network.adapters.fake import FakeReadGateway, FakeResponse
 from anthill.network.capabilities import (

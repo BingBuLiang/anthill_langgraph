@@ -2,8 +2,13 @@
 
 from xml.etree.ElementTree import fromstring
 
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.relations import NetworkRelationType, OpenTopologyObject, RouteNextHopRef, TopologySource
+from anthill.network.object_ref import ObjectRef
+from anthill.topology.relations import (
+    NetworkRelationType,
+    OpenTopologyObject,
+    RouteNextHopRef,
+    TopologySource,
+)
 from anthill.infrastructure.diagnosis_graph_svg import render_topology_svg
 from anthill.topology.pool import TopologyPool
 from anthill.topology.visualization import topology_svg_view

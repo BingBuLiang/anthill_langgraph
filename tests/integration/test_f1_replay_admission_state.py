@@ -5,7 +5,8 @@ import sqlite3
 
 from test_runtime_p01 import READ_ROUTE, SCOPING, completion, events, run_case, tools_reply
 
-from anthill.contracts.enums import BudgetResource, CaseStatus
+from anthill.case.records import CaseStatus
+from anthill.host.resources import BudgetResource
 
 
 async def test_rejected_span_does_not_commit_domain_delta(tmp_path, monkeypatch):

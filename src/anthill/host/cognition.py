@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
-from anthill.contracts.cognition import Producer
+from anthill.reasoning.records import Producer
 from anthill.contracts.errors import ContractViolation
-from anthill.contracts.evidence import EvidenceRecord
-from anthill.contracts.observations import ObservationRecord
+from anthill.evidence.records import EvidenceRecord
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.evidence.decision_basis import evidence_version
 from anthill.evidence.references import ReferenceIssue, evidence_pin
 from anthill.host.diagnosis_session import DiagnosisSession

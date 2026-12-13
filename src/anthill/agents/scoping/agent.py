@@ -1,9 +1,9 @@
 """Native model interface for environmental investigation."""
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.contracts.claims import ObjectRef
-from anthill.contracts.enums import ObjectType
-from anthill.contracts.scoping import ScopingGoal
+from anthill.network.object_ref import ObjectRef
+from anthill.network.read_types import ObjectType
+from anthill.host.scoping_records import ScopingGoal
 from anthill.host.exceptions import ModelCallFailed
 from anthill.host.structured import StructuredModel
 

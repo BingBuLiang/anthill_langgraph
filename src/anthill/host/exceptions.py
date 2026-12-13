@@ -1,8 +1,12 @@
-"""Errors raised while building or invoking a model backend."""
+"""Host resource and model backend failures."""
 
 from pydantic import JsonValue
 
 from anthill.contracts.errors import DomainError
+
+
+class BudgetExceeded(DomainError):
+    pass
 
 
 class AgentBackendUnavailable(DomainError):

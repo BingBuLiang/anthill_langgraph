@@ -9,8 +9,8 @@ from pydantic import Field, field_validator
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.agents.scoping.merge import TaskInterpretationProposal, merge_interpretation
 from anthill.contracts.base import StrictModel
-from anthill.contracts.case import TaskContract
-from anthill.contracts.commands import StartDiagnosisCommand
+from anthill.case.records import TaskContract
+from anthill.case.commands import StartDiagnosisCommand
 from anthill.contracts.errors import ContractViolation
 from anthill.entrypoints.interpretation import (
     TaskInterpretation,

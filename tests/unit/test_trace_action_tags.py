@@ -12,7 +12,7 @@ from anthill.entrypoints.bootstrap import build_application
         ("scoping_read_admitted", {}, "SCOPING.EXPLORE_EVIDENCE"),
         ("diagnosis_turn", {"action": {"kind": "READ_NETWORK"}},
          "DIAGNOSIS.EXPLORE_EVIDENCE"),
-        ("diagnosis_turn", {"next_action": "REVISE_SCOPE"}, "DIAGNOSIS.ANALYZE_EVIDENCE"),
+        ("diagnosis_turn", {"action": {"kind": "REVISE_SCOPE"}}, "DIAGNOSIS.ANALYZE_EVIDENCE"),
         ("diagnosis_turn", {"decision": "CONCLUDE"}, "DIAGNOSIS.CONCLUDE"),
         ("diagnosis_turn", {"action": {"kind": "ABSTAIN"}}, "DIAGNOSIS.ABSTAIN"),
         ("diagnosis_correction", {}, "DIAGNOSIS.RECOVER"),

@@ -9,11 +9,11 @@ from anthill.host.evidence_execution import EvidenceAccess
 from anthill.host.budget import ACCESS_LIMITS
 from anthill.evidence.capture import capture_is_exact
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-from anthill.contracts.case import CaseRecord, DiagnosisGoal, TaskContract
-from anthill.contracts.context_pack import ContextEpochs
-from anthill.contracts.evidence_access import EvidenceAction
-from anthill.contracts.network import ReadRequest, ReadScope
-from anthill.contracts.observations import ObservationRecord, RawOutputRef
+from anthill.case.records import CaseRecord, DiagnosisGoal, TaskContract
+from anthill.evidence.epochs import ContextEpochs
+from anthill.agents.inspection import EvidenceAction
+from anthill.network.reads import ReadRequest, ReadScope
+from anthill.evidence.observation_records import ObservationRecord, RawOutputRef
 
 
 @pytest.mark.parametrize("capture, prefix, allowed", [
@@ -113,7 +113,7 @@ def test_host_access_reuses_current_exact_capture_without_broadening_scope(tmp_p
 def test_explicit_goal_handoff_resolves_observation_and_keeps_guards(tmp_path, kind):
     from datetime import timedelta
     from anthill.host.verification import _VerificationAssignmentSession
-    from anthill.contracts.evidence_access import EvidenceSpan
+    from anthill.evidence.excerpts import EvidenceSpan
 
     case = CaseRecord(case_id="case:handoff", task=TaskContract(
         question="route", goal=DiagnosisGoal.single_symptom("missing"),

@@ -13,7 +13,7 @@ from test_runtime_p01 import (
 
 from gda_fixtures import sdk_feedback
 
-from anthill.contracts.enums import CaseStatus
+from anthill.case.records import CaseStatus
 
 HYPOTHESIS = {
     "ref": "local:h",
@@ -38,8 +38,8 @@ async def test_cognition_rejects_external_revision_then_uses_fresh_snapshot(
     tmp_path, monkeypatch, changed, error,
 ):
     from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
-    from anthill.contracts.claims import ObjectRef
-    from anthill.contracts.relations import RelationOrigin, TopologySource
+    from anthill.network.object_ref import ObjectRef
+    from anthill.topology.relations import RelationOrigin, TopologySource
 
     rounds = 0
 

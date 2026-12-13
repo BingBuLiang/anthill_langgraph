@@ -9,7 +9,7 @@ from sqlite3 import Error as SQLiteError
 
 from anthill.agents.registry import AgentRoleRegistry
 from anthill.host.budget import BudgetLedger, release_collaboration
-from anthill.contracts.enums import CaseStatus
+from anthill.case.records import CaseRecord, CaseStatus
 from anthill.reasoning.epistemic_state import EpistemicState
 from anthill.infrastructure.diagnosis_trace import DiagnosisTrace
 from anthill.network.inventory import AttestedInventory
@@ -28,19 +28,18 @@ from anthill.host.executor import DiagnosisActionExecutor
 from anthill.host.verification_host import IssueVerification
 from anthill.infrastructure.storage.diagnosis import persist_running
 from anthill.infrastructure.storage.sqlite_store import DomainTransaction
-from anthill.contracts.case import CaseRecord
-from anthill.contracts.commands import CaseRunResult
+from anthill.case.commands import CaseRunResult
 from anthill.communication.messages import AgentEndpoint
-from anthill.contracts.context_pack import (
+from anthill.evidence.epochs import (
     ContextEpochs,
 )
-from anthill.contracts.diagnosis import (
+from anthill.case.diagnosis import (
     DiagnosisResult,
 )
 from anthill.contracts.errors import (
     ContractViolation,
 )
-from anthill.contracts.scopes import InvestigationScope
+from anthill.host.scopes import InvestigationScope
 from anthill.host.structured import StructuredModel
 from anthill.agents.general_diagnosis.supervisor import (
     DiagnosisStop,

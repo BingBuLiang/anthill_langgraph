@@ -9,7 +9,7 @@ from anthill.communication.messages import (
     VerificationReport,
     VerificationReportPayload,
 )
-from anthill.contracts.observations import OutputStream
+from anthill.evidence.observation_records import OutputStream
 from anthill.reasoning.versions import canonical_ref
 
 _REPORT_SOURCES = {

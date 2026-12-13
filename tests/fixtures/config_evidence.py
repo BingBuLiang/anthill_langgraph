@@ -2,10 +2,10 @@
 
 from datetime import UTC, datetime
 
-from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.network import ReadRequest
+from anthill.evidence.status import ObservationStatus
+from anthill.network.reads import ReadRequest
 from anthill.evidence.interpreter import ObservationInterpreter
-from anthill.evidence.observations import ObservationRecord
+from anthill.evidence.observation_records import ObservationRecord
 from anthill.network.capabilities import READ_DEVICE_CONFIG, containerlab_capabilities
 from anthill.network.frr import compile_read, config_body_digest
 

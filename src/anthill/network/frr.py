@@ -8,12 +8,13 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from typing import Final
 
-from anthill.contracts.enums import (
+from anthill.network.read_types import (
     ConfigSection,
     PrefixQuerySemantics,
 )
-from anthill.contracts.errors import ContractViolation, UnsupportedCapability
-from anthill.contracts.network import (
+from anthill.contracts.errors import ContractViolation
+from anthill.network.errors import UnsupportedCapability
+from anthill.network.reads import (
     ReadRequest,
     ReadScope,
 )

@@ -8,9 +8,9 @@ import pytest
 
 from anthill.evidence.anchors import bind_missing_entry
 from anthill.evidence.references import ReferenceIssue
-from anthill.contracts.diagnosis import ResponseAnchor
-from anthill.contracts.enums import ObservationStatus
-from anthill.contracts.observations import RawOutputRef
+from anthill.reasoning.diagnosis import ResponseAnchor
+from anthill.evidence.status import ObservationStatus
+from anthill.evidence.observation_records import RawOutputRef
 from anthill.agents.general_diagnosis.native_tools import (
     bind_diagnosis_action,
     diagnosis_native_tools,

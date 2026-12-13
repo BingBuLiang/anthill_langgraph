@@ -9,8 +9,9 @@ from pydantic import ValidationError
 from anthill.host.budget import BudgetLedger
 from anthill.host.scoping_budget import ScopingLimits, scoping_availability
 from anthill.workbench.scoping import handoff_evidence_card
-from anthill.contracts.enums import BudgetResource, NextAction
-from anthill.contracts.scoping import ScopingGoal, InitialScopingHandoff
+from anthill.host.resources import BudgetResource
+from anthill.agents.scoping.actions import InitialScopingHandoff
+from anthill.host.scoping_records import ScopingGoal
 from anthill.agents.general_diagnosis.supervisor import DiagnosisTurn
 
 
@@ -104,7 +105,7 @@ def test_scoping_goal_allows_open_structural_investigation(optional):
 def test_diagnosis_delegation_is_an_exclusive_continue_action():
     proposal = {"question": "Where is the adjacent interface?", "purpose": "Find the relevant adjacency."}
     turn = {"action": {"kind": "DELEGATE_SCOPING", **proposal}}
-    assert DiagnosisTurn.model_validate(turn).next_action is NextAction.DELEGATE_SCOPING
+    assert DiagnosisTurn.model_validate(turn).action.kind == "DELEGATE_SCOPING"
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         DiagnosisTurn.model_validate({"action": turn["action"] | {
             "goal": proposal | {"boundary_devices": ["CE"]},
@@ -118,9 +119,9 @@ def test_diagnosis_delegation_is_an_exclusive_continue_action():
 
 def test_unrelated_relation_cannot_answer_a_structural_goal():
     from anthill.communication.scoping import build_scoping_result
-    from anthill.contracts.claims import ObjectRef
-    from anthill.contracts.enums import ObjectType
-    from anthill.contracts.relations import (
+    from anthill.network.object_ref import ObjectRef
+    from anthill.network.read_types import ObjectType
+    from anthill.topology.relations import (
         RelationInput,
     TopologySource,
         NetworkRelationType,
@@ -160,8 +161,8 @@ def test_unrelated_relation_cannot_answer_a_structural_goal():
 
 def test_topology_identity_preserves_vrrp_namespace_and_requires_family():
     from anthill.topology.pool import canonical_object
-    from anthill.contracts.claims import ObjectRef
-    from anthill.contracts.enums import ObjectType
+    from anthill.network.object_ref import ObjectRef
+    from anthill.network.read_types import ObjectType
     from anthill.contracts.errors import ContractViolation
 
     locator = {"device": "ce", "interface": "eth0", "vrid": "17", "family": "ipv4"}

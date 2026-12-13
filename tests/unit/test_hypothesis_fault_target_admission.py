@@ -15,16 +15,11 @@ from __future__ import annotations
 
 
 from anthill.network.cli_policy import cli_admission_issue
-from anthill.contracts.case import DiagnosisGoal, TaskContract
-from anthill.contracts.context_pack import (
-    ContextEpochs,
-    ContextPack,
-    PackTopology,
-    PackScope,
-    PackTaskConstraints,
-)
-from anthill.contracts.errors import CliCommandDenied
-from anthill.contracts.scopes import ScopeReadiness
+from anthill.case.records import DiagnosisGoal, TaskContract
+from anthill.evidence.epochs import ContextEpochs
+from anthill.workbench.views import ContextPack, PackTopology, PackScope, PackTaskConstraints
+from anthill.network.errors import CliCommandDenied
+from anthill.host.scopes import ScopeReadiness
 
 
 def _task(

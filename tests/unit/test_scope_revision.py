@@ -5,9 +5,9 @@ from pydantic import ValidationError
 
 from anthill.entrypoints.interpretation import draft_interpretation
 from anthill.host.scope import initialize_scope, revise_scope
-from anthill.contracts.case import TaskContract
+from anthill.case.records import TaskContract
 from anthill.contracts.errors import ContractViolation, PermissionDenied
-from anthill.contracts.scopes import InvestigationTarget, ScopeExpansionRequest
+from anthill.host.scopes import InvestigationTarget, ScopeExpansionRequest
 
 
 def _task_and_scope():
