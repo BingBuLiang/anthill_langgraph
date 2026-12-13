@@ -1,18 +1,17 @@
-"""Export the two views from the terminal checkpoint in a Case SQLite archive."""
+"""Export the cognition graph from a terminal checkpoint in a Case SQLite archive."""
 
-import json
 from fcntl import LOCK_EX, flock
 from os import O_RDONLY, close
 from os import open as open_fd
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
-from anthill.case.diagnosis_graph_svg import render_svg
-from anthill.case.diagnosis_visualization import cognition_svg_view
 from anthill.case.epistemic_recovery import recover_epistemic_projection
 from anthill.case.sqlite_store import SQLiteDomainStore
 from anthill.contracts.errors import ContractViolation
+from anthill.infrastructure import export_files
+from anthill.infrastructure.diagnosis_graph_svg import render_svg
 from anthill.network.capabilities import CapabilityRegistry
+from anthill.workbench.diagnosis_visualization import cognition_svg_view
 
 VIEWS = ("cognition",)
 MANIFEST = "diagnosis_graph_exports.json"
@@ -102,7 +101,9 @@ def export_graphs(db_path: Path, case_id: str, directory: Path) -> dict[str, str
 
 def _export_graphs(db_path: Path, case_id: str, directory: Path) -> dict[str, str]:
     manifest = directory / MANIFEST
-    write_atomic(manifest, serialize({"case_id": case_id, "status": "WRITING"}))
+    export_files.write_atomic(
+        manifest, export_files.serialize({"case_id": case_id, "status": "WRITING"}),
+    )
     snapshot = None
     load_error = ""
     errors = {}
@@ -119,8 +120,8 @@ def _export_graphs(db_path: Path, case_id: str, directory: Path) -> dict[str, st
                 errors[view_type] = load_error
             else:
                 svg = render_svg(cognition_svg_view(snapshot))
-                write_atomic(paths["json"], serialize(snapshot))
-                write_atomic(paths["svg"], svg)
+                export_files.write_atomic(paths["json"], export_files.serialize(snapshot))
+                export_files.write_atomic(paths["svg"], svg)
                 exported[view_type] = {ext: path.name for ext, path in paths.items()}
         except Exception as exc:
             errors[view_type] = f"{type(exc).__name__}: {exc}"
@@ -131,9 +132,9 @@ def _export_graphs(db_path: Path, case_id: str, directory: Path) -> dict[str, st
                 except OSError as exc:
                     errors[view_type] += f"; cleanup {path.name}: {exc}"
 
-    write_atomic(
+    export_files.write_atomic(
         manifest,
-        serialize(
+        export_files.serialize(
             {
                 "case_id": case_id,
                 "exports": exported,
@@ -142,18 +143,3 @@ def _export_graphs(db_path: Path, case_id: str, directory: Path) -> dict[str, st
         ),
     )
     return errors
-
-
-def serialize(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
-
-
-def write_atomic(path, contents):
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
-        temporary = Path(file.name)
-        try:
-            file.write(contents)
-            file.close()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)

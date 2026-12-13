@@ -9,7 +9,7 @@ from test_p4_a_1_vertical_slices import inspect_stdout
 from test_runtime_p01 import SCOPING, completion, events, run_case, tools_reply
 
 from anthill.workbench.projection import material_ranges
-from anthill.case.diagnosis_graph_export import load_snapshot
+from anthill.infrastructure.diagnosis_graph_export import load_snapshot
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.orchestration import finalizer
 from anthill.case.orchestration.turn_admission import TurnAdmissionService

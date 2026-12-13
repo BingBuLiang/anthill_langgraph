@@ -18,16 +18,16 @@ import httpx
 from pydantic import BaseModel, JsonValue
 
 from anthill.agents.registry import AgentRoleRegistry
-from anthill.case.agent_trajectory import export_agent_trajectory
+from anthill.infrastructure.agent_trajectory import export_agent_trajectory
 from anthill.case.application import DEFAULT_QUOTAS, VerificationCaseApplication
-from anthill.case.diagnosis_graph_export import export_graphs
+from anthill.infrastructure.diagnosis_graph_export import export_graphs
 from anthill.case.diagnosis_trace import DiagnosisTrace
 from anthill.case.orchestration.dynamic_scoping import (
     INITIAL_SCOPING_LIMITS, RESEARCH_SCOPING_LIMITS, ScopingLimits,
 )
 from anthill.host.policy import HostPolicy
 from anthill.case.sqlite_store import SQLiteDomainStore
-from anthill.case.topology_export import export_topology
+from anthill.infrastructure.topology_export import export_topology
 from anthill.contracts.case import OutputSpec
 from anthill.contracts.commands import CaseRunResult, StartDiagnosisCommand
 from anthill.contracts.enums import BudgetResource, CaseStatus

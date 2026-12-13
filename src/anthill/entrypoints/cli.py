@@ -28,10 +28,10 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from uuid import uuid4
 
-from anthill.case.diagnosis_graph_export import export_graphs
+from anthill.infrastructure.diagnosis_graph_export import export_graphs
 from anthill.case.diagnosis_trace import recover_diagnosis_trace
 from anthill.case.sqlite_store import SQLiteDomainStore
-from anthill.case.topology_export import export_topology
+from anthill.infrastructure.topology_export import export_topology
 from anthill.contracts.commands import StartDiagnosisCommand
 from anthill.contracts.context_pack import ContextEpochs
 from anthill.contracts.enums import CaseStatus

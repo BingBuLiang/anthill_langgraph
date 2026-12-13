@@ -2,10 +2,11 @@
 
 from xml.etree.ElementTree import fromstring
 
-from anthill.case.topology_export import _render
 from anthill.contracts.claims import ObjectRef
 from anthill.contracts.relations import NetworkRelationType, OpenTopologyObject, RouteNextHopRef, TopologySource
+from anthill.infrastructure.diagnosis_graph_svg import render_topology_svg
 from anthill.network.context import TopologyPool
+from anthill.topology.visualization import topology_svg_view
 
 
 def test_svg_keeps_original_report_and_separate_binding():
@@ -22,12 +23,12 @@ def test_svg_keeps_original_report_and_separate_binding():
         next_hop="192.0.2.5", out_interface="eth1",
     ), source)
     before = pool.model_dump(mode="json")
-    pending = _render(pool)
+    pending = render_topology_svg(topology_svg_view(pool))
     assert "REPORTED NEXT HOP" in pending and "REFERENCE_BINDING" not in pending
     assert pool.model_dump(mode="json") == before
     pool.put_edge(NetworkRelationType.REFERENCE_BINDING, left.id, right.id, source, resolves=report.id)
-    svg = _render(pool)
-    assert svg == _render(pool)
+    svg = render_topology_svg(topology_svg_view(pool))
+    assert svg == render_topology_svg(topology_svg_view(pool))
     text = list(fromstring(svg).itertext())
     assert "REPORTED NEXT HOP" in text and "REFERENCE_BINDING" in text
     assert "Objects without a recorded relation" in text and "service" in text
@@ -35,4 +36,5 @@ def test_svg_keeps_original_report_and_separate_binding():
 
 
 def test_svg_empty_pool():
-    assert "No topology objects were committed" in _render(TopologyPool(case_id="case:empty"))
+    view = topology_svg_view(TopologyPool(case_id="case:empty"))
+    assert "No topology objects were committed" in render_topology_svg(view)
