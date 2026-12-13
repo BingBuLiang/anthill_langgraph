@@ -6,6 +6,7 @@ from asyncio import CancelledError
 from collections.abc import Callable, Collection
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import partial
 from hashlib import sha256
 from json import dumps, loads
 from time import monotonic
@@ -22,7 +23,7 @@ from anthill.host.context_projector import DiagnosisContextProjector
 from anthill.case.orchestration.dynamic_scoping import investigate_structure
 from anthill.communication.scoping import build_scoping_result
 from anthill.workbench.scoping import initial_handoff_refs, scoping_model_input
-from anthill.host.scoping_budget import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits, scoping_availability, scoping_usage
 from anthill.communication.delivery import combine_source_proofs
 from anthill.evidence.disclosure import material_digest
 from anthill.host.history_authority import bind_disclosed_sources
@@ -317,14 +318,6 @@ class _ScopingPass:
         self.permits_parent_raw = permits_parent_raw
         self.permits_parent_observation = permits_parent_observation
         self.initial = request is None
-        self.case_reserve = (
-            {} if parent or (self.initial and runner.scoping_only) else dict(limits.case_reserve)
-        )
-        self.parent_reserve = dict(limits.parent_reserve) if parent else {}
-        if parent:
-            self.parent_reserve[BudgetResource.LLM_CALL] = max(
-                1, self.parent_reserve.get(BudgetResource.LLM_CALL, 0),
-            )
 
     async def run(self) -> ScopingResult:
         session = self.runner.session
@@ -343,8 +336,13 @@ class _ScopingPass:
             if create_archive is not None:
                 archive = create_archive(SCOPING_ROLE, actor)
         self.deadline = None if self.limits.seconds is None else monotonic() + self.limits.seconds
-        self.initial_budget = dict(session.budget.used)
-        self.initial_parent_usage = self.parent[1].resource_usage(self.parent[0]) if self.parent else {}
+        initial_usage = scoping_usage(session.budget, self.parent)
+        self.scoping_availability = partial(
+            scoping_availability, case=session.budget, limits=self.limits, parent=self.parent,
+            initial_usage=initial_usage, scoping_only=self.initial and self.runner.scoping_only,
+            role_limit=getattr(self.runner.model, "role_call_limit", lambda _: None),
+            model_calls_remaining=self.runner.model_calls_remaining,
+        )
         authorized = session.readable_devices()
         authority = (
             self.parent[0].granted_scope if self.parent
@@ -500,16 +498,10 @@ class _ScopingPass:
             self.topology_refs & refs or self.delivered_topology & refs or changed & refs
         )
         used = {
-            resource.value: count - self.initial_budget.get(resource, 0)
-            for resource, count in session.budget.used.items()
-            if count > self.initial_budget.get(resource, 0)
+            name: value - initial_usage.get(name, 0)
+            for name, value in scoping_usage(session.budget, self.parent).items()
+            if value > initial_usage.get(name, 0)
         }
-        if self.parent is not None:
-            used = {
-                name: value - self.initial_parent_usage.get(name, 0)
-                for name, value in self.parent[1].resource_usage(self.parent[0]).items()
-                if value > self.initial_parent_usage.get(name, 0)
-            }
         remaining = self.runner.model_calls_remaining()
         successor = session.case
         research_topology = self.initial and self.runner.session.wide_initial_topology
@@ -1524,47 +1516,6 @@ class _ScopingPass:
             assignment, host = self.parent
             seconds = min(seconds, host.remaining_seconds(assignment))
         return seconds
-
-    def scoping_availability(self, resource: BudgetResource) -> int | float | None:
-        case = self.runner.session.budget
-        counter = resource in (BudgetResource.NETWORK_READ, BudgetResource.EVIDENCE_ACCESS)
-        case_available = case.remaining(resource) if counter else case.available(resource)
-        used = case.used.get(resource, 0) - self.initial_budget.get(resource, 0)
-        parent_available = None
-        if self.parent:
-            assignment, host = self.parent
-            parent_used = host.resource_usage(assignment).get(resource.value, 0)
-            used = parent_used - self.initial_parent_usage.get(resource.value, 0)
-            reserved = case.reservations.get(assignment.budget.lease_ref, {}).get(resource, 0)
-            if case_available is not None:
-                case_available += (reserved or 0) - parent_used
-            parent_balance = self.parent_budget(resource)
-            if parent_balance is not None:
-                parent_available = parent_balance - self.parent_reserve.get(resource, 0)
-        available = None if case_available is None else case_available - self.case_reserve.get(resource, 0)
-        if parent_available is not None:
-            available = parent_available if available is None else min(available, parent_available)
-        if resource is BudgetResource.LLM_CALL:
-            if self.parent:
-                # remaining_calls() reports the unreserved Case balance. A
-                # nested call is charged to the already-reserved parent lease,
-                # so use that balance above plus any real provider role caps.
-                role_limit = getattr(self.runner.model, "role_call_limit", lambda _: None)
-                if (parent_provider := role_limit("diagnosis.verifier")) is not None:
-                    available = parent_provider - 1 if available is None else min(available, parent_provider - 1)
-                if (child_provider := role_limit(SCOPING_ROLE)) is not None:
-                    available = child_provider if available is None else min(available, child_provider)
-            elif (backend := self.runner.model_calls_remaining()) is not None:
-                available = min(available, backend)
-        local = {
-            BudgetResource.NETWORK_READ: self.limits.max_reads,
-            BudgetResource.LLM_CALL: self.limits.max_calls,
-            BudgetResource.EVIDENCE_ACCESS: self.limits.max_accesses,
-            BudgetResource.MODEL_RAW_BYTES: self.limits.max_raw_bytes,
-        }.get(resource)
-        if local is not None:
-            available = local - used if available is None else min(available, local - used)
-        return None if available is None else max(0, available)
 
     def initial_block(self) -> str | None:
         session = self.runner.session

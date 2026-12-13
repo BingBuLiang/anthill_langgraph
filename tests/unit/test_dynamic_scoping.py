@@ -1,13 +1,13 @@
 """Dynamic Scoping exposes bounded proposals and keeps inferences advisory."""
 
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
 from anthill.host.budget import BudgetLedger
-from anthill.case.orchestration import scoping_runner
-from anthill.host.scoping_budget import ScopingLimits
+from anthill.host.scoping_budget import ScopingLimits, scoping_availability
 from anthill.workbench.scoping import handoff_evidence_card
 from anthill.contracts.enums import BudgetResource, NextAction
 from anthill.contracts.scoping import ScopingGoal, InitialScopingHandoff
@@ -45,17 +45,16 @@ def test_scoping_availability_accounts_for_case_usage_and_parent_protection_once
     scan = BudgetResource.ARCHIVE_SCAN_BYTES
     raw = BudgetResource.MODEL_RAW_BYTES
     budget = BudgetLedger({scan: 196608, raw: 196608}, used={scan: 97369, raw: 700})
-    scoped = scoping_runner._ScopingPass.__new__(scoping_runner._ScopingPass)
-    scoped.runner = SimpleNamespace(session=SimpleNamespace(budget=budget))
-    scoped.limits = ScopingLimits(max_raw_bytes=1000)
-    scoped.initial_budget = {raw: 200}
-    scoped.case_reserve = {scan: 49152}
-    scoped.parent = None
+    limits = ScopingLimits(max_raw_bytes=1000, case_reserve=((scan, 49152),), parent_reserve=((scan, 5000),))
+    available = partial(
+        scoping_availability, case=budget, limits=limits, initial_usage={raw.value: 200}, parent=None,
+        scoping_only=False, role_limit=lambda _: None, model_calls_remaining=lambda: None,
+    )
     assert budget.available(scan) == 99239
-    assert scoped.scoping_availability(scan) == 50087
-    assert scoped.scoping_availability(raw) == 500
+    assert available(scan) == 50087
+    assert available(raw) == 500
     budget.reserve("other", {scan: 5000})
-    assert scoped.scoping_availability(scan) == 45087
+    assert available(scan) == 45087
 
     budget.reserve("parent", {scan: 80000})
     assignment = SimpleNamespace(budget=SimpleNamespace(lease_ref="parent"))
@@ -63,12 +62,18 @@ def test_scoping_availability_accounts_for_case_usage_and_parent_protection_once
         resource_usage=lambda _: {scan.value: 20000},
         remaining_budget=lambda _: {scan.value: 60000},
     )
-    scoped.parent = assignment, host
-    scoped.initial_parent_usage = {scan.value: 10000}
-    scoped.case_reserve = {}
-    scoped.parent_reserve = {scan: 5000}
+    available = partial(available, parent=(assignment, host), initial_usage={scan.value: 10000})
     assert budget.available(scan) == 14239
-    assert scoped.scoping_availability(scan) == 55000
+    assert available(scan) == 55000
+
+
+def test_scoping_unbounded_case_still_obeys_actual_provider_cap():
+    calls = BudgetResource.LLM_CALL
+    assert scoping_availability(
+        calls, case=BudgetLedger({calls: None}), limits=ScopingLimits(max_calls=None),
+        initial_usage={}, parent=None, scoping_only=True,
+        role_limit=lambda _: None, model_calls_remaining=lambda: 3,
+    ) == 3
 
 
 def goal() -> dict:

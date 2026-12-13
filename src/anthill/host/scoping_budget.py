@@ -1,10 +1,21 @@
 """Host resource constraints and archive bounds for real Scoping invocations."""
 
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from math import isfinite
+from typing import TYPE_CHECKING
+
+from anthill.communication.messages import SCOPING_ROLE
 
 from anthill.contracts.enums import BudgetResource
 from anthill.contracts.topology_update import MAX_STRUCTURAL_ASSERTIONS
+
+if TYPE_CHECKING:
+    from anthill.contracts.verification import VerificationAssignment
+    from anthill.host.budget import BudgetLedger
+    from anthill.host.verification_host import VerificationHost
 
 SCOPING_BATCH_UPDATES = 1
 SCOPING_BATCH_HANDOFFS = 1
@@ -76,3 +87,61 @@ def scoping_archive_record_limit(attempts: int) -> int:
     """
     outcomes = SCOPING_BATCH_UPDATES + SCOPING_BATCH_HANDOFFS + SCOPING_BATCH_INDEPENDENT_ACTIONS
     return attempts * (1 + outcomes + MAX_STRUCTURAL_ASSERTIONS + 1)
+
+
+def scoping_usage(
+    case: BudgetLedger, parent: tuple[VerificationAssignment, VerificationHost] | None,
+) -> dict[str, int]:
+    if parent:
+        assignment, host = parent
+        return host.resource_usage(assignment)
+    return {resource.value: amount for resource, amount in case.used.items()}
+
+
+def scoping_availability(
+    resource: BudgetResource, *, case: BudgetLedger, limits: ScopingLimits,
+    initial_usage: Mapping[str, int], parent: tuple[VerificationAssignment, VerificationHost] | None,
+    scoping_only: bool, role_limit: Callable[[str], int | None], model_calls_remaining: Callable[[], int | None],
+) -> int | float | None:
+    """Keep parent reserves inside their own lease and subtract each charge once."""
+    counter = resource in (BudgetResource.NETWORK_READ, BudgetResource.EVIDENCE_ACCESS)
+    case_available = case.remaining(resource) if counter else case.available(resource)
+    used = case.used.get(resource, 0) - initial_usage.get(resource.value, 0)
+    parent_available = None
+    if parent:
+        assignment, host = parent
+        parent_used = host.resource_usage(assignment).get(resource.value, 0)
+        used = parent_used - initial_usage.get(resource.value, 0)
+        reserved = case.reservations.get(assignment.budget.lease_ref, {}).get(resource, 0)
+        if case_available is not None:
+            case_available += (reserved or 0) - parent_used
+        parent_balance = host.remaining_budget(assignment).get(resource.value, 0)
+        if parent_balance is not None:
+            reserve = dict(limits.parent_reserve).get(resource, 0)
+            if resource is BudgetResource.LLM_CALL:
+                reserve = max(1, reserve)
+            parent_available = parent_balance - reserve
+    case_reserve = 0 if parent or scoping_only else dict(limits.case_reserve).get(resource, 0)
+    available = None if case_available is None else case_available - case_reserve
+    if parent_available is not None:
+        available = parent_available if available is None else min(available, parent_available)
+    if resource is BudgetResource.LLM_CALL:
+        if parent:
+            # remaining_calls() reports the unreserved Case balance. A
+            # nested call is charged to the already-reserved parent lease,
+            # so use that balance above plus any real provider role caps.
+            if (parent_provider := role_limit("diagnosis.verifier")) is not None:
+                available = parent_provider - 1 if available is None else min(available, parent_provider - 1)
+            if (child_provider := role_limit(SCOPING_ROLE)) is not None:
+                available = child_provider if available is None else min(available, child_provider)
+        elif (backend := model_calls_remaining()) is not None:
+            available = backend if available is None else min(available, backend)
+    local = {
+        BudgetResource.NETWORK_READ: limits.max_reads,
+        BudgetResource.LLM_CALL: limits.max_calls,
+        BudgetResource.EVIDENCE_ACCESS: limits.max_accesses,
+        BudgetResource.MODEL_RAW_BYTES: limits.max_raw_bytes,
+    }.get(resource)
+    if local is not None:
+        available = local - used if available is None else min(available, local - used)
+    return None if available is None else max(0, available)
